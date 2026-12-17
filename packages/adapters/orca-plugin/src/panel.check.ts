@@ -106,6 +106,49 @@ const detail: TaskDetail = {
 const chosen = { plugin: { selection: CHOSEN } };
 
 export default defineCheck({
+  followFocus: {
+    persisted: { plugin: { selection: CHOSEN, task: 'T100' } },
+    requests: {
+      'cleo.workspaces': {
+        ...listing([LOCAL, { ...TWIN, focused: true }]),
+        focus: { workspaceId: TWIN.id, name: TWIN.name, matches: 1 },
+      },
+      'cleo.tasks': epics,
+    },
+  },
+  portfolio: {
+    persisted: { plugin: { view: 'portfolio' } },
+    requests: {
+      'cleo.workspaces': listing([]),
+      'cleo.portfolio': {
+        projects: [
+          {
+            name: 'App',
+            path: '/work/app',
+            ready: 3,
+            blocked: 2,
+            active: 1,
+            needsYou: null,
+            inOrca: true,
+          },
+        ],
+      },
+    },
+  },
+  agents: {
+    persisted: { plugin: { view: 'agents', selection: CHOSEN } },
+    requests: {
+      'cleo.workspaces': listing([LOCAL]),
+      'cleo.tasks': epics,
+      'cleo.agents': {
+        agents: [],
+        sessions: [
+          { title: 'Review app', sessionId: 's1', agent: 'codex', running: false, resumable: true },
+        ],
+        truncated: false,
+      },
+    },
+  },
   noWorkspaces: { requests: { 'cleo.workspaces': listing([]) } },
   ambiguousFocus: { requests: { 'cleo.workspaces': listing([LOCAL, TWIN, REMOTE], 2) } },
   remoteOnly: {
@@ -131,7 +174,7 @@ export default defineCheck({
     requests: { 'cleo.workspaces': listing([LOCAL, REMOTE]), 'cleo.tasks': epics },
   },
   taskDetail: {
-    persisted: { plugin: { selection: CHOSEN, task: 'T100>T101' } },
+    persisted: { plugin: { selection: CHOSEN, task: 'T100>T101', view: 'task' } },
     requests: {
       'cleo.workspaces': listing([LOCAL]),
       'cleo.tasks': { ...epics, matched: 2, truncated: false },

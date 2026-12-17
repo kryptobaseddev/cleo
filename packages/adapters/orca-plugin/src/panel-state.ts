@@ -234,8 +234,27 @@ export function createPanelState(cell: CellFactory, requests: PanelRequests) {
       return;
     }
     workspaceFailure.set(null);
+    const previousFocus = workspaceList.get()?.focus.workspaceId;
     workspaceList.set(answer);
     const chosen = selection.get();
+    const focusedId = answer.focus.workspaceId;
+    if (focusedId || previousFocus) {
+      const focused = answer.workspaces.find((row) => row.id === focusedId && row.blocked === null);
+      if (!focused) {
+        selection.set(null);
+        clearTasks();
+        notice.set('Orca focus is unavailable locally. Choose a local workspace.');
+        return;
+      }
+      if (
+        chosen?.id !== focused.id ||
+        chosen.path !== focused.path ||
+        chosen.hostId !== focused.hostId
+      ) {
+        await chooseWorkspace(focused.id);
+        return;
+      }
+    }
     if (chosen === null) return;
     const listed = answer.workspaces.find((workspace) => workspace.id === chosen.id);
     const same = listed?.hostId === chosen.hostId && listed.path === chosen.path;

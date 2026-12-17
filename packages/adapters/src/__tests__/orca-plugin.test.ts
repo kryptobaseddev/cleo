@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { binding } from '../../orca-plugin/src/cards.ts';
 import {
   type CleoRunOptions,
   type CleoRunResult,
@@ -432,16 +433,37 @@ describe('plugin manifest', () => {
     ),
   );
 
-  it('asks Orca for workspace:read only and contributes one panel and one command', () => {
+  it('limits capabilities to cockpit reads, notifications, guarded actions and settings', () => {
     expect(manifest.manifestVersion).toBe(2);
     expect(manifest.execution).toBe('trusted-worker');
-    expect(manifest.engines.orca).toBe('>=1.4.255');
-    expect(manifest.capabilities).toEqual([{ kind: 'workspace:read' }]);
-    expect(Object.keys(manifest.contributes).sort()).toEqual(['commands', 'panels']);
+    expect(manifest.engines.orca).toBe('>=1.4.309');
+    expect(manifest.capabilities).toEqual(
+      [
+        'workspace:read',
+        'workspace:write',
+        'notifications:show',
+        'settings:own',
+        'history:read',
+        'agent:read',
+        'agent:launch',
+        'terminal:send',
+      ].map((kind) => ({ kind })),
+    );
     expect(manifest.contributes.panels).toHaveLength(1);
     expect(manifest.contributes.panels[0].ui).toBe('components');
-    expect(manifest.contributes.commands).toEqual([
-      { id: 'cleo.refresh', title: 'CLEO: Refresh Tasks' },
+    expect(
+      manifest.contributes.commands.map((command: Record<string, string>) => command.id),
+    ).toEqual([
+      'cleo.refresh',
+      'cleo.open',
+      'cleo.verify',
+      'cleo.dispatch',
+      'cleo.board',
+      'cleo.addProject',
+    ]);
+    expect(manifest.contributes.mcpServers).toEqual([
+      { name: 'agentmbx', command: 'agentmbx', args: ['mcp'] },
+      { name: 'cleo-nexus', url: 'https://api.cleocode.dev/mcp' },
     ]);
   });
 });
@@ -656,5 +678,27 @@ describe('worker handlers', () => {
       task: { children: 2 },
       nextAction: 'verify',
     });
+  });
+});
+
+describe('Orca task binding', () => {
+  const local: HostWorkspace = {
+    id: 'local',
+    name: 'repo',
+    branch: 'fix/T41',
+    path: '/repo',
+    kind: 'worktree',
+    hostId: 'local',
+  };
+  const row = { path: '/repo', taskId: 'T41', branch: 'fix/T41' };
+  it('requires a unique CLEO record matching both the local path and current branch', async () => {
+    const read = async () => ({ ok: true as const, data: { worktrees: [row] } });
+    expect(await binding(read, local)).toBe('T41');
+    expect(await binding(read, { ...local, branch: 'fix/T42' })).toBeNull();
+    expect(await binding(read, { ...local, path: '/elsewhere' })).toBeNull();
+    expect(await binding(read, { ...local, hostId: 'ssh:other' })).toBeNull();
+    expect(
+      await binding(async () => ({ ok: true, data: { worktrees: [row, row] } }), local),
+    ).toBeNull();
   });
 });

@@ -147,6 +147,31 @@ function panel(answers: Answers, saved: Record<string, unknown> = {}) {
 }
 
 describe('workspace choice', () => {
+  it('follows the exact local focus and drops stale details for remote or missing ids', async () => {
+    let workspaceId = CHOSEN.id;
+    const { state, asked } = panel({
+      workspaces: () => ({
+        ...listing([option(), OTHER, REMOTE]),
+        focus: { workspaceId, name: 'app', matches: 1 },
+      }),
+    });
+    await state.refresh();
+    expect(state.selection.get()).toEqual(CHOSEN);
+    await state.selectTask({ key: 'T100' });
+    workspaceId = OTHER.id;
+    await state.refresh();
+    expect(state.selection.get()?.id).toBe(OTHER.id);
+    expect(state.detail.get()).toBeNull();
+    expect(state.selectedKey.get()).toBeNull();
+    workspaceId = REMOTE.id;
+    await state.refresh();
+    expect(state.selection.get()).toBeNull();
+    workspaceId = 'missing';
+    await state.refresh();
+    expect(state.selection.get()).toBeNull();
+    expect(asked.tasks.map((input) => input.selection.id)).toEqual([CHOSEN.id, OTHER.id]);
+  });
+
   it('reads nothing until a workspace is chosen, then asks with its id, host and path', async () => {
     const { state, asked, persisted } = panel({ tasks: () => page(['T100']) });
     await state.refresh();
@@ -416,6 +441,7 @@ const orca = vi.hoisted(() => {
     workspaces: [] as HostWorkspace[],
     workspaceRead: Promise.resolve(),
   };
+  const subscribe = () => ({ dispose: () => undefined });
   const unused = () => {
     throw new Error('Unexpected Orca API call');
   };
@@ -430,11 +456,11 @@ const orca = vi.hoisted(() => {
     jsxRuntime: { jsx: node, jsxs: node, jsxDEV: node, Fragment: 'Fragment' },
     /** The `orca` object Orca passes to the worker's `activate`. */
     workerApi: {
-      api: { major: 1, minor: 3 },
+      api: { major: 1, minor: 10 },
       grantedCapabilities: ['workspace:read'],
       log: unused,
-      events: { on: unused },
-      hooks: { on: unused },
+      events: { on: subscribe },
+      hooks: { on: subscribe },
       storage: {
         get: unused,
         set: unused,
@@ -445,7 +471,7 @@ const orca = vi.hoisted(() => {
       settings: {
         get: unused,
         set: unused,
-        onDidChange: unused,
+        onDidChange: subscribe,
       },
       secrets: {
         get: unused,
@@ -521,6 +547,8 @@ vi.mock('orca', () => {
     'Select',
     'Spinner',
     'Stack',
+    'Tab',
+    'Tabs',
     'Text',
     'Tree',
   ];
@@ -589,14 +617,26 @@ describe('worker to panel bridge', () => {
     orca.state.workspaceRead = Promise.resolve();
   });
 
-  it('registers the three read handlers and the refresh command', async () => {
+  it('registers the panel handlers and scoped palette commands', async () => {
     await openPlugin();
     expect([...orca.state.handlers.keys()].sort()).toEqual([
+      'cleo.action',
+      'cleo.addProject',
+      'cleo.agents',
+      'cleo.portfolio',
+      'cleo.resume',
       'cleo.task',
       'cleo.tasks',
       'cleo.workspaces',
     ]);
-    expect([...orca.state.commands.keys()]).toEqual(['cleo.refresh']);
+    expect([...orca.state.commands.keys()].sort()).toEqual([
+      'cleo.addProject',
+      'cleo.board',
+      'cleo.dispatch',
+      'cleo.open',
+      'cleo.refresh',
+      'cleo.verify',
+    ]);
   });
 
   it('draws the workspaces the worker reads from Orca when the panel opens', async () => {

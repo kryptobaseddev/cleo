@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "cleo",
   "name": "CLEO",
-  "version": "0.1.0",
-  "description": "Read-only CLEO task and epic view for a workspace on this machine. It runs bounded cleo CLI reads and changes nothing.",
+  "version": "0.2.0",
+  "description": "Follow CLEO tasks across local workspaces, view project counts, and resume Orca agents.",
   "repository": "https://github.com/kryptobaseddev/cleo",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.255"
+    "orca": ">=1.4.309"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -26,12 +26,110 @@
       {
         "id": "cleo.refresh",
         "title": "CLEO: Refresh Tasks"
+      },
+      {
+        "id": "cleo.open",
+        "title": "CLEO: Open My Task"
+      },
+      {
+        "id": "cleo.verify",
+        "title": "CLEO: Verify This Task"
+      },
+      {
+        "id": "cleo.dispatch",
+        "title": "CLEO: Dispatch Ready Task"
+      },
+      {
+        "id": "cleo.board",
+        "title": "CLEO: Show Resume Board"
+      },
+      {
+        "id": "cleo.addProject",
+        "title": "CLEO: Add Project from Portfolio"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "CLEO",
+        "command": "cleo.open"
+      }
+    ],
+    "mcpServers": [
+      {
+        "command": "agentmbx",
+        "args": [
+          "mcp"
+        ],
+        "name": "agentmbx"
+      },
+      {
+        "name": "cleo-nexus",
+        "url": "https://api.cleocode.dev/mcp"
+      }
+    ],
+    "settings": [
+      {
+        "key": "cleoPath",
+        "type": "string",
+        "title": "CLEO executable",
+        "default": ""
+      },
+      {
+        "key": "syncCards",
+        "type": "boolean",
+        "title": "Sync CLEO titles and states to Orca worktree cards on agent events",
+        "default": false
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "cleo.open",
+        "key": "Mod+Shift+K"
       }
     ]
   },
   "capabilities": [
     {
       "kind": "workspace:read"
+    }, { "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
     }
   ]
 }

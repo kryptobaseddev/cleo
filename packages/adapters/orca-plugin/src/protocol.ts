@@ -38,6 +38,7 @@ export type WorkspaceOption = WorkspaceSelection & {
 
 /** How Orca's focused workspace relates to the listed workspaces. A hint only. */
 export type FocusHint = {
+  workspaceId?: string;
   /** Display name of the focused workspace, or `null` when none is focused. */
   name: string | null;
   /** Listed workspaces matching it; above 1 the focus is ambiguous. */
@@ -158,8 +159,54 @@ export type TaskDetail = {
   nextAction: string | null;
 };
 
+/** Null counts distinguish unavailable data from a known empty queue. */
+export type ProjectSummary = {
+  name: string;
+  path: string;
+  ready: number | null;
+  blocked: number | null;
+  active: number | null;
+  needsYou: number | null;
+  inOrca: boolean;
+};
+
+/** All registered projects, including missing and other-device entries. */
+export type Portfolio = { projects: ProjectSummary[]; error?: string };
+
+/** Only display fields and identifiers needed for a deliberate resume leave the worker. */
+export type AgentList = {
+  agents: { title: string | null; agent: string | null; state: string }[];
+  sessions: {
+    title: string;
+    sessionId: string;
+    agent: string;
+    running: boolean;
+    resumable: boolean;
+  }[];
+  truncated: boolean;
+  error?: string;
+};
+
 declare module 'orca' {
   interface PluginRequests {
+    'cleo.addProject': { input: { path: string }; output: { message: string } };
+    'cleo.portfolio': { output: Portfolio };
+    'cleo.agents': {
+      input: { selection: WorkspaceSelection };
+      output: AgentList;
+    };
+    'cleo.resume': {
+      input: { selection: WorkspaceSelection; sessionId: string; agent: string };
+      output: { message: string };
+    };
+    'cleo.action': {
+      input: {
+        selection: WorkspaceSelection;
+        taskId: string;
+        action: 'verify' | 'dispatch' | 'adopt' | 'sync';
+      };
+      output: { message: string };
+    };
     /** Orca's workspaces as picker rows; remote ones are listed but blocked. */
     'cleo.workspaces': { output: WorkspaceList | CleoFailure };
     /** One bounded `cleo list` page for the chosen local workspace. */
@@ -169,6 +216,11 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     /** Posted by the `cleo.refresh` palette command: open panels reload. */
-    'cleo.refresh': { requestedAt: number };
+    'cleo.refresh': {
+      requestedAt: number;
+      portfolio?: boolean;
+      workspaceId?: string;
+      taskId?: string;
+    };
   }
 }

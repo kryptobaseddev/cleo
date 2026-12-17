@@ -1,11 +1,9 @@
 /**
  * Workspace selection policy of the CLEO Orca plugin (T14462).
  *
- * Orca lists workspaces on every host it reaches, and its focused-workspace
- * context carries a name and branch but no id or path. A local `cleo`
- * subprocess must therefore never run on a path just because Orca listed it:
- * the person picks one workspace explicitly, and every read re-checks that the
- * id still names the same host and path and that the host is this machine.
+ * Match the focused workspace by id when supplied. Older hosts only supply a
+ * name and branch, which are hints for the picker. Every local read checks
+ * the selected id, host and path against the latest workspace list.
  */
 
 import { isAbsolute } from 'node:path';
@@ -22,8 +20,8 @@ export type HostWorkspace = {
   hostId: string | null;
 };
 
-/** Orca's `workspace.readContext` answer: the focused workspace, without id or path. */
-export type FocusContext = { displayName: string; branch: string } | null;
+/** Orca's `workspace.readContext` answer: the focused workspace, with an optional id on host API 1.10. */
+export type FocusContext = { workspaceId?: string; displayName: string; branch: string } | null;
 
 /**
  * Whether Orca's host id names the machine the plugin worker runs on. Orca
@@ -36,8 +34,9 @@ export function isLocalHost(hostId: string | null): boolean {
   return hostId === null || hostId === 'local';
 }
 
-/** Whether a listed workspace is the focused one, as far as name and branch can tell. */
+/** Whether a listed workspace is the focused one, preferring identity over display text. */
 function matchesFocus(workspace: HostWorkspace, focus: FocusContext): boolean {
+  if (focus?.workspaceId) return workspace.id === focus.workspaceId;
   if (focus === null || workspace.name !== focus.displayName) return false;
   return workspace.branch === null || workspace.branch === focus.branch;
 }
@@ -88,7 +87,11 @@ export function buildWorkspaceOptions(
   }
   return {
     workspaces: options,
-    focus: { name: focus?.displayName ?? null, matches: focusMatches.length },
+    focus: {
+      name: focus?.displayName ?? null,
+      matches: focusMatches.length,
+      ...(focus?.workspaceId ? { workspaceId: focus.workspaceId } : {}),
+    },
   };
 }
 

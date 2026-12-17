@@ -1,90 +1,46 @@
 # CLEO plugin for Orca
 
-A read-only CLEO view inside [Orca](https://github.com/stablyai/orca): a right-sidebar panel
-(**CLEO Tasks**) that shows the epics and tasks of one workspace, with each task's acceptance
-criteria, evidence gates and worker claim, and one palette command (**CLEO: Refresh Tasks**).
+Open **CLEO Tasks** in Orca 1.4.309 or later. The panel follows an exact local
+workspace ID. When Orca cannot establish focus, use the workspace selector.
+Remote workspaces and duplicate identifiers are blocked.
 
-This is the first slice of the CLEO and Orca integration (task T14462, spec
-`cleo-orca-integration`, owner decision D11242). It only reads. It does not launch, stop or
-approve anything, switch accounts, register hooks, clean up worktrees or schedule work.
+## Views
 
-## What it runs
+- **Portfolio** joins the CLEO registry to Orca projects by local path. Counts
+  populate in the background. A dash means data is unavailable. Add to Orca
+  imports a registered local project after checking its path again.
+- **Epics** shows a paginated task tree. Select a task to inspect acceptance
+  criteria, verification gates and worker claims in **Task**.
+- **Agents** shows current agents and local history. Resume checks the session,
+  workspace and branch again before asking Orca to reopen a stopped session.
 
-| Piece | File | What it does |
-|---|---|---|
-| Manifest | `orca-plugin.json` | Manifest format 2, plugin id `cleo`, Orca `>=1.4.255` |
-| Panel | `src/panel.tsx`, `src/panel-state.ts` | Components panel: workspace picker, epic and task tree, task detail. `panel.tsx` draws; `panel-state.ts` decides what is read and which answer may be drawn |
-| Worker | `src/worker.ts`, `src/handlers.ts` | Node worker: answers the panel with bounded `cleo` reads. `worker.ts` binds the handlers to Orca |
-| Command | `cleo.refresh` | Tells the open panel to reload |
+The status bar counts dependency-ready tasks and blocked tasks. Its attention
+count covers agents waiting or blocked in the focused workspace. It excludes
+Nexus approvals and evidence reviews. Agent notifications describe terminal
+activity only. CLEO owns verification and completion.
 
-The panel never talks to CLEO. It asks the worker, and the worker starts one `cleo` process per
-read, without a shell, from a fixed set of commands:
+## Actions and access
 
-| Read | Command |
-|---|---|
-| Epics of the workspace | `cleo list --type epic [--status <status>] --limit 50 --offset <n>` |
-| Children of a task | `cleo list --parent <id> --limit 50 --offset <n>` |
-| One task | `cleo show <id> --full` |
+**Verify**, **Dispatch if ready** and **Adopt worktree** request a new CLEO
+terminal. Close the previous dispatch terminal before starting another action.
+An opened terminal confirms only the launch request. Check its output for the
+result. The plugin never types into a running terminal. Dispatch requires an
+Orca terminal context. Adoption is limited to a matching task branch.
 
-Every read is bounded: 20 seconds, 4 MiB of output, 50 rows a page, and it stops when the panel
-cancels or closes. Stdout must be exactly one LAFS envelope; the envelope, not the exit code,
-decides success. Task ids are checked before they reach the command line. The worker never opens
-`.cleo/*.db`.
+**Sync card** updates the bound local Orca worktree's comment and status and
+sets a PR when CLEO has one unambiguous implemented PR. Enabling **syncCards**
+also applies these updates on agent transitions. This replaces existing
+comments and statuses. Automatic sync defaults to off.
 
-Each read runs in the chosen workspace's folder with the worker's environment minus every `CLEO_*`
-variable except `CLEO_HOME` (where this machine keeps CLEO's global data). `CLEO_ROOT`,
-`CLEO_PROJECT_ROOT` and `CLEO_DIR` would otherwise replace the folder as the project `cleo` reads,
-and show another project under the chosen workspace's name; `CLEO_SESSION_ID`, `CLEO_AGENT_ID` and
-`CLEO_AGENT_ROLE` would make the view act as an agent.
+The worker reads CLEO JSON via an executable on PATH or an absolute **cleoPath**.
+Terminal actions require a shell-safe path. Two CLI reads may run concurrently.
+Refresh clears cached results. No database is opened by the plugin.
 
-## Choosing a workspace
-
-Orca lists workspaces on every host it reaches, and its "focused workspace" has a name and a
-branch but no id or path. So the plugin never guesses:
-
-- Nothing is read until you pick a workspace in the panel.
-- The choice is stored as Orca's workspace id plus the host and path it named. Before every read
-  the worker asks Orca for the list again and refuses the read when the id is gone, names two
-  workspaces, or now points at another host or path. The path always comes from Orca's list,
-  never from the panel.
-- Only a workspace on this machine can be chosen (Orca host `local`, or a folder with no host).
-  Remote workspaces (SSH targets, paired servers) are listed, greyed out, and never used as a
-  local path.
-- Workspaces that share a name are shown with their paths.
-- The focused workspace is only labelled `(focused)` when exactly one listed workspace matches
-  it. When several match, the panel says so and chooses none.
-
-## What it stores
-
-Three values, in Orca's per-plugin panel state: the chosen workspace (id, host, path), the epic
-status filter and which task is open. Tasks, acceptance and evidence are held in memory for the
-open panel only and are read again from CLEO on refresh. There is no second task store.
-
-## States you can see
-
-| State | What the panel shows |
-|---|---|
-| Loading | A spinner, with **Cancel** enabled |
-| No workspaces / no matching epics | An empty state saying what to do |
-| Remote or ambiguous workspace | A notice; nothing is chosen for you |
-| `cleo` not found, not a CLEO project, timeout, unexpected output, CLEO error | A red notice with the reason |
-| Failure after data was loaded | The notice, plus the earlier data marked "Showing what was loaded before" |
-| More rows than one page | "Showing N of M epics" with **Load more**, until the last page; a truncated child list says how many are hidden |
-| Truncated workspace list | A warning that Orca listed only part of its workspaces |
-
-**Refresh** reloads the workspace list, the tree and the open task. **Cancel** stops the reads in
-flight; an answer that arrives after a cancel is dropped. So is an answer for a workspace, filter
-or task you have since moved away from: the detail pane only ever shows the task selected last.
-
-## Access it asks for
-
-| Access | Why |
-|---|---|
-| Execution profile `trusted-worker` | The worker is a Node process that starts `cleo`. Orca describes this as running its own code on the Orca host with your user account's access. It is not a sandbox: trust it as you trust the `cleo` CLI and this repository. |
-| Capability `workspace:read` | `workspace.list` (ids, hosts, paths) and `workspace.readContext` (the focused workspace's name and branch) |
-
-It asks for nothing else: no storage, settings, secrets, terminal, agent or notification access,
-no events and no hooks.
+The plugin contributes AgentMBX and Nexus MCP servers. A launch hook can supply
+a cached task ID and mailbox name for a bound worktree. It preserves existing
+identities and never supplies a CLEO session. History, terminal, launch,
+notification, agent, workspace and settings capabilities require Orca approval.
+The worker runs with the local account's privileges.
 
 ## Loading it (owner decision)
 
@@ -114,41 +70,24 @@ It lives in `packages/adapters` because it is host integration for one agent env
 is not part of the `@cleocode/adapters` npm package. Loading it today means loading this folder
 from a checkout. Publishing it to an Orca catalog is a separate owner decision.
 
-## Working on it
+## Developer checks
+
+Type-check the plugin against the committed Orca 1.4.309 snapshot. Run the
+two adapter Vitest files individually, then validate the manifest and render
+the panel scenarios with Orca. Use a disposable plugin copy for the Orca test
+entry so the host-only test runtime stays outside Vitest discovery.
 
 ```sh
-pnpm exec tsc -b packages/adapters/orca-plugin             # type-checks every file; also part of the root `tsc -b`
-pnpm biome check packages/adapters/orca-plugin/src         # lint and format, as CI runs it
-pnpm exec vitest run packages/adapters/src/__tests__/orca-plugin.test.ts packages/adapters/src/__tests__/orca-plugin-panel.test.ts
-orca plugin validate packages/adapters/orca-plugin --json
-orca plugin check packages/adapters/orca-plugin --json     # renders every scenario in src/panel.check.ts
+p=packages/adapters/orca-plugin
+cleo run --wait --class build -- pnpm exec tsc -p "$p"
+for name in orca-plugin orca-plugin-panel; do
+  cleo run --wait --class test -- pnpm --filter @cleocode/adapters exec vitest run "src/__tests__/$name.test.ts"
+done
+orca plugin validate "$p"
+cleo run --wait --class test -- orca plugin check "$p"
+node "$p/src/portfolio.check.ts"
+scratch=$(mktemp -d)
+cp -R "$p" "$scratch/cleo"
+echo "import './src/agents.check.ts';" > "$scratch/cleo/entry.test.ts"
+cleo run --wait --class test -- orca plugin test "$scratch/cleo"
 ```
-
-CI has no Orca, so the plugin is built to be checked without it:
-
-- **Types.** `tsconfig.json` type-checks against `packages/adapters/orca-types/`, a committed
-  snapshot of the typings Orca 1.4.255 generates (the `engines.orca` floor), not against the local
-  `.orca/types`. CI's Type Check runs it through the root `tsc -b`. When the floor rises, refresh
-  the snapshot as that folder's README describes.
-- **Lint.** `biome.json` includes `packages/adapters/orca-plugin/src`, `.ts` and `.tsx`.
-- **Tests.** Two vitest files in `packages/adapters/src/__tests__/`, which CI runs. The plugin
-  folder holds no `*.test.*` file, because Orca's own test kit ships only inside the Orca app.
-  - `orca-plugin.test.ts`: the CLI runner against real subprocesses (Node stands in for `cleo`),
-    the workspace policy, the envelope mapping and the worker handlers.
-  - `orca-plugin-panel.test.ts`: the panel state, with the order of answers under test control,
-    and the real `worker.ts` and `panel.tsx` joined by a stand-in for Orca. The refresh command
-    posts, the open panel reloads and draws the update, and a closed panel hears nothing and
-    drops a read still in flight.
-- **Rendering.** `orca plugin check` draws each scenario with Orca's real runtime and reports
-  what Orca would refuse or drop. It runs this folder's code on your machine, outside Orca's
-  sandbox, without loading it into Orca. It is a local check: in CI the panel is drawn only
-  against the bridge test's stand-in components.
-
-## Known limits
-
-- The worker finds `cleo` on the `PATH` of Orca's plugin worker process. If Orca was started
-  without your shell's `PATH`, the panel reports "CLEO CLI not found". There is no setting for
-  the executable path yet.
-- On Windows an npm-installed `cleo` is a `.cmd` shim, which cannot be started without a shell;
-  the panel reports "CLEO CLI not found" there.
-- Remote workspaces are not read. That needs CLEO to run on the remote host.
