@@ -49,7 +49,20 @@ The worker reads CLEO JSON via an executable on PATH or an absolute **cleoPath**
 Terminal actions require a shell-safe path. Two CLI reads may run concurrently.
 Refresh clears cached results. No database is opened by the plugin.
 
-The plugin contributes AgentMBX and Nexus MCP servers. A launch hook can supply
+The plugin contributes only the local AgentMBX MCP server. The Nexus code map
+uses the local CLI and works without remote sign-in.
+
+### Optional remote Nexus
+
+The remote MCP server is off by default. Orca 1.4.309 registers every server
+in an enabled plugin's manifest. The separate `packages/adapters/orca-nexus`
+plugin lets you opt in after signing in to CLEO Nexus in Orca. Install that
+folder separately and use the CLEO Nexus MCP switch in Orca's plugin settings
+to enable or disable it independently. Leave it disabled if sign-in fails.
+
+### Agent launch
+
+A launch hook can supply
 a cached task ID and mailbox name for a bound worktree. It preserves existing
 identities and never supplies a CLEO session. History, terminal, launch,
 notification, agent, workspace and settings capabilities require Orca approval.

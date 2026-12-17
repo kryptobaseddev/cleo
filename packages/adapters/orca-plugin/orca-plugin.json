@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "cleo",
   "name": "CLEO",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Explore CLEO projects, work, agents, BRAIN, Docs and the Nexus code map on demand.",
   "repository": "https://github.com/kryptobaseddev/cleo",
   "license": "MIT",
@@ -84,10 +84,6 @@
           "mcp"
         ],
         "name": "agentmbx"
-      },
-      {
-        "name": "cleo-nexus",
-        "url": "https://api.cleocode.dev/mcp"
       }
     ],
     "settings": [

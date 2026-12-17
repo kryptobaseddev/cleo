@@ -465,8 +465,18 @@ describe('plugin manifest', () => {
       'cleo.start',
       'cleo.complete',
     ]);
+  });
+
+  it('keeps remote Nexus out of the default plugin and available only as a separate opt-in', () => {
     expect(manifest.contributes.mcpServers).toEqual([
       { name: 'agentmbx', command: 'agentmbx', args: ['mcp'] },
+    ]);
+    const optional = JSON.parse(
+      readFileSync(new URL('../../orca-nexus/orca-plugin.json', import.meta.url), 'utf8'),
+    );
+    expect(optional.id).not.toBe(manifest.id);
+    expect(optional.execution).toBe('declarative');
+    expect(optional.contributes.mcpServers).toEqual([
       { name: 'cleo-nexus', url: 'https://api.cleocode.dev/mcp' },
     ]);
   });
