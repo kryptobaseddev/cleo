@@ -85,6 +85,52 @@ vi.mock('../exodus/task-id-remap.js', async (importOriginal) => {
   };
 });
 
+/**
+ * Forces a bare-strands run to refuse after its copy (T13384, T15013): the
+ * post-copy reference check reports a dangling reference, and `claimSession`
+ * (when set) has T1 claim a session the run copied, so its revert cannot run.
+ */
+const { refuseStrandsCopy } = vi.hoisted(() => ({ refuseStrandsCopy: { on: false } }));
+vi.mock('../exodus/bare-family.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../exodus/bare-family.js')>();
+  return {
+    ...actual,
+    danglingStrandReferences: (
+      ...args: Parameters<typeof actual.danglingStrandReferences>
+    ): ReturnType<typeof actual.danglingStrandReferences> => {
+      const found = actual.danglingStrandReferences(...args);
+      if (!refuseStrandsCopy.on) return found;
+      refuseStrandsCopy.on = false;
+      if (claimSession.id !== null) {
+        const live = new DatabaseSync(args[0]);
+        live
+          .prepare("UPDATE tasks_tasks SET claimed_by_session = ? WHERE id = 'T1'")
+          .run(claimSession.id);
+        live.close();
+        claimSession.id = null;
+      }
+      return [...found, 'tasks_task_dependencies.depends_on -> T-forced'];
+    },
+  };
+});
+
+// T15013: the runtime still binds the bare `pipeline_manifest`; this re-points
+// it at its consolidated twin, as a later release may, so the run judges it.
+const { repointManifest } = vi.hoisted(() => ({ repointManifest: { on: false } }));
+vi.mock('../exodus/runtime-targets.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../exodus/runtime-targets.js')>();
+  return {
+    ...actual,
+    buildRuntimeTargetResolver: async (): ReturnType<typeof actual.buildRuntimeTargetResolver> => {
+      const resolve = await actual.buildRuntimeTargetResolver();
+      return (sourceName, legacyTable) =>
+        repointManifest.on && legacyTable === 'pipeline_manifest'
+          ? { kind: 'mapped', targetName: 'docs_pipeline_manifest' }
+          : resolve(sourceName, legacyTable);
+    },
+  };
+});
+
 vi.mock('../../logger.js', () => ({
   getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
@@ -1347,6 +1393,9 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
   });
 
   afterEach(async () => {
+    refuseStrandsCopy.on = false;
+    repointManifest.on = false;
+    claimSession.id = null;
     const { closeDb } = await import('../sqlite.js');
     closeDb();
     if (savedHome === undefined) delete process.env.CLEO_HOME;
@@ -1355,6 +1404,15 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     else process.env.CLEO_DIR = savedDir;
     rmSync(root, { recursive: true, force: true });
   });
+
+  /** The owner settles the bare T001 conflict by removing its bare rows (T15013). */
+  function settleConflict(): void {
+    const live = new DatabaseSync(liveDb);
+    live.exec(
+      "DELETE FROM tasks WHERE id = 'T001'; DELETE FROM task_labels WHERE task_id = 'T001'",
+    );
+    live.close();
+  }
 
   /** The T13225 sync check on the live store. */
   async function strands(): Promise<unknown[]> {
@@ -1376,9 +1434,16 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     });
     expect(plan.outcome).toBe('planned');
     expect(plan.mode).toBe('bare-strands');
-    expect(plan.remaps.map((r) => r.legacyId)).toEqual(['T001']);
+    // The bare T001 is a different task than the live T001: a conflict, never renumbered (T15013).
+    expect(plan.remaps).toEqual([]);
     expect(plan.conflicts).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({ sourceTable: 'tasks', reason: 'id-conflict', ids: ['T001'] }),
+        expect.objectContaining({
+          sourceTable: 'task_labels',
+          reason: 'id-conflict',
+          keys: ['["T001","epic-label"]'],
+        }),
         expect.objectContaining({
           sourceTable: 'task_dependencies',
           reason: 'deleted-live',
@@ -1397,7 +1462,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(readdirSync(cleoDir).some((n) => n.startsWith('exodus-reconcile-'))).toBe(false);
   });
 
-  it('an apply copies missing rows, renumbers the shadowed task, never overwrites, skips the rest, and clears the sync refusal', async () => {
+  it('an apply copies missing rows, lists the conflicting task, never overwrites, skips the rest, and keeps the refusal for the conflict', async () => {
     expect((await strands()).length).toBeGreaterThan(0);
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
@@ -1412,15 +1477,9 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
         "SELECT COUNT(*) FROM tasks_task_dependencies WHERE task_id='T5' AND depends_on='T1'",
       ),
     ).toBe(1);
-    // The shadowed T001 is recovered under a new id, its label re-pointed; the live T001 keeps its own.
-    const [remap] = result.remaps;
-    expect(remap?.legacyId).toBe('T001');
-    expect(scalar(liveDb, `SELECT title FROM tasks_tasks WHERE id='${remap?.newId}'`)).toBe(
-      'legacy epic',
-    );
-    expect(
-      scalar(liveDb, `SELECT label FROM tasks_task_labels WHERE task_id='${remap?.newId}'`),
-    ).toBe('epic-label');
+    // The conflicting T001 is listed, never renumbered (T15013); the live T001 keeps its own rows.
+    expect(result.remaps).toEqual([]);
+    expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_tasks WHERE title='legacy epic'")).toBe(0);
     expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T001'")).toBe(0);
     expect(scalar(liveDb, "SELECT title FROM tasks_tasks WHERE id='T001'")).toBe('new saga');
     // Skipped rows never land, and the receipt names them.
@@ -1428,18 +1487,27 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
       scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_dependencies WHERE depends_on='T7'"),
     ).toBe(0);
     expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T99'")).toBe(0);
-    expect(result.conflicts.map((c) => c.reason).sort()).toEqual(['deleted-live', 'parent-absent']);
-    // A pre-copy snapshot and a receipt accounting for every bare table.
+    // T1's bare label is state of an older copy of the live T1: live wins (T15013).
+    expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T1'")).toBe(0);
+    expect(result.conflicts.map((c) => `${c.sourceTable}:${c.reason}`).sort()).toEqual([
+      'task_dependencies:deleted-live',
+      'task_labels:id-conflict',
+      'task_labels:older-copy-skipped',
+      'task_labels:parent-absent',
+      'tasks:id-conflict',
+    ]);
+    // A pre-copy snapshot, and a receipt accounting for every bare table but
+    // those holding the unresolved conflict (T15013).
     expect(result.snapshotPath && existsSync(result.snapshotPath)).toBe(true);
-    expect(result.accounted?.map((a) => a.table).sort()).toEqual([
-      'task_dependencies',
+    expect(result.accounted?.map((a) => a.table).sort()).toEqual(['task_dependencies']);
+    expect(result.receiptPath && existsSync(result.receiptPath)).toBe(true);
+    // The bare family is untouched; the sync refusal stands while the conflict
+    // is unresolved, and a second run copies nothing.
+    expect(scalar(liveDb, 'SELECT COUNT(*) FROM task_labels')).toBe(4);
+    expect((await strands()).map((s) => (s as { bareTable: string }).bareTable).sort()).toEqual([
       'task_labels',
       'tasks',
     ]);
-    expect(result.receiptPath && existsSync(result.receiptPath)).toBe(true);
-    // The bare family is untouched, the sync refusal clears, and a second run copies nothing.
-    expect(scalar(liveDb, 'SELECT COUNT(*) FROM task_labels')).toBe(4);
-    expect(await strands()).toEqual([]);
     const again = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(again.rowsCopied).toBe(0);
     expect(again.outcome).not.toBe('refused');
@@ -1459,7 +1527,248 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(await strands()).toEqual([]);
   });
 
+  it('a bare task with the live title of its id is an older copy: live wins, never a new id (T15013)', async () => {
+    // 2026-12-17: 117 bare tasks with the same id and title as their live
+    // task, but a later bulk re-stamped created_at, were recovered under new ids.
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T8', 'SG-DOCS-VAULT-SSOT', 'pending', 'medium', 'saga', '2026-05-25T18:06:17.223Z');
+      INSERT INTO tasks VALUES
+        ('T8', 'SG-DOCS-VAULT-SSOT', 'pending', 'medium', NULL, NULL, '2026-06-05 00:51:58');
+      INSERT INTO task_labels VALUES ('T8', 'only-in-bare');
+      INSERT INTO tasks_commits (sha, short_sha, authored_at, committed_at, message, subject)
+        VALUES ('abc1234', 'abc1234', '2026-06-05T00:00:00Z', '2026-06-05T00:00:00Z', 'm', 'm');
+      DROP TABLE IF EXISTS task_commits;
+      CREATE TABLE task_commits (task_id TEXT, commit_sha TEXT NOT NULL, link_kind TEXT NOT NULL,
+        link_source TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, commit_sha, link_kind));
+      INSERT INTO task_commits VALUES
+        ('T8', 'abc1234', 'implements', 'commit-trailer', '2026-06-05T00:00:00Z');
+    `);
+    live.close();
+    // Only the different task (T001) is shadowed; the older copy is not.
+    expect(await strands()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ bareTable: 'tasks', shadowed: 1 })]),
+    );
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome, result.reason).toBe('reconciled');
+    expect(result.remaps).toEqual([]);
+    expect(
+      result.conflicts.filter((c) => c.reason === 'id-conflict').flatMap((c) => c.ids ?? []),
+    ).not.toContain('T8');
+    // One task, the live one. Its history absent from live is copied; its
+    // state absent from live (removed live) is never copied back.
+    expect(
+      scalar(liveDb, "SELECT COUNT(*) FROM tasks_tasks WHERE title='SG-DOCS-VAULT-SSOT'"),
+    ).toBe(1);
+    expect(scalar(liveDb, "SELECT created_at FROM tasks_tasks WHERE id='T8'")).toBe(
+      '2026-05-25T18:06:17.223Z',
+    );
+    expect(scalar(liveDb, "SELECT commit_sha FROM tasks_task_commits WHERE task_id='T8'")).toBe(
+      'abc1234',
+    );
+    expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T8'")).toBe(0);
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTable: 'task_labels',
+          reason: 'older-copy-skipped',
+          keys: expect.arrayContaining(['["T8","only-in-bare"]']),
+        }),
+      ]),
+    );
+  });
+
+  it('a reused id with the same generic title but an older legacy creation time is a conflict (T15013)', async () => {
+    // The live T9 was created after the bare T9: an id reused for a new task
+    // that happens to share a generic title, never a copy of it.
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T9', 'Setup', 'pending', 'medium', 'task', '2026-10-02T00:00:00Z');
+      INSERT INTO tasks VALUES
+        ('T9', 'Setup', 'done', 'medium', 'task', NULL, '2026-01-09T00:00:00Z');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome, result.reason).toBe('reconciled');
+    expect(result.remaps).toEqual([]);
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTable: 'tasks',
+          reason: 'id-conflict',
+          ids: ['T001', 'T9'],
+        }),
+      ]),
+    );
+    expect(scalar(liveDb, "SELECT status FROM tasks_tasks WHERE id='T9'")).toBe('pending');
+  });
+
+  it('live wins for every bare row a live task owns, by task_id or by a foreign-key chain; its history copies (T15013)', async () => {
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T20', 'live only', 'pending', 'medium', 'task', '2026-03-01T00:00:00Z');
+      INSERT INTO task_labels VALUES ('T20', 'stale');
+      DROP TABLE IF EXISTS lifecycle_stages;
+      DROP TABLE IF EXISTS lifecycle_pipelines;
+      DROP TABLE IF EXISTS evidence_ac_bindings;
+      DROP TABLE IF EXISTS task_acceptance_criteria;
+      DROP TABLE IF EXISTS pr_tasks;
+      CREATE TABLE lifecycle_pipelines (id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id), status TEXT NOT NULL);
+      CREATE TABLE lifecycle_stages (id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL REFERENCES lifecycle_pipelines(id), stage_name TEXT NOT NULL,
+        status TEXT NOT NULL, sequence INTEGER NOT NULL);
+      CREATE TABLE task_acceptance_criteria (id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id), ordinal INTEGER NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE evidence_ac_bindings (id TEXT PRIMARY KEY, evidence_atom_id TEXT NOT NULL,
+        ac_id TEXT NOT NULL REFERENCES task_acceptance_criteria(id), binding_type TEXT NOT NULL);
+      CREATE TABLE pr_tasks (pr_id INTEGER NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
+        link_source TEXT NOT NULL, link_kind TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (pr_id, task_id));
+      INSERT INTO lifecycle_pipelines VALUES ('P1', 'T1', 'active');
+      INSERT INTO lifecycle_stages VALUES ('S1', 'P1', 'research', 'done', 1);
+      INSERT INTO task_acceptance_criteria VALUES ('AC-T1-1', 'T1', 1, 'works');
+      INSERT INTO evidence_ac_bindings VALUES ('B1', 'atom-1', 'AC-T1-1', 'satisfies');
+      INSERT INTO pr_tasks VALUES (3210, 'T1', 'pr-body', 'closes', '2026-12-17T00:00:00Z');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const plan = await reconcileSupersededStores(join(root, 'project'), {
+      bareStrands: true,
+      dryRun: true,
+    });
+    const skippedAs = (reason: string): string[] =>
+      plan.conflicts
+        .filter((c) => c.reason === reason)
+        .map((c) => c.sourceTable)
+        .sort();
+    // The pipeline's stage and the criterion's binding follow their owned
+    // parent, and T20 owns its label with no bare tasks row (T15013).
+    expect(skippedAs('older-copy-skipped')).toEqual([
+      'evidence_ac_bindings',
+      'lifecycle_pipelines',
+      'lifecycle_stages',
+      'task_acceptance_criteria',
+      'task_labels',
+    ]);
+    expect(
+      plan.conflicts.find(
+        (c) => c.sourceTable === 'task_labels' && c.reason === 'older-copy-skipped',
+      )?.keys,
+    ).toEqual(expect.arrayContaining(['["T1","kept"]', '["T20","stale"]']));
+    // PR provenance is history: never skipped.
+    expect(plan.conflicts.map((c) => c.sourceTable)).not.toContain('pr_tasks');
+    expect(plan.reason).toContain('tasks_pr_tasks');
+  });
+
+  it('a deleted manifest row of a live task, and a bare stage or binding whose parent only live holds, never come back (T15013)', async () => {
+    settleConflict();
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO tasks_lifecycle_pipelines (id, task_id, status) VALUES ('P9', 'T1', 'active');
+      INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text) VALUES ('AC9', 'T1', 1, 'works');
+      CREATE TABLE pipeline_manifest (
+        \`id\` text PRIMARY KEY, \`session_id\` text, \`task_id\` text, \`epic_id\` text,
+        \`type\` text NOT NULL, \`content\` text NOT NULL, \`content_hash\` text,
+        \`status\` text DEFAULT 'active' NOT NULL, \`distilled\` integer DEFAULT false NOT NULL,
+        \`brain_obs_id\` text, \`source_file\` text, \`metadata_json\` text,
+        \`created_at\` text NOT NULL, \`archived_at\` text,
+        CONSTRAINT \`fk_pipeline_manifest_task_id\` FOREIGN KEY (\`task_id\`) REFERENCES \`tasks\`(\`id\`) ON DELETE SET NULL,
+        CONSTRAINT \`fk_pipeline_manifest_session_id\` FOREIGN KEY (\`session_id\`) REFERENCES \`sessions\`(\`id\`) ON DELETE SET NULL,
+        CONSTRAINT \`fk_pipeline_manifest_epic_id\` FOREIGN KEY (\`epic_id\`) REFERENCES \`tasks\`(\`id\`) ON DELETE SET NULL
+      );
+      CREATE INDEX \`idx_pipeline_manifest_task_id\` ON \`pipeline_manifest\` (\`task_id\`);
+      CREATE INDEX \`idx_pipeline_manifest_session_id\` ON \`pipeline_manifest\` (\`session_id\`);
+      CREATE INDEX \`idx_pipeline_manifest_distilled\` ON \`pipeline_manifest\` (\`distilled\`);
+      CREATE INDEX \`idx_pipeline_manifest_status\` ON \`pipeline_manifest\` (\`status\`);
+      CREATE INDEX \`idx_pipeline_manifest_content_hash\` ON \`pipeline_manifest\` (\`content_hash\`);
+      -- M1 of the live T1, deleted live: its only copy is the bare row.
+      INSERT INTO pipeline_manifest (id, task_id, type, content, created_at)
+        VALUES ('M1', 'T1', 'research', 'deleted live', '2026-02-02T00:00:00Z');
+      -- A binding of a criterion only live holds (the lineage declares its key).
+      DROP TABLE IF EXISTS evidence_ac_bindings;
+      CREATE TABLE evidence_ac_bindings (id TEXT PRIMARY KEY, evidence_atom_id TEXT NOT NULL,
+        ac_id TEXT NOT NULL REFERENCES task_acceptance_criteria(id), binding_type TEXT NOT NULL);
+    `);
+    // The bare family as the lineage built it: the twin's DDL under its bare name.
+    const bareNames: Array<[string, string]> = [
+      ['tasks_lifecycle_pipelines', 'lifecycle_pipelines'],
+      ['tasks_lifecycle_stages', 'lifecycle_stages'],
+      ['tasks_task_acceptance_criteria', 'task_acceptance_criteria'],
+      ['tasks_tasks', 'tasks'],
+    ];
+    for (const [twin, bare] of bareNames.slice(0, 3)) {
+      const { sql } = live
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(twin) as { sql: string };
+      live.exec(`DROP TABLE IF EXISTS ${bare}`);
+      live.exec(bareNames.reduce((s, [from, to]) => s.replaceAll(`\`${from}\``, `\`${to}\``), sql));
+    }
+    live.exec(`
+      INSERT INTO lifecycle_stages (id, pipeline_id, stage_name, status, sequence)
+        VALUES ('S9', 'P9', 'research', 'completed', 1);
+      INSERT INTO evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type)
+        VALUES ('B9', 'atom-9', 'AC9', 'satisfies');
+    `);
+    expect(
+      (
+        live
+          .prepare("SELECT count(*) AS n FROM pragma_foreign_key_list('lifecycle_stages')")
+          .get() as { n: number }
+      ).n,
+    ).toBeGreaterThan(0);
+    live.close();
+    repointManifest.on = true;
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome).toBe('reconciled');
+    expect(
+      result.conflicts
+        .filter((c) => c.reason === 'older-copy-skipped')
+        .map((c) => c.sourceTable)
+        .sort(),
+    ).toEqual(['evidence_ac_bindings', 'lifecycle_stages', 'pipeline_manifest', 'task_labels']);
+    const after = new DatabaseSync(liveDb, { readOnly: true });
+    try {
+      const count = (sql: string): number => Number((after.prepare(sql).get() as { n: number }).n);
+      expect(count("SELECT count(*) AS n FROM docs_pipeline_manifest WHERE id = 'M1'")).toBe(0);
+      expect(count("SELECT count(*) AS n FROM tasks_lifecycle_stages WHERE id = 'S9'")).toBe(0);
+      expect(count("SELECT count(*) AS n FROM tasks_evidence_ac_bindings WHERE id = 'B9'")).toBe(0);
+    } finally {
+      after.close();
+    }
+  });
+
+  it('the same title with a creation time that does not parse stays undecided, never an older copy (T15013)', async () => {
+    const live = new DatabaseSync(liveDb);
+    live.exec(`
+      INSERT INTO tasks_tasks (id, title, status, priority, type, created_at) VALUES
+        ('T10', 'Setup', 'pending', 'medium', 'task', '2026-10-02T00:00:00Z');
+      INSERT INTO tasks VALUES ('T10', 'Setup', 'done', 'medium', 'task', NULL, 'not a date');
+    `);
+    live.close();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const plan = await reconcileSupersededStores(join(root, 'project'), {
+      bareStrands: true,
+      dryRun: true,
+    });
+    expect(plan.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ reason: 'id-collision-undecided', ids: ['T10'] }),
+      ]),
+    );
+  });
+
   it('a bare table changed after the run is judged again', async () => {
+    settleConflict();
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(await strands()).toEqual([]);
@@ -1471,7 +1780,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     ]);
   });
 
-  it("the live holder's deletion record never skips the different bare task sharing its id", async () => {
+  it("the live holder's deletion record never marks the different bare task sharing its id as deleted", async () => {
     const live = new DatabaseSync(liveDb);
     live.exec(
       "INSERT INTO tasks_audit_log (id, action, task_id) VALUES ('log-2', 'task_deleted', 'T001')",
@@ -1480,30 +1789,39 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(result.outcome, result.reason).toBe('reconciled');
-    const [remap] = result.remaps;
-    expect(scalar(liveDb, `SELECT title FROM tasks_tasks WHERE id='${remap?.newId}'`)).toBe(
-      'legacy epic',
+    // Still a conflict for the owner, not a deletion of the live holder (T15013).
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sourceTable: 'tasks', reason: 'id-conflict', ids: ['T001'] }),
+      ]),
     );
+    expect(
+      result.conflicts.some((c) => c.sourceTable === 'tasks' && c.reason === 'deleted-live'),
+    ).toBe(false);
   });
 
-  it("a renumbered task keeps a child whose key matches the live holder's child (T13333)", async () => {
+  it("a conflicting task's child is listed, never judged present by the live holder's child (T13333, T15013)", async () => {
     const live = new DatabaseSync(liveDb);
     live.exec("INSERT INTO tasks_task_labels (task_id, label) VALUES ('T001', 'epic-label')");
     live.close();
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(result.outcome, result.reason).toBe('reconciled');
-    const [remap] = result.remaps;
-    expect(remap?.legacyId).toBe('T001');
-    expect(
-      scalar(liveDb, `SELECT label FROM tasks_task_labels WHERE task_id='${remap?.newId}'`),
-    ).toBe('epic-label');
-    // The live holder keeps its own label.
+    expect(result.remaps).toEqual([]);
+    // The live holder keeps its own label; the bare one is listed as the conflict's.
     expect(scalar(liveDb, "SELECT COUNT(*) FROM tasks_task_labels WHERE task_id='T001'")).toBe(1);
-    expect(result.conflicts.map((c) => c.reason).sort()).toEqual(['deleted-live', 'parent-absent']);
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTable: 'task_labels',
+          reason: 'id-conflict',
+          keys: ['["T001","epic-label"]'],
+        }),
+      ]),
+    );
   });
 
-  it("a renumbered task's child is not skipped by the live holder's copy receipt (T13333)", async () => {
+  it("a conflicting task's child is not skipped by the live holder's copy receipt (T13333, T15013)", async () => {
     // An earlier run carried the live T001's label, which the runtime removed since.
     const live = new DatabaseSync(liveDb);
     live.exec(`
@@ -1521,10 +1839,11 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(result.outcome, result.reason).toBe('reconciled');
-    const [remap] = result.remaps;
-    expect(
-      scalar(liveDb, `SELECT label FROM tasks_task_labels WHERE task_id='${remap?.newId}'`),
-    ).toBe('epic-label');
+    expect(result.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sourceTable: 'task_labels', reason: 'id-conflict' }),
+      ]),
+    );
     expect(result.conflicts.map((c) => c.reason)).not.toContain('carried-then-deleted');
   });
 
@@ -1633,16 +1952,13 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
   it('a refused run that copied a session reverts to the exact prior state (T13384)', async () => {
     await stageBareSession();
     const before = liveImage();
-    takeRemappedId.on = true; // a concurrent write takes the recovered task's id
+    refuseStrandsCopy.on = true; // the post-copy check fails
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(result.outcome, result.reason).toBe('refused');
-    expect(result.reason).toContain('a concurrent write took the id of a recovered task');
+    expect(result.reason).toContain('copied rows refer to tasks cleo.db does not hold');
     expect(result.rolledBack).toBeGreaterThan(0);
-    // Exactly the prior rows, plus only the row the concurrent write made.
-    const raced = new DatabaseSync(liveDb);
-    raced.exec("DELETE FROM tasks_tasks WHERE title = 'raced'");
-    raced.close();
+    // Exactly the prior rows.
     expect(liveImage()).toEqual(before);
   });
 
@@ -1687,8 +2003,8 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
   it('a refused run whose revert cannot run keeps a receipt, and --rollback reverts it later (T13384)', async () => {
     await stageBareSession();
     const before = liveImage();
-    takeRemappedId.on = true;
-    claimSession.id = 'S-old'; // T1 claims the session the run is about to copy
+    refuseStrandsCopy.on = true;
+    claimSession.id = 'S-old'; // T1 claims the session the run copied
     const { reconcileSupersededStores, rollbackSupersededReconcile } = await import(
       '../exodus/index.js'
     );
@@ -1699,9 +2015,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(result.receiptPath && existsSync(result.receiptPath)).toBe(true);
     // The claim is released, then the run's rows are reverted from its receipt.
     const live = new DatabaseSync(liveDb);
-    live.exec(
-      "UPDATE tasks_tasks SET claimed_by_session = NULL WHERE id = 'T1'; DELETE FROM tasks_tasks WHERE title = 'raced'",
-    );
+    live.exec("UPDATE tasks_tasks SET claimed_by_session = NULL WHERE id = 'T1'");
     live.close();
     const undone = await rollbackSupersededReconcile(
       join(root, 'project'),
@@ -1747,6 +2061,7 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
   });
 
   it('a column the runtime adds to a settled bare table does not bring the refusal back', async () => {
+    settleConflict();
     const { reconcileSupersededStores } = await import('../exodus/index.js');
     await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
     expect(await strands()).toEqual([]);

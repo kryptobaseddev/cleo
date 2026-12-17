@@ -8,8 +8,10 @@
  * - full mode, while `tasks_tasks` is still EMPTY (the project never ran on
  *   the consolidated store): every bare row (T12346);
  * - bare-strands mode (T13309), once `tasks_tasks` is populated: only bare
- *   rows whose key the prefixed twin lacks, plus bare tasks whose id a
- *   DIFFERENT live task took (renumbered by the caller). A row that is, or
+ *   rows whose key the prefixed twin lacks. A bare task whose live row of the
+ *   same id has the same title is an older copy of it, and live wins; one
+ *   whose id a DIFFERENT live task took is a conflict, listed for the owner
+ *   and never renumbered (T15013). A row that is, or
  *   refers to, a task the live store recorded as deleted is skipped and named,
  *   never resurrected, and so is a row referring to a task neither side holds.
  *
@@ -192,6 +194,109 @@ async function buildFreshProjectStore(path: string): Promise<string> {
  */
 const TASK_DELETION_ACTIONS: readonly string[] = ['task_deleted'];
 
+/**
+ * Bare tables keyed by `task_id` whose rows record events, never mutable state
+ * (T15013): a row of a live task here that the live store lacks is history the
+ * live store never received, so it is copied. Every other bare row a live task
+ * owns, through `task_id` or a foreign-key chain from such a row
+ * ({@link liveOwnedWhere}), is state the live task holds, and live wins.
+ * `pipeline_manifest` is state: the live store updates and deletes its rows by
+ * id, so a row a live task owns is never copied back.
+ */
+const BARE_HISTORY_TABLES: ReadonlySet<string> = new Set([
+  'task_commits',
+  'task_work_history',
+  'release_changes',
+  'pr_tasks',
+  'audit_log',
+  'token_usage',
+]);
+
+/** Foreign-key chains deeper than this are not followed (the bare family has 3). */
+const MAX_OWNERSHIP_DEPTH = 6;
+
+/** Primary-key columns of a table, in key order. */
+function primaryKeyColumns(db: DatabaseSync, schema: string, table: string): string[] {
+  return (
+    db.prepare(`PRAGMA ${schema}.table_info(${ident(table)})`).all() as Array<{
+      name: string;
+      pk: number;
+    }>
+  )
+    .filter((c) => c.pk > 0)
+    .sort((a, b) => a.pk - b.pk)
+    .map((c) => c.name);
+}
+
+/**
+ * SQL condition: the row `alias` of the bare `table` is owned by a live task
+ * (T15013). A row is owned when its `task_id` names a task in
+ * `temp.strand_owner`, or a declared foreign key of it points at an owned row
+ * of a non-history parent table (a lifecycle stage of an owned pipeline, a
+ * binding of an owned criterion). The parent is looked up both as the run
+ * found it before any row was judged (schema `orig`) and in its live twin, so
+ * a bare stage of a pipeline only the live store holds is owned too. A
+ * reference to a task by another column (`depends_on`, `parent_id`) is not
+ * ownership. `null` when no row of the table can be owned.
+ *
+ * @param db - The strands connection, with `orig` and `live` attached.
+ * @param table - The bare table name.
+ * @param alias - The alias its row has in the enclosing query.
+ * @param twinOf - The live twin of a bare table.
+ * @param ancestors - Tables already on this chain (cycle guard).
+ */
+function liveOwnedWhere(
+  db: DatabaseSync,
+  table: string,
+  alias: string,
+  twinOf: (bare: string) => string,
+  ancestors: ReadonlySet<string> = new Set(),
+): string | null {
+  const inOrig = hasTable(db, 'orig', table);
+  const twin = twinOf(table);
+  const meta = inOrig ? 'orig' : hasTable(db, 'live', twin) ? 'live' : null;
+  if (meta === null) return null;
+  const info = db
+    .prepare(`PRAGMA ${meta}.table_info(${ident(meta === 'orig' ? table : twin)})`)
+    .all() as Array<{ name: string }>;
+  const parts: string[] = [];
+  if (info.some((c) => c.name === 'task_id')) {
+    parts.push(`${alias}."task_id" IN (SELECT id FROM temp.strand_owner)`);
+  }
+  // The bare schema declares the chain; a live twin's keys name live tables.
+  if (inOrig && ancestors.size < MAX_OWNERSHIP_DEPTH) {
+    const fks = db.prepare(`PRAGMA orig.foreign_key_list(${ident(table)})`).all() as Array<{
+      id: number;
+      table: string;
+      from: string;
+      to: string | null;
+    }>;
+    const chain = new Set([...ancestors, table]);
+    for (const id of [...new Set(fks.map((f) => f.id))]) {
+      const cols = fks.filter((f) => f.id === id);
+      const parent = cols[0]?.table ?? '';
+      if (parent === 'tasks' || chain.has(parent) || BARE_HISTORY_TABLES.has(parent)) continue;
+      const from = `(${cols.map((c) => `${alias}.${ident(c.from)}`).join(', ')})`;
+      const sides: Array<[string, string]> = [['orig', parent]];
+      const parentTwin = twinOf(parent);
+      if (parentTwin !== parent || !hasTable(db, 'orig', parent)) sides.push(['live', parentTwin]);
+      for (const [schema, name] of sides) {
+        if (!hasTable(db, schema, name)) continue;
+        const parentAlias = `${schema === 'orig' ? 'o' : 'l'}${chain.size}`;
+        const inner = liveOwnedWhere(db, parent, parentAlias, twinOf, chain);
+        if (inner === null) continue;
+        const pk = primaryKeyColumns(db, schema, name);
+        const to = cols.map((c, i) => c.to ?? pk[i] ?? 'id');
+        parts.push(
+          `${from} IN (SELECT ${to.map((c) => `${parentAlias}.${ident(c)}`).join(', ')} ` +
+            `FROM ${schema}.${ident(name)} AS ${parentAlias} WHERE ${inner})`,
+        );
+      }
+    }
+  }
+  return parts.length === 0 ? null : parts.map((p) => `(${p})`).join(' OR ');
+}
+
 /** Result of {@link bareStrandSource}. */
 export interface BareStrandSource {
   /** The materialised stranded rows, or `null` when none is left to copy. */
@@ -271,13 +376,16 @@ function twinKey(
 /**
  * The live store's stranded bare rows as a reconcile source (T13309): for a
  * project already running on the consolidated store, the bare rows whose key
- * the prefixed twin lacks, and the bare tasks a different live task shadows by
- * id (kept so the caller's renumbering recovers them).
+ * the prefixed twin lacks.
  *
- * The shadowed tasks are renumbered first, with every reference re-pointed,
- * so a child row is judged by the key it is copied under, never by the key of
- * the live holder's child (T13333). An undecided collision is not renumbered:
- * the caller withholds the task graph.
+ * A bare task whose id a different live task holds (a different title and
+ * creation time) is a true conflict (T15013): it and every row referring to it
+ * are skipped as `id-conflict`, before any row is judged present, so a child
+ * is never matched to the live holder's child (T13333), and listed for the
+ * owner, never renumbered. Only a task an earlier run already recovered is
+ * renumbered to that recovery. A bare task whose live row of the same id has
+ * the same title is an older copy of it, so live wins and nothing is copied.
+ * An undecided collision is not renumbered: the caller withholds the task graph.
  *
  * Skipped, and named in `skipped`: a row that is, or whose task reference
  * points at, a task the live store recorded as deleted (`tasks_audit_log`
@@ -326,17 +434,24 @@ export async function bareStrandSource(
   const materialized = join(outDir, 'cleo-bare-strands.db');
   await materializeBareTables(liveStorePath, tables, materialized, outDir);
   // Renumber BEFORE judging any row (T13333): a child of a shadowed task keyed
-  // by the shadowed id would otherwise match the live holder's child.
+  // by the shadowed id would otherwise match the live holder's child. Only an
+  // earlier run's recovery is renumbered; a new collision is a conflict (T15013).
   const remap = remapCollidingTaskIds(
     liveStorePath,
     [{ name: 'tasks', path: materialized, targetScope: 'project' }],
     outDir,
     cleoDir,
+    { recoverNew: false },
   );
+  const conflicting = remap.conflicting ?? [];
   // An undecided collision withholds the whole task graph, so the caller
   // reads the rows as they are (as a full run reads its original files).
   const path = remap.undecided === null ? (remap.remappedPath ?? materialized) : materialized;
-  const shadowed = [...remap.remaps.map((r) => r.legacyId), ...(remap.undecided?.ids ?? [])];
+  const shadowed = [
+    ...remap.remaps.map((r) => r.legacyId),
+    ...(remap.undecided?.ids ?? []),
+    ...conflicting,
+  ];
   // A fresh id is new to this store: a deletion record of it is another task's.
   const fresh =
     remap.undecided === null
@@ -344,15 +459,19 @@ export async function bareStrandSource(
       : [];
   // Everything not listed as skipped, renumbered (T13333).
   const accountingPath = join(outDir, 'cleo-bare-strands-accounting.db');
+  // The rows as found, before any is judged: ownership is decided on them (T15013).
+  const originalPath = join(outDir, 'cleo-bare-strands-original.db');
   const skipped: SupersededStoreConflict[] = [];
   const snap = openCleoDbSnapshot(path, { readOnly: false, applyPragmas: false });
   let kept = 0;
   try {
     const db = snap.db;
     db.exec(`VACUUM INTO '${accountingPath.replace(/'/g, "''")}'`);
+    db.exec(`VACUUM INTO '${originalPath.replace(/'/g, "''")}'`);
     db.exec('PRAGMA foreign_keys=OFF');
     db.exec(`ATTACH DATABASE '${liveStorePath.replace(/'/g, "''")}' AS live`);
     db.exec(`ATTACH DATABASE '${accountingPath.replace(/'/g, "''")}' AS acct`);
+    db.exec(`ATTACH DATABASE '${originalPath.replace(/'/g, "''")}' AS orig`);
     db.exec('CREATE TEMP TABLE strand_shadowed (id TEXT PRIMARY KEY)');
     db.exec('CREATE TEMP TABLE strand_deleted (id TEXT PRIMARY KEY)');
     const addShadowed = db.prepare('INSERT OR IGNORE INTO temp.strand_shadowed VALUES (?)');
@@ -435,6 +554,26 @@ export async function bareStrandSource(
     db.exec(
       `CREATE TEMP TABLE strand_tasks AS SELECT id FROM ${hasTable(db, 'main', 'tasks') ? 'main.tasks' : '(SELECT NULL AS id WHERE 0)'}`,
     );
+    // 0. A true conflict (T15013): a bare task whose id a different live task
+    //    holds, and every row referring to it, is listed for the owner, never
+    //    renumbered, and never judged present by the live holder's key.
+    if (conflicting.length > 0) {
+      db.exec('CREATE TEMP TABLE strand_conflict (id TEXT PRIMARY KEY)');
+      const addConflict = db.prepare('INSERT OR IGNORE INTO temp.strand_conflict VALUES (?)');
+      for (const id of conflicting) addConflict.run(id);
+      if (hasTable(db, 'main', 'tasks')) {
+        drop('tasks', 'id', 'id IN (SELECT id FROM temp.strand_conflict)', 'id-conflict');
+      }
+      for (const ref of refs) {
+        if (!hasTable(db, 'main', ref.table)) continue;
+        drop(
+          ref.table,
+          ref.column,
+          `${ident(ref.column)} IN (SELECT id FROM temp.strand_conflict)`,
+          'id-conflict',
+        );
+      }
+    }
     // 1. Rows the twin already holds by key are not stranded (an undecided
     //    shadowed task, left unrenumbered, is not the live holder). A row an earlier reconcile
     //    copied into the twin (its committed copy receipt, in the store) that
@@ -476,6 +615,29 @@ export async function bareStrandSource(
       );
     }
 
+    // 2b. Live wins (T15013): a task the live store holds under its id (not a
+    //    different task shadowing it), with or without a bare tasks row, owns
+    //    its state there, so a bare row of its state the live store lacks was
+    //    removed live and is never copied back, nor is any row hanging off it
+    //    by a foreign key. Append-only history of it still copies.
+    db.exec(
+      'CREATE TEMP TABLE strand_owner (id TEXT PRIMARY KEY); ' +
+        'INSERT OR IGNORE INTO temp.strand_owner SELECT id FROM live.tasks_tasks ' +
+        'WHERE id NOT IN (SELECT id FROM temp.strand_shadowed)',
+    );
+    for (const bare of present()) {
+      if (bare === 'tasks' || BARE_HISTORY_TABLES.has(bare)) continue;
+      const owned = liveOwnedWhere(db, bare, 's', twinOf);
+      if (owned === null) continue;
+      const cols = db.prepare(`PRAGMA main.table_info(${ident(bare)})`).all() as Array<{
+        name: string;
+      }>;
+      const idColumn = cols.some((c) => c.name === 'task_id')
+        ? 'task_id'
+        : firstKeyColumn(db, bare);
+      drop(bare, idColumn, owned, 'older-copy-skipped');
+    }
+
     // 3. A reference to a task neither side holds would dangle. Repeated to a
     //    fixed point (T13334): skipping a task strands every row referring to
     //    it, whatever the order of the reference columns.
@@ -510,6 +672,7 @@ export async function bareStrandSource(
       if (n === 0) db.exec(`DROP TABLE main.${ident(bare)}`);
       kept += n;
     }
+    db.exec('DETACH DATABASE orig');
     db.exec('DETACH DATABASE acct');
     db.exec('DETACH DATABASE live');
   } finally {
@@ -520,7 +683,11 @@ export async function bareStrandSource(
   return {
     source,
     skipped,
-    accounted,
+    // A table holding an unresolved conflict is never accounted (T15013): the
+    // sync refusal stands until the owner settles it.
+    accounted: accounted.filter(
+      (a) => !skipped.some((s) => s.reason === 'id-conflict' && s.sourceTable === a.table),
+    ),
     populated: true,
     // Under the strands source name, which the receipt and later runs read.
     remap: {
