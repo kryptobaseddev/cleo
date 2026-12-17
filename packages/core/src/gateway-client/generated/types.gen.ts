@@ -7212,6 +7212,10 @@ export type MutateOrchestrateSpawnExecuteData = {
          */
         tier?: number;
         /**
+         * Verified AgentMBX mailbox for worker reports
+         */
+        leadMbx?: string;
+        /**
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;

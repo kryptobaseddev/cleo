@@ -250,6 +250,8 @@ export interface ComposeSpawnPayloadOptions {
    * @task T13943
    */
   leadMailbox?: string;
+  /** The caller explicitly requested a verified return address, even for tier zero. */
+  explicitLeadMailbox?: boolean;
   /** Mailbox the worker claims, named in its prompt (T14884). Passed through to {@link buildSpawnPrompt}. */
   workerMailbox?: string;
   /**
@@ -868,10 +870,9 @@ export async function composeSpawnPayload(
     }
   }
 
-  // 6f. T14429 — tier-0 prompts name the lead mailbox only under
-  //     `orchestrate.leadWorker.v1`; read the flag only when it can matter.
+  // Explicit report routing also works without leadWorker.v1 (T15005).
   let leadWorkerV1 = false;
-  if (tier === 0 && options.leadMailbox) {
+  if (tier === 0 && options.leadMailbox && !options.explicitLeadMailbox) {
     // Same read as `isLeadWorkerV1Enabled` (orchestrate/isolation-policy.ts),
     // without pulling the worktree package into the composer.
     try {
@@ -916,6 +917,7 @@ export async function composeSpawnPayload(
     worktreePath: options.worktreePath,
     worktreeBranch: options.worktreeBranch,
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
+    explicitLeadMailbox: options.explicitLeadMailbox,
     ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
