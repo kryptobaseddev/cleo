@@ -14,6 +14,7 @@
  * @task T14998
  */
 
+import { execFileSync } from 'node:child_process';
 import type {
   ResumeMergeGap,
   ResumeMergeOrder,
@@ -24,6 +25,7 @@ import type {
   ResumePr,
   ResumePrMigration,
 } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
 
 /** What the migration reader needs from the repository host. Tests inject fixtures. */
 export interface MigrationSource {
@@ -200,8 +202,29 @@ export async function readPrMigrations(
  * @returns The source.
  */
 export async function ghMigrationSource(cwd: string): Promise<MigrationSource> {
-  const { gh, ghMergeTrainGitHub, MergeTrainApiError } = await import('../tasks/merge-train.js');
+  const { ghMergeTrainGitHub, MergeTrainApiError } = await import('../tasks/merge-train.js');
+  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   const github = ghMergeTrainGitHub(cwd);
+  const gh = async (args: string[], dir: string): Promise<string> => {
+    try {
+      return execFileSync(
+        'gh',
+        args,
+        boundedExecOptions({
+          cwd: dir,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: ghQueryTimeoutMs(),
+        }),
+      );
+    } catch (err) {
+      const stderr = (err as { stderr?: unknown }).stderr;
+      const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
+      // @sync-invariant none:input-shape a failed gh read leaves the PRs' migrations unread; nothing is written
+      throw new MergeTrainApiError(`gh ${args.slice(0, 2).join(' ')}: ${said}`);
+    }
+  };
   return {
     async prFiles() {
       const out = await gh(

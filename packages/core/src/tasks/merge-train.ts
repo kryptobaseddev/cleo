@@ -886,14 +886,8 @@ export async function runMergeTrain(
   return result;
 }
 
-/**
- * Run `gh` in `cwd`; any failure is a {@link MergeTrainApiError}.
- *
- * @param args - `gh` arguments.
- * @param cwd - A work tree of the repository.
- * @returns Its stdout.
- */
-export async function gh(args: string[], cwd: string): Promise<string> {
+/** Run `gh` in `cwd`; any failure is a {@link MergeTrainApiError}. */
+async function gh(args: string[], cwd: string): Promise<string> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
     return execFileSync(
