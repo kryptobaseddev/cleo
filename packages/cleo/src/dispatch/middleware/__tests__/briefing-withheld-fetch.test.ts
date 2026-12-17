@@ -61,4 +61,19 @@ describe('briefing _withheldFetch (T15051)', () => {
       _withheldFetch: { lastSession: 'cleo briefing inject --section lastSession --scope epic:T1' },
     });
   });
+
+  it('names the section the envelope byte cap shortened (T15046 path)', async () => {
+    const request = briefingRequest();
+    request.params = {};
+    // ~3000 tokens: under the briefing token budget, over the 8192-byte cap.
+    const response = await createBudgetEnforcement()(request, async () => ({
+      success: true,
+      meta,
+      data: { warnings: [], projectHandoff: { note: 'h'.repeat(12_000) } },
+    }));
+    expect(response.data).toMatchObject({
+      _capped: { trimmed: expect.arrayContaining(['/projectHandoff/note']) },
+      _withheldFetch: { projectHandoff: 'cleo briefing inject --section projectHandoff' },
+    });
+  });
 });

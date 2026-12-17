@@ -620,6 +620,11 @@ export async function sessionStart(
      * without briefing surface collisions.
      */
     agentHandle?: string;
+    /**
+     * Embed the briefing and the predecessor's debrief/handoff (T15046). Off by
+     * default, so the result is the session record and stays small.
+     */
+    briefing?: boolean;
   },
 ): Promise<EngineResult<Session & SessionStartWarnings & SessionStartBinding>> {
   try {
@@ -654,9 +659,24 @@ export async function sessionStart(
     const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
       (s: Session) => s.status === 'active',
     );
-    const conflict = params.agentHandle
+    let conflict = params.agentHandle
       ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
       : await findSessionStartConflicts(allActive, projectRoot);
+    // T14996: a session CLEO started implicitly that this caller's terminal
+    // owns, and that no other live process runs, is replaced by the explicit
+    // start; the tasks it held move to the new session below, audited. A live
+    // implicit session of another process (a shared handle alone) still conflicts.
+    let supersededClaims: string[] = [];
+    let supersededFrom: string | null = null;
+    const [implicit] = conflict.blocking;
+    if (implicit && conflict.blocking.length === 1 && conflict.held?.session.id === implicit.id) {
+      const recovery = await import('../sessions/orphan-recovery.js');
+      if (await recovery.isSupersedableImplicit(projectRoot, implicit)) {
+        supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicit.id);
+        supersededFrom = implicit.id;
+        conflict = { held: null, blocking: [] };
+      }
+    }
     if (conflict.blocking.length > 0) {
       return sessionStartConflictError(
         conflict.held,
@@ -776,6 +796,15 @@ export async function sessionStart(
     // T14869: report what binds the caller; an env export is needed only
     // when nothing does.
     const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
+    if (supersededFrom && supersededClaims.length > 0) {
+      const { reclaimTasks } = await import('../sessions/orphan-recovery.js');
+      await reclaimTasks(
+        projectRoot,
+        supersededClaims,
+        { sessionId, agentId: agentIdentifier },
+        supersededFrom,
+      );
+    }
 
     // Now update predecessor's nextSessionId
     if (previousSessionId) {
@@ -794,16 +823,19 @@ export async function sessionStart(
       process.env['CLEO_SESSION_GRADE_ID'] = sessionId;
     }
 
-    // T4959: Auto-briefing — enrich response with briefing + predecessor debrief
+    // T4959: Auto-briefing — enrich response with briefing + predecessor debrief.
+    // T15046: only with --briefing; by default the result is the session record.
     let briefing: SessionBriefing | null = null;
     let previousDebrief: DebriefData | null = null;
     // T12378: the global provider-instruction refresh runs beside the briefing
     // (bounded, non-fatal) and reports in the envelope.
     const deliveryPromise = refreshGlobalInstructionDelivery();
-    try {
-      briefing = await computeBriefing(projectRoot, { scope: scopeInput });
-    } catch {
-      // Best-effort — briefing failure should not fail session start
+    if (params.briefing) {
+      try {
+        briefing = await computeBriefing(projectRoot, { scope: scopeInput });
+      } catch {
+        // Best-effort — briefing failure should not fail session start
+      }
     }
     const instructionDelivery = await deliveryPromise;
     // T14549: git-tracked .cleo runtime files corrupt the store on checkout/pull.
@@ -812,7 +844,7 @@ export async function sessionStart(
 
     // Load predecessor debrief/handoff and mark consumed
     let previousHandoff: HandoffData | null = null;
-    if (previousSessionId) {
+    if (previousSessionId && params.briefing) {
       try {
         const sessions2 = await accessor.loadSessions({ id: previousSessionId });
         const pred = sessions2.find((s: Session) => s.id === previousSessionId);
@@ -840,6 +872,7 @@ export async function sessionStart(
       ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
       boundTo,
       ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+      ...(params.briefing ? {} : { _next: { briefing: 'cleo briefing' } }),
     };
 
     // T1263: Append session_start journal entry (best-effort, fire-and-forget)

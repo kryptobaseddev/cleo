@@ -592,6 +592,12 @@ export interface SessionStartParams {
    * @example "agent-A", "worker-T9975", "ct-task-executor"
    */
   agentHandle?: string;
+  /**
+   * Embed the briefing and the predecessor's debrief/handoff in the result
+   * (T15046). Off by default: the result is the session record, and
+   * `cleo briefing` prints the briefing.
+   */
+  briefing?: boolean;
 }
 
 // session.adopt
@@ -733,6 +739,12 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
   goneReason: 'reboot' | 'exited' | null;
+  /**
+   * `true` when the job's command or restart hint names a session scratchpad
+   * or temp directory, which a reboot or temp cleanup deletes: move the script
+   * into the project before relying on the restart (T14996).
+   */
+  nonDurable: boolean;
 }
 
 /**

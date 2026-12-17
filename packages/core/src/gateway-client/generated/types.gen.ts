@@ -2247,6 +2247,10 @@ export type QueryMemoryFindData = {
          * Lessons only
          */
         lessons?: boolean;
+        /**
+         * Return each hit as id, type, title, date and its fetch command only
+         */
+        compact?: boolean;
     };
     path?: never;
     query?: never;

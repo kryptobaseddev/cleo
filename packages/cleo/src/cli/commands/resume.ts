@@ -5,14 +5,17 @@
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
  * whole-store counts and epic rollups; the merge queue with heads, review and
  * CI state; owner questions; background jobs to restart; agents to respawn;
- * and the `cleo orchestrate spawn` commands that continue the work.
+ * and the `cleo orchestrate spawn` commands that continue the work. Before it
+ * reads, it closes orphaned sessions with a derived continuation, continues
+ * the caller's crashed session (same harness and worktree) and releases
+ * claims of agents offline past the threshold (T14996).
  *
  * Thin glue over `@cleocode/core/sessions/resume-board.js`.
  *
  * @task T14919
  */
 
-import type { ResumeStateClass } from '@cleocode/contracts';
+import type { ResumeRecovery, ResumeStateClass } from '@cleocode/contracts';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -92,17 +95,23 @@ export const resumeCommand = defineCommand({
     // dispatcher splits them into chunks every dispatched command loads (gate 39).
     // Truncate mode withholds trailing sections and names them; task rows are never
     // withheld, so a page that cannot fit is served smaller, with its own nextCursor.
-    const read = async (pageLimit: number | undefined) =>
-      fitResumeBoard(
-        await computeResumeBoard(getProjectRoot(), {
-          ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
-          ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
-          ...(cursor !== undefined ? { cursor } : {}),
-          ...(gitCursor !== undefined ? { gitCursor } : {}),
-          prs: !negatedFlag(args, 'prs'),
-          mbx: !negatedFlag(args, 'mbx'),
-        }),
-      );
+    // T14996: the first read closes orphaned sessions and settles dangling
+    // claims; a smaller page re-read carries that first pass's report.
+    let recovery: ResumeRecovery | undefined;
+    const read = async (pageLimit: number | undefined) => {
+      const full = await computeResumeBoard(getProjectRoot(), {
+        ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
+        ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
+        ...(gitCursor !== undefined ? { gitCursor } : {}),
+        prs: !negatedFlag(args, 'prs'),
+        mbx: !negatedFlag(args, 'mbx'),
+        ...(recovery === undefined ? { reconcile: true } : {}),
+      });
+      if (recovery === undefined) recovery = full.recovery;
+      else full.recovery = recovery;
+      return fitResumeBoard(full);
+    };
     let served = limit;
     let result = await read(served);
     while (!result.withinBudget && served !== 1) {

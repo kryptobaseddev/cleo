@@ -659,6 +659,17 @@ export async function getSystemHealth(
     // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
   }
 
+  // T15040: a stale CAAMP-managed protocol block in the project's AGENTS.md or
+  // CLAUDE.md loads a second, older protocol version; `cleo doctor --fix` refreshes it.
+  const injection = checkInjection(projectRoot);
+  checks.push({
+    name: 'injection_health',
+    status:
+      injection.status === 'passed' ? 'pass' : injection.status === 'failed' ? 'fail' : 'warn',
+    message: injection.fix ? `${injection.message}. Run: ${injection.fix}` : injection.message,
+    details: injection.details,
+  });
+
   // T14141: standing release authorizations an agent's `cleo release cut --yes`
   // may use, so the owner sees what is active and anything tampered.
   try {
@@ -1700,6 +1711,36 @@ async function repairCaampMarkers(projectRoot: string): Promise<FixResult> {
   }
 }
 
+/**
+ * The `injection_health` fixer behind `cleo doctor --fix`: heal damaged or
+ * duplicated CAAMP markers, then refresh the project's existing managed blocks
+ * the way `cleo upgrade` does, which also replaces a stale embedded protocol
+ * copy (T15040). Text outside the markers is left byte-identical.
+ *
+ * @param projectRoot - Project whose instruction files are repaired.
+ * @returns What the repair did; `skipped` when every block was current.
+ *
+ * @example
+ * ```typescript
+ * const result = await fixInjectionHealth('/path/to/project');
+ * ```
+ */
+export async function fixInjectionHealth(projectRoot: string): Promise<FixResult> {
+  const { ensureInjection } = await import('../injection.js');
+  // Heal damaged/duplicated markers BEFORE re-injecting. `ensureInjection`
+  // alone cannot repair a damaged marker — re-running injection is what
+  // produced the duplicate blocks in the first place (T12051).
+  const repair = await repairCaampMarkers(projectRoot);
+  // T13409: a repair refreshes existing managed blocks only, keeping their form.
+  const r = await ensureInjection(projectRoot, { mode: 'upgrade' });
+  const details = r.details ?? r.action;
+  return {
+    check: 'injection_health',
+    action: r.action === 'skipped' && repair.action !== 'fixed' ? 'skipped' : 'fixed',
+    message: repair.action === 'fixed' ? `${repair.message}; ${details}` : details,
+  };
+}
+
 // SSoT-EXEMPT:engine-migration-T1571
 export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> {
   const {
@@ -1714,7 +1755,6 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
   } = await import('../scaffold.js');
   const { ensureGitHooks } = await import('../hooks.js');
   const { ensureGlobalSchemas } = await import('../schema-management.js');
-  const { ensureInjection } = await import('../injection.js');
 
   const report = await coreDoctorReport(projectRoot);
   const failedChecks = report.checks.filter((c) => c.status !== 'ok');
@@ -1796,20 +1836,7 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
         message: msg,
       };
     },
-    injection_health: async () => {
-      // Heal damaged/duplicated markers BEFORE re-injecting. `ensureInjection`
-      // alone cannot repair a damaged marker — re-running injection is what
-      // produced the duplicate blocks in the first place (T12051).
-      const repair = await repairCaampMarkers(projectRoot);
-      // T13409: a repair refreshes existing managed blocks only, keeping their form.
-      const r = await ensureInjection(projectRoot, { mode: 'upgrade' });
-      const details = r.details ?? r.action;
-      return {
-        check: 'injection_health',
-        action: r.action === 'skipped' && repair.action !== 'fixed' ? 'skipped' : 'fixed',
-        message: repair.action === 'fixed' ? `${repair.message}; ${details}` : details,
-      };
-    },
+    injection_health: () => fixInjectionHealth(projectRoot),
     cleo_structure: async () => {
       const r = await ensureCleoStructure(projectRoot);
       return {

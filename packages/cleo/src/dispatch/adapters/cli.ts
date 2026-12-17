@@ -319,10 +319,19 @@ export async function lookupCliSession(
   req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
 ): Promise<string | null> {
   try {
-    const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store');
+    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+      '@cleocode/core/store/session-store'
+    );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const readOnly = req !== undefined && isPureReadClaimOp(req);
-    return await resolveBoundSessionId(undefined, undefined, readOnly ? { readOnly } : undefined);
+    const id = await resolveBoundSessionId(
+      undefined,
+      undefined,
+      readOnly ? { readOnly } : undefined,
+    );
+    // T14996: a session resumed after a crash under the same provider id is reported once.
+    for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
+    return id;
   } catch {
     return null;
   }
@@ -398,6 +407,51 @@ export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
 }
 
 /**
+ * Start a session for a CLI mutation that resolved none (T14996): session
+ * start is implicit on the first mutation. Core starts and binds it when the
+ * caller's terminal identity is unambiguous, closing orphaned sessions first;
+ * when one of them ran in the same harness and worktree, the new session
+ * continues it and adopts its claims. That is reported once, like the unbound
+ * warning: a W_SESSION_CONTINUED entry in meta.warnings in JSON mode, one
+ * stderr line in human mode, nothing with --quiet.
+ *
+ * @param req - The unbound mutation request.
+ * @returns The started session id, or `null` when none was started.
+ * @task T14996
+ */
+export async function startImplicitCliSession(req: DispatchRequest): Promise<string | null> {
+  const { startImplicitSession } = await import('@cleocode/core/sessions/orphan-recovery');
+  const started = await startImplicitSession(getProjectRoot());
+  if (!started) return null;
+  if (started.notice) reportSessionNotice(req, started.notice);
+  return started.sessionId;
+}
+
+/**
+ * Report a one-time session continuity notice (T14996): a W_SESSION_CONTINUED
+ * entry in meta.warnings in JSON mode, one stderr line in human mode, nothing
+ * with --quiet.
+ *
+ * @param req - The request the notice arose in, when known.
+ * @param notice - The notice text.
+ */
+function reportSessionNotice(
+  req: Pick<DispatchRequest, 'domain' | 'operation'> | undefined,
+  notice: string,
+): void {
+  const ctx = getFormatContext();
+  if (ctx.quiet) return;
+  const message = req ? `${req.domain}.${req.operation}: ${notice}` : notice;
+  if (ctx.format === 'human') process.stderr.write('[cleo] ' + message + '\n');
+  else
+    pushWarning({
+      // @sync-invariant none:input-shape a one-time notice; the command runs and nothing is rejected
+      code: 'W_SESSION_CONTINUED',
+      message,
+    });
+}
+
+/**
  * Factory: creates a Dispatcher with lazily-loaded domain handlers + session-resolver,
  * sanitizer, field-filter, and audit middleware.
  *
@@ -415,7 +469,7 @@ export function createCliDispatcher(): Dispatcher {
       // T12535: refuse mutating ops while the store's twin collapse is failed
       // (reads stay available, served from the merged TEMP shadows).
       createStoreWriteGuard(() => getProjectRoot()),
-      createSessionResolver(lookupCliSession, warnUnboundMutation), // T4959: session identity first; T12500: warn when unbound
+      createSessionResolver(lookupCliSession, warnUnboundMutation, startImplicitCliSession), // T4959: session identity first; T14996: start one implicitly; T12500: warn when still unbound
       createWriteActor(), // T13229: local write frames record the command as actor.op
       createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
       createSanitizer(() => getProjectRoot()),

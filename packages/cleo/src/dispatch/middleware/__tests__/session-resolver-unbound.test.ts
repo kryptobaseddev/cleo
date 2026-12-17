@@ -69,6 +69,34 @@ describe('createSessionResolver — unbound mutations (T12500)', () => {
     expect(next).toHaveBeenCalledTimes(3);
   });
 
+  it('binds the request to an implicitly started session and skips the warning (T14996)', async () => {
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    const warn = vi.fn(async () => undefined);
+    const next = vi.fn(async () => ok);
+    const req = makeRequest('mutate', 'tasks');
+    const resolver = createSessionResolver(
+      async () => null,
+      warn,
+      async () => 'ses_implicit',
+    );
+
+    await expect(resolver(req, next)).resolves.toBe(ok);
+    expect(req.sessionId).toBe('ses_implicit');
+    expect(warn).not.toHaveBeenCalled();
+
+    // No session started (or the start threw): the call stays unbound and is warned about.
+    const unbound = makeRequest('mutate', 'tasks');
+    await createSessionResolver(
+      async () => null,
+      warn,
+      async () => {
+        throw new Error('no store');
+      },
+    )(unbound, next);
+    expect(unbound.sessionId).toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
   it('never fails the command when the hook throws', async () => {
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     const next = vi.fn(async () => ok);

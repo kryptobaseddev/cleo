@@ -48,10 +48,14 @@ function resolveExecutionSessionId(): string {
  *   `session` domain) resolved no session (T12500): the operation proceeds but
  *   is attributed to nothing, so the CLI warns on stderr instead of silently
  *   dropping attribution (and, for lifecycle, skipping the epic scope guard).
+ * @param startImplicit Optional hook run first for such a mutation (T14996):
+ *   it starts and binds a session for the caller, returning its id, or `null`
+ *   when none could be started; only then does `onUnboundMutation` run.
  */
 export function createSessionResolver(
   cliSessionLookup?: (req: DispatchRequest) => Promise<string | null>,
   onUnboundMutation?: (req: DispatchRequest) => Promise<void>,
+  startImplicit?: (req: DispatchRequest) => Promise<string | null>,
 ): Middleware {
   return async (req: DispatchRequest, next: DispatchNext): Promise<DispatchResponse> => {
     if (!req.executionSessionId) {
@@ -118,6 +122,18 @@ export function createSessionResolver(
       req.gateway === 'mutate' &&
       req.domain !== 'session'
     ) {
+      // T14996: the first mutation starts the caller's session; no `session start` step.
+      let started: string | null = null;
+      try {
+        started = startImplicit ? await startImplicit(req) : null;
+      } catch {
+        // An implicit start that fails leaves the call unbound, as before.
+      }
+      if (started) {
+        req.sessionId = started;
+        req.originSessionId = resolveOriginSessionId(started, req.executionSessionId);
+        return next();
+      }
       try {
         await onUnboundMutation(req);
       } catch {

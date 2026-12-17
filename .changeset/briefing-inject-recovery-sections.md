@@ -10,8 +10,11 @@ recovery sections were dropped and named only in `_withheld`, with no bounded
 way to read them during a cold recovery.
 
 - `cleo briefing inject --section projectHandoff|lastSession|resume|memoryContext`
-  computes the briefing and prints that one section as JSON, cut to 2000
-  tokens, with `totalTokens`, `truncated` and `full`: the command that prints
-  the uncut record (`--full`).
-- A truncated briefing carries `_withheldFetch` beside `_withheld`, mapping each
-  withheld recovery section to its exact inject command.
+  reads that one section (not the whole briefing) and prints it as JSON
+  bounded to 2000 tokens. Over the bound, its values are shortened, so the
+  text stays valid JSON. The output also gives `totalTokens`, `truncated`, and
+  `full`, the command that prints the uncut record (`--full`). `--scope`
+  filters `lastSession` and `memoryContext` the way `cleo briefing --scope` does.
+- A briefing whose token budget dropped a recovery section, or whose byte cap
+  shortened one, carries `_withheldFetch` beside `_withheld`. It maps each such
+  section to its exact inject command, including the briefing's `--scope`.
