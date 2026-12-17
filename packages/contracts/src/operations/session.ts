@@ -592,6 +592,12 @@ export interface SessionStartParams {
    * @example "agent-A", "worker-T9975", "ct-task-executor"
    */
   agentHandle?: string;
+  /**
+   * Embed the briefing and the predecessor's debrief/handoff in the result
+   * (T15046). Off by default: the result is the session record, and
+   * `cleo briefing` prints the briefing.
+   */
+  briefing?: boolean;
 }
 
 // session.adopt

@@ -74,6 +74,11 @@ const startCommand = defineCommand({
       type: 'boolean',
       description: 'Enable full query+mutation audit logging for behavioral grading',
     },
+    briefing: {
+      type: 'boolean',
+      description:
+        'Embed the briefing and the previous session handoff in the result (default: the session record only; run cleo briefing)',
+    },
     'owner-auth': {
       type: 'boolean',
       description:
@@ -132,6 +137,8 @@ const startCommand = defineCommand({
         ownerAuthToken: await ownerSessionToken(ownerMark, ownerAuthToken ?? null),
         // T9975: per-agent handle for multi-agent isolation
         agentHandle: args.agent as string | undefined,
+        // T15046: the briefing is opt-in; the default result is the session record
+        briefing: args.briefing === true,
       },
       { command: 'session', operation: 'session.start' },
     );

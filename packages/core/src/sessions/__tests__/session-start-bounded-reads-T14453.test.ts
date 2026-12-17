@@ -80,6 +80,7 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
   };
 });
 
+import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '../../dispatch/envelope-cap.js';
 import { sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -288,6 +289,8 @@ describe('session start briefing reads tasks in bounded slices (T14679)', () => 
       scope: 'global',
       name: 'tasks-bounded',
       agentHandle: 'tasks-bounded',
+      // T15046: session start embeds the briefing only when asked.
+      briefing: true,
     });
     expect(result.error?.message).toBeUndefined();
     expect(result.success).toBe(true);
@@ -452,5 +455,47 @@ describe('a capped briefing keeps its scope and focus, and says it was capped (T
     });
     expect(briefing.currentTask?.id).toBe('T9302');
     expect(briefing.staleFocus).toBeUndefined();
+  });
+});
+
+describe('session start returns the session record unless --briefing (T15046)', () => {
+  /** UTF-8 bytes of a value's JSON. */
+  const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+  it('stays under the envelope cap on a large store; --briefing embeds the briefing', async () => {
+    const accessor = await getTaskAccessor(tempDir);
+    for (let i = 0; i < ENDED_SESSIONS; i++) {
+      await accessor.upsertSingleSession(endedSession(i, true));
+    }
+    await seedTaskFixture();
+    // The newest ended session carries a 1 MB debrief: what an embedded
+    // predecessor debrief used to put in every session start.
+    await accessor.upsertSingleSession({
+      ...endedSession(ENDED_SESSIONS, true),
+      debriefJson: JSON.stringify({ handoff: { note: 'big' }, padding: 'x'.repeat(1_000_000) }),
+    });
+
+    const plain = await sessionStart(tempDir, { scope: 'global', agentHandle: 'plain' });
+    expect(plain.error?.message).toBeUndefined();
+    const data: Record<string, unknown> = { ...plain.data };
+    expect(data['briefing']).toBeUndefined();
+    expect(data['previousDebrief']).toBeUndefined();
+    expect(data['_next']).toEqual({ briefing: 'cleo briefing' });
+    expect(bytes(data)).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+
+    const withBriefing = await sessionStart(tempDir, {
+      scope: 'global',
+      agentHandle: 'with-briefing',
+      briefing: true,
+    });
+    expect(withBriefing.error?.message).toBeUndefined();
+    const full: Record<string, unknown> = { ...withBriefing.data };
+    expect(full['briefing']).toBeDefined();
+    expect(full['previousDebrief']).toBeDefined();
+    expect(bytes(full)).toBeGreaterThan(1_000_000);
+    // The dispatch cap cuts that opt-in payload too, and says where the rest is.
+    const capped = capEnvelopeData(full, { fullView: 'cleo briefing --full' });
+    expect(capped.bytes).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+    expect((capped.data as Record<string, unknown>)['id']).toBe(full['id']);
   });
 });

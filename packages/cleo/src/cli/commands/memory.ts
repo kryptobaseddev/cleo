@@ -211,7 +211,12 @@ const findCommand = defineCommand({
     },
     limit: {
       type: 'string',
-      description: 'Maximum results (0 = every match)',
+      description: 'Maximum results (default 10; 0 = every match)',
+    },
+    compact: {
+      type: 'boolean',
+      description:
+        'Each hit as id, type, title, date and its fetch command only (T15046); combine with --limit',
     },
     // T418: agent filter for per-agent mental model retrieval
     agent: {
@@ -257,10 +262,11 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
+          compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'pattern' && !args.history && !args.docs) {
+    } else if (memType === 'pattern' && !args.history && !args.docs && !args.compact) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -272,7 +278,7 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'learning' && !args.history && !args.docs) {
+    } else if (memType === 'learning' && !args.history && !args.docs && !args.compact) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -303,6 +309,7 @@ const findCommand = defineCommand({
           ),
           // T418: forward agent filter when provided
           ...(args.agent !== undefined && { agent: args.agent }),
+          compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
       );

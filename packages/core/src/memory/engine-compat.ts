@@ -697,6 +697,23 @@ export function rankAndCapFindHits(
   };
 }
 
+/**
+ * `memory find --compact` hits (T15046): id, type, title, date and the
+ * `_next` fetch command, nothing else (scores and attached docs dropped).
+ *
+ * @param hits - Ranked find hits.
+ * @returns The same hits, compacted.
+ */
+function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
+  return hits.map(({ id, type, title, date, _next }) => ({
+    id,
+    type,
+    title,
+    date,
+    ...(_next ? { _next } : {}),
+  }));
+}
+
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
 const LESSON_WORD = /^lessons?$/i;
 
@@ -772,6 +789,8 @@ export async function memoryFind(
     agent?: string;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
+    /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
+    compact?: boolean;
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
@@ -787,7 +806,11 @@ export async function memoryFind(
       );
       return {
         success: true,
-        data: { results: hits, total: hits.length, tokensEstimated: hits.length * 50 },
+        data: {
+          results: params.compact ? compactFindHits(hits) : hits,
+          total: hits.length,
+          tokensEstimated: hits.length * 50,
+        },
       };
     }
     if (
@@ -875,6 +898,11 @@ export async function memoryFind(
     if (/\bT\d{2,}\b/.test(params.query) || result.results.some((h) => h.type === 'decision')) {
       const { attachCurrentDocs } = await import('../docs/lineage.js');
       await attachCurrentDocs(root, params.query, result);
+    }
+    if (params.compact) {
+      // T15046: --compact keeps what picks a hit and the command that opens it.
+      result.results = compactFindHits(result.results);
+      delete result.taskDocs;
     }
     return { success: true, data: result };
   } catch (error) {

@@ -186,6 +186,8 @@ export interface MemoryFindParams {
   agent?: string;
   /** When true (default), apply Reciprocal Rank Fusion across FTS + vector sources. */
   useRRF?: boolean;
+  /** Return each hit as id, type, title, date and its `_next` fetch command only (T15046). */
+  compact?: boolean;
 }
 /** Result of `memory.find`. */
 export interface MemoryFindResult {

@@ -25,8 +25,15 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { capEnvelopeData } from '@cleocode/core/dispatch/envelope-cap';
+import { getFieldContext } from '../../cli/field-context.js';
+import { getProjectionOptOut } from '../../cli/projection-context.js';
 import { BUDGET_EXCEEDED_CODE, type EnforceBudgetOptions, enforceBudget } from '../lib/budget.js';
-import { BUDGET_POLICIES, type BudgetPolicy } from '../lib/budget-ceilings.js';
+import {
+  BUDGET_POLICIES,
+  type BudgetPolicy,
+  ENVELOPE_BYTE_CAP_VIEWS,
+} from '../lib/budget-ceilings.js';
 import type { DispatchError, DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 
 /**
@@ -69,6 +76,36 @@ function budgetExceededError(details: Record<string, unknown>): DispatchError {
     details,
     fix: 'Request a narrower view (e.g. add --limit, --field, or a tighter --mvi level) or raise the budget.',
   };
+}
+
+/**
+ * Cut a default envelope of a byte-capped operation to the documented cap
+ * (T15046). `--full`/`--verbose`/`--human` and `--field` ask for more and
+ * skip it.
+ *
+ * @param req - The dispatch request.
+ * @param response - The successful response; its `data` is replaced when cut.
+ */
+function applyByteCap(req: DispatchRequest, response: DispatchResponse): void {
+  if (!isByteCapped(req)) return;
+  const fullView = ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
+  const { data, capped } = capEnvelopeData(response.data, { fullView });
+  if (capped) response.data = data;
+}
+
+/**
+ * Whether a request's default envelope is byte-capped: its op is listed in
+ * {@link ENVELOPE_BYTE_CAP_VIEWS} and the caller asked for no fuller view.
+ *
+ * @param req - The dispatch request.
+ * @returns True when {@link applyByteCap} cuts the response.
+ */
+function isByteCapped(req: DispatchRequest): boolean {
+  return (
+    ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
+    !getProjectionOptOut() &&
+    !getFieldContext().field
+  );
 }
 
 /**
@@ -124,8 +161,10 @@ export function createBudgetEnforcement(): Middleware {
 
     const response = await next();
 
-    // Only enforce on successful responses with a payload and a policy.
-    if (!policy || !response.success || response.data === undefined) {
+    // Only enforce on successful responses with a payload.
+    if (!response.success || response.data === undefined) return response;
+    if (!policy) {
+      applyByteCap(req, response);
       return response;
     }
 
@@ -150,6 +189,14 @@ export function createBudgetEnforcement(): Middleware {
       return { ...response, meta: enforcedMeta };
     }
 
+    if (exceeded && isByteCapped(req)) {
+      // T15046: the oversized value sits in a field the token budget must keep;
+      // the byte cap cuts inside it and discloses the cut instead of failing.
+      response.meta = enforcedMeta;
+      applyByteCap(req, response);
+      return response;
+    }
+
     if (exceeded) {
       // Overflow that truncation could not (or was told not to) resolve.
       const beDetails = (enforcedMeta['_budgetEnforcement'] ?? {}) as Record<string, unknown>;
@@ -166,6 +213,7 @@ export function createBudgetEnforcement(): Middleware {
     if (enforcedData !== undefined) {
       response.data = enforcedData;
     }
+    applyByteCap(req, response);
     return response;
   };
 }
