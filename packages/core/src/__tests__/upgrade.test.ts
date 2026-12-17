@@ -802,7 +802,7 @@ describe('runUpgrade gives legacy docs their identity (T14288)', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('an unmigrated doc resolves as legacy with a warning; after upgrade it resolves by uid without one', async () => {
+  it('upgrade migrates an unmigrated doc; it then resolves by uid without a warning', async () => {
     const { getDb } = await import('../store/sqlite.js');
     const { docsAttachments } = await import('../store/tasks-schema.js');
     const { drainWarnings } = await import('../output.js');
@@ -825,11 +825,7 @@ describe('runUpgrade gives legacy docs their identity (T14288)', () => {
       })
       .run();
 
-    drainWarnings();
-    const before = await resolveDocRef(tmpDir, 'legacy-research');
-    expect(before?.identity).toBe('legacy');
-    expect(drainWarnings()?.map((w) => w.code)).toContain('W_DOC_NOT_MIGRATED');
-
+    // A resolve would migrate it on its own (D11279); upgrade runs first here.
     const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
     expect(
       result.actions.find((a) => a.action === 'docs_migrate')?.status,

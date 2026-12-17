@@ -235,14 +235,12 @@ describe('T14565 — supersession edges survive a successor update', () => {
   it('a pointer left on an old version row resolves through the doc history; one no history records is repaired by re-running docs supersede', async () => {
     await seed('old-guide', '# Old guide\n\nfirst\n');
     await seed('guide', '# Guide\n\nv1\n');
-    await seed('scratch', '# Scratch\n');
     await update('old-guide', '# Old guide\n\nsecond\n');
     const v1 = await createAttachmentStore().findBySlug('guide', projectRoot);
-    const scratch = await createAttachmentStore().findBySlug('scratch', projectRoot);
     await update('guide', '# Guide\n\nv2\n');
     await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
     const native = getNativeDb(projectRoot);
-    if (!native || !v1 || !scratch) throw new Error('expected a native handle and both rows');
+    if (!native || !v1) throw new Error('expected a native handle and the version row');
     const damage = async (rowId: string) => {
       native
         .prepare("UPDATE docs_attachments SET superseded_by = ? WHERE slug = 'old-guide'")
@@ -262,9 +260,15 @@ describe('T14565 — supersession edges survive a successor update', () => {
     });
     expect((await readDocLineage(projectRoot, 'guide'))?.predecessors).toEqual(['old-guide']);
 
-    // A slugless row that no doc's history records resolves to nothing.
-    native.prepare("UPDATE docs_attachments SET slug = NULL WHERE slug = 'scratch'").run();
-    await damage(scratch.metadata.id);
+    // A slugless row that no doc's history records resolves to nothing. Every
+    // slugged put gives its doc an identity and history (T14288), so the row
+    // is written raw, as an older build left it.
+    native
+      .prepare(
+        'INSERT INTO docs_attachments (id, sha256, attachment_json, created_at) VALUES (\'att-scratch\', ?, \'{"kind":"blob","mime":"text/markdown"}\', \'2026-09-01T00:00:00.000Z\')',
+      )
+      .run('5'.repeat(64));
+    await damage('att-scratch');
     expect(await readDocLineage(projectRoot, 'old-guide')).toMatchObject({
       supersededBy: null,
       currentSlug: 'old-guide',
@@ -460,7 +464,7 @@ describe('T14565 — supersession edges survive a successor update', () => {
     expect(await getDocsWikilinks(yielded, { projectRoot })).toEqual([]);
   });
 
-  it('graph neighbours resolve quietly while a legacy root keeps its migration warning (T14584 AC2)', async () => {
+  it('graph neighbours and the root resolve with no migration warning (T14584 AC2, D11279)', async () => {
     await seed('old-guide', '# Old guide\n');
     await seed('guide', '# Guide\n');
     await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
@@ -474,10 +478,10 @@ describe('T14565 — supersession edges survive a successor update', () => {
         .map((node) => node.id)
         .sort(),
     ).toEqual(['guide', 'old-guide']);
+    // Every doc has its identity (D11279): nothing resolves through a legacy row.
     const warnings =
       drainWarnings()?.filter((warning) => warning.code === 'W_DOC_NOT_MIGRATED') ?? [];
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]?.message).toContain("'old-guide'");
+    expect(warnings).toHaveLength(0);
   });
 
   it('refuses reuse of a live successor with an actionable content fix (T14584 AC2)', async () => {
