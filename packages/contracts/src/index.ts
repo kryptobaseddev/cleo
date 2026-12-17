@@ -921,6 +921,7 @@ export {
 } from './graph.js';
 // === Heavy-command provider hook (T12983 / Epic T12978) ===
 export type {
+  CodexGlobalHookPlan,
   CodexProjectHookMigration,
   HeavyCommandHookMode,
   HeavyCommandHookProvider,

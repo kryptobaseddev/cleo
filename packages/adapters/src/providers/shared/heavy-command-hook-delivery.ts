@@ -42,6 +42,7 @@ import { findOnPath } from '@cleocode/paths';
 import { projectClaudeSettingsPath } from '../claude-code/paths.js';
 import {
   CLAUDE_LOCAL_SETTINGS,
+  CODEX_USER_ORDER_REMEDY,
   codexGlobalHooksPath,
   excludeLocalSettingsFromGit,
   HEAVY_COMMAND_HOOK_ID,
@@ -58,11 +59,13 @@ import {
   OLDER_CLEO_MARKER_PREFIX,
   OPENCODE_PLUGIN_FILE,
   opencodeHeavyCommandPluginSource,
+  planCodexGlobalHooks,
   planCodexProjectHookMigration,
   sessionEndHookObject,
   stopDispatchHookObject,
   subagentStartHookObject,
   syncClaudeCodeHeavyCommandHook,
+  syncCodexGlobalHooks,
   syncCodexHeavyCommandHook,
   syncJsonSessionEndHook,
   syncJsonStopDispatchHook,
@@ -264,7 +267,11 @@ export async function syncProjectStopDispatch(
   }
   try {
     if (provider === 'claude-code') target = projectClaudeSettingsPath(projectDir);
-    const status = await syncJsonStopDispatchHook(target, provider, true);
+    // Codex: surgically, in the user-global file, leaving the user's hooks where they are.
+    const status =
+      provider === 'codex'
+        ? await syncCodexGlobalHooks(process.env, ['Stop'])
+        : await syncJsonStopDispatchHook(target, provider, true);
     if (provider === 'claude-code') {
       // T13913: the Stop no longer ends the session; SessionEnd does.
       await syncJsonSessionEndHook(target, true);
@@ -336,7 +343,7 @@ async function syncProvider(
         status: 'needs-consent',
         target,
         reason: err.message,
-        remedy: CODEX_TRACKED_REMEDY,
+        remedy: err.remedy ?? CODEX_TRACKED_REMEDY,
       };
     }
     if (err instanceof HeavyHookPathBlockedError) {
@@ -563,7 +570,14 @@ function inspectCodex(
       ...base,
       state: 'outdated',
       detail: `CLEO's Codex hooks are still in ${legacy.map((step) => step.path).join(', ')}: Codex asks to trust a project hook again in every checkout path, so unattended workers never become ready; they belong in ${target}`,
-      remedy: tracked ? CODEX_TRACKED_REMEDY : CODEX_MIGRATION_REMEDY,
+      remedy: tracked
+        ? CODEX_TRACKED_REMEDY
+        : legacy.some((step) => step.action === 'keep-user-order')
+          ? `${CODEX_USER_ORDER_REMEDY} (${legacy
+              .filter((step) => step.action === 'keep-user-order')
+              .map((step) => step.path)
+              .join(', ')})`
+          : CODEX_MIGRATION_REMEDY,
     };
   }
   const presence = jsonHookPresence(target, 'codex');
@@ -851,4 +865,6 @@ export const heavyHookDeliveryApi: HeavyHookDeliveryApi = Object.freeze({
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
   planCodexProjectHookMigration: (projectDir: string) => planCodexProjectHookMigration(projectDir),
+  planCodexGlobalHooks: (env?: Readonly<Record<string, string | undefined>>) =>
+    planCodexGlobalHooks(env),
 });

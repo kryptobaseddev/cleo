@@ -278,8 +278,29 @@ export interface CodexProjectHookMigration {
    * - `delete-file` — it holds nothing but CLEO's hooks, so CLEO created it: deleted.
    * - `remove-entries` — only CLEO's hook objects go; the user's entries stay.
    * - `keep-tracked` — git tracks it (the team's file): left for a team change.
+   * - `keep-user-order` — a CLEO hook sits before a user hook; removing it
+   *   would move the user's hook, and Codex keys trust by
+   *   `<path>:<event>:<group>:<handler>`, so it is left for the user to remove.
    */
-  readonly action: 'delete-file' | 'remove-entries' | 'keep-tracked';
+  readonly action: 'delete-file' | 'remove-entries' | 'keep-tracked' | 'keep-user-order';
+}
+
+/**
+ * What CLEO would write to the user-global Codex `$CODEX_HOME/hooks.json`
+ * (T14999), as `cleo doctor heavy-command-hook --dry-run` lists it.
+ */
+export interface CodexGlobalHookPlan {
+  /** The file, absolute. */
+  readonly path: string;
+  /**
+   * - `install` — CLEO's hooks are appended after the user's.
+   * - `update` — a stale CLEO hook is replaced in place, or a trailing duplicate removed.
+   * - `unchanged` — nothing to write.
+   * - `blocked` / `unreadable` — the path is not a directory, or the file is not valid JSON.
+   */
+  readonly action: 'install' | 'update' | 'unchanged' | 'blocked' | 'unreadable';
+  /** CLEO hook objects left in place because a user hook follows them. */
+  readonly held: number;
 }
 
 /** Options for the project-level delivery functions (all injectable for tests). */
@@ -353,4 +374,12 @@ export interface HeavyHookDeliveryApi {
   readonly planCodexProjectHookMigration?: (
     projectDir: string,
   ) => readonly CodexProjectHookMigration[];
+  /**
+   * Read-only: what `cleo doctor heavy-command-hook --fix` would write to the
+   * user-global Codex `$CODEX_HOME/hooks.json` (T14999). Optional: an older
+   * adapters build lacks it. Never throws.
+   */
+  readonly planCodexGlobalHooks?: (
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => Promise<CodexGlobalHookPlan>;
 }

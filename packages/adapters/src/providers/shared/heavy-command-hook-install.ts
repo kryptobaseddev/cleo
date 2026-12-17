@@ -47,8 +47,19 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { updateJsonConfigFile } from '@cleocode/caamp';
-import type { CodexProjectHookMigration, HeavyCommandHookMode } from '@cleocode/contracts';
+import { editJsonConfigFile, readManagedJsonConfigFile } from '@cleocode/caamp/atomic';
+import type {
+  CodexGlobalHookPlan,
+  CodexProjectHookMigration,
+  HeavyCommandHookMode,
+  HookJsonValue,
+} from '@cleocode/contracts';
+import type {
+  HookConfigEdit,
+  HookConfigObject,
+} from '@cleocode/contracts/project-hook-delivery.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { appendHookEntry, CLEO_HOOK_MARKER, hookMap, isPlainObject } from './hook-config.js';
 
@@ -874,15 +885,19 @@ export function unexcludeLocalSettingsFromGit(projectDir: string): boolean {
 export class HeavyHookSharedConfigError extends Error {
   /** The project's own config file(s). */
   readonly path: string;
+  /** The exact step that resolves it, when it is not a team change. */
+  readonly remedy?: string;
 
   /**
    * @param path - the config file(s).
    * @param why - what makes it the project's own.
+   * @param remedy - the exact step that resolves it (default: a team change).
    */
-  constructor(path: string, why: string) {
+  constructor(path: string, why: string, remedy?: string) {
     super(`${path} ${why}, so CLEO does not write or hide it`);
     this.name = 'HeavyHookSharedConfigError';
     this.path = path;
+    if (remedy !== undefined) this.remedy = remedy;
   }
 }
 
@@ -903,26 +918,261 @@ export function codexGlobalHooksPath(
   return join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'hooks.json');
 }
 
+/** CLEO's Codex hook objects: heavy-command, the Stop dispatcher and the Stop hooks it folded in. */
+function isCodexCleoHook(hook: unknown): boolean {
+  return isHeavyHookObject(hook) || isStopDispatchHookObject(hook) || isFoldedStopHook(hook);
+}
+
+/** A value as the surgical JSON writer takes it. */
+function hookJson(value: unknown): HookJsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (Array.isArray(value)) return value.map(hookJson);
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, hookJson(item)]));
+  }
+  throw new Error(`not a JSON value: ${String(value)}`);
+}
+
+/** The hook objects of one matcher group (none when it is malformed). */
+function groupHooks(group: unknown): readonly unknown[] {
+  return isPlainObject(group) && Array.isArray(group.hooks) ? group.hooks : [];
+}
+
+/** Surgical edits for one event, and the CLEO hooks they leave in place. */
+interface CodexEventEdits {
+  readonly edits: HookConfigEdit[];
+  /** CLEO hook objects left because a user hook follows them. */
+  readonly held: number;
+  /** `installed` (CLEO's group appended), `updated`, `removed` or `unchanged`. */
+  readonly result: HeavyHookSyncResult;
+}
+
+/**
+ * Plan the edits that make one event hold CLEO's `desired` group once (or,
+ * with `null`, none of CLEO's hooks) without moving a user hook. Codex keys
+ * hook trust by `<path>:<event>:<group>:<handler>`, so a user's hook must keep
+ * its indexes: CLEO's group is appended after the user's, a stale CLEO hook is
+ * replaced where it sits, and a CLEO hook is removed only when no user hook
+ * follows it (later ones are `held`). Removals run last-first, so each path
+ * still addresses the node it names.
+ *
+ * @param event - the hook event (`PreToolUse`, `Stop`).
+ * @param groups - the event's matcher groups as parsed.
+ * @param desired - CLEO's group, or `null` to remove CLEO's hooks.
+ * @param isMine - which hook objects are CLEO's.
+ */
+function planCodexEvent(
+  event: string,
+  groups: readonly unknown[],
+  desired: Record<string, unknown> | null,
+  isMine: (hook: unknown) => boolean,
+): CodexEventEdits {
+  const slots: Array<{ readonly group: number; readonly handler: number }> = [];
+  groups.forEach((group, g) => {
+    groupHooks(group).forEach((hook, h) => {
+      if (isMine(hook)) slots.push({ group: g, handler: h });
+    });
+  });
+  const edits: HookConfigEdit[] = [];
+  let result: HeavyHookSyncResult = 'unchanged';
+  const keep = desired === null ? undefined : slots[0];
+  if (desired !== null && keep === undefined) {
+    edits.push({ path: ['hooks', event, groups.length], value: hookJson(desired), insert: true });
+    return { edits, held: 0, result: 'installed' };
+  }
+  if (desired !== null && keep !== undefined) {
+    const group = groups[keep.group];
+    const own = groupHooks(group);
+    if (own.length === 1) {
+      if (!isDeepStrictEqual(group, desired)) {
+        edits.push({ path: ['hooks', event, keep.group], value: hookJson(desired) });
+        result = 'updated';
+      }
+    } else {
+      const wanted = groupHooks(desired)[0];
+      if (!isDeepStrictEqual(own[keep.handler], wanted)) {
+        edits.push({
+          path: ['hooks', event, keep.group, 'hooks', keep.handler],
+          value: hookJson(wanted),
+        });
+        result = 'updated';
+      }
+    }
+  }
+  const extras = slots.filter((slot) => slot !== keep);
+  // Walk back from the last hook: CLEO extras form a removable tail until the first other hook.
+  const removable = new Set<string>();
+  outer: for (let g = groups.length - 1; g >= 0; g--) {
+    const hooks = groupHooks(groups[g]);
+    for (let h = hooks.length - 1; h >= 0; h--) {
+      if (!extras.some((slot) => slot.group === g && slot.handler === h)) break outer;
+      removable.add(`${g}:${h}`);
+    }
+  }
+  const held = extras.length - removable.size;
+  if (removable.size === 0) return { edits, held, result };
+  const emptied = groups.every((group, g) =>
+    groupHooks(group).every((_, h) => removable.has(`${g}:${h}`)),
+  );
+  if (emptied && desired === null) {
+    edits.push({ path: ['hooks', event] });
+    return { edits, held, result: 'removed' };
+  }
+  for (let g = groups.length - 1; g >= 0; g--) {
+    const hooks = groupHooks(groups[g]);
+    const gone = hooks.filter((_, h) => removable.has(`${g}:${h}`)).length;
+    if (gone === 0) break;
+    if (gone === hooks.length) {
+      edits.push({ path: ['hooks', event, g] });
+      continue;
+    }
+    for (let h = hooks.length - 1; h >= hooks.length - gone; h--) {
+      edits.push({ path: ['hooks', event, g, 'hooks', h] });
+    }
+    break;
+  }
+  return {
+    edits,
+    held,
+    result: result === 'unchanged' ? (desired === null ? 'removed' : 'updated') : result,
+  };
+}
+
+/** CLEO's Codex group per event, and which hook objects each event's sync owns. */
+const CODEX_GLOBAL_EVENTS: Readonly<
+  Record<
+    'PreToolUse' | 'Stop',
+    { readonly desired: () => Record<string, unknown>; readonly isMine: (hook: unknown) => boolean }
+  >
+> = {
+  PreToolUse: { desired: () => heavyCommandHookEntry('codex'), isMine: isHeavyHookObject },
+  Stop: {
+    desired: () => ({ hooks: [stopDispatchHookObject('codex')] }),
+    isMine: (hook) => isStopDispatchHookObject(hook) || isFoldedStopHook(hook),
+  },
+};
+
+/** The edits that bring a parsed global file to CLEO's hooks for `events`. */
+function codexGlobalEdits(
+  config: HookConfigObject,
+  events: readonly ('PreToolUse' | 'Stop')[],
+): {
+  readonly edits: HookConfigEdit[];
+  readonly held: number;
+  readonly result: HeavyHookSyncResult;
+} {
+  const hooks = config.hooks;
+  if (hooks === undefined) {
+    const value = Object.fromEntries(
+      events.map((event) => [event, [CODEX_GLOBAL_EVENTS[event].desired()]]),
+    );
+    return { edits: [{ path: ['hooks'], value: hookJson(value) }], held: 0, result: 'installed' };
+  }
+  if (!isPlainObject(hooks)) throw new Error('"hooks" is not an object');
+  const edits: HookConfigEdit[] = [];
+  let held = 0;
+  let result: HeavyHookSyncResult = 'unchanged';
+  for (const event of events) {
+    const { desired, isMine } = CODEX_GLOBAL_EVENTS[event];
+    const groups = hooks[event];
+    if (groups === undefined) {
+      edits.push({ path: ['hooks', event], value: hookJson([desired()]) });
+      result = 'installed';
+      continue;
+    }
+    if (!Array.isArray(groups)) throw new Error(`"hooks.${event}" is not an array`);
+    const planned = planCodexEvent(event, groups, desired(), isMine);
+    edits.push(...planned.edits);
+    held += planned.held;
+    if (planned.result === 'installed') result = 'installed';
+    else if (planned.result !== 'unchanged' && result === 'unchanged') result = 'updated';
+  }
+  return { edits, held, result };
+}
+
 /**
  * Install or refresh CLEO's Codex `PreToolUse` heavy-command hook and its Stop
- * dispatcher in {@link codexGlobalHooksPath}, once and idempotently: a stale
- * copy is replaced in place, duplicates collapse, user hooks stay (T14999).
+ * dispatcher in {@link codexGlobalHooksPath}, once and idempotently, editing
+ * the file surgically so the user's text stays byte-identical and no user hook
+ * moves (Codex keys trust by `<path>:<event>:<group>:<handler>`): CLEO's
+ * groups are appended after the user's, a stale one is replaced in place, and
+ * a duplicate is removed only when no user hook follows it (T14999).
  *
  * @param env - environment (`CODEX_HOME`, `HOME`).
+ * @param events - the events to sync (the goal install writes only `Stop`).
  * @returns what changed in the global file.
  */
 export async function syncCodexGlobalHooks(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  events: readonly ('PreToolUse' | 'Stop')[] = ['PreToolUse', 'Stop'],
 ): Promise<HeavyHookSyncResult> {
   const file = codexGlobalHooksPath(env);
-  const heavy = await syncJsonHeavyCommandHook(file, 'codex', 'rewrite');
-  const stop = await syncJsonStopDispatchHook(file, 'codex', true);
-  return heavy !== 'unchanged' ? heavy : stop;
+  ensureParentDir(file);
+  if (events.includes('PreToolUse')) clearOlderCleoMarkers();
+  let result: HeavyHookSyncResult = 'unchanged';
+  await editJsonConfigFile(file, (config) => {
+    const planned = codexGlobalEdits(config, events);
+    result = planned.result;
+    return planned.edits;
+  });
+  return result;
 }
 
-/** CLEO's Codex hook objects: heavy-command, the Stop dispatcher and the Stop hooks it folded in. */
-function isCodexCleoHook(hook: unknown): boolean {
-  return isHeavyHookObject(hook) || isStopDispatchHookObject(hook) || isFoldedStopHook(hook);
+/**
+ * Read-only: what {@link syncCodexGlobalHooks} would write, for
+ * `cleo doctor heavy-command-hook --dry-run` (T14999). Never throws.
+ *
+ * @param env - environment (`CODEX_HOME`, `HOME`).
+ */
+export async function planCodexGlobalHooks(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<CodexGlobalHookPlan> {
+  const path = codexGlobalHooksPath(env);
+  if (nonDirectoryAncestor(dirname(path)) !== null) return { path, action: 'blocked', held: 0 };
+  try {
+    const planned = codexGlobalEdits(await readManagedJsonConfigFile(path), ['PreToolUse', 'Stop']);
+    const action =
+      planned.result === 'installed'
+        ? 'install'
+        : planned.edits.length > 0
+          ? 'update'
+          : 'unchanged';
+    return { path, action, held: planned.held };
+  } catch {
+    return { path, action: 'unreadable', held: 0 };
+  }
+}
+
+/** Whether the global file already holds CLEO's current Codex hooks. */
+function codexGlobalHooksCurrent(env: Readonly<Record<string, string | undefined>>): boolean {
+  const config = readJson(codexGlobalHooksPath(env));
+  return (
+    isPlainObject(config) &&
+    codexGlobalEdits(hookConfig(config), ['PreToolUse', 'Stop']).edits.length === 0
+  );
+}
+
+/** A parsed JSON object as the surgical planner reads it. */
+function hookConfig(config: Record<string, unknown>): HookConfigObject {
+  const value = hookJson(config);
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {};
+}
+
+/** CLEO's Codex hooks in a parsed project file: the edits that remove them, and those held. */
+function codexRemovalEdits(config: Record<string, unknown>): CodexEventEdits {
+  const hooks = config.hooks;
+  const edits: HookConfigEdit[] = [];
+  let held = 0;
+  if (!isPlainObject(hooks)) return { edits, held, result: 'unchanged' };
+  for (const event of CODEX_CLEO_EVENTS) {
+    const groups = hooks[event];
+    if (!Array.isArray(groups)) continue;
+    const planned = planCodexEvent(event, groups, null, isCodexCleoHook);
+    edits.push(...planned.edits);
+    held += planned.held;
+  }
+  return { edits, held, result: edits.length > 0 ? 'removed' : 'unchanged' };
 }
 
 /** The events CLEO's Codex hooks sit on. */
@@ -1013,7 +1263,9 @@ export function planCodexProjectHookMigration(
         ? 'keep-tracked'
         : onlyCodexCleoHooks(config)
           ? 'delete-file'
-          : 'remove-entries',
+          : isPlainObject(config) && codexRemovalEdits(config).held > 0
+            ? 'keep-user-order'
+            : 'remove-entries',
     });
   }
   return steps;
@@ -1022,8 +1274,10 @@ export function planCodexProjectHookMigration(
 /**
  * Move CLEO's Codex hooks out of project `.codex/hooks.json` files (the
  * project and its linked worktrees): a file holding nothing else is deleted
- * with CLEO's `info/exclude` line, otherwise only CLEO's hook objects go and
- * user entries stay. A file git tracks is left as it is (a team change).
+ * with CLEO's `info/exclude` line, otherwise only CLEO's hook objects go,
+ * edited surgically so the user's text stays byte-identical and no user hook
+ * moves. A file git tracks (a team change), or whose CLEO hook sits before a
+ * user hook (removing it would re-key the user's Codex trust), is left as it is.
  *
  * @param projectDir - the project root.
  * @returns the plan it carried out ({@link planCodexProjectHookMigration}).
@@ -1033,28 +1287,29 @@ export async function migrateProjectCodexHooks(
 ): Promise<readonly CodexProjectHookMigration[]> {
   const plan = planCodexProjectHookMigration(projectDir);
   for (const step of plan) {
-    if (step.action === 'keep-tracked') continue;
+    if (step.action === 'keep-tracked' || step.action === 'keep-user-order') continue;
     // Re-read: the file may have gained a user entry since the plan.
     if (step.action === 'delete-file' && onlyCodexCleoHooks(readJson(step.path))) {
       rmSync(step.path, { force: true });
       unexcludeHookFileFromGit(dirname(dirname(step.path)), CODEX_HOOKS_FILE);
       continue;
     }
-    await updateJsonConfigFile(step.path, (config) => {
-      const hooks = hookMap(config);
-      let changed = false;
-      for (const event of CODEX_CLEO_EVENTS) {
-        const groups = hooks[event];
-        if (!Array.isArray(groups)) continue;
-        if (placeHeavyHook(hooks, null, event, isCodexCleoHook).changed) changed = true;
-        const left = hooks[event];
-        if (Array.isArray(left) && left.length === 0) delete hooks[event];
-      }
-      return changed;
+    await editJsonConfigFile(step.path, (config) => {
+      const planned = codexRemovalEdits(config);
+      // Re-checked under the lock: a hook added since the plan may now follow CLEO's.
+      return planned.held > 0 ? [] : planned.edits;
     });
   }
   return plan;
 }
+
+/** Why a project `.codex/hooks.json` whose CLEO hook sits before a user hook is left alone. */
+const CODEX_USER_ORDER_REASON =
+  "holds CLEO's Codex hooks before your own hooks, and removing them would move yours";
+
+/** The step that resolves {@link CODEX_USER_ORDER_REASON}. */
+export const CODEX_USER_ORDER_REMEDY =
+  "remove CLEO's entries (# cleo-hook) from it by hand: your own hooks then move to new positions, so Codex asks you to trust them again in /hooks";
 
 /** Why a tracked project `.codex/hooks.json` with CLEO's hooks is left alone. */
 const CODEX_TRACKED_REASON =
@@ -1069,26 +1324,38 @@ const CODEX_TRACKED_REASON =
  * @param projectDir - the project root.
  * @param mode - the resolved hook mode.
  * @param env - environment (`CODEX_HOME`, `HOME`).
- * @param writeGlobal - write the user-global file; `false` only migrates
- *   project files, for a caller that has checked the global hooks are current.
+ * @param writeGlobal - write the user-global file; only the owner's explicit
+ *   `cleo doctor heavy-command-hook --fix` passes `true`. Without it, project
+ *   files are migrated only once the global file holds CLEO's current hooks, so
+ *   the hooks never disappear in between.
  * @returns what changed: the global file's result, else `updated`/`removed`
  *   when only project files were migrated.
  * @throws {HeavyHookSharedConfigError} when a tracked project file still holds
- *   CLEO's hooks (the global install has already happened).
+ *   CLEO's hooks, or one holds them before the user's own (the global install
+ *   has already happened).
  */
 export async function syncCodexHeavyCommandHook(
   projectDir: string,
   mode: HeavyCommandHookMode,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  writeGlobal = true,
+  writeGlobal = false,
 ): Promise<HeavyHookSyncResult> {
   const result = mode === 'off' || !writeGlobal ? 'unchanged' : await syncCodexGlobalHooks(env);
+  if (mode !== 'off' && !codexGlobalHooksCurrent(env)) return result;
   const steps = await migrateProjectCodexHooks(projectDir);
   const tracked = steps.filter((step) => step.action === 'keep-tracked');
   if (tracked.length > 0) {
     throw new HeavyHookSharedConfigError(
       tracked.map((step) => step.path).join(', '),
       CODEX_TRACKED_REASON,
+    );
+  }
+  const ordered = steps.filter((step) => step.action === 'keep-user-order');
+  if (ordered.length > 0) {
+    throw new HeavyHookSharedConfigError(
+      ordered.map((step) => step.path).join(', '),
+      CODEX_USER_ORDER_REASON,
+      CODEX_USER_ORDER_REMEDY,
     );
   }
   if (result !== 'unchanged' || steps.length === 0) return result;

@@ -21,6 +21,7 @@
  */
 
 import type {
+  CodexGlobalHookPlan,
   CodexProjectHookMigration,
   HeavyCommandHookMode,
   HeavyHookCliProbe,
@@ -171,6 +172,24 @@ export async function planCodexHookMigrationFor(
 ): Promise<readonly CodexProjectHookMigration[]> {
   const api = options.api ?? (await loadHeavyHookDelivery());
   return api.planCodexProjectHookMigration?.(projectRoot) ?? [];
+}
+
+/**
+ * Read-only: what `cleo doctor heavy-command-hook --fix` would write to the
+ * user-global Codex `$CODEX_HOME/hooks.json` (T14999), for `--dry-run`.
+ *
+ * @param options - environment; `api` replaces the run-time loaded adapters module.
+ * @returns the plan, or `null` from an adapters build without it.
+ * @throws only when the adapters module cannot be loaded.
+ */
+export async function planCodexGlobalHookFor(
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly api?: HeavyHookDeliveryApi;
+  } = {},
+): Promise<CodexGlobalHookPlan | null> {
+  const api = options.api ?? (await loadHeavyHookDelivery());
+  return (await api.planCodexGlobalHooks?.(options.env)) ?? null;
 }
 
 /**

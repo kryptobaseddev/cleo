@@ -699,14 +699,12 @@ describe('installer wiring', () => {
       heavyCommandHook: 'rewrite',
     });
     expect([codex.details?.heavyCommandHook, opencode.details?.heavyCommandHook]).toEqual([
-      'installed',
+      'unchanged',
       'installed',
     ]);
-    // Codex's land in the user-global hooks.json, never the project's (T14999).
+    // Codex's hooks are user-global, and only cleo doctor heavy-command-hook --fix
+    // writes that file (T14999 review): the provider install writes neither file.
     expect(existsSync(join(project, '.codex', 'hooks.json'))).toBe(false);
-    const global = join(process.env.HOME as string, '.codex', 'hooks.json');
-    const hooks = JSON.parse(readFileSync(global, 'utf-8'));
-    expect(hooks.hooks.PreToolUse).toEqual([heavyCommandHookEntry('codex')]);
-    expect(hooks.hooks.Stop).toEqual([{ hooks: [stopDispatchHookObject('codex')] }]);
+    expect(existsSync(join(process.env.HOME as string, '.codex', 'hooks.json'))).toBe(false);
   });
 });

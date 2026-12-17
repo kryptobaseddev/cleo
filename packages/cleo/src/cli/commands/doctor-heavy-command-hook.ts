@@ -8,7 +8,8 @@
  * machine (T13124). Read-only by default. `--fix` installs or refreshes the
  * hook (project-level config files, plus Codex's user-global
  * `$CODEX_HOME/hooks.json`, T14999) and moves CLEO's Codex hooks out of project
- * `.codex/hooks.json` files; `--dry-run` lists that move and writes nothing.
+ * `.codex/hooks.json` files; `--dry-run` lists both the user-global write and
+ * that move, and writes nothing.
  *
  * @task T13124
  */
@@ -19,6 +20,7 @@ import {
   heavyHookPresent,
   inspectHeavyCommandHooks,
   isHeavyHookProblem,
+  planCodexGlobalHookFor,
   planCodexHookMigrationFor,
   probeHeavyHookCliFor,
 } from '@cleocode/core/resources/heavy-command-hook-delivery.js';
@@ -48,7 +50,7 @@ export const doctorHeavyCommandHookCommand = defineCommand({
     'dry-run': {
       type: 'boolean',
       description:
-        "List the project .codex/hooks.json files (and linked worktrees') whose CLEO hooks --fix would move to the user-global file; writes nothing",
+        "List what --fix would write to the user-global $CODEX_HOME/hooks.json and the project .codex/hooks.json files (and linked worktrees') whose CLEO hooks it would move there; writes nothing",
     },
     json: { type: 'boolean', description: 'Output as JSON' },
     human: { type: 'boolean', description: 'Force human-readable output' },
@@ -57,6 +59,7 @@ export const doctorHeavyCommandHookCommand = defineCommand({
   async run({ args }) {
     const projectRoot = getProjectRoot();
     const dryRun = args['dry-run'] === true;
+    const codexGlobal = dryRun ? await planCodexGlobalHookFor() : undefined;
     const codexMigration = dryRun ? await planCodexHookMigrationFor(projectRoot) : undefined;
     const fixApplied = args.fix === true && !dryRun;
     const outcomes = fixApplied
@@ -78,6 +81,7 @@ export const doctorHeavyCommandHookCommand = defineCommand({
         cli,
         fixApplied,
         outcomes,
+        ...(codexGlobal === undefined ? {} : { codexGlobal }),
         ...(codexMigration === undefined ? {} : { codexMigration }),
         healthy: problems.length === 0 && !cliProblem,
       },

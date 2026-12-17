@@ -645,8 +645,10 @@ Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.jso
 (a `.cleo/` at or above the cwd). `cleo init`/`cleo upgrade` never write that user-global file
 (T13409): they report Codex `needs-consent` until `cleo doctor heavy-command-hook --fix` installs it.
 `cleo doctor heavy-command-hook` reports CLEO hooks left in a
-project or worktree `.codex/hooks.json`; `--dry-run` lists them, `--fix` moves them (user entries
-and tracked files stay). Trusting the hooks in Codex `/hooks` stays the owner's step.
+project or worktree `.codex/hooks.json`; `--dry-run` lists the global write and those files, `--fix`
+makes both. Edits are surgical and never move a user hook (Codex keys trust by
+`<path>:<event>:<group>:<handler>`): CLEO's groups go after the user's, and a CLEO hook before a user
+hook is left for the user to remove. Tracked files stay. Trusting the hooks in Codex `/hooks` stays the owner's step.
 
 Project business rules live in tracked `.cleo/hooks.json`; generated provider entries
 are delivery outputs. hooks-v1 was promoted in v2026.10.17 and is released in source
