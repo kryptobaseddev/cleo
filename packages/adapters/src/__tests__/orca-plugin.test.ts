@@ -267,7 +267,7 @@ describe('workspace selection', () => {
   it('marks the focused workspace only when exactly one matches', () => {
     const focus = { displayName: 'app', branch: 'main' };
     const ambiguous = buildWorkspaceOptions([local, twin], focus);
-    expect(ambiguous.focus).toEqual({ name: 'app', matches: 2 });
+    expect(ambiguous.focus).toEqual({ name: 'app', workspaceId: null, matches: 2 });
     expect(ambiguous.workspaces.map((workspace) => workspace.focused)).toEqual([false, false]);
     const unique = buildWorkspaceOptions([local, remote], focus);
     expect(unique.workspaces.map((workspace) => workspace.focused)).toEqual([true, false]);
@@ -432,16 +432,48 @@ describe('plugin manifest', () => {
     ),
   );
 
-  it('asks Orca for workspace:read only and contributes one panel and one command', () => {
+  it('asks Orca only for the capabilities v2 uses, under the 1.4.276 floor', () => {
     expect(manifest.manifestVersion).toBe(2);
+    expect(manifest.version).toBe('0.2.0');
     expect(manifest.execution).toBe('trusted-worker');
-    expect(manifest.engines.orca).toBe('>=1.4.255');
-    expect(manifest.capabilities).toEqual([{ kind: 'workspace:read' }]);
-    expect(Object.keys(manifest.contributes).sort()).toEqual(['commands', 'panels']);
+    expect(manifest.engines.orca).toBe('>=1.4.276');
+    expect(manifest.capabilities.map((capability: { kind: string }) => capability.kind)).toEqual([
+      'workspace:read',
+      'workspace:write',
+      'agent:read',
+      'agent:launch',
+      'history:read',
+      'notifications:show',
+      'settings:own',
+    ]);
+    expect(Object.keys(manifest.contributes).sort()).toEqual([
+      'commands',
+      'events',
+      'hooks',
+      'mcpServers',
+      'panels',
+      'settings',
+      'statusBarItems',
+    ]);
     expect(manifest.contributes.panels).toHaveLength(1);
     expect(manifest.contributes.panels[0].ui).toBe('components');
-    expect(manifest.contributes.commands).toEqual([
-      { id: 'cleo.refresh', title: 'CLEO: Refresh Tasks' },
+    expect(manifest.contributes.commands.map((command: { id: string }) => command.id)).toEqual([
+      'cleo.refresh',
+      'cleo.openPortfolio',
+      'cleo.startFocusedTask',
+      'cleo.completeFocusedTask',
+    ]);
+    expect(manifest.contributes.events).toEqual([
+      { on: 'workspace.changed' },
+      { on: 'agent.status.changed' },
+    ]);
+    expect(manifest.contributes.hooks).toEqual([{ event: 'agent.launch.before' }]);
+    expect(manifest.contributes.statusBarItems.map((item: { id: string }) => item.id)).toEqual([
+      'current-task',
+    ]);
+    expect(manifest.contributes.mcpServers).toEqual([
+      { name: 'mbx', command: 'agentmbx', args: ['mcp'] },
+      { name: 'cleo-nexus', url: 'https://api.cleocode.dev/mcp' },
     ]);
   });
 });
@@ -494,7 +526,7 @@ describe('worker handlers', () => {
       ['app — /work/app-2', null, false],
       ['server (remote: ssh:build)', 'remote', true],
     ]);
-    expect(answer.focus).toEqual({ name: 'server', matches: 1 });
+    expect(answer.focus).toEqual({ name: 'server', workspaceId: null, matches: 1 });
   });
 
   it('still lists workspaces when Orca cannot say which one is focused', async () => {

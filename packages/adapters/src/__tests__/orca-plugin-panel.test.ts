@@ -12,14 +12,20 @@
 import type { Atom, AtomOptions, PanelContext, PluginBridgeApi, ReadonlyAtom } from 'orca';
 import type { HostCallArgs, HostMethodFor, HostResult } from 'orca/host';
 import type { OrcaWorkerApi, PanelsApi } from 'orca/worker';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type CellFactory,
   createPanelState,
+  describeWrite,
   type PanelRequests,
 } from '../../orca-plugin/src/panel-state.ts';
+import { createViewState, isPanelView } from '../../orca-plugin/src/panel-views.ts';
 import type {
+  AgentStarted,
   CleoFailure,
+  ProjectSummary,
+  TaskActionRequest,
+  TaskActionResult,
   TaskDetail,
   TaskDetailRequest,
   TaskListRequest,
@@ -48,7 +54,12 @@ const OTHER = option({ id: 'ws-other', path: '/work/other', name: 'other', label
 const REMOTE = option({ id: 'ws-ssh', hostId: 'ssh:build', path: '/srv/app', blocked: 'remote' });
 
 function listing(workspaces: WorkspaceOption[]): WorkspaceList {
-  return { ok: true, workspaces, truncated: false, focus: { name: null, matches: 0 } };
+  return {
+    ok: true,
+    workspaces,
+    truncated: false,
+    focus: { name: null, workspaceId: null, matches: 0 },
+  };
 }
 
 function page(ids: string[], overrides: Partial<TaskPage> = {}): TaskPage {
@@ -108,14 +119,34 @@ type Answers = {
   workspaces?: () => Promise<WorkspaceList | CleoFailure> | WorkspaceList | CleoFailure;
   tasks?: (input: TaskListRequest) => Promise<TaskPage | CleoFailure> | TaskPage | CleoFailure;
   task?: (input: TaskDetailRequest) => Promise<TaskDetail | CleoFailure> | TaskDetail | CleoFailure;
+  action?: (
+    input: TaskActionRequest,
+  ) => Promise<TaskActionResult | CleoFailure> | TaskActionResult | CleoFailure;
+};
+
+/** A project summary with no current task. */
+const SUMMARY: ProjectSummary = {
+  ok: true,
+  project: 'app',
+  counts: { pending: 1, active: 0, blocked: 0, done: 2, open: 1 },
+  current: null,
+  seen: [],
 };
 
 /** A panel state over plain variables, with every worker request recorded. */
 function panel(answers: Answers, saved: Record<string, unknown> = {}) {
-  const asked: { tasks: TaskListRequest[]; task: TaskDetailRequest[]; workspaces: number } = {
+  const asked: {
+    tasks: TaskListRequest[];
+    task: TaskDetailRequest[];
+    workspaces: number;
+    actions: TaskActionRequest[];
+    launches: number;
+  } = {
     tasks: [],
     task: [],
     workspaces: 0,
+    actions: [],
+    launches: 0,
   };
   const persisted: Record<string, unknown> = { ...saved };
   const cell: CellFactory = <T>(initial: T, persistKey?: string) => {
@@ -141,6 +172,18 @@ function panel(answers: Answers, saved: Record<string, unknown> = {}) {
     task: async (input) => {
       asked.task.push(input);
       return (answers.task ?? ((request) => detailOf(request.taskId)))(input);
+    },
+    summary: async () => SUMMARY,
+    action: async (input) => {
+      asked.actions.push(input);
+      return (
+        answers.action ??
+        ((request) => ({ ok: true, taskId: request.taskId, action: request.action }))
+      )(input);
+    },
+    launch: async (): Promise<AgentStarted> => {
+      asked.launches += 1;
+      return { ok: true, terminalId: 'term-1', started: true };
     },
   };
   return { state: createPanelState(cell, requests), asked, persisted };
@@ -354,16 +397,14 @@ describe('cancel', () => {
   it('counts a read in flight and drops its answer once cancelled', async () => {
     const slow = deferred<TaskPage>();
     let hold = false;
-    const { state } = panel(
+    const { state, asked } = panel(
       { tasks: () => (hold ? slow.promise : page(['T100'])) },
       { selection: CHOSEN },
     );
     await state.refresh();
     hold = true;
     const refreshing = state.refresh();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(asked.tasks).toHaveLength(2));
     expect(state.pending.get()).toBe(1);
 
     state.cancel();
@@ -394,14 +435,202 @@ describe('cancel', () => {
     asked.task.length = 0;
     hold = true;
     const refreshing = state.refresh();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(asked.tasks).toHaveLength(1));
     state.dispose();
     slow.resolve(page(['T100']));
     await refreshing;
     expect(asked.tasks.map((input) => input.parentId ?? 'epics')).toEqual(['epics']);
     expect(asked.task).toEqual([]);
+  });
+});
+
+describe('follow focus', () => {
+  const focusedOther = () => ({
+    ...listing([option(), { ...OTHER, focused: true }]),
+    focus: { name: 'other', workspaceId: 'ws-other', matches: 1 },
+  });
+
+  it('switches to the focused workspace while following, and keeps a pick once the person chooses', async () => {
+    const { state, asked } = panel({ workspaces: focusedOther }, { selection: CHOSEN });
+    await state.refresh();
+    expect(state.selection.get()?.id).toBe('ws-other');
+    expect(asked.tasks.at(-1)?.selection.id).toBe('ws-other');
+
+    await state.chooseWorkspace('ws-app');
+    expect(state.followFocus.get()).toBe(false);
+    await state.focusChanged();
+    expect(state.selection.get()?.id).toBe('ws-app');
+
+    await state.setFollow(true);
+    expect(state.selection.get()?.id).toBe('ws-other');
+  });
+
+  it('says so when the focused workspace cannot be read here', async () => {
+    const { state } = panel(
+      {
+        workspaces: () => ({
+          ...listing([option(), { ...REMOTE, focused: true }]),
+          focus: { name: 'server', workspaceId: 'ws-ssh', matches: 1 },
+        }),
+      },
+      { selection: CHOSEN },
+    );
+    await state.refresh();
+    expect(state.selection.get()?.id).toBe('ws-app');
+    expect(state.notice.get()).toMatch(/"server" is not one local workspace/);
+  });
+
+  it('loads the summary of the workspace it reads', async () => {
+    const { state } = panel({}, { selection: CHOSEN });
+    await state.refresh();
+    expect(state.summary.get()).toEqual(SUMMARY);
+  });
+});
+
+describe('task writes', () => {
+  /** A panel with task T101 open. */
+  async function opened(answers: Answers = {}) {
+    const made = panel({ tasks: () => page(['T100']), ...answers }, { selection: CHOSEN });
+    await made.state.refresh();
+    await made.state.selectTask({ key: 'T100>T101' });
+    return made;
+  }
+
+  it('starts and notes at once, then reloads the workspace', async () => {
+    const { state, asked } = await opened();
+    const before = asked.tasks.length;
+    await state.requestAction('start');
+    await state.requestAction('note', 'Halfway there');
+    expect(asked.actions).toEqual([
+      { selection: CHOSEN, taskId: 'T101', action: 'start' },
+      { selection: CHOSEN, taskId: 'T101', action: 'note', text: 'Halfway there' },
+    ]);
+    expect(asked.tasks.length).toBeGreaterThan(before);
+    expect(state.writeResult.get()).toEqual({ ok: true, message: 'Added a note to T101.' });
+  });
+
+  it('holds complete, block and launch until confirmed, and runs nothing when dismissed', async () => {
+    const { state, asked } = await opened();
+    await state.requestAction('complete');
+    expect(state.confirming.get()).toEqual({ kind: 'action', action: 'complete', taskId: 'T101' });
+    expect(asked.actions).toEqual([]);
+    state.dismiss();
+    expect(state.confirming.get()).toBeNull();
+
+    await state.requestAction('block', 'Waiting on T102');
+    await state.confirm();
+    expect(asked.actions).toEqual([
+      { selection: CHOSEN, taskId: 'T101', action: 'block', text: 'Waiting on T102' },
+    ]);
+
+    state.requestLaunch('codex');
+    expect(asked.launches).toBe(0);
+    await state.confirm();
+    expect(asked.launches).toBe(1);
+    expect(state.writeResult.get()).toEqual({ ok: true, message: 'Launched codex on T101.' });
+  });
+
+  it('shows a failed write as a message', async () => {
+    const { state } = await opened({ action: () => failed('timeout') });
+    await state.requestAction('start');
+    expect(state.writeResult.get()).toEqual({ ok: false, message: 'timeout' });
+    expect(state.writing.get()).toBe(false);
+  });
+
+  it('asks for nothing when no task is open', async () => {
+    const { state, asked } = panel({}, { selection: CHOSEN });
+    await state.refresh();
+    await state.requestAction('start');
+    state.requestLaunch('claude');
+    expect(asked.actions).toEqual([]);
+    expect(state.confirming.get()).toBeNull();
+  });
+
+  it('names each write in words', () => {
+    expect(describeWrite({ kind: 'action', action: 'start', taskId: 'T1' })).toBe('Started T1.');
+    expect(describeWrite({ kind: 'action', action: 'complete', taskId: 'T1' })).toBe(
+      'Completed T1.',
+    );
+    expect(describeWrite({ kind: 'launch', agent: 'claude', taskId: 'T1' })).toBe(
+      'Launched claude on T1.',
+    );
+  });
+});
+
+describe('panel views', () => {
+  const cell: CellFactory = <T>(initial: T) => {
+    let value = initial;
+    return {
+      get: () => value,
+      set: (next: T) => {
+        value = next;
+      },
+    };
+  };
+
+  it('knows its four tabs and ignores anything else', () => {
+    expect(['tasks', 'waves', 'portfolio', 'agents', 'other'].map(isPanelView)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      false,
+    ]);
+    const views = createViewState(cell, {
+      waves: async () => failed('timeout'),
+      portfolio: async () => failed('timeout'),
+      openWorkspace: async () => ({ ok: true }),
+      agents: async () => failed('timeout'),
+      resume: async () => failed('timeout'),
+    });
+    views.show('portfolio');
+    views.show('elsewhere');
+    expect(views.view.get()).toBe('portfolio');
+  });
+
+  it('drops the answer of a load that a newer load replaced', async () => {
+    const slow = deferred<CleoFailure>();
+    let calls = 0;
+    const views = createViewState(cell, {
+      waves: async () => failed('timeout'),
+      portfolio: async () => {
+        calls += 1;
+        return calls === 1
+          ? slow.promise
+          : { ok: true as const, projects: [], total: 0, truncated: false };
+      },
+      openWorkspace: async () => ({ ok: true }),
+      agents: async () => failed('timeout'),
+      resume: async () => failed('timeout'),
+    });
+    const first = views.loadPortfolio();
+    await views.loadPortfolio();
+    slow.resolve(failed('cli-error'));
+    await first;
+    expect(views.portfolio.failure.get()).toBeNull();
+    expect(views.portfolio.data.get()).toMatchObject({ ok: true, total: 0 });
+  });
+
+  it('reports opening a workspace and resuming a session, then reloads the agents', async () => {
+    let agentReads = 0;
+    const views = createViewState(cell, {
+      waves: async () => failed('timeout'),
+      portfolio: async () => failed('timeout'),
+      openWorkspace: async () => failed('workspace-unavailable'),
+      agents: async () => {
+        agentReads += 1;
+        return failed('timeout');
+      },
+      resume: async () => ({ ok: true, terminalId: 't', started: false }),
+    });
+    await views.openWorkspace('ws-gone');
+    expect(views.message.get()).toEqual({ ok: false, text: 'workspace-unavailable' });
+    await views.resume(CHOSEN, 's1', 'codex');
+    expect(views.message.get()).toEqual({
+      ok: true,
+      text: 'An Orca terminal already runs that session.',
+    });
+    expect(agentReads).toBe(1);
   });
 });
 
@@ -413,6 +642,10 @@ const orca = vi.hoisted(() => {
     commands: new Map<string, Parameters<OrcaWorkerApi['commands']['register']>[1]>(),
     posts: [] as Parameters<PanelsApi['post']>[],
     hostCalls: [] as string[],
+    requests: [] as string[],
+    events: [] as string[],
+    hooks: [] as string[],
+    statusBar: [] as unknown[],
     workspaces: [] as HostWorkspace[],
     workspaceRead: Promise.resolve(),
   };
@@ -433,8 +666,18 @@ const orca = vi.hoisted(() => {
       api: { major: 1, minor: 3 },
       grantedCapabilities: ['workspace:read'],
       log: unused,
-      events: { on: unused },
-      hooks: { on: unused },
+      events: {
+        on: ((event: string) => {
+          state.events.push(event);
+          return { dispose: () => undefined };
+        }) as OrcaWorkerApi['events']['on'],
+      },
+      hooks: {
+        on: ((event: string) => {
+          state.hooks.push(event);
+          return { dispose: () => undefined };
+        }) as OrcaWorkerApi['hooks']['on'],
+      },
       storage: {
         get: unused,
         set: unused,
@@ -443,9 +686,9 @@ const orca = vi.hoisted(() => {
         onDidChange: unused,
       },
       settings: {
-        get: unused,
+        get: async () => ({}),
         set: unused,
-        onDidChange: unused,
+        onDidChange: () => ({ dispose: () => undefined }),
       },
       secrets: {
         get: unused,
@@ -464,6 +707,10 @@ const orca = vi.hoisted(() => {
             return { workspaces: state.workspaces, truncated: false } as HostResult<M>;
           }
           if (method === 'workspace.readContext') return null as HostResult<M>;
+          if (method === 'statusBar.update') {
+            state.statusBar.push(_args[0]);
+            return { ok: true } as HostResult<M>;
+          }
           return unused();
         },
       },
@@ -487,6 +734,7 @@ const orca = vi.hoisted(() => {
     /** The `plugin` bridge a panel imports from `orca`. */
     plugin: {
       request: async (...[name, input, options]: Parameters<PluginBridgeApi['request']>) => {
+        state.requests.push(name);
         const handler = state.handlers.get(name);
         if (!handler) throw Object.assign(new Error(name), { code: 'unknown_method' });
         return handler(input, {
@@ -521,7 +769,12 @@ vi.mock('orca', () => {
     'Select',
     'Spinner',
     'Stack',
+    'Switch',
+    'Tab',
+    'Table',
+    'Tabs',
     'Text',
+    'Textarea',
     'Tree',
   ];
   function atom<T>(initial: T): Atom<T>;
@@ -552,12 +805,16 @@ const workspace = (id: string, name: string): HostWorkspace => ({
   hostId: 'local',
 });
 
+/** Ends the poll loop of the worker the last test started. */
+let stopWorker: () => void = () => undefined;
+
 /** Loads fresh copies of the two files Orca loads, and opens the panel. */
 async function openPlugin() {
   vi.resetModules();
   const worker = await import('../../orca-plugin/src/worker.ts');
   const panel = await import('../../orca-plugin/src/panel.tsx');
   worker.default(orca.workerApi);
+  stopWorker = worker.deactivate;
   const subscriptions: PanelContext['subscriptions'] = [];
   const signal = new AbortController().signal;
   const cleanup = panel.setup({
@@ -574,7 +831,8 @@ async function openPlugin() {
       for (const subscription of subscriptions) subscription.dispose();
       cleanup();
     },
-    lists: () => orca.state.hostCalls.filter((method) => method === 'workspace.list').length,
+    /** Workspace lists the panel asked for (the worker's own polls also list). */
+    lists: () => orca.state.requests.filter((name) => name === 'cleo.workspaces').length,
   };
 }
 
@@ -585,18 +843,59 @@ describe('worker to panel bridge', () => {
     orca.state.commands.clear();
     orca.state.posts.length = 0;
     orca.state.hostCalls.length = 0;
+    orca.state.requests.length = 0;
+    orca.state.events.length = 0;
+    orca.state.hooks.length = 0;
+    orca.state.statusBar.length = 0;
     orca.state.workspaces = [workspace('ws-app', 'app')];
     orca.state.workspaceRead = Promise.resolve();
   });
 
-  it('registers the three read handlers and the refresh command', async () => {
+  afterEach(() => stopWorker());
+
+  it('registers the panel handlers, the commands, the events and the launch hook', async () => {
     await openPlugin();
     expect([...orca.state.handlers.keys()].sort()).toEqual([
+      'cleo.action',
+      'cleo.agents',
+      'cleo.launch',
+      'cleo.openWorkspace',
+      'cleo.portfolio',
+      'cleo.resume',
+      'cleo.summary',
       'cleo.task',
       'cleo.tasks',
+      'cleo.waves',
       'cleo.workspaces',
     ]);
-    expect([...orca.state.commands.keys()]).toEqual(['cleo.refresh']);
+    expect([...orca.state.commands.keys()]).toEqual([
+      'cleo.refresh',
+      'cleo.openPortfolio',
+      'cleo.startFocusedTask',
+      'cleo.completeFocusedTask',
+    ]);
+    expect(orca.state.events).toEqual(['workspace.changed', 'agent.status.changed']);
+    expect(orca.state.hooks).toEqual(['agent.launch.before']);
+  });
+
+  it('puts a status bar item up on start, saying why it has no task', async () => {
+    await openPlugin();
+    await vi.waitFor(() => expect(orca.state.statusBar.length).toBeGreaterThan(0));
+    expect(orca.state.statusBar[0]).toEqual({
+      id: 'current-task',
+      text: 'CLEO',
+      tooltip: 'No workspace is focused.',
+      tone: 'neutral',
+      icon: 'layers',
+    });
+  });
+
+  it('the portfolio command asks the open panel to show the portfolio tab', async () => {
+    await openPlugin();
+    orca.state.commands.get('cleo.openPortfolio')?.(undefined, {
+      signal: new AbortController().signal,
+    });
+    expect(orca.state.posts).toEqual([['cleo.view', { view: 'portfolio' }]]);
   });
 
   it('draws the workspaces the worker reads from Orca when the panel opens', async () => {
@@ -604,6 +903,7 @@ describe('worker to panel bridge', () => {
     await vi.waitFor(() => expect(plugin.drawn()).toContain('"label":"app"'));
     expect(plugin.lists()).toBe(1);
     expect(orca.state.hostCalls).toContain('workspace.readContext');
+    expect(plugin.drawn()).toContain('"label":"Follow the focused workspace"');
   });
 
   it('the refresh command posts to the open panel, which reloads and draws the update', async () => {
