@@ -2547,6 +2547,9 @@ export type {
   ResumeEvidence,
   ResumeGitBranch,
   ResumeGitState,
+  ResumeIntent,
+  ResumeIntentEntry,
+  ResumeIntentSource,
   ResumeMergeQueue,
   ResumeOwnerItem,
   ResumePr,
@@ -2557,6 +2560,8 @@ export type {
   ResumeStateCounts,
   ResumeSummary,
   ResumeTask,
+  ResumeTaskDecision,
+  ResumeWait,
   ResumeWaitingOnGroups,
   SessionContinuation,
 } from './resume.js';

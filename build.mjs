@@ -381,15 +381,12 @@ const coreBuildOptions = {
   target: 'node24',
   format: 'esm',
   outdir: 'packages/core/dist',
-  // Linked sourcemap (`*.js.map`) without inlined original source. Stack traces
-  // still resolve to original `.ts` file:line via Node `--enable-source-maps`,
-  // but the published tarball drops from ~633 MB of inlined source to ~50 MB
-  // of position-only mappings. Source preview in debuggers is unavailable;
-  // users with the source checked out can still step through. Empirically this
-  // cuts unpacked tarball size by ~85% with zero loss of stack-trace fidelity.
-  sourcemap: 'linked',
-  sourcesContent: false,
-  sourceRoot: '', // T9184
+  // No `*.js.map` (T15004). The maps pointed at ../src/*.ts, which the
+  // published `files` list does not ship, and nothing runs core with
+  // `--enable-source-maps`; tests run from source through vitest. They were
+  // about 14 MB of the dist tree. packages/core/tsconfig.json sets
+  // `sourceMap: false` for the tsc emits (Wave 7 playbooks `tsc -b`) too.
+  sourcemap: false,
   plugins: [
     workspacePlugin('bundle-core-deps', {
       '@cleocode/contracts': resolve(__dirname, 'packages/contracts/src/index.ts'),
@@ -964,7 +961,6 @@ async function build() {
   console.log('\n[build] Wave 5: core (esbuild + tsc declarations)');
   assertDepsReady('packages/core/dist/');
   await buildEntriesInBatches(coreBuildOptions, CORE_ESBUILD_BATCH);
-  await sanitizeSourcemaps('packages/core/dist'); // T9184
   console.log('  -> packages/core/dist/index.js');
   // esbuild doesn't emit .d.ts — run tsc for declarations only.
   // Remove stale tsBuildInfo to force fresh declaration emit (composite: true).
@@ -1157,7 +1153,6 @@ async function build() {
       metafile: true,
       plugins: [inlineOnlyUtilsPlugin()],
     });
-    await sanitizeSourcemaps('packages/core/dist'); // T9184
     const strays = wave75InlinedStrays(wave75.metafile);
     if (strays.length > 0) {
       console.error(

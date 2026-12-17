@@ -521,7 +521,7 @@ cleo add "Title" --parent T001 --description "..."
 
 # Session management
 cleo session status          # Current session
-cleo session end --note "Completed X, Y, Z"
+cleo update T001 --note "Completed X, Y; next Z"   # intent cleo resume shows; session end is optional
 ```
 
 ---

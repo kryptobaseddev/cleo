@@ -1667,6 +1667,10 @@ export interface TasksUpdateQueryParams {
   severity?: string;
   /** What the task waits on: owner, person, pr, lab or ci; `null` clears it (T14921). */
   waitingOn?: string | null;
+  /** The party or condition that ends the wait (T14997); `null` clears it. */
+  waitingFor?: string | null;
+  /** When to look at the wait again, ISO-8601 (T14997); `null` clears it. */
+  waitingUntil?: string | null;
   /**
    * Operator override reason for AC-immutability guard (T1590).
    * Required to mutate `acceptance` once stage >= implementation.
@@ -2815,6 +2819,8 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     scope: { type: 'string', enum: ['project', 'feature', 'unit'] },
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
     waitingOn: { type: 'string', enum: ['owner', 'person', 'pr', 'lab', 'ci', 'none'] },
+    waitingFor: { type: 'string' },
+    waitingUntil: { type: 'string' },
     reason: { type: 'string' },
     dependsWaiver: { type: 'string' },
     blockedBy: { type: 'string' },

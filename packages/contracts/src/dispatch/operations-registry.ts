@@ -3319,6 +3319,18 @@ export const OPERATIONS: OperationDef[] = [
         enum: ['owner', 'person', 'pr', 'lab', 'ci', 'none'] as const,
       },
       {
+        name: 'waitingFor',
+        type: 'string',
+        required: false,
+        description: 'The party or condition that ends the wait; none clears it (T14997)',
+      },
+      {
+        name: 'waitingUntil',
+        type: 'string',
+        required: false,
+        description: 'When to look at the wait again, ISO-8601; none clears it (T14997)',
+      },
+      {
         name: 'reason',
         type: 'string',
         required: false,

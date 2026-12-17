@@ -158,5 +158,5 @@ cleo orchestrate spawn T105  # implementation protocol
 # RELEASE (polish phase)
 cleo release cut v0.74.0 --dry-run
 cleo release cut v0.74.0
-cleo session end --note "Feature X released v0.74.0"
+# No session end or handoff needed: cleo resume derives what is next
 ```
