@@ -185,6 +185,15 @@ describe('checkInjection', () => {
     expect(checkInjection(tempDir).status).toBe('passed');
   });
 
+  it('reports a stale CLAUDE.md block even when AGENTS.md is missing (T15040)', async () => {
+    await writeFile(join(tempDir, 'CLAUDE.md'), stampedBlock('/gone/AGENTS.md', '0'.repeat(64)));
+
+    const result = checkInjection(tempDir);
+    expect(result.message).toContain('AGENTS.md not found');
+    expect(result.message).toContain('CLAUDE.md has a stale CAAMP-managed protocol block');
+    expect(result.details['claudeStaleSources']).toEqual(['/gone/AGENTS.md']);
+  });
+
   it('flags a stale embedded block in CLAUDE.md (T15040)', async () => {
     await writeFile(join(tempDir, 'ref.md'), 'content');
     await writeFile(

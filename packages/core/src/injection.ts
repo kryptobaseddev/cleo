@@ -824,12 +824,38 @@ function staleBlockWarning(file: string, path: string, stale: string[]): Injecti
 
 /**
  * Verify injection health: AGENTS.md exists, has CAAMP markers,
- * markers are balanced, and @ references resolve.
+ * markers are balanced, @ references resolve, and no embedded protocol copy
+ * in AGENTS.md or CLAUDE.md is stale.
  *
  * Combines logic from doctor/checks.ts checkAgentsMdHub,
- * checkCaampMarkerIntegrity, and checkAtReferenceTargetExists.
+ * checkCaampMarkerIntegrity, and checkAtReferenceTargetExists. A stale
+ * CLAUDE.md block is reported even when AGENTS.md is missing or fails an
+ * earlier check (T15040).
+ *
+ * @param projectRoot - Project whose instruction files are checked.
+ * @returns The first finding, with any stale CLAUDE.md block appended.
  */
 export function checkInjection(projectRoot: string): InjectionCheckResult {
+  const result = checkProjectInjection(projectRoot);
+  if (result.status === 'passed' || result.details['file'] === 'CLAUDE.md') return result;
+  const claudeMdPath = join(projectRoot, 'CLAUDE.md');
+  let claudeContent: string;
+  try {
+    claudeContent = readFileSync(claudeMdPath, 'utf-8');
+  } catch {
+    return result;
+  }
+  const stale = staleEmbeddedSources(claudeContent);
+  if (stale.length === 0) return result;
+  return {
+    ...result,
+    message: `${result.message}; also: ${staleBlockWarning('CLAUDE.md', claudeMdPath, stale).message}`,
+    details: { ...result.details, claudeStaleSources: stale },
+  };
+}
+
+/** {@link checkInjection} without the CLAUDE.md staleness carried past an earlier finding. */
+function checkProjectInjection(projectRoot: string): InjectionCheckResult {
   const agentsMdPath = join(projectRoot, 'AGENTS.md');
 
   // Check 1: AGENTS.md exists

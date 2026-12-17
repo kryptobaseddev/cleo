@@ -413,3 +413,49 @@ describe('runUpgrade is idempotent and backs up what it changes (T13409 AC3/AC5)
     }
   });
 });
+
+describe('doctor --fix injection_health refreshes a stale embedded block (T15040)', () => {
+  /** A stale embedded block: its stamped source lives on another machine. */
+  const staleBlock = (label: string): string =>
+    `<!-- CAAMP:START -->\n<!-- CAAMP:SOURCE ${encodeURIComponent('/home/elsewhere/.local/share/cleo/templates/CLEO-INJECTION.md')} ${'0'.repeat(64)} -->\n# CLEO Protocol\n\nVersion: 2.7.0 (${label})\n<!-- CAAMP:END -->`;
+  const AGENTS_BEFORE = '# Rules the user wrote above the block\n\n';
+  const AGENTS_AFTER = '\n\n# Project rules (user text)\n\n@docs/agents-directive.md\n';
+  const CLAUDE_BEFORE = '# Claude notes above\n\n';
+
+  it('replaces the stale block with references, keeps user text byte-identical, and is idempotent', async () => {
+    writeFileSync(
+      join(project, 'AGENTS.md'),
+      `${AGENTS_BEFORE}${staleBlock('agents')}${AGENTS_AFTER}`,
+    );
+    writeFileSync(
+      join(project, 'CLAUDE.md'),
+      `${CLAUDE_BEFORE}${staleBlock('claude')}${CLAUDE_OUTSIDE}`,
+    );
+    commitAll(project);
+    const { checkInjection } = await import('../injection.js');
+    const { fixInjectionHealth } = await import('../system/health.js');
+
+    const found = checkInjection(project);
+    expect(found.message).toContain('AGENTS.md has a stale CAAMP-managed protocol block');
+    expect(found.message).toContain('CLAUDE.md has a stale CAAMP-managed protocol block');
+    expect(found.fix).toBe('cleo doctor --fix');
+
+    const first = await fixInjectionHealth(project);
+    expect(first.action).toBe('fixed');
+    const agents = readFileSync(join(project, 'AGENTS.md'), 'utf-8');
+    const claude = readFileSync(join(project, 'CLAUDE.md'), 'utf-8');
+    expect(agents).toBe(
+      `${AGENTS_BEFORE}${AGENTS_MD.slice(0, AGENTS_MD.indexOf('\n\n# Project'))}${AGENTS_AFTER}`,
+    );
+    expect(claude).toBe(
+      `${CLAUDE_BEFORE}<!-- CAAMP:START -->\n@AGENTS.md\n<!-- CAAMP:END -->${CLAUDE_OUTSIDE}`,
+    );
+    expect(`${agents}${claude}`).not.toContain('2.7.0');
+    expect(checkInjection(project).status).toBe('passed');
+
+    const second = await fixInjectionHealth(project);
+    expect(second.action).toBe('skipped');
+    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).toBe(agents);
+    expect(readFileSync(join(project, 'CLAUDE.md'), 'utf-8')).toBe(claude);
+  });
+});
