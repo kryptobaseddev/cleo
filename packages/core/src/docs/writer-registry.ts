@@ -337,6 +337,15 @@ const DESCRIPTORS: ReadonlyArray<WriterDescriptor> = Object.freeze([
     mode: 'ssot',
     sourcePath: 'packages/cleo/src/dispatch/domains/docs.ts',
   },
+  // T15039: a task's runbook (one per task, updated in place).
+  {
+    kind: 'runbook',
+    verb: 'docs add',
+    dispatchOp: 'docs.add',
+    coreFn: 'docs.add (dispatch handler)',
+    mode: 'ssot',
+    sourcePath: 'packages/cleo/src/dispatch/domains/docs.ts',
+  },
 ]);
 
 // ─── System-managed exemption map (T10368) ────────────────────────────────────

@@ -32,6 +32,7 @@ import type {
   FocusShowResult,
 } from '@cleocode/contracts/operations/focus';
 import type { MemoryCompactHit } from '@cleocode/contracts/operations/memory';
+import type { TaskRunbook } from '@cleocode/contracts/operations/tasks';
 import { runKnowledgeDoctor } from '@cleocode/core/doctor/knowledge';
 import {
   compactKnowledgeCoverage,
@@ -159,6 +160,32 @@ async function fetchAttachedDocs(
   } catch (error) {
     diagnostics['docs'] = { status: 'failed', reasons: [String(error)], evidence: [] };
     return [];
+  }
+}
+
+/**
+ * Read the task's runbook (T15039) when one of its attached docs is one.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param taskId - The focused task.
+ * @param docs - The task's attached docs.
+ * @param diagnostics - Source diagnostics; a failed read is recorded as `runbook`.
+ *
+ * @internal
+ */
+async function fetchRunbook(
+  projectRoot: string,
+  taskId: string,
+  docs: readonly FocusAttachedDoc[] | undefined,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<TaskRunbook | null> {
+  if (!docs?.some((doc) => doc.type === 'runbook')) return null;
+  try {
+    const { readTaskRunbook } = await import('@cleocode/core/docs/runbook');
+    return await readTaskRunbook(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['runbook'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return null;
   }
 }
 
@@ -494,9 +521,12 @@ async function buildFocusEnvelope(
       evidence: [],
     };
   }
+  const runbook = await fetchRunbook(projectRoot, id, attachedDocs, sourceDiagnostics);
   const envelope: FocusShowResult = {
     identity,
     scope,
+    // Early in the envelope: the token budget drops trailing fields first.
+    ...(runbook != null ? { runbook } : {}),
     coverage: compactKnowledgeCoverage(knowledge.health.coverage),
     ...(brainContext != null ? { brainContext } : {}),
     blockers,

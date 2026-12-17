@@ -283,6 +283,28 @@ export interface TaskShowAttachmentEntry {
   kind: string;
 }
 
+/**
+ * A task's runbook (T15039): the runnable procedure (commands or queries and
+ * when to run them) its work depends on. One `runbook` doc per task, read by
+ * `cleo show` and `cleo focus`.
+ *
+ * @task T15039
+ */
+export interface TaskRunbook {
+  /** Attachment id of the runbook doc. */
+  attachmentId: string;
+  /** Doc slug, when assigned. */
+  slug: string | null;
+  /** Doc title, when known. */
+  title: string | null;
+  /** When to run it (the body's `Schedule:` line), or `null` when unstated. */
+  schedule: string | null;
+  /** Each fenced code block of the body: one command or query. */
+  commands: string[];
+  /** The command that prints the whole runbook. */
+  fetch: string;
+}
+
 export interface TaskShowRelationsEntry {
   /** Direct dependency IDs. */
   depends: string[];
@@ -339,6 +361,8 @@ export interface TasksShowResult extends RecordProjectionDisclosure {
    * @epic T10381
    */
   acRows?: TaskShowAcRowEntry[];
+  /** The task's runbook (T15039); omitted when it carries none. */
+  runbook?: TaskRunbook;
   /** Expanded relation/doc lists returned only when `cleo show --relations` is requested. */
   relations?: TaskShowRelationsEntry;
 }

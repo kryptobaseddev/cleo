@@ -9,6 +9,7 @@ import type {
   TaskRecord,
   TaskRecordRelationCounts,
   TaskRef,
+  TaskRunbook,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,
   TasksShowResult,
@@ -350,15 +351,41 @@ export async function taskShowOperation(
     const task = await taskToShowRecord(projectRoot, detail, attachments);
     await noteRecoveredLegacyTasks(projectRoot, params.taskId);
     await noteStaleGates(projectRoot, detail);
+    const runbook = await readShowRunbook(projectRoot, params.taskId, attachments);
     return engineSuccess({
       task,
       view,
       attachments,
+      ...(runbook !== null ? { runbook } : {}),
       ...(params.relations ? { relations: buildExpandedRelations(detail, attachments) } : {}),
       ...(detail.acRows != null && detail.acRows.length > 0 ? { acRows: detail.acRows } : {}),
     });
   } catch (err: unknown) {
     return caughtToEngineError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
+  }
+}
+
+/**
+ * Read the task's runbook (T15039) when one of its docs is a runbook. The
+ * docs read model loads only then, so a plain show keeps its startup budget
+ * (gate 39). A runbook that cannot be read is left out: the task is shown
+ * either way, and its attachments still name the runbook doc.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param taskId - The task being shown.
+ * @param attachments - The task's attachments.
+ */
+async function readShowRunbook(
+  projectRoot: string,
+  taskId: string,
+  attachments: readonly TaskShowAttachmentEntry[],
+): Promise<TaskRunbook | null> {
+  if (!attachments.some((a) => a.type === 'runbook')) return null;
+  try {
+    const { readTaskRunbook } = await import('../docs/runbook.js');
+    return await readTaskRunbook(projectRoot, taskId);
+  } catch {
+    return null;
   }
 }
 

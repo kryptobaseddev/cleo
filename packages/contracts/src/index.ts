@@ -1993,6 +1993,7 @@ export type {
   DepsTreeNode,
   TaskAddIdempotentMatch,
   TaskAddWindowMatch,
+  TaskRunbook,
   TaskShowAcRowEntry,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,

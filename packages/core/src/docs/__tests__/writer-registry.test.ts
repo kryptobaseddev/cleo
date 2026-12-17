@@ -53,13 +53,13 @@ describe('WriterRegistry — coverage + uniqueness', () => {
     expect(descriptors.length).toBe(BUILTIN_DOC_KIND_VALUES.length);
   });
 
-  it('expects exactly 14 builtin DocKinds (T10366 snapshot; T14107 added guide, concept, reference, migration)', () => {
+  it('expects exactly 15 builtin DocKinds (T10366 snapshot; T14107 added guide, concept, reference, migration; T15039 runbook)', () => {
     // Pin the count so a new kind addition forces a deliberate registry
     // update. When a kind is added to BUILTIN_DOC_KINDS, this assertion
     // fails AND the coverage assertion above fails — both must be updated
     // together.
-    expect(BUILTIN_DOC_KIND_VALUES.length).toBe(14);
-    expect(WriterRegistry.list().length).toBe(14);
+    expect(BUILTIN_DOC_KIND_VALUES.length).toBe(15);
+    expect(WriterRegistry.list().length).toBe(15);
   });
 
   it('hasCompleteCoverage returns true for the built-in map', () => {
