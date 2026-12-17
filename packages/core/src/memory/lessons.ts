@@ -15,7 +15,6 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { toIsoUtc } from './brain-dates.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -145,6 +144,8 @@ export async function listLessons(
   }
   for (const [store, error] of errors) options.onStoreError?.(store, error);
   // T15050: a local row's SQLite date and a synced row's ISO date compare in one form.
+  // Loaded on use so `doctor`'s startup graph (gate 39) does not grow.
+  const { toIsoUtc } = await import('./brain-dates.js');
   const newestFirst = lessons
     .map((lesson) => ({ lesson, at: toIsoUtc(lesson.createdAt) }))
     .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
