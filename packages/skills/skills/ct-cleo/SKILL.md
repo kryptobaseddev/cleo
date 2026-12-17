@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.38.0
+  version: 2.39.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-16
+  lastReviewed: 2026-12-17
   stability: stable
 ---
 
@@ -148,7 +148,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 
 | Need | Command |
 |------|---------|
-| Start session | `cleo session status` → `cleo briefing` |
+| Start session | `cleo session status` → `cleo briefing` (`session start` returns the session record; `--briefing` embeds it) |
 | End session (optional; nothing is lost without it) | `cleo session end --session <id>` |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
@@ -445,7 +445,7 @@ cite decisions by durable BRAIN decision IDs.
 |------|---------|
 | Store a decision | `cleo memory decision-store --decision "..." --rationale "..."` |
 | Search decisions | `cleo memory decision-find --query <term>` |
-| Find by type | `cleo memory find <term> --type decision` |
+| Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
 | Fetch full record | `cleo memory fetch <decisionId>` |
 | Find by epic | `cleo memory decision-find "<epicId>"` (no epic filter — query text, then verify `source_table`/`source_rowid`) |
 | Check status | `cleo memory fetch <id>` → check `confirmation_state` field |

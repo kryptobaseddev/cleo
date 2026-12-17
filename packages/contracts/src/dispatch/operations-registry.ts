@@ -1404,6 +1404,12 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: '--agent <name>' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
+      {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description: 'Return each hit as id, type, title, date and its fetch command only',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
