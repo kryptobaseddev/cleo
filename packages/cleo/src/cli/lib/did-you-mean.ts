@@ -48,7 +48,6 @@ export function levenshteinDistance(input: string, candidate: string): number {
  * written without the leading `cleo`, like the fuzzy suggestions.
  */
 export const INTENT_SUGGESTIONS: Readonly<Record<string, readonly string[]>> = {
-  note: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
   notes: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
   comment: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
   annotate: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
