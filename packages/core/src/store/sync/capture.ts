@@ -326,16 +326,28 @@ function fullImage(def: CaptureTableDef, row: string, liveIdentity: boolean): st
  *   before slot is JSON null because only the content hash was kept; a
  *   trigger's before is always an `enc()` text, so null marks a repair.
  *   Secret columns are left out (their `shash` is a follow-up). With
- *   `columns`, only those of them (the rebind reconcile's touched fields).
+ *   `columns`, only those of them (the rebind reconcile's touched fields),
+ *   each merge group they touch recorded whole (T15089), as the trigger
+ *   records it (T13222): a U carrying part of a group is refused by every
+ *   receiver, its own echo included.
  */
 export function repairImageSql(
   def: CaptureTableDef,
   row: string,
   columns?: ReadonlySet<string>,
 ): { readonly rk: string; readonly insert: string; readonly update: string } {
+  const wanted =
+    columns === undefined
+      ? undefined
+      : new Set([
+          ...columns,
+          ...mergeGroupsOf(def.table, def.columns).flatMap((g) =>
+            g.some((c) => columns.has(c)) ? g : [],
+          ),
+        ]);
   const updatable = def.columns.filter(
     (c) =>
-      !def.identity.includes(c) && !def.secret.has(c) && (columns === undefined || columns.has(c)),
+      !def.identity.includes(c) && !def.secret.has(c) && (wanted === undefined || wanted.has(c)),
   );
   return {
     rk: rkExpr(def, row),

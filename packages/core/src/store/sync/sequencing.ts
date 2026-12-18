@@ -319,6 +319,8 @@ export function markSequenced(
 
 /** One sealed, unsequenced local transaction, with its ops (a rebase's unit). */
 export interface UnsequencedTxn extends LocalTxn {
+  /** The sealed transaction's kind (`_sync_txn.kind`: `write`, `repair`, …). */
+  readonly kind: string;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
@@ -334,11 +336,11 @@ export interface UnsequencedTxn extends LocalTxn {
 export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.kind, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; actor: string | null }>;
+    .all() as Array<{ txn: string; frame: string | null; kind: string; actor: string | null }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   return txns.map((t) => {
     const local = unsequencedLocalTxn(db, t.txn) as LocalTxn;
@@ -353,6 +355,7 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
     }
     return {
       ...local,
+      kind: t.kind,
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map((o) =>

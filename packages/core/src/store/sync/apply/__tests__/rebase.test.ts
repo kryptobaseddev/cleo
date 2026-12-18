@@ -29,6 +29,7 @@ import {
   captureTableDef,
   finishCaptureFrame,
   openCaptureFrame,
+  repairImageSql,
   setCaptureEnabled,
 } from '../../capture.js';
 import { setSyncFlag } from '../../flags.js';
@@ -1233,5 +1234,97 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
       ).key_json,
       after_full: null,
     });
+  });
+
+  /** Mark `table` suspect, so the repair diff re-checks it. */
+  const suspect = (r: Replica, table: string): void => {
+    r.db
+      .prepare(
+        "INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, 'm', 'm') ON CONFLICT (key) DO NOTHING",
+      )
+      .run(`suspect:${table}`);
+  };
+
+  /** The newest sealed repair transaction. */
+  const repairTxn = (r: Replica): string =>
+    (
+      r.db
+        .prepare("SELECT txn FROM _sync_txn WHERE kind = 'repair' ORDER BY local_seq DESC")
+        .get() as { txn: string }
+    ).txn;
+
+  it('a rewound repair restores no row and deletes none: its orphan D and its I journal rows as they stood (T15089)', async () => {
+    const [a] = await threeReplicas();
+    // An uncaptured delete (the orphan D, empty before-image) and insert (an I).
+    uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'y'; ${addTask('Z', 'z')}`);
+    expect(repair(a).refused).toBeNull();
+    const rtx = repairTxn(a);
+    // A later local write on the repair's footprint forces a rebase of its echo.
+    write(a, "UPDATE tasks_tasks SET title = 'later' WHERE uid = 'z'");
+    publish(a, rtx);
+    // Before T15089 the rewind re-inserted 'y' from the empty image: NOT NULL failed.
+    expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    expect(outcome(a, rtx)).toBe('applied');
+    expect(row(a, 'y')).toBeUndefined();
+    expect(row(a, 'z')).toMatchObject({ title: 'later' });
+  });
+
+  it("a rewound repair's echo of a write-once row writes nothing the row already holds (T15089)", async () => {
+    const [a] = await threeReplicas();
+    a.db.exec('BEGIN IMMEDIATE');
+    a.db.exec("INSERT INTO cleo_trigger_suspend VALUES ('capture')");
+    a.db.exec(
+      "INSERT INTO tasks_sessions (id, name, uid, birth_fp) VALUES ('ses-1', 's1', 's1', 'fp-s1')",
+    );
+    a.db.exec(
+      "INSERT INTO tasks_session_handoff_entries (session_id, handoff_json, uid) VALUES ('ses-1', '{}', 'h1')",
+    );
+    a.db.exec('DELETE FROM cleo_trigger_suspend');
+    a.db.exec('COMMIT');
+    suspect(a, 'tasks_sessions');
+    suspect(a, 'tasks_session_handoff_entries');
+    expect(repair(a).refused).toBeNull();
+    const rtx = repairTxn(a);
+    write(a, "UPDATE tasks_sessions SET name = 'renamed' WHERE uid = 's1'");
+    publish(a, rtx);
+    // An UPDATE of the handoff row, even to its own values, trips its write-once guard.
+    expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    expect(outcome(a, rtx)).toBe('applied');
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
+    expect(a.db.prepare("SELECT name FROM tasks_sessions WHERE uid = 's1'").get()).toEqual({
+      name: 'renamed',
+    });
+  });
+});
+
+describe('merge groups travel whole (T15089)', () => {
+  it('an own echo carrying part of a merge group takes the missing members from its own row', async () => {
+    const a = await replica(RA);
+    publish(a, write(a, addTask('X', 'x')));
+    sync(a);
+    const done = write(
+      a,
+      "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution', completed_at = '2026-12-18T00:00:00.000Z' WHERE uid = 'x'",
+    );
+    publish(a, done);
+    // As a rebind reconcile sent it before T15089: the group's status alone.
+    const sent = published.at(-1) as { txns: LedgerTxn[] };
+    for (const op of sent.txns[0]?.ops ?? []) {
+      if (op.a) op.a = { status: op.a.status ?? null };
+    }
+    expect(sync(a)).toMatchObject({ refusedSchema: 0, void: 0 });
+    expect(outcome(a, done)).toBe('applied');
+    expect(
+      a.db.prepare("SELECT status, completed_at FROM tasks_tasks WHERE uid = 'x'").get(),
+    ).toEqual({ status: 'done', completed_at: '2026-12-18T00:00:00.000Z' });
+  });
+
+  it('a repair image of touched columns carries every member of the groups they touch', async () => {
+    const a = await replica(RA);
+    const def = captureTableDef(a.db, 'project', 'tasks_sessions');
+    expect(def).toBeDefined();
+    const sql = repairImageSql(def as NonNullable<typeof def>, 'x', new Set(['status'])).update;
+    expect(sql).toContain("'ended_at'");
+    expect(sql).not.toContain("'name'");
   });
 });

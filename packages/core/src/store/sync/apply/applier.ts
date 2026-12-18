@@ -100,7 +100,7 @@ import {
   stagedTxns,
 } from '../inbox.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -331,12 +331,31 @@ export function loadRowState(
  * any other) without its counter deltas: a `{ $inc }` the replica authored is
  * already in its row, and applying it again would double it. Everything else
  * is idempotent for an echo (the fields already carry the op's HLCs).
+ *
+ * A U that carries part of a merge group (a rebind reconcile sent before
+ * T15089 recorded only its touched columns) has each missing member taken
+ * from this replica's own row: the replica authored the op, and a member it
+ * did not carry is the value its row holds. Without this the engine refuses
+ * the echo as malformed and the echoed transaction stays rewound, hiding its
+ * rows locally.
  */
-function ownEcho(op: LedgerOp, st: StagedTxn, localReplica: string): LedgerOp {
+function ownEcho(
+  op: LedgerOp,
+  st: StagedTxn,
+  localReplica: string,
+  before: RowState,
+  columns: readonly string[],
+): LedgerOp {
   if (st.replicaId !== localReplica || !op.a) return op;
   const a = Object.fromEntries(
     Object.entries(op.a).filter(([, v]) => !(typeof v === 'object' && v !== null && '$inc' in v)),
   );
+  if (op.o === 'U') {
+    for (const g of mergeGroupsOf(op.t, columns)) {
+      if (!g.some((c) => c in a)) continue;
+      for (const c of g) if (!(c in a)) a[c] = before.fields[c]?.value ?? null;
+    }
+  }
   return { ...op, a };
 }
 
@@ -573,7 +592,7 @@ function planTxn(
       spec = mergeSpecFor(op.t, def.columns);
       specs.set(op.t, spec);
     }
-    const out = applyOp(before, ownEcho(op, st, localReplica), {
+    const out = applyOp(before, ownEcho(op, st, localReplica, before, def.columns), {
       table: spec,
       actorOp: st.txn.actor?.op ?? null,
     });
@@ -652,10 +671,24 @@ function effect(
       });
       break;
     }
-    case 'update':
-      api.writeFields(op.t, op.u, localValues(out.next, out.written, d.refKeys));
+    case 'update': {
+      // A repair (T15089) journals a row as it stands, so a column it writes
+      // with the value the row already holds is not written again: an UPDATE
+      // fires the table's guards even when nothing changes, and a write-once
+      // table refuses it. Its field HLC still moves with the row meta below.
+      const changed =
+        st.txn.kind !== 'repair'
+          ? out.written
+          : out.written.filter(
+              (c) =>
+                before.fields[c] === undefined ||
+                canonicalJson(before.fields[c].value) !==
+                  canonicalJson(out.next.fields[c]?.value ?? null),
+            );
+      api.writeFields(op.t, op.u, localValues(out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;
+    }
     case 'delete':
     case 'tombstone': {
       if (out.effect === 'delete') api.deleteRow(op.t, op.u);
@@ -996,7 +1029,7 @@ function applyOne(
   const { out, renameLocal } = yieldDocSlug(
     c.db,
     op,
-    applyOp(before, c.replay ? op : ownEcho(op, c.st, c.replica), {
+    applyOp(before, c.replay ? op : ownEcho(op, c.st, c.replica, before, def.columns), {
       table: mergeSpecFor(op.t, def.columns),
       actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
     }),
@@ -1499,6 +1532,13 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   c.db.exec('PRAGMA defer_foreign_keys = ON');
   withTriggersSuspended(c.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
     for (const l of [...plan.rewind].reverse()) {
+      // A repair transaction (the repair diff, a rebind reconcile; journal
+      // spec §4.4) journals rows as they already stood and changes no value,
+      // so its rewind restores row meta only (T15089). Undoing its ops as
+      // writes deleted every row its I journaled and re-inserted its orphan
+      // D's row from an empty image (NOT NULL), and the echo could then void
+      // rows whose references it inserts later in the same transaction.
+      const journalOnly = l.kind === 'repair';
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
       for (let i = l.ops.length - 1; i >= 0; i--) {
         const op = l.ops[i] as LedgerOp;
@@ -1516,7 +1556,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
         const before = undo.values ?? op.b ?? {};
         // A replay that found its row already gone snapshotted it as absent.
         const absent = undo.values !== null && Object.keys(undo.values).length === 0;
-        if (op.o === 'I' && exists(op.u) && undo.values && Object.keys(undo.values).length > 0) {
+        if (journalOnly) {
+          // A repair op changed no value: the row stands as it was before it.
+        } else if (
+          op.o === 'I' &&
+          exists(op.u) &&
+          undo.values &&
+          Object.keys(undo.values).length > 0
+        ) {
           // Its last replay sat on a row the stream had inserted too (a natural
           // twin): rewinding restores that row, never deletes it (D2).
           const local = toLocal(c.db, def, undo.values);
