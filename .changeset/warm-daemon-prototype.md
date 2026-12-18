@@ -11,7 +11,7 @@ the CLI loaded and the stores open, and runs each request through the same CLI
 entry the direct path uses, with the caller's argv, cwd, environment, parent
 pid and TTY flags, so envelopes, stderr and exit codes match the direct path.
 
-- `dist/cli/warm-daemon-entry.js` starts the daemon (by hand in this
+- `bin/warm-daemon.js` starts the daemon (by hand in this
   prototype) on `<cleoHome>/run/warm.sock`; a fresh random token is written to
   `warm.token` (mode 0600, directory 0700) at every start.
 - `bin/cleo.js` sends show, find, next and current to it only when

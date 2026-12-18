@@ -1,0 +1,82 @@
+/**
+ * The warm CLI daemon process (T15090 prototype; design: spec `cli-warm-daemon`).
+ *
+ * Started by `bin/warm-daemon.js`, which sets a global flag so `../index.js`
+ * runs no command at load and then calls its `startWarmDaemon()`. Serves
+ * `show`, `find`, `next` and `current` requests from thin clients over
+ * `<cleoHome>/run/warm.sock`, authenticated by the 0600 token beside it:
+ *
+ *   node --max-old-space-size=1536 --disable-warning=ExperimentalWarning \
+ *     <pkg>/bin/warm-daemon.js
+ *
+ * `bin/cleo.js` uses it only when `CLEO_WARM=1`. It exits on SIGTERM or
+ * SIGINT, after `CLEO_WARM_IDLE_MS` without a request (default 10 minutes),
+ * when its resident set passes `CLEO_WARM_MAX_RSS_MB` (default 1024), or when
+ * the installed CLI changes under it (version skew).
+ *
+ * @task T15090
+ */
+
+import { join } from 'node:path';
+import { getCleoHome } from '@cleocode/paths';
+import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from './protocol.js';
+import { startWarmServer } from './server.js';
+
+/** What the CLI entry hands the daemon. */
+export interface WarmDaemonOptions {
+  /** The CLI's package version. */
+  readonly version: string;
+  /** Path of the CLI entry (`dist/cli/index.js`): argv[1] and the stale-install watch. */
+  readonly entryPath: string;
+  /** Runs one CLI invocation for the current request. */
+  readonly run: () => Promise<void>;
+}
+
+/**
+ * Parse a positive number from an environment value.
+ *
+ * @param value - The raw value.
+ * @returns The number, or undefined when absent or not positive.
+ */
+function positive(value: string | undefined): number | undefined {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * Serve warm requests until a signal, the idle window, the memory cap or a
+ * changed install ends the daemon; then tear the CLI runtime down once and exit.
+ *
+ * @param opts - Version, entry path and request runner from the CLI entry.
+ */
+export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
+  const runDir = join(getCleoHome(), WARM_RUN_DIR);
+  const socketPath = join(runDir, WARM_SOCKET_NAME);
+  const handle = await startWarmServer({
+    socketPath,
+    tokenPath: join(runDir, WARM_TOKEN_NAME),
+    version: opts.version,
+    entryPath: opts.entryPath,
+    staleWatchPath: opts.entryPath,
+    run: opts.run,
+    idleMs: positive(process.env['CLEO_WARM_IDLE_MS']),
+    maxRssMb: positive(process.env['CLEO_WARM_MAX_RSS_MB']),
+    onClose: (reason) => {
+      void (async () => {
+        process.stderr.write(`[cleo warm] closing: ${reason}\n`);
+        try {
+          const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
+          await shutdownCliRuntime();
+        } finally {
+          process.exit(0);
+        }
+      })();
+    },
+  });
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.once(signal, () => void handle.close(signal));
+  }
+  process.stderr.write(
+    `${JSON.stringify({ warmDaemon: 'ready', pid: process.pid, version: opts.version, socket: socketPath })}\n`,
+  );
+}

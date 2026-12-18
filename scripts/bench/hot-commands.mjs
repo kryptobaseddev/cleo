@@ -50,7 +50,7 @@
  *     [--out report.json] [--keep] [--warm [--warm-client <native client>]]
  *
  * --warm (T15090) measures the warm daemon prototype instead of the traced
- * phases: it starts `<cli>/dist/cli/warm-daemon-entry.js` on the sandbox, then
+ * phases: it starts `<cli>/bin/warm-daemon.js` on the sandbox, then
  * for show, find, next and current times the direct path, the Node client
  * (`bin/cleo.js` with CLEO_WARM=1) and, with --warm-client, the native client
  * (crates/cleo-warm-client). It checks each warm result against the direct
@@ -745,7 +745,7 @@ function runWarm(o) {
     [
       '--max-old-space-size=1536',
       '--disable-warning=ExperimentalWarning',
-      join(o.cli, 'dist/cli/warm-daemon-entry.js'),
+      join(o.cli, 'bin/warm-daemon.js'),
     ],
     { cwd: o.sandbox.root, env: o.env, stdio: ['ignore', 'ignore', openSync(daemonLog, 'w')] },
   );

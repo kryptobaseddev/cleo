@@ -98,7 +98,7 @@ function getPackageVersion(): string {
 export const CLI_VERSION = getPackageVersion();
 
 /**
- * Set on `globalThis` by the warm daemon entry before it imports this module
+ * Set on `globalThis` by `bin/warm-daemon.js` before it imports this module
  * (T15090): the module then runs no command at load, and the daemon runs one
  * per request through {@link runWarmCliRequest}.
  */
@@ -1057,6 +1057,20 @@ export async function runWarmCliRequest(): Promise<void> {
   } finally {
     warmRequest = false;
   }
+}
+
+/**
+ * Run the warm daemon in this process (T15090 prototype). Called by
+ * `bin/warm-daemon.js`, which sets the daemon flag before importing this
+ * module so that loading it runs no command.
+ */
+export async function startWarmDaemon(): Promise<void> {
+  const { serveWarmDaemon } = await import('./warm/daemon.js');
+  await serveWarmDaemon({
+    version: CLI_VERSION,
+    entryPath: fileURLToPath(import.meta.url),
+    run: runWarmCliRequest,
+  });
 }
 
 if (Reflect.get(globalThis, WARM_DAEMON_FLAG) !== true) void bootstrap();

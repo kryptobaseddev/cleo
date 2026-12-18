@@ -477,8 +477,6 @@ const cleoBuildOptions = {
     // T13137: the detached dist-tags check behind the passive update notice,
     // spawned by `lib/update-notice.ts` from the file beside `cli/index.js`.
     { in: 'packages/cleo/src/cli/update-check-entry.ts', out: 'cli/update-check-entry' },
-    // T15090: the warm daemon (prototype), started by hand; bin/warm-client.js talks to it.
-    { in: 'packages/cleo/src/cli/warm-daemon-entry.ts', out: 'cli/warm-daemon-entry' },
   ],
   bundle: true,
   platform: 'node',
