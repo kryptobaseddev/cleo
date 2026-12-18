@@ -45,6 +45,12 @@ import { defineCommand } from 'citty';
 import { createCliGatewayHandler } from '../../dispatch/adapters/cli.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+import {
+  spawnWarmDaemon,
+  stopWarmDaemon,
+  warmDaemonStatus,
+  warmRunPaths,
+} from '../warm/lifecycle.js';
 import { resolveStudioStaticDir } from '../web-subsystem.js';
 
 /**
@@ -356,7 +362,6 @@ const warmStartCommand = defineCommand({
   meta: { name: 'start', description: 'Start the warm CLI daemon (one per user)' },
   args: { json: { type: 'boolean', description: 'Output result as JSON' } },
   async run() {
-    const { spawnWarmDaemon, warmRunPaths } = await import('../warm/lifecycle.js');
     try {
       const result = await spawnWarmDaemon();
       if (!result.started) {
@@ -391,7 +396,6 @@ const warmStopCommand = defineCommand({
   meta: { name: 'stop', description: 'Stop the warm CLI daemon' },
   args: { json: { type: 'boolean', description: 'Output result as JSON' } },
   async run() {
-    const { stopWarmDaemon } = await import('../warm/lifecycle.js');
     const result = await stopWarmDaemon();
     cliOutput(result, {
       command: 'daemon',
@@ -405,7 +409,6 @@ const warmStopCommand = defineCommand({
 
 /** Print the warm daemon's status: running or starting, PID, version, served count and RSS (T15091). */
 async function showWarmStatus(): Promise<void> {
-  const { warmDaemonStatus } = await import('../warm/lifecycle.js');
   const status = await warmDaemonStatus();
   cliOutput(status, {
     command: 'daemon',
