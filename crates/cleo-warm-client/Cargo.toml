@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 kryptobaseddev
+#
+# This file is part of crates/cleo-warm-client in the CleoCode monorepo.
+#
+# cleo-warm-client is the native thin client of the warm CLI daemon (T15090
+# prototype; design: CLEO spec `cli-warm-daemon`). Node's own boot costs
+# ~40-110 ms before a single line of a JS client runs, which alone exceeds the
+# 50 ms target for a warm `cleo show`; this std-only binary starts in ~1 ms.
+# Not published and not yet packaged: distribution is a follow-up task.
+
+[package]
+name = "cleo-warm-client"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+description = "Native thin client of the CLEO warm CLI daemon (prototype)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "cleo-warm"
+path = "src/main.rs"
