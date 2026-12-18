@@ -75,7 +75,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
       const { projectRegistry, projectIdAliases } = await import(
         '../../../../../core/src/store/schema/nexus-schema.js'
       );
-      const db = await getNexusDb();
+      const db = await getNexusDb(sourceDir);
       const now = new Date().toISOString();
       await db
         .insert(projectRegistry)
@@ -148,7 +148,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
     const { projectRegistry } = await import(
       '../../../../../core/src/store/schema/nexus-schema.js'
     );
-    const db = await getNexusDb();
+    const db = await getNexusDb(sourceDir);
     const rows = await db
       .select()
       .from(projectRegistry)
@@ -235,7 +235,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
       const { projectRegistry } = await import(
         '../../../../../core/src/store/schema/nexus-schema.js'
       );
-      const db = await getNexusDb();
+      const db = await getNexusDb(destDir);
       const rows = await db
         .select()
         .from(projectRegistry)
