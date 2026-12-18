@@ -63,9 +63,14 @@ function exec(bin: string, args: string[], extra: Record<string, string> = {}, i
   return spawnSync(bin, args, { env: env(extra), encoding: 'utf8', input, timeout: 30_000 });
 }
 
+// The parent's executable. On Linux `ps -o comm=` reads /proc/<pid>/comm, the
+// main THREAD name, which Node sets to "MainThread"; /proc/<pid>/exe is the binary.
 const REPORT_PROCESS =
   "import { execFileSync } from 'node:child_process';\n" +
-  "const parent = execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8' }).trim();\n" +
+  "import { readlinkSync } from 'node:fs';\n" +
+  "const parent = process.platform === 'linux'\n" +
+  "  ? readlinkSync('/proc/' + process.ppid + '/exe')\n" +
+  "  : execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8' }).trim();\n" +
   'process.stdout.write(JSON.stringify({ execArgv: process.execArgv, parent }));\n';
 
 describe.runIf(posix)('installed launcher (T15072)', () => {
