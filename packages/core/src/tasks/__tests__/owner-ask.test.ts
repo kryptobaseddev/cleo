@@ -18,9 +18,11 @@ import { setSessionOwnerAuthToken } from '../../store/session-store.js';
 import {
   answerOwner,
   askOwner,
+  askOwnerUnparked,
   listOpenOwnerQuestions,
   listOwnerAnswersSince,
   type OwnerQuestionRequest,
+  ownerAnswerOption,
 } from '../owner-ask.js';
 import { coreTaskNext } from '../task-next.js';
 import { updateTask } from '../update.js';
@@ -273,5 +275,42 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     );
     expect(answered.answeredBy).toEqual({ via: 'mbx-owner', session: RELAY });
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+  it('T15069: a question that parks no task is listed, answered, and read back', async () => {
+    const asked = await askOwnerUnparked(env.tempDir, 'gc', request, headless(ASKER));
+    const open = await listOpenOwnerQuestions(env.tempDir);
+    expect(open.find((q) => q.decisionId === asked.decisionId)).toMatchObject({
+      taskId: null,
+      question: 'Which store keeps the cache?',
+    });
+    expect(await ownerAnswerOption(env.tempDir, asked.decisionId)).toBeNull();
+
+    const answered = await answerOwner(
+      env.tempDir,
+      { decisionId: asked.decisionId, option: 'redis' },
+      headless(OWNER),
+    );
+    expect(answered).toMatchObject({ taskId: null, option: 'Redis' });
+    expect(await ownerAnswerOption(env.tempDir, asked.decisionId)).toBe('Redis');
+    // No task was parked or resumed.
+    expect((await coreTaskNext(env.tempDir, { brain: false })).suggestions[0]?.id).toBe('T001');
+  });
+
+  it('T15069: a task question that lost its task id is still refused', async () => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    const stored = await storeDecision(env.tempDir, {
+      type: 'process',
+      decision: 'Owner question on T001 (2026-12-18T00:00:00Z): Which store keeps the cache?',
+      rationale: 'Recommended: SQLite. Asked by session none.',
+      confidence: 'medium',
+      outcome: 'pending',
+      alternatives: ['SQLite — One file', 'Redis — Fast fan-out'],
+      contextPhase: 'owner-question',
+      confirmationState: 'proposed',
+      decidedBy: 'agent',
+    });
+    await expect(
+      answerOwner(env.tempDir, { decisionId: stored.id, option: 'SQLite' }, headless(OWNER)),
+    ).rejects.toThrow(/names no task to resume/);
   });
 });

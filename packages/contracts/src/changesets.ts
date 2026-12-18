@@ -42,30 +42,11 @@
  */
 
 import { z } from 'zod';
+import { CHANGESET_KINDS, type ChangesetKind } from './changeset-kinds.js';
 
 // ─── Allowed `kind` values ────────────────────────────────────────────────────
 
-/**
- * Discriminator for the type of change recorded by a changeset entry.
- *
- * Mirrors the conventional-commit semantic prefix set used elsewhere in the
- * CLEO repo (`feat`, `fix`, `refactor`, `docs`, `test`, `chore`) plus
- * `perf` for performance work and `breaking` for entries that introduce a
- * breaking change requiring migration notes.
- */
-export const CHANGESET_KINDS = [
-  'feat',
-  'fix',
-  'perf',
-  'refactor',
-  'docs',
-  'test',
-  'chore',
-  'breaking',
-] as const;
-
-/** Allowed values of {@link ChangesetEntry.kind}. */
-export type ChangesetKind = (typeof CHANGESET_KINDS)[number];
+export { CHANGESET_KINDS, type ChangesetKind };
 
 // ─── Release-note metadata ───────────────────────────────────────────────────
 

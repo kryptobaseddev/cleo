@@ -14,11 +14,8 @@
  * @task T4979
  */
 
-import {
-  type FieldExtractionInput,
-  type FieldExtractionResolution,
-  resolveFieldExtraction,
-} from '@cleocode/lafs';
+import type { FieldExtractionInput, FieldExtractionResolution } from '@cleocode/lafs';
+import { resolveFieldExtraction } from '@cleocode/lafs/fieldExtraction';
 
 export type { FieldExtractionResolution as FieldContext };
 

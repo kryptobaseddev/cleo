@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { WorkerMcpReport } from '@cleocode/contracts/operations/orchestrate.js';
 import {
   ORCA_AGENT_HARNESSES,
   ORCA_AGENT_PROVIDERS,
@@ -27,6 +28,14 @@ import {
   type WorkerRecord,
 } from './worker-records.js';
 
+/** A routed Orca worker and what its MCP profile loads (T15081). */
+export interface RoutedOrcaWorker {
+  /** The exact durable worker, including any uncertain launch outcome. */
+  readonly record: WorkerRecord;
+  /** What the worker loads under its MCP profile; absent when none was asked or the backend cannot write one. */
+  readonly workerMcp?: WorkerMcpReport;
+}
+
 /**
  * Rotate across usable configured agents, retaining every sent attempt durably.
  * @remarks Only a proven pre-dispatch `agent_unconfigured` refusal may advance
@@ -35,14 +44,17 @@ import {
  * @param discovery - Proven local caller and sanitized account availability.
  * @param backend - Injected host execution port, never a model provider.
  * @param adapterId - Optional explicit CLEO harness restriction.
- * @returns The exact durable worker, including any uncertain launch outcome.
+ * @param workerMcpServers - MCP servers the worker loads (T15081), written into
+ * its worktree for the routed harness before each worker-start.
+ * @returns The exact durable worker and what its MCP profile loads.
  */
 export async function launchRoutedOrcaWorker(
   prepared: Omit<OrcaLaunch, 'instanceId' | 'harness'>,
   discovery: OrcaDiscovery,
   backend: OrcaRoutingAdapter,
   adapterId?: string,
-): Promise<WorkerRecord> {
+  workerMcpServers?: readonly string[],
+): Promise<RoutedOrcaWorker> {
   const config = orchestrateOrcaConfigSchema.safeParse(
     (await getConfigValue('orchestrate.orca', { projectRoot: prepared.projectRoot })) ?? {},
   );
@@ -155,6 +167,11 @@ export async function launchRoutedOrcaWorker(
       return { agent, runId: run.runId };
     });
     const harness = ORCA_AGENT_HARNESSES[route.agent];
+    // T15081 — Orca's worker-start carries no harness flags: the profile goes in the worktree.
+    const workerMcp =
+      workerMcpServers && backend.prepareWorkerMcp
+        ? await backend.prepareWorkerMcp(harness, prepared.worktreePath, workerMcpServers)
+        : undefined;
     const record = await launchOrcaWorker(
       {
         ...prepared,
@@ -197,7 +214,9 @@ export async function launchRoutedOrcaWorker(
         await tx.setMetaValue('orchestrate.orca.lastAgent', route.agent);
       }
     });
-    if (execution.startRefusal !== 'agent_unconfigured') return record;
+    if (execution.startRefusal !== 'agent_unconfigured') {
+      return { record, ...(workerMcp ? { workerMcp } : {}) };
+    }
     refused.add(route.agent);
     // Record the unusable route before retiring custody; a crash between them stays fenced.
     await retireUnconfiguredOrcaWorker(record, prepared.projectRoot);

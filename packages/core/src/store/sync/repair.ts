@@ -45,9 +45,15 @@ import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from
 import { withImmediateTransaction } from './clock-store.js';
 import { encodeHlc, MAX_PHYS } from './hlc.js';
 import { activeReplica } from './replica.js';
-import { upsertRowMeta } from './row-meta.js';
+import { readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
 import { hasTable, streamStarted } from './schema.js';
-import { type SealerRowView, sealerRowView, sealPending, sealPreconditions } from './sealer.js';
+import {
+  journaledRowImage,
+  type SealerRowView,
+  sealerRowView,
+  sealPending,
+  sealPreconditions,
+} from './sealer.js';
 import { decodeEnc, type WireValue } from './sealer-values.js';
 import { suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
@@ -302,7 +308,8 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
  * @returns The frame, or null when the plan emits nothing.
  */
 function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
-  if (plan.inserts.length + plan.updates.length + plan.deletes.length === 0) return null;
+  const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
+  if (plan.inserts.length + plan.updates.length + deletes.length === 0) return null;
   const frame = randomUUID();
   const first = (
     db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture').get() as {
@@ -325,7 +332,8 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
   const ins = fromLive('I', img.insert);
   const upd = fromLive('U', img.update);
   // An orphan has no live row, so no local key: its rk only has to be unique
-  // per row, and its image is empty (the sealer reads a natural key from meta).
+  // per row, and its image is empty (the sealer reads a natural key from meta
+  // and the before-image from the journal, T15089).
   const del = db.prepare(
     `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms, frame, kind) ` +
       `VALUES (?, 'D', ?, ?, '{}', ${AT_MS_SQL}, ?, 'repair')`,
@@ -338,11 +346,35 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
   for (const r of plan.inserts) {
     if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('I');
   }
-  for (const uid of plan.deletes) {
+  for (const uid of deletes) {
     del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
     undo('D');
   }
   return frame;
+}
+
+/**
+ * Forget an orphan (a meta row whose row is gone without a capture) that this
+ * replica's journal holds no image of (T15089): its meta becomes a tombstone
+ * and the ledger stops counting it, with no op. A D would reach every peer
+ * with an empty before-image; without one, peers keep the row (nothing is
+ * lost) and this replica no longer counts it. In the caller's transaction.
+ *
+ * @param db - The store, inside a transaction.
+ * @param table - The orphan's table.
+ * @param uid - The orphan's uid.
+ * @returns True when the orphan was forgotten (no image), false when it has
+ *   one and is journaled as a D.
+ */
+export function forgetUnjournaledOrphan(db: DatabaseSync, table: string, uid: string): boolean {
+  if (journaledRowImage(db, table, uid) !== null) return false;
+  const meta = readRowMetaFull(db, table, uid);
+  if (meta) restoreRowMeta(db, table, uid, { ...meta, deleted: 1 });
+  const ledger = db.prepare('SELECT live FROM _sync_ledger WHERE tbl = ?').get(table) as
+    | { live: number }
+    | undefined;
+  if (ledger) setLedger(db, table, ledger.live - 1);
+  return true;
 }
 
 /**

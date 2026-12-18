@@ -205,6 +205,9 @@ const BARREL_FREE_OPERATIONS: ReadonlySet<string> = new Set([
   'query:tasks.current',
   'query:session.status',
   'query:session.briefing.show',
+  // T15077: a read of one doc; without this the CAAMP skill library loaded
+  // gray-matter and two js-yaml copies beside core's `yaml`.
+  'query:docs.fetch',
 ]);
 
 /**

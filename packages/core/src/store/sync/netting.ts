@@ -109,6 +109,12 @@ export interface NetOptions {
   readonly counters?: Readonly<Record<string, readonly string[]>>;
   /** A table's key columns: a D-then-I U never carries them (§2.4). */
   readonly keyColumns?: (table: string) => readonly string[];
+  /**
+   * A table's captured columns. A foreign REPLACE seals as a U from an insert
+   * image, which omits NULL columns: each merge group it touches gets its
+   * missing members as NULL, so the U carries the group whole (T15089).
+   */
+  readonly columns?: (table: string) => readonly string[];
 }
 
 /** What netting produced. */
@@ -245,6 +251,7 @@ function settle(
   live: (table: string, uid: string, seq: number) => boolean,
   counters: Readonly<Record<string, readonly string[]>>,
   keys: readonly string[],
+  columns: readonly string[],
 ): NettedOp | null {
   const base = (first: DraftOp) => ({
     t: first.t,
@@ -261,7 +268,12 @@ function settle(
     case 'I': {
       // A foreign REPLACE: an insert of a uid row meta already knows as live.
       if (uid !== null && acc.first.o === 'I' && live(acc.first.t, uid, acc.first.seq)) {
-        return { ...base(acc.first), o: 'U', a: acc.a };
+        // Its image omits NULL columns: a group member it lacks is NULL (T15089).
+        const a = { ...acc.a };
+        for (const g of mergeGroupsOf(acc.first.t, columns)) {
+          if (g.some((c) => c in a)) for (const c of g) if (!(c in a)) a[c] = null;
+        }
+        return { ...base(acc.first), o: 'U', a };
       }
       return { ...base(acc.first), o: 'I', a: acc.a };
     }
@@ -360,6 +372,7 @@ export function netTransaction(
 ): NetResult {
   const counters = options.counters ?? SYNC_COUNTER_COLUMNS;
   const keyColumns = options.keyColumns ?? (() => []);
+  const columnsOf = options.columns ?? (() => []);
   const input = subtractIntents(drafts);
   // A uid deleted earlier in this transaction is not live for a later I,
   // whatever row meta says (T13035): that I stays an I.
@@ -418,7 +431,7 @@ export function netTransaction(
         const keptAfter =
           chain[end] && kept.has(chain[end] as DraftOp) ? (chain[end] as DraftOp) : null;
         const uid = keptAfter ? (keptAfter.u ?? null) : (stretchUid(start, end) ?? finalUid);
-        const settled = settle(acc, last, uid, bfp, live, counters, keys);
+        const settled = settle(acc, last, uid, bfp, live, counters, keys, columnsOf(last.t));
         if (settled) out.push(settled);
       }
       acc = { s: 'none' };

@@ -309,6 +309,19 @@ async function startCli(): Promise<void> {
     return;
   }
 
+  // T15084: the binding-only worktree read opens no store, so it skips startup
+  // maintenance and the command tree (the Orca launch hook calls it per launch).
+  if (
+    argv[0] === 'worktree' &&
+    argv[1] === 'list' &&
+    argv.includes('--bindings') &&
+    !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
+  ) {
+    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
+    await emitWorktreeBindings(bindingsConflicts(argv));
+    return;
+  }
+
   if (!isHelpOrVersion) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
@@ -538,7 +551,7 @@ async function runMainWithLafsEnvelope(
   //
   // The dynamic import keeps the lafs symbol off the help / version fast-path
   // (already short-circuited above).
-  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
+  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs/envelope');
   const collector = new WarningCollector();
   // T13159: load what runs after the command (teardown, error renderer) NOW,
   // while the files exist. A long command can outlive an in-place upgrade that

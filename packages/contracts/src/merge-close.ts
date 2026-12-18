@@ -279,6 +279,40 @@ export interface MergeSweepHooks {
    * (T14805): the same per-task worker stop `cleo complete` runs.
    */
   workersEnded?: number[];
+  /**
+   * One receipt per task a merged PR retired (T15063): its worker stopped, its
+   * worker sessions ended and its worktree disposed. Under `dryRun` the plan,
+   * with nothing signalled, ended or removed.
+   */
+  lifecycle?: MergeLifecycleReceipt[];
+}
+
+/**
+ * What the merge sweep did when a merged PR finished a task (T15063): the end
+ * of the task's worker, sessions and worktree. Stored as a `merge_lifecycle`
+ * audit row per (PR, task) once every step completed (never under `dryRun`); a
+ * stored receipt is never redone.
+ */
+export interface MergeLifecycleReceipt {
+  /** The merged PR. */
+  prNumber: number;
+  /** The task it finished. */
+  taskId: string;
+  /** True when this is a plan: nothing was signalled, ended or removed. */
+  dryRun: boolean;
+  /** Worker process groups (or pids) signalled, each proven the task's own worker. */
+  workersSignalled: number[];
+  /** Spawned worker sessions of the task that were ended (never a lead's, a human's or the caller's). */
+  sessionsEnded: string[];
+  /** The task's worktree: removed (via `disposeWorktree`), or kept and why. Absent when none was found. */
+  worktree?: { path: string; removed: boolean; reason: string };
+  /** Why worktree cleanup did not run (opted out, CI, or it failed). */
+  cleanupSkipped?: string;
+  /**
+   * Steps that failed, or a worktree that was kept (T15063). No receipt is
+   * stored for such a task; the next sweep that reads the PR retries it.
+   */
+  pending?: string[];
 }
 
 /** Result of `sweepMergedClosures` / `cleo done --from-merge`. */

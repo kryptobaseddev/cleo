@@ -117,7 +117,8 @@ vi.mock('@cleocode/core/paths.js', () => ({
 vi.mock('@cleocode/core/llm/ai-sdk-warnings', () => ({
   installAiSdkWarningHandler: vi.fn(),
 }));
-vi.mock('@cleocode/lafs', () => ({
+// T15077: startup loads the collector from LAFS's envelope leaf, not its barrel.
+vi.mock('@cleocode/lafs/envelope', () => ({
   WarningCollector: class {},
   withWarningCollector: withWarningCollectorMock,
 }));

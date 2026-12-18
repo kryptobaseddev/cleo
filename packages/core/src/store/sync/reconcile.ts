@@ -43,7 +43,7 @@ import { LedgerOp } from '@cleocode/contracts/ledger';
 import { BIRTH_FP_COLUMN, UID_COLUMN } from '../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { parseHlc } from './hlc.js';
-import { keyValues, keyWhere } from './repair.js';
+import { forgetUnjournaledOrphan, keyValues, keyWhere } from './repair.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
@@ -84,6 +84,8 @@ export interface TouchedRow {
   deleted: boolean;
   /** Columns an inherited U changed. */
   readonly cols: Set<string>;
+  /** The capture of an inherited, never-sealed delete: its local key and full image (T15089). */
+  deletion?: { readonly rk: string; readonly img: string };
   /** The time of its last inherited change (ms). */
   atMs: number;
 }
@@ -325,8 +327,10 @@ export function gatherInherited(
       if (c.op === 'I') {
         r.inserted = true;
         r.deleted = false;
+        r.deletion = undefined;
       } else if (c.op === 'D') {
         r.deleted = true;
+        r.deletion = { rk: c.rk, img: c.img };
       } else {
         for (const col of Object.keys(JSON.parse(c.img) as Record<string, unknown>)) {
           r.cols.add(col);
@@ -428,7 +432,16 @@ export function emitRebindFrame(
     if (rk === null) {
       // Gone here. A row the stream never saw needs nothing; else it is a D.
       if (r.inserted) continue;
-      insRaw.run(r.tbl, 'D', JSON.stringify(['<orphan>', r.uid]), r.uid, '{}', r.atMs, frame);
+      // A D with its real before-image (T15089): the inherited delete's own
+      // capture, else (sealed) the sealer reads it from the journal. A row the
+      // journal never held is forgotten here, never sent with an empty image.
+      if (r.deletion) {
+        insRaw.run(r.tbl, 'D', r.deletion.rk, r.uid, r.deletion.img, r.atMs, frame);
+      } else if (forgetUnjournaledOrphan(db, r.tbl, r.uid)) {
+        continue;
+      } else {
+        insRaw.run(r.tbl, 'D', JSON.stringify(['<orphan>', r.uid]), r.uid, '{}', r.atMs, frame);
+      }
       if (undoOn) undo.run(frame, metaKey(db, r.tbl, r.uid));
       deletes += 1;
       continue;

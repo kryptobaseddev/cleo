@@ -11,7 +11,6 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
 import {
   encodeHlc,
   genesisHlc,
@@ -46,7 +45,25 @@ export const SERVER_CLOCK_KEY = 'sync.server_clock';
 /** How long an observed server date bounds sealing (§1.3: "a server date from the last 24 h"). */
 export const SERVER_CLOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
-const ServerClockJson = z.object({ offsetMs: z.number(), atMs: z.number() }).strict();
+/** The stored server clock record: exactly `{offsetMs, atMs}`, both finite numbers. */
+export interface ServerClockJson {
+  readonly offsetMs: number;
+  readonly atMs: number;
+}
+
+/**
+ * Whether `value` is a {@link ServerClockJson} with no other keys. Exported
+ * for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed clock record.
+ * @returns True when it is exactly `{offsetMs, atMs}` with finite numbers.
+ */
+export function isServerClockJson(value: unknown): value is ServerClockJson {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  const record = value as Record<string, unknown>;
+  return keys.length === 2 && Number.isFinite(record.offsetMs) && Number.isFinite(record.atMs);
+}
 
 /**
  * The highest physical candidate a seal may use now (journal spec §1.3, local
@@ -70,11 +87,11 @@ export function sealWallCeiling(
     | { value: string }
     | undefined;
   if (row === undefined) return null;
-  let parsed: z.infer<typeof ServerClockJson>;
+  let parsed: ServerClockJson;
   try {
-    const r = ServerClockJson.safeParse(JSON.parse(row.value));
-    if (!r.success) return null;
-    parsed = r.data;
+    const r: unknown = JSON.parse(row.value);
+    if (!isServerClockJson(r)) return null;
+    parsed = r;
   } catch {
     return null;
   }

@@ -11,6 +11,34 @@
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
     },
+    "./envelope": {
+      "types": "./dist/src/envelope.d.ts",
+      "import": "./dist/src/envelope.js"
+    },
+    "./validateEnvelope": {
+      "types": "./dist/src/validateEnvelope.d.ts",
+      "import": "./dist/src/validateEnvelope.js"
+    },
+    "./flagSemantics": {
+      "types": "./dist/src/flagSemantics.d.ts",
+      "import": "./dist/src/flagSemantics.js"
+    },
+    "./fieldExtraction": {
+      "types": "./dist/src/fieldExtraction.d.ts",
+      "import": "./dist/src/fieldExtraction.js"
+    },
+    "./budgetEnforcement": {
+      "types": "./dist/src/budgetEnforcement.d.ts",
+      "import": "./dist/src/budgetEnforcement.js"
+    },
+    "./tokenEstimator": {
+      "types": "./dist/src/tokenEstimator.d.ts",
+      "import": "./dist/src/tokenEstimator.js"
+    },
+    "./types": {
+      "types": "./dist/src/types.d.ts",
+      "import": "./dist/src/types.js"
+    },
     "./discovery": {
       "types": "./dist/src/discovery.d.ts",
       "import": "./dist/src/discovery.js"

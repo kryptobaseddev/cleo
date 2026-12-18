@@ -112,6 +112,8 @@ export {
   newCompareBudget,
   /** Read a checkout's `temp/cleo-worker-report.txt` under the disposal proof's rule (T14694). */
   readWorkerReport,
+  /** Read several checkouts' disposal-proof git answers concurrently for a listing's dry runs (T15084). */
+  readWorktreeProofReads,
   type UnprovenContentOptions,
   unpreservedCommits,
   unprovenContent,

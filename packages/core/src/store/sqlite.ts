@@ -893,11 +893,15 @@ function runMigrations(
   // T11181 — version-ssot columns (owner_version, doc_version)
   // These columns are defined in the attachments schema but may not exist
   // in databases created before the T11181 migration was wired in.
-  for (const column of ATTACHMENTS_VERSION_COLUMNS) {
-    try {
-      nativeDb.exec(`ALTER TABLE attachments ADD COLUMN ${column.name} ${column.ddl}`);
-    } catch {
-      /* column may already exist */
+  // Probed first, so a store that has them runs no DDL (T15073); a store
+  // missing them gets them silently, as before.
+  if (!requiredColumnsPresent(nativeDb, 'attachments', ATTACHMENTS_VERSION_COLUMNS)) {
+    for (const column of ATTACHMENTS_VERSION_COLUMNS) {
+      try {
+        nativeDb.exec(`ALTER TABLE attachments ADD COLUMN ${column.name} ${column.ddl}`);
+      } catch {
+        /* column may already exist */
+      }
     }
   }
 }

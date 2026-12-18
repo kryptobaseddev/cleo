@@ -100,7 +100,7 @@ import {
   stagedTxns,
 } from '../inbox.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -116,6 +116,7 @@ import { hasTable } from '../schema.js';
 import { canonicalJson } from '../sealer-values.js';
 import {
   capturePosition,
+  isJournalVia,
   type LocalTxn,
   markSequenced,
   ownEchoFastPath,
@@ -338,6 +339,35 @@ function ownEcho(op: LedgerOp, st: StagedTxn, localReplica: string): LedgerOp {
     Object.entries(op.a).filter(([, v]) => !(typeof v === 'object' && v !== null && '$inc' in v)),
   );
   return { ...op, a };
+}
+
+/**
+ * A journal-only U (a repair diff or rebind reconcile, §4.4) with no
+ * before-image that carries part of a merge group, completed from the
+ * receiver's own row (T15089). Before T15089 a rebind reconcile sealed a row
+ * it re-inserted over live meta as such a U from the insert image, which
+ * omits NULL columns, so a group member could be missing; every receiver, its
+ * own echo included, refused it as malformed. A missing member is the
+ * receiver's value, left as it stands: nothing is lost on any replica. Every
+ * other op passes unchanged, so a malformed write is still refused.
+ */
+function journalGroups(
+  op: LedgerOp,
+  st: StagedTxn,
+  before: RowState,
+  columns: readonly string[],
+): LedgerOp {
+  if (op.o !== 'U' || !op.a || op.b !== undefined || !isJournalVia(st.txn.via)) return op;
+  let a: Record<string, NonNullable<LedgerOp['a']>[string]> | null = null;
+  for (const g of mergeGroupsOf(op.t, columns)) {
+    if (!g.some((c) => c in (op.a ?? {}))) continue;
+    for (const c of g) {
+      if (c in (a ?? op.a)) continue;
+      a ??= { ...op.a };
+      a[c] = before.fields[c]?.value ?? null;
+    }
+  }
+  return a === null ? op : { ...op, a };
 }
 
 /** Why this slice cannot apply `op` yet, or null. */
@@ -573,10 +603,14 @@ function planTxn(
       spec = mergeSpecFor(op.t, def.columns);
       specs.set(op.t, spec);
     }
-    const out = applyOp(before, ownEcho(op, st, localReplica), {
-      table: spec,
-      actorOp: st.txn.actor?.op ?? null,
-    });
+    const out = applyOp(
+      before,
+      journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+      {
+        table: spec,
+        actorOp: st.txn.actor?.op ?? null,
+      },
+    );
     if (out.status === 'refused-schema') {
       const reason = out.malformed?.length
         ? `${op.t}/${op.u}: malformed column(s) ${out.malformed.join(', ')}`
@@ -652,10 +686,24 @@ function effect(
       });
       break;
     }
-    case 'update':
-      api.writeFields(op.t, op.u, localValues(out.next, out.written, d.refKeys));
+    case 'update': {
+      // A journal-only transaction (T15089) journals a row as it stands, so a
+      // column it writes with the value the row already holds is not written
+      // again: an UPDATE fires the table's guards even when nothing changes,
+      // and a write-once table refuses it. Its field HLC still moves with the
+      // row meta below.
+      const changed = !isJournalVia(st.txn.via)
+        ? out.written
+        : out.written.filter(
+            (c) =>
+              before.fields[c] === undefined ||
+              canonicalJson(before.fields[c].value) !==
+                canonicalJson(out.next.fields[c]?.value ?? null),
+          );
+      api.writeFields(op.t, op.u, localValues(out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;
+    }
     case 'delete':
     case 'tombstone': {
       if (out.effect === 'delete') api.deleteRow(op.t, op.u);
@@ -996,10 +1044,14 @@ function applyOne(
   const { out, renameLocal } = yieldDocSlug(
     c.db,
     op,
-    applyOp(before, c.replay ? op : ownEcho(op, c.st, c.replica), {
-      table: mergeSpecFor(op.t, def.columns),
-      actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
-    }),
+    applyOp(
+      before,
+      c.replay ? op : journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+      {
+        table: mergeSpecFor(op.t, def.columns),
+        actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
+      },
+    ),
   );
   const live =
     out.effect === 'delete'
@@ -1499,6 +1551,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   c.db.exec('PRAGMA defer_foreign_keys = ON');
   withTriggersSuspended(c.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
     for (const l of [...plan.rewind].reverse()) {
+      // A journal-only transaction (the repair diff, a rebind reconcile;
+      // journal spec §4.4) journals rows as they already stood and changes no
+      // value, so its rewind restores row meta only (T15089). An fk_orphans
+      // repair writes for real and rewinds like any write. Undoing its ops as
+      // writes deleted every row its I journaled and re-inserted its orphan
+      // D's row from an empty image (NOT NULL), and the echo could then void
+      // rows whose references it inserts later in the same transaction.
+      const journalOnly = l.journalOnly;
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
       for (let i = l.ops.length - 1; i >= 0; i--) {
         const op = l.ops[i] as LedgerOp;
@@ -1516,7 +1576,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
         const before = undo.values ?? op.b ?? {};
         // A replay that found its row already gone snapshotted it as absent.
         const absent = undo.values !== null && Object.keys(undo.values).length === 0;
-        if (op.o === 'I' && exists(op.u) && undo.values && Object.keys(undo.values).length > 0) {
+        if (journalOnly) {
+          // A repair op changed no value: the row stands as it was before it.
+        } else if (
+          op.o === 'I' &&
+          exists(op.u) &&
+          undo.values &&
+          Object.keys(undo.values).length > 0
+        ) {
           // Its last replay sat on a row the stream had inserted too (a natural
           // twin): rewinding restores that row, never deletes it (D2).
           const local = toLocal(c.db, def, undo.values);

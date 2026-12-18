@@ -27,8 +27,8 @@ import type {
   TaskStatus,
   TaskText,
 } from '@cleocode/contracts';
+import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/enums.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/tasks/archive.js';
 import {
   and,
   desc,

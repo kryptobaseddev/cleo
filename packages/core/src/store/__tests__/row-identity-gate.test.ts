@@ -21,6 +21,7 @@
  *
  * @task T12341
  * @task T12897
+ * @task T15073
  * @epic T12323
  */
 
@@ -35,7 +36,7 @@ import { bindConduitDomain } from '../conduit-sqlite.js';
 import { _resetDualScopeDbCache, openDualScopeDb } from '../dual-scope-db.js';
 import { getBrainDb } from '../memory-sqlite.js';
 import { getNexusDb } from '../nexus-sqlite.js';
-import { ROW_IDENTITY, rowIdentityColumns, UID_COLUMN } from '../row-identity.js';
+import { ROW_IDENTITY, rowIdentityColumns, UID_COLUMN, uidInsertFeeders } from '../row-identity.js';
 import {
   checkRowIdentityCoverage,
   ROW_IDENTITY_EXEMPT,
@@ -66,6 +67,76 @@ function syncingTables(scope: TableScope, db: DatabaseSync): string[] {
     if (c.kind === 'pattern') return isPortableTableClass(c.class);
     return false;
   });
+}
+
+/**
+ * Every table from which a write can reach an INSERT into an identity table,
+ * found by brute force over the live schema: a trigger on table A whose body
+ * writes table B (any of INSERT, REPLACE, UPDATE, DELETE) is an edge A -> B,
+ * and so is a foreign-key action from parent A onto child B. The sink is an
+ * INSERT or REPLACE into an identity table. Independent of the parser in
+ * `uidInsertFeeders`: it reads each trigger's whole body word by word.
+ */
+function reachingTables(db: DatabaseSync, identity: Set<string>): Set<string> {
+  const writes = new Map<string, Set<string>>();
+  const inserts = new Map<string, Set<string>>();
+  const edge = (m: Map<string, Set<string>>, from: string, to: string) => {
+    const set = m.get(from) ?? new Set<string>();
+    set.add(to);
+    m.set(from, set);
+  };
+  const triggers = db
+    .prepare("SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger'")
+    .all() as Array<{ t: string; sql: string }>;
+  for (const { t, sql } of triggers) {
+    const body = sql.slice(sql.search(/\bBEGIN\b/i));
+    const words = body
+      .replace(/["`[\]]/g, ' ')
+      .split(/[\s(),;]+/)
+      .map((w) => w.toLowerCase());
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      let target: string | undefined;
+      let adds = false;
+      if (
+        w === 'into' &&
+        /^(insert|replace|or|abort|fail|ignore|rollback)$/.test(words[i - 1] ?? '')
+      ) {
+        target = words[i + 1];
+        adds = true;
+      } else if (w === 'update' && words[i + 1] !== 'of' && words[i + 1] !== 'set') {
+        target = words[i + 1] === 'or' ? words[i + 3] : words[i + 1];
+      } else if (w === 'from' && words[i - 1] === 'delete') {
+        target = words[i + 1];
+      }
+      if (!target) continue;
+      target = target.replace(/^main\./, '');
+      edge(writes, t.toLowerCase(), target);
+      if (adds) edge(inserts, t.toLowerCase(), target);
+    }
+  }
+  const fks = db
+    .prepare(
+      'SELECT m.name AS child, f."table" AS parent, f.on_delete AS d, f.on_update AS u FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = \'table\'',
+    )
+    .all() as Array<{ child: string; parent: string; d: string; u: string }>;
+  for (const f of fks) {
+    if (/CASCADE|SET NULL|SET DEFAULT/i.test(`${f.d} ${f.u}`)) {
+      edge(writes, f.parent.toLowerCase(), f.child.toLowerCase());
+    }
+  }
+  const reaching = new Set<string>();
+  for (const [from, to] of inserts) if ([...to].some((x) => identity.has(x))) reaching.add(from);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [from, to] of writes) {
+      if (!reaching.has(from) && [...to].some((x) => reaching.has(x))) {
+        reaching.add(from);
+        grew = true;
+      }
+    }
+  }
+  return reaching;
 }
 
 function store(scope: TableScope): DatabaseSync {
@@ -107,6 +178,48 @@ afterAll(() => {
 });
 
 describe.each(['project', 'global'] as const)('row identity: %s store', (scope) => {
+  it('every table whose writes can insert into an identity table arms the uid triggers (T15073)', () => {
+    const db = store(scope);
+    const identity = new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
+    const missed = (): string[] => {
+      const feeders = uidInsertFeeders(scope, (sql) => db.prepare(sql));
+      return [...reachingTables(db, identity)].filter((t) => !feeders.has(t)).sort();
+    };
+    expect(missed()).toEqual([]);
+    // Planted chains of each shape, rolled back: the check must see them all.
+    const sink = ROW_IDENTITY[scope][0]?.table as string;
+    db.exec('SAVEPOINT t15073_chains');
+    try {
+      db.exec(`CREATE TABLE t15073_head (id INTEGER PRIMARY KEY);
+        CREATE TABLE t15073_mid (id INTEGER PRIMARY KEY);
+        CREATE TABLE t15073_del (id INTEGER PRIMARY KEY);
+        CREATE TABLE t15073_parent (id INTEGER PRIMARY KEY);
+        CREATE TABLE t15073_child (id INTEGER PRIMARY KEY,
+          p INTEGER REFERENCES t15073_parent(id) ON DELETE CASCADE);
+        CREATE TRIGGER t15073_mid_up AFTER UPDATE ON t15073_mid BEGIN
+          INSERT OR IGNORE INTO ${sink} SELECT * FROM ${sink} WHERE 0; END;
+        CREATE TRIGGER t15073_head_up AFTER UPDATE ON t15073_head BEGIN
+          UPDATE t15073_mid SET id = id; END;
+        CREATE TRIGGER t15073_del_rm AFTER DELETE ON t15073_del BEGIN
+          DELETE FROM t15073_mid WHERE id = OLD.id; END;
+        CREATE TRIGGER t15073_child_rm AFTER DELETE ON t15073_child BEGIN
+          UPDATE t15073_mid SET id = id; END;`);
+      const reaching = reachingTables(db, identity);
+      for (const t of [
+        't15073_head',
+        't15073_mid',
+        't15073_del',
+        't15073_child',
+        't15073_parent',
+      ]) {
+        expect(reaching.has(t), t).toBe(true);
+      }
+      expect(missed()).toEqual([]);
+    } finally {
+      db.exec('ROLLBACK TO t15073_chains; RELEASE t15073_chains');
+    }
+  });
+
   it('declares only syncing tables that exist', () => {
     const syncing = new Set(syncingTables(scope, store(scope)));
     for (const spec of ROW_IDENTITY[scope]) {
