@@ -147,7 +147,14 @@ describe('summarizeRuns', () => {
       costUsd: 0.1,
       tp: 1,
       retrieved: 1,
-      sources: { q1: { verb: 'memory fetch', cmd: 'cleo memory fetch O-1' }, q2: null },
+      sources: {
+        q1: { verb: 'memory fetch', cmd: 'cleo memory fetch O-1' },
+        q2: { verb: 'memory recent', cmd: 'cleo memory recent' },
+      },
+      perQuestion: [
+        { id: 'q1', verdict: 'tp' },
+        { id: 'q2', verdict: 'miss' },
+      ],
     });
     const [s] = summarizeRuns([run(1, 10), run(0, 30), run(0.5, 20)]);
     expect(s).toMatchObject({

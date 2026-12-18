@@ -1095,9 +1095,11 @@ export function summarizeRuns(results) {
       truePositives: rs.reduce((a, r) => a + (r.tp ?? 0), 0),
       sourceVerbs: tally(
         rs.flatMap((r) =>
-          Object.values(r.sources ?? {})
-            .filter(Boolean)
-            .map((x) => x.verb ?? 'other'),
+          // Only right answers: a value that also occurs by chance in an
+          // unrelated output (a control run) is not a retrieval.
+          (r.perQuestion ?? [])
+            .filter((pq) => pq.verdict === 'tp' && r.sources?.[pq.id])
+            .map((pq) => r.sources[pq.id].verb ?? 'other'),
         ),
       ),
     };
