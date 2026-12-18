@@ -532,7 +532,7 @@ export function pathsOutside(dbPath, root) {
  * @param {string | undefined} cli
  * @returns {string}
  */
-function resolveCli(cli) {
+export function resolveCli(cli) {
   if (cli) return resolve(cli);
   const which = spawnSync('sh', ['-c', 'command -v cleo'], { encoding: 'utf8' }).stdout.trim();
   if (!which) throw new Error('cleo is not on PATH: pass --cli <package dir>');
