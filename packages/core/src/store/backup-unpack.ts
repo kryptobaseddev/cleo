@@ -579,7 +579,7 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
  */
 export function cleanupStaging(stagingDir: string): void {
   try {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    releaseScratch(stagingDir);
   } catch {
     // best-effort — do not throw on cleanup
   }
