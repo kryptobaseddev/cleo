@@ -329,7 +329,9 @@ describe('test runtime store isolation (T9579)', () => {
       try {
         const script = `
         await import(${JSON.stringify(new URL('../../vitest.setup.ts', import.meta.url).href)});
-        process.stdout.write(JSON.stringify({root:process.env.CLEO_HOME}));
+        const { realpathSync } = await import('node:fs');
+        // Resolved here: the sandbox is removed when this child exits (T15062).
+        process.stdout.write(JSON.stringify({root:realpathSync(process.env.CLEO_HOME)}));
       `;
         const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
           env: { ...process.env, TMPDIR: alias, TMP: alias, TEMP: alias },
@@ -339,7 +341,8 @@ describe('test runtime store isolation (T9579)', () => {
         });
         expect(child.status, child.stderr).toBe(0);
         isolated = JSON.parse(child.stdout);
-        expect(dirname(realpathSync(isolated.root))).toBe(realpathSync('/tmp'));
+        expect(dirname(isolated.root)).toBe(realpathSync('/tmp'));
+        expect(existsSync(isolated.root)).toBe(false);
         expect(readdirSync(target)).toEqual(['sentinel']);
         expect(readFileSync(join(target, 'sentinel'), 'utf8')).toBe('original bytes');
       } finally {

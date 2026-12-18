@@ -453,6 +453,19 @@ export const PROBES = Object.freeze([
     maxRssMb: 260,
   },
   {
+    // T15074: the worktree command and dispatch domain imported the
+    // `@cleocode/core/internal` barrel, which loaded 2,361 modules for a
+    // listing, the openai and anthropic SDKs among them. They now import the
+    // defining modules. Budget per T15074 AC2; lower it to the CI reading.
+    name: 'worktree-list',
+    args: ['worktree', 'list', '--json'],
+    needsProject: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 800,
+    maxRssMb: 260,
+  },
+  {
     name: 'nexus-status',
     args: ['nexus', 'status'],
     needsProject: true,

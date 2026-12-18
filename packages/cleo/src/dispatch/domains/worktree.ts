@@ -48,19 +48,18 @@ import type {
   WorktreeSource,
   WorktreeStatusCategory,
 } from '@cleocode/contracts';
-import {
-  adoptWorktree,
-  destroyWorktree,
-  forceUnlockWorktree,
-  getLogger,
-  getProjectRoot,
-  listWorktrees,
-  preserveWorkerReports,
-  pruneOrphanedWorktreesByStatus,
-  publishTaskBranchOp,
-  recoverPartialWorktree,
-  worktreeProcessUse,
-} from '@cleocode/core/internal';
+// T15074: per-module subpaths, never the `@cleocode/core/internal` barrel,
+// which loads ~2k modules (the LLM SDKs among them) into every worktree verb.
+import { getLogger } from '@cleocode/core/logger';
+import { getProjectRoot } from '@cleocode/core/project-scope';
+import { forceUnlockWorktree } from '@cleocode/core/worktree/force-unlock';
+import { worktreeProcessUse } from '@cleocode/core/worktree/in-use-probe';
+import { listWorktrees } from '@cleocode/core/worktree/list';
+import { preserveWorkerReports } from '@cleocode/core/worktree/preserve-reports';
+import { pruneOrphanedWorktreesByStatus } from '@cleocode/core/worktree/prune';
+import { publishTaskBranchOp } from '@cleocode/core/worktree/publish';
+import { adoptWorktree } from '@cleocode/core/worktree/worktree-adopt';
+import { destroyWorktree, recoverPartialWorktree } from '@cleocode/worktree';
 import type { DispatchResponse, DomainHandler } from '../types.js';
 import { errorResult, handleErrorResult, unsupportedOp, wrapResult } from './_base.js';
 

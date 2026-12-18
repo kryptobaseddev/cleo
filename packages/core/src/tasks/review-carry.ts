@@ -223,6 +223,48 @@ export function gitPatchFingerprint(
 }
 
 /**
+ * Whether every PR commit lies in fromSha..head and fromSha is an ancestor of head (T15055):
+ * the PR carries no commit that the hand-off head `fromSha` already held or that is not
+ * descended from it. Null when git cannot answer (a missing object).
+ *
+ * @param cwd - A clone holding both commits ({@link fetchPrRefs}).
+ * @param fromSha - The branch head recorded at hand-off.
+ * @param head - The PR head.
+ * @param oids - The PR's commit shas.
+ * @param run - The git runner.
+ */
+export function prCommitsDescendFrom(
+  cwd: string,
+  fromSha: string,
+  head: string,
+  oids: readonly string[],
+  run: GitRunner = gitSync,
+): boolean | null {
+  if (!SHA.test(fromSha) || !SHA.test(head) || !oids.every((o) => SHA.test(o))) return null;
+  try {
+    run(['cat-file', '-e', fromSha + '^{commit}'], cwd);
+    run(['cat-file', '-e', head + '^{commit}'], cwd);
+  } catch {
+    return null;
+  }
+  try {
+    run(['merge-base', '--is-ancestor', fromSha, head], cwd);
+  } catch {
+    return false;
+  }
+  try {
+    const after = new Set(
+      run(['rev-list', head, '^' + fromSha], cwd)
+        .split('\n')
+        .map((l) => l.trim()),
+    );
+    return oids.every((o) => after.has(o));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Fetch a PR's base and head refs into the clone (T14908), so each head and its merge base can be
  * fingerprinted. A failed fetch (offline, no remote) leaves what the clone has.
  *

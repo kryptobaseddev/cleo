@@ -24,9 +24,18 @@
  */
 
 import type { Dirent } from 'node:fs';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
+import { getCleoPlatformPaths } from '@cleocode/paths';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ---------------------------------------------------------------------------
@@ -87,6 +96,25 @@ export const CLEO_TEMP_PREFIXES: readonly string[] = [
 ] as const;
 
 /**
+ * Prefix of the per-fork sandbox `vitest.setup.ts` creates. A fork removes
+ * its own sandbox in teardown, but a fork killed mid-file (SIGKILL, OOM) still
+ * leaves one, so GC prunes it by age. Deliberately NOT in
+ * {@link CLEO_TEMP_PREFIXES}: the global Vitest sweeper removes those regardless
+ * of age, which would delete the live sandbox of a concurrent test run.
+ *
+ * @task T15062
+ */
+export const VITEST_FORK_SANDBOX_PREFIX = 'cleo-vitest-fork-';
+
+/** True when an entry name is a CLEO temp dir that age-based GC may prune. */
+function isPrunableTempName(name: string): boolean {
+  return (
+    name.startsWith(VITEST_FORK_SANDBOX_PREFIX) ||
+    CLEO_TEMP_PREFIXES.some((p) => name.startsWith(p))
+  );
+}
+
+/**
  * Default maximum age (in milliseconds) for orphaned CLEO temp directories.
  *
  * Directories older than this threshold are eligible for pruning.
@@ -95,6 +123,73 @@ export const CLEO_TEMP_PREFIXES: readonly string[] = [
  * @task T9043
  */
 export const DEFAULT_TEMP_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+/**
+ * Validated options for `cleo gc temp`, or the reason they were refused.
+ *
+ * @task T15062
+ */
+export type GcTempOptionsResult =
+  | { ok: true; maxAgeMs: number; tempDir: string }
+  | { ok: false; error: string };
+
+/** The physical path of `path`, or its absolute form when it does not exist. */
+function physicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * The directories `cleo gc temp --temp-dir` may scan: `os.tmpdir()`,
+ * `/private/tmp` (where test sandboxes land on macOS) and CLEO's own temp root.
+ *
+ * @task T15062
+ */
+export function gcTempAllowedRoots(): string[] {
+  return [tmpdir(), '/private/tmp', getCleoPlatformPaths().temp];
+}
+
+/**
+ * Validate the raw `cleo gc temp` flags before anything is pruned.
+ *
+ * `maxAgeHours` must be a positive finite number: a NaN age passes every
+ * `ageMs < maxAgeMs` check as false, which would prune every match, live
+ * fork sandboxes included. `tempDir` must resolve (symlinks followed) to one
+ * of `allowedRoots` or a directory inside one, so the prefix match can never
+ * reach an arbitrary tree.
+ *
+ * @param raw - The flag values as typed; undefined means the default.
+ * @param allowedRoots - Roots `tempDir` must resolve inside.
+ * @returns The validated options, or the refusal reason.
+ *
+ * @task T15062
+ */
+export function validateGcTempOptions(
+  raw: { maxAgeHours?: string; tempDir?: string },
+  allowedRoots: readonly string[] = gcTempAllowedRoots(),
+): GcTempOptionsResult {
+  const maxAgeHours = raw.maxAgeHours === undefined ? 2 : Number(raw.maxAgeHours);
+  if (raw.maxAgeHours?.trim() === '' || !Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
+    return {
+      ok: false,
+      error: `--max-age-hours must be a positive finite number, got "${raw.maxAgeHours}"`,
+    };
+  }
+  const tempDir = physicalPath(raw.tempDir ?? tmpdir());
+  const inside = allowedRoots
+    .map(physicalPath)
+    .some((root) => tempDir === root || tempDir.startsWith(root.endsWith(sep) ? root : root + sep));
+  if (!inside) {
+    return {
+      ok: false,
+      error: `--temp-dir must resolve inside one of ${allowedRoots.join(', ')}; got ${tempDir}`,
+    };
+  }
+  return { ok: true, maxAgeMs: maxAgeHours * 60 * 60 * 1000, tempDir };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -436,8 +531,7 @@ export function pruneOrphanTempDirs(options: PruneOrphanTempDirsOptions = {}): C
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
 
-    const matchesPrefix = CLEO_TEMP_PREFIXES.some((prefix) => entry.name.startsWith(prefix));
-    if (!matchesPrefix) continue;
+    if (!isPrunableTempName(entry.name)) continue;
 
     const fullPath = join(tempDir, entry.name);
 
@@ -514,7 +608,7 @@ export function listOrphanTempDirs(
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (!CLEO_TEMP_PREFIXES.some((p) => entry.name.startsWith(p))) continue;
+    if (!isPrunableTempName(entry.name)) continue;
 
     const fullPath = join(tempDir, entry.name);
     try {

@@ -51,7 +51,9 @@
 
 import readline from 'node:readline';
 import type { WorktreeInfo } from '@cleocode/contracts';
-import { getProjectRoot, listWorktrees } from '@cleocode/core/internal';
+// T15074: subpaths, never the `@cleocode/core/internal` barrel (the LLM stack).
+import { getProjectRoot } from '@cleocode/core/project-scope';
+import { listWorktrees } from '@cleocode/core/worktree/list';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { negatedFlag } from '../lib/negated-flag.js';

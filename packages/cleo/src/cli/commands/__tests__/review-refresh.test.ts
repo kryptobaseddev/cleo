@@ -26,6 +26,7 @@ vi.mock('@cleocode/core/paths.js', () => ({
 }));
 vi.mock('@cleocode/core/tasks/review-dispatch.js', () => ({ runReviewDispatch: vi.fn() }));
 vi.mock('@cleocode/core/tasks/review-request.js', () => ({
+  assertRequesterNotAuthor: vi.fn(async () => null),
   recordReviewRequest,
   namedReviewersFor: async () => [],
 }));

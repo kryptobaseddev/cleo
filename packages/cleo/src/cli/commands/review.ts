@@ -38,7 +38,11 @@ import { linkedPrsFor, linkTaskPr, refreshPrLinks } from '@cleocode/core/tasks/p
 import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { addReviewRecord } from '@cleocode/core/tasks/review-record.js';
-import { namedReviewersFor, recordReviewRequest } from '@cleocode/core/tasks/review-request.js';
+import {
+  assertRequesterNotAuthor,
+  namedReviewersFor,
+  recordReviewRequest,
+} from '@cleocode/core/tasks/review-request.js';
 import {
   buildReviewPacket,
   checkPrReviews,
@@ -311,6 +315,9 @@ const requestCommand = defineCommand({
         }).catch(() => undefined);
     }
     try {
+      // T15055: refuse before any row is written when the requester authored a named task.
+      if (args.withdraw !== true)
+        await assertRequesterNotAuthor(root, taskIds, process.env, { prNumber: pr });
       for (const taskId of taskIds)
         await recordReviewRequest(root, {
           taskId,

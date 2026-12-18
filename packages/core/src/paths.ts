@@ -316,8 +316,9 @@ export function getCleoDir(cwd?: string): string {
  *
  * **Resolution order** (matches the wider {@link getProjectRoot} chain):
  * 1. `CLEO_DIR` env var with an absolute value — returned verbatim.
- * 2. Delegates to {@link resolveProjectByCwd} + {@link resolveCanonicalCleoDir}
- *    for canonical project resolution via `project-info.json` (T10297).
+ * 2. Validates the project with {@link resolveProjectByCwd} (`project-info.json`,
+ *    T10297) and resolves the path with {@link getProjectRoot}; it does not read
+ *    the global registry (T15080).
  * 3. If `cwd` is omitted, resolution runs against `getProjectRoot()` directly.
  *
  * **Root-cause fix (T9803 · council verdict D009)**: when `getProjectRoot()`
@@ -426,15 +427,11 @@ export function getCleoDirAbsolute(cwd?: string, opts?: { bootstrap?: boolean })
     if (process.env['CLEO_DISABLE_PROJECT_AUTOREGISTER'] !== '1' && !opts?.bootstrap) {
       scheduleProjectEncounter(project.projectRoot, project.projectId);
     }
+    // getProjectRoot is the path authority. The registry lookup this used to
+    // make could only ever return the same path, and it opened the global
+    // cleo.db on every call (three times per command, T15080).
     try {
-      const projectRoot = getProjectRoot(cwd);
-      const canonical = _resolveCanonicalCleoDir(project.projectId);
-      // Use nexus.db resolution only when it agrees with getProjectRoot;
-      // otherwise fall through to getProjectRoot-based resolution.
-      if (canonical !== null && canonical === resolve(projectRoot, cleoDir)) {
-        return canonical;
-      }
-      return resolve(projectRoot, cleoDir);
+      return resolve(getProjectRoot(cwd), cleoDir);
     } catch {
       // getProjectRoot threw — fall through to the projectRoot we already
       // found via resolveProjectByCwd (handles edge cases where getProjectRoot
