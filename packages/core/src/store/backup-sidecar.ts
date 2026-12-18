@@ -29,7 +29,6 @@ import {
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
 import { getLogger } from '../logger.js';
 import { snapshotRecoveryReason } from './recover-malformed-db.js';
 
@@ -443,27 +442,34 @@ function backupIdOf(fileName: string, backupType: string): string | null {
  * kept (older and newer builds add their own); a sidecar that does not match
  * reads as absent, so a malformed file can never pin (or unpin) a backup.
  */
-const backupSidecarSchema = z
-  .object({
-    backupId: z.string().min(1),
-    type: z.string().min(1),
-    timestamp: z.string().min(1),
-    note: z.string().optional(),
-    files: z.array(z.string()),
-    pinned: z.boolean().optional(),
-    pinnedReason: z.string().optional(),
-    releasedAt: z.string().optional(),
-    releasedReason: z.string().optional(),
-  })
-  .passthrough();
+function isBackupSidecar(value: unknown): value is BackupSidecar {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const nonEmpty = (key: string): boolean =>
+    typeof record[key] === 'string' && (record[key] as string).length > 0;
+  const optional = (key: string, type: 'string' | 'boolean'): boolean =>
+    record[key] === undefined || typeof record[key] === type;
+  return (
+    nonEmpty('backupId') &&
+    nonEmpty('type') &&
+    nonEmpty('timestamp') &&
+    Array.isArray(record.files) &&
+    record.files.every((entry) => typeof entry === 'string') &&
+    optional('note', 'string') &&
+    optional('pinned', 'boolean') &&
+    optional('pinnedReason', 'string') &&
+    optional('releasedAt', 'string') &&
+    optional('releasedReason', 'string')
+  );
+}
 
 /** Read a backup's sidecar, or `null` when it is missing, unreadable or malformed. */
 function readSidecar(backupDir: string, backupId: string): BackupSidecar | null {
   try {
-    const parsed = backupSidecarSchema.safeParse(
-      JSON.parse(readFileSync(join(backupDir, `${backupId}.meta.json`), 'utf-8')),
+    const parsed: unknown = JSON.parse(
+      readFileSync(join(backupDir, `${backupId}.meta.json`), 'utf-8'),
     );
-    return parsed.success ? (parsed.data as BackupSidecar) : null;
+    return isBackupSidecar(parsed) ? parsed : null;
   } catch {
     return null;
   }

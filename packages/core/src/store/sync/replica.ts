@@ -43,7 +43,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { uuidv7 } from '../../cloud/crypto.js';
+import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { healClock, loadClock, storeClock, withImmediateTransaction } from './clock-store.js';
 import { anySyncFlagOn } from './flags.js';

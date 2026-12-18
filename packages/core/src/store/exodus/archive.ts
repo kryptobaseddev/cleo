@@ -62,7 +62,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
+import { lazyZodSchema } from '../../lib/load-esm-sync.js';
 import { getLogger } from '../../logger.js';
 import { getCleoHome, resolveCleoDir } from '../../paths.js';
 import { getCleoVersion } from '../../scaffold/ensure-config.js';
@@ -70,13 +70,16 @@ import { hasExodusDatabaseIdentity } from './recovery.js';
 import type { ExodusPlan, ExodusScope, LegacyDbDescriptor } from './types.js';
 
 const log = getLogger('exodus-archive');
-const markerIdentity = z.object({
-  version: z.literal(1),
-  scope: z.enum(['project', 'global']),
-  targetDbPath: z.string().optional(),
-  databaseIdentity: z.string().optional(),
-  verifyIssues: z.array(z.string()).optional(),
-});
+/** The completion marker's known fields; zod loads only when a marker is read. */
+const markerIdentity = lazyZodSchema((z) =>
+  z.object({
+    version: z.literal(1),
+    scope: z.enum(['project', 'global']),
+    targetDbPath: z.string().optional(),
+    databaseIdentity: z.string().optional(),
+    verifyIssues: z.array(z.string()).optional(),
+  }),
+);
 
 /** Per-scope archive directory name (sibling of the migrated DBs). */
 const ARCHIVE_DIR_NAME = '_archive' as const;
@@ -193,7 +196,7 @@ export function hasExodusCompleteMarker(
     return false;
   }
   if (!existsSync(markerPath)) return false;
-  const marker = markerIdentity.parse(JSON.parse(readFileSync(markerPath, 'utf8')));
+  const marker = markerIdentity().parse(JSON.parse(readFileSync(markerPath, 'utf8')));
   if (
     nativeDb &&
     (!marker.databaseIdentity || !hasExodusDatabaseIdentity(nativeDb, marker.databaseIdentity))
@@ -227,7 +230,7 @@ export function readExodusVerifyIssues(
   try {
     const markerPath = exodusMarkerPath(scope, cwd, targetDbPath);
     if (!existsSync(markerPath)) return [];
-    const marker = markerIdentity.safeParse(JSON.parse(readFileSync(markerPath, 'utf8')));
+    const marker = markerIdentity().safeParse(JSON.parse(readFileSync(markerPath, 'utf8')));
     return marker.success ? (marker.data.verifyIssues ?? []) : [];
   } catch {
     return [];
@@ -315,7 +318,7 @@ export function sealExodusCompleteMarker(
   if (existsSync(markerPath)) {
     try {
       const raw: unknown = JSON.parse(readFileSync(markerPath, 'utf8'));
-      const known = markerIdentity.safeParse(raw);
+      const known = markerIdentity().safeParse(raw);
       if (known.success && known.data.scope === scope && typeof raw === 'object' && raw !== null)
         prior = { ...raw };
     } catch {

@@ -18,28 +18,50 @@ import type {
   TaskStatus,
   TaskType,
 } from '@cleocode/contracts';
-import { acceptanceItemSchema } from '@cleocode/contracts/acceptance-gate-schema.js';
-import { z } from 'zod';
+import type * as AcceptanceGateSchema from '@cleocode/contracts/acceptance-gate-schema.js';
+import { lazyModule } from '../lib/load-esm-sync.js';
 import { safeParseJson, safeParseJsonArray } from './parsers.js';
 import type { SessionStatus } from './status-registry.js';
 import { claimFromColumns, isLiveClaim } from './task-claim.js';
 import type { NewTaskRow, SessionRow, TaskRow } from './tasks-schema.js';
 
+/** The acceptance schemas, loaded (with zod) only for a structured gate item. */
+const acceptanceGateSchema = lazyModule<typeof AcceptanceGateSchema>(
+  '@cleocode/contracts/acceptance-gate-schema.js',
+);
+
+/**
+ * Whether one stored item is valid under the canonical `acceptanceItemSchema`
+ * union. A string is valid when it is non-blank after trimming (the union's
+ * string branch), checked without loading zod; a gate object goes through
+ * the schema.
+ */
+function isStoredAcceptanceItem(item: unknown): boolean {
+  if (typeof item === 'string') return item.trim().length > 0;
+  return acceptanceGateSchema().acceptanceItemSchema.safeParse(item).success;
+}
+
 // Validate with the canonical stored union, but retain the original values.
 // Parsing acceptanceItemSchema directly trims strings and strips object keys.
-const storedAcceptanceSchema = z.custom<NonNullable<Task['acceptance']>>(
-  (value) =>
-    Array.isArray(value) && value.every((item) => acceptanceItemSchema.safeParse(item).success),
-);
+function isStoredAcceptance(value: unknown): value is NonNullable<Task['acceptance']> {
+  return Array.isArray(value) && value.every(isStoredAcceptanceItem);
+}
 
 /** Read stored acceptance without repairing or normalizing historical evidence. */
 function readStoredAcceptance(row: TaskRow): Task['acceptance'] {
   if (row.acceptanceJson === null || row.acceptanceJson === undefined) return undefined;
+  let parsed: unknown;
+  let cause: unknown;
   try {
-    return storedAcceptanceSchema.parse(JSON.parse(row.acceptanceJson));
-  } catch (cause) {
-    throw new Error(`Invalid stored acceptance for task ${row.id}`, { cause });
+    parsed = JSON.parse(row.acceptanceJson);
+  } catch (error) {
+    cause = error;
   }
+  if (cause === undefined && isStoredAcceptance(parsed)) return parsed;
+  throw new Error(
+    `Invalid stored acceptance for task ${row.id}`,
+    cause === undefined ? undefined : { cause },
+  );
 }
 
 /** The `claim` entry of a task record: `{ claim }` when leased, else `{}` (T12502). */

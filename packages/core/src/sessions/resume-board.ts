@@ -1125,7 +1125,7 @@ export async function fitResumeBoard(
   board: ResumeBoard,
   budget: number = RESUME_TOKEN_CEILING,
 ): Promise<ResumeBudgetFit> {
-  const { applyBudgetEnforcement } = await import('@cleocode/lafs');
+  const { applyBudgetEnforcement } = await import('@cleocode/lafs/budgetEnforcement');
   const { MVI_TRUTH_FIELDS } = await import('../dispatch/mvi-projection.js');
   const result = applyBudgetEnforcement(
     {
