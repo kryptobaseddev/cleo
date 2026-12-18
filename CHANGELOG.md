@@ -1,5 +1,42 @@
 # Changelog
 
+## [2026.12.12] (2026-12-18)
+
+### Added
+
+- every temp dir CLEO creates goes through one scratch API under a CLEO-owned root, with owner, purpose and expiry; arch gate 45 refuses new raw mkdtemp/tmpdir() _(provenance: [T15068](https://github.com/kryptobaseddev/cleo/search?q=T15068&type=commits))_
+- cleo gc --report prints one read-only envelope of disk, RAM and stale state, each item with its owner, size and a dry-run-first remedy _(provenance: [T15067](https://github.com/kryptobaseddev/cleo/search?q=T15067&type=commits))_
+- the merge sweep retires each finished task once, with a merge_lifecycle receipt, and its dry run plans the worker stop, session end and worktree disposal _(provenance: [T15063](https://github.com/kryptobaseddev/cleo/search?q=T15063&type=commits))_
+- Workers launched through Orca worker-start now load only the MCP servers in their profile, written into the task worktree _(provenance: [T15081](https://github.com/kryptobaseddev/cleo/search?q=T15081&type=commits))_
+- Garbage collection runs on a schedule by policy: safe classes are archived to a GC trash with receipts, and work that could be lost goes to the owner as a question _(provenance: [T15069](https://github.com/kryptobaseddev/cleo/search?q=T15069&type=commits))_
+- cleo run --class server starts a dev server, watcher or browser under supervision: heap cap, idle and maximum lifetime, memory ceiling, and a stop when the worker's task or session ends _(provenance: [T15059](https://github.com/kryptobaseddev/cleo/search?q=T15059&type=commits))_
+- cleo orchestrate spawn starts Claude Code and Codex workers with only the MCP servers their task needs: mbx by default, more with mcp:<server> labels _(provenance: [T15065](https://github.com/kryptobaseddev/cleo/search?q=T15065&type=commits))_
+
+### Changed
+
+- cleo find, cleo next and cleo current read only the task columns they use _(provenance: [T15079](https://github.com/kryptobaseddev/cleo/search?q=T15079&type=commits))_
+- show, find and current load about 400 modules instead of 500-570, and docs fetch loads one YAML library _(provenance: [T15077](https://github.com/kryptobaseddev/cleo/search?q=T15077&type=commits))_
+- LAFS token estimation reuses one Intl.Segmenter and counts ASCII strings without it, cutting about 1.5 s of CPU from cleo briefing on a large store _(provenance: [T15071](https://github.com/kryptobaseddev/cleo/search?q=T15071&type=commits))_
+- an installed cleo on macOS and Linux runs each command in one node process instead of two, about 120 ms faster per call _(provenance: [T15072](https://github.com/kryptobaseddev/cleo/search?q=T15072&type=commits))_
+- Store open answers its schema questions from one sqlite_master read instead of about 5000 probes _(provenance: [T15076](https://github.com/kryptobaseddev/cleo/search?q=T15076&type=commits))_
+- Store opens no longer rewrite journal_mode on a WAL store, and path resolution no longer opens the global store _(provenance: [T15080](https://github.com/kryptobaseddev/cleo/search?q=T15080&type=commits))_
+- Opening a store with sync capture on no longer drops and re-creates every capture trigger _(provenance: [T15073](https://github.com/kryptobaseddev/cleo/search?q=T15073&type=commits))_
+- warm CLI daemon prototype (opt-in, CLEO_WARM=1): show and current answered by a resident process over a 0600-token Unix socket, with silent fallback to the direct path _(provenance: [T15090](https://github.com/kryptobaseddev/cleo/search?q=T15090&type=commits))_
+- cleo worktree list reads its disposal proofs' git status, pnpm store walk and commit proof concurrently, and cleo worktree list --bindings gives path, branch and task without classification _(provenance: [T15084](https://github.com/kryptobaseddev/cleo/search?q=T15084&type=commits))_
+- Store commands no longer scan every released writer-lease row when they claim a lease _(provenance: [T15075](https://github.com/kryptobaseddev/cleo/search?q=T15075&type=commits))_
+
+### Fixed
+
+- Rows written after a store open get their uid again, and the CLI entry loads one module fewer _(provenance: [T15126](https://github.com/kryptobaseddev/cleo/search?q=T15126&type=commits))_
+- A reviewer named with cleo review request records verdicts without a dispatch, and a lead take-over of an expired claim made only to dispatch a worker no longer makes the lead an author _(provenance: [T15055](https://github.com/kryptobaseddev/cleo/search?q=T15055&type=commits))_
+- a shrunken, nearly full macOS swap file no longer refuses spawns at normal kernel pressure when memory covers one worker _(provenance: [T15060](https://github.com/kryptobaseddev/cleo/search?q=T15060&type=commits))_
+- cloud sync no longer fails with NOT NULL constraint failed: tasks_audit_log.action when a repair transaction's own echo is rebased _(provenance: [T15089](https://github.com/kryptobaseddev/cleo/search?q=T15089&type=commits))_
+- A test run no longer rebinds the live project store to a new replica, so cleo sync enable push stops needing a relink _(provenance: [T15087](https://github.com/kryptobaseddev/cleo/search?q=T15087&type=commits))_
+- cleo sync enable push --scope global no longer refuses on a legacy cleo-pre-cleo.db.bak: the global vault snapshot leaves *.db.bak files out _(provenance: [T15088](https://github.com/kryptobaseddev/cleo/search?q=T15088&type=commits))_
+- test runs no longer leave a cleo-vitest-fork-* directory in the temp dir; cleo gc temp prunes the ones already there _(provenance: [T15062](https://github.com/kryptobaseddev/cleo/search?q=T15062&type=commits))_
+- cleo worktree list reads each worktree's pnpm store without one lstat per store file, and reads commit times and merge state in one git call each _(provenance: [T15016](https://github.com/kryptobaseddev/cleo/search?q=T15016&type=commits))_
+- cleo worktree verbs no longer load the core barrel and its model SDKs _(provenance: [T15074](https://github.com/kryptobaseddev/cleo/search?q=T15074&type=commits))_
+
 ## [2026.12.11] (2026-12-18)
 
 ### Added
