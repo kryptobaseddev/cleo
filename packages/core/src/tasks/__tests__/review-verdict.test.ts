@@ -21,6 +21,8 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { TASK_CLAIM_DISPATCH_ACTION } from '../../store/task-claim.js';
+import { claimSpawnedTask } from '../../task-work/claims.js';
 import { addTask } from '../add.js';
 import {
   CONFUSABLES_DATA,
@@ -727,6 +729,60 @@ describe('recording a verdict (T14122)', () => {
     expect(v.authors.agentIds).toEqual(['agent-author']);
   });
 
+  it('T15055: a lead take-over of an expired claim made to dispatch a worker does not make the lead an author', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead00');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await env.accessor.unclaimTask('T001', { sessionId: lead });
+    // The spawn (orchestrate spawn) hands the task to the worker's own session.
+    await claimSpawnedTask(env.tempDir, 'T001', { sessionId: 'ses_worker', agentId: 'agent-w' });
+    const markers = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: [TASK_CLAIM_DISPATCH_ACTION],
+    });
+    expect(markers.map((m) => m.sessionId)).toEqual([lead]);
+
+    const v = await record();
+    expect(v.reviewer.sessionId).toBe(lead);
+    expect(v.authors).toEqual({
+      sessionIds: ['ses_old', 'ses_worker'],
+      agentIds: ['agent-w', 'lane-s'],
+    });
+    // The worker still cannot review its own work.
+    await bindTestSession(env, 'ses_worker');
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-w');
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+    // A lead commit on the PR makes the lead an author again.
+    await bindTestSession(env, lead);
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await expect(
+      recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'limit applied',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD], DIFF, [`fix: T001\n\nCleo-Session: ${lead}`]) },
+      ),
+    ).rejects.toThrow(/is an author of T001/);
+  });
+
   it('refuses a stale packet: the head moved since the reviewer read it', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_author',
@@ -934,6 +990,77 @@ describe('reviewAuthors (T14122)', () => {
       agentIds: ['agent-w'],
     });
     expect(reviewAuthors({ claim: null }, [], [], {})).toEqual({ sessionIds: [], agentIds: [] });
+  });
+});
+
+describe('reviewAuthors and the dispatch marker (T15055)', () => {
+  const at = (m: number): string => new Date(Date.UTC(2026, 11, 17, 6, m)).toISOString();
+  const takeover = {
+    action: 'task_claim_takeover',
+    sessionId: 'ses_lead',
+    timestamp: at(1),
+    detailsJson: JSON.stringify({ mode: 'take-over', leaseExpired: true }),
+    beforeJson: JSON.stringify({ sessionId: 'ses_old', agentId: 'lane-s' }),
+    afterJson: JSON.stringify({ sessionId: 'ses_lead', agentId: 'lead' }),
+  };
+  const release = {
+    action: 'task_claim_released',
+    sessionId: 'ses_lead',
+    timestamp: at(2),
+    detailsJson: null,
+    beforeJson: JSON.stringify({ sessionId: 'ses_lead', agentId: 'lead' }),
+    afterJson: null,
+  };
+  const workerClaim = {
+    action: 'task_claimed',
+    sessionId: 'ses_w',
+    timestamp: at(3),
+    detailsJson: null,
+    beforeJson: null,
+    afterJson: JSON.stringify({ sessionId: 'ses_w', agentId: 'agent-w' }),
+  };
+  const marker = {
+    action: TASK_CLAIM_DISPATCH_ACTION,
+    sessionId: 'ses_lead',
+    timestamp: at(3),
+    detailsJson: null,
+    beforeJson: null,
+    afterJson: null,
+  };
+  const held = {
+    claim: { sessionId: 'ses_w', agentId: 'agent-w', claimedAt: at(3), leaseExpiresAt: at(33) },
+  };
+  const lead = { sessionId: 'ses_lead', agentId: 'lead' };
+
+  it('leaves out a dispatcher whose only hold was an expired take-over', () => {
+    const authors = reviewAuthors(held, [takeover, release, workerClaim, marker], []);
+    expect(authors).toEqual({ sessionIds: ['ses_old', 'ses_w'], agentIds: ['agent-w', 'lane-s'] });
+    expect(reviewerIsAuthor(authors, lead)).toBe(false);
+  });
+
+  it('keeps the dispatcher an author without the marker, with any other claim, a trailer, a live take-over, or a take-over after the marker', () => {
+    const author = (rows: Parameters<typeof reviewAuthors>[1], commits: string[] = []): boolean =>
+      reviewerIsAuthor(reviewAuthors(held, rows, commits), lead);
+    expect(author([takeover, release, workerClaim])).toBe(true);
+    const ownClaim = { ...workerClaim, sessionId: 'ses_lead', afterJson: takeover.afterJson };
+    expect(author([ownClaim, takeover, release, workerClaim, marker])).toBe(true);
+    expect(author([takeover, release, workerClaim, marker], ['x\n\nCleo-Session: ses_lead'])).toBe(
+      true,
+    );
+    const live = { ...takeover, detailsJson: JSON.stringify({ leaseExpired: false }) };
+    expect(author([live, release, workerClaim, marker])).toBe(true);
+    expect(author([{ ...takeover, timestamp: at(9) }, release, workerClaim, marker])).toBe(true);
+    // Still holding the task: an author.
+    expect(
+      reviewerIsAuthor(
+        reviewAuthors(
+          { claim: { ...held.claim, sessionId: 'ses_lead' } },
+          [takeover, workerClaim, marker],
+          [],
+        ),
+        lead,
+      ),
+    ).toBe(true);
   });
 });
 

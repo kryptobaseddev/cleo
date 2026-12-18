@@ -31,6 +31,16 @@ import type { TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/con
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 
+/**
+ * The audit action marking an orchestrator's take-over of an expired claim as
+ * dispatch-only (T15055): written by `claimSpawnedTask` when the session
+ * that spawns a worker holds its place on the task only through such a
+ * take-over. The review author check reads it (`reviewAuthors`) and leaves the
+ * dispatcher out of the authors while nothing else names it (no other claim
+ * of its own, no commit trailer, not the current holder).
+ */
+export const TASK_CLAIM_DISPATCH_ACTION = 'task_claim_dispatch';
+
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
 

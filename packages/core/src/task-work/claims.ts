@@ -31,6 +31,7 @@ import {
   claimClockNow,
   leaseExpiresAtFrom,
   sameClaimAgent,
+  TASK_CLAIM_DISPATCH_ACTION,
   taskClaimLeaseMs,
 } from '../store/task-claim.js';
 import * as schema from '../store/tasks-schema.js';
@@ -370,6 +371,52 @@ export async function renewTaskClaim(
 }
 
 /**
+ * Record that `dispatcher` handed `taskId` to a spawned worker after taking
+ * over an expired claim (T15055). Only a dispatcher with a take-over row of an
+ * expired lease on the task gets the marker; whether the marker clears it as
+ * an author is judged at review time. Best-effort: a failed write leaves the
+ * dispatcher an author, as before.
+ */
+async function recordDispatchTakeover(
+  acc: DataAccessor,
+  taskId: string,
+  dispatcher: { id: string; agentHandle?: string | null },
+  worker: { sessionId: string; agentId: string | null },
+): Promise<void> {
+  try {
+    const rows = await acc.queryAuditLog({
+      taskIds: [taskId],
+      actions: ['task_claim_takeover'],
+    });
+    const tookOver = rows.some((row) => {
+      try {
+        const after = JSON.parse(row.afterJson ?? 'null') as { sessionId?: unknown } | null;
+        const details = JSON.parse(row.detailsJson ?? 'null') as {
+          leaseExpired?: unknown;
+        } | null;
+        return after?.sessionId === dispatcher.id && details?.leaseExpired === true;
+      } catch {
+        return false;
+      }
+    });
+    if (!tookOver) return;
+    await acc.appendLog({
+      action: TASK_CLAIM_DISPATCH_ACTION,
+      taskId,
+      actor: dispatcher.agentHandle || dispatcher.id,
+      sessionId: dispatcher.id,
+      details: {
+        dispatcherSessionId: dispatcher.id,
+        workerSessionId: worker.sessionId,
+        workerAgentId: worker.agentId,
+      },
+    });
+  } catch {
+    // the dispatcher stays an author of the task
+  }
+}
+
+/**
  * What {@link claimSpawnedTask} changed, so a failed spawn can undo it with
  * {@link releaseSpawnClaim} (T12502).
  */
@@ -430,6 +477,9 @@ export async function claimSpawnedTask(
     mode: 'acquire',
     handoffFrom: orchestrator?.id ?? null,
   });
+  if (claim && orchestrator && orchestrator.id !== identity.sessionId) {
+    await recordDispatchTakeover(acc, taskId, orchestrator, identity);
+  }
   return { claim, previous: task.claim ?? null };
 }
 
