@@ -1232,7 +1232,12 @@ export async function checkAgentMbxLink(): Promise<DoctorCheck> {
     check: 'agentmbx_link',
     status: 'warning',
     message: s.warning.message,
-    details: { apiUrl: s.apiUrl, account: s.account, presence: s.presence },
+    details: {
+      apiUrl: s.apiUrl,
+      account: s.account,
+      presence: s.presence,
+      lastAttempt: s.lastAttempt,
+    },
     fix: AGENTMBX_LINK_FIX,
   };
 }

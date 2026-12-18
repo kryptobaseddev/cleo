@@ -12,7 +12,8 @@
  * @task T15015
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CloudWarning } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { resolveNexusDevicePath } from '@cleocode/paths';
@@ -22,6 +23,7 @@ import {
   readAgentMbxAccountState,
   readAgentMbxNexusStatus,
 } from '../orchestrate/agentmbx.js';
+import { getCleoHome } from '../paths.js';
 
 /** The repair every skipped or failed AgentMBX link step names. */
 export const AGENTMBX_LINK_FIX = 'cleo doctor --fix';
@@ -29,8 +31,42 @@ export const AGENTMBX_LINK_FIX = 'cleo doctor --fix';
 /** The `cleo cloud status` warning while a signed-in host's AgentMBX is not linked. */
 export const W_AGENTMBX_NOT_LINKED = 'W_AGENTMBX_NOT_LINKED';
 
-/** How often a `cleo` call may start the background link (one hour). */
-export const AGENTMBX_LINK_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
+/** The last link attempt, under the CLEO home (written by `ensureAgentMbxLinked`). */
+export const AGENTMBX_LINK_LAST_FILE = 'agentmbx-link-last.json';
+
+/** The last link attempt as recorded: when, and why each step did not link. */
+export interface AgentMbxLastAttempt {
+  /** ISO time of the attempt. */
+  at: string;
+  /** Why the account step did not link; `null` when it did. */
+  account: string | null;
+  /** Why the presence step did not link; `null` when it did or was not tried. */
+  presence: string | null;
+}
+
+/**
+ * The last recorded link attempt. Read-only.
+ *
+ * @param file - The record; default `<cleoHome>/agentmbx-link-last.json`.
+ * @returns The attempt, or `null` when none was recorded or it is unreadable.
+ * @task T15015
+ */
+export function readAgentMbxLastAttempt(file?: string): AgentMbxLastAttempt | null {
+  try {
+    const raw: unknown = JSON.parse(
+      readFileSync(file ?? join(getCleoHome(), AGENTMBX_LINK_LAST_FILE), 'utf8'),
+    );
+    if (raw === null || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    const text = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+    const at = text(rec['at']);
+    return at === null
+      ? null
+      : { at, account: text(rec['account']), presence: text(rec['presence']) };
+  } catch {
+    return null;
+  }
+}
 
 /** What {@link readAgentMbxLinkStatus} found on a signed-in host with agentmbx. */
 export interface AgentMbxLinkStatus {
@@ -42,6 +78,8 @@ export interface AgentMbxLinkStatus {
   presence: 'linked' | 'unlinked' | 'unknown';
   /** The warning to show, with its repair; `null` when both are linked. */
   warning: CloudWarning | null;
+  /** The last recorded attempt, so a reader sees why it did not link. */
+  lastAttempt: AgentMbxLastAttempt | null;
 }
 
 /** Options for {@link readAgentMbxLinkStatus}. */
@@ -54,6 +92,8 @@ export interface AgentMbxLinkStatusOptions {
   deviceFile?: string;
   /** The agentmbx process runner (tests). */
   runner?: MbxRunner;
+  /** The last-attempt record; default `<cleoHome>/agentmbx-link-last.json`. */
+  lastAttemptFile?: string;
 }
 
 /**
@@ -85,20 +125,24 @@ export async function readAgentMbxLinkStatus(
         : 'unlinked'
       : 'unknown';
     if (accountState === 'linked' && presence === 'linked') {
-      return { apiUrl, account: accountState, presence, warning: null };
+      return { apiUrl, account: accountState, presence, warning: null, lastAttempt: null };
     }
     const parts = [
       accountState === 'linked' ? null : `account ${accountState}`,
       presence === 'linked' ? null : `Nexus presence ${presence}`,
     ].filter((p): p is string => p !== null);
+    const last = readAgentMbxLastAttempt(opts.lastAttemptFile);
+    const why = last ? [last.account, last.presence].filter((x): x is string => x !== null) : [];
+    const lastLine = last && why.length > 0 ? ` Last attempt ${last.at}: ${why.join('; ')}.` : '';
     return {
       apiUrl,
       account: accountState,
       presence,
       warning: {
         code: W_AGENTMBX_NOT_LINKED,
-        message: `AgentMBX on this host is not linked to the Cleo Nexus account at ${apiUrl} (${parts.join(', ')}); its agents do not show in the hub. Repair: ${AGENTMBX_LINK_FIX}`,
+        message: `AgentMBX on this host is not linked to the Cleo Nexus account at ${apiUrl} (${parts.join(', ')}); its agents do not show in the hub.${lastLine} Repair: ${AGENTMBX_LINK_FIX}`,
       },
+      lastAttempt: last,
     };
   } catch {
     return null;

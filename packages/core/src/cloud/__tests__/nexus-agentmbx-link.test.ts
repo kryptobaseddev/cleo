@@ -9,14 +9,16 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { MbxRunner, MbxRunOptions } from '../../orchestrate/agentmbx.js';
-import { startAgentMbxLinkRefresh } from '../agentmbx-link-refresh.js';
+import { AGENTMBX_LINK_STAMP_FILE, startAgentMbxLinkRefresh } from '../agentmbx-link-refresh.js';
 import {
   AGENTMBX_LINK_FIX,
+  readAgentMbxLastAttempt,
   readAgentMbxLinkStatus,
   W_AGENTMBX_NOT_LINKED,
 } from '../agentmbx-link-status.js';
@@ -118,11 +120,16 @@ const ok = (data: unknown): Response =>
     headers: { 'content-type': 'application/json' },
   });
 
-const fail = (status: number, code: string): Response =>
-  new Response(JSON.stringify({ success: false, error: { code, message: 'no', requestId: 'r' } }), {
-    status,
-    headers: { 'content-type': 'application/json' },
-  });
+const fail = (
+  status: number,
+  code: string,
+  message = 'no',
+  details?: Record<string, unknown>,
+): Response =>
+  new Response(
+    JSON.stringify({ success: false, error: { code, message, requestId: 'r', details } }),
+    { status, headers: { 'content-type': 'application/json' } },
+  );
 
 const link = (fetch: FetchLike, runner: MbxRunner) =>
   linkAgentMbxAfterLogin({
@@ -272,16 +279,23 @@ function fakeNexusRoutes(enrol: () => Response = () => ok({ enrolment_id: ENROLM
   );
 }
 
-const ensure = (fetch: FetchLike, runner: MbxRunner, origins: readonly string[] = [API]) =>
+const ensure = (
+  fetch: FetchLike,
+  runner: MbxRunner,
+  /** `null`: not injected, the production-only default applies. */
+  origins: readonly string[] | null = [API],
+  apiUrl = API,
+) =>
   ensureAgentMbxLinked({
-    apiUrl: API,
+    apiUrl,
     fetch,
     runner,
     deviceStore: store,
     store: new FileNexusTokenStore(join(dir, 'nexus-credentials.json')),
     sleep: async () => {},
-    assertionOrigins: origins,
+    assertionOrigins: origins ?? undefined,
     platform: 'darwin',
+    lastAttemptFile: join(dir, 'agentmbx-link-last.json'),
   });
 
 describe('ensureAgentMbxLinked (T15015)', () => {
@@ -346,8 +360,75 @@ describe('ensureAgentMbxLinked (T15015)', () => {
     expect(nexus.calls.some((c) => c.path === NEXUS_IDENTITY_ASSERTION_PATH)).toBe(false);
   });
 
+  it('by default trusts only the production Nexus for the account step', async () => {
+    // Off production, with no injected origins: skipped with the reason.
+    const staging = await ensure(
+      fakeNexusRoutes().fetch,
+      fakeHost({ account: 'unlinked', presence: { linked: true, apiUrl: API } }).runner,
+      null,
+    );
+    expect(staging.state).toBe('skipped');
+    expect(staging.reason).toContain(NEXUS_DEFAULT_API_URL);
+    expect(staging.fix).toBe(AGENTMBX_LINK_FIX);
+
+    // On production, with no injected origins: the assertion is minted and used.
+    const sealed = await store.get(API, USER);
+    if (sealed === null) throw new Error('fixture device entry missing');
+    const entry = sealed.unseal();
+    await store.update((tx) => tx.set(NEXUS_DEFAULT_API_URL, USER, entry));
+    const nexus = fakeNexusRoutes();
+    const mbx = fakeHost({
+      account: 'unlinked',
+      presence: { linked: true, apiUrl: NEXUS_DEFAULT_API_URL },
+    });
+    const prod = await ensure(nexus.fetch, mbx.runner, null, NEXUS_DEFAULT_API_URL);
+    expect(prod.state).toBe('linked');
+    expect(prod.fix).toBeUndefined();
+    expect(nexus.calls.some((c) => c.path === NEXUS_IDENTITY_ASSERTION_PATH)).toBe(true);
+    expect(mbx.calls.some((c) => c.args.includes('--from-cleo'))).toBe(true);
+  });
+
+  it('links to the existing enrolment when Nexus answers 409 host-already-enrolled', async () => {
+    const EXISTING = '0198a1b2-2222-7000-8000-00000000e002';
+    const nexus = fakeNexusRoutes(() =>
+      fail(409, 'E_CONFLICT', 'this host key is already enrolled in this organization', {
+        reason: 'host-already-enrolled',
+        enrolmentId: EXISTING,
+      }),
+    );
+    const mbx = fakeHost({ account: 'linked', presence: { linked: false, apiUrl: null } });
+    const r = await ensure(nexus.fetch, mbx.runner);
+    expect(r.presence).toEqual({ state: 'linked', reason: null, enrolmentId: EXISTING });
+    expect(r.fix).toBeUndefined();
+    expect(mbx.calls.find((c) => c.args[0] === 'nexus' && c.args[1] === 'link')?.args).toEqual([
+      'nexus',
+      'link',
+      '--enrolment',
+      EXISTING,
+      '--api-url',
+      API,
+    ]);
+    // A 409 without the enrolment id is still a failure with its reason.
+    const bare = await ensure(
+      fakeNexusRoutes(() => fail(409, 'E_CONFLICT', 'conflict')).fetch,
+      fakeHost({ account: 'linked', presence: { linked: false, apiUrl: null } }).runner,
+    );
+    expect(bare.presence?.state).toBe('failed');
+  });
+
+  it('tells a missing personal organization apart from an undeployed endpoint (404)', async () => {
+    const mbx = fakeHost({ account: 'linked', presence: { linked: false, apiUrl: null } });
+    const r = await ensure(
+      fakeNexusRoutes(() => fail(404, 'E_NOT_FOUND', 'organization not found')).fetch,
+      mbx.runner,
+    );
+    expect(r.presence?.state).toBe('failed');
+    expect(r.presence?.reason).toContain('no personal organization');
+    expect(r.presence?.reason).not.toContain('does not accept');
+  });
+
   it('degrades with a warning while Nexus has no device-credential enrolment (404)', async () => {
-    const nexus = fakeNexusRoutes(() => fail(404, 'E_NOT_FOUND'));
+    const nexus = fakeNexusRoutes(() => fail(404, 'E_NOT_FOUND', 'route not found'));
     const mbx = fakeHost({ account: 'linked', presence: { linked: false, apiUrl: null } });
     const r = await ensure(nexus.fetch, mbx.runner);
     expect(r.presence?.state).toBe('skipped');
@@ -414,7 +495,56 @@ describe('readAgentMbxLinkStatus (T15015)', () => {
   });
 });
 
+describe('last link attempt (T15015)', () => {
+  it('doctor and cloud status say why the last attempt did not link', async () => {
+    const mbx = fakeHost({
+      account: 'linked',
+      presence: { linked: false, apiUrl: null },
+      nexusLinkExit: 2,
+    });
+    await ensure(fakeNexusRoutes().fetch, mbx.runner);
+    const file = join(dir, 'agentmbx-link-last.json');
+    const last = readAgentMbxLastAttempt(file);
+    expect(last?.account).toBeNull();
+    expect(last?.presence).toContain('agentmbx nexus link failed (exit 2)');
+    const s = await readAgentMbxLinkStatus({
+      apiUrl: API,
+      signedIn: true,
+      runner: mbx.runner,
+      lastAttemptFile: file,
+    });
+    expect(s?.lastAttempt).toEqual(last);
+    expect(s?.warning?.message).toContain(
+      `Last attempt ${last?.at}: agentmbx nexus link failed (exit 2)`,
+    );
+  });
+});
+
 describe('startAgentMbxLinkRefresh (T15015)', () => {
+  it('never spawns while another call holds the claim lock, and clears a stale lock', () => {
+    const spawned: number[] = [];
+    const spawnWorker = () => spawned.push(1);
+    const now = new Date('2026-12-17T12:00:00Z');
+    const lock = join(dir, `${AGENTMBX_LINK_STAMP_FILE}.lock`);
+    writeFileSync(lock, '');
+    utimesSync(lock, now, now);
+    const at = () => now;
+    expect(startAgentMbxLinkRefresh({ env: {}, cleoHome: dir, now: at, spawnWorker })).toBe(
+      'throttled',
+    );
+    expect(spawned).toHaveLength(0);
+    const later = () => new Date('2026-12-17T12:05:00Z');
+    // The stale lock is removed; the next call claims the window.
+    expect(startAgentMbxLinkRefresh({ env: {}, cleoHome: dir, now: later, spawnWorker })).toBe(
+      'throttled',
+    );
+    expect(startAgentMbxLinkRefresh({ env: {}, cleoHome: dir, now: later, spawnWorker })).toBe(
+      'spawned',
+    );
+    expect(existsSync(lock)).toBe(false);
+    expect(spawned).toHaveLength(1);
+  });
+
   it('spawns at most once per window and never under a test runner or CI', () => {
     const spawned: number[] = [];
     const spawnWorker = () => spawned.push(1);

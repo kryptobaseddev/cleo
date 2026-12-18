@@ -23,7 +23,7 @@
  *
  * {@link ensureAgentMbxLinked} repairs a signed-in host whose AgentMBX was
  * never linked (a sign-in from before T14917): it runs on `cleo login`,
- * `cleo doctor --fix` and, at most once an hour (`AGENTMBX_LINK_REFRESH_INTERVAL_MS`),
+ * `cleo doctor --fix` and, at most once an hour (`AGENTMBX_LINK_REFRESH_INTERVAL_MS` in `agentmbx-link-refresh.ts`),
  * in a detached child of any `cleo` call (`agentmbx-link-refresh.ts`). It
  * does two steps, each skipped when already done:
  *
@@ -42,16 +42,23 @@
  *    `https://api.staging.cleocode.dev`). This enrolment host was agreed with
  *    agentmbx-lead (mbx 01MA1AAVTXJH5ZJT20JF68A1P5, agentmbx T827). A Nexus
  *    that answers 404 or 405 does not accept device-credential enrolments
- *    yet: the step is skipped with a warning until it is deployed.
+ *    yet (`route not found`): the step is skipped with a warning until it is
+ *    deployed. A 404 `organization not found` (no personal organization) is a
+ *    failure. A 409 `host-already-enrolled` names the existing enrolment in
+ *    `details.enrolmentId`, and the host links to it, so a link that failed
+ *    after its enrolment, or a host a session enrolled, recovers next run.
  *
  * Every skipped or failed step carries its reason and the repair
- * {@link AGENTMBX_LINK_FIX}; `cleo cloud status` and `cleo doctor` show it
+ * {@link AGENTMBX_LINK_FIX}, and the last attempt's reasons are recorded under
+ * the CLEO home; `cleo cloud status` and `cleo doctor` show both
  * (`agentmbx-link-status.ts`, a light module the doctor report can load).
  *
  * @task T14917
  * @task T15015
  */
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { NexusAgentMbxLinkResult, NexusAgentMbxPresenceResult } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { z } from 'zod';
@@ -63,7 +70,12 @@ import {
   readAgentMbxHostJwk,
   readAgentMbxNexusStatus,
 } from '../orchestrate/agentmbx.js';
-import { AGENTMBX_LINK_FIX } from './agentmbx-link-status.js';
+import { getCleoHome } from '../paths.js';
+import {
+  AGENTMBX_LINK_FIX,
+  AGENTMBX_LINK_LAST_FILE,
+  type AgentMbxLastAttempt,
+} from './agentmbx-link-status.js';
 import { type FetchLike, Http, NexusError } from './http.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import { isNexusDeviceEnabled } from './nexus-device.js';
@@ -94,6 +106,8 @@ export interface NexusAgentMbxLinkOptions extends NexusDeviceFlowOptions {
   assertionOrigins?: readonly string[];
   /** The `platform` sent with a host enrolment; default `process.platform`. */
   platform?: string;
+  /** Where {@link ensureAgentMbxLinked} records its last attempt; default `<cleoHome>/agentmbx-link-last.json`. */
+  lastAttemptFile?: string;
 }
 
 /** The part of the assertion answer the client reads: one compact JWS. */
@@ -198,6 +212,19 @@ async function linkAccount(
     : outcome('failed', linked.warning);
 }
 
+/**
+ * The enrolment id of a 409 `host-already-enrolled` answer: Nexus refuses a
+ * second enrolment of a key already active or pending in the organization and
+ * names the existing one in `details.enrolmentId`.
+ */
+function alreadyEnrolledId(err: unknown): string | null {
+  if (!(err instanceof NexusError) || err.status !== 409) return null;
+  const d = err.details;
+  if (d?.['reason'] !== 'host-already-enrolled') return null;
+  const id = d['enrolmentId'];
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 ? id : null;
+}
+
 /** Standard padded base64 of a base64url key, as the enrolment grant carries it. */
 function standardBase64(b64url: string): string {
   return Buffer.from(b64url, 'base64url').toString('base64');
@@ -241,16 +268,30 @@ async function linkPresence(
     });
     enrolmentId = answer.enrolment_id ?? answer.id ?? '';
   } catch (err) {
-    if (err instanceof NexusError && (err.status === 404 || err.status === 405)) {
+    const existing = alreadyEnrolledId(err);
+    if (existing !== null) {
+      // Enrolled earlier (a session, or a run whose link step failed): link to it.
+      enrolmentId = existing;
+    } else if (
+      err instanceof NexusError &&
+      err.status === 404 &&
+      err.serverMessage === 'organization not found'
+    ) {
+      return presenceOf(
+        'failed',
+        `your Cleo Nexus account has no personal organization to enrol this host into (${describeNexusFailure(err)})`,
+      );
+    } else if (err instanceof NexusError && (err.status === 404 || err.status === 405)) {
       return presenceOf(
         'skipped',
         `Cleo Nexus at ${apiUrl} does not accept device-credential host enrolments yet`,
       );
+    } else {
+      return presenceOf(
+        'failed',
+        `Cleo Nexus refused the host enrolment (${describeNexusFailure(err)})`,
+      );
     }
-    return presenceOf(
-      'failed',
-      `Cleo Nexus refused the host enrolment (${describeNexusFailure(err)})`,
-    );
   }
   const linked = await linkAgentMbxNexus(enrolmentId, apiUrl, opts.runner);
   return linked.ok ? presenceOf('linked', null, enrolmentId) : presenceOf('failed', linked.warning);
@@ -282,6 +323,25 @@ export async function linkAgentMbxAfterLogin(
 }
 
 /**
+ * Record why this attempt did not link, for `cleo doctor` and
+ * `cleo cloud status` ({@link readAgentMbxLastAttempt}). Best effort.
+ */
+function recordLastAttempt(opts: NexusAgentMbxLinkOptions, r: NexusAgentMbxLinkResult): void {
+  try {
+    const file = opts.lastAttemptFile ?? join(getCleoHome(), AGENTMBX_LINK_LAST_FILE);
+    mkdirSync(dirname(file), { recursive: true });
+    const record: AgentMbxLastAttempt = {
+      at: new Date().toISOString(),
+      account: r.state === 'linked' ? null : r.reason,
+      presence: r.presence && r.presence.state !== 'linked' ? r.presence.reason : null,
+    };
+    writeFileSync(file, `${JSON.stringify(record)}\n`);
+  } catch {
+    // A record that cannot be written only loses the doctor's detail.
+  }
+}
+
+/**
  * Make a signed-in host's AgentMBX linked: the account step when
  * `cloud.account` is not set, then the Nexus presence step when presence does
  * not go to this origin. Idempotent; each step already done is reported
@@ -296,10 +356,12 @@ export async function linkAgentMbxAfterLogin(
 export async function ensureAgentMbxLinked(
   opts: NexusAgentMbxLinkOptions = {},
 ): Promise<NexusAgentMbxLinkResult> {
-  const withFix = (r: NexusAgentMbxLinkResult): NexusAgentMbxLinkResult =>
-    r.state === 'linked' && (r.presence === undefined || r.presence.state === 'linked')
-      ? r
-      : { ...r, fix: AGENTMBX_LINK_FIX };
+  const withFix = (r: NexusAgentMbxLinkResult): NexusAgentMbxLinkResult => {
+    const done =
+      r.state === 'linked' && (r.presence === undefined || r.presence.state === 'linked');
+    recordLastAttempt(opts, r);
+    return done ? r : { ...r, fix: AGENTMBX_LINK_FIX };
+  };
   try {
     if (!isNexusDeviceEnabled()) {
       return withFix(outcome('skipped', 'device credentials are off (CLEO_NEXUS_DEVICE=0)'));

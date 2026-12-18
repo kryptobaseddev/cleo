@@ -7,9 +7,11 @@
  * because of it; `cleo cloud status` and `cleo doctor` show what is still
  * unlinked, with its repair.
  *
- * The command's path costs one `stat` of a stamp under the CLEO home; the
- * stamp is written before the spawn, so a failing child retries a window
- * later, not on every command. Never spawned for heavy or evidence runs
+ * The command's path costs one `stat` of a stamp under the CLEO home (the
+ * CLI checks it before it even loads this module); the stamp is moved under
+ * an exclusive lock before the spawn, so concurrent calls never both spawn
+ * and a failing child retries a window later, not on every command. This
+ * module imports nothing but Node and the CLEO home path. Never spawned for heavy or evidence runs
  * (`CLEO_RUN_CLASS`), under a test runner or CI (`VITEST`, `NODE_ENV=test`,
  * `CI`), or when `CLEO_AGENTMBX_DISABLE=1` or `CLEO_NEXUS_DEVICE=0`.
  *
@@ -17,13 +19,70 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { getCleoHome } from '../paths.js';
-import { AGENTMBX_LINK_REFRESH_INTERVAL_MS } from './agentmbx-link-status.js';
 
 const WORKER_SPECIFIER = '@cleocode/core/cloud/agentmbx-link-refresh-entry.js';
+
+/** How often a `cleo` call may start the background link (one hour). */
+export const AGENTMBX_LINK_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
+
+/** The throttle stamp under the CLEO home; its mtime is the last start. */
+export const AGENTMBX_LINK_STAMP_FILE = 'agentmbx-link.stamp';
+
+/** A claim lock older than this is a crashed claimer's, and is removed. */
+const CLAIM_LOCK_STALE_MS = 60_000;
+
+/** Whether a node error has this code. */
+function hasCode(err: unknown, code: string): boolean {
+  return err instanceof Error && 'code' in err && err.code === code;
+}
+
+/**
+ * Claim this window: under an exclusive lock file (`<stamp>.lock`, created
+ * with `wx`), check the stamp and move it to `now`. A concurrent call that
+ * finds the lock held is throttled, so two calls never both spawn.
+ */
+function claimWindow(stamp: string, now: Date): boolean {
+  mkdirSync(join(stamp, '..'), { recursive: true });
+  const lock = `${stamp}.lock`;
+  let fd: number;
+  try {
+    fd = openSync(lock, 'wx');
+  } catch (err) {
+    if (!hasCode(err, 'EEXIST')) throw err;
+    try {
+      if (now.getTime() - statSync(lock).mtimeMs > CLAIM_LOCK_STALE_MS)
+        rmSync(lock, { force: true });
+    } catch {
+      // Released meanwhile.
+    }
+    return false;
+  }
+  try {
+    try {
+      if (now.getTime() - statSync(stamp).mtimeMs < AGENTMBX_LINK_REFRESH_INTERVAL_MS) return false;
+    } catch {
+      // No stamp yet: due.
+    }
+    writeFileSync(stamp, now.toISOString());
+    utimesSync(stamp, now, now);
+    return true;
+  } finally {
+    closeSync(fd);
+    rmSync(lock, { force: true });
+  }
+}
 
 /** How {@link startAgentMbxLinkRefresh} ended. */
 export type AgentMbxLinkRefreshOutcome = 'skipped' | 'throttled' | 'spawned' | 'failed';
@@ -79,17 +138,8 @@ export function startAgentMbxLinkRefresh(
   try {
     if (suppressed(env)) return 'skipped';
     const now = (opts.now ?? (() => new Date()))();
-    const stamp = join(opts.cleoHome ?? getCleoHome(), 'agentmbx-link.stamp');
-    try {
-      if (now.getTime() - statSync(stamp).mtimeMs < AGENTMBX_LINK_REFRESH_INTERVAL_MS) {
-        return 'throttled';
-      }
-    } catch {
-      // No stamp yet: due.
-    }
-    mkdirSync(join(stamp, '..'), { recursive: true });
-    writeFileSync(stamp, now.toISOString());
-    utimesSync(stamp, now, now);
+    const stamp = join(opts.cleoHome ?? getCleoHome(), AGENTMBX_LINK_STAMP_FILE);
+    if (!claimWindow(stamp, now)) return 'throttled';
     (opts.spawnWorker ?? spawnDetachedWorker)();
     return 'spawned';
   } catch (error) {
