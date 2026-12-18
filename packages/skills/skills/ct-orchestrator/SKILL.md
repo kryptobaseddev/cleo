@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.35.0
+  version: 4.36.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-13
+  lastReviewed: 2026-12-17
   stability: stable
 ---
 
@@ -403,6 +403,13 @@ cleo docs update t1575-research --file ./T1575-research.md \
 
 Retrieve with `cleo docs fetch t1575-research`. A document is not "published" until
 the store doc exists.
+
+**Workers load only the MCP servers their task needs (T15065).** A native
+`cleo orchestrate spawn` starts a Claude Code worker with `--strict-mcp-config` and a Codex
+worker with every other `config.toml` server turned off: `mbx` by default, plus each server the
+task names with an `mcp:<server>` label (`cleo update <taskId> --labels mcp:playwright`).
+`data.workerMcp` lists what loaded and which requested servers were missing. Orca
+`worker-start` launches are not covered.
 
 **Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
