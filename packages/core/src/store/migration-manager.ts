@@ -1387,15 +1387,18 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   nativeDb: DatabaseSync,
   migrationsFolder: string,
 ): { marked: number; applied: number } {
-  nativeDb.exec(`
-    CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
-      id INTEGER PRIMARY KEY,
-      hash text NOT NULL,
-      created_at numeric,
-      name text,
-      applied_at TEXT
-    )
-  `);
+  // Skipped once the journal exists, so a steady open runs no DDL (T15073).
+  if (!tableExists(nativeDb, '__drizzle_migrations')) {
+    nativeDb.exec(`
+      CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+        id INTEGER PRIMARY KEY,
+        hash text NOT NULL,
+        created_at numeric,
+        name text,
+        applied_at TEXT
+      )
+    `);
+  }
   const localMigrations = sanitizeMigrationStatements(readMigrationFilesCached(migrationsFolder));
   const existingHashes = new Set(
     (

@@ -1,8 +1,8 @@
 /**
  * Read-only commands run no DDL (T15073 AC2), end to end through the CLI
- * dispatch pipeline: after the store exists, `cleo show` and `cleo find` on a
- * fresh connection execute no CREATE, DROP or ALTER statement (persistent or
- * TEMP). The per-connection uid triggers are created on the first identity
+ * dispatch pipeline: after the store exists, `cleo show`, `find`, `current`,
+ * `list`, `briefing` and `session status`, each on a fresh connection,
+ * execute no CREATE, DROP or ALTER statement (persistent or TEMP). The per-connection uid triggers are created on the first identity
  * write instead, so a write after the reads still gets its uid.
  *
  * @task T15073
@@ -21,6 +21,16 @@ import { dispatchRaw, resetCliDispatcher } from '../../dispatch/adapters/cli.js'
 
 const DDL = /^\s*(?:CREATE|DROP|ALTER)\b/i;
 let root: string;
+
+/** The read-only commands measured: name, dispatch domain, operation, params. */
+const READS = [
+  ['show', 'tasks', 'show', { taskId: 'T001' }],
+  ['find', 'tasks', 'find', { query: 'fixture' }],
+  ['current', 'tasks', 'current', {}],
+  ['list', 'tasks', 'list', {}],
+  ['briefing', 'session', 'briefing.show', {}],
+  ['session status', 'session', 'status', {}],
+] as const;
 
 const task = (id: string): Task => ({
   id,
@@ -69,9 +79,12 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_HOME', join(root, 'home'));
   const accessor = await getTaskAccessor(root);
   await accessor.upsertSingleTask(task('T001'));
-  // Settle the open-time work a brand-new store still does once.
-  await freshProcess();
-  await dispatchRaw('query', 'tasks', 'show', { taskId: 'T001' });
+  // Settle the open-time work a brand-new store still does once (brain and
+  // nexus stores are created on the first command that reads them).
+  for (const [, domain, op, params] of READS) {
+    await freshProcess();
+    await dispatchRaw('query', domain, op, { ...params });
+  }
   await freshProcess();
 });
 
@@ -82,12 +95,12 @@ afterEach(async () => {
 });
 
 describe('read-only commands run no DDL (T15073)', () => {
-  it('cleo show and cleo find execute zero CREATE, DROP or ALTER statements', async () => {
+  it.each(
+    READS,
+  )('cleo %s executes zero CREATE, DROP or ALTER statements', async (_name, domain, op, params) => {
     const ddl = await ddlDuring(async () => {
-      const shown = await dispatchRaw('query', 'tasks', 'show', { taskId: 'T001' });
-      expect(shown.success).toBe(true);
-      const found = await dispatchRaw('query', 'tasks', 'find', { query: 'fixture' });
-      expect(found.success).toBe(true);
+      const response = await dispatchRaw('query', domain, op, { ...params });
+      expect(response.success, JSON.stringify(response.error)).toBe(true);
     });
     expect(ddl).toEqual([]);
   });

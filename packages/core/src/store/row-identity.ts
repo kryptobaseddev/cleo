@@ -1253,6 +1253,8 @@ export function installRowUidTriggers(db: DatabaseSync, scope: TableScope): void
   }
 }
 
+/** A statement opening a write transaction. */
+const WRITE_BEGIN = /^\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b/i;
 /** Statement text that can add or change rows. */
 const WRITE_SQL = /\b(?:INSERT|REPLACE|UPDATE|DELETE)\b/i;
 /** The table each INSERT or REPLACE in a statement writes. */
@@ -1268,15 +1270,29 @@ const targets = (sql: string, rx: RegExp): string[] =>
 /**
  * The tables whose UPDATE or DELETE can add a row to an identity table: a
  * table whose persistent trigger inserts into an identity table or into
- * another such table, and the foreign-key parent whose action reaches one.
+ * another such table, or updates or deletes rows of another such table, and
+ * the foreign-key parent whose action reaches one.
+ *
+ * @param scope - The store's scope.
+ * @param prepare - Prepares a statement on the store's connection.
+ * @returns Lower-cased names of the feeding tables.
+ * @internal Exported for the schema-wide coverage test.
+ * @task T15073
  */
-function uidInsertFeeders(scope: TableScope, prepare: (sql: string) => StatementSync): Set<string> {
+export function uidInsertFeeders(
+  scope: TableScope,
+  prepare: (sql: string) => StatementSync,
+): Set<string> {
   const identity = new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
   const triggers = (
     prepare(
       "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
     ).all() as Array<{ t: string; sql: string }>
-  ).map((r) => ({ table: r.t.toLowerCase(), adds: targets(r.sql, ADD_TARGET) }));
+  ).map((r) => ({
+    table: r.t.toLowerCase(),
+    adds: targets(r.sql, ADD_TARGET),
+    changes: targets(r.sql, CHANGE_TARGET),
+  }));
   const fks = (
     prepare(
       'SELECT m.name AS child, f."table" AS parent, f.on_delete AS d, f.on_update AS u FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = \'table\'',
@@ -1287,7 +1303,10 @@ function uidInsertFeeders(scope: TableScope, prepare: (sql: string) => Statement
   for (let grew = true; grew; ) {
     grew = false;
     for (const t of triggers) {
-      if (!feeders.has(t.table) && t.adds.some(reaches)) {
+      if (
+        !feeders.has(t.table) &&
+        (t.adds.some(reaches) || t.changes.some((c) => feeders.has(c)))
+      ) {
         feeders.add(t.table);
         grew = true;
       }
@@ -1310,7 +1329,12 @@ function uidInsertFeeders(scope: TableScope, prepare: (sql: string) => Statement
  * INSERT into one, or an UPDATE or DELETE on a table whose triggers or
  * foreign-key actions insert into one), so a read-only command runs no DDL.
  * A statement naming a `trg_row_uid_` trigger creates them first too, so a
- * caller that inspects or drops them sees what an eager install left.
+ * caller that inspects or drops them sees what an eager install left, and so
+ * does `BEGIN IMMEDIATE`/`EXCLUSIVE`, so a write transaction's ROLLBACK
+ * cannot take them away. TEMP DDL rolls back with its transaction, so
+ * triggers created inside one are trusted only after a statement outside a
+ * transaction finds them; until then each identity write checks they exist
+ * and re-creates them when a rollback removed them.
  * Requires {@link registerRowUidFunction}. Idempotent per connection.
  *
  * @param db - Connection on a `cleo.db`.
@@ -1323,10 +1347,16 @@ export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
   // Looked up per call, so a spy or shim on the prototype still sees every statement.
   const proto: DatabaseSync = Object.getPrototypeOf(db);
   const rawPrepare = (sql: string) => proto.prepare.call(db, sql);
-  let created = false;
+  // True once the triggers were created outside a transaction: only then do
+  // they outlive every ROLLBACK (TEMP DDL rolls back with its transaction).
+  let settled = false;
+  let installing = false;
   let identity: Set<string> | null = null;
   let feeders: Set<string> | null = null;
   const needsTriggers = (sql: string): boolean => {
+    // A write transaction is about to open: create them before it does, so no
+    // ROLLBACK can take them away (T15073).
+    if (WRITE_BEGIN.test(sql)) return true;
     if (sql.includes('trg_row_uid_')) return true;
     if (!WRITE_SQL.test(sql)) return false;
     identity ??= new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
@@ -1338,16 +1368,27 @@ export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
       targets(sql, CHANGE_TARGET).some((t) => feeding.has(t))
     );
   };
+  const present = (): boolean =>
+    rawPrepare(
+      "SELECT 1 FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE 'trg\\_row\\_uid\\_%' ESCAPE '\\' LIMIT 1",
+    ).get() !== undefined;
   const create = (sql: string): void => {
-    if (created || !needsTriggers(sql)) return;
-    created = true;
+    if (settled || installing || !needsTriggers(sql)) return;
+    const inTransaction = db.isTransaction;
+    installing = true;
     try {
-      installRowUidTriggers(db, scope);
+      // Inside a transaction the triggers may be rolled back later, so their
+      // presence is checked on every such statement until one runs outside.
+      if (!present()) installRowUidTriggers(db, scope);
+      if (!inTransaction) settled = true;
     } catch (error) {
+      settled = true;
       getLogger('row-identity').error(
-        { scope, error },
+        { scope, err: error },
         'row uid triggers not created; rows keep a NULL uid until a later open',
       );
+    } finally {
+      installing = false;
     }
   };
   db.prepare = (sql: string) => {
