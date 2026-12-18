@@ -19,7 +19,7 @@ import { setTimeout } from 'node:timers/promises';
 import type { StoreRepairFile } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { macProbeWarnings } from '../worktree/in-use-probe.js';
 import { isLocked } from './lock.js';
 import {

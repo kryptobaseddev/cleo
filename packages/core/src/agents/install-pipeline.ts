@@ -14,7 +14,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 
 // ---------------------------------------------------------------------------
 // Types

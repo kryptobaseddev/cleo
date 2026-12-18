@@ -70,10 +70,10 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger.js';
 import { canSignalGroup } from '../resources/safe-signal.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import { isLocked, withLock } from '../store/lock.js';
 import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-packages.js';
 import {

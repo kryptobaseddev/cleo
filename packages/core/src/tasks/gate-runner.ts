@@ -77,7 +77,7 @@ import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/pa
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
-import { getProjectRoot } from '../paths.js';
+import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import { truncateString } from '../render/helpers.js';
 import {
@@ -86,7 +86,6 @@ import {
   planRunFootprint,
 } from '../resources/admission-ledger.js';
 import { captureWrapped } from '../resources/spawn-wrapper.js';
-import { DEFAULT_SCRATCH_TTL_MS } from '../scratch/index.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { acItemToText, acTextHash } from './ac-table.js';
@@ -986,10 +985,14 @@ export function mergedGateVerifyCommand(
   // (owner pid = this shell), so a sweep finds it if the shell dies. A sweep
   // never deletes a git worktree; a kept checkout stays until removed by git.
   const scratchRoot = getCleoScratchRoot();
-  const now = Date.now();
+  // The record is written when the shell runs (not when this string is
+  // built), so the printed command stays the same between calls.
   const record =
-    `printf '{"schemaVersion":1,"owner":"tasks/gate-runner","purpose":"gate-checkout","pid":%s,"host":"%s","createdAt":"%s","expiresAt":"%s"}\\n' ` +
-    `"$$" "$(hostname)" '${new Date(now).toISOString()}' '${new Date(now + DEFAULT_SCRATCH_TTL_MS).toISOString()}' > "$cleo_gate_checkout.json"`;
+    `node -e 'const [d, p] = process.argv.slice(1); const n = Date.now(); ` +
+    `require("fs").writeFileSync(d + ".json", JSON.stringify({ schemaVersion: 1, ` +
+    `owner: "tasks/gate-runner", purpose: "gate-checkout", pid: Number(p), ` +
+    `host: require("os").hostname(), createdAt: new Date(n).toISOString(), ` +
+    `expiresAt: new Date(n + ${DEFAULT_SCRATCH_TTL_MS}).toISOString() }))' "$cleo_gate_checkout" "$"`;
   return (
     `( mkdir -p ${shellArg(scratchRoot)} && ` +
     `cleo_gate_checkout=$(mktemp -d ${shellArg(join(scratchRoot, 'tasks-gate-runner-gate-checkout-XXXXXX'))}) && ` +

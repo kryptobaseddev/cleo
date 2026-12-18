@@ -7,7 +7,7 @@
  * Temp directories made ad hoc in `os.tmpdir()` leak when a process crashes
  * (8,824 `cleo-vitest-fork-*` dirs, review and gate checkouts, evidence
  * captures, smoke copies). Core's scratch API
- * (`packages/core/src/scratch/index.ts`: `allocateScratch`/`releaseScratch`)
+ * (`packages/core/src/paths.ts`: `allocateScratch`/`releaseScratch`)
  * allocates under the CLEO-owned root from `@cleocode/paths`, records owner,
  * purpose and expiry, and sweeps crash leftovers. A new raw creator would
  * reopen the leak, so this gate refuses one.
@@ -40,7 +40,7 @@ import { fileURLToPath } from 'node:url';
 import { blankNonCode } from './lint-no-esm-bare-require.mjs';
 
 /** The one module allowed to create temp directories. */
-export const SCRATCH_MODULE = 'packages/core/src/scratch/index.ts';
+export const SCRATCH_MODULE = 'packages/core/src/paths.ts';
 
 /** Baseline file, relative to the repo root. */
 export const BASELINE_FILE = 'scripts/.lint-no-raw-tmpdir-baseline.json';

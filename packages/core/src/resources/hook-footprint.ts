@@ -56,8 +56,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PreparedGitPushHook } from '@cleocode/contracts/resource-governor.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
-import { getCleoHome } from '../paths.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, getCleoHome, releaseScratch } from '../paths.js';
 import { gitHookFor, parseGitInvocation, runFootprint } from './run-class.js';
 
 /** The measured peak is charged with this margin. */

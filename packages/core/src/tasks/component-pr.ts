@@ -36,8 +36,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { ghQueryTimeoutMs, ghTimeoutReason, isGhTimeout } from '../release/github-pr.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
 
 /** One component PR as `gh pr view` reports it. */
 export interface ComponentPrView {

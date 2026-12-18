@@ -35,7 +35,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { EvidenceAtom } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
 
 /** A validated `ci-run:` atom. */

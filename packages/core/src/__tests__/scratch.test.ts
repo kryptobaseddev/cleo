@@ -22,7 +22,7 @@ import {
   SCRATCH_ORPHAN_GRACE_MS,
   type ScratchRecord,
   sweepScratch,
-} from '../index.js';
+} from '../paths.js';
 
 let root: string;
 

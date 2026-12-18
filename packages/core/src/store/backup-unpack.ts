@@ -38,7 +38,7 @@ import type { Ajv as AjvInstance, ValidateFunction } from 'ajv';
 import { default as Ajv2020Import } from 'ajv/dist/2020.js';
 import { default as addFormatsImport } from 'ajv-formats';
 import { extract as tarExtract } from 'tar';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { decryptBundle, isEncryptedBundle } from './backup-crypto.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 

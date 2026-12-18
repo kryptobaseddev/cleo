@@ -52,8 +52,7 @@ import type {
   SupersededStoreTableCount,
 } from '@cleocode/contracts';
 import { getLogger } from '../../logger.js';
-import { resolveCleoDir } from '../../paths.js';
-import { allocateScratch, releaseScratch } from '../../scratch/index.js';
+import { allocateScratch, releaseScratch, resolveCleoDir } from '../../paths.js';
 import { resolveDualScopeDbPath } from '../dual-scope-db.js';
 import { lockCompromiseTracker, withLock } from '../lock.js';
 import { openCleoDbSnapshot } from '../open-cleo-db.js';

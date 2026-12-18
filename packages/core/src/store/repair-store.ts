@@ -27,7 +27,7 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { lockCompromiseTracker, withLock } from './lock.js';
 import {
   captureStoreRestoreIntent,

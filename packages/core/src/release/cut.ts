@@ -50,7 +50,7 @@ import type {
 import { parseChangesetDir } from '../changesets/index.js';
 import { getConfigValue } from '../config/registry.js';
 import { scanDocsRot } from '../docs/rot.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { sweepMergedClosures } from '../tasks/merge-close.js';
 import { cleanupMergedWork } from '../worktree/merged-cleanup.js';

@@ -31,7 +31,7 @@ import type {
   BackupObservationRecord,
   BackupObservationValue,
 } from '@cleocode/contracts/backup-manifest';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 
 // ---------------------------------------------------------------------------

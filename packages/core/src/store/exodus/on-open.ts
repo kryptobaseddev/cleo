@@ -68,7 +68,7 @@ import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VerifyMigrationResult } from '@cleocode/contracts';
 import { getLogger } from '../../logger.js';
-import { allocateScratch, releaseScratch } from '../../scratch/index.js';
+import { allocateScratch, releaseScratch } from '../../paths.js';
 import type { DualScope, DualScopeDbHandle } from '../dual-scope-db.js';
 import { lockCompromiseTracker, withLock } from '../lock.js';
 import { EXODUS_LOCK_STALE_MS, exodusRunLockPath, whileExodusRunHeld } from './abort-events.js';

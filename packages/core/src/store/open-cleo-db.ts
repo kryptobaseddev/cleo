@@ -79,10 +79,9 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { pushWarning } from '@cleocode/lafs';
 import { CleoError } from '../errors.js';
-import { resolveOrCwd } from '../paths.js';
+import { allocateScratch, releaseScratch, resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';
 import { getProjectRoot, isMissingProjectError } from '../project-scope.js';
-import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import type { DualScope } from './dual-scope-db.js';
 import { openDualScopeDb, resolveDualScopeDbPath } from './dual-scope-db.js';
 import {

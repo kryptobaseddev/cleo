@@ -2872,7 +2872,7 @@ export {
   type SweepScratchOptions,
   type SweepScratchResult,
   sweepScratch,
-} from './scratch/index.js';
+} from './paths.js';
 // T11568 — coordinated CLI teardown: terminates the brain-writer worker thread
 // + log file + DB handles so short-lived commands exit rc:0 instead
 // of hanging on a live MessagePort.
