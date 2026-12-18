@@ -10,7 +10,7 @@
  *   - parent unknown: tasks and subtasks re-parented to the sentinel, epics
  *     and sagas made roots (the Gate test: one child of every type), a
  *     NOT NULL child reported; conflicts in every case; the writes are a
- *     captured `repair` frame; no row is ever deleted
+ *     captured `write` frame (T15089); no row is ever deleted
  *   - two replicas create the same sentinel row with the same uid
  *
  * @task T12986
@@ -221,10 +221,11 @@ describe('repairFkOrphans', () => {
         ['fk-orphan', 'T997', 'null', 1],
       ],
     );
-    // The writes are an ordinary, captured repair frame.
+    // The writes are real, so an ordinary captured write frame: a repair
+    // frame is sealed journal-only and its rewind would keep them (T15089).
     const caps = captures(db);
     expect(caps.length).toBeGreaterThan(0);
-    expect(new Set(caps.map((c) => c.kind))).toEqual(new Set(['repair']));
+    expect(new Set(caps.map((c) => c.kind))).toEqual(new Set(['write']));
     expect(caps.filter((c) => c.op === 'D')).toEqual([]);
 
     // A second pass finds nothing and reuses the sentinel.

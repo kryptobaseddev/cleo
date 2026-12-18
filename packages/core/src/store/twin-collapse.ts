@@ -229,6 +229,7 @@ import { blobFileForRow, pinBlob, restoreBlob } from './blob-keep.js';
 import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
 import { DRAINED_TWINS } from './row-identity-registry.js';
 import { transformColumnValue } from './schema/schema-utils.js';
+import { schemaObjectExists, schemaObjectSql } from './sqlite-native.js';
 import { withSuspectAccounting } from './sync/structural.js';
 
 const log = getLogger('twin-collapse');
@@ -444,10 +445,7 @@ const sha = (value: string): string => createHash('sha256').update(value).digest
 const ABSENT = sha('\u0000absent');
 
 function hasMainTable(db: DatabaseSync, name: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', name);
 }
 
 function readKv(db: DatabaseSync, kvTable: string, key: string): string | undefined {
@@ -1394,11 +1392,7 @@ function freezeIntact(db: DatabaseSync, spec: FreezeSpec): boolean {
 
 /** The stored SQL of a trigger, or `undefined` when it does not exist. */
 function freezeSql(db: DatabaseSync, name: string): string | undefined {
-  return (
-    db
-      .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = ?")
-      .get(name) as { sql: string } | undefined
-  )?.sql;
+  return schemaObjectSql(db, 'trigger', name) ?? undefined;
 }
 
 /** Whether a freeze trigger exists with the current table, event and message. */
@@ -1417,14 +1411,11 @@ function freezeUpToDate(
   );
 }
 
-/** SQLite strips the creation-only IF NOT EXISTS and main qualifier from stored trigger SQL. */
+/** Exact stored SQL pins the owned table, event and body; SQLite strips creation-only qualifiers. */
 function ownedTriggerMatches(db: DatabaseSync, table: string, name: string, sql: string): boolean {
-  const row = db
-    .prepare("SELECT tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger' AND name = ?")
-    .get(name);
   return (
-    row?.tbl_name === table &&
-    row.sql === sql.replace('CREATE TRIGGER IF NOT EXISTS main.', 'CREATE TRIGGER ')
+    schemaObjectExists(db, 'table', table) &&
+    freezeSql(db, name) === sql.replace('CREATE TRIGGER IF NOT EXISTS main.', 'CREATE TRIGGER ')
   );
 }
 
@@ -1455,12 +1446,7 @@ function docsGuardsIntact(db: DatabaseSync): boolean {
  */
 export function frozenDocsTables(db: DatabaseSync): readonly string[] {
   const names = docsGuardTriggers();
-  const guarded =
-    db
-      .prepare(
-        `SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' AND name IN (${names.map(() => '?').join(', ')}) LIMIT 1`,
-      )
-      .get(...names) !== undefined;
+  const guarded = names.some((name) => schemaObjectExists(db, 'trigger', name));
   if (!guarded && !DOCS_BARE.some((table) => hasMainTable(db, table))) return [];
   const hasMeta = hasMainTable(db, 'tasks_schema_meta');
   const recorded = hasMeta ? readKv(db, 'tasks_schema_meta', DOCS_FROZEN_BY_KEY) : undefined;
@@ -1502,13 +1488,7 @@ function ensureDocsGuards(db: DatabaseSync): void {
 /** The bare side's change counter, or `undefined` when a change trigger is missing. */
 function docsChangeSeq(db: DatabaseSync): string | undefined {
   const names = DOCS_BARE.flatMap((t) => SHADOW_WRITE_OPS.map((op) => trackTrigger(t, op)));
-  const present = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM main.sqlite_master WHERE type = 'trigger' AND name IN (${names.map(() => '?').join(', ')})`,
-      )
-      .get(...names) as { n: number }
-  ).n;
+  const present = names.filter((name) => schemaObjectExists(db, 'trigger', name)).length;
   if (present !== names.length) return undefined;
   return readKv(db, 'tasks_schema_meta', DOCS_CHANGE_SEQ_KEY) ?? '0';
 }

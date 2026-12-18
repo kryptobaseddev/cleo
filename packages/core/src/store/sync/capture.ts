@@ -53,6 +53,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { tableColumns } from '../sqlite-native.js';
 import { classifyTable, retiredSyncColumns } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
@@ -174,11 +175,7 @@ export function captureTableDef(
   const spec = rowIdentitySpec(scope, table);
   const cls = classifyTable(scope, table);
   if (!spec || cls.kind !== 'entry' || !hasTable(db, table)) return undefined;
-  const info = db.prepare(`PRAGMA main.table_info(${q(table)})`).all() as Array<{
-    name: string;
-    type: string;
-    pk: number;
-  }>;
+  const info = tableColumns(db, table);
   const overrides = cls.entry.columns ?? [];
   const localOnly = new Set(overrides.filter((o) => o.class === 'local-only').map((o) => o.column));
   const localRowid = localRowidColumn(info, spec);
@@ -326,16 +323,28 @@ function fullImage(def: CaptureTableDef, row: string, liveIdentity: boolean): st
  *   before slot is JSON null because only the content hash was kept; a
  *   trigger's before is always an `enc()` text, so null marks a repair.
  *   Secret columns are left out (their `shash` is a follow-up). With
- *   `columns`, only those of them (the rebind reconcile's touched fields).
+ *   `columns`, only those of them (the rebind reconcile's touched fields),
+ *   each merge group they touch recorded whole (T15089), as the trigger
+ *   records it (T13222): a U carrying part of a group is refused by every
+ *   receiver, its own echo included.
  */
 export function repairImageSql(
   def: CaptureTableDef,
   row: string,
   columns?: ReadonlySet<string>,
 ): { readonly rk: string; readonly insert: string; readonly update: string } {
+  const wanted =
+    columns === undefined
+      ? undefined
+      : new Set([
+          ...columns,
+          ...mergeGroupsOf(def.table, def.columns).flatMap((g) =>
+            g.some((c) => columns.has(c)) ? g : [],
+          ),
+        ]);
   const updatable = def.columns.filter(
     (c) =>
-      !def.identity.includes(c) && !def.secret.has(c) && (columns === undefined || columns.has(c)),
+      !def.identity.includes(c) && !def.secret.has(c) && (wanted === undefined || wanted.has(c)),
   );
   return {
     rk: rkExpr(def, row),

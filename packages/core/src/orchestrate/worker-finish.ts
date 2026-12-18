@@ -78,6 +78,8 @@ export interface EndWorkerDeps {
   readonly processStartMs: (pid: number) => number | null;
   /** Whether the pid is the caller or one of its ancestors. */
   readonly isCallerOrAncestor: (pid: number) => boolean;
+  /** Stop the supervised servers the scope's worker started (T15059); returns their job ids. */
+  readonly stopServers: (projectRoot: string, scope: LeaseScope) => Promise<string[]>;
   /**
    * Send a signal to a pid or, negated, a process group. Returns false when the target was
    * refused as unsafe ({@link isSafeSignalTarget}); the process is then reported as left running.
@@ -97,6 +99,8 @@ export interface EndWorkerResult {
   readonly signalled: number[];
   /** Worker processes left running because they are the caller or its ancestors. */
   readonly leftRunning: number[];
+  /** Supervised servers stopped because their dispatch ended (T15059). */
+  readonly serversStopped: string[];
 }
 
 function psField(field: string, pid: number): string | null {
@@ -157,6 +161,10 @@ const realDeps = (): EndWorkerDeps => ({
     return mine.length;
   },
   dequeue: (projectRoot, taskId) => dequeueLaneSpawn(taskId, projectRoot),
+  stopServers: async (projectRoot, scope) => {
+    const { stopSupervisedServers } = await import('../resources/supervised-server.js');
+    return stopSupervisedServers(projectRoot, scope);
+  },
   processStartMs: (pid) => {
     const etime = psField('etime', pid);
     const ms = etime === null ? null : elapsedMs(etime);
@@ -279,8 +287,19 @@ async function endWorker(
   for (const p of deps.leaseProcesses(root, scope)) {
     if (p.procStartedAtMs !== null) endProcess(p.pid, p.pgid, p.procStartedAtMs);
   }
-  if (dryRun) return { leasesReleased: 0, dequeued: false, workersEnded, signalled, leftRunning };
+  if (dryRun)
+    return {
+      serversStopped: [],
+      leasesReleased: 0,
+      dequeued: false,
+      workersEnded,
+      signalled,
+      leftRunning,
+    };
+  // T15059: servers the worker started under supervision end with its dispatch.
+  const serversStopped = await deps.stopServers(root, scope).catch((): string[] => []);
   return {
+    serversStopped,
     leasesReleased: deps.releaseLeases(root, scope),
     dequeued: recordsOfTask !== null ? deps.dequeue(root, recordsOfTask) : false,
     workersEnded,

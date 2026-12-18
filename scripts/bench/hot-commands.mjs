@@ -18,8 +18,12 @@
  * CPU profile per command reduced to its hottest files (file-level evidence).
  *
  * Two kinds of run per command:
- *   - "user" runs: the installed entry (bin/cleo.js), untraced, wall time only.
- *     This is what an agent waits for, including bin/cleo.js's heap-cap re-exec.
+ *   - "user" runs: an exec of the installed entry (bin/cleo.js) through its
+ *     shebang, the way `cleo` on PATH runs, untraced, wall time only. This is
+ *     what an agent waits for: on a POSIX install the single-process launcher
+ *     postinstall writes (T15072), else bin/cleo.js's heap-cap re-exec.
+ *   - "node" runs: `node bin/cleo.js`, which always takes the JS shim's
+ *     re-exec. Alternated with the user runs, so the gap is the launcher's gain.
  *   - "traced" runs: the CLI entry (dist/cli/index.js) in-process, the way the
  *     re-exec child runs it, with a load hook and node:sqlite instrumentation.
  *
@@ -47,7 +51,17 @@
  *     --blobs <project>/.cleo/blobs/blobs \
  *     [--cli /opt/homebrew/lib/node_modules/@cleocode/cleo] [--runs 10] \
  *     [--task T15058] [--doc arch-gates-rationale] [--only show,find] \
- *     [--out report.json] [--keep]
+ *     [--out report.json] [--keep] [--warm [--warm-client <native client>]]
+ *
+ * --warm (T15090) measures the warm daemon prototype instead of the traced
+ * phases: it starts `<cli>/bin/warm-daemon.js` on the sandbox, then
+ * for show, find, next and current times the direct path, the Node client
+ * (`bin/cleo.js` with CLEO_WARM=1) and, with --warm-client, the native client
+ * (crates/cleo-warm-client). It checks each warm result against the direct
+ * one (exit code, stderr, and stdout with the envelope fields that differ
+ * between two direct runs masked), that a warm read sees a write another
+ * process just made, and that the clients fall back to the direct path once
+ * the daemon is gone.
  *
  * --cli defaults to the installed package that \`cleo\` on PATH resolves to.
  * The report (JSON) goes to stdout or --out; progress goes to stderr.
@@ -55,13 +69,14 @@
  * @task T15058
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   constants,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -547,40 +562,46 @@ function resolveCli(cli) {
 
 /**
  * Run one command once and return its measurements.
- * @param {'user' | 'traced' | 'profile'} mode
+ * @param {'user' | 'node' | 'traced' | 'profile'} mode
  * @param {string[]} args
  * @param {{ cli: string, sandbox: { root: string, home: string, project: string }, env: NodeJS.ProcessEnv, tracer: string, shim: string, n: number }} ctx
  */
 function runOnce(mode, args, ctx) {
-  const entry = join(ctx.cli, mode === 'user' ? 'bin/cleo.js' : 'dist/cli/index.js');
+  const shimRun = mode === 'user' || mode === 'node';
+  const entry = join(ctx.cli, shimRun ? 'bin/cleo.js' : 'dist/cli/index.js');
   const traceOut = join(ctx.sandbox.root, 'trace-' + ctx.n + '.json');
   const profDir = join(ctx.sandbox.root, 'prof-' + ctx.n);
-  const nodeArgs =
-    mode === 'user'
-      ? [entry]
-      : [
-          '--max-old-space-size=1536',
-          '--disable-warning=ExperimentalWarning',
-          ...(mode === 'profile'
-            ? ['--cpu-prof', '--cpu-prof-dir', profDir, '--cpu-prof-interval', '250']
-            : ['--import', pathToFileURL(ctx.tracer).href]),
-          entry,
-        ];
+  const nodeArgs = shimRun
+    ? [entry]
+    : [
+        '--max-old-space-size=1536',
+        '--disable-warning=ExperimentalWarning',
+        ...(mode === 'profile'
+          ? ['--cpu-prof', '--cpu-prof-dir', profDir, '--cpu-prof-interval', '250']
+          : ['--import', pathToFileURL(ctx.tracer).href]),
+        entry,
+      ];
   const t0 = performance.now();
-  const child = spawnSync(process.execPath, [...nodeArgs, ...args], {
-    cwd: ctx.sandbox.project,
-    encoding: 'utf8',
-    timeout: 180_000,
-    maxBuffer: 64 * 1024 * 1024,
-    env: {
-      ...ctx.env,
-      CLEO_BENCH_TRACE_OUT: traceOut,
-      CLEO_BENCH_SHIM: pathToFileURL(ctx.shim).href,
+  // T15072: "user" execs the entry itself, so its shebang (or launcher) decides.
+  const direct = mode === 'user' && process.platform !== 'win32';
+  const child = spawnSync(
+    direct ? entry : process.execPath,
+    direct ? args : [...nodeArgs, ...args],
+    {
+      cwd: ctx.sandbox.project,
+      encoding: 'utf8',
+      timeout: 180_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: {
+        ...ctx.env,
+        CLEO_BENCH_TRACE_OUT: traceOut,
+        CLEO_BENCH_SHIM: pathToFileURL(ctx.shim).href,
+      },
     },
-  });
+  );
   const wallMs = performance.now() - t0;
   const ok = child.status === 0;
-  if (mode === 'user') {
+  if (shimRun) {
     const failure = ok
       ? ''
       : (String(child.stdout).slice(0, 300) + String(child.stderr).slice(-300)).trim();
@@ -631,9 +652,303 @@ export function splitPhases(t, wallMs) {
   };
 }
 
+/** Commands the warm daemon prototype serves (WARM_COMMANDS in packages/cleo/src/cli/warm/protocol.ts). */
+const WARM_COMMANDS = ['show', 'current'];
+
+/** Failing warm commands whose envelope, stderr and exit code must match the direct path. */
+const WARM_ERROR_CASES = [
+  ['show', 'T99999'],
+  ['show', 'T99999999'],
+  ['show', '{task}', '--field', '/data/no/such/pointer'],
+  ['show'],
+  ['current', '--output', 'bogus'],
+];
+
+/** Terminal and harness variables that would bind a session ahead of the test terminal's. */
+const TERMINAL_ENV = [
+  'CLEO_AGENT_ID',
+  'CODEX_THREAD_ID',
+  'GEMINI_SESSION_ID',
+  'CURSOR_CONVERSATION_ID',
+  'TMUX_PANE',
+  'TMUX',
+  'ZELLIJ_PANE_ID',
+  'ZELLIJ_SESSION_NAME',
+  'WEZTERM_PANE',
+  'WEZTERM_UNIX_SOCKET',
+  'WT_SESSION',
+  'ITERM_SESSION_ID',
+  'TERM_SESSION_ID',
+  'KITTY_WINDOW_ID',
+  'KITTY_PID',
+  'GNOME_TERMINAL_SCREEN',
+  'KONSOLE_DBUS_SESSION',
+  'KONSOLE_DBUS_SERVICE',
+  'GITHUB_RUN_ID',
+  'GITHUB_RUN_ATTEMPT',
+  'GITHUB_JOB',
+  'CI_JOB_ID',
+  'SSH_TTY',
+  'SSH_CONNECTION',
+];
+
+/**
+ * Flatten a JSON value to JSON-pointer -> scalar.
+ * @param {unknown} value
+ * @param {string} [at]
+ * @param {Map<string, unknown>} [out]
+ * @returns {Map<string, unknown>}
+ */
+export function flattenJson(value, at = '', out = new Map()) {
+  if (value !== null && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) flattenJson(v, at + '/' + k, out);
+    if (Object.keys(value).length === 0) out.set(at, Array.isArray(value) ? '[]' : '{}');
+  } else out.set(at, value);
+  return out;
+}
+
+/**
+ * Pointers whose values differ between two outputs (per-invocation fields
+ * such as requestId and timestamp); null when either is not one JSON value.
+ * @param {string} a
+ * @param {string} b
+ * @returns {string[] | null}
+ */
+export function volatilePointers(a, b) {
+  let fa;
+  let fb;
+  try {
+    fa = flattenJson(JSON.parse(a));
+    fb = flattenJson(JSON.parse(b));
+  } catch {
+    return null;
+  }
+  const keys = new Set([...fa.keys(), ...fb.keys()]);
+  return [...keys].filter((k) => fa.get(k) !== fb.get(k)).sort();
+}
+
+/**
+ * Whether a warm run's stdout equals a direct run's once the volatile
+ * pointers are masked; byte equality when the output is not JSON.
+ * @param {string} direct
+ * @param {string} warm
+ * @param {string[] | null} volatile
+ * @returns {boolean}
+ */
+export function sameEnvelope(direct, warm, volatile) {
+  if (volatile === null) return direct === warm;
+  const mask = (s) => {
+    const parsed = JSON.parse(s);
+    for (const p of volatile) {
+      const parts = p.split('/').slice(1);
+      let node = parsed;
+      for (const part of parts.slice(0, -1)) node = node?.[part];
+      if (node && typeof node === 'object' && parts.at(-1) in node)
+        node[parts.at(-1)] = '<volatile>';
+    }
+    return JSON.stringify(parsed);
+  };
+  try {
+    return mask(direct) === mask(warm);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Spawn one command and capture it.
+ * @param {string[]} argv - executable and arguments
+ * @param {{ cwd: string, env: NodeJS.ProcessEnv }} opts
+ */
+function capture(argv, opts) {
+  const t0 = performance.now();
+  const r = spawnSync(argv[0], argv.slice(1), {
+    cwd: opts.cwd,
+    env: opts.env,
+    encoding: 'utf8',
+    timeout: 180_000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return { wallMs: performance.now() - t0, exit: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+/**
+ * Warm daemon measurements (T15090): direct vs Node client vs native client,
+ * envelope identity, failing commands (envelope, stderr and exit code equal to
+ * the direct path's, and the daemon still serving afterwards), implicit
+ * session binding for two callers in different terminals (no
+ * CLEO_SESSION_ID), a read after another process's write, a clean SIGTERM,
+ * and fallback.
+ * @param {{ cli: string, sandbox: { root: string, home: string, project: string }, env: NodeJS.ProcessEnv, runs: number, task: string, client?: string, commands: { name: string, args: string[] }[] }} o
+ */
+function runWarm(o) {
+  const node = process.execPath;
+  const bin = join(o.cli, 'bin/cleo.js');
+  const opts = { cwd: o.sandbox.project, env: o.env };
+  const warmEnv = { cwd: o.sandbox.project, env: { ...o.env, CLEO_WARM: '1' } };
+  const nativeEnv = {
+    cwd: o.sandbox.project,
+    env: { ...o.env, CLEO_WARM_DIRECT: join(o.cli, 'bin') },
+  };
+  const daemonLog = join(o.sandbox.root, 'warm-daemon.log');
+  const daemon = spawn(
+    node,
+    [
+      '--max-old-space-size=1536',
+      '--disable-warning=ExperimentalWarning',
+      join(o.cli, 'bin/warm-daemon.js'),
+    ],
+    { cwd: o.sandbox.root, env: o.env, stdio: ['ignore', 'ignore', openSync(daemonLog, 'w')] },
+  );
+  const deadline = Date.now() + 60_000;
+  while (!readFileSync(daemonLog, 'utf8').includes('"ready"')) {
+    if (daemon.exitCode !== null || Date.now() > deadline)
+      throw new Error('warm daemon did not start: ' + readFileSync(daemonLog, 'utf8').slice(-600));
+    spawnSync('sleep', ['0.1']);
+  }
+  const results = [];
+  try {
+    for (const cmd of o.commands.filter((c) => WARM_COMMANDS.includes(c.args[0]))) {
+      process.stderr.write('  warm ' + cmd.name + ': cleo ' + cmd.args.join(' ') + '\n');
+      const d1 = capture([node, bin, ...cmd.args], opts);
+      const d2 = capture([node, bin, ...cmd.args], opts);
+      const volatile = volatilePointers(d1.stdout, d2.stdout);
+      capture([node, bin, ...cmd.args], warmEnv); // warm-up: first request loads the command
+      const direct = [];
+      const viaNode = [];
+      const viaNative = [];
+      for (let i = 0; i < o.runs; i++) {
+        direct.push(capture([node, bin, ...cmd.args], opts));
+        viaNode.push(capture([node, bin, ...cmd.args], warmEnv));
+        if (o.client) viaNative.push(capture([o.client, ...cmd.args], nativeEnv));
+      }
+      const same = (r) =>
+        r.exit === d1.exit && r.stderr === d1.stderr && sameEnvelope(d1.stdout, r.stdout, volatile);
+      results.push({
+        name: cmd.name,
+        args: cmd.args,
+        exit: d1.exit,
+        volatile,
+        direct: summarize(direct.map((r) => r.wallMs)),
+        node: summarize(viaNode.map((r) => r.wallMs)),
+        native: o.client ? summarize(viaNative.map((r) => r.wallMs)) : null,
+        identical: [...viaNode, ...viaNative].every(same),
+        mismatch: [...viaNode, ...viaNative].find((r) => !same(r))?.stdout.slice(0, 400),
+      });
+    }
+    // Failing commands: same envelope, stderr and exit code as the direct path,
+    // and the daemon survives each of them.
+    const errors = [];
+    for (const raw of WARM_ERROR_CASES) {
+      const args = raw.map((a) => a.replace('{task}', o.task));
+      const d1 = capture([node, bin, ...args], opts);
+      const volatile = volatilePointers(d1.stdout, capture([node, bin, ...args], opts).stdout);
+      const runs = [capture([node, bin, ...args], warmEnv)];
+      if (o.client) runs.push(capture([o.client, ...args], nativeEnv));
+      errors.push({
+        args,
+        exit: d1.exit,
+        code: /"codeName":"([A-Z_]+)"/.exec(d1.stdout + d1.stderr)?.[1] ?? null,
+        identical: runs.every(
+          (r) =>
+            r.exit === d1.exit &&
+            r.stderr === d1.stderr &&
+            sameEnvelope(d1.stdout, r.stdout, volatile),
+        ),
+        daemonAlive: daemon.exitCode === null,
+      });
+    }
+    // Implicit binding, no CLEO_SESSION_ID: each terminal (its own
+    // TERM_SESSION_ID and agent id, as two agents in two tabs) resolves its own
+    // session, the same one through the daemon as on the direct path. The
+    // agent id keeps the two apart under the one bench process they share.
+    const identity = [];
+    for (const terminal of ['warm-bench-A', 'warm-bench-B']) {
+      const env = { ...o.env };
+      delete env.CLEO_SESSION_ID;
+      for (const key of TERMINAL_ENV) delete env[key];
+      Object.assign(env, { TERM_SESSION_ID: terminal, CLEO_AGENT_ID: terminal });
+      const t = { cwd: o.sandbox.project, env };
+      const started = capture(
+        [
+          node,
+          bin,
+          'session',
+          'start',
+          '--scope',
+          'global',
+          '--name',
+          terminal,
+          '--agent',
+          terminal,
+        ],
+        t,
+      );
+      const session = /"(ses_[0-9a-z_]+)"/.exec(started.stdout)?.[1] ?? null;
+      const bound = (r) => /"sessionId":"(ses_[0-9a-z_]+)"/.exec(r.stdout)?.[1] ?? null;
+      const direct = bound(capture([node, bin, 'current'], t));
+      const viaNode = bound(
+        capture([node, bin, 'current'], { cwd: t.cwd, env: { ...env, CLEO_WARM: '1' } }),
+      );
+      const viaNative = o.client
+        ? bound(
+            capture([o.client, 'current'], {
+              cwd: t.cwd,
+              env: { ...env, CLEO_WARM_DIRECT: join(o.cli, 'bin') },
+            }),
+          )
+        : direct;
+      identity.push({
+        terminal,
+        session,
+        direct,
+        node: viaNode,
+        native: viaNative,
+        ok: session !== null && direct === session && viaNode === session && viaNative === session,
+      });
+    }
+    if (identity.length === 2 && identity[0].session === identity[1].session)
+      identity.forEach((i) => {
+        i.ok = false;
+      });
+    // A write by another process is visible to the next warm read.
+    const show = ['show', o.task, '--field', '/data/task/title'];
+    const before = capture([node, bin, ...show], warmEnv).stdout.trim();
+    const probe = 'warm probe ' + Date.now();
+    const upd = capture([node, bin, 'update', o.task, '--title', probe], opts);
+    const after = capture([node, bin, ...show], warmEnv).stdout.trim();
+    capture([node, bin, 'update', o.task, '--title', before], opts);
+    const freshAfterWrite = { updateExit: upd.exit, before, after, fresh: after === probe };
+    // Fallback: with the daemon gone, both clients still answer, on the direct path.
+    const aliveBeforeSigterm = daemon.exitCode === null;
+    daemon.kill('SIGTERM');
+    spawnSync('sleep', ['1']);
+    // The daemon's own SIGTERM handler ran (an error path that stripped it
+    // would leave the default action: no "closing" line).
+    const sigterm = {
+      aliveBeforeSigterm,
+      handled: readFileSync(daemonLog, 'utf8').includes('closing: SIGTERM'),
+      exit: daemon.exitCode,
+    };
+    const args = ['show', o.task];
+    const ref = capture([node, bin, ...args], opts);
+    const vol = volatilePointers(ref.stdout, capture([node, bin, ...args], opts).stdout);
+    const fb = [capture([node, bin, ...args], warmEnv)];
+    if (o.client) fb.push(capture([o.client, ...args], nativeEnv));
+    const fallback = fb.map((r) => ({
+      exit: r.exit,
+      identical: r.exit === ref.exit && sameEnvelope(ref.stdout, r.stdout, vol),
+      wallMs: Math.round(r.wallMs),
+    }));
+    return { commands: results, errors, identity, freshAfterWrite, sigterm, fallback };
+  } finally {
+    if (daemon.exitCode === null) daemon.kill('SIGTERM');
+  }
+}
+
 /**
  * Benchmark every selected hot command.
- * @param {{ snapshot: string, blobs?: string, cli?: string, runs: number, task: string, doc: string, only?: string[], keep: boolean }} opts
+ * @param {{ snapshot: string, blobs?: string, cli?: string, runs: number, task: string, doc: string, only?: string[], keep: boolean, warm?: boolean, warmClient?: string }} opts
  */
 export function runBenchmark(opts) {
   const cli = resolveCli(opts.cli);
@@ -648,6 +963,7 @@ export function runBenchmark(opts) {
   const floor = [];
   let version;
   let sessionId;
+  let warm = null;
   try {
     writeFileSync(tracer, TRACER_SOURCE);
     writeFileSync(shim, SHIM_SOURCE);
@@ -684,13 +1000,32 @@ export function runBenchmark(opts) {
       spawnSync(process.execPath, ['-e', ''], { env });
       floor.push(performance.now() - t0);
     }
-    for (const cmd of commands) {
+    const resolved = commands.map((c) => ({
+      ...c,
+      args: c.args.map((a) => a.replace('{task}', opts.task).replace('{doc}', opts.doc)),
+    }));
+    if (opts.warm)
+      warm = runWarm({
+        cli,
+        sandbox,
+        env,
+        runs: opts.runs,
+        task: opts.task,
+        client: opts.warmClient,
+        commands: resolved,
+      });
+    for (const cmd of opts.warm ? [] : commands) {
       const args = cmd.args.map((a) => a.replace('{task}', opts.task).replace('{doc}', opts.doc));
       process.stderr.write('  ' + cmd.name + ': cleo ' + args.join(' ') + '\n');
       runOnce('user', args, ctx()); // warm-up: page cache, first-run migrations
       const user = [];
+      const viaNode = [];
       const traced = [];
-      for (let i = 0; i < opts.runs; i++) user.push(runOnce('user', args, ctx()));
+      for (let i = 0; i < opts.runs; i++) {
+        // Alternate the order so drift in machine load hits both paths alike.
+        const pair = i % 2 ? ['node', 'user'] : ['user', 'node'];
+        for (const m of pair) (m === 'user' ? user : viaNode).push(runOnce(m, args, ctx()));
+      }
       for (let i = 0; i < opts.runs; i++) traced.push(runOnce('traced', args, ctx()));
       const hot = runOnce('profile', args, ctx());
       const last = traced[traced.length - 1];
@@ -698,9 +1033,10 @@ export function runBenchmark(opts) {
       results.push({
         name: cmd.name,
         args,
-        exitCodes: [...new Set(user.map((r) => r.exit))],
-        failure: user.find((r) => !r.ok)?.failure || undefined,
+        exitCodes: [...new Set([...user, ...viaNode].map((r) => r.exit))],
+        failure: [...user, ...viaNode].find((r) => !r.ok)?.failure || undefined,
         userWall: summarize(user.map((r) => r.wallMs)),
+        nodeWall: summarize(viaNode.map((r) => r.wallMs)),
         tracedWall: col('wallMs'),
         startup: col('startupMs'),
         open: col('openMs'),
@@ -741,6 +1077,7 @@ export function runBenchmark(opts) {
       'work includes the JS side of the store open pass; see hottestFunctions',
     ],
     commands: results,
+    ...(warm ? { warm } : {}),
   };
 }
 
@@ -748,12 +1085,14 @@ export function runBenchmark(opts) {
 function printTable(report) {
   const f = (s) => s.p50.toFixed(0).padStart(6) + '/' + s.p95.toFixed(0).padEnd(6);
   process.stderr.write(
-    '\ncommand         user p50/p95  startup       open          query         work          modules\n',
+    '\ncommand         user p50/p95  node p50/p95  startup       open          query         work          modules\n',
   );
   for (const c of report.commands) {
     process.stderr.write(
       c.name.padEnd(15) +
         f(c.userWall) +
+        ' ' +
+        f(c.nodeWall) +
         ' ' +
         f(c.startup) +
         ' ' +
@@ -769,6 +1108,63 @@ function printTable(report) {
   }
 }
 
+/** Print the warm comparison (p50/p95 ms) to stderr. */
+function printWarmTable(warm) {
+  const f = (s) =>
+    s ? s.p50.toFixed(0).padStart(6) + '/' + s.p95.toFixed(0).padEnd(6) : '     -/-     ';
+  process.stderr.write('\ncommand         direct        node client   native client identical\n');
+  for (const c of warm.commands)
+    process.stderr.write(
+      c.name.padEnd(15) +
+        f(c.direct) +
+        ' ' +
+        f(c.node) +
+        ' ' +
+        f(c.native) +
+        ' ' +
+        c.identical +
+        '\n',
+    );
+  for (const e of warm.errors)
+    process.stderr.write(
+      'error ' +
+        e.args.join(' ').padEnd(48) +
+        ' exit ' +
+        e.exit +
+        ' ' +
+        (e.code ?? '-') +
+        ' identical ' +
+        e.identical +
+        ' daemon alive ' +
+        e.daemonAlive +
+        '\n',
+    );
+  for (const i of warm.identity)
+    process.stderr.write(
+      'implicit ' +
+        i.terminal +
+        ': session ' +
+        i.session +
+        ' direct ' +
+        i.direct +
+        ' node ' +
+        i.node +
+        ' native ' +
+        i.native +
+        ' ok ' +
+        i.ok +
+        '\n',
+    );
+  process.stderr.write('sigterm: ' + JSON.stringify(warm.sigterm) + '\n');
+  process.stderr.write(
+    'fresh after write: ' +
+      warm.freshAfterWrite.fresh +
+      '; fallback: ' +
+      JSON.stringify(warm.fallback) +
+      '\n',
+  );
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const { values } = parseArgs({
     options: {
@@ -781,6 +1177,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       only: { type: 'string' },
       out: { type: 'string' },
       keep: { type: 'boolean', default: false },
+      warm: { type: 'boolean', default: false },
+      'warm-client': { type: 'string' },
     },
   });
   if (!values.snapshot) {
@@ -798,8 +1196,11 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     doc: values.doc,
     only: values.only?.split(','),
     keep: values.keep,
+    warm: values.warm,
+    warmClient: values['warm-client'] ? resolve(values['warm-client']) : undefined,
   });
   printTable(report);
+  if (report.warm) printWarmTable(report.warm);
   const json = JSON.stringify(report, null, 2) + '\n';
   if (values.out) writeFileSync(values.out, json);
   else process.stdout.write(json);

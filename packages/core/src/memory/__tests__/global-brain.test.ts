@@ -7,6 +7,7 @@
  * @task T13720
  */
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -18,9 +19,11 @@ import {
   getDualScopeNativeDb,
   openDualScopeDb,
 } from '../../store/dual-scope-db.js';
+import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
 import { closeBrainDb } from '../../store/memory-sqlite.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
 import { memoryDecisionStore, memoryFetch, memoryFind, memoryObserve } from '../engine-compat.js';
+import { observeBrain } from '../retrieval/observe.js';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -41,6 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   closeBrainDb();
   _resetDualScopeDbCache();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -61,10 +65,13 @@ describe('main brain (global store) memory (T13720)', () => {
     expect(id).toMatch(/^O-[0-9a-f]{8}$/);
 
     const db = await globalDb();
-    const row = db.prepare('SELECT uid, narrative FROM brain_observations WHERE id = ?').get(id) as
-      | { uid: string | null; narrative: string }
-      | undefined;
-    expect(row?.narrative).toBe('zebra facts live in the main brain');
+    const row = db.prepare('SELECT * FROM brain_observations WHERE id = ?').get(id);
+    expect(row).toMatchObject({
+      narrative: 'zebra facts live in the main brain',
+      source_type: 'manual',
+      source_confidence: 'agent',
+      verified: 0,
+    });
     expect(row?.uid).toBeTruthy();
     const captures = db
       .prepare("SELECT frame, kind FROM _sync_capture WHERE tbl = 'brain_observations'")
@@ -78,6 +85,133 @@ describe('main brain (global store) memory (T13720)', () => {
     expect(projectDb.prepare('SELECT id FROM brain_observations WHERE id = ?').get(id)).toBe(
       undefined,
     );
+  });
+
+  describe.each(['project', 'global'] as const)('manual capture in %s memory (T15116)', (scope) => {
+    it.each([
+      undefined,
+      'capture-agent',
+    ])('keeps a manual lesson unverified with agent %s', async (agent) => {
+      const text =
+        'After a canonical work-index update, a fresh resume with agent and session selectors removed omitted shared project roots and returned a limited worker window. Preserve project-level continuation independent of recent worker sessions and expose coverage and cursors. Do not infer useful memory application from retrieval or completion counters.';
+      const title =
+        'Prove project recovery after worker sessions; storing a handoff is insufficient';
+      const gate = vi.spyOn(await import('../extraction-gate.js'), 'verifyCandidate');
+      const observed = await memoryObserve(
+        { text, title, type: 'lesson', sourceType: 'manual', agent, scope },
+        project,
+      );
+      expect(observed.success).toBe(true);
+      const { id } = observed.data as { id: string };
+      const db =
+        scope === 'global'
+          ? await globalDb()
+          : getDualScopeNativeDb(await openDualScopeDb('project', project));
+      expect(db.prepare('SELECT * FROM brain_observations WHERE id = ?').get(id)).toMatchObject({
+        type: 'lesson',
+        title,
+        narrative: text,
+        source_type: 'manual',
+        agent: agent ?? null,
+        source_confidence: 'agent',
+        verified: 0,
+      });
+      expect(await memoryFetch({ ids: [id] }, project)).toMatchObject({
+        success: true,
+        data: {
+          notFound: [],
+          results: [
+            {
+              id,
+              ...(scope === 'global' ? { scope } : {}),
+              data: {
+                type: 'lesson',
+                title,
+                narrative: text,
+                sourceType: 'manual',
+                agent: agent ?? null,
+                sourceConfidence: 'agent',
+                verified: false,
+              },
+            },
+          ],
+        },
+      });
+      if (scope === 'project') {
+        expect(gate).toHaveBeenCalledWith(
+          project,
+          expect.objectContaining({ source: 'manual', sourceConfidence: 'agent', trusted: false }),
+        );
+      }
+    });
+
+    it('preserves a historical owner-verified manual observation', async () => {
+      const narrative = 'The owner explicitly verified this historical observation before capture.';
+      const historical = {
+        id: 'O-historical-manual',
+        type: 'lesson' as const,
+        title: 'Previously verified owner memory',
+        narrative,
+        contentHash: createHash('sha256')
+          .update(narrative.toLowerCase())
+          .digest('hex')
+          .slice(0, 16),
+        sourceType: 'manual' as const,
+        agent: null,
+        sourceConfidence: 'owner' as const,
+        verified: true,
+        qualityScore: 0.8,
+        createdAt: '2026-01-01 00:00:00',
+      };
+      if (scope === 'global') await addGlobalObservation(historical);
+      else await (await getBrainAccessor(project)).addObservation(historical);
+      const db =
+        scope === 'global'
+          ? await globalDb()
+          : getDualScopeNativeDb(await openDualScopeDb('project', project));
+      const before = db.prepare('SELECT * FROM brain_observations WHERE id = ?').get(historical.id);
+      expect(before).toMatchObject({ source_confidence: 'owner', verified: 1 });
+
+      const observed = await memoryObserve(
+        { text: 'A later manual observation is a separate capture.', sourceType: 'manual', scope },
+        project,
+      );
+      expect(observed.success).toBe(true);
+      expect(
+        db.prepare('SELECT * FROM brain_observations WHERE id = ?').get(historical.id),
+      ).toEqual(before);
+      expect(await memoryFetch({ ids: [historical.id] }, project)).toMatchObject({
+        success: true,
+        data: {
+          results: [{ id: historical.id, data: { sourceConfidence: 'owner', verified: true } }],
+        },
+      });
+    });
+  });
+
+  it.each([
+    { sourceType: 'manual', sourceConfidence: 'owner', expectedConfidence: 'owner' },
+    {
+      sourceType: 'session-debrief',
+      sourceConfidence: undefined,
+      expectedConfidence: 'task-outcome',
+    },
+  ] as const)('preserves supported $expectedConfidence verification', async (control) => {
+    const observed = await observeBrain(project, {
+      text: 'Positive control for supported observation confidence and verification.',
+      title: 'Explicit confidence control',
+      sourceType: control.sourceType,
+      sourceConfidence: control.sourceConfidence,
+      agent: 'confidence-control-agent',
+    });
+    await expect(
+      (await getBrainAccessor(project)).getObservation(observed.id),
+    ).resolves.toMatchObject({
+      sourceType: control.sourceType,
+      agent: 'confidence-control-agent',
+      sourceConfidence: control.expectedConfidence,
+      verified: true,
+    });
   });
 
   it('a lesson defaults to the main brain and is stored once (T13949)', async () => {
@@ -141,8 +275,9 @@ describe('main brain (global store) memory (T13720)', () => {
     // Same row shape as project fetch: camelCase keys, boolean verified.
     expect(data.results[0]?.data).toMatchObject({
       sourceType: 'manual',
+      sourceConfidence: 'agent',
       createdAt: expect.any(String),
-      verified: true,
+      verified: false,
     });
     expect(data.results[0]?.data).not.toHaveProperty('source_type');
   });

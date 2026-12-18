@@ -1,7 +1,13 @@
 import { OPERATIONS } from '@cleocode/contracts';
+import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
 import { reconcileSaga } from '@cleocode/core/sagas';
+import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { parseGateJson, reqAdd, reqList, reqMigrate } from '@cleocode/core/tasks/req';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@cleocode/core/memory/quality-feedback', () => ({
+  trackTaskMemoryOutcome: vi.fn().mockResolvedValue(undefined),
+}));
 
 // Mock @cleocode/core/internal — createAttachmentStore added by T9966
 vi.mock('@cleocode/core/internal', () => ({
@@ -873,6 +879,8 @@ describe('TasksHandler', () => {
       const result = await handler.mutate('complete', { taskId: 'T001', notes: 'Done' });
 
       expect(result.success).toBe(true);
+      await awaitBackgroundOps();
+      expect(trackTaskMemoryOutcome).toHaveBeenCalledWith('/mock/project', 'T001', 'success');
       // T832/ADR-051: completeTaskStrict no longer accepts the force parameter.
       // T1632: notes/overrideReason/acknowledgeRisk passed as options object.
       // T10509: waiveAc/waiveReason (AC-coverage gate waiver).
@@ -917,6 +925,8 @@ describe('TasksHandler', () => {
 
       expect(result.success).toBe(false);
       expect(result.error?.code).toBe('E_EVIDENCE_STALE');
+      await awaitBackgroundOps();
+      expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
       // T832/ADR-051: force parameter removed from completeTaskStrict signature.
       // T1632: notes/overrideReason/acknowledgeRisk now passed as options object.
       expect(completeTaskStrict).toHaveBeenCalledWith('/mock/project', 'T001', {

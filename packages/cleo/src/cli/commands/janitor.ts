@@ -66,7 +66,8 @@ const runCommand = defineCommand({
         result.worktreesQuarantined +
         result.tmpRemoved +
         result.attachmentsRepaired +
-        result.configsRepaired;
+        result.configsRepaired +
+        result.serversReaped;
 
       const humanMsg =
         `janitor${dryLabel} — ` +
@@ -83,6 +84,7 @@ const runCommand = defineCommand({
             result.attachmentsRepaired > 0 &&
               `${result.attachmentsRepaired} attachment(s) repaired`,
             result.configsRepaired > 0 && `${result.configsRepaired} config(s) repaired`,
+            result.serversReaped > 0 && `${result.serversReaped} supervised server(s) stopped`,
             result.errors > 0 && `${result.errors} error(s)`,
           ]
             .filter(Boolean)

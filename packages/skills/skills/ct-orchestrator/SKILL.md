@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.36.0
+  version: 4.38.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-17
+  lastReviewed: 2026-12-18
   stability: stable
 ---
 
@@ -410,8 +410,13 @@ worker with every other `config.toml` server turned off: `mbx` by default, plus 
 task names with an `mcp:<server>` label (`cleo update <taskId> --labels mcp:playwright`).
 `data.workerMcp` lists what loaded and which requested servers were missing; with no valid
 user-level `mbx` the profile is not applied (`applied: false` plus a warning) so a worker never
-starts without its mailbox. Orca
-`worker-start` launches are not covered.
+starts without its mailbox. An Orca `worker-start` launch carries no harness flags, so the
+same profile is written into the task worktree first (T15081): Claude Code gets
+`allowedMcpServers` (server names only) in a self-ignored `.claude/settings.local.json`, Codex
+gets `enabled = false` tables in a self-ignoring `.codex/config.toml`; a file CLEO did not write
+is never touched (the profile is then not applied). The mailbox is found by its `agentmbx`
+command and never turned off; OpenCode and Grok workers report `applied: false` (T15099), and
+worktree disposal treats the files as regenerable only when they hold CLEO's exact bytes. The Orca spawn result carries the same `data.workerMcp`.
 
 **Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
@@ -676,7 +681,10 @@ through `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75:
 not admitted yet, wait and retry). Never wrap `cleo run` or `cleo verify` in
 another queue or wrapper, never put one inside them (the lock systems
 deadlock), and never raise heap or worker counts (`NODE_OPTIONS`,
-`--maxWorkers`).
+`--maxWorkers`). Long-lived processes (dev servers, watchers, browsers) start
+only with `cleo run --class server -- <cmd>` (T15059): supervised, with a heap
+cap, idle and maximum lifetime and a memory ceiling, and stopped when the
+worker's task or session ends.
 
 A spawn prompt names the spawned project's own commands, read from its
 `.cleo/project-context.json` (`build.command`, `testing.command`), never

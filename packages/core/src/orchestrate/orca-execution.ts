@@ -485,7 +485,27 @@ export async function ingestOrcaWorkerReport(
     },
     cwd,
   );
+  // T15059: the dispatch reported worker_done, so the servers its worker started
+  // under supervision stop now; an idle harness would otherwise keep them alive.
+  await stopDispatchServers(cwd, record.taskId);
   return relayOrcaWorkerReport(recordId, cwd, mailboxClient);
+}
+
+/**
+ * Stop the supervised servers of a dispatch that reported worker_done (T15059).
+ * Best-effort: a failure never blocks report ingestion.
+ *
+ * @param cwd - Owning project root.
+ * @param taskId - The dispatch's task.
+ * @returns Ids of the jobs stopped.
+ */
+export async function stopDispatchServers(cwd: string, taskId: string): Promise<string[]> {
+  try {
+    const { stopSupervisedServers } = await import('../resources/supervised-server.js');
+    return await stopSupervisedServers(cwd, taskId);
+  } catch {
+    return [];
+  }
 }
 
 /** Test seams for {@link relayOrcaWorkerReport}'s retry of a timed-out send. */

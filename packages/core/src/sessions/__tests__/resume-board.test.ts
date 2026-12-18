@@ -49,6 +49,7 @@ import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
 import {
+  computeFittedResumeBoard,
   computeResumeBoard,
   computeResumeSummary,
   fitResumeBoard,
@@ -56,6 +57,7 @@ import {
   RESUME_TOKEN_CEILING,
   readMergeQueue,
 } from '../resume-board.js';
+import { resizeResumeGitPage } from '../resume-git.js';
 
 /** Open filler tasks past the briefing cap. */
 const FILLER = OPEN_SCOPE_TASK_CAP + 100;
@@ -197,6 +199,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
@@ -258,6 +261,17 @@ it('pages Git refs and five anomalies within the cold resume budget (T14994)', a
     unassessed: 0,
     truncated: true,
   });
+  for (const limit of [1, 3, 10]) {
+    const smaller = await computeResumeBoard(root, {
+      limit,
+      mbx: false,
+      readMergeQueue: async () => ({
+        available: true,
+        prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
+      }),
+    });
+    expect(resizeResumeGitPage(board.git, limit)).toEqual(smaller.git);
+  }
   const next = await computeResumeBoard(root, {
     gitCursor: board.git?.coverage.nextCursor ?? '',
     prs: false,
@@ -461,6 +475,106 @@ it('fits a default board on a store as large as cleocode, capping sections with 
   expect(board.projectHandoff.workstreams).toHaveLength(RESUME_SECTION_LIMIT);
 });
 
+it('fits one snapshot without repeating MBX, Git, PR or decision reads (T15001)', async () => {
+  const accessor = await getTaskAccessor(root);
+  const ids = Array.from({ length: 32 }, (_, i) => `T${50000 + i}`);
+  for (const [i, id] of ids.entries()) {
+    await accessor.upsertSingleTask(
+      task(id, { status: 'blocked', position: -100 + i, title: `${id} ${'x'.repeat(6000)}` }),
+    );
+  }
+  const git = await import('../resume-git.js');
+  const intent = await import('../resume-intent.js');
+  const gitRead = vi.spyOn(git, 'readResumeGit');
+  const decisionRead = vi.spyOn(intent, 'readTaskDecisions');
+  const mbxRead = vi.fn(async (id: string) => ({
+    source: 'mbx' as const,
+    at: AT,
+    text: `Continue ${id}`,
+    ref: `mbx:${id}`,
+  }));
+  const prRead = vi.fn(async () => queue);
+  const options = {
+    state: 'blocked' as const,
+    limit: 32,
+    readMbxIntent: mbxRead,
+    readMergeQueue: prRead,
+  };
+  const legacyStart = performance.now();
+  let legacyLimit = options.limit;
+  let legacy = await fitResumeBoard(await computeResumeBoard(root, options), 8000);
+  while (!legacy.withinBudget && legacyLimit > 1) {
+    legacyLimit = Math.max(1, Math.floor(legacyLimit / 2));
+    legacy = await fitResumeBoard(
+      await computeResumeBoard(root, { ...options, limit: legacyLimit }),
+      8000,
+    );
+  }
+  const before = {
+    ms: performance.now() - legacyStart,
+    gitReads: gitRead.mock.calls.length,
+    decisionReads: decisionRead.mock.calls.length,
+    prReads: prRead.mock.calls.length,
+    mbxReads: mbxRead.mock.calls.length,
+  };
+  expect(before.gitReads).toBeGreaterThan(1);
+  gitRead.mockClear();
+  decisionRead.mockClear();
+  prRead.mockClear();
+  mbxRead.mockClear();
+  const snapshotStart = performance.now();
+  const fit = await computeFittedResumeBoard(root, options, 8000);
+  const after = {
+    ms: performance.now() - snapshotStart,
+    gitReads: gitRead.mock.calls.length,
+    decisionReads: decisionRead.mock.calls.length,
+    prReads: prRead.mock.calls.length,
+    mbxReads: mbxRead.mock.calls.length,
+  };
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.tasks).toEqual(legacy.board.tasks);
+  const page = fit.board.tasks;
+  expect(page).toBeDefined();
+  if (!page) throw new Error('task truth field was withheld');
+  expect(page.coverage.limit).toBeLessThan(16);
+  expect(page.coverage.returned).toBe(page.items.length);
+  expect(page.coverage.total).toBe(34);
+  expect(page.coverage.truncated).toBe(true);
+  expect(page.coverage.nextCursor).not.toBeNull();
+  expect(gitRead).toHaveBeenCalledTimes(1);
+  expect(decisionRead).toHaveBeenCalledTimes(1);
+  expect(prRead).toHaveBeenCalledTimes(1);
+  expect(mbxRead.mock.calls.length).toBeGreaterThan(1);
+  expect(new Set(mbxRead.mock.calls.map(([id]) => id)).size).toBe(mbxRead.mock.calls.length);
+  expect(page.items[0]?.intent?.latest?.text).toBe(`Continue ${ids[0]}`);
+  await mkdir(join(process.cwd(), 'temp'), { recursive: true });
+  await writeFile(
+    join(process.cwd(), 'temp', 'T15001-snapshot-benchmark.json'),
+    JSON.stringify({
+      fixture: '32 oversized blocked tasks, isolated SQLite/Git, stubbed MBX and PR reads',
+      requestedLimit: options.limit,
+      servedLimit: page.coverage.limit,
+      tokenBudget: 8000,
+      estimatedTokens: fit.estimatedTokens,
+      taskPageUnchanged: true,
+      before,
+      after,
+      limitation: 'One synthetic comparison; not an Axiom latency or 100x result',
+    }),
+  );
+
+  const next = await computeResumeBoard(root, {
+    state: 'blocked',
+    limit: 500,
+    cursor: page.coverage.nextCursor ?? undefined,
+    prs: false,
+    mbx: false,
+  });
+  const traversed = [...page.items, ...next.tasks.items].map((row) => row.id);
+  expect(traversed).toEqual([...ids, 'T9000', 'T9004']);
+  expect(new Set(traversed).size).toBe(page.coverage.total);
+});
+
 it('reports a Git read that failed completely as unassessed (T14994)', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const spy = vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
@@ -476,6 +590,10 @@ it('reports a Git read that failed completely as unassessed (T14994)', async () 
     expect(board.git.coverage).toMatchObject({ total: 0, assessed: 0, unassessed: 1 });
     expect(board.git.coverage.reasons).toHaveLength(1);
     expect(board.git.coverage.reasons[0]).toMatch(/^worktrees: |^ref inventory unavailable$/);
+    expect(resizeResumeGitPage(board.git, 1)).toEqual({
+      ...board.git,
+      coverage: { ...board.git.coverage, limit: 1 },
+    });
   } finally {
     spy.mockRestore();
   }

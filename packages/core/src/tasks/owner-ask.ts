@@ -117,8 +117,8 @@ export interface AnswerOwnerResult {
   readonly decisionId: string;
   /** The question it answers. */
   readonly questionId: string;
-  /** The resumed task, now `pending`. */
-  readonly taskId: string;
+  /** The resumed task, now `pending`; `null` for a question that parked no task. */
+  readonly taskId: string | null;
   /** The chosen option's label. */
   readonly option: string;
   /** Who the answer is attributed to and how it arrived. */
@@ -130,6 +130,9 @@ export interface AnswerOwnerResult {
 
 /** Process env shape read for the caller's session and harness. */
 type Env = Readonly<Record<string, string | undefined>>;
+
+/** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
+const UNPARKED_MARK = 'Parks no task.';
 
 /** Prefix of the asking-session line in a question's rationale. */
 const ASKED_BY = 'Asked by session ';
@@ -189,6 +192,100 @@ export async function callerAskTool(env: Env = process.env): Promise<string | nu
 }
 
 /**
+ * Store an owner question as a proposed D-record (the `hitl.request` shape).
+ *
+ * @param projectRoot - Project root.
+ * @param subject - What the question is about, shown in its text (a task id, or e.g. `gc`).
+ * @param taskId - The task the question parks, or `null` when it parks none.
+ * @param request - The validated question.
+ * @param env - Process env (session binding, agent id).
+ * @returns The stored row.
+ */
+async function storeOwnerQuestion(
+  projectRoot: string,
+  subject: string,
+  taskId: string | null,
+  request: OwnerQuestionRequest,
+  env: Env,
+): Promise<BrainDecisionRow> {
+  const { resolveBoundSessionId } = await import('../store/session-store.js');
+  const session = await resolveBoundSessionId(projectRoot, env);
+  const agent = env['CLEO_AGENT_ID'] ?? null;
+  const askedAt = new Date().toISOString();
+  const question = request.question.trim();
+  const { storeDecision } = await import('../memory/decisions.js');
+  const stored = await storeDecision(projectRoot, {
+    type: 'process',
+    // The timestamp keeps a re-asked question a new row, not an update of the old one.
+    decision: `Owner question on ${subject} (${askedAt}): ${question}`,
+    rationale: [
+      `Recommended: ${request.recommended.trim()}.`,
+      `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+      ...(taskId === null ? [UNPARKED_MARK] : []),
+    ].join(' '),
+    confidence: 'medium',
+    outcome: 'pending',
+    alternatives: request.options.map(
+      (o) => `${o.label.trim()}${OPTION_SEPARATOR}${o.description.trim()}`,
+    ),
+    ...(taskId !== null ? { contextTaskId: taskId } : {}),
+    contextPhase: OWNER_QUESTION_PHASE,
+    confirmationState: 'proposed',
+    decidedBy: 'agent',
+  });
+  return stored;
+}
+
+/**
+ * Put a question to the owner that parks no task (T15069): machine
+ * maintenance such as scheduled GC asks here. It is listed by `cleo briefing`
+ * with the task-parking questions and answered the same way
+ * (`cleo ask answer <decisionId> --option <label>`); the caller reads the
+ * answer back with {@link ownerAnswerOption}.
+ *
+ * @param projectRoot - Project root whose decision store holds the question.
+ * @param subject - One word naming what asks (shown in the question text).
+ * @param request - The question, its options and the recommended one.
+ * @param env - Process env (session binding, agent id).
+ * @returns The question's D-record id.
+ */
+export async function askOwnerUnparked(
+  projectRoot: string,
+  subject: string,
+  request: OwnerQuestionRequest,
+  env: Env = process.env,
+): Promise<{ readonly decisionId: string }> {
+  validateRequest(request);
+  const stored = await storeOwnerQuestion(projectRoot, subject, null, request, env);
+  return { decisionId: stored.id };
+}
+
+/**
+ * The option label the owner chose for a question, or `null` while it is
+ * still open (or the id is not an answered owner question).
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @returns The chosen label, or `null`.
+ */
+export async function ownerAnswerOption(
+  projectRoot: string,
+  decisionId: string,
+): Promise<string | null> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE || !asked.supersededBy) {
+    return null;
+  }
+  const answer = await brain.getDecision(asked.supersededBy);
+  if (answer === null || answer.contextPhase !== OWNER_ANSWER_PHASE) return null;
+  const label = parseOptions(asked).find((o) =>
+    answer.decision.toLowerCase().endsWith(`: ${o.label.toLowerCase()}`),
+  );
+  return label?.label ?? null;
+}
+
+/**
  * Park a task on an owner question (`cleo ask`).
  *
  * @param projectRoot - Project root.
@@ -213,30 +310,7 @@ export async function askOwner(
       `Task ${taskId} ${task === null ? 'not found' : `is ${task.status}`}; only open work can wait on the owner`,
     );
   }
-  const { resolveBoundSessionId } = await import('../store/session-store.js');
-  const session = await resolveBoundSessionId(projectRoot, env);
-  const agent = env['CLEO_AGENT_ID'] ?? null;
-  const askedAt = new Date().toISOString();
-  const question = request.question.trim();
-  const { storeDecision } = await import('../memory/decisions.js');
-  const stored = await storeDecision(projectRoot, {
-    type: 'process',
-    // The timestamp keeps a re-asked question a new row, not an update of the old one.
-    decision: `Owner question on ${taskId} (${askedAt}): ${question}`,
-    rationale: [
-      `Recommended: ${request.recommended.trim()}.`,
-      `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
-    ].join(' '),
-    confidence: 'medium',
-    outcome: 'pending',
-    alternatives: request.options.map(
-      (o) => `${o.label.trim()}${OPTION_SEPARATOR}${o.description.trim()}`,
-    ),
-    contextTaskId: taskId,
-    contextPhase: OWNER_QUESTION_PHASE,
-    confirmationState: 'proposed',
-    decidedBy: 'agent',
-  });
+  const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
   const { updateTask } = await import('./update.js');
   await updateTask(
     {
@@ -296,8 +370,10 @@ export async function answerOwner(
       },
     );
   }
-  const taskId = asked.contextTaskId;
-  if (!taskId) {
+  // Only a question asked with askOwnerUnparked (machine maintenance, T15069)
+  // parks no task; a task question that lost its task id is still refused.
+  const taskId = asked.contextTaskId ?? null;
+  if (taskId === null && !asked.rationale.includes(UNPARKED_MARK)) {
     // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `${input.decisionId} names no task to resume`);
   }
@@ -316,12 +392,13 @@ export async function answerOwner(
   );
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
-  if (task === null) {
+  const task =
+    taskId === null ? null : await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+  if (taskId !== null && task === null) {
     // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} of ${input.decisionId} not found`);
   }
-  if (!(task.labels ?? []).some((l) => l.toLowerCase() === OWNER_DECISION_LABEL)) {
+  if (task !== null && !(task.labels ?? []).some((l) => l.toLowerCase() === OWNER_DECISION_LABEL)) {
     // @sync-invariant none:input-shape a park whose label was removed by hand is refused before anything is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
@@ -341,13 +418,13 @@ export async function answerOwner(
   const { storeDecision } = await import('../memory/decisions.js');
   const stored = await storeDecision(projectRoot, {
     type: asked.type,
-    decision: `Owner answer to ${asked.id} on ${taskId}: ${chosen.label}`,
+    decision: `Owner answer to ${asked.id} on ${taskId ?? 'no task'}: ${chosen.label}`,
     rationale: [`${chosen.label}: ${chosen.description}.`, input.note?.trim(), relay]
       .filter((part) => part)
       .join(' '),
     confidence: 'high',
     outcome: 'success',
-    contextTaskId: taskId,
+    ...(taskId !== null ? { contextTaskId: taskId } : {}),
     contextPhase: OWNER_ANSWER_PHASE,
     supersedes: asked.id,
     confirmationState: 'accepted',
@@ -359,16 +436,18 @@ export async function answerOwner(
     confirmationState: 'superseded',
     supersededBy: stored.id,
   });
-  const { updateTask } = await import('./update.js');
-  await updateTask(
-    {
-      taskId,
-      status: 'pending',
-      removeLabels: [OWNER_DECISION_LABEL],
-      clearBlockedBy: true,
-    },
-    projectRoot,
-  );
+  if (taskId !== null) {
+    const { updateTask } = await import('./update.js');
+    await updateTask(
+      {
+        taskId,
+        status: 'pending',
+        removeLabels: [OWNER_DECISION_LABEL],
+        clearBlockedBy: true,
+      },
+      projectRoot,
+    );
+  }
   return {
     decisionId: stored.id,
     questionId: asked.id,

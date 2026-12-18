@@ -1165,6 +1165,14 @@ function buildEvidenceGateBlock(taskId: string): string {
 export const GOVERNED_HEAVY_WORK_LINE =
   'Heavy work (tests, typechecks, builds): one command at a time through `cleo run --wait --class <test|build|full-build> -- <command>` (the heavy-command hook rewrites it for you where installed; exit 75 means it was not admitted before the wait ran out: wait and retry). Never wrap `cleo run` or `cleo verify` in another queue or wrapper script, never put one inside them (the two lock systems deadlock), and never raise heap or worker counts (`NODE_OPTIONS=--max-old-space-size=…`, `--maxWorkers`): CLEO sizes them.';
 
+/**
+ * The one governed path for long-lived processes (T15059): a dev server,
+ * watcher or browser a worker starts runs supervised, never bare, since an
+ * unsupervised next-server once grew to about 62 GB and stalled every worker.
+ */
+export const SUPERVISED_SERVER_LINE =
+  'Long-lived processes (dev servers, watchers, browsers): start them only with `cleo run --class server -- <command>`, never directly, in the background, or with nohup. It runs supervised with a heap cap, an idle and a maximum lifetime and a memory ceiling, is listed by `cleo session job list`, and stops when your task or session ends.';
+
 /** The commands a project declares in `.cleo/project-context.json` (T14303). */
 export interface ProjectCommands {
   /** `testing.command`: the full test command. */
@@ -1243,6 +1251,8 @@ function buildQualityGateBlock(
     '```',
     '',
     GOVERNED_HEAVY_WORK_LINE,
+    '',
+    SUPERVISED_SERVER_LINE,
     '',
     ...(ciOnly
       ? [

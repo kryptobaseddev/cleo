@@ -131,6 +131,38 @@ describe('netTransaction: §2.4 table', () => {
     expect(strip(r.ops)).toEqual([{ t: T, u: 'u1', o: 'U', a: { title: 'x' } }]);
   });
 
+  it('a foreign REPLACE carries each merge group it touches whole: an insert image omits NULL members (T15089)', () => {
+    const columns = [
+      'id',
+      'title',
+      'status',
+      'completed_at',
+      'cancelled_at',
+      'cancellation_reason',
+    ];
+    const r = netTransaction(
+      [d('I', { a: { title: 'x', status: 'pending' } })],
+      facts([], ['u1']),
+      {
+        columns: () => columns,
+      },
+    );
+    expect(strip(r.ops)).toEqual([
+      {
+        t: T,
+        u: 'u1',
+        o: 'U',
+        a: {
+          title: 'x',
+          status: 'pending',
+          completed_at: null,
+          cancelled_at: null,
+          cancellation_reason: null,
+        },
+      },
+    ]);
+  });
+
   it('separate rows stay separate and keep capture order', () => {
     const r = netTransaction(
       [
