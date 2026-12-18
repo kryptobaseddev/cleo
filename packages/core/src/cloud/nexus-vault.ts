@@ -271,6 +271,11 @@ export const VAULT_GLOBAL_EXCLUSIONS = {
     'decide/spend.json':
       "this machine's decision spend ledger (in-flight reservations); never in a vault snapshot",
     'decide/budget.json': "this machine's decision request token bucket; never in a vault snapshot",
+    // A pre-consolidation copy of a legacy store (`cleo-pre-cleo.db.bak`): its
+    // old schema holds credentials the redaction list does not name, and the
+    // live store already carries its data (T15088).
+    '*.db.bak':
+      'legacy store backup left by a migration (machine-local); never in a vault snapshot',
   },
 } as const;
 
