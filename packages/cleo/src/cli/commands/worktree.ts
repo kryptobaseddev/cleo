@@ -112,7 +112,10 @@ const listCommand = defineCommand({
   async run({ args }) {
     if (args['bindings'] === true) {
       const { emitWorktreeBindings } = await import('../lib/worktree-bindings.js');
-      await emitWorktreeBindings();
+      await emitWorktreeBindings([
+        ...(args['status'] !== undefined ? ['--status'] : []),
+        ...(args['days'] !== undefined ? ['--days'] : []),
+      ]);
       return;
     }
     const statusFilter =

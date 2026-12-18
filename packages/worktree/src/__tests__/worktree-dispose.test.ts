@@ -1064,7 +1064,7 @@ describe("a listing's concurrent proof reads (T15084)", () => {
 
   it('a real disposal ignores reads made ahead and reads git itself', async () => {
     const [, dirty] = fixtures();
-    const stale = { status: '', pnpmStore: true, unpreservedCommits: null };
+    const stale = { status: '', pnpmStore: true, unpreservedCommits: null, commitProof: {} };
     const r = disposeWorktree({
       worktreePath: dirty as string,
       taskId: null,
@@ -1074,5 +1074,31 @@ describe("a listing's concurrent proof reads (T15084)", () => {
     expect(r.removed).toBe(false);
     expect(r.keptReason).toContain('uncommitted or untracked changes');
     expect(existsSync(dirty as string)).toBe(true);
+  });
+
+  it("a proof whose commit options differ from the reads' reads the commits itself", async () => {
+    const [, , unpushed] = fixtures();
+    const path = unpushed as string;
+    const read = (await readWorktreeProofReads([path])).get(path);
+    if (read === undefined) throw new Error('no read');
+    expect(read.unpreservedCommits).not.toBeNull();
+    expect(read.commitProof).toEqual({});
+    // Reads that wrongly say the commits are preserved: used only when the options match.
+    const forged = { ...read, unpreservedCommits: null };
+    const prove = (opts: { defaultBranch?: string; requirePushed?: boolean }) =>
+      disposeWorktree({
+        worktreePath: path,
+        taskId: null,
+        reason: 'test',
+        exemptRegenerable: true,
+        dryRun: true,
+        proofReads: forged,
+        ...opts,
+      });
+    expect(prove({}).keptReason).toBeUndefined();
+    expect(prove({ requirePushed: true }).keptReason).toContain('not proven preserved');
+    expect(prove({ defaultBranch: 'main' }).keptReason).toContain('not proven preserved');
+    const withOpts = (await readWorktreeProofReads([path], { requirePushed: true })).get(path);
+    expect(withOpts?.commitProof).toEqual({ requirePushed: true });
   });
 });

@@ -590,6 +590,10 @@ export async function readWorktreeProofReads(
     Math.min(opts.concurrency ?? MAX_PROOF_READ_CONCURRENCY, availableParallelism(), queue.length),
   );
   const commitOpts = opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {};
+  const commitProofOpts = {
+    ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+    ...commitOpts,
+  };
   const worker = async (): Promise<void> => {
     for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
       const [status, pnpmStore, commits] = await Promise.all([
@@ -597,7 +601,12 @@ export async function readWorktreeProofReads(
         readPnpmStoreProvisioning(path),
         runGitStepsAsync(path, commitProof(opts.defaultBranch, commitOpts)),
       ]);
-      out.set(path, { status, pnpmStore, unpreservedCommits: commits });
+      out.set(path, {
+        status,
+        pnpmStore,
+        unpreservedCommits: commits,
+        commitProof: commitProofOpts,
+      });
     }
   };
   await Promise.all(Array.from({ length: queue.length === 0 ? 0 : limit }, worker));
@@ -873,7 +882,9 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
       ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
       ...(reads ? { status: reads.status, pnpmStore: reads.pnpmStore } : {}),
     }) ??
-    (reads
+    (reads &&
+    reads.commitProof.defaultBranch === opts.defaultBranch &&
+    reads.commitProof.requirePushed === opts.requirePushed
       ? reads.unpreservedCommits
       : unpreservedCommits(worktreePath, opts.defaultBranch, {
           ...(opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {}),

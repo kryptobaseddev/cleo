@@ -317,8 +317,8 @@ async function startCli(): Promise<void> {
     argv.includes('--bindings') &&
     !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
   ) {
-    const { emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
-    await emitWorktreeBindings();
+    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
+    await emitWorktreeBindings(bindingsConflicts(argv));
     return;
   }
 

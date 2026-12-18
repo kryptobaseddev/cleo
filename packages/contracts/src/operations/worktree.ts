@@ -767,6 +767,11 @@ export interface WorktreeProofReads {
   pnpmStore: boolean;
   /** The commit proof's answer: why the commits are not preserved, or `null` when they are. */
   unpreservedCommits: string | null;
+  /**
+   * The commit-proof options these reads were made with. A disposal whose own
+   * `defaultBranch` or `requirePushed` differs reads the commits itself.
+   */
+  commitProof: { defaultBranch?: string; requirePushed?: boolean };
 }
 
 /**

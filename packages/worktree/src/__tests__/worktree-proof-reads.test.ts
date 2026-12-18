@@ -56,6 +56,7 @@ describe('readWorktreeProofReads concurrency (T15084)', () => {
         status: null,
         pnpmStore: false,
         unpreservedCommits: 'git cannot read the checkout',
+        commitProof: {},
       });
     }
   });
