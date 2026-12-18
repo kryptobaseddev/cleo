@@ -38,7 +38,6 @@ import {
   readFieldFrontiers,
   readFieldLeaves,
 } from './field-leave.js';
-import { FK_ORPHANS_ACTOR } from './fk-orphans.js';
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
@@ -332,6 +331,13 @@ export interface UnsequencedTxn extends LocalTxn {
   readonly actorOp: string | null;
   readonly ops: readonly LedgerOp[];
 }
+
+/**
+ * The actor of an `fk_orphans` repair frame (T15089). Before T15089 the frame
+ * was a `repair` frame, sealed `via: 'repair'` like the journal-only repair
+ * diff; the actor tells those real writes apart from it.
+ */
+export const FK_ORPHANS_ACTOR = 'fk_orphans';
 
 /**
  * Whether a transaction's `via` names a journal-only writer (T15089): the

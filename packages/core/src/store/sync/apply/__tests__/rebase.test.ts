@@ -36,7 +36,6 @@ import {
 import {
   FK_ORPHAN_SENTINEL_ID,
   FK_ORPHAN_SENTINEL_UID,
-  FK_ORPHANS_ACTOR,
   repairFkOrphans,
 } from '../../fk-orphans.js';
 import { setSyncFlag } from '../../flags.js';
@@ -46,6 +45,7 @@ import { planRepair, repairSuspectTables } from '../../repair.js';
 import { sealPending } from '../../sealer.js';
 import { buildSegment } from '../../segments.js';
 import {
+  FK_ORPHANS_ACTOR,
   FOREIGN_TOUCH_COUNT_KEY,
   FOREIGN_TOUCH_INCOMPLETE_KEY,
   FOREIGN_TOUCH_MAX,

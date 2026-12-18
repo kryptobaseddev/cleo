@@ -49,6 +49,7 @@ import {
 import { finishCaptureFrame, openCaptureFrame, syncSetTables } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { hasTable } from './schema.js';
+import { FK_ORPHANS_ACTOR } from './sequencing.js';
 import { withTriggersSuspended } from './trigger-classes.js';
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
@@ -149,13 +150,6 @@ function nullable(db: DatabaseSync, table: string, column: string): boolean {
 // ---------------------------------------------------------------------------
 // The sentinel
 // ---------------------------------------------------------------------------
-
-/**
- * The actor of an `fk_orphans` repair frame. Before T15089 the frame was a
- * `repair` frame, sealed `via: 'repair'` like the journal-only repair diff;
- * the actor tells those real writes apart from it.
- */
-export const FK_ORPHANS_ACTOR = 'fk_orphans';
 
 /** Where the sentinel lives, and which orphaned children it may parent. */
 interface SentinelPolicy {
