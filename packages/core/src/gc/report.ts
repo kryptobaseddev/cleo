@@ -1,0 +1,587 @@
+/**
+ * `cleo gc --report`: one read-only envelope for what a dev machine is
+ * holding — disk, RAM and stale state — with the owner of each item and the
+ * safe remedy for it, dry run first (T15067).
+ *
+ * It composes the read-only sources CLEO already has instead of measuring
+ * anything twice:
+ * - disk: the newest worktree census record (`cleo hygiene census`), the
+ *   CLEO temp directories under the system temp roots, the pnpm store and the
+ *   harness transcripts;
+ * - RAM: `cleo doctor system`'s agent sessions (process trees, idle signals)
+ *   and its MCP fan-out findings, each session attributed to the task whose
+ *   worktree it runs in;
+ * - stale: sessions `cleo session end --stale` would end (its dry run), and
+ *   census worktrees whose task is done or cancelled.
+ *
+ * Two halves, so the analysis is testable on a fixture machine state:
+ * {@link collectGcReport} reads the machine (bounded by a wall-clock budget;
+ * every size it could not finish is marked partial) and {@link buildGcReport}
+ * is pure. Nothing here deletes, signals or writes.
+ *
+ * @task T15067
+ * @epic T15061
+ */
+
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
+import type { SessionEndStaleResult } from '@cleocode/contracts';
+import type { SystemHealthReport } from '../doctor/system-health.js';
+import type { CensusRecord } from '../hygiene/census.js';
+import { CLEO_TEMP_PREFIXES } from './cleanup.js';
+
+/** Default wall-clock budget of {@link collectGcReport}, in ms. */
+export const GC_REPORT_BUDGET_MS = 20_000;
+
+/** Default idle age a session must pass before the report calls it stale. */
+export const GC_REPORT_STALE_AGE = '24h';
+
+/** At most this many items per section; the rest are counted in `omitted`. */
+export const GC_REPORT_MAX_ITEMS = 200;
+
+/** The fix for one report item: always a read-only command first. */
+export interface GcReportRemedy {
+  /** Read-only command that shows exactly what the fix would touch. */
+  readonly dryRun: string;
+  /** The command that applies the fix, or `null` when no CLEO command does it safely. */
+  readonly apply: string | null;
+  /** What the fix does, what it keeps, and what it costs. */
+  readonly note: string;
+}
+
+/** One thing the machine is holding, with its owner and its remedy. */
+export interface GcReportItem {
+  /** Stable id, e.g. `worktrees:<projectHash>` or `session:<pid>`. */
+  readonly id: string;
+  /** Who owns it: a project, a task, an agent session, a tool. */
+  readonly owner: string;
+  /** Bytes it holds (disk) or resident memory (RAM); `null` when not measured. */
+  readonly bytes: number | null;
+  /** True when `bytes` is a lower bound (the budget ran out while measuring). */
+  readonly partial: boolean;
+  /** How many directories, processes or sessions it groups. */
+  readonly count: number;
+  /** One line for the owner. */
+  readonly detail: string;
+  readonly remedy: GcReportRemedy;
+  /** True when the remedy stops work or may delete data: ask the owner first. */
+  readonly needsOwnerChoice: boolean;
+}
+
+/** One report section. */
+export interface GcReportSection {
+  /** Sum of the items' measured bytes (stale items repeat bytes counted under disk). */
+  readonly totalBytes: number;
+  /** Largest first. */
+  readonly items: readonly GcReportItem[];
+  /** Items left out past {@link GC_REPORT_MAX_ITEMS}. */
+  readonly omitted: number;
+}
+
+/** Whether a source was read. A missing item means "none" only when its source is `ok`. */
+export interface GcReportCoverage {
+  readonly section: 'disk' | 'ram' | 'stale';
+  readonly source: string;
+  readonly status: 'ok' | 'partial' | 'skipped';
+  readonly reason?: string;
+}
+
+/** The `cleo gc --report` result. */
+export interface GcReport {
+  /** Always true: the report never deletes, signals or writes. */
+  readonly readOnly: true;
+  readonly generatedAt: string;
+  /** The wall-clock budget the collection ran under, in ms. */
+  readonly budgetMs: number;
+  readonly disk: GcReportSection;
+  readonly ram: GcReportSection;
+  readonly stale: GcReportSection;
+  readonly coverage: readonly GcReportCoverage[];
+}
+
+/** One CLEO temp directory found under a temp root. */
+export interface GcTempEntry {
+  readonly name: string;
+  /** Apparent bytes, a lower bound when `partial`. */
+  readonly bytes: number;
+  readonly partial: boolean;
+  readonly mtimeMs: number;
+}
+
+/** The CLEO temp directories under one temp root. */
+export interface GcTempRoot {
+  /** Canonical path of the root. */
+  readonly root: string;
+  /** True when `cleo gc temp` scans this root (it scans `os.tmpdir()` only). */
+  readonly scannedByGcTemp: boolean;
+  readonly entries: readonly GcTempEntry[];
+}
+
+/** A cache directory measured by the collector. */
+export interface GcCacheInput {
+  readonly id: string;
+  readonly owner: string;
+  readonly path: string;
+  readonly bytes: number;
+  readonly partial: boolean;
+  readonly remedy: GcReportRemedy;
+}
+
+/** The machine state {@link buildGcReport} reads: everything is plain data, so tests pass a fixture. */
+export interface GcMachineState {
+  readonly now: number;
+  readonly budgetMs: number;
+  /** The machine's worktree root (task attribution of agent sessions). */
+  readonly worktreesRoot: string;
+  /** The newest census record, or `null` when none was written yet. */
+  readonly census: CensusRecord | null;
+  readonly tempRoots: readonly GcTempRoot[];
+  readonly caches: readonly GcCacheInput[];
+  /** `cleo doctor system`'s report, or `null` when it could not run. */
+  readonly system: SystemHealthReport | null;
+  /** The dry run of `cleo session end --stale <staleAge>`, or `null` without a project store. */
+  readonly staleSessions: SessionEndStaleResult | null;
+  readonly staleAge: string;
+  /** Sources the collector could not read, with why. */
+  readonly skipped: readonly GcReportCoverage[];
+}
+
+const MIB = 1024 * 1024;
+
+function size(bytes: number): string {
+  return bytes >= 1024 * MIB
+    ? `${(bytes / (1024 * MIB)).toFixed(1)} GiB`
+    : `${(bytes / MIB).toFixed(1)} MiB`;
+}
+
+function hours(ms: number): string {
+  return `${Math.round((ms / 3_600_000) * 10) / 10}h`;
+}
+
+function section(items: GcReportItem[]): GcReportSection {
+  const sorted = [...items].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1));
+  return {
+    totalBytes: items.reduce((n, i) => n + (i.bytes ?? 0), 0),
+    items: sorted.slice(0, GC_REPORT_MAX_ITEMS),
+    omitted: Math.max(0, sorted.length - GC_REPORT_MAX_ITEMS),
+  };
+}
+
+/** The group a temp directory belongs to: its registered prefix, else its name minus mkdtemp's suffix. */
+function tempGroup(name: string): { prefix: string; registered: boolean } {
+  const known = CLEO_TEMP_PREFIXES.find((p) => name.startsWith(p));
+  if (known !== undefined) return { prefix: known, registered: true };
+  const dash = name.lastIndexOf('-');
+  return { prefix: dash > 0 ? name.slice(0, dash + 1) : name, registered: false };
+}
+
+/**
+ * The task a working directory belongs to, when it sits in a CLEO worktree
+ * (`<worktreesRoot>/<projectHash>/<taskId>/...`).
+ *
+ * @param cwd - The process's working directory.
+ * @param worktreesRoot - The machine's worktree root.
+ * @returns The task id, or `null` outside the worktree root.
+ */
+export function taskOfCwd(cwd: string | null, worktreesRoot: string): string | null {
+  if (cwd === null) return null;
+  const rel = relative(worktreesRoot, cwd);
+  if (rel === '' || rel.startsWith('..')) return null;
+  return rel.split(sep)[1] ?? null;
+}
+
+function diskItems(s: GcMachineState): GcReportItem[] {
+  const items: GcReportItem[] = [];
+  const census = s.census;
+  if (census !== null) {
+    const age = `census of ${census.finishedAt ?? census.startedAt}${census.partial ? ' (partial)' : ''}`;
+    for (const p of census.projects ?? []) {
+      items.push({
+        id: `worktrees:${p.projectHash}`,
+        owner: p.project ?? `unregistered worktree folder ${p.projectHash}`,
+        bytes: p.apparentBytes,
+        partial: census.partial,
+        count: p.worktrees,
+        detail: `${p.worktrees} worktrees, ${size(p.apparentBytes)} (${age})`,
+        remedy:
+          p.project === null
+            ? {
+                dryRun: 'cleo hygiene census --report --all-projects',
+                apply: null,
+                note: 'No registered project owns this folder, so no CLEO command removes it: inspect it before removing anything by hand.',
+              }
+            : {
+                dryRun: 'cleo hygiene census --report',
+                apply: 'cleo hygiene census --apply',
+                note: `Run inside ${p.project}. Removes only that project's terminal worktrees the disposal proof shows redundant; dirty or unpushed ones are kept.`,
+              },
+        needsOwnerChoice: false,
+      });
+    }
+    if (census.pnpmStore) {
+      items.push({
+        id: 'cache:pnpm-store',
+        owner: 'pnpm content-addressable store',
+        bytes: census.pnpmStore.apparentBytes,
+        partial: census.partial,
+        count: 1,
+        detail: `${census.pnpmStore.path}, ${size(census.pnpmStore.apparentBytes)} (${age})`,
+        remedy: {
+          dryRun: 'pnpm store status',
+          apply: 'pnpm store prune',
+          note: 'Removes packages no project references; the next install re-downloads anything still needed.',
+        },
+        needsOwnerChoice: false,
+      });
+    }
+  }
+  for (const root of s.tempRoots) {
+    const groups = new Map<string, { registered: boolean; entries: GcTempEntry[] }>();
+    for (const e of root.entries) {
+      const g = tempGroup(e.name);
+      const cur = groups.get(g.prefix) ?? { registered: g.registered, entries: [] };
+      cur.entries.push(e);
+      groups.set(g.prefix, cur);
+    }
+    for (const [prefix, g] of groups) {
+      const bytes = g.entries.reduce((n, e) => n + e.bytes, 0);
+      const oldest = Math.min(...g.entries.map((e) => e.mtimeMs));
+      const removable = g.registered && root.scannedByGcTemp;
+      items.push({
+        id: `tmp:${join(root.root, prefix)}`,
+        owner: `CLEO temp dirs ${prefix}*`,
+        bytes,
+        partial: g.entries.some((e) => e.partial),
+        count: g.entries.length,
+        detail: `${g.entries.length} dirs in ${root.root}, ${size(bytes)}, oldest ${hours(s.now - oldest)} old`,
+        remedy: removable
+          ? {
+              dryRun: 'cleo gc temp --dry-run',
+              apply: 'cleo gc temp',
+              note: 'Removes CLEO temp dirs older than 2 hours; younger ones may belong to a running process and are kept.',
+            }
+          : {
+              dryRun: `ls -d ${join(root.root, prefix)}*`,
+              apply: null,
+              note: g.registered
+                ? `cleo gc temp scans only ${tmpdir()}, not ${root.root}: no CLEO command removes these yet.`
+                : `${prefix} is not in CLEO_TEMP_PREFIXES (packages/core/src/gc/cleanup.ts), so cleo gc temp never removes it: register the prefix, or remove the dirs by hand once no process uses them.`,
+            },
+        needsOwnerChoice: !removable,
+      });
+    }
+  }
+  for (const c of s.caches) {
+    items.push({
+      id: c.id,
+      owner: c.owner,
+      bytes: c.bytes,
+      partial: c.partial,
+      count: 1,
+      detail: `${c.path}, ${size(c.bytes)}${c.partial ? ' (at least)' : ''}`,
+      remedy: c.remedy,
+      needsOwnerChoice: false,
+    });
+  }
+  return items;
+}
+
+function ramItems(s: GcMachineState): GcReportItem[] {
+  if (s.system === null) return [];
+  const items: GcReportItem[] = [];
+  for (const m of s.system.sessions) {
+    const task = taskOfCwd(m.cwd, s.worktreesRoot);
+    const idle =
+      m.signals.ttySilentSec === null
+        ? 'no tty'
+        : `tty silent ${hours(m.signals.ttySilentSec * 1000)}`;
+    items.push({
+      id: `session:${m.pid}`,
+      owner: `${m.harness} pid ${m.pid}${task ? ` task ${task}` : ''} in ${m.project ?? m.cwd ?? 'unknown dir'}`,
+      bytes: m.rssMib * MIB,
+      partial: false,
+      count: 1,
+      detail: `up ${hours(m.elapsedSec * 1000)}, ${idle}, ${m.signals.activeChildren} active children${m.quiet ? ', quiet' : ''}`,
+      remedy: {
+        dryRun: 'cleo doctor system',
+        apply: m.quiet ? `kill -TERM ${m.pid}` : null,
+        note: m.quiet
+          ? 'Quiet is not dead: it may wait on a plan, a reviewer or the owner. Ask the owner before stopping it; its MCP servers exit with it.'
+          : 'Active: leave it running.',
+      },
+      needsOwnerChoice: m.quiet,
+    });
+  }
+  for (const f of s.system.findings) {
+    if (f.category !== 'mcp-fanout') continue;
+    const processes = f.evidence.processes;
+    items.push({
+      id: f.id,
+      owner: `MCP server ${String(f.evidence.server)}`,
+      bytes: f.impactBytes,
+      partial: false,
+      count: typeof processes === 'number' ? processes : 0,
+      detail: f.title,
+      remedy: {
+        dryRun: 'claude mcp list',
+        apply: f.remedy?.command ?? null,
+        note: f.remedy?.description ?? 'See cleo doctor system.',
+      },
+      needsOwnerChoice: f.needsOwnerChoice,
+    });
+  }
+  return items;
+}
+
+const DONE_STATUSES = new Set(['done', 'cancelled', 'archived']);
+
+function staleItems(s: GcMachineState): GcReportItem[] {
+  const items: GcReportItem[] = [];
+  const st = s.staleSessions;
+  if (st !== null && st.ended.length > 0) {
+    items.push({
+      id: 'stale-sessions',
+      owner: 'CLEO sessions',
+      bytes: null,
+      partial: false,
+      count: st.ended.length,
+      detail:
+        `${st.ended.length} active sessions idle past ${st.stale} with no live claim, agent or harness` +
+        ` (${st.excluded.length} idle but kept): ${st.ended.slice(0, 20).join(', ')}` +
+        (st.ended.length > 20 ? ', …' : ''),
+      remedy: {
+        dryRun: `cleo session end --stale ${s.staleAge} --dry-run`,
+        apply: `cleo session end --stale ${s.staleAge} --apply`,
+        note: 'Ends the sessions (records kept, one backup for the batch) and releases their claims; worktree locks with unsaved work stay.',
+      },
+      needsOwnerChoice: false,
+    });
+  }
+  for (const r of s.census?.rows ?? []) {
+    if (!r.taskStatus || !DONE_STATUSES.has(r.taskStatus) || r.removed) continue;
+    const redundant = r.category === 'redundant';
+    items.push({
+      id: `done-worktree:${r.path}`,
+      owner: `task ${r.taskId ?? '?'} (${r.taskStatus}) in ${r.project ?? r.projectHash}`,
+      bytes: r.apparentBytes,
+      partial: s.census?.partial ?? false,
+      count: 1,
+      detail: `${r.path}, ${size(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}`,
+      remedy: {
+        dryRun: 'cleo worktree prune --orphaned --dry-run',
+        apply: redundant ? 'cleo worktree prune --orphaned --yes' : null,
+        note: redundant
+          ? `Run inside ${r.project ?? 'its project'}. The disposal proof shows nothing is lost; the branch is kept.`
+          : 'Not proven redundant (dirty, unpushed or unknown): no CLEO command removes it until its work is saved.',
+      },
+      needsOwnerChoice: !redundant,
+    });
+  }
+  return items;
+}
+
+/**
+ * Build the report from a machine state. Pure: no I/O.
+ *
+ * @param s - The machine state ({@link collectGcReport} reads it; tests pass a fixture).
+ * @returns The read-only report.
+ * @task T15067
+ */
+export function buildGcReport(s: GcMachineState): GcReport {
+  const coverage: GcReportCoverage[] = [...s.skipped];
+  if (s.census !== null)
+    coverage.push({
+      section: 'disk',
+      source: 'worktree census',
+      status: s.census.partial ? 'partial' : 'ok',
+      reason: `record of ${s.census.finishedAt ?? s.census.startedAt}; refresh with cleo hygiene census --report`,
+    });
+  const tempPartial = s.tempRoots.some((r) => r.entries.some((e) => e.partial));
+  coverage.push({ section: 'disk', source: 'temp dirs', status: tempPartial ? 'partial' : 'ok' });
+  if (s.system !== null)
+    coverage.push({ section: 'ram', source: 'cleo doctor system', status: 'ok' });
+  if (s.staleSessions !== null)
+    coverage.push({
+      section: 'stale',
+      source: `session end --stale ${s.staleAge} (dry run)`,
+      status: 'ok',
+    });
+  return {
+    readOnly: true,
+    generatedAt: new Date(s.now).toISOString(),
+    budgetMs: s.budgetMs,
+    disk: section(diskItems(s)),
+    ram: section(ramItems(s)),
+    stale: section(staleItems(s)),
+    coverage,
+  };
+}
+
+/**
+ * The CLEO temp directories (`cleo-*`) under each root, sized until `deadline`.
+ *
+ * @param roots - Temp roots to scan; duplicates (by real path) are read once.
+ * @param deadline - Wall-clock bound (ms epoch); sizes past it are lower bounds.
+ * @param measure - Apparent-size reader (the census's bounded walk).
+ * @returns One entry per distinct root that exists.
+ * @task T15067
+ */
+export function scanTempRoots(
+  roots: readonly string[],
+  deadline: number,
+  measure: (path: string, deadline: number) => number,
+): GcTempRoot[] {
+  const gcTempRoot = canonical(tmpdir());
+  const seen = new Set<string>();
+  const out: GcTempRoot[] = [];
+  for (const raw of roots) {
+    const root = canonical(raw);
+    if (seen.has(root) || !existsSync(root)) continue;
+    seen.add(root);
+    const entries: GcTempEntry[] = [];
+    let names: string[];
+    try {
+      names = readdirSync(root).filter((n) => n.startsWith('cleo-'));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const path = join(root, name);
+      try {
+        const st = statSync(path);
+        if (!st.isDirectory()) continue;
+        const bytes = Date.now() > deadline ? 0 : measure(path, deadline);
+        entries.push({ name, bytes, partial: Date.now() > deadline, mtimeMs: st.mtimeMs });
+      } catch {
+        // vanished
+      }
+    }
+    out.push({ root, scannedByGcTemp: root === gcTempRoot, entries });
+  }
+  return out;
+}
+
+function canonical(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Options of {@link collectGcReport}. */
+export interface CollectGcReportOptions {
+  /** The current project, or `null` outside one (the stale-session source is then skipped). */
+  readonly projectRoot: string | null;
+  /** Idle age for stale sessions (`24h`, `7d`); default {@link GC_REPORT_STALE_AGE}. */
+  readonly staleAge?: string;
+  /** Wall-clock budget in ms; default {@link GC_REPORT_BUDGET_MS}. */
+  readonly budgetMs?: number;
+}
+
+/**
+ * Read the machine and build the report. Read-only and bounded: one
+ * `cleo doctor system` snapshot, the newest census record (never a new
+ * census), a `session end --stale` dry run, and size walks that stop at the
+ * budget and mark what they did not finish.
+ *
+ * @param opts - See {@link CollectGcReportOptions}.
+ * @returns The report.
+ * @task T15067
+ */
+export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcReport> {
+  const started = Date.now();
+  const budgetMs = opts.budgetMs ?? GC_REPORT_BUDGET_MS;
+  const deadline = started + budgetMs;
+  const staleAge = opts.staleAge ?? GC_REPORT_STALE_AGE;
+  const skipped: GcReportCoverage[] = [];
+  const { getCleoWorktreesRoot } = await import('@cleocode/paths');
+  const { apparentBytes, readLatestCensus } = await import('../hygiene/census.js');
+
+  const census = readLatestCensus();
+  if (census === null)
+    skipped.push({
+      section: 'disk',
+      source: 'worktree census',
+      status: 'skipped',
+      reason: 'no census record yet: run cleo hygiene census --report',
+    });
+
+  let system: SystemHealthReport | null = null;
+  try {
+    const { assessSystemHealth, collectSystemSnapshot } = await import(
+      '../doctor/system-health.js'
+    );
+    system = assessSystemHealth(await collectSystemSnapshot({ projectRoot: opts.projectRoot }));
+  } catch (err) {
+    skipped.push({
+      section: 'ram',
+      source: 'cleo doctor system',
+      status: 'skipped',
+      reason: String(err),
+    });
+  }
+
+  let staleSessions: SessionEndStaleResult | null = null;
+  if (opts.projectRoot === null) {
+    skipped.push({
+      section: 'stale',
+      source: 'sessions',
+      status: 'skipped',
+      reason: 'not inside a CLEO project',
+    });
+  } else {
+    try {
+      const { parseDurationMs } = await import('./transcript.js');
+      const { endStaleSessions } = await import('../sessions/index.js');
+      staleSessions = await endStaleSessions(opts.projectRoot, {
+        stale: staleAge,
+        staleAgeMs: parseDurationMs(staleAge),
+      });
+    } catch (err) {
+      skipped.push({
+        section: 'stale',
+        source: 'sessions',
+        status: 'skipped',
+        reason: String(err),
+      });
+    }
+  }
+
+  const tempRoots = scanTempRoots(
+    process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp'],
+    deadline,
+    apparentBytes,
+  );
+  const transcripts = join(homedir(), '.claude', 'projects');
+  const caches: GcCacheInput[] = [];
+  if (existsSync(transcripts)) {
+    const bytes = apparentBytes(transcripts, deadline);
+    caches.push({
+      id: 'cache:transcripts',
+      owner: 'Claude Code transcripts',
+      path: transcripts,
+      bytes,
+      partial: Date.now() > deadline,
+      remedy: {
+        dryRun: 'cleo gc run --dry-run',
+        apply: 'cleo gc run',
+        note: 'Prunes transcripts by disk-pressure tier; nothing is pruned while the disk is below the watch threshold.',
+      },
+    });
+  }
+
+  return buildGcReport({
+    now: started,
+    budgetMs,
+    worktreesRoot: getCleoWorktreesRoot(),
+    census,
+    tempRoots,
+    caches,
+    system,
+    staleSessions,
+    staleAge,
+    skipped,
+  });
+}

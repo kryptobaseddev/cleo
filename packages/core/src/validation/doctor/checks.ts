@@ -1674,7 +1674,7 @@ export function checkNoLocalSchemas(projectRoot?: string): CheckResult {
  * Lists all directories under `getCleoWorktreesRoot()` (the platform CLEO
  * data dir, where `cleo orchestrate spawn` provisions) whose names are NOT in the provided
  * `activeTaskIds` set. Surfaces them as a `warning` so the operator can
- * clean them with `cleo gc --worktrees`.
+ * clean them with `cleo gc worktrees`.
  *
  * @param worktreesRoot - Override for the worktrees root (testing).
  * @param activeTaskIds - Set of currently active task IDs to preserve.
@@ -1766,7 +1766,7 @@ export function auditOrphanWorktrees(
     status: 'warning',
     message: `${orphans.length} orphaned worktree director${orphans.length === 1 ? 'y' : 'ies'} found`,
     details: { root, orphans, count: orphans.length },
-    fix: 'cleo gc --worktrees',
+    fix: 'cleo gc worktrees --dry-run',
   };
 }
 
@@ -1780,7 +1780,7 @@ export function auditOrphanWorktrees(
  * Scans `os.tmpdir()` for directories matching any prefix in
  * `CLEO_TEMP_PREFIXES` that are older than 2 hours (the default orphan
  * threshold). Surfaces them as a `warning` so the operator can clean them
- * with `cleo gc --temp`.
+ * with `cleo gc temp`.
  *
  * @param tempDirOverride - Override for os.tmpdir() (testing).
  * @param maxAgeMs - Maximum age threshold in ms (default: 2 hours).
@@ -1829,7 +1829,7 @@ export async function auditOrphanTempDirs(
       orphans: orphans.map((o) => ({ path: o.path, age: o.ageLabel })),
       count: orphans.length,
     },
-    fix: 'cleo gc --temp',
+    fix: 'cleo gc temp --dry-run',
   };
 }
 

@@ -70,7 +70,7 @@ describe('auditOrphanWorktrees', () => {
     const result = auditOrphanWorktrees(tempBase, new Set(['T1001']));
 
     expect(result.status).toBe('warning');
-    expect(result.fix).toBe('cleo gc --worktrees');
+    expect(result.fix).toBe('cleo gc worktrees --dry-run');
     const orphans = result.details?.['orphans'] as Array<{ path: string }>;
     expect(orphans).toHaveLength(1);
     expect(orphans[0]!.path).toContain('T1002');
@@ -202,7 +202,7 @@ describe('auditOrphanTempDirs', () => {
     const result = await auditOrphanTempDirs(tempBase, MAX_AGE_MS);
 
     expect(result.status).toBe('warning');
-    expect(result.fix).toBe('cleo gc --temp');
+    expect(result.fix).toBe('cleo gc temp --dry-run');
     const orphans = result.details?.['orphans'] as Array<{ path: string }>;
     expect(orphans.length).toBeGreaterThanOrEqual(1);
     expect(orphans.some((o) => o.path === old)).toBe(true);

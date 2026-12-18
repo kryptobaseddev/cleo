@@ -17,7 +17,7 @@
  * - `dryRun: true` returns what would be removed without deleting.
  *
  * Consumed by:
- * - `cleo gc --worktrees` / `cleo gc --temp` (Group D)
+ * - `cleo gc worktrees` / `cleo gc temp` (Group D)
  * - `cleo doctor` orphan audit (Group C)
  *
  * @task T9043

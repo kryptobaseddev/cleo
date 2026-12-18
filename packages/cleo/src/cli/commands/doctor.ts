@@ -387,7 +387,7 @@ export const doctorCommand = defineCommand({
     'audit-worktrees': {
       type: 'boolean',
       description:
-        'Audit orphaned agent worktree directories and report what cleo gc --worktrees would remove (T9043)',
+        'Audit orphaned agent worktree directories and report what cleo gc worktrees would remove (T9043)',
     },
     /**
      * T9790: list orphan `.cleo/` directories under
@@ -431,7 +431,7 @@ export const doctorCommand = defineCommand({
     'audit-temp': {
       type: 'boolean',
       description:
-        'Audit orphaned CLEO-generated temp directories and report what cleo gc --temp would remove (T9043)',
+        'Audit orphaned CLEO-generated temp directories and report what cleo gc temp would remove (T9043)',
     },
     /**
      * T10119: audit every Saga (`type='epic'` + `label='saga'`) for
