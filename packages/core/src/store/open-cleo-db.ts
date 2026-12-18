@@ -60,14 +60,12 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
-  mkdtempSync,
   openSync,
   readSync,
   rmSync,
   statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -84,6 +82,7 @@ import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';
 import { getProjectRoot, isMissingProjectError } from '../project-scope.js';
+import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import type { DualScope } from './dual-scope-db.js';
 import { openDualScopeDb, resolveDualScopeDbPath } from './dual-scope-db.js';
 import {
@@ -656,7 +655,7 @@ export function inspectStoreIntegrity(
   fromSnapshot?: string,
 ): StoreIntegrityInspection {
   if (!existsSync(target)) return { healthy: true, detail: 'absent' };
-  const scratch = mkdtempSync(join(tmpdir(), 'cleo-store-probe-'));
+  const scratch = allocateScratch({ owner: 'store/open-cleo-db', purpose: 'integrity-probe' });
   try {
     const file = join(scratch, 'store.db');
     copyRepairOriginals(target, file);
@@ -815,7 +814,7 @@ export function inspectStoreIntegrity(
   } catch (error) {
     return { healthy: false, detail: error instanceof Error ? error.message : String(error) };
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    releaseScratch(scratch);
   }
 }
 

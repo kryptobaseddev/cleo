@@ -55,7 +55,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -104,6 +103,7 @@ import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { currentDeviceId } from '../nexus/path-map.js';
 import { getCleoHome, resolveOrCwd } from '../paths.js';
+import { allocateScratch } from '../scratch/index.js';
 import { withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
 import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
@@ -1293,8 +1293,9 @@ function sectionScan(t: VaultTarget): {
   };
 }
 
+/** A registered scratch dir (T15068); callers remove it, and a sweep drops the stale record. */
 function tempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return allocateScratch({ owner: 'cloud/nexus-vault', purpose: prefix });
 }
 
 /** `cleo cloud push`. */

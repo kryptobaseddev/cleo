@@ -45,7 +45,6 @@ import {
   constants,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -53,12 +52,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PreparedGitPushHook } from '@cleocode/contracts/resource-governor.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
 import { getCleoHome } from '../paths.js';
+import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import { gitHookFor, parseGitInvocation, runFootprint } from './run-class.js';
 
 /** The measured peak is charged with this margin. */
@@ -254,7 +253,7 @@ export function prepareGitPushHook(
   const release = (): void => {
     if (temporary === null) return;
     try {
-      rmSync(temporary, { recursive: true, force: true });
+      releaseScratch(temporary);
     } catch {
       // An optional temporary hook must not turn a successful push into a failure.
     }
@@ -263,7 +262,7 @@ export function prepareGitPushHook(
     const hook = gitHookPath(cwd, 'pre-push', invocation.globals);
     accessSync(hook, constants.X_OK);
     const original = dirname(hook);
-    const dir = mkdtempSync(join(tmpdir(), 'cleo-push-hook-'));
+    const dir = allocateScratch({ owner: 'resources/hook-footprint', purpose: 'push-hooks' });
     temporary = dir;
     const stdin = join(dir, 'probe-stdin');
     writeFileSync(stdin, '', { mode: 0o600 });

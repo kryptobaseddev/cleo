@@ -39,13 +39,10 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -56,6 +53,7 @@ import type {
 } from '@cleocode/contracts';
 import { getLogger } from '../../logger.js';
 import { resolveCleoDir } from '../../paths.js';
+import { allocateScratch, releaseScratch } from '../../scratch/index.js';
 import { resolveDualScopeDbPath } from '../dual-scope-db.js';
 import { lockCompromiseTracker, withLock } from '../lock.js';
 import { openCleoDbSnapshot } from '../open-cleo-db.js';
@@ -795,7 +793,7 @@ async function reconcileSuppressed(
   const resolveTarget = await buildRuntimeTargetResolver();
   // Scratch space for the materialised bare-family source; outside the project
   // so a dry-run writes nothing there (an apply copies it into its staging dir).
-  const scratch = mkdtempSync(join(tmpdir(), 'cleo-reconcile-'));
+  const scratch = allocateScratch({ owner: 'store/exodus/reconcile', purpose: 'bare-family' });
   try {
     return await reconcileWithScratch(
       projectRoot,
@@ -807,7 +805,7 @@ async function reconcileSuppressed(
       scratch,
     );
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    releaseScratch(scratch);
   }
 }
 

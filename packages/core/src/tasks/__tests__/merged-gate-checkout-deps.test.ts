@@ -30,6 +30,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mergedGateVerifyCommand } from '../gate-runner.js';
 
@@ -249,6 +250,9 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
     expect(run.status).toBe(status);
     expect(run.tree).toBe(git(root, ['rev-parse', `${merge}^{tree}`]));
     expect(existsSync(run.checkout)).toBe(false);
+    // T15068: the checkout was a registered scratch dir, and its record went with it.
+    expect(run.checkout.startsWith(getCleoScratchRoot())).toBe(true);
+    expect(existsSync(`${run.checkout}.json`)).toBe(false);
     expect(worktrees(root)).toHaveLength(1);
     expect(run.stderr).not.toContain('kept the gate checkout');
   });

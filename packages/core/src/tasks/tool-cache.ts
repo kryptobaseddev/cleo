@@ -53,7 +53,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -63,7 +62,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { constants as osConstants, tmpdir } from 'node:os';
+import { constants as osConstants } from 'node:os';
 import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
@@ -74,6 +73,7 @@ import { discoveryEnv } from '../git/work-tree.js';
 import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger.js';
 import { canSignalGroup } from '../resources/safe-signal.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
+import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import { isLocked, withLock } from '../store/lock.js';
 import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-packages.js';
 import {
@@ -1686,7 +1686,7 @@ export async function captureTree(
   const protectedSet = new Set(protectedInputs);
   let runtimeExcluded: string[] = [];
   try {
-    tmpDir = mkdtempSync(join(tmpdir(), 'cleo-tree-'));
+    tmpDir = allocateScratch({ owner: 'tasks/tool-cache', purpose: 'tree-index' });
     const indexFile = join(tmpDir, 'index');
     const env = { GIT_INDEX_FILE: indexFile };
     if (existsSync(realIndex)) {
@@ -1766,7 +1766,7 @@ export async function captureTree(
   } catch {
     return none(runtime.refusal);
   } finally {
-    if (tmpDir !== null) rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir !== null) releaseScratch(tmpDir);
   }
 }
 

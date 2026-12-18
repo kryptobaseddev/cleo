@@ -24,15 +24,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import {
-  appendFileSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { ChangesetEntry, EngineResult } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
@@ -58,6 +50,7 @@ import type {
 import { parseChangesetDir } from '../changesets/index.js';
 import { getConfigValue } from '../config/registry.js';
 import { scanDocsRot } from '../docs/rot.js';
+import { allocateScratch, releaseScratch } from '../scratch/index.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { sweepMergedClosures } from '../tasks/merge-close.js';
 import { cleanupMergedWork } from '../worktree/merged-cleanup.js';
@@ -558,14 +551,14 @@ function parseChangesetsAt(
   paths: readonly string[],
 ): ChangesetEntry[] {
   if (paths.length === 0) return [];
-  const dir = mkdtempSync(join(tmpdir(), 'cleo-cut-changesets-'));
+  const dir = allocateScratch({ owner: 'release/cut', purpose: 'changesets' });
   try {
     for (const path of paths) {
       writeFileSync(join(dir, basename(path)), runner.runGit(['show', `${ref}:${path}`], cwd));
     }
     return parseChangesetDir(dir);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    releaseScratch(dir);
   }
 }
 
