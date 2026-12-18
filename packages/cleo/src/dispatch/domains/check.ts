@@ -938,17 +938,18 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
       runTyped: params.runTyped,
     };
     const result = await validateGateVerify(projectRoot, gateParams);
-    // T14759: status reads, resets and failed writes are not verification.
+    // T14759: a typed/status read can succeed without setting a gate.
+    // Correlate only the engine's performed write, using its resolved task.
+    const performed = result.success ? result.data : undefined;
     if (
-      result.success &&
-      !params.reset &&
-      params.value !== false &&
-      (params.gate || params.all || params.runTyped)
+      performed &&
+      (performed.action === 'set_gate' || performed.action === 'set_all') &&
+      params.value !== false
     ) {
       void trackBackgroundOp(async () => {
         try {
           const { trackTaskMemoryOutcome } = await import('@cleocode/core/memory/quality-feedback');
-          await trackTaskMemoryOutcome(projectRoot, params.taskId!, 'verified');
+          await trackTaskMemoryOutcome(projectRoot, performed.taskId, 'verified');
         } catch {
           // Quality tracking errors must never surface to the verify flow
         }

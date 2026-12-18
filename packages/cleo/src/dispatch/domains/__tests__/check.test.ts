@@ -4,7 +4,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { previewTaskGates } from '@cleocode/core/tasks/gate-preview';
-import { validateGateVerify } from '@cleocode/core/validation/engine-ops';
+import { type GateVerifyResult, validateGateVerify } from '@cleocode/core/validation/engine-ops';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { reportRawError } from '../../adapters/cli.js';
 
@@ -52,6 +52,43 @@ vi.mock('../../../../../core/src/paths.js', async () => {
 
 import { CheckHandler } from '../check.js';
 
+/** A typed engine response, including the action it actually performed. */
+function gateResult(
+  action: NonNullable<GateVerifyResult['action']>,
+  value = true,
+): GateVerifyResult {
+  const writes = action === 'set_gate' || action === 'set_all';
+  const gates: GateVerifyResult['verification']['gates'] = {
+    implemented: writes && value,
+    testsPassed: action === 'set_all' && value,
+    qaPassed: action === 'set_all' && value,
+  };
+  const passed = Object.values(gates).every(Boolean);
+  const requiredGates: GateVerifyResult['requiredGates'] = [
+    'implemented',
+    'testsPassed',
+    'qaPassed',
+  ];
+  return {
+    taskId: 'T100',
+    action,
+    verification: {
+      passed,
+      round: 1,
+      gates,
+      lastAgent: null,
+      lastUpdated: null,
+      failureLog: [],
+      initializedAt: new Date().toISOString(),
+    },
+    verificationStatus: passed ? 'passed' : 'pending',
+    passed,
+    round: 1,
+    requiredGates,
+    missingGates: requiredGates.filter((gate) => !gates[gate]),
+  };
+}
+
 describe('CheckHandler operations', () => {
   let handler: CheckHandler;
 
@@ -69,11 +106,11 @@ describe('CheckHandler operations', () => {
     expect(ops.query).not.toContain('chain.gate');
   });
 
-  it('correlates verified use only after a successful gate write', async () => {
-    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: {} });
+  it.each(['set_gate', 'set_all'] as const)('correlates a successful %s write', async (action) => {
+    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: gateResult(action) });
     const response = await handler.mutate('gate.set', {
       taskId: 'T100',
-      gate: 'implemented',
+      ...(action === 'set_gate' ? { gate: 'implemented' } : { all: true }),
       value: true,
     });
     await awaitBackgroundOps();
@@ -82,11 +119,19 @@ describe('CheckHandler operations', () => {
   });
 
   it.each([
-    { reset: true },
-    { gate: 'implemented', value: false },
-    {},
-  ])('does not treat a reset, false gate or status read as verification: %j', async (params) => {
-    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: {} });
+    { params: { reset: true }, action: 'reset', value: true },
+    { params: { gate: 'implemented', value: false }, action: 'set_gate', value: false },
+    { params: {}, action: 'view', value: true },
+    { params: { runTyped: true }, action: 'view', value: true },
+  ] as const)('does not treat a reset, false gate or view as verification: %j', async ({
+    params,
+    action,
+    value,
+  }) => {
+    vi.mocked(validateGateVerify).mockResolvedValue({
+      success: true,
+      data: gateResult(action, value),
+    });
     await handler.mutate('gate.set', { taskId: 'T100', ...params });
     await awaitBackgroundOps();
     expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
