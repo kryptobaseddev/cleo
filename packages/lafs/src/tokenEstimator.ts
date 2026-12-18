@@ -42,25 +42,63 @@ export interface TokenEstimatorOptions {
 }
 
 /**
+ * Shared grapheme segmenter, built once per process.
+ *
+ * @remarks
+ * Constructing an `Intl.Segmenter` loads ICU break-iterator data, so one per
+ * measured string dominated large envelopes (T15071). `null` when the
+ * runtime has no `Intl.Segmenter`.
+ */
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+    : null;
+
+/**
  * Count Unicode graphemes in a string.
  *
  * @param str - Input string to count
  * @returns Number of grapheme clusters in the string
  *
  * @remarks
- * Uses `Intl.Segmenter` when available (Node.js 16+, modern browsers) for
- * accurate grapheme counting. Falls back to spread-based code-point counting
+ * ASCII strings take a fast path: every ASCII character is its own grapheme
+ * cluster except CR LF, which is one. Other strings use the shared
+ * `Intl.Segmenter` when available (Node.js 16+, modern browsers), counted
+ * without materialising the segments. Falls back to code-point counting,
  * which handles surrogate pairs but not all grapheme clusters.
  */
 function countGraphemes(str: string): number {
-  // Use Intl.Segmenter for proper grapheme counting (Node.js 16+, modern browsers)
-  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
-    const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
-    return Array.from(segmenter.segment(str)).length;
+  let count = str.length;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code > 0x7f) {
+      return countNonAsciiGraphemes(str);
+    }
+    if (code === 0x0d && str.charCodeAt(i + 1) === 0x0a) {
+      count--;
+    }
   }
+  return count;
+}
 
-  // Fallback: count code points using spread operator (handles surrogate pairs)
-  return [...str].length;
+/**
+ * Count graphemes in a string that contains non-ASCII characters.
+ *
+ * @param str - Input string to count
+ * @returns Number of grapheme clusters in the string
+ */
+function countNonAsciiGraphemes(str: string): number {
+  let count = 0;
+  if (graphemeSegmenter !== null) {
+    for (const _ of graphemeSegmenter.segment(str)) {
+      count++;
+    }
+    return count;
+  }
+  for (const _ of str) {
+    count++;
+  }
+  return count;
 }
 
 /**
