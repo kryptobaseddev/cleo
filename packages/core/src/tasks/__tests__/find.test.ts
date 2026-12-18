@@ -4,6 +4,7 @@
  * @epic T4454
  */
 
+import type { TaskQueryFilters } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
@@ -302,5 +303,108 @@ describe('fuzzyScore relevance tiers (T12067)', () => {
     expect(fuzzyScore('auth', 'implement authentication')).toBeGreaterThanOrEqual(
       RELEVANCE_STRONG_MIN,
     );
+  });
+});
+
+describe('findTasks reads summary rows (T15079)', () => {
+  let env: TestDbEnv;
+
+  beforeEach(async () => {
+    env = await createTestDb();
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  it('reads only the text it scores and discloses printed rows whole', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(env.accessor, [
+      {
+        id: 'T001',
+        title: 'Alpha',
+        description: 'mentions the zebra',
+        status: 'pending',
+        priority: 'high',
+        createdAt,
+        acceptance: ['first criterion'],
+      },
+      { id: 'T002', title: 'Beta', status: 'pending', priority: 'low', createdAt },
+    ]);
+    const seen: TaskQueryFilters[] = [];
+    const spy: DataAccessor = {
+      ...env.accessor,
+      queryTasks: (filters: TaskQueryFilters) => {
+        seen.push(filters);
+        return env.accessor.queryTasks(filters);
+      },
+    };
+
+    const lean = await findTasks({ query: 'zebra' }, env.tempDir, spy);
+    expect(seen[0]).toMatchObject({ summary: true, summaryKeep: ['description'] });
+    expect(lean.results.map((r) => r.id)).toEqual(['T001']);
+
+    await findTasks({ status: 'pending' }, env.tempDir, spy);
+    expect(seen[1]).toMatchObject({ summary: true, summaryKeep: [] });
+
+    // The archive path reads whole rows: the disclosure must not differ.
+    const whole = await findTasks({ query: 'zebra', includeArchive: true }, env.tempDir, spy);
+    expect(seen[2]?.summary).toBeUndefined();
+    expect(lean.results).toEqual(whole.results);
+  });
+
+  it('reads the population once and the printed text once, never a whole row', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(
+      env.accessor,
+      ['T001', 'T002', 'T003'].map((id) => ({
+        id,
+        title: `zebra ${id}`,
+        status: 'pending' as const,
+        priority: 'medium' as const,
+        createdAt,
+      })),
+    );
+    const calls: string[] = [];
+    const spy: DataAccessor = {
+      ...env.accessor,
+      queryTasks: (f: TaskQueryFilters) => {
+        calls.push('queryTasks');
+        return env.accessor.queryTasks(f);
+      },
+      loadTaskText: (ids: readonly string[]) => {
+        calls.push(`loadTaskText:${ids.length}`);
+        return env.accessor.loadTaskText(ids);
+      },
+      loadTasks: (ids: string[]) => {
+        calls.push('loadTasks');
+        return env.accessor.loadTasks(ids);
+      },
+      loadSingleTask: (id: string) => {
+        calls.push('loadSingleTask');
+        return env.accessor.loadSingleTask(id);
+      },
+    };
+    const result = await findTasks({ query: 'zebra', limit: 0 }, env.tempDir, spy);
+    expect(result.results).toHaveLength(3);
+    expect(calls).toEqual(['queryTasks', 'loadTaskText:3']);
+  });
+
+  it('drops a printed task deleted after the population read', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'zebra one', status: 'pending', priority: 'medium', createdAt },
+      { id: 'T002', title: 'zebra two', status: 'pending', priority: 'medium', createdAt },
+    ]);
+    const spy: DataAccessor = {
+      ...env.accessor,
+      loadTaskText: async (ids: readonly string[]) => {
+        await env.accessor.removeSingleTask('T002');
+        return env.accessor.loadTaskText(ids);
+      },
+    };
+    const result = await findTasks({ query: 'zebra' }, env.tempDir, spy);
+    expect(result.results.map((r) => r.id)).toEqual(['T001']);
+    expect(result.population.returned).toBe(1);
   });
 });
