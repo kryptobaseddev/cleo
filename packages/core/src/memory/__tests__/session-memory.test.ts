@@ -344,6 +344,32 @@ describe('Session Memory', () => {
       expect(typeof context.tokensEstimated).toBe('number');
     });
 
+    it('lists scoped decisions newest first, a resolved successor included (T15050)', async () => {
+      const { getSessionMemoryContext } = await import('../session-memory.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const accessor = await getBrainAccessor(tempDir);
+      const add = (id: string, decision: string, createdAt: string) =>
+        accessor.addDecision({
+          id,
+          type: 'architecture',
+          decision,
+          rationale: 'r',
+          confidence: 'high',
+          createdAt,
+        });
+      await add('D101', 'Old wording for T5150', '2026-01-01 00:00:00');
+      await add('D102', 'Successor wording', '2026-02-01 00:00:00');
+      await add('D103', 'Newest decision for T5150', '2026-03-01 00:00:00');
+      await accessor.updateDecision('D101', {
+        supersededBy: 'D102',
+        confirmationState: 'superseded',
+      });
+
+      const context = await getSessionMemoryContext(tempDir, { type: 'epic', rootTaskId: 'T5150' });
+
+      expect(context.recentDecisions.map((hit) => hit.id)).toEqual(['D103', 'D102']);
+    });
+
     it('returns recent session-debrief observations', async () => {
       const { getSessionMemoryContext } = await import('../session-memory.js');
       const { observeBrain } = await import('../brain-retrieval.js');

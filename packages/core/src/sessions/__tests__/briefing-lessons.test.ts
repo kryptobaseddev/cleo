@@ -28,6 +28,11 @@ vi.mock('../../memory/lessons.js', () => ({
   listLessons: mockListLessons,
 }));
 
+const mockSearchBrainCompact = vi.fn();
+vi.mock('../../memory/brain-retrieval.js', () => ({
+  searchBrainCompact: mockSearchBrainCompact,
+}));
+
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing, rankBriefingLessons } from '../briefing.js';
 
@@ -60,6 +65,106 @@ describe('computeBriefing lessons index', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setupMockAccessor();
+    mockSearchBrainCompact.mockResolvedValue({ results: [], total: 0, tokensEstimated: 0 });
+  });
+
+  it('keeps half the slots for curated lessons when recent observations abound (T15050)', async () => {
+    mockListLessons.mockResolvedValue([
+      {
+        id: 'O-lesson',
+        rule: 'curated rule',
+        why: '',
+        createdAt: '2026-11-20 08:00:00',
+        scope: 'project',
+      },
+      {
+        id: 'GO-rule',
+        rule: 'global rule',
+        why: '',
+        createdAt: '2026-11-19 08:00:00',
+        scope: 'global',
+      },
+    ]);
+    mockSearchBrainCompact.mockResolvedValue({
+      results: Array.from({ length: 8 }, (_, i) => ({
+        id: `O-recent-${i}`,
+        type: 'observation',
+        title: `recent ${i}`,
+        date: '2026-12-17T18:48:00.000Z',
+      })),
+      total: 8,
+      tokensEstimated: 400,
+    });
+
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+
+    expect(briefing.lessons?.map((l) => l.id)).toEqual([
+      'O-recent-0',
+      'O-recent-1',
+      'O-recent-2',
+      'O-recent-3',
+      'O-lesson',
+      'GO-rule',
+    ]);
+  });
+
+  it('ranks project records, newest first, above newer global lessons (T15050)', async () => {
+    mockListLessons.mockResolvedValue([
+      {
+        id: 'GO-new',
+        rule: 'Roblox hub rule',
+        why: '',
+        createdAt: '2026-12-17T18:40:00.000Z',
+        scope: 'global',
+      },
+      {
+        id: 'GO-old',
+        rule: 'railway rule',
+        why: '',
+        createdAt: '2026-12-01T09:00:00.000Z',
+        scope: 'global',
+      },
+      {
+        id: 'O-lesson',
+        rule: 'older project rule',
+        why: '',
+        createdAt: '2026-11-20 08:00:00',
+        scope: 'project',
+      },
+    ]);
+    mockSearchBrainCompact.mockResolvedValue({
+      results: [
+        {
+          id: 'O-wrap',
+          type: 'observation',
+          title: 'Studio wrap',
+          date: '2026-12-17T18:48:00.000Z',
+        },
+      ],
+      total: 1,
+      tokensEstimated: 50,
+    });
+
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+
+    expect(mockListLessons).toHaveBeenCalledWith(
+      '/fake/project',
+      expect.objectContaining({ scope: 'all', perStore: true }),
+    );
+    expect(mockSearchBrainCompact).toHaveBeenCalledWith(
+      '/fake/project',
+      expect.objectContaining({ tables: ['observations'], mode: 'recency' }),
+    );
+    const since = Date.parse(mockSearchBrainCompact.mock.calls[0]?.[1].since);
+    expect(Date.now() - since).toBeGreaterThanOrEqual(60 * 60 * 1000 - 1000);
+    expect(Date.now() - since).toBeLessThanOrEqual(60 * 60 * 1000 + 60 * 1000);
+    expect(briefing.lessons?.map((l) => [l.id, l.scope])).toEqual([
+      ['O-wrap', 'project'],
+      ['O-lesson', 'project'],
+      ['GO-new', 'global'],
+      ['GO-old', 'global'],
+    ]);
+    expect(briefing.lessons?.[0]?.rule).toBe('Studio wrap');
   });
 
   it('lists lessons as rules with a fetch pointer, without the why', async () => {
@@ -166,9 +271,10 @@ describe('rankBriefingLessons (T14305)', () => {
       lesson('O-g3', 'global', 'rule about T143050, not the focus'),
       lesson('O-p2', 'project', 'epic rule', 'seen under T14245'),
     ];
+    // T15050: within the focus matches, this project's lesson leads the global one.
     expect(rankBriefingLessons(pool, ['T14305', 'T14245']).map((l) => l.id)).toEqual([
-      'O-g2',
       'O-p2',
+      'O-g2',
       'O-p1',
       'O-g1',
       'O-g3',

@@ -493,18 +493,54 @@ export async function computeBriefing(
   }
   // T13949 (D11181): the curated lessons index, project and global. T14305:
   // the lessons most relevant to this work lead it (see rankBriefingLessons).
+  // T15050: this project's records lead the main brain's, and a project
+  // observation from the last hour (any type) joins them, so a fresh wrap
+  // note is never hidden behind older global lessons.
   let lessons: BriefingLesson[] = [];
   try {
     const { listLessons } = await import('../memory/lessons.js');
     const focusId = focus?.currentTask ?? null;
     const focusParent = focusId ? (taskMap.get(focusId)?.parentId ?? null) : null;
-    const pool = await listLessons(projectRoot, {
+    let pool = await listLessons(projectRoot, {
       scope: 'all',
       limit: BRIEFING_LESSON_POOL,
+      perStore: true,
       // A broken store never hides the other store's lessons.
       onStoreError: (store, error) =>
         knowledgeWarnings.push(`Lessons unavailable from the ${store} brain: ${error.message}`),
     });
+    try {
+      const { searchBrainCompact } = await import('../memory/brain-retrieval.js');
+      const recent = await searchBrainCompact(projectRoot, {
+        query: 'session',
+        limit: MAX_RECENT_BRIEFING_OBSERVATIONS,
+        tables: ['observations'],
+        mode: 'recency',
+        since: new Date(Date.now() - RECENT_PROJECT_OBSERVATION_MS).toISOString(),
+      });
+      // Newer than any lesson outside them, so they lead the pool (a lesson
+      // among them keeps its full rule); the pool stays newest first. At most
+      // half the slots, so curated lessons always keep the rest.
+      const recentHits = recent.results.slice(0, MAX_RECENT_BRIEFING_OBSERVATIONS);
+      const recentIds = new Set(recentHits.map((hit) => hit.id));
+      pool = [
+        ...recentHits.map(
+          (hit): LessonEntry =>
+            pool.find((lesson) => lesson.id === hit.id) ?? {
+              id: hit.id,
+              rule: hit.title,
+              why: '',
+              createdAt: hit.date,
+              scope: 'project',
+            },
+        ),
+        ...pool.filter((lesson) => !recentIds.has(lesson.id)),
+      ];
+    } catch (error) {
+      knowledgeWarnings.push(
+        `Recent project observations unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     const listed = rankBriefingLessons(
       pool,
       [focusId, focusParent].filter((id): id is string => id !== null),
@@ -1524,14 +1560,20 @@ const MAX_URGENT_TASKS_DIET = 5;
 
 /** Lessons listed in a briefing (T13949); `cleo memory lessons` lists the rest. */
 const MAX_BRIEFING_LESSONS = 8;
-/** Newest lessons the briefing ranks before it keeps {@link MAX_BRIEFING_LESSONS} (T14305). */
+/** Newest lessons per store the briefing ranks before it keeps {@link MAX_BRIEFING_LESSONS} (T14305). */
 const BRIEFING_LESSON_POOL = 50;
+/** Recent project observations a briefing lists at most, so curated lessons keep the other slots (T15050). */
+const MAX_RECENT_BRIEFING_OBSERVATIONS = MAX_BRIEFING_LESSONS / 2;
+/** A project observation this recent joins the briefing lessons whatever its type (T15050). */
+const RECENT_PROJECT_OBSERVATION_MS = 60 * 60 * 1000;
 
 /**
- * Order lessons for the briefing (T14305): a lesson that names the focused
- * task or its parent comes first, then this project's lessons, then the
- * main brain's; newest first within each. The pool is already newest first
- * and the sort is stable, so equal ranks keep that order.
+ * Order lessons for the briefing: a lesson that names the focused task or
+ * its parent comes first (T14305: it is about the work at hand, wherever it
+ * was recorded), then this project's lessons, then the main brain's. Within
+ * the focus matches, this project's come first too (T15050), so a project
+ * record outranks a global one of the same relevance. Newest first within
+ * each rank: the pool is already newest first and the sort is stable.
  *
  * @param pool - Current lessons, newest first.
  * @param focusIds - The focused task id and its parent id, when there are any.
@@ -1540,7 +1582,8 @@ const BRIEFING_LESSON_POOL = 50;
 export function rankBriefingLessons(pool: LessonEntry[], focusIds: string[]): LessonEntry[] {
   const mentions = (lesson: LessonEntry) =>
     focusIds.some((id) => new RegExp(`\\b${id}\\b`).test(`${lesson.rule}\n${lesson.why}`));
-  const rank = (lesson: LessonEntry) => (mentions(lesson) ? 0 : lesson.scope === 'project' ? 1 : 2);
+  const rank = (lesson: LessonEntry) =>
+    (mentions(lesson) ? 0 : 2) + (lesson.scope === 'project' ? 0 : 1);
   return [...pool].sort((a, b) => rank(a) - rank(b));
 }
 /** Maximum title length (chars) for blockedTasks/activeEpics entries in diet mode. */
