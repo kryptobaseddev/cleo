@@ -172,7 +172,9 @@ function currentEntry(state: CacheState, dbPath: string): { entry: StoreEntry; v
   }
   const row = entry.probe.prepare('PRAGMA data_version').get();
   const version = Number(row?.['data_version']);
-  if (!Number.isInteger(version)) throw new Error('PRAGMA data_version returned no integer');
+  if (!Number.isInteger(version))
+    // @sync-invariant none:local-only a read-only cache probe failed; the caller reads uncached and nothing is written
+    throw new Error('PRAGMA data_version returned no integer');
   return { entry, version };
 }
 
