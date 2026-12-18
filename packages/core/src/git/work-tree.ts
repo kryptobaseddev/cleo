@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedQuery } from '@cleocode/paths';
 
 /**
  * Error code for "no git work tree at or above the evidence execution root".
@@ -97,8 +97,23 @@ export function discoveryEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   return copy;
 }
 
-/** Run a `git` probe in `dir`, returning trimmed stdout or `null` on any failure. */
-function gitProbe(dir: string, args: readonly string[]): string | null {
+/**
+ * Run a read-only `git` probe in `dir` with the ambient repository variables
+ * stripped; asked once per `dir` and argv inside a query scope (T15078).
+ *
+ * @param dir - Directory git runs in.
+ * @param args - Git arguments, without `git`.
+ * @returns Trimmed stdout, or `null` on any failure.
+ * @example
+ * ```ts
+ * gitProbe('/repo', ['rev-parse', '--show-toplevel']); // '/repo'
+ * ```
+ */
+export function gitProbe(dir: string, args: readonly string[]): string | null {
+  return cachedQuery(`git-probe\0${args.join('\0')}\0${dir}`, () => gitProbeUncached(dir, args));
+}
+
+function gitProbeUncached(dir: string, args: readonly string[]): string | null {
   try {
     const out = execFileSync(
       'git',

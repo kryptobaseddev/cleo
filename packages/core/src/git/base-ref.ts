@@ -13,15 +13,20 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedQuery } from '@cleocode/paths';
 import { discoveryEnv } from './work-tree.js';
 
 /**
  * Run `git` in `root`; trimmed stdout, or `null` on any failure. An ambient
  * `GIT_DIR`/`GIT_WORK_TREE` (set inside a git hook) is stripped, so `root`'s
- * own repository answers, never the hook's.
+ * own repository answers, never the hook's. Inside a query scope each question
+ * is asked once (T15078).
  */
 function git(root: string, args: readonly string[]): string | null {
+  return cachedQuery(`git-base\0${args.join('\0')}\0${root}`, () => gitUncached(root, args));
+}
+
+function gitUncached(root: string, args: readonly string[]): string | null {
   try {
     return execFileSync(
       'git',

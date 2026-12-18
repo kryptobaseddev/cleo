@@ -17,7 +17,7 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { execGitSync } from '@cleocode/paths';
+import { cachedQuery, execGitSync } from '@cleocode/paths';
 
 const execFileAsync = promisify(execFile);
 
@@ -135,7 +135,10 @@ export function countUnmergedCommits(
  */
 export function getGitRoot(projectRoot: string): string {
   try {
-    return gitSync(['rev-parse', '--show-toplevel'], projectRoot);
+    // T15078: asked once per path inside a read-only command's query scope.
+    return cachedQuery(`git\0rev-parse\0--show-toplevel\0${projectRoot}`, () =>
+      gitSync(['rev-parse', '--show-toplevel'], projectRoot),
+    );
   } catch {
     throw new Error(`Not a git repository: ${projectRoot}`);
   }

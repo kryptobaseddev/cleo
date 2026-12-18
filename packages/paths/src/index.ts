@@ -61,6 +61,8 @@ export {
   type BoundedExecDefaults,
   boundedExecOptions,
   boundedGitExec,
+  cachedQuery,
+  clearQueryCache,
   type ExecPathOptions,
   execGitSync,
   executableNames,
@@ -79,6 +81,7 @@ export {
   type SpawnInvocation,
   shellInvocation,
   splitPathEnv,
+  withQueryCache,
 } from './exec-path.js';
 export {
   type EnforceOptions,

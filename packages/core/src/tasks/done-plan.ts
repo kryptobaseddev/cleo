@@ -45,7 +45,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, withQueryCache } from '@cleocode/paths';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
@@ -1837,7 +1837,8 @@ export async function planTaskDone(
   opts: DeriveTaskEvidenceOptions = {},
 ): Promise<EngineResult<DonePlan>> {
   try {
-    return engineSuccess(await deriveTaskEvidence(taskId, opts));
+    // T15078: the plan is read-only, so each git/gh question is asked once.
+    return engineSuccess(await withQueryCache(() => deriveTaskEvidence(taskId, opts)));
   } catch (err) {
     // @sync-invariant none:input-shape the read-only plan writes nothing; its failure is reported as is
     return cleoErrorToEngineResult<DonePlan>(err, 'E_DONE_PLAN_FAILED', 'cleo done --plan failed');

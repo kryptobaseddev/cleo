@@ -16,6 +16,7 @@
  * @task T12605
  */
 
+import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type ExecFileSyncOptions,
   type ExecFileSyncOptionsWithStringEncoding,
@@ -791,4 +792,69 @@ export function execGitSync(
   } catch (err) {
     throw asGitError(err);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped query cache (T15078)
+// ---------------------------------------------------------------------------
+
+/**
+ * The query scope, created on first use: `node:async_hooks` loads only when a
+ * read-only command opens a scope, never on the CLI startup path.
+ */
+let queryScope: AsyncLocalStorage<Map<string, unknown>> | undefined;
+
+/**
+ * Run `fn` with a fresh cache for read-only subprocess queries (`git`, `gh`),
+ * or the caller's cache when one is already active (T15078).
+ *
+ * A read-only command such as `cleo done --plan` or `cleo resume` asks git
+ * the same question from several modules (the toplevel, the worktree list,
+ * origin's default branch), each a separate child process. Inside a scope the
+ * first answer to a key is kept and every later {@link cachedQuery} reuses it;
+ * outside one nothing is cached, so a long-lived process or a command that
+ * changes the repository always sees fresh answers. Use it only around work
+ * that does not change what the cached queries answer, or that calls
+ * {@link clearQueryCache} after it does.
+ *
+ * @param fn - The read-only work.
+ * @returns What `fn` returns.
+ * @example
+ * ```ts
+ * const plan = await withQueryCache(() => deriveTaskEvidence(taskId));
+ * ```
+ */
+export function withQueryCache<T>(fn: () => T): T {
+  queryScope ??= new (process.getBuiltinModule('node:async_hooks').AsyncLocalStorage)();
+  return queryScope.getStore() ? fn() : queryScope.run(new Map(), fn);
+}
+
+/**
+ * The cached answer to `key` in the active {@link withQueryCache} scope,
+ * computing it on first ask. A throw is never cached. Outside a scope it just
+ * computes.
+ *
+ * @param key - The query, including everything its answer depends on (argv, cwd).
+ * @param compute - Runs the query.
+ * @returns The answer.
+ * @example
+ * ```ts
+ * cachedQuery(`git\0rev-parse\0--show-toplevel\0${cwd}`, () => run(cwd));
+ * ```
+ */
+export function cachedQuery<T>(key: string, compute: () => T): T {
+  const cache = queryScope?.getStore();
+  if (!cache) return compute();
+  if (cache.has(key)) return cache.get(key) as T;
+  const value = compute();
+  cache.set(key, value);
+  return value;
+}
+
+/**
+ * Drop every answer the active {@link withQueryCache} scope holds, after the
+ * scope changed the repository (a `git fetch`). A no-op outside a scope.
+ */
+export function clearQueryCache(): void {
+  queryScope?.getStore()?.clear();
 }
