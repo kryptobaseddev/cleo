@@ -12,10 +12,11 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import type { DatabaseSync as _DatabaseSyncType, StatementSync } from 'node:sqlite';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts';
 import { VAULT_REMOTE_PATH_PREFIX } from '@cleocode/paths';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { relocateDatabase } from '../portable-bundle-relocate.js';
 import { scrubAuditSecrets } from '../sync/audit-scrub.js';
 import {
   BARE_ACCOUNTS_TABLE,
@@ -54,8 +55,9 @@ import {
 
 const _require = createRequire(import.meta.url);
 type DatabaseSync = _DatabaseSyncType;
-const { DatabaseSync } = _require('node:sqlite') as {
+const { DatabaseSync, StatementSync: StatementSyncClass } = _require('node:sqlite') as {
   DatabaseSync: new (...args: ConstructorParameters<typeof _DatabaseSyncType>) => DatabaseSync;
+  StatementSync: { prototype: StatementSync };
 };
 
 const KEY = crypto.randomBytes(32);
@@ -1345,5 +1347,162 @@ describe('carry takes file-state keys from the snapshot, machine keys from the l
         });
       }
     }
+  });
+});
+
+describe('restore reads are bounded (T15132)', () => {
+  /** Bytes of one payload cell: far more than a page of key and local columns. */
+  const PAYLOAD = 64 * 1024;
+  /** A read returning more than this materialized payload, not a bounded page. */
+  const READ_CAP = 4 * PAYLOAD;
+  /** Rowids across two keyset pages, plus a negative and a 64-bit one. */
+  const ROWIDS = [-5n, ...Array.from({ length: 160 }, (_, i) => BigInt(i + 1)), 2n ** 62n];
+  /** The payload row `rid` carries, built in SQL so the fixture never holds it in JS. */
+  const payloadSql = (rid: string) =>
+    `'row ' || ${rid} || ' /A/root ' || hex(zeroblob(${PAYLOAD / 2}))`;
+
+  /** The largest result (string and blob bytes) any `StatementSync#all` call returned during `fn`. */
+  function largestRead(fn: () => void): number {
+    const spy = vi.spyOn(StatementSyncClass.prototype, 'all');
+    try {
+      fn();
+      let max = 0;
+      for (const r of spy.mock.results) {
+        if (r.type !== 'return') continue;
+        let bytes = 0;
+        for (const row of r.value) {
+          for (const v of Object.values(row)) {
+            if (typeof v === 'string') bytes += v.length;
+            else if (v instanceof Uint8Array) bytes += v.byteLength;
+          }
+        }
+        max = Math.max(max, bytes);
+      }
+      return max;
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  /** `brain_observations` with a large narrative on every row, `prune_candidate` and `tree_id` set. */
+  function observations(name: string, prune: number, rowids: readonly bigint[]): string {
+    const f = path.join(tmp, `${name}.db`);
+    const db = new DatabaseSync(f);
+    db.exec(
+      'CREATE TABLE brain_observations (id TEXT PRIMARY KEY, narrative TEXT NOT NULL, prune_candidate INTEGER, tree_id INTEGER)',
+    );
+    const ins = db.prepare(
+      `INSERT INTO brain_observations (rowid, id, narrative, prune_candidate, tree_id) VALUES (?1, 'O' || ?1, ${payloadSql('?1')}, ?2, 7)`,
+    );
+    ins.setReadBigInts(true); // the 64-bit rowid comes back as lastInsertRowid
+    for (const rid of rowids) ins.run(rid, prune);
+    db.close();
+    return f;
+  }
+
+  /** Every row of `f` still holds its exact narrative (checked in SQL), and its local state. */
+  function state(f: string) {
+    const db = new DatabaseSync(f, { readOnly: true });
+    try {
+      const intact = db
+        .prepare(
+          `SELECT count(*) AS n FROM brain_observations WHERE id = 'O' || rowid AND narrative = ${payloadSql('rowid')}`,
+        )
+        .get();
+      const select = db.prepare(
+        'SELECT rowid AS rid, prune_candidate, tree_id FROM brain_observations ORDER BY rowid',
+      );
+      select.setReadBigInts(true);
+      const local = select.all();
+      return { intact: Number(intact?.['n']), local };
+    } finally {
+      db.close();
+    }
+  }
+
+  it('the fixture exercises a scrubbed local column and a stripped column', () => {
+    expect(vaultLocalColumns('project', 'brain_observations')).toContain('prune_candidate');
+    expect(vaultStripColumns('project')['brain_observations']).toContain('tree_id');
+  });
+
+  it('a restore with no live store scrubs every row without reading its payload', () => {
+    const staged = observations('staged', 1, ROWIDS);
+    let out: ReturnType<typeof carryMachineState> | undefined;
+    const largest = largestRead(() => {
+      out = carryMachineState(staged, null, 'project', { snapshotRoot: '/A/root' });
+    });
+    expect(largest).toBeLessThan(READ_CAP);
+    const s = state(staged);
+    expect(s.intact).toBe(ROWIDS.length);
+    expect(s.local).toEqual(ROWIDS.map((rid) => ({ rid, prune_candidate: null, tree_id: null })));
+    expect(out?.scrubbed).toEqual([{ table: 'brain_observations', rows: ROWIDS.length }]);
+  });
+
+  it("a restore over a live store carries this machine's values by key and scrubs the rest", () => {
+    const staged = observations('staged', 1, ROWIDS);
+    const mine = ROWIDS.filter((rid) => rid % 2n === 0n);
+    const live = observations('live', 2, mine);
+    let out: ReturnType<typeof carryMachineState> | undefined;
+    const largest = largestRead(() => {
+      out = carryMachineState(staged, live, 'project', { snapshotRoot: '/A/root' });
+    });
+    expect(largest).toBeLessThan(READ_CAP);
+    const s = state(staged);
+    expect(s.intact).toBe(ROWIDS.length);
+    expect(s.local).toEqual(
+      ROWIDS.map((rid) => ({
+        rid,
+        prune_candidate: mine.includes(rid) ? 2n : null,
+        tree_id: null,
+      })),
+    );
+    expect(out?.carried).toEqual([
+      { table: 'brain_observations', columns: ['prune_candidate'], rows: mine.length },
+    ]);
+    expect(out?.scrubbed).toEqual([
+      { table: 'brain_observations', rows: ROWIDS.length - mine.length },
+    ]);
+  });
+
+  it('relocation pages the rows that mention the old root and rewrites every path', () => {
+    const f = path.join(tmp, 'relocate.db');
+    const db = new DatabaseSync(f);
+    db.exec('CREATE TABLE tasks_tasks (id TEXT PRIMARY KEY, notes TEXT, file_path TEXT)');
+    const ins = db.prepare(
+      `INSERT INTO tasks_tasks (rowid, id, notes, file_path) VALUES (?1, 'T' || ?1, ${payloadSql('?1')}, '/A/root/src/' || ?1 || '.ts')`,
+    );
+    ins.setReadBigInts(true);
+    for (const rid of ROWIDS) ins.run(rid);
+    db.close();
+    const report = {
+      fromRoot: '/A/root',
+      toRoot: '/B/here',
+      rewritten: [],
+      leftUnderOldRoot: [],
+      leftOutsideRoot: [],
+      rewrittenTargetMissing: [],
+    };
+    const largest = largestRead(() => {
+      relocateDatabase(f, 'cleo.db', '/A/root', '/B/here', report);
+    });
+    expect(largest).toBeLessThan(READ_CAP);
+    const read = new DatabaseSync(f, { readOnly: true });
+    try {
+      expect(
+        read
+          .prepare(
+            `SELECT count(*) AS n FROM tasks_tasks WHERE notes = ${payloadSql('rowid')} AND file_path = '/B/here/src/' || rowid || '.ts'`,
+          )
+          .get()?.['n'],
+      ).toBe(ROWIDS.length);
+    } finally {
+      read.close();
+    }
+    expect(report.rewritten).toMatchObject([
+      { location: 'cleo.db:tasks_tasks.file_path', count: ROWIDS.length },
+    ]);
+    expect(report.leftUnderOldRoot).toMatchObject([
+      { location: 'cleo.db:tasks_tasks.notes', count: ROWIDS.length },
+    ]);
   });
 });
