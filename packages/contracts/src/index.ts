@@ -1886,10 +1886,7 @@ export {
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
   LEAD_RUNNER_TOOL_NAME,
-  WORKER_MCP_CODEX_IGNORE,
-  WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_LABEL_PREFIX,
-  WORKER_MCP_PROFILE_FILES,
 } from './operations/orchestrate.js';
 // === Operation Output Contracts (T11692 / DHQ-057 — per-op result shape SSoT) ===
 // OUTPUT-side mirror of the input contracts. Surfaces the LAFS envelope `data`

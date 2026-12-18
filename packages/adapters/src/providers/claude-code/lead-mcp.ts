@@ -37,9 +37,9 @@ import {
   LEAD_MAILBOX_MCP_SERVER,
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
-  WORKER_MCP_PROFILE_FILES,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
+import { WORKER_MCP_PROFILE_FILES } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
 
 /** One Claude Code MCP server entry, kept verbatim. */

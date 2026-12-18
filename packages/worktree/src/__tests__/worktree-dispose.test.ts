@@ -28,10 +28,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  WORKER_MCP_CODEX_IGNORE,
-  WORKER_MCP_CODEX_MARKER,
-} from '@cleocode/contracts/operations/orchestrate.js';
+import { WORKER_MCP_CODEX_IGNORE, WORKER_MCP_CODEX_MARKER } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { computeProjectHash, resolveWorktreeRootForHash } from '../paths.js';
 import { destroyWorktree } from '../worktree-destroy.js';

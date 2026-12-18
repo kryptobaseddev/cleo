@@ -36,13 +36,13 @@ import type {
   WorkerMcpReport,
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
+import { LEAD_MAILBOX_MCP_SERVER } from '@cleocode/contracts/operations/orchestrate.js';
 import {
-  LEAD_MAILBOX_MCP_SERVER,
+  findOnPath,
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
-} from '@cleocode/contracts/operations/orchestrate.js';
-import { findOnPath } from '@cleocode/paths';
+} from '@cleocode/paths';
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';

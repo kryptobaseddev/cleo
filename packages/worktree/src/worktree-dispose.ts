@@ -54,11 +54,11 @@ import type {
   WorktreeArchiveReceipt,
 } from '@cleocode/contracts';
 import {
+  boundedExecOptions,
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
-} from '@cleocode/contracts/operations/orchestrate.js';
-import { boundedExecOptions } from '@cleocode/paths';
+} from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
   removeDir as napiRemoveDir,
