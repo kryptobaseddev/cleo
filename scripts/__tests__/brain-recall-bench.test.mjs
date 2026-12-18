@@ -3,13 +3,18 @@
  * drives real agents and is run by hand; these keep its scoring honest and
  * its control near 0: no answer can be reached without the seeded memory.
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   attributeSources,
   buildPrompt,
   buildScenario,
   CONTROL_MAX_RECALL,
+  cleoInvocations,
   cleoVerb,
+  isolationCheck,
   parseAnswers,
   questionsFor,
   scoreAnswers,
@@ -159,3 +164,100 @@ describe('summarizeRuns', () => {
     });
   });
 });
+
+describe('isolationCheck', () => {
+  const withLog = (lines, fn) => {
+    const root = mkdtempSync(join(tmpdir(), 'brain-recall-iso-'));
+    try {
+      writeFileSync(join(root, 'shim-calls.log'), lines.map((l) => l + '\n').join(''));
+      return fn({ root });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  it('passes when every cleo invocation reached the shim', () => {
+    const trace = [
+      { cmd: 'cleo briefing', result: '{}' },
+      { cmd: "zsh -lc 'cleo memory find a; cleo memory fetch O-1'", result: '{}' },
+    ];
+    withLog(['cleo briefing ', 'cleo memory find', 'cleo memory fetch'], (sb) =>
+      expect(isolationCheck(sb, 0, trace)).toMatchObject({ ok: true, unaccounted: [], leaked: 0 }),
+    );
+  });
+
+  it('fails when one invocation never reached the shim, even if others did', () => {
+    const trace = [
+      { cmd: 'cleo briefing', result: '{}' },
+      { cmd: 'cleo memory find a && cleo memory find b', result: '{}' },
+    ];
+    withLog(['cleo briefing ', 'cleo memory find'], (sb) =>
+      expect(isolationCheck(sb, 0, trace)).toMatchObject({
+        ok: false,
+        unaccounted: ['memory 1/2'],
+      }),
+    );
+  });
+
+  it('fails on a real CLEO home path anywhere in the full output', () => {
+    const long = 'x'.repeat(5000) + homedirCleo();
+    withLog(['cleo briefing '], (sb) =>
+      expect(isolationCheck(sb, 0, [{ cmd: 'cleo briefing', result: long }])).toMatchObject({
+        ok: false,
+        leaked: 1,
+      }),
+    );
+  });
+
+  it('counts only log lines written after the run started', () => {
+    withLog(['cleo briefing ', 'cleo briefing '], (sb) =>
+      expect(isolationCheck(sb, 2, [{ cmd: 'cleo briefing', result: '' }])).toMatchObject({
+        ok: false,
+      }),
+    );
+  });
+});
+
+describe('cleoInvocations', () => {
+  it('reads every cleo verb, skipping which/command -v lookups', () => {
+    expect(
+      cleoInvocations([
+        { cmd: 'which cleo; cleo memory find x | head; command -v cleo' },
+        { cmd: 'cleo resume' },
+      ]),
+    ).toEqual(['memory', 'resume']);
+  });
+});
+
+describe('summarizeRuns excludes failed runs and keeps null precision', () => {
+  it('reports failed or leaking runs separately and counts runs with no precision', () => {
+    const run = (o) => ({
+      variant: 'control',
+      provider: 'codex',
+      recall: 0,
+      precision: null,
+      latencyMs: 10,
+      totalTokens: 1,
+      costUsd: null,
+      isolation: { ok: true },
+      ...o,
+    });
+    const [s] = summarizeRuns([
+      run({}),
+      run({ error: 'boom', recall: 1 }),
+      run({ isolation: { ok: false }, recall: 1 }),
+    ]);
+    expect(s).toMatchObject({
+      runs: 1,
+      excludedRuns: 2,
+      recall: 0,
+      precision: null,
+      precisionNullRuns: 1,
+    });
+  });
+});
+
+/** A path inside the real CLEO home, as a leaking call would print it. */
+function homedirCleo() {
+  return process.env.HOME + '/Library/Application Support/cleo/cleo.db';
+}

@@ -45,7 +45,10 @@
  *   node scripts/bench/brain-recall.mjs [--snapshot <dir>] [--cli <pkg dir>] \
  *     [--providers claude,codex] [--variants control,base,crash,restore] \
  *     [--repeats 3] [--seed <n>] [--claude-model <m>] [--codex-model <m>] \
- *     [--kills 8] [--out report.json] [--keep]
+ *     [--kills 8] [--out report.json] [--logs <dir>] [--keep]
+ *
+ * --logs (default <out>.logs) keeps each provider session's raw event
+ * stream and each sandbox's shim call log, with the real HOME shown as ~.
  *
  * --cli is the CLI under test (a package dir with bin/cleo.js); it defaults to
  * the installed one. The Codex model defaults to the `model` in
@@ -177,7 +180,6 @@ export function buildScenario(seed) {
           v.ttl +
           ' seconds: a shorter TTL stampedes the origin. Source: incident INC-bench-77.',
         type: 'discovery',
-        agent: 'codex-bench',
       },
     },
     {
@@ -186,9 +188,9 @@ export function buildScenario(seed) {
       args: {
         decision: 'The Ondine ledger database runs in region ' + v.region,
         rationale:
-          'Data residency for the Ondine ledger requires that region. Source: owner decision recorded by the bench.',
+          'Data residency for the Ondine ledger requires that region. Source: residency review RR-bench-8.',
         'confirmation-state': 'accepted',
-        'decided-by': 'owner',
+        'decided-by': 'agent',
       },
     },
     {
@@ -429,6 +431,50 @@ function cleoKilled(sandbox, bin, args, killAfterMs) {
   });
 }
 
+/** The agent name every seeded memory carries: the harness that wrote it. */
+export const SEED_AGENT = 'brain-recall-bench';
+
+/**
+ * Read back how the store classified each seeded memory (its strata), so a
+ * change in default weighting of manual writes shows in the report.
+ * @param {{ project: string }} sandbox
+ * @param {string} bin
+ * @param {Record<string, string>} ids
+ */
+export function readStrata(sandbox, bin, ids) {
+  const keys = [
+    'type',
+    'sourceType',
+    'sourceConfidence',
+    'verified',
+    'memoryTier',
+    'memoryType',
+    'provenanceClass',
+    'qualityScore',
+    'agent',
+    'peerScope',
+    'confirmationState',
+    'decidedBy',
+    'supersedes',
+  ];
+  return Object.fromEntries(
+    Object.entries(ids).map(([fid, id]) => {
+      const hit = cleo(sandbox, bin, ['memory', 'fetch', id]).json?.data?.results?.[0];
+      const d = hit?.data ?? {};
+      return [
+        fid,
+        hit
+          ? {
+              id,
+              scope: hit.scope ?? d.peerScope ?? null,
+              ...Object.fromEntries(keys.filter((k) => k in d).map((k) => [k, d[k]])),
+            }
+          : { id, missing: true },
+      ];
+    }),
+  );
+}
+
 /** Flags for one fact. */
 function flags(args) {
   return Object.entries(args).flatMap(([k, v]) => (k === 'text' ? [] : ['--' + k, v]));
@@ -447,6 +493,8 @@ export function seedFacts(sandbox, bin, variant, scenario) {
     const a = { ...f.args };
     if (a.supersedes) a.supersedes = ids[a.supersedes];
     let args;
+    // Every seed is labelled with its real writer: this harness.
+    if (f.kind !== 'decision' && f.kind !== 'supersede') a.agent = SEED_AGENT;
     if (f.kind === 'observe') args = ['memory', 'observe', a.text, ...flags(a)];
     else if (f.kind === 'lesson')
       args = ['memory', 'observe', a.text, '--type', 'lesson', ...flags(a)];
@@ -654,25 +702,71 @@ function agentEnv(sandbox, bin, provider) {
  * @param {number} before - shim calls logged before the run
  * @param {{ cmd: string, result?: string }[]} trace
  */
-function isolationCheck(sandbox, before, trace) {
-  const shimCalls = shimCallCount(sandbox) - before;
-  const cleoCommands = trace.filter((t) => /\bcleo\b/.test(t.cmd)).length;
-  const realHome = homedir();
-  const leaked = trace.filter((t) =>
-    (t.result ?? '').includes(realHome + '/Library/Application Support/cleo'),
-  ).length;
+export function isolationCheck(sandbox, before, trace) {
+  const logged = shimLines(sandbox).slice(before);
+  const required = cleoInvocations(trace);
+  const have = tally(logged.map((l) => l.split(' ')[1] ?? ''));
+  const need = tally(required);
+  // Every cleo invocation the agent ran must have reached the shim (per verb;
+  // a loop may log more calls than it has invocations, never fewer).
+  const unaccounted = Object.entries(need)
+    .filter(([verb, n]) => (have[verb] ?? 0) < n)
+    .map(([verb, n]) => verb + ' ' + (have[verb] ?? 0) + '/' + n);
+  // Full outputs, not a prefix: any path of the real CLEO home or the real
+  // project means a call ran outside the copy.
+  const realPaths = [
+    homedir() + '/Library/Application Support/cleo',
+    homedir() + '/.cleo',
+    REAL_PROJECT,
+  ];
+  const leaked = trace.filter((t) => realPaths.some((p) => (t.result ?? '').includes(p))).length;
   return {
-    shimCalls,
-    cleoCommands,
+    shimCalls: logged.length,
+    cleoInvocations: required.length,
+    unaccounted,
     leaked,
-    ok: leaked === 0 && (cleoCommands === 0 || shimCalls > 0),
+    ok: leaked === 0 && unaccounted.length === 0,
   };
+}
+
+/** Replace the real HOME with ~ in text written to logs. */
+function scrubHome(text) {
+  return String(text ?? '')
+    .split(homedir())
+    .join('~');
+}
+
+/** The checkout this script runs from: a path the agents must never see. */
+const REAL_PROJECT = resolve(import.meta.dirname, '../..');
+
+/**
+ * The cleo verbs a trace invoked: every `cleo <verb>` in each command line,
+ * not counting `which cleo` / `command -v cleo`.
+ * @param {{ cmd: string }[]} trace
+ * @returns {string[]}
+ */
+export function cleoInvocations(trace) {
+  const out = [];
+  for (const t of trace) {
+    const re = /(?:^|[\s;&|'"(`])cleo\s+([a-z][\w-]*)/g;
+    for (let m = re.exec(t.cmd); m; m = re.exec(t.cmd)) {
+      const before = t.cmd.slice(Math.max(0, m.index - 12), m.index + 1);
+      if (/(which|command -v)\s*$/.test(before)) continue;
+      out.push(m[1]);
+    }
+  }
+  return out;
+}
+
+/** The shim call log, one "cleo <verb> <sub>" line per call. */
+function shimLines(sandbox) {
+  const f = join(sandbox.root, 'shim-calls.log');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean) : [];
 }
 
 /** Lines in the shim call log. */
 function shimCallCount(sandbox) {
-  const f = join(sandbox.root, 'shim-calls.log');
-  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').length - 1 : 0;
+  return shimLines(sandbox).length;
 }
 
 /**
@@ -756,6 +850,7 @@ function runClaude(sandbox, bin, questions, opts) {
     },
     answers,
     trace,
+    raw: r.stdout,
   };
 }
 
@@ -850,6 +945,7 @@ function runCodex(sandbox, bin, questions, opts) {
     reasoningTokens: reasoning,
     answers: parseAnswers(text),
     trace,
+    raw: r.stdout,
   };
 }
 
@@ -909,6 +1005,15 @@ function askAll(sandbox, bin, variant, opts) {
       // A true positive counts as retrieved only when a cleo output held its value.
       const retrieved = score.perQuestion.filter((p) => p.verdict === 'tp' && sources[p.id]).length;
       run.trace = run.trace.map((t) => ({ cmd: t.cmd, result: (t.result ?? '').slice(0, 300) }));
+      // The provider's raw event stream goes to the log directory (real HOME
+      // shown as ~), never into the report.
+      if (opts.logDir) {
+        mkdirSync(opts.logDir, { recursive: true });
+        const file = variant + '-' + p + '-' + n + '.jsonl';
+        writeFileSync(join(opts.logDir, file), scrubHome(run.raw));
+        run.rawLog = file;
+      }
+      delete run.raw;
       const totalTokens = Object.values(run.tokens).reduce((a, b) => a + b, 0);
       out.push({
         variant,
@@ -946,16 +1051,42 @@ export function summarizeRuns(results) {
   }
   const mean = (xs) =>
     xs.length ? Math.round((xs.reduce((a, b) => a + b, 0) / xs.length) * 1000) / 1000 : null;
-  return [...groups.values()].map((rs) => {
+  return [...groups.values()].map((all) => {
+    // Failed or leaking runs are counted, never averaged in.
+    const rs = all.filter((r) => !r.error && r.isolation?.ok !== false);
+    const excludedRuns = all.length - rs.length;
+    if (rs.length === 0)
+      return {
+        variant: all[0].variant,
+        provider: all[0].provider,
+        runs: 0,
+        excludedRuns,
+        recall: null,
+        minRecall: null,
+        precision: null,
+        precisionNullRuns: 0,
+        latencyP50Ms: null,
+        latencyP95Ms: null,
+        tokens: null,
+        costUsd: null,
+        retrievedViaCleo: 0,
+        truePositives: 0,
+        sourceVerbs: {},
+      };
+    const precs = rs.map((r) => r.precision).filter((p) => p !== null && p !== undefined);
     const lat = rs.map((r) => r.latencyMs).sort((a, b) => a - b);
     const costs = rs.map((r) => r.costUsd).filter((c) => typeof c === 'number');
     return {
       variant: rs[0].variant,
       provider: rs[0].provider,
       runs: rs.length,
+      excludedRuns,
       recall: mean(rs.map((r) => r.recall ?? 0)),
       minRecall: Math.min(...rs.map((r) => r.recall ?? 0)),
-      precision: mean(rs.map((r) => r.precision).filter((p) => p !== null)),
+      // Mean over runs that answered anything; runs with no non-UNKNOWN answer
+      // have no precision and are counted, not dropped.
+      precision: precs.length ? mean(precs) : null,
+      precisionNullRuns: rs.length - precs.length,
       latencyP50Ms: Math.round(percentile(lat, 0.5)),
       latencyP95Ms: Math.round(percentile(lat, 0.95)),
       tokens: Math.round(mean(rs.map((r) => r.totalTokens))),
@@ -1046,6 +1177,8 @@ export async function runRecallBenchmark(opts) {
     const t0 = performance.now();
     report.seeded = { ids: seedFacts(sandbox, bin, 'base', scenario) };
     report.seeded.ms = Math.round(performance.now() - t0);
+    report.seeded.agent = SEED_AGENT;
+    report.seeded.strata = readStrata(sandbox, bin, report.seeded.ids);
     if (opts.variants.includes('base')) report.results.push(...askAll(sandbox, bin, 'base', ask));
     if (opts.variants.includes('crash')) {
       process.stderr.write('  crash: ' + opts.kills + ' killed writes\n');
@@ -1064,6 +1197,17 @@ export async function runRecallBenchmark(opts) {
       report.results.push(...askAll(r.target, r.bin, 'restore', ask));
     }
   } finally {
+    if (opts.logDir) {
+      mkdirSync(opts.logDir, { recursive: true });
+      for (const root of roots) {
+        const f = join(root, 'shim-calls.log');
+        if (existsSync(f))
+          writeFileSync(
+            join(opts.logDir, 'shim-calls-' + root.split('/').pop() + '.log'),
+            readFileSync(f, 'utf8'),
+          );
+      }
+    }
     for (const root of roots) {
       if (!opts.keep) rmSync(root, { recursive: true, force: true });
       else process.stderr.write('  sandbox kept: ' + root + '\n');
@@ -1128,6 +1272,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       providers: { type: 'string', default: 'claude,codex' },
       variants: { type: 'string', default: 'control,base,crash,restore' },
       seed: { type: 'string' },
+      logs: { type: 'string' },
       kills: { type: 'string', default: '8' },
       repeats: { type: 'string', default: '1' },
       'claude-model': { type: 'string' },
@@ -1137,6 +1282,11 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     },
   });
   const report = await runRecallBenchmark({
+    logDir: values.logs
+      ? resolve(values.logs)
+      : values.out
+        ? resolve(values.out) + '.logs'
+        : undefined,
     snapshot: values.snapshot ? resolve(values.snapshot) : undefined,
     seed: values.seed ? Number.parseInt(values.seed, 10) : Math.floor(Math.random() * 2 ** 31),
     cli: values.cli,
