@@ -1,0 +1,179 @@
+/**
+ * T15072: on a POSIX install, an exec of `cleo` runs the CLI in ONE node
+ * process (bin/launcher.sh passes the heap cap), and a heap abort is still the
+ * E_CLI_ABORTED envelope with exit 1.
+ *
+ * @task T15072
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { installLauncher, NODE_SHEBANG, SH_SHEBANG } from '../../../bin/install-launcher.js';
+
+const BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../bin');
+const posix = process.platform !== 'win32';
+
+let dir: string | undefined;
+afterEach(() => {
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = undefined;
+});
+
+/** An installed package whose "CLI" is the given script; returns its bin/cleo.js. */
+function installedPkg(cliSource: string, heapMb = 512): string {
+  dir = mkdtempSync(join(tmpdir(), 'cleo-t15072-'));
+  const pkg = join(dir, 'node_modules', '@cleocode', 'cleo');
+  mkdirSync(join(pkg, 'bin'), { recursive: true });
+  mkdirSync(join(pkg, 'dist', 'cli'), { recursive: true });
+  for (const f of ['cleo.js', 'heap-cap.js', 'launcher.sh', 'install-launcher.js']) {
+    copyFileSync(join(BIN_DIR, f), join(pkg, 'bin', f));
+  }
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
+  writeFileSync(join(pkg, 'dist', 'cli', 'index.js'), cliSource);
+  expect(installLauncher(pkg, { platform: 'linux', heapMb })).toMatchObject({ installed: true });
+  return join(pkg, 'bin', 'cleo.js');
+}
+
+/** The test env: our node first on PATH, no inherited heap settings. */
+function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const e: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: dirname(process.execPath) + delimiter + (process.env.PATH ?? ''),
+  };
+  delete e.NODE_OPTIONS;
+  delete e.CLEO_MAX_OLD_SPACE_MB;
+  return { ...e, ...extra };
+}
+
+/** Exec the installed bin the way a shell runs `cleo`: through its shebang. */
+function exec(bin: string, args: string[], extra: Record<string, string> = {}, input?: string) {
+  return spawnSync(bin, args, { env: env(extra), encoding: 'utf8', input, timeout: 30_000 });
+}
+
+const REPORT_PROCESS =
+  "import { execFileSync } from 'node:child_process';\n" +
+  "const parent = execFileSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8' }).trim();\n" +
+  'process.stdout.write(JSON.stringify({ execArgv: process.execArgv, parent }));\n';
+
+describe.runIf(posix)('installed launcher (T15072)', () => {
+  it('runs a store command in exactly one node process, under the install-time cap', () => {
+    const run = exec(installedPkg(REPORT_PROCESS), ['show', 'T1']);
+    expect(run.status).toBe(0);
+    const report = JSON.parse(run.stdout) as { execArgv: string[]; parent: string };
+    expect(report.execArgv).toContain('--max-old-space-size=512');
+    // The CLI's parent is the sh launcher, not a second node.
+    expect(basename(report.parent)).not.toMatch(/node/);
+  });
+
+  it('reports a heap abort as the E_CLI_ABORTED envelope with exit 1, not SIGABRT / 134', () => {
+    const run = exec(installedPkg("process.kill(process.pid, 'SIGABRT');\n"), ['show', 'T1']);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(1);
+    const envelope = JSON.parse(run.stdout.trim().split('\n').pop() as string);
+    expect(envelope).toMatchObject({
+      success: false,
+      error: { code: 1, codeName: 'E_CLI_ABORTED', retryable: false },
+    });
+    expect(envelope.error.message).toContain('512 MB');
+    expect(envelope.error.message).toContain('"Reached heap limit"');
+    expect(envelope.error.fix).toContain('"cleo doctor"');
+    expect(run.stderr).toContain('cleo: E_CLI_ABORTED:');
+  });
+
+  it('turns a real V8 heap-limit abort into the envelope (CLEO_MAX_OLD_SPACE_MB override)', () => {
+    const bin = installedPkg(
+      'const keep = [];\nfor (;;) keep.push(new Array(1e5).fill(keep.length));\n',
+    );
+    const run = exec(bin, ['show', 'T1'], { CLEO_MAX_OLD_SPACE_MB: '32' });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('heap');
+    const envelope = JSON.parse(run.stdout.trim().split('\n').pop() as string);
+    expect(envelope.error).toMatchObject({ codeName: 'E_CLI_ABORTED' });
+    expect(envelope.error.message).toContain('32 MB');
+  });
+
+  it("keeps an operator's NODE_OPTIONS cap, never lowering it", () => {
+    const run = exec(installedPkg(REPORT_PROCESS), ['show', 'T1'], {
+      NODE_OPTIONS: '--max-old-space-size=4096',
+    });
+    expect(run.status).toBe(0);
+    expect((JSON.parse(run.stdout) as { execArgv: string[] }).execArgv).toContain(
+      '--max-old-space-size=4096',
+    );
+  });
+
+  it('passes stdin, arguments and the exit code through', () => {
+    const bin = installedPkg(
+      "import { readFileSync } from 'node:fs';\n" +
+        "process.stdout.write(readFileSync(0, 'utf8') + '|' + process.argv.slice(2).join(','));\n" +
+        'process.exitCode = 7;\n',
+    );
+    const run = exec(bin, ['add', 'a b'], {}, 'from-stdin');
+    expect(run.stdout).toBe('from-stdin|add,a b');
+    expect(run.status).toBe(7);
+  });
+
+  it('forwards SIGTERM, so the CLI never outlives the launcher', async () => {
+    const bin = installedPkg(
+      "process.stdout.write(String(process.pid) + '\\n');\nsetInterval(() => {}, 1000);\n",
+    );
+    const child = spawn(bin, ['show', 'T1'], { env: env() });
+    const cliPid = await new Promise<number>((done) =>
+      child.stdout.once('data', (b: Buffer) => done(Number(String(b).trim()))),
+    );
+    const closed = new Promise<NodeJS.Signals | null>((done) =>
+      child.on('close', (_c, s) => done(s)),
+    );
+    child.kill('SIGTERM');
+    expect(await closed).toBe('SIGTERM');
+    expect(() => process.kill(cliPid, 0)).toThrow();
+  });
+
+  it('still runs as JavaScript under node (the prelude is a JS statement)', () => {
+    const bin = installedPkg("process.stdout.write('ok');\n");
+    const run = spawnSync(process.execPath, [bin, 'show', 'T1'], {
+      env: env(),
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('ok');
+  });
+});
+
+describe('installLauncher (T15072)', () => {
+  it('rewrites only the first line, and a reinstall replaces its own prelude', () => {
+    const bin = installedPkg('', 512);
+    const original = readFileSync(join(BIN_DIR, 'cleo.js'), 'utf8').split('\n');
+    const once = readFileSync(bin, 'utf8').split('\n');
+    expect(once[0]).toBe(SH_SHEBANG);
+    expect(once.slice(2)).toEqual(original.slice(1));
+    installLauncher(dirname(dirname(bin)), { platform: 'linux', heapMb: 2048 });
+    const twice = readFileSync(bin, 'utf8').split('\n');
+    expect(twice[1]).toContain('CLEO_LAUNCH_HEAP_MB=2048;');
+    expect(twice.slice(2)).toEqual(original.slice(1));
+  });
+
+  it('never runs on Windows, in a source checkout, or over an unknown shim', () => {
+    const bin = installedPkg('', 512);
+    const pkg = dirname(dirname(bin));
+    expect(installLauncher(pkg, { platform: 'win32' })).toEqual({
+      installed: false,
+      reason: 'windows',
+    });
+    expect(installLauncher(resolve(BIN_DIR, '..'), { platform: 'linux' })).toEqual({
+      installed: false,
+      reason: 'not-installed-copy',
+    });
+    writeFileSync(bin, '#!/bin/sh\necho custom\n');
+    expect(installLauncher(pkg, { platform: 'linux' })).toEqual({
+      installed: false,
+      reason: 'unexpected-shim',
+    });
+    expect(readFileSync(join(BIN_DIR, 'cleo.js'), 'utf8').split('\n')[0]).toBe(NODE_SHEBANG);
+  });
+});

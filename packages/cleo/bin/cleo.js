@@ -43,9 +43,19 @@
  * in issue #1222 and the bare `exit 143` with no output in issue #1237. With
  * `spawn` plus the forwarders below, the child cannot outlive us.
  *
- * Re-exec costs one transient process and roughly 10 ms of extra Node boot
- * (measured 1.33 s vs 1.34 s end-to-end, i.e. inside run-to-run noise), which
- * is the right price for a fail-safe that works on every platform.
+ * Re-exec costs a second node boot: T15058 measured cleo show at p50 1177 ms
+ * through this shim against 1031 ms in one process. It stays as the fail-safe
+ * that works on every platform (Windows, a skipped postinstall, `node
+ * bin/cleo.js`).
+ *
+ * ## The installed launcher (T15072)
+ *
+ * On a POSIX install, postinstall (`./install-launcher.js`) rewrites the
+ * installed copy's first line into a `#!/bin/sh` prelude that sources
+ * `./launcher.sh`: sh starts node once with the cap, so the CLI lands in the
+ * branch below that imports it in-process, and sh reports a heap abort as the
+ * same E_CLI_ABORTED envelope. The prelude's second line is a JS string
+ * statement plus a comment, so this file still runs under node unchanged.
  */
 
 import { spawn } from 'node:child_process';
