@@ -143,6 +143,28 @@ function insideGitCheckout(dir: string): boolean {
 }
 
 /**
+ * The test sandbox holding `path`: the real path of the nearest directory at
+ * or above `path`'s directory that carries a {@link TEST_SANDBOX_MARKER}, or
+ * null when there is none or that directory lies inside a git checkout (a
+ * marker there was committed or planted).
+ *
+ * @param path - Any path; its directory and the ancestors are searched.
+ * @returns The sandbox root, or null.
+ * @task T15087
+ */
+export function testSandboxRoot(path: string): string | null {
+  let dir = dirname(path);
+  for (;;) {
+    if (existsSync(join(dir, TEST_SANDBOX_MARKER))) {
+      return insideGitCheckout(dir) ? null : realOrResolved(dir);
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
  * Whether a {@link TEST_SANDBOX_MARKER} sits in `path` or an ancestor, outside
  * any git checkout (a marker inside a checkout is refused). Also gates the
  * test suite's resource-sample fixture (T14282).
@@ -151,13 +173,7 @@ function insideGitCheckout(dir: string): boolean {
  * @returns `true` when `path` is a test fixture.
  */
 export function insideTestSandbox(path: string): boolean {
-  let dir = dirname(path);
-  for (;;) {
-    if (existsSync(join(dir, TEST_SANDBOX_MARKER))) return !insideGitCheckout(dir);
-    const parent = dirname(dir);
-    if (parent === dir) return false;
-    dir = parent;
-  }
+  return testSandboxRoot(path) !== null;
 }
 
 /**

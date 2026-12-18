@@ -8,7 +8,7 @@
  * @task T13336
  */
 
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -21,8 +21,10 @@ import {
   resolveStoreSyncMode,
 } from '../dual-scope-db.js';
 import { captureBracketHooks, dropCaptureTriggers, setCaptureEnabled } from '../sync/capture.js';
-import { activeReplica } from '../sync/replica.js';
+import { repairSuspectTables } from '../sync/repair.js';
+import { activeReplica, listReplicas } from '../sync/replica.js';
 import { classifyStoreTriggers } from '../sync/trigger-classes.js';
+import { TEST_SANDBOX_MARKER } from '../worktree-build-guard.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
 const REPO = resolve(import.meta.dirname, '../../../../..');
@@ -75,7 +77,7 @@ afterEach(() => {
 
 describe('resolveStoreSyncMode', () => {
   it('is live only for a canonical, non-dedicated store path', () => {
-    expect(resolveStoreSyncMode('project', '/p/.cleo/cleo.db')).toBe('live');
+    expect(resolveStoreSyncMode('project', dbPath)).toBe('live');
     expect(resolveStoreSyncMode('global', join(home, 'cleo.db'))).toBe('live');
     expect(resolveStoreSyncMode('project', '/p/.cleo/backups/sqlite/cleo-1.db')).toBe('off');
     expect(resolveStoreSyncMode('project', '/tmp/stage/cleo.db')).toBe('off');
@@ -145,6 +147,63 @@ describe('a sync-off open never touches capture triggers or the replica', () => 
     const off = await open(copy, { syncMode: 'off' });
     expect(activeReplica(off, 'project')?.replicaId).toBe(replicaId);
     expect(captureTriggerCount(off)).toBe(0);
+  });
+});
+
+/**
+ * T15087: a vitest fork's CLEO home holds its own device id. A test that
+ * spawned `cleo` against the live main-checkout store (saga-T9787) rebound it
+ * as a foreign device, and the next real open rebound it back.
+ */
+describe('a test-sandbox CLEO home never binds a store outside its sandbox', () => {
+  /** A second, nested sandbox home: another device id, like a fork's. */
+  function sandboxHome(): string {
+    const other = join(dir, 'other-fork');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, TEST_SANDBOX_MARKER), 'nested fork sandbox (T15087)\n');
+    return other;
+  }
+
+  it('resolves off for a canonical store outside the home sandbox, live inside it', () => {
+    const other = sandboxHome();
+    vi.stubEnv('CLEO_HOME', other);
+    expect(resolveStoreSyncMode('project', dbPath)).toBe('off');
+    expect(resolveStoreSyncMode('global', join(other, 'cleo.db'))).toBe('live');
+    expect(resolveStoreSyncMode('project', join(other, 'p', '.cleo', 'cleo.db'))).toBe('live');
+    expect(resolveStoreSyncMode('project', dbPath, { syncMode: 'live' })).toBe('live');
+  });
+
+  it('keeps the store bound to its replica across a sandboxed open and the next real open', async () => {
+    const { replicaId } = await boundCaptureStore();
+    const rows = listReplicas(await open(dbPath)).length;
+    _resetDualScopeDbCache();
+    vi.stubEnv('CLEO_HOME', sandboxHome());
+    vi.stubEnv('XDG_STATE_HOME', join(dir, 'other-state'));
+    _resetDeviceIdCacheForTests();
+    expect(activeReplica(await open(dbPath), 'project')?.replicaId).toBe(replicaId);
+    _resetDualScopeDbCache();
+    vi.stubEnv('CLEO_HOME', home);
+    vi.stubEnv('XDG_STATE_HOME', join(dir, 'state'));
+    _resetDeviceIdCacheForTests();
+    const db = await open(dbPath);
+    expect(activeReplica(db, 'project')?.replicaId).toBe(replicaId);
+    expect(listReplicas(db)).toHaveLength(rows);
+  });
+});
+
+describe('backup, repair and reopen keep the original store on its replica (T15087)', () => {
+  it('a VACUUM INTO backup, a .backup() copy, a sync-journal repair and a reopen never rebind it', async () => {
+    const { db, replicaId } = await boundCaptureStore();
+    const backups = join(dir, 'project', '.cleo', 'backups', 'sqlite');
+    mkdirSync(backups, { recursive: true });
+    db.exec(`VACUUM INTO '${join(backups, 'cleo-vacuum.db')}'`);
+    const { backup } = await import('node:sqlite');
+    await backup(db, join(backups, 'cleo-online.db'));
+    repairSuspectTables(db, { scope: 'project' });
+    _resetDualScopeDbCache();
+    const reopened = await open(dbPath);
+    expect(activeReplica(reopened, 'project')?.replicaId).toBe(replicaId);
+    expect(listReplicas(reopened).filter((r) => r.retiredAt !== null)).toEqual([]);
   });
 });
 
