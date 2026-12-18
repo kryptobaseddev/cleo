@@ -12,7 +12,7 @@
  * @epic T12497
  */
 
-import type { TaskClaim, TaskClaimMode } from '@cleocode/contracts';
+import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -29,6 +29,7 @@ import {
 import { getDb } from '../store/sqlite.js';
 import {
   claimClockNow,
+  DISPATCH_TAKEOVER_WINDOW_MS,
   leaseExpiresAtFrom,
   sameClaimAgent,
   TASK_CLAIM_DISPATCH_ACTION,
@@ -370,12 +371,27 @@ export async function renewTaskClaim(
   return acc.claimTask(taskId, { ...claimant, mode: 'renew' });
 }
 
+/** Audit actions a dispatcher may write between its take-over and the hand-off (T15055). */
+const DISPATCH_STEP_ACTIONS = new Set([
+  'task_claim_takeover',
+  'task_claim_released',
+  'task_claim_handoff',
+  'start',
+  'task_start',
+  'task_stop',
+  'spawn',
+  'spawn_claim_grant',
+]);
+
 /**
- * Record that `dispatcher` handed `taskId` to a spawned worker after taking
- * over an expired claim (T15055). Only a dispatcher with a take-over row of an
- * expired lease on the task gets the marker; whether the marker clears it as
- * an author is judged at review time. Best-effort: a failed write leaves the
- * dispatcher an author, as before.
+ * Record that `dispatcher` handed `taskId` to a spawned worker right after taking
+ * over an expired claim (T15055). The marker is written only when the dispatcher's
+ * first take-over of the task (of an expired lease) is at most
+ * {@link DISPATCH_TAKEOVER_WINDOW_MS} old and nothing but claim and spawn steps was
+ * recorded on the task in its session since. The window runs from the durable
+ * take-over row, so lease renewals (which write no row) cannot stretch it, and a lead
+ * that holds the task to work on it and spawns later stays an author. Best-effort: a
+ * failed write leaves the dispatcher an author, as before.
  */
 async function recordDispatchTakeover(
   acc: DataAccessor,
@@ -384,29 +400,56 @@ async function recordDispatchTakeover(
   worker: { sessionId: string; agentId: string | null },
 ): Promise<void> {
   try {
-    const rows = await acc.queryAuditLog({
-      taskIds: [taskId],
-      actions: ['task_claim_takeover'],
-    });
-    const tookOver = rows.some((row) => {
+    const rows = await acc.queryAuditLog({ taskIds: [taskId] });
+    const now = new Date().toISOString();
+    const mine = (row: TaskAuditLogRow): boolean => {
       try {
-        const after = JSON.parse(row.afterJson ?? 'null') as { sessionId?: unknown } | null;
-        const details = JSON.parse(row.detailsJson ?? 'null') as {
-          leaseExpired?: unknown;
-        } | null;
-        return after?.sessionId === dispatcher.id && details?.leaseExpired === true;
+        return (
+          (JSON.parse(row.afterJson ?? 'null') as { sessionId?: unknown } | null)?.sessionId ===
+          dispatcher.id
+        );
+      } catch {
+        return false;
+      }
+    };
+    const takeovers = rows.filter((r) => r.action === 'task_claim_takeover' && mine(r));
+    const first = takeovers.map((r) => r.timestamp).sort()[0];
+    if (first === undefined) return;
+    if (Date.parse(now) - Date.parse(first) > DISPATCH_TAKEOVER_WINDOW_MS) return;
+    const expired = takeovers.every((r) => {
+      try {
+        return (
+          (JSON.parse(r.detailsJson ?? 'null') as { leaseExpired?: unknown } | null)
+            ?.leaseExpired === true
+        );
       } catch {
         return false;
       }
     });
-    if (!tookOver) return;
+    if (!expired) return;
+    // Any other claim of its own, at any time, keeps the dispatcher an author.
+    if (
+      rows.some(
+        (r) => r.action !== 'task_claim_takeover' && r.action !== 'task_claim_released' && mine(r),
+      )
+    )
+      return;
+    const worked = rows.some(
+      (r) =>
+        r.sessionId === dispatcher.id &&
+        r.timestamp >= first &&
+        !DISPATCH_STEP_ACTIONS.has(r.action),
+    );
+    if (worked) return;
     await acc.appendLog({
       action: TASK_CLAIM_DISPATCH_ACTION,
       taskId,
       actor: dispatcher.agentHandle || dispatcher.id,
       sessionId: dispatcher.id,
+      timestamp: now,
       details: {
         dispatcherSessionId: dispatcher.id,
+        takeoverAt: first,
         workerSessionId: worker.sessionId,
         workerAgentId: worker.agentId,
       },

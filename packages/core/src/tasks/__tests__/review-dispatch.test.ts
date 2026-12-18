@@ -494,6 +494,44 @@ describe('a reviewer named with cleo review request (T15055)', () => {
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
     expect(await dispatchRows()).toHaveLength(1);
   });
+
+  it('an author cannot name its own reviewer: its request is refused and a PR-body name grants nothing', async () => {
+    await bindTestSession(env, 'ses_author');
+    actAs('ses_author', 'agent-author');
+    await expect(
+      recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED }),
+    ).rejects.toThrow(/requester .* is an author of T001/);
+    // The merge train stores a body-named reviewer, but that gives it no verdict path.
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      source: 'pr-body',
+    });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e4f'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+  });
+
+  it('a named reviewer whose agent ran a session that claimed the task is refused', async () => {
+    const used = 'ses_20261217000000_a0a0a0';
+    const now = new Date().toISOString();
+    await env.accessor.upsertSingleSession({
+      id: used,
+      name: 'named reviewer, earlier session',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: now,
+      lastActivity: now,
+      agentHandle: NAMED,
+    });
+    await env.accessor.unclaimTask('T001', { sessionId: 'ses_author' });
+    await env.accessor.claimTask('T001', { sessionId: used, agentId: null, mode: 'acquire' });
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e50'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/ran a session that authored T001/);
+  });
 });
 
 describe('the per-dispatch secret (T14403)', () => {

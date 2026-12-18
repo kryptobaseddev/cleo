@@ -783,6 +783,89 @@ describe('recording a verdict (T14122)', () => {
     ).rejects.toThrow(/is an author of T001/);
   });
 
+  it('T15055: the realistic path: the lead takes over and still holds the lease, and the spawn hands it off', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead02');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await claimSpawnedTask(env.tempDir, 'T001', { sessionId: 'ses_worker', agentId: 'agent-w' });
+    expect(
+      (await env.accessor.queryAuditLog({ taskIds: ['T001'], actions: ['task_claim_handoff'] }))
+        .length,
+    ).toBe(1);
+    const v = await record();
+    expect(v.authors.sessionIds).toEqual(['ses_old', 'ses_worker']);
+  });
+
+  it('T15055: a lead that took over, held the task (renewing its lease) and spawned later stays an author', async () => {
+    const t = (min: number): string => new Date(Date.now() - min * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: t(120),
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead03');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+      now: t(25),
+    });
+    // Renewals write no audit row; the window runs from the take-over row regardless.
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'renew',
+      now: t(1),
+    });
+    await claimSpawnedTask(env.tempDir, 'T001', { sessionId: 'ses_worker', agentId: 'agent-w' });
+    expect(
+      await env.accessor.queryAuditLog({
+        taskIds: ['T001'],
+        actions: [TASK_CLAIM_DISPATCH_ACTION],
+      }),
+    ).toEqual([]);
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+  });
+
+  it('T15055: a lead that wrote to the task between its take-over and the spawn stays an author', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead04');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await env.accessor.appendLog({
+      action: 'task_updated',
+      taskId: 'T001',
+      actor: 'cleocode-lead',
+      sessionId: lead,
+      details: { field: 'notes' },
+    });
+    await claimSpawnedTask(env.tempDir, 'T001', { sessionId: 'ses_worker', agentId: 'agent-w' });
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+  });
+
   it('refuses a stale packet: the head moved since the reviewer read it', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_author',
@@ -1050,6 +1133,8 @@ describe('reviewAuthors and the dispatch marker (T15055)', () => {
     const live = { ...takeover, detailsJson: JSON.stringify({ leaseExpired: false }) };
     expect(author([live, release, workerClaim, marker])).toBe(true);
     expect(author([{ ...takeover, timestamp: at(9) }, release, workerClaim, marker])).toBe(true);
+    // A marker written long after the take-over does not clear the holder.
+    expect(author([takeover, release, workerClaim, { ...marker, timestamp: at(30) }])).toBe(true);
     // Still holding the task: an author.
     expect(
       reviewerIsAuthor(

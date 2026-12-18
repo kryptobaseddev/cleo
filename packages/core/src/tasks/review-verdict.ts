@@ -50,7 +50,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
-import { TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
+import { DISPATCH_TAKEOVER_WINDOW_MS, TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
 import { CONFUSABLES_DATA } from './confusables.generated.js';
 import {
   carriesOn,
@@ -201,7 +201,8 @@ function jsonSession(json: string | null | undefined): string | null {
 /**
  * Sessions that only dispatched the task (T15055): each has a dispatch marker
  * ({@link TASK_CLAIM_DISPATCH_ACTION}) and every claim row naming it as holder
- * is a take-over of an EXPIRED lease made before that marker, or its own
+ * is a take-over of an EXPIRED lease made at most {@link DISPATCH_TAKEOVER_WINDOW_MS} before
+ * that marker, or its own
  * release. A session that ever claimed the task another way, still holds it,
  * or signed a commit (`excluded`) stays an author. Fails closed: a row with no
  * timestamp or unreadable details keeps the session an author.
@@ -232,6 +233,9 @@ function dispatchOnlySessions(
       if (row.action === 'task_claim_released') return jsonSession(row.beforeJson) === session;
       if (row.action !== 'task_claim_takeover' || holder !== session) return false;
       if (typeof row.timestamp !== 'string' || row.timestamp > at) return false;
+      // The hand-off must follow the take-over closely; a later spawn does not clear the holder.
+      if (!(Date.parse(at) - Date.parse(row.timestamp) <= DISPATCH_TAKEOVER_WINDOW_MS))
+        return false;
       try {
         const details = JSON.parse(row.detailsJson ?? 'null') as { leaseExpired?: unknown } | null;
         if (details?.leaseExpired !== true) return false;
@@ -977,11 +981,21 @@ export async function recordReviewVerdict(
   // verdicts under its own session without a dispatch (a lead-reserved PR is never dispatched).
   // The author check above still applies; a dispatched session, a dispatched agent id or a
   // shadow verdict stays bound to its dispatch, so a request cannot launder a dispatch identity.
-  const named =
-    workerClaimed &&
-    input.shadow !== true &&
-    !dispatchedSession &&
-    (await namedReviewerVerdict(projectRoot, input, reviewer.agentId, dispatches));
+  const namedState =
+    workerClaimed && input.shadow !== true && !dispatchedSession
+      ? await namedReviewerVerdict(projectRoot, input, reviewer.agentId, dispatches, authors)
+      : 'not-named';
+  if (namedState === 'author') {
+    // @sync-invariant none:input-shape a named reviewer whose agent ran an author session is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The named reviewer ${reviewer.agentId} ran a session that authored ${input.taskId}; a verdict must come from someone else`,
+      {
+        fix: 'Hand the packet to a reviewer agent that never claimed or committed to the task, under its own CLEO session and agent id.',
+      },
+    );
+  }
+  const named = namedState === 'named';
   if (workerClaimed && !named) {
     const bound = dispatches.find(
       (d) =>
@@ -1090,20 +1104,46 @@ export async function recordReviewVerdict(
 }
 
 /**
- * Whether `agentId` is a reviewer named for the task on the PR with `cleo review request`
- * (T15055) and no dispatch of it names that agent id, compared by `reviewerKey`.
+ * Whether `agentId` may record as a reviewer named for the task on the PR (T15055):
+ * `named` when it is still named, no dispatch names that agent id, and a
+ * `cleo review request` run by a bound session that is not an author named it (a PR
+ * body line or an unbound request grants nothing); `author` when any author session
+ * ran under that agent; otherwise `not-named`. Names compare by `reviewerKey`.
  */
 async function namedReviewerVerdict(
   projectRoot: string,
   input: Pick<ReviewVerdictInput, 'taskId' | 'prNumber'>,
   agentId: string,
   dispatches: readonly ReviewDispatch[],
-): Promise<boolean> {
-  const { namedReviewersFor, reviewerKey } = await import('./review-request.js');
+  authors: ReviewAuthors,
+): Promise<'named' | 'author' | 'not-named'> {
+  const { reviewRequestRowsFor, reviewerKey } = await import('./review-request.js');
   const key = reviewerKey(agentId);
-  if (key === '' || dispatches.some((d) => reviewerKey(d.reviewerAgentId) === key)) return false;
-  const named = await namedReviewersFor(projectRoot, [input.taskId], input.prNumber);
-  return named.some((n) => reviewerKey(n) === key);
+  if (key === '' || dispatches.some((d) => reviewerKey(d.reviewerAgentId) === key))
+    return 'not-named';
+  const rows = (await reviewRequestRowsFor(projectRoot, [input.taskId], input.prNumber)).filter(
+    (r) => reviewerKey(r.reviewer) === key,
+  );
+  if (rows.at(-1)?.kind !== 'request') return 'not-named';
+  const vouched = rows.some(
+    (r) =>
+      r.kind === 'request' &&
+      r.source === 'cli' &&
+      typeof r.requesterSessionId === 'string' &&
+      r.requesterSessionId !== '' &&
+      !reviewerIsAuthor(authors, {
+        sessionId: r.requesterSessionId,
+        agentId: r.requesterAgentId ?? null,
+      }),
+  );
+  if (!vouched) return 'not-named';
+  const { getSession } = await import('../store/session-store.js');
+  for (const sessionId of authors.sessionIds) {
+    const s = await getSession(sessionId, projectRoot).catch(() => null);
+    const handle = s?.agentHandle || s?.agentIdentifier || '';
+    if (handle !== '' && identityKey(handle) === identityKey(agentId)) return 'author';
+  }
+  return 'named';
 }
 
 /**

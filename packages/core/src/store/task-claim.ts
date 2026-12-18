@@ -41,6 +41,13 @@ import { CleoError } from '../errors.js';
  */
 export const TASK_CLAIM_DISPATCH_ACTION = 'task_claim_dispatch';
 
+/**
+ * How long after its take-over of an expired claim a session may hand the task to a
+ * spawned worker and still count as dispatch-only (T15055): measured from the
+ * take-over audit row, never from the lease, which renews without a row.
+ */
+export const DISPATCH_TAKEOVER_WINDOW_MS = 10 * 60 * 1000;
+
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
 
