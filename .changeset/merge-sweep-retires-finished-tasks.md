@@ -11,10 +11,15 @@ stops the task's own worker, ends the task's worker sessions and disposes its
 worktree through `disposeWorktree`, in that order.
 
 - Each task gets one `merge_lifecycle` audit row per PR (`cleo log --task T####`)
-  naming the process groups signalled, the sessions ended and the worktree
-  removed or kept with its reason. A stored receipt is never redone, so a task
-  completed by hand after its `Refs:` PR is retired once, on the next sweep or
-  `cleo done --from-merge <pr>`.
+  once every step completed, naming the process groups signalled, the sessions
+  ended and the worktree removed. A stored receipt is never redone; a failed
+  step or a kept worktree stores none and is retried the next time a sweep
+  reads the PR. The periodic sweep re-reads only a short overlap window, so a
+  task completed by hand after its `Refs:` PR merged is retired by
+  `cleo done --from-merge <pr>`, or by a sweep that still reads that PR.
+- Only a spawned worker session of the task is ended (one the spawn created,
+  not a lead's); a lead's or human's session focused on the task, and the
+  session that runs the sweep, stay open.
 - `cleo done --from-merge <pr> --dry-run` now lists the same plan under
   `hooks.lifecycle`: the worker groups every ownership check proves, the
   sessions that would end and the worktree cleanup's dry run. Nothing is
