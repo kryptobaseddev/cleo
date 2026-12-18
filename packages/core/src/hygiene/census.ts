@@ -1261,6 +1261,7 @@ export async function runLazyCensus(dir = censusDir(), projectRoot?: string): Pr
   } catch {
     // Not permitted here: the budget still bounds the run.
   }
+  const childStartedAt = Date.now();
   setTimeout(() => process.exit(2), LAZY_CENSUS_BUDGET_MS + 60_000).unref();
   const { getProjectRoot } = await import('../paths.js');
   try {
@@ -1274,6 +1275,21 @@ export async function runLazyCensus(dir = censusDir(), projectRoot?: string): Pr
     recordDir: dir,
     deadline: Date.now() + LAZY_CENSUS_BUDGET_MS,
   });
+  // T15069: scheduled GC by policy runs in this same niced, budgeted child, and
+  // finishes before the hard exit above. It claims its own interval.
+  try {
+    const { runScheduledGc, SCHEDULED_GC_BUDGET_MS } = await import('../gc/scheduled.js');
+    await runScheduledGc({
+      ...(projectRoot !== undefined ? { projectRoot } : {}),
+      census: 'skipped' in result ? null : result.record,
+      deadline: Math.min(
+        Date.now() + SCHEDULED_GC_BUDGET_MS,
+        childStartedAt + LAZY_CENSUS_BUDGET_MS + 45_000,
+      ),
+    });
+  } catch {
+    // GC never fails the census; the next claimed run retries.
+  }
   // The run's line goes to the census's own log file (core never writes
   // stdout; the child's logger is uninitialized and would drop an info line).
   appendFileSync(

@@ -113,16 +113,28 @@ const statusCommand = defineCommand({
 
     try {
       const state = await readGCState(statePath);
+      // T15069: the scheduled policy run (safe-auto classes, owner approvals).
+      const { readScheduledGcState } = await import('@cleocode/core/gc/scheduled.js');
+      const scheduled = readScheduledGcState();
+      const last = scheduled.lastRun;
       const diskStr =
         state.lastDiskUsedPct !== null ? `${state.lastDiskUsedPct.toFixed(1)}%` : 'unknown';
-      cliOutput(state, {
-        command: 'gc',
-        operation: 'gc.status',
-        message:
-          `Last run: ${state.lastRunAt ?? 'never'}, ` +
-          `Disk: ${diskStr}, ` +
-          `Escalation: ${state.escalationNeeded ? 'YES — run cleo gc run' : 'no'}`,
-      });
+      cliOutput(
+        { ...state, scheduled },
+        {
+          command: 'gc',
+          operation: 'gc.status',
+          message:
+            `Last run: ${state.lastRunAt ?? 'never'}, ` +
+            `Disk: ${diskStr}, ` +
+            `Escalation: ${state.escalationNeeded ? 'YES — run cleo gc run' : 'no'}; ` +
+            (last === null
+              ? 'Scheduled GC: never ran'
+              : `Scheduled GC: ${last.finishedAt}, ${last.applied.length} removed, ` +
+                `${formatBytes(last.freedBytes)} freed, ${formatBytes(last.archivedBytes)} archived to trash, ` +
+                `owner approval ${last.approval.state}${last.partial ? ' (partial)' : ''}`),
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(
