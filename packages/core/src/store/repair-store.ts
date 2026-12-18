@@ -16,7 +16,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import type {
@@ -28,6 +27,7 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { lockCompromiseTracker, withLock } from './lock.js';
 import {
   captureStoreRestoreIntent,
@@ -315,7 +315,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
     receipt.integrityOK = true;
     return receipt;
   }
-  const scratch = mkdtempSync(join(tmpdir(), 'cleo-store-repair-'));
+  const scratch = allocateScratch({ owner: 'store/repair-store', purpose: 'repair' });
   let assertCommitGuard = (): void => {};
   const phase = (name: StoreRepairPhase): void => {
     receiptFile(receipt);
@@ -634,7 +634,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
     // @sync-invariant none:local-only local recovery refuses before publishing a staged store image
     throw storeCorruptError(target, error instanceof Error ? error : new Error(String(error)));
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    releaseScratch(scratch);
   }
 }
 

@@ -930,6 +930,15 @@ const checkArchCommand = defineCommand({
         script: 'scripts/lint-contracts-subpath-resolution.mjs',
         description: 'Every @cleocode/contracts subpath import maps to exactly one source file',
       },
+      {
+        // T15068: temp dirs made ad hoc in os.tmpdir() leaked by the thousand.
+        // Core's scratch API allocates under the CLEO-owned root with owner,
+        // purpose and expiry; no net-new raw mkdtemp/tmpdir() outside it.
+        id: 'gate-45',
+        task: 'T15068',
+        script: 'scripts/lint-no-raw-tmpdir.mjs',
+        description: 'No raw mkdtemp/tmpdir() outside the CLEO scratch API',
+      },
     ] as const;
 
     const scriptArgs = strict ? ['--strict'] : ['--check'];
