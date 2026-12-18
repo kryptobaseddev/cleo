@@ -34,10 +34,15 @@ import { destroyWorktree } from '../worktree-destroy.js';
 import {
   declaredOutputPaths,
   disposeWorktree,
+  readWorktreeProofReads,
   refuseOutputPath,
   unpreservedCommits,
 } from '../worktree-dispose.js';
-import { configureWorktreePnpmStore, pnpmProvisioningProbe } from '../worktree-pnpm.js';
+import {
+  configureWorktreePnpmStore,
+  pnpmProvisioningProbe,
+  readPnpmStoreProvisioning,
+} from '../worktree-pnpm.js';
 import { pruneWorktrees } from '../worktree-prune.js';
 
 function git(cwd: string, ...args: string[]): string {
@@ -462,11 +467,20 @@ describe("CLEO's pnpm provisioning is regenerable (T14552)", () => {
         symlinkSync(join(repo, 'a.ts'), join(store, 'v10', 'tmp', 'link'));
       },
     ],
-  ])('keeps a .pnpm-store holding %s', (_label, plant) => {
+  ])('keeps a .pnpm-store holding %s', async (_label, plant) => {
     const wt = provisioned('T41');
     plant(join(wt, '.pnpm-store'));
     const r = disposeWorktree({ worktreePath: wt, taskId: 'T41', reason: 'test', dryRun: true });
     expect(r.keptReason).toBeDefined();
+    // T15084: the non-blocking walk a listing reads ahead refuses it too.
+    expect(await readPnpmStoreProvisioning(wt)).toBe(false);
+    expect(pnpmProvisioningProbe(wt)('.pnpm-store')).toBe(false);
+  });
+
+  it('the non-blocking store walk accepts what the blocking walk accepts (T15084)', async () => {
+    const wt = provisioned('T42');
+    expect(pnpmProvisioningProbe(wt)('.pnpm-store')).toBe(true);
+    expect(await readPnpmStoreProvisioning(wt)).toBe(true);
   });
 
   it('the foreign file under projects/ survives a real (non-dry-run) disposal', () => {
@@ -996,5 +1010,95 @@ describe('detached worktrees and declared build output (T14627)', () => {
     expect(r.keptReason).toContain('ignored content not in the main checkout');
     expect(r.keptReason).toContain('the first segment must be a literal path');
     expect(existsSync(join(wt, 'secret', 'key.pem'))).toBe(true);
+  });
+});
+
+describe("a listing's concurrent proof reads (T15084)", () => {
+  /** One worktree per proof outcome: redundant, dirty, unpushed, pushed, store, broken store. */
+  function fixtures(): string[] {
+    const clean = worktree('T60');
+    const dirty = worktree('T61');
+    writeFileSync(join(dirty, 'draft.ts'), 'only here\n');
+    const unpushed = worktree('T62');
+    commitIn(unpushed, 'b.ts', 'export const b = 2;\n');
+    const pushed = worktree('T63');
+    commitIn(pushed, 'c.ts', 'export const c = 3;\n');
+    git(pushed, 'push', '-q', 'origin', 'task/T63');
+    const store = worktree('T64');
+    configureWorktreePnpmStore(store);
+    mkdirSync(join(store, '.pnpm-store', 'v10', 'files', '0a'), { recursive: true });
+    writeFileSync(join(store, '.pnpm-store', 'v10', 'files', '0a', 'a'.repeat(126)), 'cached\n');
+    const broken = worktree('T65');
+    configureWorktreePnpmStore(broken);
+    mkdirSync(join(broken, '.pnpm-store', 'v10'), { recursive: true });
+    writeFileSync(join(broken, '.pnpm-store', 'v10', 'notes.md'), 'mine\n');
+    return [clean, dirty, unpushed, pushed, store, broken];
+  }
+
+  it('gives every dry-run proof the same accept and refuse result as its own reads', async () => {
+    const paths = fixtures();
+    const prove = (path: string, proofReads?: Awaited<ReturnType<typeof readWorktreeProofReads>>) =>
+      disposeWorktree({
+        worktreePath: path,
+        taskId: null,
+        reason: 'test',
+        exemptRegenerable: true,
+        dryRun: true,
+        ...(proofReads ? { proofReads: proofReads.get(path) } : {}),
+      });
+    const own = paths.map((path) => prove(path));
+    expect(own.map((r) => r.keptReason === undefined)).toEqual([
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+    ]);
+    for (const concurrency of [1, 2, 8]) {
+      const reads = await readWorktreeProofReads(paths, { concurrency });
+      expect([...reads.keys()].sort()).toEqual([...paths].sort());
+      expect(paths.map((path) => prove(path, reads))).toEqual(own);
+    }
+  });
+
+  it('a real disposal ignores reads made ahead and reads git itself', async () => {
+    const [, dirty] = fixtures();
+    const stale = { status: '', pnpmStore: true, unpreservedCommits: null, commitProof: {} };
+    const r = disposeWorktree({
+      worktreePath: dirty as string,
+      taskId: null,
+      reason: 'test',
+      proofReads: stale,
+    });
+    expect(r.removed).toBe(false);
+    expect(r.keptReason).toContain('uncommitted or untracked changes');
+    expect(existsSync(dirty as string)).toBe(true);
+  });
+
+  it("a proof whose commit options differ from the reads' reads the commits itself", async () => {
+    const [, , unpushed] = fixtures();
+    const path = unpushed as string;
+    const read = (await readWorktreeProofReads([path])).get(path);
+    if (read === undefined) throw new Error('no read');
+    expect(read.unpreservedCommits).not.toBeNull();
+    expect(read.commitProof).toEqual({});
+    // Reads that wrongly say the commits are preserved: used only when the options match.
+    const forged = { ...read, unpreservedCommits: null };
+    const prove = (opts: { defaultBranch?: string; requirePushed?: boolean }) =>
+      disposeWorktree({
+        worktreePath: path,
+        taskId: null,
+        reason: 'test',
+        exemptRegenerable: true,
+        dryRun: true,
+        proofReads: forged,
+        ...opts,
+      });
+    expect(prove({}).keptReason).toBeUndefined();
+    expect(prove({ requirePushed: true }).keptReason).toContain('not proven preserved');
+    expect(prove({ defaultBranch: 'main' }).keptReason).toContain('not proven preserved');
+    const withOpts = (await readWorktreeProofReads([path], { requirePushed: true })).get(path);
+    expect(withOpts?.commitProof).toEqual({ requirePushed: true });
   });
 });

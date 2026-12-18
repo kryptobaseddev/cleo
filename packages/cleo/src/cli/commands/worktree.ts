@@ -8,9 +8,10 @@
  * isolation:worktree bridge (T9804 / Saga T9800).
  *
  * Commands:
- *   cleo worktree list [--status <category>] [--json] [--days <n>]
+ *   cleo worktree list [--status <category>] [--json] [--days <n>] [--bindings]
  *     — list every worktree attached to the current project with status
  *       classification. Includes adopted sentinel-index entries (T9804).
+ *       `--bindings`: path, branch and task only, no classification (T15084).
  *
  *   cleo worktree adopt <path> [--source <source>] [--task-id <id>] [--json]
  *     — register an externally-created worktree (e.g. Claude Code Agent
@@ -80,6 +81,7 @@ const VALID_STATUS_VALUES = ['active', 'redundant', 'keep', 'unknown'] as const;
  * cleo worktree list --status keep,unknown
  * cleo worktree list --json
  * cleo worktree list --days 14 --status redundant
+ * cleo worktree list --bindings --json
  * ```
  */
 const listCommand = defineCommand({
@@ -100,8 +102,22 @@ const listCommand = defineCommand({
       type: 'string',
       description: 'Staleness threshold in days for the isStale classifier (default: 7).',
     },
+    bindings: {
+      type: 'boolean',
+      description:
+        'Only path, branch and task of each worktree: no classification, no task store (T15084).',
+      default: false,
+    },
   },
   async run({ args }) {
+    if (args['bindings'] === true) {
+      const { emitWorktreeBindings } = await import('../lib/worktree-bindings.js');
+      await emitWorktreeBindings([
+        ...(args['status'] !== undefined ? ['--status'] : []),
+        ...(args['days'] !== undefined ? ['--days'] : []),
+      ]);
+      return;
+    }
     const statusFilter =
       typeof args['status'] === 'string' && args['status'].length > 0 ? args['status'] : undefined;
     const staleDaysRaw = typeof args['days'] === 'string' ? args['days'] : undefined;

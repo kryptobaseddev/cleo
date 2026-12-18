@@ -31,7 +31,7 @@
  * @task T14276
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -46,12 +46,13 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import type {
   DisposeWorktreeOptions,
   DisposeWorktreeResult,
   WorktreeArchiveReceipt,
+  WorktreeProofReads,
 } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import {
@@ -61,7 +62,7 @@ import {
 import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
 import { describeDisposalBlockers, guardWorktreeDisposal } from './worktree-dependents.js';
 import { releaseWorktreeTaskLock, withWorktreeTaskLockHeld } from './worktree-lock.js';
-import { pnpmProvisioningProbe } from './worktree-pnpm.js';
+import { pnpmProvisioningProbe, readPnpmStoreProvisioning } from './worktree-pnpm.js';
 
 /** A probe that could not answer: git failed (T14274 classifies these `unknown`). */
 const GIT_STATUS_FAILED = 'git status failed';
@@ -91,23 +92,55 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra };
 }
 
+/** The exec options every proof git call runs with. */
+function gitOptions(env?: NodeJS.ProcessEnv) {
+  return boundedExecOptions({
+    env: env ?? gitEnv(),
+    encoding: 'utf8' as const,
+    stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
+    timeout: 120_000,
+    maxBuffer: 256 * 1024 * 1024,
+  });
+}
+
 /** Run git without optional index writes; untrimmed stdout, or `null` on any failure. */
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string | null {
   try {
-    return execFileSync(
-      'git',
-      ['--no-optional-locks', '-C', cwd, ...args],
-      boundedExecOptions({
-        env: env ?? gitEnv(),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 120_000,
-        maxBuffer: 256 * 1024 * 1024,
-      }),
-    );
+    return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], gitOptions(env));
   } catch {
     return null;
   }
+}
+
+/** {@link git} without blocking the event loop, so a listing can run proofs' reads side by side (T15084). */
+function gitAsync(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((done) => {
+    execFile('git', ['--no-optional-locks', '-C', cwd, ...args], gitOptions(), (err, stdout) =>
+      done(err ? null : stdout),
+    );
+  });
+}
+
+/**
+ * A proof written once over its git reads (T15084): it yields each git
+ * argument list and receives that call's untrimmed stdout, or `null` when git
+ * failed, then returns its answer. {@link runGitSteps} answers it with
+ * blocking calls, {@link runGitStepsAsync} with concurrent ones.
+ */
+type GitSteps<T> = Generator<string[], T, string | null>;
+
+/** Run a {@link GitSteps} proof in `cwd` with blocking git calls. */
+function runGitSteps<T>(cwd: string, steps: GitSteps<T>): T {
+  let step = steps.next();
+  while (!step.done) step = steps.next(git(cwd, step.value));
+  return step.value;
+}
+
+/** Run a {@link GitSteps} proof in `cwd` without blocking the event loop. */
+async function runGitStepsAsync<T>(cwd: string, steps: GitSteps<T>): Promise<T> {
+  let step = steps.next();
+  while (!step.done) step = steps.next(await gitAsync(cwd, step.value));
+  return step.value;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +391,10 @@ export interface UnprovenContentOptions {
   outputPaths?: readonly string[];
   /** sha256 digests of the worker reports CLEO ingested for this checkout (T14688). */
   ingestedReports?: readonly string[];
+  /** The checkout's status read, made ahead by a listing (T15084); read now when omitted. */
+  status?: string | null;
+  /** Whether its `.pnpm-store` is a real pnpm store, walked ahead by a listing (T15084); walked now when omitted. */
+  pnpmStore?: boolean;
 }
 
 /** One `git status --porcelain -z --ignored=matching -uall` entry. */
@@ -368,9 +405,16 @@ interface StatusEntry {
   rel: string;
 }
 
+/** The status read every content proof parses. */
+const STATUS_ARGS = ['status', '--porcelain', '-z', '-uall', '--ignored=matching'];
+
 /** Every changed, untracked and ignored path of a checkout, or `null` when git fails. */
 function statusEntries(path: string): StatusEntry[] | null {
-  const out = git(path, ['status', '--porcelain', '-z', '-uall', '--ignored=matching']);
+  return parseStatus(git(path, STATUS_ARGS));
+}
+
+/** The entries of a {@link STATUS_ARGS} read, or `null` when the read failed. */
+function parseStatus(out: string | null): StatusEntry[] | null {
   if (out === null) return null;
   return out
     .split('\0')
@@ -404,9 +448,9 @@ export function unprovenContent(
 ): string | null {
   const budget = opts.budget ?? newCompareBudget();
   const exemptNodeModules = opts.exemptNodeModules !== false;
-  const entries = statusEntries(path);
+  const entries = opts.status !== undefined ? parseStatus(opts.status) : statusEntries(path);
   if (entries === null) return GIT_STATUS_FAILED;
-  const provisioning = pnpmProvisioningProbe(path);
+  const provisioning = pnpmProvisioningProbe(path, opts.pnpmStore);
   for (const { code, rel } of entries) {
     const untrackedOrIgnored = code === '??' || code === '!!';
     // `node_modules` (a directory, or the symlink a `node_modules/` ignore
@@ -456,13 +500,13 @@ function currentBranch(path: string): string | null | undefined {
  * locally. The same order as core's `resolveOriginDefault`/`resolveBaseRef`
  * (git/base-ref.ts), which this package cannot import.
  */
-function localDefaultBranch(path: string, named?: string): string | null {
-  const symbolic = git(path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+function* localDefaultBranch(named?: string): GitSteps<string | null> {
+  const symbolic = yield ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'];
   const fromOrigin = symbolic?.trim().replace(/^origin\//, '');
   // The probe order of core's getDefaultBranch (ADR-062).
   const candidates = named ? [named] : [fromOrigin, 'main', 'master', 'develop', 'trunk'];
   for (const name of candidates) {
-    if (name && git(path, ['rev-parse', '--verify', '-q', `refs/heads/${name}`]) !== null) {
+    if (name && (yield ['rev-parse', '--verify', '-q', `refs/heads/${name}`]) !== null) {
       return `refs/heads/${name}`;
     }
   }
@@ -496,25 +540,77 @@ export function unpreservedCommits(
   defaultBranch?: string,
   opts: { requirePushed?: boolean } = {},
 ): string | null {
-  if (git(path, ['rev-parse', '--git-dir']) === null) return GIT_CANNOT_READ;
-  if (git(path, ['rev-parse', '--verify', '-q', 'HEAD']) === null) return null; // unborn
-  const hasOrigin = git(path, ['remote', 'get-url', 'origin']) !== null;
+  return runGitSteps(path, commitProof(defaultBranch, opts));
+}
+
+/** {@link unpreservedCommits}, written over its git reads (T15084). */
+function* commitProof(
+  defaultBranch: string | undefined,
+  opts: { requirePushed?: boolean },
+): GitSteps<string | null> {
+  if ((yield ['rev-parse', '--git-dir']) === null) return GIT_CANNOT_READ;
+  if ((yield ['rev-parse', '--verify', '-q', 'HEAD']) === null) return null; // unborn
+  const hasOrigin = (yield ['remote', 'get-url', 'origin']) !== null;
   const requirePushed = (opts.requirePushed ?? hasOrigin) && hasOrigin;
-  const base = requirePushed ? null : localDefaultBranch(path, defaultBranch);
-  const out = git(path, [
-    'rev-list',
-    '--count',
-    'HEAD',
-    '--not',
-    '--remotes',
-    ...(base ? [base] : []),
-  ]);
+  const base = requirePushed ? null : yield* localDefaultBranch(defaultBranch);
+  const out = yield ['rev-list', '--count', 'HEAD', '--not', '--remotes', ...(base ? [base] : [])];
   const count = out === null ? Number.NaN : Number.parseInt(out.trim(), 10);
   if (Number.isNaN(count)) return GIT_CANNOT_COUNT;
   if (count === 0) return null;
   return requirePushed
     ? `${count} commit(s) not pushed to a remote (a local main does not count; run "cleo worktree publish")`
     : `${count} commit(s) on no remote and not on the default branch`;
+}
+
+/** At most this many checkouts are read at once by {@link readWorktreeProofReads}. */
+const MAX_PROOF_READ_CONCURRENCY = 8;
+
+/**
+ * Read the git answers of several checkouts' disposal proofs concurrently
+ * (T15084), at most `concurrency` checkouts at a time: each one's status read,
+ * its pnpm store walk (the same walk, over non-blocking reads) and its commit
+ * proof ({@link unpreservedCommits}, the same proof, over non-blocking git calls). Pass each result as `proofReads` to that
+ * checkout's `disposeWorktree({ dryRun: true })`, which then judges it
+ * exactly as it judges its own reads. Nothing is kept between calls: every
+ * listing reads afresh, and only a dry run accepts the reads.
+ *
+ * @param paths - Checkout roots.
+ * @param opts - The commit proof's options (as {@link unpreservedCommits}) and the parallelism bound.
+ * @returns Each checkout's reads, keyed by its path.
+ * @task T15084
+ */
+export async function readWorktreeProofReads(
+  paths: readonly string[],
+  opts: { defaultBranch?: string; requirePushed?: boolean; concurrency?: number } = {},
+): Promise<Map<string, WorktreeProofReads>> {
+  const out = new Map<string, WorktreeProofReads>();
+  const queue = [...new Set(paths)];
+  const limit = Math.max(
+    1,
+    Math.min(opts.concurrency ?? MAX_PROOF_READ_CONCURRENCY, availableParallelism(), queue.length),
+  );
+  const commitOpts = opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {};
+  const commitProofOpts = {
+    ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+    ...commitOpts,
+  };
+  const worker = async (): Promise<void> => {
+    for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
+      const [status, pnpmStore, commits] = await Promise.all([
+        gitAsync(path, STATUS_ARGS),
+        readPnpmStoreProvisioning(path),
+        runGitStepsAsync(path, commitProof(opts.defaultBranch, commitOpts)),
+      ]);
+      out.set(path, {
+        status,
+        pnpmStore,
+        unpreservedCommits: commits,
+        commitProof: commitProofOpts,
+      });
+    }
+  };
+  await Promise.all(Array.from({ length: queue.length === 0 ? 0 : limit }, worker));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -777,15 +873,22 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
 
   const declared =
     opts.exemptRegenerable === true ? declaredOutputPaths(projectRoot) : { globs: [], refused: [] };
+  // T15084: a listing's reads made ahead, honoured only by a dry run.
+  const reads = opts.dryRun === true ? opts.proofReads : undefined;
   const unpreserved =
     unprovenContent(worktreePath, projectRoot, {
       exemptRegenerable: opts.exemptRegenerable,
       outputPaths: declared.globs,
       ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
+      ...(reads ? { status: reads.status, pnpmStore: reads.pnpmStore } : {}),
     }) ??
-    unpreservedCommits(worktreePath, opts.defaultBranch, {
-      ...(opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {}),
-    });
+    (reads &&
+    reads.commitProof.defaultBranch === opts.defaultBranch &&
+    reads.commitProof.requirePushed === opts.requirePushed
+      ? reads.unpreservedCommits
+      : unpreservedCommits(worktreePath, opts.defaultBranch, {
+          ...(opts.requirePushed !== undefined ? { requirePushed: opts.requirePushed } : {}),
+        }));
   if (unpreserved !== null && opts.force !== true) {
     // T14627: name any declaration that was refused, so its owner can fix it.
     const refused = declared.refused.map((r) => `${r.glob} (${r.reason})`).join('; ');
