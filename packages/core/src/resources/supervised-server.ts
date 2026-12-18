@@ -483,11 +483,17 @@ export async function superviseServer(
     stdio: ['ignore', fd, fd],
   });
   let exited = false;
-  child.on('exit', () => {
-    exited = true;
-  });
-  child.on('error', () => {
-    exited = true;
+  // Settles once the server has exited and been reaped: a killed child counts
+  // as a group member (a zombie) until then.
+  const gone = new Promise<void>((done) => {
+    child.on('exit', () => {
+      exited = true;
+      done();
+    });
+    child.on('error', () => {
+      exited = true;
+      done();
+    });
   });
   const serverPid = child.pid ?? null;
   await updateBackgroundJob(projectRoot, jobId, (j) => ({
@@ -525,6 +531,7 @@ export async function superviseServer(
     reason !== 'exited' && serverPid !== null
       ? await stopServerGroup(serverPid, server.graceMs, deps)
       : false;
+  if (serverPid !== null) await Promise.race([gone, wait(server.graceMs, undefined)]);
   const message = describeStop(server, reason, peakRssBytes, killed);
   try {
     writeSync(fd, `\n[cleo supervisor] ${message}\n`);
