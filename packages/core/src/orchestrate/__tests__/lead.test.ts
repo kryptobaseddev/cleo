@@ -406,6 +406,8 @@ describe('orchestrateLead (T14363)', () => {
     expect(result.success).toBe(true);
     const ctx = provider.state.seen[0];
     expect(ctx?.leadDeniedTools).toEqual([...LEAD_DENIED_TOOLS]);
+    // T15065 — a lead gets no worker MCP profile (it has its own strict set).
+    expect(ctx?.workerMcpServers).toBeUndefined();
     expect(ctx?.options?.['leadMode']).toBe('interactive');
     expect(ctx?.workingDirectory).toBe(env.tempDir);
     expect(ctx?.options?.['workerInstanceId']).toBeUndefined();
