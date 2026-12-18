@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ---------------------------------------------------------------------------
@@ -159,7 +160,9 @@ describe('T311: .cleobundle lifecycle', () => {
     BundleError: typeof import('../backup-unpack.js').BundleError;
   }> {
     vi.resetModules();
-    vi.doMock('../../paths.js', () => ({
+    // Keep the real module (scratch API, T15068); redirect only home and root.
+    vi.doMock('../../paths.js', async () => ({
+      ...(await vi.importActual<typeof import('../../paths.js')>('../../paths.js')),
       getCleoHome: () => home,
       getProjectRoot: () => tmpRoot,
     }));
@@ -547,6 +550,9 @@ describe('T311: .cleobundle lifecycle', () => {
 
     // Directory must exist before cleanup
     expect(fs.existsSync(stagingDir)).toBe(true);
+    // The staging dir is a registered scratch dir, so Scenario 13 looks in the right place.
+    expect(path.basename(stagingDir).startsWith('store-backup-unpack-staging-')).toBe(true);
+    expect(stagingDir.startsWith(getCleoScratchRoot())).toBe(true);
 
     cleanupStaging(stagingDir);
 
@@ -575,10 +581,15 @@ describe('T311: .cleobundle lifecycle', () => {
     buf[idx] ^= 0xff;
     fs.writeFileSync(bundlePath, buf);
 
-    // Capture any cleo-unpack-* dirs that existed before the call
-    const before = fs
-      .readdirSync(os.tmpdir())
-      .filter((n) => n.startsWith('cleo-unpack-') && !n.endsWith('.tar.gz'));
+    // Staging is a scratch dir (T15068): look where allocateScratch puts it.
+    const listStaging = (): string[] =>
+      fs.existsSync(getCleoScratchRoot())
+        ? fs
+            .readdirSync(getCleoScratchRoot())
+            .filter((n) => n.startsWith('store-backup-unpack-staging-'))
+        : [];
+    // Capture any staging entries (dirs and records) that existed before the call
+    const before = listStaging();
 
     let threw = false;
     try {
@@ -593,10 +604,8 @@ describe('T311: .cleobundle lifecycle', () => {
 
     expect(threw).toBe(true);
 
-    // Verify no new cleo-unpack-* directories were left behind
-    const after = fs
-      .readdirSync(os.tmpdir())
-      .filter((n) => n.startsWith('cleo-unpack-') && !n.endsWith('.tar.gz'));
+    // Verify no new staging directories or records were left behind
+    const after = listStaging();
     const newDirs = after.filter((d) => !before.includes(d));
     expect(newDirs).toHaveLength(0);
   });

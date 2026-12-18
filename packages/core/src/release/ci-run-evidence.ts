@@ -31,11 +31,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { EvidenceAtom } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
 
 /** A validated `ci-run:` atom. */
@@ -419,7 +419,7 @@ function defaultFetchJobConclusions(runId: number, cwd: string): Array<string | 
 
 /** Default {@link ResolveCiRunOptions.fetchReport}: `gh run download <id> -n repeat-report`. */
 function defaultFetchReport(runId: number, cwd: string): RepeatReport | null {
-  const dir = mkdtempSync(join(tmpdir(), 'cleo-ci-run-'));
+  const dir = allocateScratch({ owner: 'release/ci-run-evidence', purpose: 'ci-run-report' });
   try {
     execFileSync(
       'gh',
@@ -452,6 +452,6 @@ function defaultFetchReport(runId: number, cwd: string): RepeatReport | null {
   } catch {
     return null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    releaseScratch(dir);
   }
 }

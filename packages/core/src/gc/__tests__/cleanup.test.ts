@@ -30,9 +30,10 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { auditOrphanWorktrees } from '../../validation/doctor/checks.js';
 import {
   CLEO_TEMP_PREFIXES,
   DEFAULT_TEMP_MAX_AGE_MS,
@@ -40,6 +41,7 @@ import {
   listOrphanWorktrees,
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
+  reclaimScratch,
   VITEST_FORK_SANDBOX_PREFIX,
   validateGcTempOptions,
 } from '../cleanup.js';
@@ -414,6 +416,43 @@ describe('pruneOrphanWorktrees', () => {
     expect(existsSync(join(other, 'T9999'))).toBe(true);
   });
 
+  it('a dry run writes nothing, the fail-closed audit line included (T15067)', async () => {
+    const audit = join(worktreesRoot, '..', 'quarantine', 'audit.jsonl');
+    rmSync(join(worktreesRoot, '..', 'quarantine'), { recursive: true, force: true });
+
+    const dry = await pruneOrphanWorktrees({
+      worktreesRoot,
+      activeTaskIds: new Set<string>(),
+      dryRun: true,
+    });
+    expect(dry.skippedFailClosed).toBe(true);
+    expect(existsSync(audit)).toBe(false);
+
+    // Control: the real run still records why it skipped.
+    await pruneOrphanWorktrees({ worktreesRoot, activeTaskIds: new Set<string>() });
+    expect(existsSync(audit)).toBe(true);
+    rmSync(join(worktreesRoot, '..', 'quarantine'), { recursive: true, force: true });
+  });
+
+  it("the doctor's fix previews exactly the set the doctor found (T15067)", async () => {
+    mkdirSync(join(worktreesRoot, 'other-hash', 'T9999'), { recursive: true });
+    const check = auditOrphanWorktrees(worktreesRoot, new Set(['T1001']), PROJECT_HASH);
+    const found = (check.details?.['orphans'] as Array<{ path: string }>).map((o) => o.path);
+    expect(found.sort()).toEqual([join(projectDir, 'T1002'), join(projectDir, 'T1003')]);
+
+    const fix = String(check.fix);
+    expect(fix).toMatch(/^cleo gc worktrees --dry-run /);
+    const flag = (name: string) => fix.split(` --${name} `)[1]?.split(' ')[0];
+    const preview = await pruneOrphanWorktrees({
+      worktreesRoot,
+      projectHash: flag('project-hash'),
+      activeTaskIds: new Set(flag('preserve-tasks')?.split(',')),
+      dryRun: true,
+    });
+    expect(preview.skippedFailClosed).toBeUndefined();
+    expect([...preview.removedPaths, ...preview.quarantinedPaths].sort()).toEqual(found);
+  });
+
   it('handles non-existent worktreesRoot gracefully', async () => {
     const result = await pruneOrphanWorktrees({
       worktreesRoot: join(worktreesRoot, 'does-not-exist'),
@@ -464,5 +503,144 @@ describe('listOrphanWorktrees', () => {
   it('returns empty array for non-existent worktreesRoot', () => {
     const result = listOrphanWorktrees(join(worktreesRoot, 'nope'), new Set<string>());
     expect(result).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// reclaimScratch (T15068)
+// ---------------------------------------------------------------------------
+
+describe('reclaimScratch', () => {
+  let base: string;
+  let repo: string;
+  let root: string;
+  const START = 'Thu Dec 18 08:00:00 2026';
+
+  const git = (cwd: string, args: string[]): string =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    }).trim();
+
+  /** A gate checkout in the scratch root, recorded as owned by `pid` started at {@link START}. */
+  function gateCheckout(name: string, pid: number): string {
+    const dir = join(root, name);
+    git(repo, ['worktree', 'add', '-q', '--detach', dir, 'HEAD']);
+    const now = Date.now();
+    writeFileSync(
+      `${dir}.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        owner: 'tasks/gate-runner',
+        purpose: 'gate-checkout',
+        pid,
+        host: hostname(),
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 60_000).toISOString(),
+        pidStart: START,
+      }),
+    );
+    return dir;
+  }
+
+  const worktreeCount = (): number =>
+    git(repo, ['worktree', 'list', '--porcelain'])
+      .split('\n')
+      .filter((l) => l.startsWith('worktree ')).length;
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-reclaim-test-')));
+    repo = join(base, 'repo');
+    root = join(base, 'scratch');
+    mkdirSync(repo);
+    mkdirSync(root);
+    git(repo, ['init', '-q', '-b', 'main']);
+    writeFileSync(join(repo, 'a.txt'), 'a\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('disposes of a checkout whose owner is dead, and its record', async () => {
+    const dir = gateCheckout('tasks-gate-runner-gate-checkout-dead', 4_000_001);
+    const result = await reclaimScratch({
+      root,
+      probe: () => ({ alive: false, startedAt: null }),
+    });
+    expect(result.disposedWorktrees).toEqual([dir]);
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(`${dir}.json`)).toBe(false);
+    expect(worktreeCount()).toBe(1);
+  });
+
+  it('disposes of a checkout whose pid was reused by a process with another start time', async () => {
+    const dir = gateCheckout('tasks-gate-runner-gate-checkout-reused', 4_000_002);
+    const result = await reclaimScratch({
+      root,
+      probe: () => ({ alive: true, startedAt: 'Fri Dec 18 09:00:00 2026' }),
+    });
+    expect(result.disposedWorktrees).toEqual([dir]);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps a checkout whose owner is alive with the recorded start time', async () => {
+    const dir = gateCheckout('tasks-gate-runner-gate-checkout-live', 4_000_003);
+    const result = await reclaimScratch({
+      root,
+      probe: () => ({ alive: true, startedAt: START }),
+    });
+    expect(result.disposedWorktrees).toEqual([]);
+    expect(result.keptWorktrees).toEqual([{ path: dir, reason: 'owner pid 4000003 alive' }]);
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(`${dir}.json`)).toBe(true);
+  });
+
+  it('keeps a checkout with no owner record', async () => {
+    const dir = gateCheckout('tasks-gate-runner-gate-checkout-unrecorded', 4_000_004);
+    rmSync(`${dir}.json`);
+    backdateMtime(dir, 2 * 60 * 60 * 1000); // past the unrecorded grace, so the sweep holds it
+    const result = await reclaimScratch({
+      root,
+      probe: () => ({ alive: false, startedAt: null }),
+    });
+    expect(result.keptWorktrees).toEqual([{ path: dir, reason: 'no owner record' }]);
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('reports without removing in a dry run', async () => {
+    const dir = gateCheckout('tasks-gate-runner-gate-checkout-dry', 4_000_005);
+    const result = await reclaimScratch({
+      root,
+      dryRun: true,
+      probe: () => ({ alive: false, startedAt: null }),
+    });
+    expect(result.disposedWorktrees).toEqual([dir]);
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(`${dir}.json`)).toBe(true);
+    expect(worktreeCount()).toBe(2);
+  });
+
+  it('also removes expired plain scratch dirs (the sweep)', async () => {
+    const plain = join(root, 'release-cut-changesets-x');
+    mkdirSync(plain);
+    writeFileSync(
+      `${plain}.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        owner: 'release/cut',
+        purpose: 'changesets',
+        pid: process.pid,
+        host: hostname(),
+        createdAt: new Date(0).toISOString(),
+        expiresAt: new Date(1).toISOString(),
+      }),
+    );
+    const result = await reclaimScratch({ root });
+    expect(result.removed.map((r) => [r.path, r.reason])).toEqual([[plain, 'expired']]);
+    expect(existsSync(plain)).toBe(false);
   });
 });
