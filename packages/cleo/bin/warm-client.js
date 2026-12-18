@@ -140,6 +140,8 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
         `--max-old-space-size=${WARM_DAEMON_HEAP_MB}`,
         '--disable-warning=ExperimentalWarning',
         opts.entry ?? fileURLToPath(new URL('./warm-daemon.js', import.meta.url)),
+        // Runs as the T15059 supervisor of the daemon; must equal WARM_SUPERVISE_ARG.
+        '--supervise',
       ],
       {
         detached: true,

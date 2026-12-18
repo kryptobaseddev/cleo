@@ -13,9 +13,12 @@
  *   once it listens, or fails to.
  * - The daemon records its pid, version, served count and resident set in
  *   `<cleoHome>/run/warm.json` (0600) at start and after every request.
- * - Restart: the daemon exits on its idle window, its memory cap, a stale
- *   install or a crash; the next client that finds no daemon starts a fresh
- *   one.
+ * - Supervision: both spawners start `bin/warm-daemon.js --supervise`, the
+ *   T15059 supervisor that runs the daemon under a heap cap, a memory ceiling,
+ *   a maximum lifetime and a guard (`supervisor.ts`).
+ * - Restart: the daemon exits on its idle window, its memory cap or ceiling, a
+ *   stale install or a crash; the next client that finds no daemon starts a
+ *   fresh one.
  *
  * The client keeps its own plain-JS copy of the lock and spawn steps (it cannot
  * import TypeScript); `warm-lifecycle.test.ts` asserts the two interoperate.
@@ -59,6 +62,8 @@ export const WARM_LOCK_STALE_MS = 30_000;
 export const WARM_DAEMON_HEAP_MB = 1536;
 /** Environment variable carrying the start lock's nonce to the daemon, which releases the lock with it (T15091). */
 export const WARM_START_NONCE_ENV = 'CLEO_WARM_START_NONCE';
+/** Argument of `bin/warm-daemon.js` that runs it as the T15059 supervisor of the daemon (T15091). */
+export const WARM_SUPERVISE_ARG = '--supervise';
 /** Run directory (mode 0700) under the CLEO home. */
 export const WARM_RUN_DIR = 'run';
 
@@ -382,6 +387,8 @@ export async function spawnWarmDaemon(opts: SpawnWarmDaemonOptions = {}): Promis
       '--disable-warning=ExperimentalWarning',
       ...(opts.nodeArgs ?? []),
       opts.entry ?? resolveWarmDaemonEntry(),
+      // The T15059 supervisor, which runs the daemon (supervisor.ts).
+      WARM_SUPERVISE_ARG,
     ],
     {
       detached: true,

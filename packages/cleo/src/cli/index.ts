@@ -1080,5 +1080,16 @@ export async function startWarmDaemon(): Promise<void> {
   });
 }
 
+/**
+ * Supervise the warm daemon in this process under T15059 supervision (T15091).
+ * Called by `bin/warm-daemon.js --supervise`.
+ *
+ * @param entry - Absolute path of `bin/warm-daemon.js`, which the supervisor runs as the daemon.
+ */
+export async function superviseWarmDaemon(entry: string): Promise<void> {
+  const { runWarmSupervisor } = await import('./warm/supervisor.js');
+  await runWarmSupervisor(entry);
+}
+
 // T15090: inside bin/warm-daemon.js the daemon runs one command per request.
 if (!isWarmDaemonProcess()) void bootstrap();

@@ -19,3 +19,7 @@ The warm CLI daemon (T15090) had to be started by hand. Now:
   direct path: about 1 ms added to that call. `CLEO_WARM_AUTOSTART=0` turns
   this off. A daemon that exits on its idle window or memory cap is replaced by
   the next call that misses.
+- The daemon runs under T15059 supervision (`bin/warm-daemon.js --supervise`):
+  a heap cap, a memory ceiling on its physical footprint
+  (`CLEO_WARM_CEILING_MB`, default 2048), a maximum lifetime, and a guard
+  that stops it if the supervisor dies.

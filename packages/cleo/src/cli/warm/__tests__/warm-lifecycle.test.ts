@@ -36,6 +36,7 @@ import {
   warmRunPaths,
 } from '../lifecycle.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
+import { planWarmDaemonLimits, superviseWarmDaemon } from '../supervisor.js';
 
 /** The fake daemon: run directory is its cwd (the spawners set it). */
 const FAKE_DAEMON = `
@@ -161,6 +162,43 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await until(() => (readWarmState(paths.state)?.pid ?? first.pid) !== first.pid)).toBe(
       true,
     );
+  });
+
+  it('stops a daemon over its ceiling under T15059 supervision; the next call falls back and restarts it', async () => {
+    const limits = planWarmDaemonLimits({});
+    expect(limits.heapMb).toBeLessThanOrEqual(1536);
+    expect(limits.idleMs).toBe(limits.ttlMs);
+    mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+    let over = false;
+    const supervised = superviseWarmDaemon({
+      daemonArgv: [process.execPath, entry],
+      root: join(home, 'supervisor'),
+      cwd: paths.runDir,
+      logPath: paths.log,
+      limits: { ...limits, graceMs: 2000 },
+      deps: { sampleMs: 50, sample: () => (over ? 64 * 1024 ** 3 : 1) },
+    });
+    expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    const first = readWarmState(paths.state)?.pid ?? 0;
+    expect(first).toBeGreaterThan(0);
+
+    over = true;
+    expect((await supervised).reason).toBe('ceiling');
+    expect(await until(() => !pidAlive(first))).toBe(true);
+    expect(await socketIsLive(paths.socket)).toBe(false);
+
+    // The next call falls back to the direct path and starts a fresh daemon.
+    writeFileSync(paths.token, 'old-token');
+    const code = await tryWarmCli(['show', 'T1'], {
+      cleoHome: home,
+      version: '1.0.0',
+      env: { PATH: process.env['PATH'] ?? '' },
+      daemonEntry: entry,
+      firstFrameMs: 2000,
+    });
+    expect(code).toBeNull();
+    expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    expect(await until(() => (readWarmState(paths.state)?.pid ?? first) !== first)).toBe(true);
   });
 
   it('refuses a second start while one runs, or while another start holds the lock', async () => {
