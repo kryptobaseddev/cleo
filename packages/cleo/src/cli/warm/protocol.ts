@@ -18,8 +18,8 @@
  * @task T15090
  */
 
-/** Protocol version carried in every request; a mismatch is refused. */
-export const WARM_PROTOCOL_VERSION = 1;
+/** Protocol version carried in every request; a mismatch is refused (2: adds `ppidStart`). */
+export const WARM_PROTOCOL_VERSION = 2;
 
 /** Frame kind: bytes for the caller's stdout. */
 export const WARM_FRAME_STDOUT = 1;
@@ -33,9 +33,26 @@ export const WARM_FRAME_REFUSE = 4;
 /**
  * Verbs the prototype serves warm. Read-only commands only: a request the
  * client abandons (timeout) may still run once in the daemon, which must be
- * harmless.
+ * harmless. `find` and `next` stay on the direct path until their own work
+ * fits the warm budget (T15095).
  */
-export const WARM_COMMANDS: readonly string[] = ['show', 'find', 'next', 'current'];
+export const WARM_COMMANDS: readonly string[] = ['show', 'current'];
+
+/**
+ * Set on `globalThis` (to `true`) by `bin/warm-daemon.js` before it loads the
+ * CLI: the CLI then runs no command at load, and its error exit ends only the
+ * current request (`settleThenExit`), never the daemon.
+ */
+export const WARM_DAEMON_FLAG: unique symbol = Symbol.for('cleocode.cli.warmDaemon');
+
+/**
+ * Whether this process is the warm daemon.
+ *
+ * @returns True inside `bin/warm-daemon.js`.
+ */
+export function isWarmDaemonProcess(): boolean {
+  return Reflect.get(globalThis, WARM_DAEMON_FLAG) === true;
+}
 
 /** File name of the daemon's socket inside the run directory. */
 export const WARM_SOCKET_NAME = 'warm.sock';
@@ -64,6 +81,12 @@ export interface WarmRequest {
   readonly env: Readonly<Record<string, string>>;
   /** Pid of the client process: the CLI's parent on the direct path, where the ppid-chain identity walk starts. */
   readonly ppid: number;
+  /**
+   * Start time of the client process (any string unique to its lifetime, e.g.
+   * epoch ms): with `ppid` it keys the daemon's identity memo, so a recycled
+   * pid never reuses another caller's terminal anchor.
+   */
+  readonly ppidStart: string;
   /** Whether the caller's stdout is a terminal. */
   readonly stdoutIsTTY: boolean;
   /** Whether the caller's stderr is a terminal. */
@@ -98,7 +121,7 @@ export function checkWarmRequestShape(value: unknown): string | null {
   if (typeof value !== 'object' || value === null) return 'E_WARM_BAD_REQUEST';
   const r = value as Record<string, unknown>;
   if (r['v'] !== WARM_PROTOCOL_VERSION) return 'E_WARM_PROTOCOL';
-  const strings = ['token', 'version', 'cwd'];
+  const strings = ['token', 'version', 'cwd', 'ppidStart'];
   if (strings.some((k) => typeof r[k] !== 'string')) return 'E_WARM_BAD_REQUEST';
   const argv = r['argv'];
   if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string')) return 'E_WARM_BAD_REQUEST';

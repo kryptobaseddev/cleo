@@ -643,7 +643,44 @@ export function splitPhases(t, wallMs) {
 }
 
 /** Commands the warm daemon prototype serves (WARM_COMMANDS in packages/cleo/src/cli/warm/protocol.ts). */
-const WARM_COMMANDS = ['show', 'find', 'next', 'current'];
+const WARM_COMMANDS = ['show', 'current'];
+
+/** Failing warm commands whose envelope, stderr and exit code must match the direct path. */
+const WARM_ERROR_CASES = [
+  ['show', 'T99999'],
+  ['show', 'T99999999'],
+  ['show', '{task}', '--field', '/data/no/such/pointer'],
+  ['show'],
+  ['current', '--output', 'bogus'],
+];
+
+/** Terminal and harness variables that would bind a session ahead of the test terminal's. */
+const TERMINAL_ENV = [
+  'CLEO_AGENT_ID',
+  'CODEX_THREAD_ID',
+  'GEMINI_SESSION_ID',
+  'CURSOR_CONVERSATION_ID',
+  'TMUX_PANE',
+  'TMUX',
+  'ZELLIJ_PANE_ID',
+  'ZELLIJ_SESSION_NAME',
+  'WEZTERM_PANE',
+  'WEZTERM_UNIX_SOCKET',
+  'WT_SESSION',
+  'ITERM_SESSION_ID',
+  'TERM_SESSION_ID',
+  'KITTY_WINDOW_ID',
+  'KITTY_PID',
+  'GNOME_TERMINAL_SCREEN',
+  'KONSOLE_DBUS_SESSION',
+  'KONSOLE_DBUS_SERVICE',
+  'GITHUB_RUN_ID',
+  'GITHUB_RUN_ATTEMPT',
+  'GITHUB_JOB',
+  'CI_JOB_ID',
+  'SSH_TTY',
+  'SSH_CONNECTION',
+];
 
 /**
  * Flatten a JSON value to JSON-pointer -> scalar.
@@ -727,7 +764,11 @@ function capture(argv, opts) {
 
 /**
  * Warm daemon measurements (T15090): direct vs Node client vs native client,
- * envelope identity, a read after another process's write, and fallback.
+ * envelope identity, failing commands (envelope, stderr and exit code equal to
+ * the direct path's, and the daemon still serving afterwards), implicit
+ * session binding for two callers in different terminals (no
+ * CLEO_SESSION_ID), a read after another process's write, a clean SIGTERM,
+ * and fallback.
  * @param {{ cli: string, sandbox: { root: string, home: string, project: string }, env: NodeJS.ProcessEnv, runs: number, task: string, client?: string, commands: { name: string, args: string[] }[] }} o
  */
 function runWarm(o) {
@@ -785,6 +826,81 @@ function runWarm(o) {
         mismatch: [...viaNode, ...viaNative].find((r) => !same(r))?.stdout.slice(0, 400),
       });
     }
+    // Failing commands: same envelope, stderr and exit code as the direct path,
+    // and the daemon survives each of them.
+    const errors = [];
+    for (const raw of WARM_ERROR_CASES) {
+      const args = raw.map((a) => a.replace('{task}', o.task));
+      const d1 = capture([node, bin, ...args], opts);
+      const volatile = volatilePointers(d1.stdout, capture([node, bin, ...args], opts).stdout);
+      const runs = [capture([node, bin, ...args], warmEnv)];
+      if (o.client) runs.push(capture([o.client, ...args], nativeEnv));
+      errors.push({
+        args,
+        exit: d1.exit,
+        code: /"codeName":"([A-Z_]+)"/.exec(d1.stdout + d1.stderr)?.[1] ?? null,
+        identical: runs.every(
+          (r) =>
+            r.exit === d1.exit &&
+            r.stderr === d1.stderr &&
+            sameEnvelope(d1.stdout, r.stdout, volatile),
+        ),
+        daemonAlive: daemon.exitCode === null,
+      });
+    }
+    // Implicit binding, no CLEO_SESSION_ID: each terminal (its own
+    // TERM_SESSION_ID and agent id, as two agents in two tabs) resolves its own
+    // session, the same one through the daemon as on the direct path. The
+    // agent id keeps the two apart under the one bench process they share.
+    const identity = [];
+    for (const terminal of ['warm-bench-A', 'warm-bench-B']) {
+      const env = { ...o.env };
+      delete env.CLEO_SESSION_ID;
+      for (const key of TERMINAL_ENV) delete env[key];
+      Object.assign(env, { TERM_SESSION_ID: terminal, CLEO_AGENT_ID: terminal });
+      const t = { cwd: o.sandbox.project, env };
+      const started = capture(
+        [
+          node,
+          bin,
+          'session',
+          'start',
+          '--scope',
+          'global',
+          '--name',
+          terminal,
+          '--agent',
+          terminal,
+        ],
+        t,
+      );
+      const session = /"(ses_[0-9a-z_]+)"/.exec(started.stdout)?.[1] ?? null;
+      const bound = (r) => /"sessionId":"(ses_[0-9a-z_]+)"/.exec(r.stdout)?.[1] ?? null;
+      const direct = bound(capture([node, bin, 'current'], t));
+      const viaNode = bound(
+        capture([node, bin, 'current'], { cwd: t.cwd, env: { ...env, CLEO_WARM: '1' } }),
+      );
+      const viaNative = o.client
+        ? bound(
+            capture([o.client, 'current'], {
+              cwd: t.cwd,
+              env: { ...env, CLEO_WARM_DIRECT: join(o.cli, 'bin') },
+            }),
+          )
+        : direct;
+      identity.push({
+        terminal,
+        session,
+        direct,
+        node: viaNode,
+        native: viaNative,
+        ok: session !== null && direct === session && viaNode === session && viaNative === session,
+      });
+    }
+    if (identity.length === 2 && identity[0].session === identity[1].session)
+      identity.forEach((i) => {
+        i.ok = false;
+      });
     // A write by another process is visible to the next warm read.
     const show = ['show', o.task, '--field', '/data/task/title'];
     const before = capture([node, bin, ...show], warmEnv).stdout.trim();
@@ -794,8 +910,16 @@ function runWarm(o) {
     capture([node, bin, 'update', o.task, '--title', before], opts);
     const freshAfterWrite = { updateExit: upd.exit, before, after, fresh: after === probe };
     // Fallback: with the daemon gone, both clients still answer, on the direct path.
+    const aliveBeforeSigterm = daemon.exitCode === null;
     daemon.kill('SIGTERM');
     spawnSync('sleep', ['1']);
+    // The daemon's own SIGTERM handler ran (an error path that stripped it
+    // would leave the default action: no "closing" line).
+    const sigterm = {
+      aliveBeforeSigterm,
+      handled: readFileSync(daemonLog, 'utf8').includes('closing: SIGTERM'),
+      exit: daemon.exitCode,
+    };
     const args = ['show', o.task];
     const ref = capture([node, bin, ...args], opts);
     const vol = volatilePointers(ref.stdout, capture([node, bin, ...args], opts).stdout);
@@ -806,7 +930,7 @@ function runWarm(o) {
       identical: r.exit === ref.exit && sameEnvelope(ref.stdout, r.stdout, vol),
       wallMs: Math.round(r.wallMs),
     }));
-    return { commands: results, freshAfterWrite, fallback };
+    return { commands: results, errors, identity, freshAfterWrite, sigterm, fallback };
   } finally {
     if (daemon.exitCode === null) daemon.kill('SIGTERM');
   }
@@ -983,6 +1107,37 @@ function printWarmTable(warm) {
         c.identical +
         '\n',
     );
+  for (const e of warm.errors)
+    process.stderr.write(
+      'error ' +
+        e.args.join(' ').padEnd(48) +
+        ' exit ' +
+        e.exit +
+        ' ' +
+        (e.code ?? '-') +
+        ' identical ' +
+        e.identical +
+        ' daemon alive ' +
+        e.daemonAlive +
+        '\n',
+    );
+  for (const i of warm.identity)
+    process.stderr.write(
+      'implicit ' +
+        i.terminal +
+        ': session ' +
+        i.session +
+        ' direct ' +
+        i.direct +
+        ' node ' +
+        i.node +
+        ' native ' +
+        i.native +
+        ' ok ' +
+        i.ok +
+        '\n',
+    );
+  process.stderr.write('sigterm: ' + JSON.stringify(warm.sigterm) + '\n');
   process.stderr.write(
     'fresh after write: ' +
       warm.freshAfterWrite.fresh +

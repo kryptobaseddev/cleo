@@ -9,13 +9,18 @@
  *
  * - argv, cwd and the environment (session, agent, terminal and harness ids);
  * - `process.ppid`, where the terminal-identity ppid walk starts, so an
- *   implicit session binds the caller's terminal, never the daemon's;
+ *   implicit session binds the caller's terminal, never the daemon's, and the
+ *   caller's start time ({@link CALLER_START_KEY}), which keys core's anchor
+ *   memo with it so a recycled pid never reuses an earlier caller's anchor;
  * - stdout/stderr TTY flags and width;
  * - stdout, stderr and the exit code: writes are routed to the caller by an
  *   AsyncLocalStorage context, and `process.exit` ends the request (it throws
  *   a {@link WarmExit} sentinel instead of ending the daemon).
  *
- * Requests run one at a time. Reads are never stale: every SQLite statement
+ * Requests run one at a time, each under a deadline: a request still running
+ * at its deadline is answered (a refusal when it wrote nothing, so the client
+ * falls back; else exit 1) and the daemon closes, so a hung command can never
+ * wedge the queue behind it. Reads are never stale: every SQLite statement
  * sees the latest committed write of any other process (WAL), and the store
  * handles are the only state kept between requests that a write can change.
  *
@@ -30,6 +35,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
+import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
 import {
   checkWarmRequestShape,
   encodeWarmFrame,
@@ -65,8 +71,10 @@ export interface WarmServerOptions {
   readonly run: () => Promise<void>;
   /** Value `process.argv[1]` takes during a request (the CLI entry path). */
   readonly entryPath: string;
-  /** File whose change (an upgrade in place) makes the daemon refuse and exit. */
-  readonly staleWatchPath?: string;
+  /** Files whose change (an upgrade in place of the CLI or core) makes the daemon refuse and exit. */
+  readonly staleWatchPaths?: readonly string[];
+  /** Longest a request may run before it is answered and the daemon closes (default 30 s). */
+  readonly requestTimeoutMs?: number;
   /** Exit after this long without a request (default 10 minutes). */
   readonly idleMs?: number;
   /** Exit after a request leaves the resident set above this many MB (default 1024). */
@@ -87,6 +95,9 @@ export interface WarmServerHandle {
 interface RequestScope {
   readonly socket: Socket;
   readonly ppid: number;
+  readonly ppidStart: string;
+  /** Whether any output frame was sent (a refusal is possible only before). */
+  wrote: boolean;
   done: boolean;
   exitCode: number;
   readonly finished: Promise<void>;
@@ -117,6 +128,7 @@ function virtualiseProcess(): void {
       if (!scope.done && !scope.socket.destroyed) {
         const encoding = typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8';
         const bytes = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk;
+        scope.wrote = true;
         scope.socket.write(encodeWarmFrame(kind, bytes));
       }
       const callback = rest.find((r) => typeof r === 'function') as (() => void) | undefined;
@@ -137,6 +149,10 @@ function virtualiseProcess(): void {
   Object.defineProperty(process, 'ppid', {
     configurable: true,
     get: () => requestScope.getStore()?.ppid ?? realPpid,
+  });
+  Object.defineProperty(globalThis, CALLER_START_KEY, {
+    configurable: true,
+    get: () => requestScope.getStore()?.ppidStart,
   });
   // A WarmExit thrown where nothing awaits it (a timer, a detached promise)
   // has already finished its request; anything else is a daemon fault.
@@ -179,18 +195,21 @@ function tokensMatch(a: string, b: string): boolean {
 }
 
 /**
- * Identity of a file for stale detection: mtime and size, or null when absent.
+ * Identity of files for stale detection: each one's mtime and size ('-' when absent).
  *
- * @param path - File to stat.
+ * @param paths - Files to stat.
  */
-function fileIdentity(path: string | undefined): string | null {
-  if (!path) return null;
-  try {
-    const s = statSync(path);
-    return `${s.mtimeMs}:${s.size}`;
-  } catch {
-    return null;
-  }
+function filesIdentity(paths: readonly string[]): string {
+  return paths
+    .map((path) => {
+      try {
+        const s = statSync(path);
+        return `${s.mtimeMs}:${s.size}`;
+      } catch {
+        return '-';
+      }
+    })
+    .join('|');
 }
 
 /**
@@ -272,7 +291,9 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   virtualiseProcess();
   const idleMs = opts.idleMs ?? 10 * 60_000;
   const maxRssMb = opts.maxRssMb ?? 1024;
-  const watchedAtStart = fileIdentity(opts.staleWatchPath);
+  const requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
+  const watched = opts.staleWatchPaths ?? [];
+  const watchedAtStart = filesIdentity(watched);
   let served = 0;
   let queue: Promise<void> = Promise.resolve();
   let closing: Promise<void> | null = null;
@@ -322,7 +343,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   async function serve(request: WarmRequest, socket: Socket): Promise<void> {
     if (socket.destroyed) return;
     if (closing) return refuse(socket, 'E_WARM_CLOSING');
-    if (fileIdentity(opts.staleWatchPath) !== watchedAtStart) {
+    if (filesIdentity(watched) !== watchedAtStart) {
       refuse(socket, 'E_WARM_STALE');
       void close('stale');
       return;
@@ -340,6 +361,8 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
     const scope: RequestScope = {
       socket,
       ppid: request.ppid,
+      ppidStart: request.ppidStart,
+      wrote: false,
       done: false,
       exitCode: 0,
       finished,
@@ -365,7 +388,31 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
           },
         ),
       );
-      await finished;
+      let deadline: NodeJS.Timeout | undefined;
+      const timedOut = await Promise.race([
+        finished.then(() => false),
+        new Promise<boolean>((r) => {
+          deadline = setTimeout(() => r(true), requestTimeoutMs);
+        }),
+      ]);
+      clearTimeout(deadline);
+      if (timedOut) {
+        // The command still runs and holds the process: answer the caller,
+        // then close, so nothing waits behind it.
+        if (!scope.wrote) {
+          scope.done = true;
+          refuse(socket, 'E_WARM_TIMEOUT');
+        } else {
+          requestScope.run(scope, () =>
+            process.stderr.write(
+              `[cleo warm] request still running after ${requestTimeoutMs} ms; the daemon is closing\n`,
+            ),
+          );
+          scope.finish(1);
+        }
+        void close('request-timeout');
+        return;
+      }
       // Let the unwinding command settle before the daemon's view returns.
       await Promise.race([ran, new Promise((r) => setTimeout(r, 1000).unref())]);
     } catch (error) {

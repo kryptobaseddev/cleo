@@ -69,6 +69,7 @@ import { resolveOutputMode, setOutputMode } from './output-context.js';
 import { setProjectionOptOut } from './projection-context.js';
 import { resolveSubCommandForHelp } from './resolve-subcommand.js';
 import { setSummaryMode } from './summary-context.js';
+import { isWarmDaemonProcess } from './warm/protocol.js';
 
 // Node version guard — first executable statement. Runs before any command
 // dispatch (which lazily `import()`s @cleocode/core → node:sqlite), so an
@@ -96,13 +97,6 @@ function getPackageVersion(): string {
 
 /** This CLI's package version (the warm daemon refuses clients of another version, T15090). */
 export const CLI_VERSION = getPackageVersion();
-
-/**
- * Set on `globalThis` by `bin/warm-daemon.js` before it imports this module
- * (T15090): the module then runs no command at load, and the daemon runs one
- * per request through {@link runWarmCliRequest}.
- */
-const WARM_DAEMON_FLAG = Symbol.for('cleocode.cli.warmDaemon');
 
 /** True while a warm daemon request runs: skip the per-process teardown. */
 let warmRequest = false;
@@ -1073,4 +1067,5 @@ export async function startWarmDaemon(): Promise<void> {
   });
 }
 
-if (Reflect.get(globalThis, WARM_DAEMON_FLAG) !== true) void bootstrap();
+// T15090: inside bin/warm-daemon.js the daemon runs one command per request.
+if (!isWarmDaemonProcess()) void bootstrap();

@@ -1029,7 +1029,23 @@ function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): Termina
   return [...keys, anchorKey(anchor, agentId, keys[0])];
 }
 
-/** Memoised ancestor anchors of the live process, by parent pid and `CLEO_AGENT_ID` ('' = unset). */
+/**
+ * Set on `globalThis` by a process that answers for other processes (the warm
+ * CLI daemon, T15090) to a getter returning the current caller's start time;
+ * absent in a direct CLI process. With `process.ppid` it identifies the caller
+ * process for {@link liveAnchors}: a pid alone can be recycled by a later
+ * caller in another terminal.
+ */
+export const CALLER_START_KEY: unique symbol = Symbol.for('cleocode.sessions.callerStart');
+
+/** Most anchors {@link liveAnchors} keeps (a direct CLI process needs one). */
+const LIVE_ANCHOR_MEMO_MAX = 64;
+
+/**
+ * Memoised ancestor anchors of the live process, by parent pid, the caller's
+ * start time ({@link CALLER_START_KEY}, '' in a direct process) and
+ * `CLEO_AGENT_ID` ('' = unset). Bounded: the oldest entry goes first.
+ */
 const liveAnchors = new Map<string, AncestorAnchor | null>();
 
 /**
@@ -1058,11 +1074,17 @@ function resolveAnchor(
       agentId,
     );
   }
-  // Keyed by the parent pid as well: the warm CLI daemon (T15090) runs many
-  // callers in one process and presents each caller's pid as process.ppid.
-  const memoKey = `${process.ppid}:${agentId ?? ''}`;
-  if (!liveAnchors.has(memoKey)) {
-    liveAnchors.set(memoKey, resolveLiveAnchor(process.ppid, readProcessRow, agentId, providerKey));
+  // Keyed by the parent pid and its start time as well: the warm CLI daemon
+  // (T15090) runs many callers in one process and presents each caller's pid
+  // as process.ppid, and a recycled pid must not reuse an earlier caller's anchor.
+  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
+  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${agentId ?? ''}`;
+  if (liveAnchors.has(memoKey)) return liveAnchors.get(memoKey) ?? null;
+  const anchor = resolveLiveAnchor(process.ppid, readProcessRow, agentId, providerKey);
+  if (liveAnchors.size >= LIVE_ANCHOR_MEMO_MAX) {
+    const oldest = liveAnchors.keys().next().value;
+    if (oldest !== undefined) liveAnchors.delete(oldest);
   }
-  return liveAnchors.get(memoKey) ?? null;
+  liveAnchors.set(memoKey, anchor);
+  return anchor;
 }

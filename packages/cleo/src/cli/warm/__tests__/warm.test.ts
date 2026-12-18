@@ -2,7 +2,8 @@
  * Warm CLI daemon prototype (T15090): the client gets the command's bytes,
  * exit code and the caller's identity through the daemon, and falls back to
  * the direct path (returns null) whenever the daemon is absent, stale or
- * refuses.
+ * refuses. The CLI's error exit ends only the request, and a hung request
+ * cannot wedge the queue.
  *
  * @task T15090
  */
@@ -11,7 +12,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   WARM_COMMANDS as CLIENT_COMMANDS,
   WARM_PROTOCOL_VERSION as CLIENT_PROTOCOL,
@@ -19,8 +21,10 @@ import {
   WARM_FRAMES,
   warmPaths,
 } from '../../../../bin/warm-client.js';
+import { settleThenExit } from '../../lib/settle-then-exit.js';
 import {
   WARM_COMMANDS,
+  WARM_DAEMON_FLAG,
   WARM_FRAME_EXIT,
   WARM_FRAME_REFUSE,
   WARM_FRAME_STDERR,
@@ -32,12 +36,27 @@ import {
 } from '../protocol.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 
+// Core's bounded exit as it behaves with live worker threads (T14670): it
+// strips the process's signal handlers before it exits. The daemon must never
+// reach it from a request.
+const coreExit = vi.hoisted(() => ({
+  exitProcess: (code: number): never => {
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const)
+      process.removeAllListeners(signal);
+    return process.exit(code);
+  },
+}));
+vi.mock('@cleocode/core/shutdown-deadline', () => ({
+  exitProcess: vi.fn(coreExit.exitProcess),
+}));
+
 /** What the fake CLI saw of its process during a request. */
 interface Seen {
   argv: string[];
   cwd: string;
   marker: string | undefined;
   ppid: number;
+  callerStart: unknown;
   stdoutIsTTY: boolean | undefined;
 }
 
@@ -67,8 +86,12 @@ describe('warm CLI daemon (T15090)', () => {
   let project: string;
   let handle: WarmServerHandle | null;
   let seen: Seen[];
+  let closedFor: string[];
 
   beforeEach(async () => {
+    // As bin/warm-daemon.js does: the CLI's error exit then ends the request only.
+    Reflect.set(globalThis, WARM_DAEMON_FLAG, true);
+    closedFor = [];
     home = realpathSync(mkdtempSync(join(tmpdir(), 'cw-')));
     project = join(home, 'project');
     mkdirSync(project);
@@ -79,34 +102,50 @@ describe('warm CLI daemon (T15090)', () => {
   afterEach(async () => {
     await handle?.close();
     handle = null;
+    Reflect.deleteProperty(globalThis, WARM_DAEMON_FLAG);
     rmSync(home, { recursive: true, force: true });
   });
 
   /** Start a daemon whose "CLI" records what it saw and writes fixed bytes. */
-  function start(staleWatchPath?: string): Promise<WarmServerHandle> {
+  function start(staleWatchPaths?: string[]): Promise<WarmServerHandle> {
     const paths = warmPaths(home);
     return startWarmServer({
       socketPath: paths.socket,
       tokenPath: paths.token,
       version: VERSION,
       entryPath: '/pkg/dist/cli/index.js',
-      staleWatchPath,
+      staleWatchPaths,
+      requestTimeoutMs: 300,
+      onClose: (reason) => closedFor.push(reason),
       run: async () => {
+        const mode = process.argv[3];
         seen.push({
           argv: process.argv.slice(2),
           cwd: process.cwd(),
           marker: process.env['WARM_TEST_MARKER'],
           ppid: process.ppid,
+          callerStart: Reflect.get(globalThis, CALLER_START_KEY),
           stdoutIsTTY: process.stdout.isTTY,
         });
+        if (mode === 'hang') return new Promise<void>(() => {});
         process.stdout.write('{"success":true}\n');
         process.stderr.write('note\n');
-        if (process.argv[3] === 'exit-7') {
+        if (mode === 'hang-after-output') return new Promise<void>(() => {});
+        if (mode === 'exit-7') {
           process.exit(7);
         }
-        if (process.argv[3] === 'code-4') process.exitCode = 4;
+        if (mode === 'code-4') process.exitCode = 4;
+        // The CLI's error exit (E_NOT_FOUND is exit 4), with core's default exit.
+        if (mode === 'settle-4') await settleThenExit(4, async () => {});
       },
     });
+  }
+
+  /** The reasons the daemon closed for, once it has closed (or after 2 s). */
+  async function closeReasons(): Promise<string[]> {
+    for (let i = 0; i < 40 && closedFor.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 50));
+    return closedFor;
   }
 
   /** Run the client against the test daemon. */
@@ -154,18 +193,55 @@ describe('warm CLI daemon (T15090)', () => {
         cwd: project,
         marker: 'caller',
         ppid: process.pid,
+        callerStart: String(Math.round(performance.timeOrigin)),
         stdoutIsTTY: true,
       },
     ]);
     // The daemon's own view is restored after the request.
     expect(process.env['WARM_TEST_MARKER']).toBeUndefined();
     expect(process.ppid).not.toBe(process.pid);
+    expect(Reflect.get(globalThis, CALLER_START_KEY)).toBeUndefined();
   });
 
   it('turns process.exit and process.exitCode into the exit code', async () => {
     expect(await client(['show', 'exit-7']).code).toBe(7);
-    expect(await client(['find', 'code-4']).code).toBe(4);
-    expect(await client(['next']).code).toBe(0);
+    expect(await client(['current', 'code-4']).code).toBe(4);
+    expect(await client(['current']).code).toBe(0);
+  });
+
+  it("survives the CLI's error exit with its signal handlers and serves the next request", async () => {
+    const onTerm = (): void => {};
+    process.on('SIGTERM', onTerm);
+    try {
+      const sigterm = process.listenerCount('SIGTERM');
+      const failed = client(['show', 'settle-4']);
+      expect(await failed.code).toBe(4);
+      expect(failed.stdout.text()).toBe('{"success":true}\n');
+      expect(process.listenerCount('SIGTERM')).toBe(sigterm);
+      expect(process.exitCode).toBeUndefined();
+      expect(await client(['show', 'T1']).code).toBe(0);
+      expect(seen).toHaveLength(2);
+      expect(closedFor).toEqual([]);
+    } finally {
+      process.off('SIGTERM', onTerm);
+    }
+  });
+
+  it('refuses a request that hangs before any output, then closes so nothing queues behind it', async () => {
+    const hung = client(['show', 'hang']);
+    const queued = client(['show', 'T1']);
+    expect(await hung.code).toBeNull();
+    expect(await queued.code).toBeNull();
+    expect(seen.map((s) => s.argv[1])).toEqual(['hang']);
+    expect(await closeReasons()).toEqual(['request-timeout']);
+  });
+
+  it('fails a request that hangs after output, then closes', async () => {
+    const hung = client(['show', 'hang-after-output']);
+    expect(await hung.code).toBe(1);
+    expect(hung.stdout.text()).toBe('{"success":true}\n');
+    expect(hung.stderr.text()).toContain('still running after 300 ms');
+    expect(await closeReasons()).toEqual(['request-timeout']);
   });
 
   it('falls back when no daemon is running', async () => {
@@ -193,13 +269,15 @@ describe('warm CLI daemon (T15090)', () => {
     expect(seen).toHaveLength(0);
   });
 
-  it('refuses and shuts down when the installed CLI changed under it (stale)', async () => {
+  it('refuses and shuts down when core changed under it (stale)', async () => {
     await handle?.close();
-    const watched = join(home, 'index.js');
-    writeFileSync(watched, 'v1');
-    handle = await start(watched);
+    const entry = join(home, 'index.js');
+    const core = join(home, 'core-shutdown.js');
+    writeFileSync(entry, 'v1');
+    writeFileSync(core, 'v1');
+    handle = await start([entry, core]);
     expect(await client(['show', 'T1']).code).toBe(0);
-    writeFileSync(watched, 'v2 (upgraded in place)');
+    writeFileSync(core, 'v2 (core upgraded in place)');
     expect(await client(['show', 'T1']).code).toBeNull();
     expect(seen).toHaveLength(1);
     // The stale daemon closed: the next call finds no daemon.

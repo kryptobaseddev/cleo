@@ -4,7 +4,8 @@
 //! Native thin client of the warm CLI daemon (T15090 prototype).
 //!
 //! Speaks the protocol of `packages/cleo/src/cli/warm/protocol.ts`: one JSON
-//! request line (token, version, argv, cwd, env, ppid, TTY flags), then frames
+//! request line (token, version, argv, cwd, env, ppid and its start time, TTY
+//! flags), then frames
 //! of `[kind u8][len u32 BE][payload]` back: 1 stdout, 2 stderr, 3 exit code,
 //! 4 refusal before any output.
 //!
@@ -26,16 +27,24 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 /// Must equal WARM_COMMANDS in protocol.ts.
-const WARM_COMMANDS: [&str; 4] = ["show", "find", "next", "current"];
+const WARM_COMMANDS: [&str; 2] = ["show", "current"];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
 
 fn main() -> ExitCode {
-    let args: Option<Vec<String>> = std::env::args_os().skip(1).map(|a| a.into_string().ok()).collect();
+    // With the pid, identifies this process even after its pid is recycled.
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
     if let Some(args) = &args {
-        if let Some(code) = warm(args) {
+        if let Some(code) = warm(args, started_ms) {
             return ExitCode::from(code);
         }
     }
@@ -44,7 +53,7 @@ fn main() -> ExitCode {
 
 /// Run the command through the daemon; None means "use the direct path".
 #[cfg(unix)]
-fn warm(args: &[String]) -> Option<u8> {
+fn warm(args: &[String], started_ms: u128) -> Option<u8> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
@@ -59,7 +68,11 @@ fn warm(args: &[String]) -> Option<u8> {
     }
     let token = std::fs::read_to_string(run_dir.join("warm.token")).ok()?;
     let version = package_version()?;
-    let cwd = std::env::current_dir().ok()?.into_os_string().into_string().ok()?;
+    let cwd = std::env::current_dir()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
     let mut env = String::new();
     let mut marker: Option<String> = None;
     let mut vars: Vec<(String, String)> = Vec::new();
@@ -89,13 +102,14 @@ fn warm(args: &[String]) -> Option<u8> {
     let argv: Vec<String> = args.iter().map(|a| json_str(a)).collect();
     let stdout_tty = is_tty(1);
     let request = format!(
-        "{{\"v\":{PROTOCOL_VERSION},\"token\":{},\"version\":{},\"argv\":[{}],\"cwd\":{},\"env\":{{{}}},\"ppid\":{},\"stdoutIsTTY\":{},\"stderrIsTTY\":{}}}\n",
+        "{{\"v\":{PROTOCOL_VERSION},\"token\":{},\"version\":{},\"argv\":[{}],\"cwd\":{},\"env\":{{{}}},\"ppid\":{},\"ppidStart\":\"{}\",\"stdoutIsTTY\":{},\"stderrIsTTY\":{}}}\n",
         json_str(&token),
         json_str(&version),
         argv.join(","),
         json_str(&cwd),
         env,
         std::process::id(),
+        started_ms,
         stdout_tty,
         is_tty(2),
     );
@@ -106,7 +120,9 @@ fn warm(args: &[String]) -> Option<u8> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
-    stream.set_read_timeout(Some(Duration::from_millis(first_frame_ms))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(first_frame_ms)))
+        .ok()?;
 
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
@@ -135,7 +151,12 @@ fn warm(args: &[String]) -> Option<u8> {
             3 => {
                 let _ = out.flush();
                 let _ = err.flush();
-                let code: i64 = std::str::from_utf8(&payload).ok()?.trim().parse().ok().unwrap_or(1);
+                let code: i64 = std::str::from_utf8(&payload)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+                    .unwrap_or(1);
                 return Some((code & 0xff) as u8);
             }
             _ => return lost(started, &mut err),
@@ -144,7 +165,7 @@ fn warm(args: &[String]) -> Option<u8> {
 }
 
 #[cfg(not(unix))]
-fn warm(_args: &[String]) -> Option<u8> {
+fn warm(_args: &[String], _started_ms: u128) -> Option<u8> {
     None
 }
 
@@ -161,13 +182,19 @@ fn lost(started: bool, err: &mut dyn Write) -> Option<u8> {
 fn direct() -> ExitCode {
     let dir = std::env::var_os("CLEO_WARM_DIRECT")
         .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)));
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+        });
     let Some(dir) = dir else {
         eprintln!("[cleo] cannot locate the cleo package for the direct path");
         return ExitCode::from(1);
     };
     let mut cmd = std::process::Command::new("node");
-    cmd.arg(dir.join("cleo.js")).args(std::env::args_os().skip(1)).env_remove("CLEO_WARM");
+    cmd.arg(dir.join("cleo.js"))
+        .args(std::env::args_os().skip(1))
+        .env_remove("CLEO_WARM");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

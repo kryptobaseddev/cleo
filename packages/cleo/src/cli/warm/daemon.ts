@@ -3,7 +3,7 @@
  *
  * Started by `bin/warm-daemon.js`, which sets a global flag so `../index.js`
  * runs no command at load and then calls its `startWarmDaemon()`. Serves
- * `show`, `find`, `next` and `current` requests from thin clients over
+ * `show` and `current` requests from thin clients over
  * `<cleoHome>/run/warm.sock`, authenticated by the 0600 token beside it:
  *
  *   node --max-old-space-size=1536 --disable-warning=ExperimentalWarning \
@@ -11,13 +11,16 @@
  *
  * `bin/cleo.js` uses it only when `CLEO_WARM=1`. It exits on SIGTERM or
  * SIGINT, after `CLEO_WARM_IDLE_MS` without a request (default 10 minutes),
- * when its resident set passes `CLEO_WARM_MAX_RSS_MB` (default 1024), or when
- * the installed CLI changes under it (version skew).
+ * when its resident set passes `CLEO_WARM_MAX_RSS_MB` (default 1024), when a
+ * request runs past `CLEO_WARM_REQUEST_MS` (default 30 s), or when the
+ * installed CLI or core changes under it (version skew).
  *
  * @task T15090
  */
 
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getCleoHome } from '@cleocode/paths';
 import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from './protocol.js';
 import { startWarmServer } from './server.js';
@@ -44,6 +47,28 @@ function positive(value: string | undefined): number | undefined {
 }
 
 /**
+ * Files whose change means the install was upgraded under the daemon: the CLI
+ * entry and its package.json, and core's entry module and package.json (core
+ * is a separate package and can be upgraded alone).
+ *
+ * @param entryPath - The CLI entry (`dist/cli/index.js`).
+ * @returns Absolute paths to watch.
+ */
+function installFiles(entryPath: string): string[] {
+  const files = [entryPath, join(dirname(entryPath), '../../package.json')];
+  try {
+    const coreEntry = fileURLToPath(import.meta.resolve('@cleocode/core/shutdown'));
+    files.push(coreEntry);
+    let dir = dirname(coreEntry);
+    while (dirname(dir) !== dir && !existsSync(join(dir, 'package.json'))) dir = dirname(dir);
+    files.push(join(dir, 'package.json'));
+  } catch {
+    // Core not resolvable from here: the CLI files still guard the version.
+  }
+  return files;
+}
+
+/**
  * Serve warm requests until a signal, the idle window, the memory cap or a
  * changed install ends the daemon; then tear the CLI runtime down once and exit.
  *
@@ -57,13 +82,17 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
     tokenPath: join(runDir, WARM_TOKEN_NAME),
     version: opts.version,
     entryPath: opts.entryPath,
-    staleWatchPath: opts.entryPath,
+    staleWatchPaths: installFiles(opts.entryPath),
+    requestTimeoutMs: positive(process.env['CLEO_WARM_REQUEST_MS']),
     run: opts.run,
     idleMs: positive(process.env['CLEO_WARM_IDLE_MS']),
     maxRssMb: positive(process.env['CLEO_WARM_MAX_RSS_MB']),
     onClose: (reason) => {
       void (async () => {
         process.stderr.write(`[cleo warm] closing: ${reason}\n`);
+        // Bounded: after a request timeout the hung command may hold what
+        // the teardown waits for.
+        setTimeout(() => process.exit(0), 5000).unref();
         try {
           const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
           await shutdownCliRuntime();
@@ -73,8 +102,11 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
       })();
     },
   });
+  // `on`, never `once`: an exit hook a command loads (the signal-exit
+  // pattern) re-raises the signal when it finds itself the only listener left,
+  // which would kill the daemon before it closes. close() runs once.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-    process.once(signal, () => void handle.close(signal));
+    process.on(signal, () => void handle.close(signal));
   }
   process.stderr.write(
     `${JSON.stringify({ warmDaemon: 'ready', pid: process.pid, version: opts.version, socket: socketPath })}\n`,

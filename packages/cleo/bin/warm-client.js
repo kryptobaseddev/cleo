@@ -25,11 +25,11 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
-export const WARM_PROTOCOL_VERSION = 1;
+export const WARM_PROTOCOL_VERSION = 2;
 /** Frame kinds; must equal WARM_FRAME_* in src/cli/warm/protocol.ts. */
 export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4 });
 /** Verbs sent to the daemon; must equal WARM_COMMANDS in src/cli/warm/protocol.ts. */
-export const WARM_COMMANDS = Object.freeze(['show', 'find', 'next', 'current']);
+export const WARM_COMMANDS = Object.freeze(['show', 'current']);
 
 /** Longest Unix socket path every supported platform binds (macOS sun_path is 104 bytes). */
 const MAX_SOCKET_PATH = 103;
@@ -106,6 +106,8 @@ export async function tryWarmCli(args, opts = {}) {
     cwd: opts.cwd ?? process.cwd(),
     env: callerEnv(env),
     ppid: process.pid,
+    // With the pid, identifies this process even after its pid is recycled.
+    ppidStart: String(Math.round(performance.timeOrigin)),
     stdoutIsTTY: stdout.isTTY === true,
     stderrIsTTY: stderr.isTTY === true,
     ...(stdout.isTTY && stdout.columns ? { columns: stdout.columns } : {}),
