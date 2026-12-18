@@ -72,12 +72,15 @@ import {
 } from '@cleocode/paths';
 import { resolveOrCwd } from '../paths.js';
 import { claimClockNow, DERIVED_STATUS_SQL } from '../store/task-claim.js';
-import { enumerateWorktrees, type PorcelainEntry, worktreeTaskId } from './bindings.js';
 import { ingestedWorkerReports, worktreeInUseProbe } from './in-use-probe.js';
-import { readSentinelIndex } from './sentinel-index.js';
+import {
+  enumerateWorktrees,
+  type PorcelainEntry,
+  readSentinelIndex,
+  worktreeTaskId,
+} from './sentinel-index.js';
 
-export { enumerateWorktrees } from './bindings.js';
-export { taskIdFromBranch } from './sentinel-index.js';
+export { enumerateWorktrees, taskIdFromBranch } from './sentinel-index.js';
 
 /** Default staleness threshold — branches/worktrees idle longer than this are stale candidates. */
 const DEFAULT_STALE_DAYS = 7;

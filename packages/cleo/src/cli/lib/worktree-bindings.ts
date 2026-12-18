@@ -21,7 +21,7 @@ export async function emitWorktreeBindings(): Promise<void> {
     await Promise.all([
       import('@cleocode/core/errors'),
       import('@cleocode/core/project-scope'),
-      import('@cleocode/core/worktree/bindings'),
+      import('@cleocode/core/worktree/sentinel-index'),
       import('../renderers/index.js'),
     ]);
   try {

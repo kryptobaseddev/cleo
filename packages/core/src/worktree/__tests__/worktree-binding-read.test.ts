@@ -11,9 +11,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { listWorktreeBindings } from '../bindings.js';
 import { listWorktrees } from '../list.js';
-import { writeSentinelIndex } from '../sentinel-index.js';
+import { listWorktreeBindings, writeSentinelIndex } from '../sentinel-index.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
