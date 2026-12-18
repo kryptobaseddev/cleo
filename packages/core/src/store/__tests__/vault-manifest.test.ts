@@ -350,6 +350,64 @@ describe('emptyVaultTableHash', () => {
 });
 
 describe('carryMachineState', () => {
+  it('still carries unfrozen legacy docs as local state (T15115)', () => {
+    const staged = projectDb('staged');
+    const live = projectDb('live');
+    for (const [file, id] of [
+      [staged, 'snapshot'],
+      [live, 'local'],
+    ] as const) {
+      const db = new DatabaseSync(file);
+      try {
+        db.exec('CREATE TABLE attachments (id TEXT PRIMARY KEY)');
+        db.prepare('INSERT INTO attachments VALUES (?)').run(id);
+      } finally {
+        db.close();
+      }
+    }
+    expect(carryMachineState(staged, live, 'project').preserved).toContain('attachments');
+    const db = new DatabaseSync(staged, { readOnly: true });
+    try {
+      expect(db.prepare('SELECT id FROM attachments').all()).toEqual([{ id: 'local' }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('rolls back machine-state carry when an unrelated guard refuses a write (T15115)', () => {
+    const staged = projectDb('staged');
+    const live = projectDb('live');
+    const db = new DatabaseSync(staged);
+    db.exec(`CREATE TABLE _sync_clock (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO _sync_clock VALUES ('snapshot', 'keep');
+      CREATE TABLE _writer_queue (id TEXT PRIMARY KEY);
+      INSERT INTO _writer_queue VALUES ('snapshot');
+      CREATE TRIGGER keep_queue BEFORE DELETE ON _writer_queue
+        BEGIN SELECT RAISE(ABORT, 'fixture guard refused'); END;`);
+    const before = db.prepare('SELECT * FROM _sync_replica').all();
+    const guard = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'keep_queue'").get();
+    db.close();
+    const sourceHash = crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex');
+
+    expect(() => carryMachineState(staged, live, 'project')).toThrow('fixture guard refused');
+    const after = new DatabaseSync(staged);
+    try {
+      expect(after.prepare('SELECT * FROM _sync_clock').all()).toEqual([
+        { key: 'snapshot', value: 'keep' },
+      ]);
+      expect(after.prepare('SELECT * FROM _sync_replica').all()).toEqual(before);
+      expect(
+        after.prepare("SELECT sql FROM sqlite_master WHERE name = 'keep_queue'").get(),
+      ).toEqual(guard);
+      expect(() => after.exec('DELETE FROM _writer_queue')).toThrow('fixture guard refused');
+    } finally {
+      after.close();
+    }
+    expect(crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex')).toBe(
+      sourceHash,
+    );
+  });
+
   const rows = (file: string, sql: string) => {
     const db = new DatabaseSync(file, { readOnly: true });
     try {

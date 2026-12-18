@@ -1408,6 +1408,19 @@ function docsGuardsIntact(db: DatabaseSync): boolean {
   return freezeIntact(db, DOCS_FREEZE);
 }
 
+/**
+ * Frozen docs compatibility history whose owned freeze and tracking guards
+ * are intact. A staged restore retains these rows with their file metadata;
+ * they are not machine-local runtime state. This function only reads.
+ *
+ * @param db - The staged project snapshot.
+ * @returns Immutable bare docs tables, when their owned guards match.
+ * @task T15115
+ */
+export function frozenDocsTables(db: DatabaseSync): readonly string[] {
+  return docsGuardsIntact(db) ? DOCS_BARE : [];
+}
+
 /** Install the freeze and change triggers (idempotent). */
 function ensureDocsGuards(db: DatabaseSync): void {
   ensureFreeze(db, DOCS_FREEZE);

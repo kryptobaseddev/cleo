@@ -62,6 +62,7 @@ import {
   isSchemaStateTable,
   isSnapshotStateTable,
 } from './table-classification.js';
+import { frozenDocsTables } from './twin-collapse.js';
 
 // node:sqlite interop (createRequire — Vitest strips `node:` prefix)
 const _require = createRequire(import.meta.url);
@@ -849,6 +850,8 @@ function stableKey(
  *   default, or stays when it has none. A path under `snapshotRoot` in a
  *   column the relocation rewrites stays (it becomes this machine's path).
  *
+ * Frozen docs compatibility history and its intact guards stay with
+ * the snapshot. It is immutable file history, not machine-local runtime state.
  * Syncing cells keep the snapshot's values (they are what the manifest
  * verified; non-syncing cells hash as NULL, so none of this changes the
  * manifest). A whole table is carried only when it has the same columns in
@@ -876,7 +879,7 @@ export function carryMachineState(
     scrubbed: [],
   };
   // No store here yet (a project restored onto this machine): carry against an
-  // empty one, so no local-only row and no non-syncing cell of the pusher's arrives.
+  // empty one, so no machine state or non-syncing cell of the pusher's arrives.
   const live =
     liveDbPath === null
       ? new DatabaseSync(':memory:') // schema-guard-exempt: an empty in-memory stand-in for a store this machine does not have; only read
@@ -903,6 +906,7 @@ export function carryMachineState(
       return select.all() as Array<Record<string, Cell>>;
     };
     const liveTables = tablesOf(live);
+    const frozenHistory = new Set(scope === 'project' ? frozenDocsTables(staged) : []);
     const lose = (table: string, rows: number) => {
       if (rows > 0) out.lost.push({ table, rows, remedy: credentialRemedy(table) });
     };
@@ -984,6 +988,8 @@ export function carryMachineState(
           if (isSchemaStateTable(scope, t)) continue;
           // So does what it records about its own rows, settled below (T13324).
           if (isSnapshotStateTable(scope, t)) continue;
+          // T15115: never write immutable bare history or suspend its guards.
+          if (frozenHistory.has(t)) continue;
           const c = classifyTable(scope, t);
           if (c.kind !== 'entry' && c.kind !== 'pattern') continue;
           const credentialCols = CREDENTIAL_COLUMNS[t] ?? [];
