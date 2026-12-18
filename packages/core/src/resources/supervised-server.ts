@@ -61,7 +61,7 @@ import {
   withHeapCeiling,
 } from '../tasks/heavy-tool-env.js';
 import { isSameProcess, processStartMs, processTreeFootprint } from './process-footprint.js';
-import { killProcessGroup } from './safe-signal.js';
+import { isSafeSignalTarget, killProcessGroup, ownProcessGroup } from './safe-signal.js';
 
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
@@ -393,7 +393,11 @@ export function serverNodeOptions(
  * supervisor dies for any reason (SIGKILL included) the pipe closes and the
  * guard stops the whole group, SIGTERM then SIGKILL after the grace period, so
  * a server never outlives its watchdog. It ignores SIGTERM itself, and exits
- * with the server. Its spec (argv, grace) comes in `CLEO_SERVER_GUARD`.
+ * with the server. Its spec (argv, grace, and the supervisor's pid and group)
+ * comes in `CLEO_SERVER_GUARD`. Every group signal goes through the shared
+ * {@link isSafeSignalTarget} guard (its source is embedded, since the guard is
+ * a separate `node -e` process), checked against the supervisor's pid and group,
+ * so the guard never signals 0, init, or the group that started it.
  *
  * @task T15059
  */
@@ -401,11 +405,14 @@ export const SERVER_GUARD_SCRIPT = [
   "const { spawn } = process.getBuiltinModule('node:child_process');",
   "const spec = JSON.parse(process.env.CLEO_SERVER_GUARD || '{}');",
   'delete process.env.CLEO_SERVER_GUARD;',
+  String(isSafeSignalTarget),
+  'const supervisor = spec.supervisor ?? { pid: process.ppid, pgid: null };',
+  'const canSignalGroup = (pid) => isSafeSignalTarget(-pid, supervisor);',
   "for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => {});",
   'const [file, ...args] = spec.argv;',
   "const child = spawn(file, args, { stdio: ['ignore', 'inherit', 'inherit'] });",
   'let orphaned = false;',
-  'const killGroup = (sig) => { try { process.kill(-process.pid, sig); } catch {} };',
+  'const killGroup = (sig) => { if (!canSignalGroup(process.pid)) return; try { process.kill(-process.pid, sig); } catch {} };',
   "child.on('exit', (code) => { if (orphaned) killGroup('SIGKILL'); process.exit(code ?? 1); });",
   "child.on('error', () => process.exit(127));",
   'const onOrphan = () => {',
@@ -630,7 +637,11 @@ export async function superviseServer(
     env: {
       ...process.env,
       NODE_OPTIONS: serverNodeOptions(process.env.NODE_OPTIONS, server.heapMb),
-      CLEO_SERVER_GUARD: JSON.stringify({ argv: server.argv, graceMs: server.graceMs }),
+      CLEO_SERVER_GUARD: JSON.stringify({
+        argv: server.argv,
+        graceMs: server.graceMs,
+        supervisor: { pid: process.pid, pgid: ownProcessGroup() },
+      }),
     },
     detached: true,
     stdio: ['pipe', fd, fd],
