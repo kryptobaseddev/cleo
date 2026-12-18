@@ -475,7 +475,7 @@ function observe(db: DatabaseSync, scope: Scope): () => void {
   // Put back whatever own properties the handle had (another observer's).
   const ownExec = Object.getOwnPropertyDescriptor(db, 'exec');
   const ownPrepare = Object.getOwnPropertyDescriptor(db, 'prepare');
-  db.exec = (sql: string): void => {
+  const observedExec = (sql: string): void => {
     const change = schemaChangeOf(sql, scope.snapshot);
     if (change === 'all') scope.snapshot = undefined;
     else if (change === 'triggers' && scope.snapshot) {
@@ -491,18 +491,26 @@ function observe(db: DatabaseSync, scope: Scope): () => void {
       throw err;
     }
   };
-  db.prepare = (sql: string) => {
+  const observedPrepare = (sql: string) => {
     if (statementMayChangeSchema(sql)) {
       scope.snapshot = undefined;
       scope.bypass = true;
     }
     return prepare.call(db, sql);
   };
+  db.exec = observedExec;
+  db.prepare = observedPrepare;
+  // Put back only what is still ours: a wrapper installed during the scope
+  // (the uid-trigger arm, T15073) stays, or the scope's end would disarm it.
   return () => {
-    if (ownExec) Object.defineProperty(db, 'exec', ownExec);
-    else Reflect.deleteProperty(db, 'exec');
-    if (ownPrepare) Object.defineProperty(db, 'prepare', ownPrepare);
-    else Reflect.deleteProperty(db, 'prepare');
+    if (db.exec === observedExec) {
+      if (ownExec) Object.defineProperty(db, 'exec', ownExec);
+      else Reflect.deleteProperty(db, 'exec');
+    }
+    if (db.prepare === observedPrepare) {
+      if (ownPrepare) Object.defineProperty(db, 'prepare', ownPrepare);
+      else Reflect.deleteProperty(db, 'prepare');
+    }
   };
 }
 

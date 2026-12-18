@@ -26,6 +26,17 @@
 const WARM_DAEMON_FLAG = Symbol.for('cleocode.cli.warmDaemon');
 
 /**
+ * Whether this process is the warm CLI daemon (T15090). Read here, not from
+ * `../warm/protocol.ts`, so the CLI entry's static graph gains no module for
+ * it (gate 39, T15126).
+ *
+ * @returns `true` inside `bin/warm-daemon.js`.
+ */
+export function isWarmDaemonProcess(): boolean {
+  return Reflect.get(globalThis, WARM_DAEMON_FLAG) === true;
+}
+
+/**
  * Settle the CLI's best-effort writes, then exit with `code`.
  *
  * @param code - Process exit code.
@@ -68,7 +79,7 @@ async function settleWithCore(): Promise<number> {
  * warm daemon, the request's own exit instead (T15090).
  */
 async function exitWithCore(code: number): Promise<never> {
-  if (Reflect.get(globalThis, WARM_DAEMON_FLAG) === true) return process.exit(code);
+  if (isWarmDaemonProcess()) return process.exit(code);
   try {
     const { exitProcess } = await import('@cleocode/core/shutdown-deadline');
     return await exitProcess(code);

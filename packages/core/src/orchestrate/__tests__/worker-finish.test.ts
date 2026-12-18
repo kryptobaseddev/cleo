@@ -59,6 +59,22 @@ describe('endTaskWorker (T14805)', () => {
     expect(exited).toEqual(['i1']);
   });
 
+  it("stops the supervised servers the task's worker started (T15059)", async () => {
+    const scopes: unknown[] = [];
+    const { deps } = fakes({
+      stopServers: async (_root, scope) => {
+        scopes.push(scope);
+        return ['job_1'];
+      },
+    });
+    const res = await endTaskWorker('T1', '/proj', deps);
+    expect(scopes).toEqual(['T1']);
+    expect(res.serversStopped).toEqual(['job_1']);
+    const bySession = await endSessionWorker('ses_1', '/proj', deps);
+    expect(scopes).toEqual(['T1', { sessionId: 'ses_1' }]);
+    expect(bySession.serversStopped).toEqual(['job_1']);
+  });
+
   it('is idempotent: a second call finds nothing to end', async () => {
     const { deps, signals } = fakes();
     await endTaskWorker('T1', '/proj', deps);
