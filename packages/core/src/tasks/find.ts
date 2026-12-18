@@ -7,6 +7,7 @@
 import type {
   MinimalTaskRecord,
   RecordProjectionDisclosure,
+  Task,
   TaskKind,
   TaskMatch,
   TaskPopulation,
@@ -177,9 +178,6 @@ export function isUrgentTask(task: {
  * @task T12067
  */
 export const RELEVANCE_STRONG_MIN = 40;
-
-/** Printed task ids read back whole per query (T15079). */
-const FULL_ROW_CHUNK = 500;
 
 /**
  * Calculate fuzzy match score between query and text.
@@ -397,6 +395,18 @@ export async function findTasks(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<FindTasksResult> {
+  return (await searchTasks(rawOptions, cwd, accessor)).result;
+}
+
+/**
+ * {@link findTasks}, plus the whole record of every printed row by id
+ * (T15079), so `--verbose` and `--fields` read no row a second time.
+ */
+async function searchTasks(
+  rawOptions: FindTasksOptions,
+  cwd?: string,
+  accessor?: DataAccessor,
+): Promise<{ result: FindTasksResult; records: ReadonlyMap<string, Task> }> {
   const options = extractInlineFilters(rawOptions);
   const supportedFields: TaskMatch['fields'] = ['title', 'description', 'notes', 'id'];
   if (options.field && !supportedFields.includes(options.field as TaskMatch['fields'][number])) {
@@ -653,32 +663,39 @@ export async function findTasks(
   );
   results = rows;
 
-  // T15079: the printed rows are disclosed against their whole record, read
-  // (and JSON-parsed) for those rows only.
+  // T15079: a printed row is disclosed against its whole record: the summary
+  // row plus its free text, read (and JSON-parsed) for the printed rows only.
+  // A task deleted since the population read is dropped.
   if (summary) {
-    const ids = results.map((r) => r.id);
-    // Chunked: `--limit 0` prints every match, and SQLite caps bound variables.
-    for (let i = 0; i < ids.length; i += FULL_ROW_CHUNK) {
-      for (const task of await acc.loadTasks(ids.slice(i, i + FULL_ROW_CHUNK))) {
-        sourceById.set(task.id, task);
-      }
+    const text = await acc.loadTaskText(results.map((r) => r.id));
+    results = results.filter((r) => text.has(r.id));
+    population.returned = results.length;
+    population.truncated = results.length < population.matched;
+    for (const r of results) {
+      const source = sourceById.get(r.id);
+      if (source) sourceById.set(r.id, { ...source, ...text.get(r.id) });
     }
   }
 
+  const records = new Map<string, Task>();
   // Enrich each result with _next progressive disclosure directives
   const enrichedResults = results.map((r) => {
     const source = sourceById.get(r.id);
     if (!source) throw new CleoError(ExitCode.GENERAL_ERROR, `Search source missing for ${r.id}`);
+    records.set(r.id, source);
     return discloseProjection({ ...source }, { ...r, _next: taskListItemNext(r.id) });
   });
 
   return {
-    results: enrichedResults,
-    total,
-    population,
-    query: queryStr,
-    searchType,
-    ...(hiddenTerminal !== undefined ? { hiddenTerminal } : {}),
+    result: {
+      results: enrichedResults,
+      total,
+      population,
+      query: queryStr,
+      searchType,
+      ...(hiddenTerminal !== undefined ? { hiddenTerminal } : {}),
+    },
+    records,
   };
 }
 
@@ -725,7 +742,7 @@ export async function taskFind(
 ): Promise<EngineResult<TasksFindResult>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const findResult = await findTasks(
+    const { result: findResult, records } = await searchTasks(
       {
         query,
         id: options?.id,
@@ -747,16 +764,12 @@ export async function taskFind(
     );
 
     if (options?.verbose || options?.fields) {
-      const fullResults: TaskRecord[] = [];
-      for (const r of findResult.results) {
-        const task = await accessor.loadSingleTask(r.id);
-        if (!task)
-          throw new CleoError(
-            ExitCode.GENERAL_ERROR,
-            `Task ${r.id} disappeared during search projection; retry the query`,
-          );
-        fullResults.push({ ...taskToRecord(task), match: r.match });
-      }
+      // T15079: the records the search already read whole.
+      const fullResults: TaskRecord[] = findResult.results.map((r) => {
+        const task = records.get(r.id);
+        if (!task) throw new CleoError(ExitCode.GENERAL_ERROR, `Search record missing for ${r.id}`);
+        return { ...taskToRecord(task), match: r.match };
+      });
       return engineSuccess({
         results: fullResults,
         total: findResult.total,

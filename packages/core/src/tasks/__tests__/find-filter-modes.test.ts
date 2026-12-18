@@ -30,7 +30,8 @@ function mockAccessor(tasks: Task[]): DataAccessor {
       return { tasks: list, total: list.length };
     },
     loadArchive: async () => ({ archivedTasks: [] }),
-    loadTasks: async (ids: string[]) => tasks.filter((t) => ids.includes(t.id)),
+    loadTaskText: async (ids: readonly string[]) =>
+      new Map(tasks.filter((t) => ids.includes(t.id)).map((t) => [t.id, t])),
     // Unused in these tests — cast via unknown to satisfy the interface.
   } as unknown as DataAccessor;
 }

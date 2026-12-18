@@ -119,6 +119,12 @@ export interface TaskQueryFilters {
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';
 }
 
+/** The free text of a task that a summary row leaves out (T15079). */
+export type TaskText = Pick<
+  Task,
+  'description' | 'notes' | 'acceptance' | 'files' | 'verification'
+>;
+
 /** Result from queryTasks() with pagination support. */
 export interface QueryTasksResult {
   tasks: Task[];
@@ -938,6 +944,18 @@ export interface DataAccessor {
 
   /** Load multiple tasks by ID in a single batch query. */
   loadTasks(taskIds: string[]): Promise<Task[]>;
+
+  /**
+   * The derived status of one task (archived included), or null when it does
+   * not exist (T15079): one column, for a reader that needs only the status.
+   */
+  loadTaskStatus?(taskId: string): Promise<TaskStatus | null>;
+
+  /**
+   * The free text of these tasks, the columns a {@link TaskQueryFilters.summary}
+   * row leaves out, keyed by id; an id with no task has no entry (T15079).
+   */
+  loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>>;
 
   // ---- Targeted write methods (Phase 2 modernization) ----
 

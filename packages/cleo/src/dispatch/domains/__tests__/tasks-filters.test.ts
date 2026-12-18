@@ -58,7 +58,10 @@ function makeAccessorStub(tasks: (typeof TASK_ONE)[]) {
     })),
     countTasks: vi.fn().mockResolvedValue(tasks.length),
     loadArchive: vi.fn().mockResolvedValue(null),
-    loadTasks: vi.fn(async (ids: string[]) => tasks.filter((t) => ids.includes(t.id))),
+    loadTaskText: vi.fn(
+      async (ids: readonly string[]) =>
+        new Map(tasks.filter((t) => ids.includes(t.id)).map((t) => [t.id, t])),
+    ),
   };
 }
 

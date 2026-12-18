@@ -352,4 +352,59 @@ describe('findTasks reads summary rows (T15079)', () => {
     expect(seen[2]?.summary).toBeUndefined();
     expect(lean.results).toEqual(whole.results);
   });
+
+  it('reads the population once and the printed text once, never a whole row', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(
+      env.accessor,
+      ['T001', 'T002', 'T003'].map((id) => ({
+        id,
+        title: `zebra ${id}`,
+        status: 'pending' as const,
+        priority: 'medium' as const,
+        createdAt,
+      })),
+    );
+    const calls: string[] = [];
+    const spy: DataAccessor = {
+      ...env.accessor,
+      queryTasks: (f: TaskQueryFilters) => {
+        calls.push('queryTasks');
+        return env.accessor.queryTasks(f);
+      },
+      loadTaskText: (ids: readonly string[]) => {
+        calls.push(`loadTaskText:${ids.length}`);
+        return env.accessor.loadTaskText(ids);
+      },
+      loadTasks: (ids: string[]) => {
+        calls.push('loadTasks');
+        return env.accessor.loadTasks(ids);
+      },
+      loadSingleTask: (id: string) => {
+        calls.push('loadSingleTask');
+        return env.accessor.loadSingleTask(id);
+      },
+    };
+    const result = await findTasks({ query: 'zebra', limit: 0 }, env.tempDir, spy);
+    expect(result.results).toHaveLength(3);
+    expect(calls).toEqual(['queryTasks', 'loadTaskText:3']);
+  });
+
+  it('drops a printed task deleted after the population read', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'zebra one', status: 'pending', priority: 'medium', createdAt },
+      { id: 'T002', title: 'zebra two', status: 'pending', priority: 'medium', createdAt },
+    ]);
+    const spy: DataAccessor = {
+      ...env.accessor,
+      loadTaskText: async (ids: readonly string[]) => {
+        await env.accessor.removeSingleTask('T002');
+        return env.accessor.loadTaskText(ids);
+      },
+    };
+    const result = await findTasks({ query: 'zebra' }, env.tempDir, spy);
+    expect(result.results.map((r) => r.id)).toEqual(['T001']);
+    expect(result.population.returned).toBe(1);
+  });
 });

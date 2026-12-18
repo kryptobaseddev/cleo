@@ -25,6 +25,7 @@ import type {
   TaskInsertIdentity,
   TaskRowIdentity,
   TaskStatus,
+  TaskText,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { ARCHIVE_REASON_TOMBSTONE } from '@cleocode/contracts/tasks/archive.js';
@@ -62,7 +63,13 @@ import {
   selectOrphanAcBindings,
 } from './ac-binding-prune.js';
 import { withBackgroundOpCommitBoundary } from './background-ops.js';
-import { archivedTaskToRow, rowToSession, rowToTask, taskToRow } from './converters.js';
+import {
+  archivedTaskToRow,
+  rowToSession,
+  rowToTask,
+  taskTextFromRow,
+  taskToRow,
+} from './converters.js';
 import { cleanupBrainRefsOnSessionDelete } from './cross-db-cleanup.js';
 import type {
   ArchiveFile,
@@ -1591,6 +1598,9 @@ const {
   ...SUMMARY_TASK_COLUMNS
 } = getTableColumns(schema.tasks);
 
+/** Ids bound per query by `loadTaskText` (T15079), under SQLite's variable cap. */
+const TASK_TEXT_CHUNK = 500;
+
 /** The left-out text of a summary row, read back as empty. */
 const SUMMARY_TASK_TEXT = {
   description: null,
@@ -2820,6 +2830,39 @@ async function createOwnedSqliteDataAccessor(
         .limit(1)
         .get();
       return !!result;
+    },
+
+    async loadTaskStatus(taskId: string): Promise<TaskStatus | null> {
+      const db = await getDb(cwd);
+      const row = await db
+        .select({ status: derivedStatusSql(claimClockNow()) })
+        .from(schema.tasks)
+        .where(eq(schema.tasks.id, taskId))
+        .limit(1)
+        .get();
+      return row ? (row.status as TaskStatus) : null;
+    },
+
+    async loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>> {
+      const db = await getDb(cwd);
+      const t = schema.tasks;
+      const text = new Map<string, TaskText>();
+      for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+        const rows = await db
+          .select({
+            id: t.id,
+            description: t.description,
+            notesJson: t.notesJson,
+            acceptanceJson: t.acceptanceJson,
+            filesJson: t.filesJson,
+            verificationJson: t.verificationJson,
+          })
+          .from(t)
+          .where(inArray(t.id, taskIds.slice(i, i + TASK_TEXT_CHUNK)))
+          .all();
+        for (const row of rows) text.set(row.id, taskTextFromRow(row));
+      }
+      return text;
     },
 
     async loadTasks(taskIds: string[]): Promise<Task[]> {

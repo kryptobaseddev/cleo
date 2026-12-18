@@ -16,6 +16,7 @@ import type {
   TaskSeverity,
   TaskSize,
   TaskStatus,
+  TaskText,
   TaskType,
 } from '@cleocode/contracts';
 import { acceptanceItemSchema } from '@cleocode/contracts/acceptance-gate-schema.js';
@@ -32,8 +33,14 @@ const storedAcceptanceSchema = z.custom<NonNullable<Task['acceptance']>>(
     Array.isArray(value) && value.every((item) => acceptanceItemSchema.safeParse(item).success),
 );
 
+/** The free-text columns of a task row (T15079). */
+type TaskTextRow = Pick<
+  TaskRow,
+  'id' | 'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'
+>;
+
 /** Read stored acceptance without repairing or normalizing historical evidence. */
-function readStoredAcceptance(row: TaskRow): Task['acceptance'] {
+function readStoredAcceptance(row: TaskTextRow): Task['acceptance'] {
   if (row.acceptanceJson === null || row.acceptanceJson === undefined) return undefined;
   try {
     return storedAcceptanceSchema.parse(JSON.parse(row.acceptanceJson));
@@ -60,8 +67,26 @@ function derivedStatus(row: TaskRow): TaskStatus {
   return isLiveClaim(claimFromColumns(row)) ? 'active' : 'pending';
 }
 
+/**
+ * The free text of a task row, parsed as {@link rowToTask} parses it (T15079).
+ *
+ * @param row - The row's id and free-text columns.
+ * @returns Description, notes, acceptance, files and verification.
+ */
+export function taskTextFromRow(row: TaskTextRow): TaskText {
+  return {
+    description: row.description ?? '',
+    notes: safeParseJsonArray(row.notesJson),
+    // An explicit clear is a canonical empty array, not an omitted mutation.
+    acceptance: readStoredAcceptance(row),
+    files: safeParseJsonArray(row.filesJson),
+    verification: row.verificationJson ? safeParseJson(row.verificationJson) : undefined,
+  };
+}
+
 /** Convert a database TaskRow to a domain Task object. */
 export function rowToTask(row: TaskRow): Task {
+  const text = taskTextFromRow(row);
   return {
     id: row.id,
     title: row.title,
@@ -73,12 +98,11 @@ export function rowToTask(row: TaskRow): Task {
     size: (row.size as TaskSize) ?? undefined,
     position: row.position ?? undefined,
     positionVersion: row.positionVersion ?? undefined,
-    description: row.description ?? '',
+    description: text.description,
     labels: safeParseJsonArray(row.labelsJson),
-    notes: safeParseJsonArray(row.notesJson),
-    // An explicit clear is a canonical empty array, not an omitted mutation.
-    acceptance: readStoredAcceptance(row),
-    files: safeParseJsonArray(row.filesJson),
+    notes: text.notes,
+    acceptance: text.acceptance,
+    files: text.files,
     depends: undefined, // Populated separately from task_dependencies
     origin: (row.origin as Task['origin']) ?? undefined,
     blockedBy: row.blockedBy ?? undefined,
@@ -94,7 +118,7 @@ export function rowToTask(row: TaskRow): Task {
     waitingOn: row.waitingOn ?? undefined,
     waitingFor: row.waitingFor ?? undefined,
     waitingUntil: row.waitingUntil ?? undefined,
-    verification: row.verificationJson ? safeParseJson(row.verificationJson) : undefined,
+    verification: text.verification,
     provenance:
       row.createdBy || row.modifiedBy || row.sessionId
         ? {
