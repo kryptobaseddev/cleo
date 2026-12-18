@@ -521,13 +521,49 @@ const jobRemoveCommand = defineCommand({
   },
 });
 
+/**
+ * cleo session job supervise — the detached supervisor of a server started by
+ * cleo run --class server (T15059). Not run by hand: cleo run starts it. SIGTERM
+ * (the dispatch ended) stops the server, SIGTERM then SIGKILL after its grace.
+ */
+const jobSuperviseCommand = defineCommand({
+  meta: {
+    name: 'supervise',
+    description:
+      'Supervise a server registered by cleo run --class server until it stops (started by cleo run; not run by hand)',
+  },
+  args: {
+    id: { type: 'positional', description: 'Job id (job_...)', required: true },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { superviseServer } = await import('@cleocode/core/resources/supervised-server.js');
+    const stop = new AbortController();
+    process.on('SIGTERM', () => stop.abort());
+    process.on('SIGINT', () => stop.abort());
+    process.on('SIGHUP', () => undefined);
+    const outcome = await superviseServer(await getProjectRoot(), String(args.id), {
+      stop: stop.signal,
+    });
+    cliOutput(
+      { outcome },
+      { command: 'session job supervise', operation: 'session.job.supervise' },
+    );
+  },
+});
+
 /** cleo session job — background jobs to restart after a reboot (T14923). */
 const jobCommand = defineCommand({
   meta: {
     name: 'job',
     description: 'Register background jobs (loops, watchers, workers) with a restart hint',
   },
-  subCommands: { add: jobAddCommand, list: jobListCommand, remove: jobRemoveCommand },
+  subCommands: {
+    add: jobAddCommand,
+    list: jobListCommand,
+    remove: jobRemoveCommand,
+    supervise: jobSuperviseCommand,
+  },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
     if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;

@@ -24,7 +24,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Task } from '@cleocode/contracts';
 import { describe, expect, it } from 'vitest';
-import { buildSpawnPrompt, GOVERNED_HEAVY_WORK_LINE, type SpawnTier } from '../spawn-prompt.js';
+import {
+  buildSpawnPrompt,
+  GOVERNED_HEAVY_WORK_LINE,
+  type SpawnTier,
+  SUPERVISED_SERVER_LINE,
+} from '../spawn-prompt.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CORE = resolve(HERE, '..', '..', '..');
@@ -33,6 +38,7 @@ const skill = (name: string) =>
   readFileSync(resolve(CORE, '..', 'skills', 'skills', name, 'SKILL.md'), 'utf-8');
 const CT_CLEO = skill('ct-cleo');
 const CT_ORCHESTRATOR = skill('ct-orchestrator');
+const CT_TASK_EXECUTOR = skill('ct-task-executor');
 
 /** What every surface must say (case-insensitive substrings). */
 const MARKERS: readonly string[] = [
@@ -91,6 +97,14 @@ describe('the governed heavy-work recipe reaches every agent surface (T13134)', 
     const p = prompt(protocol, tier);
     expect(missing(p)).toEqual([]);
     expect(p).toContain(GOVERNED_HEAVY_WORK_LINE);
+    // T15059: long-lived servers start only supervised.
+    expect(p).toContain(SUPERVISED_SERVER_LINE);
+  });
+
+  it('ct-task-executor and ct-orchestrator tell workers to start servers only supervised (T15059)', () => {
+    expect(SUPERVISED_SERVER_LINE).toContain('cleo run --class server --');
+    expect(CT_TASK_EXECUTOR).toContain('only with `cleo run --class server -- <command>`');
+    expect(CT_ORCHESTRATOR).toContain('only with `cleo run --class server -- <cmd>`');
   });
 
   it("the spawn prompt runs the project's own build through cleo run (T14303)", () => {
