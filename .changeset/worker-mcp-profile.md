@@ -22,7 +22,11 @@ server `mbx` by default, plus each server the task names with an
   Servers a Codex plugin provides are not in that file and stay on.
 
 The spawn result reports what loaded and which requested servers were not
-found (`data.workerMcp`). Measured on one Mac with 19 Claude and 24 Codex
+found (`data.workerMcp`). A worker never starts without its mailbox: when no
+valid user-level `mbx` entry exists, a Claude worker gets no strict config,
+loads every configured server as before, and `data.workerMcp.warning` (also
+logged) says why. A Codex worker reads `CODEX_HOME` from its own spawn
+environment, which it now also receives. Measured on one Mac with 19 Claude and 24 Codex
 servers configured, peak RSS per worker fell from 1110 MB to 518 MB (Claude)
 and from 1714 MB to 970 MB (Codex), medians of three runs.
 

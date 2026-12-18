@@ -59,14 +59,15 @@ export interface CodexWorkerMcp {
  * declared with a quoted table name.
  *
  * @param servers - Server names the worker loads.
- * @param configPath - Codex config file. @defaultValue `$CODEX_HOME/config.toml`
+ * @param env - The worker's environment (spawn overrides included), read for `CODEX_HOME`.
  * @returns The overrides and what loads.
  * @task T15065
  */
 export function codexWorkerMcp(
   servers: readonly string[],
-  configPath: string = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'),
+  env: NodeJS.ProcessEnv = process.env,
 ): CodexWorkerMcp {
+  const configPath = join(env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml');
   let text = '';
   try {
     text = readFileSync(configPath, 'utf-8');
@@ -82,6 +83,7 @@ export function codexWorkerMcp(
     report: {
       servers: servers.filter((name) => declared.has(name)),
       missing: servers.filter((name) => !declared.has(name)),
+      applied: true,
     },
   };
 }
@@ -164,9 +166,18 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
 
       tmpFile = await writeSpawnPromptFile('codex-spawn', enrichedPrompt);
 
-      // T15065: a worker starts only the MCP servers its profile names.
+      // T15065: a worker starts only the MCP servers its profile names, read
+      // from the config the worker's own environment points at.
+      const optionsEnv: Record<string, string> = {};
+      const rawEnv = context.options?.env;
+      if (typeof rawEnv === 'object' && rawEnv !== null) {
+        for (const [key, value] of Object.entries(rawEnv)) {
+          if (typeof value === 'string') optionsEnv[key] = value;
+        }
+      }
+      const workerEnv = { ...process.env, ...optionsEnv };
       const workerMcp = context.workerMcpServers
-        ? codexWorkerMcp(context.workerMcpServers)
+        ? codexWorkerMcp(context.workerMcpServers, workerEnv)
         : undefined;
       // --full-auto: non-interactive batch mode (auto-approve all actions)
       const args = [...(workerMcp?.args ?? []), '--full-auto', tmpFile];
@@ -178,6 +189,8 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       if (context.workingDirectory) {
         spawnOpts.cwd = context.workingDirectory;
       }
+      // The worker runs with the environment its MCP profile was read from.
+      if (Object.keys(optionsEnv).length > 0) spawnOpts.env = workerEnv;
 
       const child = spawnCli('codex', args, spawnOpts);
       child.unref();

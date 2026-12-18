@@ -980,6 +980,13 @@ export interface WorkerMcpReport {
   readonly servers: readonly string[];
   /** Requested server names the user has not configured (or that were refused); not loaded. */
   readonly missing: readonly string[];
+  /**
+   * `false` when the profile could not be applied and the worker loads every
+   * configured server instead: a worker never starts without its mailbox.
+   */
+  readonly applied: boolean;
+  /** Why the profile was not applied (with `applied: false`). */
+  readonly warning?: string;
 }
 
 /**

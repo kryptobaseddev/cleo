@@ -408,7 +408,9 @@ the store doc exists.
 `cleo orchestrate spawn` starts a Claude Code worker with `--strict-mcp-config` and a Codex
 worker with every other `config.toml` server turned off: `mbx` by default, plus each server the
 task names with an `mcp:<server>` label (`cleo update <taskId> --labels mcp:playwright`).
-`data.workerMcp` lists what loaded and which requested servers were missing. Orca
+`data.workerMcp` lists what loaded and which requested servers were missing; with no valid
+user-level `mbx` the profile is not applied (`applied: false` plus a warning) so a worker never
+starts without its mailbox. Orca
 `worker-start` launches are not covered.
 
 **Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and

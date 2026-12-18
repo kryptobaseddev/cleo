@@ -1601,6 +1601,13 @@ export async function orchestrateSpawnExecute(
 
     // Execute spawn
     const result = await adapter.spawn(cleoSpawnContext);
+    // T15065 — a profile that could not be applied (no valid mbx) is said out loud.
+    if (result.workerMcp?.warning) {
+      getLogger('engine:orchestrate').warn(
+        { taskId, workerMcp: result.workerMcp },
+        result.workerMcp.warning,
+      );
+    }
     // T12502 — an adapter may REPORT a failure (status `failed`) instead of
     // throwing: the child never ran, so the claim goes back exactly as for a
     // throw (the `finally` abandons the spawn session).

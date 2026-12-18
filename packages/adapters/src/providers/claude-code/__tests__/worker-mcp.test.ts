@@ -5,7 +5,15 @@
  * @task T15065
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SpawnContext } from '@cleocode/contracts';
@@ -49,7 +57,7 @@ describe('worker MCP profile (T15065)', () => {
     const file = join(spawnDir, WORKER_MCP_FILE);
     expect(setup.args).toEqual(['--mcp-config', file, '--strict-mcp-config']);
     expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).mcpServers)).toEqual(['mbx']);
-    expect(setup.report).toEqual({ servers: ['mbx'], missing: [] });
+    expect(setup.report).toEqual({ servers: ['mbx'], missing: [], applied: true });
   });
 
   it('claude: adds a requested server and reports an unknown one', async () => {
@@ -58,7 +66,23 @@ describe('worker MCP profile (T15065)', () => {
     });
     const config = JSON.parse(readFileSync(join(spawnDir, WORKER_MCP_FILE), 'utf8'));
     expect(Object.keys(config.mcpServers)).toEqual(['mbx', 'playwright']);
-    expect(setup.report).toEqual({ servers: ['mbx', 'playwright'], missing: ['nope'] });
+    expect(setup.report).toEqual({
+      servers: ['mbx', 'playwright'],
+      missing: ['nope'],
+      applied: true,
+    });
+  });
+
+  it.each([
+    ['not configured', {}],
+    ['refused', { mbx: { type: 'stdio', command: 'bash', args: ['mcp'] } }],
+  ])('claude: without a valid mbx (%s) the profile is not applied, with a warning', async (_, servers) => {
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: servers }));
+    const setup = await prepareWorkerMcp(spawnDir, project, ['mbx', 'playwright'], { HOME: root });
+    expect(setup.args).toEqual([]);
+    expect(setup.report).toMatchObject({ servers: [], missing: ['mbx'], applied: false });
+    expect(setup.report.warning).toMatch(/keeps its mailbox/);
+    expect(existsSync(join(spawnDir, WORKER_MCP_FILE))).toBe(false);
   });
 
   it('claude: puts the profile args in a worker argv before the prompt', () => {
@@ -68,7 +92,7 @@ describe('worker MCP profile (T15065)', () => {
   });
 
   it('codex: disables every declared server outside the profile', () => {
-    const config = join(root, 'config.toml');
+    const config = join(root, 'config.toml'); // CODEX_HOME = root
     writeFileSync(
       config,
       [
@@ -79,13 +103,13 @@ describe('worker MCP profile (T15065)', () => {
         '[mcp_servers.robloxstudio] # comment',
       ].join('\n'),
     );
-    const profile = codexWorkerMcp(['mbx', 'figma'], config);
+    const profile = codexWorkerMcp(['mbx', 'figma'], { CODEX_HOME: root });
     expect(profile.args).toEqual([
       '-c',
       'mcp_servers.playwright.enabled=false',
       '-c',
       'mcp_servers.robloxstudio.enabled=false',
     ]);
-    expect(profile.report).toEqual({ servers: ['mbx'], missing: ['figma'] });
+    expect(profile.report).toEqual({ servers: ['mbx'], missing: ['figma'], applied: true });
   });
 });

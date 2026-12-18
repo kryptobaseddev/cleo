@@ -828,6 +828,11 @@ export interface WorkerMcpSetup {
  * per configured server. The file (mode 0600: entries may carry env secrets)
  * lives in the spawn's private temp directory, removed when the worker exits.
  *
+ * A worker never starts without its mailbox: when the profile names mbx and
+ * no valid user-level mbx entry exists (not configured, refused, or provided
+ * by a plugin, which strict mode would drop), no strict config is passed, the
+ * worker loads every configured server, and the report carries a warning.
+ *
  * @param dir - The spawn's private temp directory.
  * @param projectDir - Directory the worker runs in.
  * @param servers - Server names the worker loads.
@@ -854,8 +859,20 @@ export async function prepareWorkerMcp(
   for (const name of servers) {
     if (name === LEAD_MAILBOX_MCP_SERVER) {
       const mbx = resolveMbxMcpServer(projectDir, configPath);
-      if (mbx.kind === 'found') mcpServers[name] = mbx.entry;
-      else missing.push(name);
+      if (mbx.kind !== 'found') {
+        const why =
+          mbx.kind === 'refused' ? mbx.reason : `no user-level mbx server in ${configPath}`;
+        return {
+          args: [],
+          report: {
+            servers: [],
+            missing: [name],
+            applied: false,
+            warning: `MCP profile not applied, the worker loads every configured server so it keeps its mailbox: ${why}`,
+          },
+        };
+      }
+      mcpServers[name] = mbx.entry;
       continue;
     }
     const entry =
@@ -869,6 +886,6 @@ export async function prepareWorkerMcp(
   await writeFile(file, JSON.stringify({ mcpServers }), { mode: 0o600 });
   return {
     args: ['--mcp-config', file, '--strict-mcp-config'],
-    report: { servers: Object.keys(mcpServers), missing },
+    report: { servers: Object.keys(mcpServers), missing, applied: true },
   };
 }
