@@ -1,5 +1,35 @@
 # Changelog
 
+## [2026.12.10] (2026-12-17)
+
+### Added
+
+- Resume shows local and remote branches, dirty worktrees, origin divergence, claim liveness and PR head verdicts across task pages _(provenance: [T14994](https://github.com/kryptobaseddev/cleo/search?q=T14994&type=commits))_
+- Resume derives the merge order: migration PRs by journal timestamp with re-chains flagged, the rest by task depends edges _(provenance: [T14998](https://github.com/kryptobaseddev/cleo/search?q=T14998&type=commits))_
+- branches, worktrees, commits and PRs are bound to their task at creation, and cleo doctor bindings checks them _(provenance: [T14995](https://github.com/kryptobaseddev/cleo/search?q=T14995&type=commits))_
+- cleo briefing inject --section prints the withheld recovery sections (projectHandoff, lastSession, resume, memoryContext) token-bounded, and a truncated briefing names that command for each _(provenance: [T15051](https://github.com/kryptobaseddev/cleo/search?q=T15051&type=commits))_
+- @cleocode/cleo declares agentmbx ^0.5.69 as a regular dependency, inside its tested range ^0.5.67 _(provenance: [T14980](https://github.com/kryptobaseddev/cleo/search?q=T14980&type=commits))_
+- a crashed or forgotten session closes itself with a derived continuation; the first mutation starts a session; cleo claim adopt takes over a dead session's claims _(provenance: [T14996](https://github.com/kryptobaseddev/cleo/search?q=T14996&type=commits))_
+- Contracts for living docs: blocks, revs, guarded ops, anchors, threads, suggestions, widgets, share grants and doc events _(provenance: [T15018](https://github.com/kryptobaseddev/cleo/search?q=T15018&type=commits))_
+- cleo note <id> "text" appends a note (alias of update --note); unknown note-like verbs suggest it; cleo focus carries the newest five notes _(provenance: [T15044](https://github.com/kryptobaseddev/cleo/search?q=T15044&type=commits))_
+- cleo resume shows each in-flight task's latest intent from notes, commits, PR bodies, verdicts, asks, decisions and mbx; waits carry a trigger (--waiting-for, --waiting-until); session end and handoff docs are no longer required steps _(provenance: [T14997](https://github.com/kryptobaseddev/cleo/search?q=T14997&type=commits))_
+- Explore Sagas, Epics, tasks, agents, BRAIN, Docs and the Nexus code map in Orca without background polling. _(provenance: [T15012](https://github.com/kryptobaseddev/cleo/search?q=T15012&type=commits); [#3208](https://github.com/kryptobaseddev/cleo/pull/3208))_
+- A task can carry one runbook doc (commands or queries and a Schedule line) shown by cleo show and cleo focus; new cleo docs citations flags text that cites a task, runbook, doc or path that is not there _(provenance: [T15039](https://github.com/kryptobaseddev/cleo/search?q=T15039&type=commits))_
+
+### Changed
+
+- @cleocode/core no longer ships .js.map source maps (about 14 MB of dist); the dist budget drops from 47 MB to 41 MB _(provenance: [T15004](https://github.com/kryptobaseddev/cleo/search?q=T15004&type=commits))_
+
+### Fixed
+
+- Codex hooks live in the user-global hooks.json, so Codex trusts them once per machine instead of once per worktree _(provenance: [T14999](https://github.com/kryptobaseddev/cleo/search?q=T14999&type=commits))_
+- a bare legacy task with the title of the live task of its id is an older copy: live wins, never a new task _(provenance: [T15013](https://github.com/kryptobaseddev/cleo/search?q=T15013&type=commits))_
+- cleo session start, cleo briefing and cleo memory find cap their default envelope at 8 KB, marking any cut and naming the full view; session start returns the session record unless --briefing; memory find gains --compact _(provenance: [T15046](https://github.com/kryptobaseddev/cleo/search?q=T15046&type=commits))_
+- cleo/merge-close posts pending while a criterion or named reviewer awaits a verdict, and failure only for a refused or unmet criterion _(provenance: [T15041](https://github.com/kryptobaseddev/cleo/search?q=T15041&type=commits))_
+- NEXUS skips untracked project copies and dangling links, and reports an index older than nexus.freshness.maxAgeDays stale _(provenance: [T15043](https://github.com/kryptobaseddev/cleo/search?q=T15043&type=commits))_
+- cleo doctor flags a stale CAAMP-managed protocol block in a project AGENTS.md or CLAUDE.md, and cleo doctor --fix refreshes it _(provenance: [T15040](https://github.com/kryptobaseddev/cleo/search?q=T15040&type=commits))_
+- Route Orca worker reports to the verified lead mailbox, including tier-zero dispatches. _(provenance: [T15005](https://github.com/kryptobaseddev/cleo/search?q=T15005&type=commits); [#3209](https://github.com/kryptobaseddev/cleo/pull/3209))_
+
 ## [2026.12.9] (2026-12-16)
 
 ### Added
