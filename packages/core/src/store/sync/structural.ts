@@ -189,12 +189,6 @@ function bracket<T>(
   }
 }
 
-interface FkRow {
-  table: string;
-  on_update: string;
-  on_delete: string;
-}
-
 /**
  * The touch set of a rewrite of `tables` (NEW-8): the tables themselves, their
  * FK-action children, and every table a trigger on any member writes,
