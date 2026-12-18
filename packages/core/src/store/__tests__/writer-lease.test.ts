@@ -302,6 +302,39 @@ describe('T8 — AC1 single active holder per (scope, lane)', () => {
   });
 });
 
+describe('T15075 — released lease rows are pruned on claim', () => {
+  it('a claim over 100k released rows prunes them and keeps the epoch fence monotonic', async () => {
+    const now = Date.now();
+    const seed = projectNative.prepare(
+      `INSERT INTO ${WRITER_LEASES_TABLE} (scope,lane,holder_id,holder_pid,epoch,acquired_at,heartbeat_at,ttl_ms,reentrancy_depth,active) VALUES ('project','tasks','old',1,?,?,?,30000,0,0)`,
+    );
+    projectNative.exec('BEGIN');
+    for (let epoch = 1; epoch <= 100_000; epoch++) seed.run(epoch, now, now);
+    projectNative.exec('COMMIT');
+    const laneRows = (): number =>
+      (
+        projectNative
+          .prepare(`SELECT COUNT(*) AS c FROM ${WRITER_LEASES_TABLE} WHERE scope = ? AND lane = ?`)
+          .get('project', 'tasks') as { c: number }
+      ).c;
+
+    const first = await acquireWriterLease('project', 'tasks', { reentrant: false });
+    expect(first.epoch).toBe(100_001);
+    expect(laneRows()).toBe(1);
+    await first.release();
+
+    // Repeated claims keep the lane at a bounded row count, so the claim's
+    // MAX(epoch) lookup no longer grows with history.
+    for (let i = 2; i <= 5; i++) {
+      const h = await acquireWriterLease('project', 'tasks', { reentrant: false });
+      expect(h.epoch).toBe(100_000 + i);
+      expect(laneRows()).toBe(1);
+      await h.release();
+    }
+    expect(laneRows()).toBe(1);
+  });
+});
+
 // ── AC2 — per-scope independence ──────────────────────────────────────────────
 
 describe('AC2 — project and global scopes arbitrate independently', () => {

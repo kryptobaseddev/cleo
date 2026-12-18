@@ -319,6 +319,26 @@ describe('the suspect key clears only after verification (T12987)', () => {
     expect(suspect(db)).toContain('tasks_tasks');
   });
 
+  it('a row its identity spec keeps local is not unidentified: the table clears (T15056)', async () => {
+    const db = await baselinedStore();
+    // A release change with no task (localWhenNull), as the bare-strand
+    // reconcile copied six of them: no uid by design, never captured.
+    uncaptured(
+      db,
+      `INSERT INTO tasks_releases (id, version, status) VALUES ('rel-1', 'v1.0.0', 'planned');
+       INSERT INTO tasks_release_changes (id, release_id, task_id, change_type, summary)
+       VALUES ('chg-1', 'rel-1', NULL, 'chore', 'release housekeeping')`,
+    );
+    expect(n(db, 'SELECT count(*) AS n FROM tasks_release_changes WHERE uid IS NULL')).toBe(1);
+    markSuspect(db, 'project', ['tasks_release_changes']);
+    const r = repair(db);
+    const t = r.tables.find((x) => x.table === 'tasks_release_changes');
+    expect(t?.counts.unidentified).toBe(0);
+    expect(t?.reason).toBeNull();
+    expect(t?.cleared).toBe(true);
+    expect(suspect(db)).not.toContain('tasks_release_changes');
+  });
+
   it('a ledger that disagrees with the count keeps the table suspect', async () => {
     const db = await baselinedStore();
     db.exec("UPDATE _sync_ledger SET live = live + 5 WHERE tbl = 'tasks_tasks'");

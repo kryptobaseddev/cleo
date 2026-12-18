@@ -33,6 +33,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -212,6 +213,22 @@ const sandboxParent = (() => {
   return platformTemp;
 })();
 const sandbox = mkdtempSync(join(sandboxParent, 'cleo-vitest-fork-'));
+/**
+ * Remove this fork's sandbox (T15062: 8,824 were left behind). Vitest stops a
+ * fork with SIGTERM, so `exit` never fires there: the runner removes it in the
+ * last afterAll below, which runs after the file's own hooks, pass or fail. The
+ * `exit` hook covers a plain `node` import with no runner. A fork killed
+ * mid-file still leaks one; `cleo gc temp` prunes those by age
+ * (VITEST_FORK_SANDBOX_PREFIX in packages/core/src/gc/cleanup.ts).
+ */
+function removeSandbox(): void {
+  try {
+    rmSync(sandbox, { recursive: true, force: true });
+  } catch {
+    // Best effort: GC prunes what is left.
+  }
+}
+process.once('exit', removeSandbox);
 const isolatedRoots = {
   HOME: join(sandbox, 'home'),
   USERPROFILE: join(sandbox, 'home'),
@@ -741,7 +758,13 @@ function registerGuardHooks(): void {
     inTestBody = false;
     failOnRealDataWrites();
   });
-  afterAll(failOnRealDataWrites);
+  afterAll(() => {
+    try {
+      failOnRealDataWrites();
+    } finally {
+      removeSandbox();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

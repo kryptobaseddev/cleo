@@ -21,9 +21,12 @@
  * @epic T726
  */
 
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pruneOrphanTempDirs, pruneOrphanWorktrees } from '@cleocode/core/gc/cleanup.js';
+import {
+  pruneOrphanTempDirs,
+  pruneOrphanWorktrees,
+  validateGcTempOptions,
+} from '@cleocode/core/gc/cleanup.js';
 import { runGC } from '@cleocode/core/gc/runner.js';
 import { readGCState } from '@cleocode/core/gc/state.js';
 import { getCleoWorktreesRoot, resolveLegacyCleoDir } from '@cleocode/paths';
@@ -225,6 +228,11 @@ const tempCommand = defineCommand({
       type: 'string',
       description: 'Maximum age (hours) before a temp dir is eligible for pruning (default: 2)',
     },
+    'temp-dir': {
+      type: 'string',
+      description:
+        'Temp directory to scan (default: os.tmpdir(); e.g. /private/tmp for test sandboxes)',
+    },
     'dry-run': {
       type: 'boolean',
       description: 'Report what would be pruned without deleting anything',
@@ -237,15 +245,22 @@ const tempCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const maxAgeHoursRaw = args['max-age-hours'] as string | undefined;
-    const maxAgeHours = maxAgeHoursRaw !== undefined ? Number(maxAgeHoursRaw) : 2;
-    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
+    const options = validateGcTempOptions({
+      maxAgeHours: args['max-age-hours'] as string | undefined,
+      tempDir: args['temp-dir'] as string | undefined,
+    });
+    if (!options.ok) {
+      cliError(options.error, 'E_VALIDATION', { name: 'E_VALIDATION' }, { operation: 'gc.temp' });
+      process.exitCode = 6;
+      return;
+    }
+    const { maxAgeMs, tempDir } = options;
     const dryRun = args['dry-run'];
 
     try {
       const result = pruneOrphanTempDirs({
         maxAgeMs,
-        tempDir: tmpdir(),
+        tempDir,
         dryRun,
       });
 

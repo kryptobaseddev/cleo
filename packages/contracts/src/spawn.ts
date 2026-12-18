@@ -12,6 +12,7 @@ import type {
   LeadDeniedTool,
   LeadMcpReport,
   LeadToolStripSupport,
+  WorkerMcpReport,
 } from './operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaLeadTerminalLauncher } from './orca-execution.js';
 import type { SpawnProtocolResolution, SpawnWorkerSession } from './spawn-types.js';
@@ -145,6 +146,13 @@ export interface SpawnContext {
   onLeadStarted?: (pid: number) => void;
   /** Host the already guarded Claude Code lead in a verified Orca terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
+  /**
+   * MCP servers a worker spawn loads, by name (T15065): the defaults
+   * (`DEFAULT_WORKER_MCP_SERVERS`) plus any the task asks for with an
+   * `mcp:<server>` label. A provider that can select servers loads only
+   * these; absent means the harness loads every configured server.
+   */
+  workerMcpServers?: readonly string[];
 }
 
 export interface SpawnResult {
@@ -172,6 +180,8 @@ export interface SpawnResult {
    * MCP servers a lead spawn loaded; absent for a worker spawn (T14423).
    */
   leadMcp?: LeadMcpReport;
+  /** MCP servers a worker spawn loaded under its profile (T15065). */
+  workerMcp?: WorkerMcpReport;
   /**
    * Private temp directory of a background or Orca-hosted lead's run (it may hold the mbx
    * env), so a reaper can remove it when the lead died without its hooks
