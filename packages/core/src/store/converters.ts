@@ -6,6 +6,7 @@
  */
 
 import type {
+  AcceptanceGate,
   Session,
   SessionScope,
   SessionStats,
@@ -18,27 +19,195 @@ import type {
   TaskStatus,
   TaskType,
 } from '@cleocode/contracts';
-import type * as AcceptanceGateSchema from '@cleocode/contracts/acceptance-gate-schema.js';
-import { lazyModule } from '../lib/load-esm-sync.js';
 import { safeParseJson, safeParseJsonArray } from './parsers.js';
 import type { SessionStatus } from './status-registry.js';
 import { claimFromColumns, isLiveClaim } from './task-claim.js';
 import type { NewTaskRow, SessionRow, TaskRow } from './tasks-schema.js';
 
-/** The acceptance schemas, loaded (with zod) only for a structured gate item. */
-const acceptanceGateSchema = lazyModule<typeof AcceptanceGateSchema>(
-  '@cleocode/contracts/acceptance-gate-schema.js',
-);
+// ─── Acceptance gate guard (T15077) ──────────────────────────────────────────
+//
+// Every task read validates its stored acceptance. Building the canonical
+// `acceptanceGateSchema` (`@cleocode/contracts/acceptance-gate-schema`) for
+// that loaded zod and the contracts schema modules (about 75 modules) on every
+// `show`, `find` and `current` of a store holding a structured gate. The
+// guard below applies the same rules without zod, in this module so the read
+// path gains no module; `__tests__/zod-free-guards.test.ts` holds it to the
+// schema. Writes still validate through the schema.
+
+type Fields = Record<string, unknown>;
+type Rule = (value: unknown) => boolean;
+
+/** A JSON object: zod's `z.object` rejects arrays and null. */
+function isObject(value: unknown): value is Fields {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const isString: Rule = (value) => typeof value === 'string';
+const nonEmpty: Rule = (value) => typeof value === 'string' && value.length > 0;
+const isBoolean: Rule = (value) => typeof value === 'boolean';
+/** `z.number().int()`: zod 4 treats `int` as a safe integer. */
+const isInt: Rule = (value) => typeof value === 'number' && Number.isSafeInteger(value);
+const nonNegativeInt: Rule = (value) => isInt(value) && (value as number) >= 0;
+const positiveInt: Rule = (value) => isInt(value) && (value as number) > 0;
+const oneOf =
+  (...options: readonly string[]): Rule =>
+  (value) =>
+    typeof value === 'string' && options.includes(value);
+const arrayOf =
+  (item: Rule, min = 0): Rule =>
+  (value) =>
+    Array.isArray(value) && value.length >= min && value.every(item);
+/** `z.record(z.string(), z.string())`. */
+const stringRecord: Rule = (value) =>
+  isObject(value) && Object.values(value).every((entry) => typeof entry === 'string');
+const matching =
+  (pattern: RegExp): Rule =>
+  (value) =>
+    typeof value === 'string' && pattern.test(value);
+/** `z.string().url()` in zod 4: the trimmed string parses as a URL. */
+const isUrl: Rule = (value) => {
+  if (typeof value !== 'string') return false;
+  try {
+    new URL(value.trim());
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Every rule holds; an optional field may be absent (undefined). */
+function fieldsMatch(
+  record: Fields,
+  required: Readonly<Record<string, Rule>>,
+  optional: Readonly<Record<string, Rule>>,
+): boolean {
+  for (const [key, rule] of Object.entries(required)) if (!rule(record[key])) return false;
+  for (const [key, rule] of Object.entries(optional)) {
+    if (record[key] !== undefined && !rule(record[key])) return false;
+  }
+  return true;
+}
+
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+
+/** `gateBaseSchema`. */
+const BASE_REQUIRED = { description: nonEmpty };
+const BASE_OPTIONAL = {
+  req: isString,
+  advisory: isBoolean,
+  timeoutMs: positiveInt,
+  repo: matching(REPO),
+};
+
+/** `fileAssertionSchema`. */
+const isFileAssertion: Rule = (value) => {
+  if (!isObject(value)) return false;
+  switch (value.type) {
+    case 'exists':
+    case 'absent':
+    case 'nonEmpty':
+      return true;
+    case 'maxBytes':
+    case 'minBytes':
+      return nonNegativeInt(value.value);
+    case 'contains':
+      return isString(value.value);
+    case 'matches':
+      return fieldsMatch(value, { regex: nonEmpty }, { flags: isString });
+    case 'sha256':
+      return typeof value.value === 'string' && value.value.length === 64;
+    default:
+      return false;
+  }
+};
+
+/** Required and optional fields of each gate variant, beyond the base. */
+const VARIANTS: Readonly<
+  Record<
+    AcceptanceGate['kind'],
+    { required: Readonly<Record<string, Rule>>; optional: Readonly<Record<string, Rule>> }
+  >
+> = {
+  test: {
+    required: { command: nonEmpty, expect: oneOf('pass', 'exit0') },
+    optional: {
+      args: arrayOf(isString),
+      minCount: nonNegativeInt,
+      cwd: isString,
+      env: stringRecord,
+      envKeys: arrayOf(matching(ENV_KEY)),
+    },
+  },
+  file: {
+    required: { assertions: arrayOf(isFileAssertion, 1) },
+    optional: { path: nonEmpty, attachmentSha256: matching(SHA256_HEX) },
+  },
+  command: {
+    required: { cmd: nonEmpty },
+    optional: {
+      args: arrayOf(isString),
+      exitCode: isInt,
+      stdoutMatches: isString,
+      stderrMatches: isString,
+      cwd: isString,
+      env: stringRecord,
+      envKeys: arrayOf(matching(ENV_KEY)),
+    },
+  },
+  lint: {
+    required: {
+      tool: oneOf('biome', 'eslint', 'tsc', 'prettier', 'rustc', 'clippy'),
+      expect: oneOf('clean', 'noErrors'),
+    },
+    optional: { args: arrayOf(isString), cwd: isString },
+  },
+  http: {
+    required: {
+      url: isUrl,
+      status: (value) => isInt(value) && (value as number) >= 100 && (value as number) <= 599,
+    },
+    optional: {
+      method: oneOf('GET', 'HEAD', 'POST', 'PUT', 'DELETE'),
+      bodyMatches: isString,
+      headers: stringRecord,
+      startCommand: isString,
+      startupDelayMs: nonNegativeInt,
+    },
+  },
+  manual: {
+    required: { prompt: nonEmpty },
+    optional: { verdicts: arrayOf(oneOf('pass', 'fail', 'warn')) },
+  },
+};
+
+/**
+ * Whether `value` is a valid acceptance gate under `acceptanceGateSchema`,
+ * checked without zod. Unknown keys are allowed, as the schema's
+ * `z.object` allows them.
+ *
+ * @param value - A parsed stored acceptance item.
+ * @returns True when the schema would accept it.
+ */
+export function isStoredAcceptanceGate(value: unknown): value is AcceptanceGate {
+  if (!isObject(value) || typeof value.kind !== 'string') return false;
+  if (!Object.hasOwn(VARIANTS, value.kind)) return false;
+  const variant = VARIANTS[value.kind as AcceptanceGate['kind']];
+  return (
+    fieldsMatch(value, BASE_REQUIRED, BASE_OPTIONAL) &&
+    fieldsMatch(value, variant.required, variant.optional)
+  );
+}
 
 /**
  * Whether one stored item is valid under the canonical `acceptanceItemSchema`
- * union. A string is valid when it is non-blank after trimming (the union's
- * string branch), checked without loading zod; a gate object goes through
- * the schema.
+ * union, checked without zod (T15077): a string is valid when it is non-blank
+ * after trimming, a gate object when {@link isStoredAcceptanceGate} accepts it.
  */
 function isStoredAcceptanceItem(item: unknown): boolean {
   if (typeof item === 'string') return item.trim().length > 0;
-  return acceptanceGateSchema().acceptanceItemSchema.safeParse(item).success;
+  return isStoredAcceptanceGate(item);
 }
 
 // Validate with the canonical stored union, but retain the original values.

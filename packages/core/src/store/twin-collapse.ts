@@ -3208,8 +3208,14 @@ const STICKY_ARCHIVE_KEY = `${TWIN_COLLAPSE_ARCHIVE_PREFIX}sticky_tags`;
 const FocusNotesShape = lazyZodSchema((z) =>
   z.object({ sessionNotes: z.array(z.unknown()) }).passthrough(),
 );
-/** The sticky archive: `sticky_id\ttag` rows. */
-function isStickyArchive(value: unknown): value is string[] {
+/**
+ * The sticky archive: `sticky_id\ttag` rows. Exported for the
+ * zod-equivalence test (T15077).
+ *
+ * @param value - A parsed archive value.
+ * @returns True when it is an array of strings.
+ */
+export function isStickyArchive(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((row) => typeof row === 'string');
 }
 

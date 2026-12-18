@@ -100,6 +100,8 @@ const STORE_STACK = /\/drizzle-orm\/|^node:sqlite$/;
 const MODEL_SDKS = /\/(@anthropic-ai|openai|@ai-sdk|@aws-sdk|@google|js-tiktoken)\//;
 /** CORE's human-renderer entry point: JSON output (`--version`, agents) never needs it. */
 const CORE_RENDER = /\/core\/dist\/render\/index\.js$/;
+/** zod: the store's read path validates without it (T15077). */
+const ZOD = /\/node_modules\/zod\//;
 /** The operation describer `--describe` loads (its output contracts pull in zod schemas). */
 const DESCRIBE_OPERATION = /\/core\/dist\/dispatch\/describe-operation\.js$/;
 /** The output-contract table a failed `--field` pointer loads for its remedy. */
@@ -143,6 +145,9 @@ const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
  *   the session end handoff made (T14680). `pendingTasks` seeds that many open
  *   tasks too: the open population the briefing and handoff read is capped
  *   (T14679, T14682).
+ * @property {number} [seedGateTasks] - Run in a project of its own seeded with that
+ *   many open tasks whose acceptance holds a structured gate of every kind
+ *   (T15077): reading one validates each gate, which must not load zod.
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -196,7 +201,7 @@ const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
  * hot reads without zod), and imported LAFS from its leaf modules instead of
  * its barrel: `show` ~400 modules, `find` ~395, `current` ~390 (all were
  * ~500), `--version` 46 and `--help` 54 (were 64 and 75). `docs fetch`
- * (~715, was ~900) no longer loads the CAAMP skill library, and with it
+ * (~694, was ~900) no longer loads the CAAMP skill library, and with it
  * gray-matter and two js-yaml copies beside `yaml`.
  *
  * RSS ceilings recalibrated 2026-11-09 (T14348, T14392). The earlier ceilings
@@ -419,6 +424,39 @@ export const PROBES = Object.freeze([
     expectExit: 0,
     noMoreModulesThan: 'show-existing',
     maxModules: 390,
+    maxRssMb: 200,
+  },
+  {
+    // T15077: the same reads on a store whose tasks carry structured gates of
+    // every kind. Reading them validated each gate with zod (find on the
+    // cleocode store loaded 457 modules); they now validate without it.
+    name: 'show-gates',
+    args: ['show', 'T700000'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
+    maxRssMb: 200,
+  },
+  {
+    name: 'find-gates',
+    args: ['find', 'gate'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
+    maxRssMb: 200,
+  },
+  {
+    name: 'current-gates',
+    args: ['current'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
     maxRssMb: 200,
   },
   {
@@ -848,6 +886,17 @@ function seedEndedSessions(sandbox, project, seed) {
   } finally {
     db.close();
   }
+  settleSeededStore(sandbox, project);
+}
+
+/**
+ * One CLI open of a seeded store, so the row-identity fill of the seeded rows
+ * happens before a probe measures (a real store was filled long ago).
+ *
+ * @param {string} sandbox
+ * @param {string} project
+ */
+function settleSeededStore(sandbox, project) {
   const settle = spawnSync(process.execPath, [CLI_ENTRY, 'current'], {
     cwd: project,
     encoding: 'utf8',
@@ -857,6 +906,45 @@ function seedEndedSessions(sandbox, project, seed) {
   if (settle.error || settle.status === null) {
     throw new Error(`settling the seeded store failed: ${settle.error ?? settle.signal}`);
   }
+}
+
+/** One valid acceptance gate of every kind, as a store holds them (T15077). */
+const SEED_GATES = [
+  'free-text criterion',
+  { kind: 'test', description: 'tests pass', command: 'pnpm test', expect: 'pass', req: 'G-01' },
+  { kind: 'file', description: 'readme', path: 'README.md', assertions: [{ type: 'exists' }] },
+  { kind: 'command', description: 'builds', cmd: 'pnpm', args: ['build'], exitCode: 0 },
+  { kind: 'lint', description: 'clean', tool: 'biome', expect: 'clean' },
+  { kind: 'http', description: 'up', url: 'http://localhost:3000/health', status: 200 },
+  { kind: 'manual', description: 'reviewed', prompt: 'Looks right?' },
+];
+
+/**
+ * Seed a sandbox store with open tasks whose acceptance holds {@link SEED_GATES}
+ * (T15077), then settle it.
+ *
+ * @param {string} sandbox
+ * @param {string} project - Sandbox project directory (already initialised).
+ * @param {number} count
+ */
+function seedGateTasks(sandbox, project, count) {
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_tasks (id, title, status, priority, acceptance_json, created_at)
+       VALUES (?, ?, 'pending', 'medium', ?, ?)`,
+    );
+    const acceptance = JSON.stringify(SEED_GATES);
+    db.exec('BEGIN');
+    for (let i = 0; i < count; i++) {
+      const at = new Date(Date.UTC(2026, 2, 1) + i * 1000).toISOString();
+      insert.run(`T${700000 + i}`, `gate seed task ${i}`, acceptance, at);
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+  settleSeededStore(sandbox, project);
 }
 
 /**
@@ -1068,6 +1156,7 @@ function main() {
     const sessionId = PROBES.some((probe) => probe.session)
       ? startSandboxSession(sandbox, project)
       : '';
+    let gateProject = '';
     for (const probe of PROBES) {
       // T14453: a seeded probe gets a project of its own so its rows cannot
       // change what the other probes measure.
@@ -1075,6 +1164,13 @@ function main() {
       if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
+      } else if (probe.seedGateTasks) {
+        // T15077: the gate probes share one seeded project.
+        if (gateProject === '') {
+          gateProject = initSandboxProject(sandbox, 'project-gates');
+          seedGateTasks(sandbox, gateProject, probe.seedGateTasks);
+        }
+        probeProject = gateProject;
       }
       // T13847: a probe that ends its session gets one of its own, started in
       // the project it runs in (T14680: the seeded one for a large-store probe).

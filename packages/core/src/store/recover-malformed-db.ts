@@ -823,8 +823,12 @@ const UUID_PATTERN =
  * Validate checkpoint ancestry: a UUID `current` contained in a history of
  * 1-256 UUIDs. Read on every store open, so it validates without zod.
  * Returns only the two known fields, as the former zod object did.
+ * Exported for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed `_store_generation` record.
+ * @returns The generation, or undefined when it is malformed.
  */
-function parseStoreGeneration(value: unknown): StoreGeneration | undefined {
+export function parseStoreGeneration(value: unknown): StoreGeneration | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const { current, history } = value as Record<string, unknown>;
   if (typeof current !== 'string' || !UUID_PATTERN.test(current)) return undefined;

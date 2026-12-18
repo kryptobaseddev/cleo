@@ -441,8 +441,12 @@ function backupIdOf(fileName: string, backupType: string): string | null {
  * Shape of a `.meta.json` sidecar as read back from disk. Unknown fields are
  * kept (older and newer builds add their own); a sidecar that does not match
  * reads as absent, so a malformed file can never pin (or unpin) a backup.
+ * Exported for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed sidecar file.
+ * @returns True when it is a well-formed sidecar.
  */
-function isBackupSidecar(value: unknown): value is BackupSidecar {
+export function isBackupSidecar(value: unknown): value is BackupSidecar {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   const nonEmpty = (key: string): boolean =>

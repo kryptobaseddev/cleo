@@ -46,13 +46,19 @@ export const SERVER_CLOCK_KEY = 'sync.server_clock';
 export const SERVER_CLOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** The stored server clock record: exactly `{offsetMs, atMs}`, both finite numbers. */
-interface ServerClockJson {
+export interface ServerClockJson {
   readonly offsetMs: number;
   readonly atMs: number;
 }
 
-/** Whether `value` is a {@link ServerClockJson} with no other keys. */
-function isServerClockJson(value: unknown): value is ServerClockJson {
+/**
+ * Whether `value` is a {@link ServerClockJson} with no other keys. Exported
+ * for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed clock record.
+ * @returns True when it is exactly `{offsetMs, atMs}` with finite numbers.
+ */
+export function isServerClockJson(value: unknown): value is ServerClockJson {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const keys = Object.keys(value);
   const record = value as Record<string, unknown>;

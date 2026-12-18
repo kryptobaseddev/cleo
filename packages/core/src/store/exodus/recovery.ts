@@ -5,12 +5,18 @@ import { rowIdentityColumns } from '../row-identity-registry.js';
 
 const RECEIPTS = '_exodus_recovery_rows';
 /** The storage class tag of one encoded identity value. */
-type IdentityKind = 'null' | 'integer' | 'real' | 'text' | 'blob';
+export type IdentityKind = 'null' | 'integer' | 'real' | 'text' | 'blob';
 
 const IDENTITY_KINDS: ReadonlySet<string> = new Set(['null', 'integer', 'real', 'text', 'blob']);
 
-/** Decode an encoded identity: a JSON array of `[kind, value]` string pairs. */
-function parseIdentity(encoded: string): Array<[IdentityKind, string]> {
+/**
+ * Decode an encoded identity: a JSON array of `[kind, value]` string pairs.
+ * Exported for the zod-equivalence test (T15077).
+ *
+ * @param encoded - The stored JSON text.
+ * @returns The pairs; throws {@link ExodusRecoveryError} when malformed.
+ */
+export function parseIdentity(encoded: string): Array<[IdentityKind, string]> {
   const value: unknown = JSON.parse(encoded);
   if (
     !Array.isArray(value) ||
