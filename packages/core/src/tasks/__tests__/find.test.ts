@@ -4,6 +4,7 @@
  * @epic T4454
  */
 
+import type { TaskQueryFilters } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
@@ -302,5 +303,53 @@ describe('fuzzyScore relevance tiers (T12067)', () => {
     expect(fuzzyScore('auth', 'implement authentication')).toBeGreaterThanOrEqual(
       RELEVANCE_STRONG_MIN,
     );
+  });
+});
+
+describe('findTasks reads summary rows (T15079)', () => {
+  let env: TestDbEnv;
+
+  beforeEach(async () => {
+    env = await createTestDb();
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  it('reads only the text it scores and discloses printed rows whole', async () => {
+    const createdAt = new Date().toISOString();
+    await seedTasks(env.accessor, [
+      {
+        id: 'T001',
+        title: 'Alpha',
+        description: 'mentions the zebra',
+        status: 'pending',
+        priority: 'high',
+        createdAt,
+        acceptance: ['first criterion'],
+      },
+      { id: 'T002', title: 'Beta', status: 'pending', priority: 'low', createdAt },
+    ]);
+    const seen: TaskQueryFilters[] = [];
+    const spy: DataAccessor = {
+      ...env.accessor,
+      queryTasks: (filters: TaskQueryFilters) => {
+        seen.push(filters);
+        return env.accessor.queryTasks(filters);
+      },
+    };
+
+    const lean = await findTasks({ query: 'zebra' }, env.tempDir, spy);
+    expect(seen[0]).toMatchObject({ summary: true, summaryKeep: ['description'] });
+    expect(lean.results.map((r) => r.id)).toEqual(['T001']);
+
+    await findTasks({ status: 'pending' }, env.tempDir, spy);
+    expect(seen[1]).toMatchObject({ summary: true, summaryKeep: [] });
+
+    // The archive path reads whole rows: the disclosure must not differ.
+    const whole = await findTasks({ query: 'zebra', includeArchive: true }, env.tempDir, spy);
+    expect(seen[2]?.summary).toBeUndefined();
+    expect(lean.results).toEqual(whole.results);
   });
 });

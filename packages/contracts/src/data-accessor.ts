@@ -109,6 +109,11 @@ export interface TaskQueryFilters {
    * briefing never reads, so a capped open-task read stays small per row.
    */
   summary?: boolean;
+  /**
+   * Text columns a {@link summary} read keeps anyway (T15079): a search that
+   * matches on `description` or `notes` reads only the text it scores.
+   */
+  summaryKeep?: readonly ('description' | 'notes')[];
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';

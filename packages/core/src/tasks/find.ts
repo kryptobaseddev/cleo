@@ -178,6 +178,9 @@ export function isUrgentTask(task: {
  */
 export const RELEVANCE_STRONG_MIN = 40;
 
+/** Printed task ids read back whole per query (T15079). */
+const FULL_ROW_CHUNK = 500;
+
 /**
  * Calculate fuzzy match score between query and text.
  * Higher score = better match. 0 = no match.
@@ -438,11 +441,21 @@ export async function findTasks(
 
   const acc = accessor ?? (await getTaskAccessor(cwd));
 
+  // T15079: summary rows, keeping only the text the search scores; archive
+  // rows come whole, so an archive search reads every row whole as before.
+  const textSearch = options.query != null && !options.id && !options.exact;
+  const summary = !options.includeArchive;
   const filters: TaskQueryFilters = {
     status: options.status,
     label: options.label,
     parentId: options.parent,
     kind: options.kind,
+    ...(summary && {
+      summary: true,
+      summaryKeep: textSearch
+        ? fields.filter((f): f is 'description' | 'notes' => f === 'description' || f === 'notes')
+        : [],
+    }),
   };
   let allTasks = await readTaskPopulation(acc, filters, options.includeArchive);
 
@@ -639,6 +652,18 @@ export async function findTasks(
     options.status === 'archived' ? 'only' : options.includeArchive ? 'included' : 'excluded',
   );
   results = rows;
+
+  // T15079: the printed rows are disclosed against their whole record, read
+  // (and JSON-parsed) for those rows only.
+  if (summary) {
+    const ids = results.map((r) => r.id);
+    // Chunked: `--limit 0` prints every match, and SQLite caps bound variables.
+    for (let i = 0; i < ids.length; i += FULL_ROW_CHUNK) {
+      for (const task of await acc.loadTasks(ids.slice(i, i + FULL_ROW_CHUNK))) {
+        sourceById.set(task.id, task);
+      }
+    }
+  }
 
   // Enrich each result with _next progressive disclosure directives
   const enrichedResults = results.map((r) => {

@@ -2545,17 +2545,22 @@ async function createOwnedSqliteDataAccessor(
       // SQLite reads LIMIT -1 as "no limit", so both projections page alike.
       const limit = filters.limit ?? -1;
       const offset = filters.offset ?? 0;
+      const keep = filters.summaryKeep ?? [];
       const rows: TaskRow[] = filters.summary
         ? (
             await db
-              .select(SUMMARY_TASK_COLUMNS)
+              .select({
+                ...SUMMARY_TASK_COLUMNS,
+                ...(keep.includes('description') && { description: schema.tasks.description }),
+                ...(keep.includes('notes') && { notesJson: schema.tasks.notesJson }),
+              })
               .from(schema.tasks)
               .where(where)
               .orderBy(orderClause)
               .limit(limit)
               .offset(offset)
               .all()
-          ).map((row) => ({ ...row, ...SUMMARY_TASK_TEXT }))
+          ).map((row) => ({ ...SUMMARY_TASK_TEXT, ...row }))
         : await db
             .select()
             .from(schema.tasks)
