@@ -409,6 +409,28 @@ export interface NexusAgentMbxLinkResult {
   reason: string | null;
   /** The AgentMBX host id, when linked and reported. */
   hostId: string | null;
+  /**
+   * The Nexus presence link (T15015): a host enrolment made with the device
+   * credential (`POST /v1/host/enrolments`), then `agentmbx nexus link`.
+   * Absent when it was not tried.
+   */
+  presence?: NexusAgentMbxPresenceResult;
+  /** The command that repairs a skipped or failed step; absent when nothing needs one. */
+  fix?: string;
+}
+
+/**
+ * The Nexus presence step of the AgentMBX link (T15015): `linked` (published,
+ * now or before), `skipped` (not possible here yet, e.g. a Nexus without
+ * device-credential host enrolments) or `failed`. Holds no secret.
+ */
+export interface NexusAgentMbxPresenceResult {
+  /** Outcome. */
+  state: 'linked' | 'skipped' | 'failed';
+  /** Why it was skipped or failed; `null` when linked. */
+  reason: string | null;
+  /** The Nexus host enrolment id, when linked. */
+  enrolmentId: string | null;
 }
 
 /**

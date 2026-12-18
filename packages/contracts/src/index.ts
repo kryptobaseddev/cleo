@@ -3329,6 +3329,7 @@ export type {
   NexusAccountStatus,
   NexusAccountUser,
   NexusAgentMbxLinkResult,
+  NexusAgentMbxPresenceResult,
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,

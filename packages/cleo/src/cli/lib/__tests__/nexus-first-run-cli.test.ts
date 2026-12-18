@@ -35,8 +35,8 @@ vi.mock('@cleocode/core/cloud/nexus-first-run.js', () => ({
   }),
 }));
 
-const linkAgentMbxAfterLogin = vi.fn();
-vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ linkAgentMbxAfterLogin }));
+const ensureAgentMbxLinked = vi.fn();
+vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ ensureAgentMbxLinked }));
 
 const runNexusLogin = vi.fn();
 vi.mock('../nexus-account-cli.js', async (importOriginal) => {
@@ -121,7 +121,7 @@ function setTTY(value: boolean, stderrValue: boolean = value): void {
 
 beforeEach(() => {
   runNexusLogin.mockReset().mockResolvedValue(LOGIN);
-  linkAgentMbxAfterLogin
+  ensureAgentMbxLinked
     .mockReset()
     .mockResolvedValue({ state: 'skipped', reason: 'agentmbx is not installed', hostId: null });
   runNexusFirstRun
@@ -290,13 +290,13 @@ describe('failures', () => {
 
 describe('AgentMBX link after sign-in (T14917)', () => {
   it('links AgentMBX after a successful sign-in and reports it in the envelope and summary', async () => {
-    linkAgentMbxAfterLogin.mockResolvedValueOnce({
+    ensureAgentMbxLinked.mockResolvedValueOnce({
       state: 'linked',
       reason: null,
       hostId: 'hst_01',
     });
     await runNexusLoginCommand({ provider: 'nexus' }, 'login.run', vi.fn());
-    expect(linkAgentMbxAfterLogin).toHaveBeenCalledWith({ apiUrl: API });
+    expect(ensureAgentMbxLinked).toHaveBeenCalledWith({ apiUrl: API });
     expect(envelope().data.agentmbx).toEqual({ state: 'linked', reason: null, hostId: 'hst_01' });
     expect(agentMbxLinkSummary({ state: 'linked', reason: null, hostId: 'hst_01' })).toBe(
       ' AgentMBX is linked to the same account (host hst_01).',
@@ -304,7 +304,7 @@ describe('AgentMBX link after sign-in (T14917)', () => {
   });
 
   it('a failed link warns on stderr and never fails the sign-in', async () => {
-    linkAgentMbxAfterLogin.mockResolvedValueOnce({
+    ensureAgentMbxLinked.mockResolvedValueOnce({
       state: 'failed',
       reason: 'agentmbx login --from-cleo could not reach the AgentMBX cloud',
       hostId: null,
@@ -318,8 +318,30 @@ describe('AgentMBX link after sign-in (T14917)', () => {
     );
   });
 
+  it('a skipped step is a visible warning with its repair, never silent (T15015)', async () => {
+    ensureAgentMbxLinked.mockResolvedValueOnce({
+      state: 'skipped',
+      reason: 'agentmbx-cloud accepts assertions from the production Cleo Nexus only',
+      hostId: null,
+      presence: {
+        state: 'skipped',
+        reason: 'Cleo Nexus does not accept device-credential host enrolments yet',
+        enrolmentId: null,
+      },
+      fix: 'cleo doctor --fix',
+    });
+    await runNexusLoginCommand({ provider: 'nexus' }, 'login.run', vi.fn());
+    expect(envelope().success).toBe(true);
+    expect(err()).toContain(
+      'warning: AgentMBX link skipped: agentmbx-cloud accepts assertions from the production Cleo Nexus only (W_AGENTMBX_LINK_SKIPPED); repair: cleo doctor --fix',
+    );
+    expect(err()).toContain(
+      'warning: AgentMBX presence is not published to Cleo Nexus: Cleo Nexus does not accept device-credential host enrolments yet (W_AGENTMBX_PRESENCE); repair: cleo doctor --fix',
+    );
+  });
+
   it('a link that throws is a failed result, never an exit', async () => {
-    linkAgentMbxAfterLogin.mockRejectedValueOnce(new Error('kaboom'));
+    ensureAgentMbxLinked.mockRejectedValueOnce(new Error('kaboom'));
     await runNexusLoginCommand({ provider: 'nexus' }, 'login.run', vi.fn());
     expect(exit).not.toHaveBeenCalled();
     expect(envelope().data.agentmbx).toEqual({ state: 'failed', reason: 'kaboom', hostId: null });
@@ -335,7 +357,7 @@ describe('AgentMBX link after sign-in (T14917)', () => {
     await expect(runNexusLoginCommand({ provider: 'nexus' }, 'login.run', vi.fn())).rejects.toThrow(
       /^exit:1$/,
     );
-    expect(linkAgentMbxAfterLogin).not.toHaveBeenCalled();
+    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
   });
 });
 

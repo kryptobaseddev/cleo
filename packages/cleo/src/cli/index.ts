@@ -13,7 +13,7 @@
  * hoisted. See build.mjs for the banner configuration.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // ---------------------------------------------------------------------------
@@ -589,6 +589,36 @@ async function runMainWithLafsEnvelope(
       if (process.env['CLEO_DEBUG'])
         process.stderr.write(
           `[cleo][debug] Device heartbeat not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+    }
+    // T15015 — a host signed in to Cleo Nexus links its AgentMBX silently: a
+    // detached child at most once an hour, never awaited. Loads nothing unless
+    // a device credential file exists; login/logout link or unlink themselves.
+    try {
+      const verb = rawArgs.find((a) => !a.startsWith('-'));
+      if (verb !== 'login' && verb !== 'logout') {
+        const { getCleoHome } = await import('@cleocode/core/paths.js');
+        const home = getCleoHome();
+        // One stat decides: a stamp younger than the hourly window (the
+        // refresh module's AGENTMBX_LINK_REFRESH_INTERVAL_MS) loads nothing.
+        let due = existsSync(join(home, 'nexus-device.json'));
+        try {
+          if (due)
+            due = Date.now() - statSync(join(home, 'agentmbx-link.stamp')).mtimeMs >= 3_600_000;
+        } catch {
+          // No stamp yet: due.
+        }
+        if (due) {
+          const { startAgentMbxLinkRefresh } = await import(
+            '@cleocode/core/cloud/agentmbx-link-refresh.js'
+          );
+          startAgentMbxLinkRefresh();
+        }
+      }
+    } catch (error) {
+      if (process.env['CLEO_DEBUG'])
+        process.stderr.write(
+          `[cleo][debug] AgentMBX link refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
     // T13289 — refresh this machine's cloud presence for a linked project:
