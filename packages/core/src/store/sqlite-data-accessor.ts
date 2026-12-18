@@ -35,6 +35,7 @@ import {
   eq,
   getTableColumns,
   getTableName,
+  gt,
   inArray,
   isNotNull,
   isNull,
@@ -112,7 +113,7 @@ import { rowUidFillEnabled } from './row-identity-flag.js';
 import { ROW_IDENTITY } from './row-identity-registry.js';
 import { tasksAuditLog } from './schema/cleo-project/audit.js';
 import { resolveCurrentSession } from './session-store.js';
-import { closeDb, getDb, getNativeTasksDb } from './sqlite.js';
+import { closeDb, getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
 import { TERMINAL_TASK_STATUSES } from './status-registry.js';
 import { clearCaptureFrame, finishCaptureFrame, openCaptureFrame } from './sync/capture.js';
 import { currentWriteActorJson } from './sync/write-actor.js';
@@ -129,6 +130,7 @@ import {
   taskClaimedError,
   taskClaimLeaseMs,
 } from './task-claim.js';
+import { readThroughTaskRowCache, taskRowCacheEnabled } from './task-row-cache.js';
 import {
   nextTaskVersion,
   type TaskVersionSource,
@@ -3735,6 +3737,25 @@ async function createOwnedSqliteDataAccessor(
       );
     },
   };
+
+  // T15095: inside the warm daemon, queryTasks results are kept until the
+  // store changes (data_version) or a lease they were read against lapses.
+  if (taskRowCacheEnabled()) {
+    const queryTasksNow = accessor.queryTasks.bind(accessor);
+    accessor.queryTasks = (filters) => {
+      const now = claimClockNow();
+      return readThroughTaskRowCache(getDbPath(cwd), JSON.stringify(filters), now, async () => {
+        const result = await queryTasksNow(filters);
+        const t = schema.tasks;
+        const next = await (await getDb(cwd))
+          .select({ at: sql<string | null>`min(${t.leaseExpiresAt})` })
+          .from(t)
+          .where(and(isNotNull(t.claimedBySession), gt(t.leaseExpiresAt, now)))
+          .get();
+        return { result, validUntil: next?.at ?? null };
+      });
+    };
+  }
 
   return accessor;
 }

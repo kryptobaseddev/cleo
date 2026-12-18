@@ -653,7 +653,7 @@ export function splitPhases(t, wallMs) {
 }
 
 /** Commands the warm daemon prototype serves (WARM_COMMANDS in packages/cleo/src/cli/warm/protocol.ts). */
-const WARM_COMMANDS = ['show', 'current'];
+const WARM_COMMANDS = ['show', 'find', 'next', 'current'];
 
 /** Failing warm commands whose envelope, stderr and exit code must match the direct path. */
 const WARM_ERROR_CASES = [
@@ -911,14 +911,25 @@ function runWarm(o) {
       identity.forEach((i) => {
         i.ok = false;
       });
-    // A write by another process is visible to the next warm read.
+    // A write by another process is visible to the next warm read: show, and
+    // find, whose task rows the daemon keeps between requests (T15095).
     const show = ['show', o.task, '--field', '/data/task/title'];
     const before = capture([node, bin, ...show], warmEnv).stdout.trim();
-    const probe = 'warm probe ' + Date.now();
+    const probe = 'warmprobe' + Date.now();
+    const findProbe = ['find', probe];
+    const foundBefore = capture([node, bin, ...findProbe], warmEnv).stdout.includes(o.task);
     const upd = capture([node, bin, 'update', o.task, '--title', probe], opts);
     const after = capture([node, bin, ...show], warmEnv).stdout.trim();
+    const foundAfter = capture([node, bin, ...findProbe], warmEnv).stdout.includes(o.task);
     capture([node, bin, 'update', o.task, '--title', before], opts);
-    const freshAfterWrite = { updateExit: upd.exit, before, after, fresh: after === probe };
+    const freshAfterWrite = {
+      updateExit: upd.exit,
+      before,
+      after,
+      foundBefore,
+      foundAfter,
+      fresh: after === probe && !foundBefore && foundAfter,
+    };
     // Fallback: with the daemon gone, both clients still answer, on the direct path.
     const aliveBeforeSigterm = daemon.exitCode === null;
     daemon.kill('SIGTERM');
