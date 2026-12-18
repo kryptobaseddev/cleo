@@ -8,13 +8,14 @@
  */
 
 import { execFileSync as realExecFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearQueryCache, withQueryCache } from '@cleocode/paths';
+import { clearQueryCache, execGitSync, withQueryCache } from '@cleocode/paths';
 import { listRegisteredWorktrees } from '@cleocode/worktree/worktree-locate.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isGhCliAvailable } from '../../release/github-pr.js';
+import { defaultListMergedPrs } from '../../tasks/change-set.js';
 import { enumerateWorktrees } from '../../worktree/list.js';
 import { resolveBaseRef, resolveOriginDefault } from '../base-ref.js';
 import { gitToplevel } from '../work-tree.js';
@@ -102,5 +103,50 @@ describe('withQueryCache (T15078)', () => {
       resolveOriginDefault(clone);
     });
     expect(repeated()).not.toEqual([]);
+  });
+
+  it("keeps git's definite answers (a non-zero exit), never a failure to run", () => {
+    const bare = join(dir, 'bare');
+    git(dir, ['init', '-q', '-b', 'main', bare]);
+    const gone = join(dir, 'no-such-dir');
+    withQueryCache(() => {
+      // No origin here: git answers by exiting 1, and that answer is kept.
+      expect(resolveOriginDefault(bare)).toBeNull();
+      expect(resolveOriginDefault(bare)).toBeNull();
+      // git cannot even start in a missing cwd: a failure, asked again.
+      expect(resolveOriginDefault(gone)).toBeNull();
+      expect(resolveOriginDefault(gone)).toBeNull();
+    });
+    const asked = (cwd: string) =>
+      spawned.filter((c) => c === `git symbolic-ref --quiet refs/remotes/origin/HEAD @ ${cwd}`);
+    expect(asked(bare)).toHaveLength(1);
+    expect(asked(gone)).toHaveLength(2);
+  });
+
+  it('a git write through execGitSync clears the scope', () => {
+    const repo = join(dir, 'write-clone');
+    git(dir, ['clone', '-q', join(dir, 'upstream'), repo]);
+    withQueryCache(() => {
+      expect(listRegisteredWorktrees(repo)).toHaveLength(1);
+      execGitSync(['worktree', 'add', '-q', '-b', 'side', join(dir, 'side')], {
+        cwd: repo,
+        encoding: 'utf-8',
+      });
+      expect(listRegisteredWorktrees(repo)).toHaveLength(2);
+    });
+  });
+
+  it('a gh missing from PATH reads as not available (ENOENT, change-set)', async () => {
+    const empty = join(dir, 'empty-bin');
+    mkdirSync(empty, { recursive: true });
+    vi.stubEnv('PATH', empty);
+    try {
+      expect(await defaultListMergedPrs('T1', clone)).toEqual({
+        ok: false,
+        reason: 'gh CLI is not available on PATH',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

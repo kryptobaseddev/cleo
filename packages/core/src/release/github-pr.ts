@@ -96,8 +96,11 @@ export function ghTimeoutReason(what: string): string {
  * Does NOT use `which` to remain cross-platform.
  */
 export function isGhCliAvailable(): boolean {
-  // T15078: probed once per query scope (PATH is part of the answer).
-  return cachedQuery(`gh\0--version\0${process.env.PATH ?? ''}`, probeGhCli);
+  // T15078: probed once per query scope (PATH is part of the answer). Only a
+  // success is kept: a missing or hung gh is probed again, as outside a scope.
+  return (
+    cachedQuery(`gh\0--version\0${process.env.PATH ?? ''}`, () => probeGhCli() || null) ?? false
+  );
 }
 
 function probeGhCli(): boolean {

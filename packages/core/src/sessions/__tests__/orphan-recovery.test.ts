@@ -20,7 +20,7 @@
  * @task T14996
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { eq, getTableName, sql } from 'drizzle-orm';
@@ -58,6 +58,18 @@ import {
 } from '../orphan-recovery.js';
 import { computeResumeBoard } from '../resume-board.js';
 import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
+
+// T15078: every git or gh child is recorded, then run for real.
+const { spawned } = vi.hoisted(() => ({ spawned: [] as string[] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const execFileSync = ((file: string, args?: readonly string[], options?: { cwd?: string }) => {
+    if (file === 'git' || file === 'gh')
+      spawned.push(`${file} ${(args ?? []).join(' ')} @ ${options?.cwd ?? ''}`);
+    return (actual.execFileSync as (...a: unknown[]) => unknown)(file, args, options);
+  }) as typeof actual.execFileSync;
+  return { ...actual, execFileSync };
+});
 
 vi.mock('../../injection.js', () => ({
   refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
@@ -1043,5 +1055,37 @@ describe('crash-safe sessions (T14996)', () => {
     expect(
       await env.accessor.unclaimTask('T001', { sessionId: null, force: true, expect: read }),
     ).toBe(true);
+  });
+
+  it('recovery on resume asks each distinct git or gh query once (T15078)', async () => {
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args],
+        {
+          cwd: env.tempDir,
+          encoding: 'utf8',
+        },
+      ).trim();
+    git('init', '-q', '-b', 'task/T001');
+    git('commit', '--no-gpg-sign', '--allow-empty', '-q', '-m', 'base');
+    git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+    await crash(env, now - 10 * MINUTE);
+    spawned.length = 0;
+    await computeResumeBoard(env.tempDir, {
+      prs: false,
+      reconcile: true,
+      reconcileOptions: {
+        now,
+        isHarnessLive: DEAD,
+        keys: harnessKeys('codex', 'CODEX_THREAD_ID', 'other', 900002, '/w/T9'),
+        callerSessionId: 'ses_20261216100000_observ',
+      },
+    });
+    // Without the board's query scope the recovery pass reads the worktree list twice.
+    expect(spawned.filter((c) => c.startsWith('git worktree list --porcelain'))).toHaveLength(1);
+    const counts = new Map<string, number>();
+    for (const call of spawned) counts.set(call, (counts.get(call) ?? 0) + 1);
+    expect([...counts].filter(([, n]) => n > 1).map(([call]) => call)).toEqual([]);
   });
 });

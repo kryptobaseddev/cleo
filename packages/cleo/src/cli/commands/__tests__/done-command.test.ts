@@ -308,3 +308,29 @@ describe('cleo done', () => {
     expect(process.exitCode).toBe(2);
   });
 });
+
+describe('cleo done --plan shares one query scope (T15078)', () => {
+  it('two task plans in one call ask a cached query once', async () => {
+    const { cachedQuery } = await import('@cleocode/paths');
+    let asked = 0;
+    planTaskDone.mockImplementation(async () => {
+      cachedQuery('t15078-probe', () => ++asked);
+      return { success: true, data: { ready: false } };
+    });
+    await runDone({ taskId: 'T1', _: ['T2'], plan: true });
+    expect(planTaskDone).toHaveBeenCalledTimes(2);
+    expect(asked).toBe(1);
+  });
+
+  it('a single task plan runs inside a scope', async () => {
+    const { cachedQuery } = await import('@cleocode/paths');
+    let asked = 0;
+    planTaskDone.mockImplementation(async () => {
+      cachedQuery('t15078-probe', () => ++asked);
+      cachedQuery('t15078-probe', () => ++asked);
+      return { success: true, data: { ready: false } };
+    });
+    await runDone({ taskId: 'T1', plan: true });
+    expect(asked).toBe(1);
+  });
+});

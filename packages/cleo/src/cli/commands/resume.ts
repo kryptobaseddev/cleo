@@ -113,11 +113,16 @@ export const resumeCommand = defineCommand({
       return fitResumeBoard(full);
     };
     let served = limit;
-    let result = await read(served);
-    while (!result.withinBudget && served !== 1) {
-      served = Math.max(1, Math.floor((served ?? 50) / 2));
-      result = await read(served);
-    }
+    // T15078: a smaller-page re-read reuses the first read's git/gh answers.
+    const { withQueryCache } = await import('@cleocode/paths');
+    const result = await withQueryCache(async () => {
+      let fitted = await read(served);
+      while (!fitted.withinBudget && served !== 1) {
+        served = Math.max(1, Math.floor((served ?? 50) / 2));
+        fitted = await read(served);
+      }
+      return fitted;
+    });
     if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {
         name: 'E_MVI_BUDGET_EXCEEDED',

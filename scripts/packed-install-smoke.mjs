@@ -874,6 +874,35 @@ export function installedDependencyVersion(packageRoot, dependency, stopAt) {
 }
 
 /**
+ * Every installed copy of `dependency` under `root`: each
+ * `node_modules/<dependency>/package.json`, at any nesting depth (T15078).
+ * Symlinked directories are not followed, so a copy is counted once.
+ * @param {string} root - The install root.
+ * @param {string} dependency - Dependency name, scoped or not.
+ * @returns {string[]} The directories holding a copy, sorted.
+ */
+export function installedCopies(root, dependency) {
+  const found = [];
+  const walk = (dir) => {
+    const modules = join(dir, 'node_modules');
+    if (!existsSync(modules)) return;
+    if (existsSync(join(modules, dependency, 'package.json')))
+      found.push(join(modules, dependency));
+    for (const entry of readdirSync(modules, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === '.bin') continue;
+      const scoped = entry.name.startsWith('@')
+        ? readdirSync(join(modules, entry.name), { withFileTypes: true })
+            .filter((e) => e.isDirectory())
+            .map((e) => join(modules, entry.name, e.name))
+        : [join(modules, entry.name)];
+      for (const pkg of scoped) walk(pkg);
+    }
+  };
+  walk(root);
+  return found.sort();
+}
+
+/**
  * Compare a packed package's resolved runtime dependencies with the lockfile
  * (T14062). Only the packed manifest's third-party `dependencies` are read.
  * @param {string} pkgName - The workspace package.
@@ -1761,6 +1790,14 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    // T15078: core's per-command query cache lives in @cleocode/paths. A second
+    // copy would hold a second scope its callers never enter (cache off, never
+    // stale), so the install must resolve exactly one.
+    const pathsCopies = installedCopies(app, '@cleocode/paths');
+    if (pathsCopies.length !== 1)
+      throw new Error(
+        `Expected one installed @cleocode/paths, found ${pathsCopies.length}: ${pathsCopies.join(', ')}`,
+      );
     if (installOnly) {
       // T14629: the native optional dependencies may be skipped on this platform;
       // record which ones the install kept so a skip is visible, never silent.

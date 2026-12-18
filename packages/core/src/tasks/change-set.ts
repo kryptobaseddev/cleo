@@ -40,8 +40,9 @@ import type {
   TaskChangeSet,
 } from '@cleocode/contracts';
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
-import { boundedExecOptions, cachedQuery, clearQueryCache } from '@cleocode/paths';
-import { resolveOriginDefault } from '../git/base-ref.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { originDefaultMergeBase, resolveOriginDefault } from '../git/base-ref.js';
+import { gitOutput } from '../git/work-tree.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
 import {
@@ -185,23 +186,9 @@ export interface DeriveChangeSetInput {
   commit?: string;
 }
 
-/** Run git read-only in `cwd`; `null` on any failure. */
+/** Run git in `cwd`; `null` on any failure. Reads share a query scope (T15078). */
 function git(cwd: string, args: readonly string[], timeoutMs?: number): string | null {
-  try {
-    return execFileSync(
-      'git',
-      args,
-      boundedExecOptions({
-        ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 64 * 1024 * 1024,
-      }),
-    ).trimEnd();
-  } catch {
-    return null;
-  }
+  return gitOutput(cwd, args, timeoutMs)?.trimEnd() ?? null;
 }
 
 /** The files a merged change is compared on (a merge commit, its files and root). */
@@ -913,10 +900,7 @@ const FETCH_ORIGIN_TIMEOUT_MS = 30_000;
 
 /** The default {@link ChangeSetDeps.fetchOrigin}: `git fetch --quiet origin`, no prompts, at most 30 s. */
 function fetchOriginDefault(root: string): boolean {
-  const ok = git(root, ['fetch', '--quiet', 'origin'], FETCH_ORIGIN_TIMEOUT_MS) !== null;
-  // T15078: remote refs may have moved; no cached answer outlives the fetch.
-  clearQueryCache();
-  return ok;
+  return git(root, ['fetch', '--quiet', 'origin'], FETCH_ORIGIN_TIMEOUT_MS) !== null;
 }
 
 /** Fetch state shared by every PR of one derivation, so origin is fetched at most once per run (T14850). */
@@ -1591,13 +1575,10 @@ export function dirtyTreeBlocker(root: string, landed = false): DonePlanBlocker 
 
 function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   const root = cs.executionRoot;
-  // T15078: derivation and the own-work search both ask; once per query scope.
-  const ask = (args: string[]): string | null =>
-    cachedQuery(`git-change-set\0${args.join('\0')}\0${root}`, () => git(root, args));
-  const current = ask(['rev-parse', '--abbrev-ref', 'HEAD']);
+  const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
   let headRef: string | null = null;
   if (current && current !== 'HEAD' && citesTask(current, taskId)) headRef = 'HEAD';
-  else if (ask(['rev-parse', '--verify', '--quiet', `refs/heads/task/${taskId}`]) !== null)
+  else if (git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/task/${taskId}`]) !== null)
     headRef = `task/${taskId}`;
   if (headRef === null) return false;
 
@@ -1607,7 +1588,9 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
     return false;
   }
   const commitSha = git(root, ['rev-parse', headRef]);
-  const mergeBase = git(root, ['merge-base', baseRef, headRef]);
+  // T15078: for HEAD this is the question base-ref answers for every caller.
+  const mergeBase =
+    headRef === 'HEAD' ? originDefaultMergeBase(root) : git(root, ['merge-base', baseRef, headRef]);
   if (!commitSha || !mergeBase || commitSha === mergeBase) return false;
 
   const diff = parseNameStatus(

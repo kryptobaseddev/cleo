@@ -729,7 +729,11 @@ export function boundedGitExec<T extends BoundableExecOptions>(
   args: readonly string[],
   options: T,
 ): [string, string[], T] {
-  if (isGitWriteInvocation(args)) return gracefulKillExec('git', args, options);
+  if (isGitWriteInvocation(args)) {
+    // T15078: a write (commit, fetch, worktree add, ...) may change any cached answer.
+    clearQueryCache();
+    return gracefulKillExec('git', args, options);
+  }
   return [
     'git',
     [...args],
@@ -815,7 +819,14 @@ let queryScope: AsyncLocalStorage<Map<string, unknown>> | undefined;
  * outside one nothing is cached, so a long-lived process or a command that
  * changes the repository always sees fresh answers. Use it only around work
  * that does not change what the cached queries answer, or that calls
- * {@link clearQueryCache} after it does.
+ * {@link clearQueryCache} after it does. A git write run through
+ * {@link boundedGitExec} (so {@link execGitSync}) clears the scope itself.
+ *
+ * The scope lives in this module, so it reaches only callers that load the
+ * same `@cleocode/paths` instance. An install with a second copy (a version
+ * mismatch npm could not dedupe) leaves the cache disabled for the other
+ * copy's callers: they compute every time, as before, and are never answered
+ * from a stale entry. The packed-install smoke asserts a single copy.
  *
  * @param fn - The read-only work.
  * @returns What `fn` returns.
@@ -831,8 +842,11 @@ export function withQueryCache<T>(fn: () => T): T {
 
 /**
  * The cached answer to `key` in the active {@link withQueryCache} scope,
- * computing it on first ask. A throw is never cached. Outside a scope it just
- * computes.
+ * computing it on first ask. A failure is never cached: a throw propagates and
+ * a `null` or `undefined` answer is returned uncached, so the next ask runs the
+ * query again (a timed-out git is retried, as outside a scope). An async answer
+ * is shared while it runs and dropped when it rejects or resolves to `null`.
+ * Outside a scope it just computes.
  *
  * @param key - The query, including everything its answer depends on (argv, cwd).
  * @param compute - Runs the query.
@@ -847,7 +861,16 @@ export function cachedQuery<T>(key: string, compute: () => T): T {
   if (!cache) return compute();
   if (cache.has(key)) return cache.get(key) as T;
   const value = compute();
+  if (value === null || value === undefined) return value;
   cache.set(key, value);
+  if (value instanceof Promise) {
+    const drop = (): void => {
+      if (cache.get(key) === value) cache.delete(key);
+    };
+    value.then((settled: unknown) => {
+      if (settled === null || settled === undefined) drop();
+    }, drop);
+  }
   return value;
 }
 

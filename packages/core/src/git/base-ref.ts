@@ -13,8 +13,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { boundedExecOptions, cachedQuery } from '@cleocode/paths';
-import { discoveryEnv } from './work-tree.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import { cachedGitAnswer, discoveryEnv } from './work-tree.js';
 
 /**
  * Run `git` in `root`; trimmed stdout, or `null` on any failure. An ambient
@@ -23,12 +23,8 @@ import { discoveryEnv } from './work-tree.js';
  * is asked once (T15078).
  */
 function git(root: string, args: readonly string[]): string | null {
-  return cachedQuery(`git-base\0${args.join('\0')}\0${root}`, () => gitUncached(root, args));
-}
-
-function gitUncached(root: string, args: readonly string[]): string | null {
-  try {
-    return execFileSync(
+  const out = cachedGitAnswer(`git-base\0${args.join('\0')}\0${root}`, () =>
+    execFileSync(
       'git',
       args,
       boundedExecOptions({
@@ -37,10 +33,9 @@ function gitUncached(root: string, args: readonly string[]): string | null {
         env: discoveryEnv(),
         stdio: ['ignore', 'pipe', 'ignore'],
       }),
-    ).trim();
-  } catch {
-    return null;
-  }
+    ),
+  );
+  return out === null ? null : out.trim();
 }
 
 /**

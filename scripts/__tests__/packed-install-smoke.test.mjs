@@ -20,6 +20,7 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  installedCopies,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
@@ -187,5 +188,21 @@ export async function selectHarnessSpawnProvider(capabilities) {
     await expect(verifyPackedSpawnAdapter(root, root, { ...process.env })).rejects.toThrow(
       'Packed command failed',
     );
+  });
+});
+
+describe('single @cleocode/paths copy (T15078)', () => {
+  it('counts every installed copy, nested or hoisted', () => {
+    expect(installedCopies(root, '@cleocode/paths')).toEqual([]);
+    installPackage(root, '@cleocode/paths', '1.0.0');
+    const core = installPackage(root, '@cleocode/core', '1.0.0');
+    expect(installedCopies(root, '@cleocode/paths')).toEqual([
+      join(root, 'node_modules', '@cleocode', 'paths'),
+    ]);
+    installPackage(core, '@cleocode/paths', '0.9.0');
+    expect(installedCopies(root, '@cleocode/paths')).toEqual([
+      join(root, 'node_modules', '@cleocode', 'core', 'node_modules', '@cleocode', 'paths'),
+      join(root, 'node_modules', '@cleocode', 'paths'),
+    ]);
   });
 });

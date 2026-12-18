@@ -25,6 +25,7 @@ import type {
   ExecuteShellResult,
   RunGitInput,
 } from '@cleocode/contracts/tools/atomic';
+import { clearQueryCache, isGitWriteInvocation } from '@cleocode/paths';
 import { scrubSubprocessEnv } from './env-scrub.js';
 
 /**
@@ -110,8 +111,10 @@ export function runGit(
   input: RunGitInput,
   executor: ShellExecutor = defaultShellExecutor,
 ): Promise<ExecuteShellResult> {
-  return executeShell(
+  const run = executeShell(
     { command: 'git', args: input.args, cwd: input.cwd, timeoutMs: input.timeoutMs },
     executor,
   );
+  // T15078: a write may change any answer a query scope holds; reads after it ask again.
+  return isGitWriteInvocation(input.args) ? run.finally(clearQueryCache) : run;
 }
