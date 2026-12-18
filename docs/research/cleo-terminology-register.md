@@ -10,58 +10,64 @@ Which names do CLEO, Cleo Nexus and AgentMBX use for local Nexus (project regist
 
 ## Method
 
-- Counts are case-insensitive regex matches (`rg -o -i -c`). They exclude `__tests__/`, `*.test.ts`, `node_modules/` and `dist/`. Each cell is `occurrences/files`, and `0` means none.
-- Surfaces: **cli** `packages/cleo/src` · **core** `packages/core/src` · **contracts** `packages/contracts/src` · **pkgs** `packages/{brain,nexus,studio,cleo-os,runtime,caamp,agents,adapters,playbooks}/src` · **skills** `packages/skills/skills` · **inject** `packages/core/templates/CLEO-INJECTION.md` · **docs** `docs/{concept,guide,migration,note,plan,reference,research,spec}` · **adr** `docs/adr` · **nexusRepo** cleo-nexus `apps/ packages/ docs/ README.md` (API, web, client) · **mbxRepo** agentmbx `src/ docs/ skill/ README.md`.
+- Counts are case-insensitive, **word-bounded** matches: `rg -o -i -w -c -e <regex>`, with the regex shown in the first column of the table. The total is the sum of per-file counts. `-w` treats `_` as a word character, so for example `vault` does not match `nexus_vault` or `nexusVault`, and `reason` does not match `reasoning`. Counts exclude `__tests__/`, `*.test.ts`, `*.spec.ts`, `node_modules/`, `dist/` and this doc. Each cell is `occurrences/files`, and `0` means none.
+- **Both external repositories are counted**, in the last two columns: **nexusRepo** is `~/projects/cleo-nexus` at c4313b2 (working tree with 1 uncommitted path) and **mbxRepo** is `~/projects/agentmbx` at fc87a16 (working tree with 15 uncommitted paths). Their counts reflect those working trees, not a published release.
+- Surfaces: **cli** `packages/cleo/src` · **core** `packages/core/src` · **contracts** `packages/contracts/src` · **pkgs** `packages/{brain,nexus,studio,cleo-os,runtime,caamp,adapters,playbooks}/src` · **skills** `packages/skills/skills` · **inject** `packages/core/templates/CLEO-INJECTION.md` · **docs** `docs/{concept,guide,migration,note,plan,reference,research,spec}` · **adr** `docs/adr` · **nexusRepo** cleo-nexus `apps/ packages/ docs/ README.md` (API, web, client) · **mbxRepo** agentmbx `src/ docs/ skill/ README.md`.
 - Generic words such as `memory`, `sync` and `brain` also count unrelated uses, for example heap memory. Read those rows as an upper bound. Table-name rows such as `brain_patterns` are exact.
 - Code owners were read from module headers, CLI `meta` descriptions, ADR-009, -021, -037, -069, -072, -100, and cleo-nexus `docs/ARCHITECTURE-core-vs-nexus.md` and agentmbx `docs/IDENTITY.md`.
 
 ## Name counts by surface
 
-| term | cli | core | contracts | pkgs | skills | inject | docs | adr | nexusRepo | mbxRepo |
+| term (regex) | cli | core | contracts | pkgs | skills | inject | docs | adr | nexusRepo | mbxRepo |
 |---|---|---|---|---|---|---|---|---|---|---|
-| nexus | 1069/56f | 2651/305f | 764/52f | 530/98f | 77/16f | 4/1f | 368/29f | 462/39f | 814/133f | 167/19f |
-| project registry | 14/4f | 405/47f | 4/3f | 19/9f | 0 | 0 | 27/9f | 20/7f | 8/4f | 1/1f |
-| symbol graph | 3/3f | 0 | 0 | 1/1f | 2/2f | 1/1f | 1/1f | 0 | 0 | 3/3f |
-| code graph | 11/5f | 34/17f | 11/7f | 9/8f | 5/3f | 0 | 12/5f | 1/1f | 15/9f | 0 |
-| code intelligence | 15/5f | 32/14f | 13/6f | 32/20f | 2/2f | 0 | 15/4f | 3/2f | 0 | 0 |
-| gitnexus | 5/2f | 31/7f | 1/1f | 48/25f | 10/4f | 0 | 4/1f | 10/2f | 0 | 0 |
-| federation | 83/5f | 282/13f | 32/3f | 54/4f | 1/1f | 0 | 67/3f | 28/5f | 0 | 1/1f |
-| cross-project | 45/10f | 152/55f | 41/8f | 15/12f | 5/5f | 0 | 70/11f | 75/23f | 9/3f | 6/4f |
-| cleo-nexus | 2/2f | 67/28f | 21/6f | 5/3f | 0 | 0 | 19/7f | 13/2f | 228/80f | 10/3f |
-| cleocode.dev | 8/4f | 28/12f | 7/3f | 8/4f | 0 | 0 | 1/1f | 11/2f | 82/22f | 14/5f |
-| nexus cloud | 34/3f | 221/17f | 92/5f | 0 | 0 | 0 | 0 | 1/1f | 9/5f | 3/3f |
-| cleo cloud | 82/10f | 174/36f | 43/4f | 1/1f | 2/2f | 0 | 6/3f | 0 | 78/20f | 2/1f |
-| vault | 52/12f | 799/71f | 57/16f | 33/3f | 1/1f | 0 | 2/2f | 12/2f | 80/15f | 1/1f |
-| sync stream | 6/2f | 35/6f | 10/4f | 0 | 0 | 0 | 0 | 0 | 1/1f | 0 |
-| change journal | 5/3f | 60/22f | 8/6f | 0 | 0 | 0 | 7/4f | 0 | 4/3f | 0 |
-| device key | 0 | 32/10f | 6/3f | 0 | 0 | 0 | 5/1f | 0 | 578/41f | 0 |
-| cloud sync | 14/3f | 146/22f | 38/5f | 1/1f | 1/1f | 0 | 0 | 24/1f | 6/2f | 2/2f |
-| brain | 454/56f | 2543/357f | 467/56f | 593/112f | 57/26f | 2/1f | 614/25f | 494/40f | 101/12f | 0 |
-| brain.db | 78/27f | 505/150f | 57/18f | 44/24f | 5/4f | 0 | 61/12f | 114/25f | 12/5f | 0 |
-| patterns | 3/1f | 207/56f | 5/3f | 16/7f | 0 | 0 | 29/6f | 5/3f | 90/17f | 0 |
-| learnings | 3/1f | 185/53f | 4/2f | 15/7f | 0 | 0 | 23/6f | 5/3f | 86/14f | 0 |
-| observations | 18/2f | 412/89f | 15/7f | 31/9f | 0 | 0 | 27/7f | 12/6f | 109/15f | 0 |
-| decisions | 3/1f | 288/67f | 14/5f | 23/9f | 0 | 0 | 32/7f | 14/6f | 91/14f | 0 |
-| page graph | 20/4f | 477/46f | 15/8f | 71/7f | 0 | 0 | 80/7f | 12/4f | 35/14f | 4/3f |
-| memory (word) | 807/64f | 2387/426f | 566/70f | 382/132f | 117/39f | 5/1f | 642/37f | 502/45f | 90/29f | 57/31f |
-| cleo memory | 125/7f | 102/52f | 14/7f | 10/8f | 48/16f | 2/1f | 76/11f | 23/8f | 1/1f | 1/1f |
-| sentient | 310/22f | 1144/111f | 99/21f | 75/7f | 0 | 0 | 55/9f | 49/13f | 46/37f | 0 |
-| dream | 40/11f | 454/41f | 18/4f | 0 | 0 | 0 | 42/2f | 11/3f | 0 | 0 |
-| deriver | 0 | 219/22f | 5/2f | 0 | 0 | 0 | 10/2f | 2/2f | 34/13f | 0 |
-| conduit | 64/11f | 2282/142f | 189/29f | 194/40f | 11/5f | 0 | 254/21f | 347/25f | 296/15f | 53/12f |
-| signaldock | 75/15f | 517/75f | 98/17f | 66/20f | 4/2f | 0 | 44/13f | 265/19f | 31/7f | 126/19f |
-| docs store | 14/7f | 82/44f | 14/12f | 0 | 22/7f | 0 | 9/4f | 1/1f | 0 | 0 |
-| blob manifest | 0 | 17/9f | 1/1f | 0 | 0 | 0 | 1/1f | 1/1f | 2/2f | 0 |
-| attachments | 288/16f | 2052/129f | 391/32f | 2/2f | 19/6f | 0 | 46/9f | 48/8f | 139/53f | 14/7f |
-| llmtxt | 33/6f | 474/54f | 72/13f | 8/4f | 105/12f | 0 | 6/2f | 93/6f | 52/11f | 1/1f |
-| mbx | 32/7f | 74/12f | 13/4f | 41/5f | 31/7f | 0 | 5/3f | 9/1f | 182/32f | 699/92f |
-| agentmbx | 209/15f | 805/28f | 36/9f | 112/14f | 46/8f | 0 | 36/12f | 93/3f | 127/26f | 1934/144f |
-| honcho | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| curator | 57/4f | 108/7f | 0 | 25/1f | 0 | 0 | 2/1f | 1/1f | 0 | 1/1f |
-| self-improve | 70/8f | 308/30f | 17/3f | 0 | 0 | 0 | 2/2f | 0 | 20/14f | 0 |
-| intelligence | 87/10f | 82/31f | 68/13f | 51/28f | 3/3f | 0 | 58/8f | 38/7f | 0 | 0 |
-| reason | 5/1f | 0 | 0 | 0 | 0 | 0 | 17/2f | 2/1f | 0 | 0 |
-| knowledge | 31/8f | 155/50f | 27/14f | 41/18f | 24/10f | 3/1f | 28/7f | 33/14f | 12/10f | 1/1f |
+| nexus (`nexus`) | 1069/56 | 2651/305 | 764/52 | 530/98 | 77/16 | 4/1 | 368/29 | 462/39 | 814/133 | 167/19 |
+| project registry (`project[ _-]?registry`) | 8/3 | 281/33 | 4/3 | 13/9 | 0 | 0 | 14/8 | 20/7 | 4/3 | 0 |
+| symbol graph (`symbol[ _-]?graph`) | 3/3 | 0 | 0 | 1/1 | 2/2 | 1/1 | 1/1 | 0 | 0 | 3/3 |
+| code graph (`code[ _-]?graph`) | 11/5 | 34/17 | 11/7 | 9/8 | 5/3 | 0 | 12/5 | 1/1 | 15/9 | 0 |
+| code intelligence (`code[ _-]?intelligence`) | 15/5 | 32/14 | 13/6 | 32/20 | 2/2 | 0 | 15/4 | 3/2 | 0 | 0 |
+| gitnexus (`gitnexus`) | 3/2 | 22/4 | 1/1 | 48/25 | 2/2 | 0 | 4/1 | 10/2 | 0 | 0 |
+| federation (`federation`) | 50/4 | 95/10 | 10/2 | 31/4 | 1/1 | 0 | 42/2 | 18/4 | 0 | 1/1 |
+| cross-project (`cross[ _-]?project`) | 30/10 | 110/50 | 35/8 | 8/7 | 4/4 | 0 | 58/10 | 67/22 | 6/2 | 6/4 |
+| Living Brain (`living[ _-]?brain`) | 16/3 | 28/10 | 26/7 | 14/11 | 0 | 0 | 19/3 | 0 | 0 | 0 |
+| cleo-nexus (`cleo-nexus`) | 2/2 | 67/28 | 21/6 | 5/3 | 0 | 0 | 19/7 | 13/2 | 224/80 | 10/3 |
+| cleocode.dev (`cleocode\.dev`) | 8/4 | 28/12 | 7/3 | 8/4 | 0 | 0 | 1/1 | 11/2 | 82/22 | 14/5 |
+| nexus cloud (`nexus[ _-]?cloud`) | 18/3 | 30/17 | 5/4 | 0 | 0 | 0 | 0 | 1/1 | 5/3 | 3/3 |
+| cleo cloud (`cleo[ _-]cloud`) | 78/10 | 174/36 | 43/4 | 1/1 | 2/2 | 0 | 6/3 | 0 | 78/20 | 2/1 |
+| vault (`vault`) | 40/12 | 436/70 | 56/16 | 21/3 | 1/1 | 0 | 2/2 | 12/2 | 49/15 | 1/1 |
+| cleo service (`cleo service`) | 15/3 | 3/3 | 5/4 | 7/2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sync stream (`sync[ _-]?streams?`) | 0 | 5/4 | 0 | 0 | 0 | 0 | 0 | 0 | 1/1 | 0 |
+| change journal (`change[ _-]?journal`) | 5/3 | 58/20 | 8/6 | 0 | 0 | 0 | 7/4 | 0 | 4/3 | 0 |
+| device key (`device[ _-]?keys?`) | 0 | 20/10 | 3/3 | 0 | 0 | 0 | 4/1 | 0 | 433/41 | 0 |
+| machine-key (`machine[ _-]?key`) | 9/4 | 154/24 | 7/3 | 0 | 0 | 0 | 9/2 | 35/4 | 26/8 | 1/1 |
+| cloud sync (`cloud[ _-]?sync`) | 5/2 | 76/19 | 10/4 | 1/1 | 1/1 | 0 | 0 | 24/1 | 5/2 | 1/1 |
+| brain (`brain`) | 454/56 | 2543/357 | 467/56 | 593/112 | 57/26 | 2/1 | 614/25 | 494/40 | 101/12 | 0 |
+| brain.db (`brain\.db`) | 78/27 | 505/150 | 57/18 | 44/24 | 5/4 | 0 | 61/12 | 114/25 | 12/5 | 0 |
+| brain_patterns (`brain_patterns`) | 3/1 | 163/56 | 5/3 | 16/7 | 0 | 0 | 28/6 | 5/3 | 26/17 | 0 |
+| brain_learnings (`brain_learnings`) | 3/1 | 145/53 | 4/2 | 15/7 | 0 | 0 | 22/6 | 5/3 | 22/14 | 0 |
+| brain_observations (`brain_observations`) | 14/2 | 309/87 | 15/7 | 31/9 | 0 | 0 | 24/7 | 12/6 | 30/15 | 0 |
+| brain_decisions (`brain_decisions`) | 3/1 | 224/67 | 14/5 | 23/9 | 0 | 0 | 31/7 | 14/6 | 27/14 | 0 |
+| page graph (`(brain_)?page[ _-]?(graph\|nodes?\|edges?)`) | 15/4 | 261/41 | 12/7 | 60/7 | 0 | 0 | 79/7 | 12/4 | 35/14 | 0 |
+| memory (`memory`) | 807/64 | 2387/426 | 566/70 | 382/132 | 117/39 | 5/1 | 642/37 | 502/45 | 90/29 | 58/32 |
+| cleo memory (`cleo memory`) | 125/7 | 102/52 | 14/7 | 10/8 | 48/16 | 2/1 | 76/11 | 23/8 | 1/1 | 1/1 |
+| attention (`attention`) | 66/11 | 113/28 | 41/9 | 0 | 7/7 | 0 | 9/6 | 2/2 | 16/5 | 16/6 |
+| sticky (`sticky`) | 120/9 | 352/40 | 90/7 | 8/5 | 29/9 | 0 | 143/10 | 11/5 | 1/1 | 0 |
+| sentient (`sentient`) | 190/22 | 586/110 | 93/21 | 33/6 | 0 | 0 | 45/9 | 48/13 | 46/37 | 0 |
+| dream (`dream`) | 37/11 | 266/39 | 18/4 | 0 | 0 | 0 | 41/2 | 11/3 | 0 | 0 |
+| deriver (`deriver`) | 0 | 85/16 | 5/2 | 0 | 0 | 0 | 6/1 | 2/2 | 3/1 | 0 |
+| PSYCHE (`psyche`) | 1/1 | 115/36 | 29/9 | 10/4 | 0 | 0 | 0 | 2/2 | 0 | 0 |
+| conduit (`conduit`) | 40/11 | 785/128 | 109/29 | 140/37 | 9/5 | 0 | 191/21 | 330/24 | 12/3 | 53/12 |
+| signaldock (`signaldock`) | 60/15 | 394/72 | 92/16 | 53/20 | 4/2 | 0 | 41/13 | 251/19 | 30/7 | 126/19 |
+| docs store (`docs?[ _-]?store`) | 14/7 | 65/38 | 12/11 | 0 | 3/2 | 0 | 9/4 | 1/1 | 0 | 0 |
+| blob manifest (`blob[ _-]?manifest`) | 0 | 15/8 | 1/1 | 0 | 0 | 0 | 1/1 | 0 | 2/2 | 0 |
+| attachment (`attachments?`) | 145/15 | 1176/126 | 260/31 | 1/1 | 16/6 | 0 | 27/8 | 36/8 | 117/53 | 14/7 |
+| llmtxt (`llmtxt`) | 22/6 | 393/53 | 63/12 | 8/4 | 47/11 | 0 | 6/2 | 86/6 | 48/11 | 1/1 |
+| mbx (`mbx`) | 32/7 | 74/12 | 13/4 | 41/5 | 31/7 | 0 | 5/3 | 9/1 | 182/32 | 699/92 |
+| agentmbx (`agentmbx`) | 138/15 | 415/28 | 31/8 | 76/14 | 46/8 | 0 | 36/12 | 93/3 | 108/26 | 1870/144 |
+| curator (`curator`) | 42/4 | 47/7 | 0 | 9/1 | 0 | 0 | 2/1 | 1/1 | 0 | 1/1 |
+| selfimprove (`self[ _-]?improve`) | 31/6 | 95/23 | 9/3 | 0 | 0 | 0 | 2/2 | 0 | 2/1 | 0 |
+| intelligence (`intelligence`) | 87/10 | 82/31 | 68/13 | 51/28 | 3/3 | 0 | 58/8 | 38/7 | 0 | 0 |
+| reason (`reason`) | 534/80 | 4304/525 | 450/91 | 390/75 | 89/43 | 0 | 118/31 | 65/25 | 371/64 | 727/72 |
+| knowledge (`knowledge`) | 31/8 | 155/50 | 27/14 | 41/18 | 24/10 | 3/1 | 28/7 | 33/14 | 12/10 | 1/1 |
 
 Dispatch domains, by count of operations declared in contracts: `nexus` 63, `memory` 47, `docs` 29, `sentient` 11, `intelligence` 5, `attention` 3, `selfimprove` 2. There is no `brain`, `cloud`, `conduit` or `sync` domain.
 
@@ -91,12 +97,12 @@ Each concept lists its names, the code that owns it, what that code does, and it
 - **Names:** "Cleo Nexus", "cleo-nexus", "cleocode.dev", "api.cleocode.dev", "Nexus cloud", "Cleo Cloud", `cleo cloud`, `cleo login nexus`, `cleo agents` ("the Cleo Nexus hub agent directory").
 - **Code owner:** the cleo-nexus repo (`apps/api` on Railway, `apps/web` at cleocode.dev, `packages/client`). Client side in `packages/core/src/cloud/nexus-*.ts` (35 files); contracts `nexus-cloud.ts`, `nexus-account.ts`, `nexus-first-run.ts`, `cloud/`. CLI: `cleo cloud status|whoami|devices|fleet|projects|sync|push|pull|restore|verify|vault|lease|activity|conflicts|listen|rotate`.
 - **What it does:** accounts, devices, the project-by-device registry, E2E-encrypted backups and journal transport, leases, and the lead directory (ADR-100 §1).
-- **Conflicts:** the product is "Cleo Nexus" but its CLI verb is `cloud`, while `cleo nexus` is the local registry and graph (C1, C2). "Cleo Cloud" appears 82 times in the CLI and 174 times in core as a second product name. `cleo login` serves both the Nexus account and LLM providers.
+- **Conflicts:** the product is "Cleo Nexus" but its CLI verb is `cloud`, while `cleo nexus` is the local registry and graph (C1, C2). "Cleo Cloud" appears 78 times in the CLI and 174 times in core as a second product name. `cleo login` serves both the Nexus account and LLM providers.
 
 ### C5. Vault
-- **Names:** "vault", "cloud vault", `nexus-vault`, `cleo-vault`, "service vault", "universal service vault", `VaultError`.
-- **Code owner:** (a) the **cloud vault**: `core/src/cloud/nexus-vault-keys.ts`, contracts `nexus-vault.ts`, `cleo cloud vault`; E2E-encrypted snapshots in R2 (cleo-nexus README, Stage B). (b) The **service vault**: `core/src/store/service-*.ts`, `openServiceVaultAtPath`, contracts `vault/` (epic T11765, saga SG-VAULT-CORE T10409); a local encrypted credential store with policy-before-decrypt egress.
-- **Conflicts:** one word names two unrelated stores, an encrypted backup store and a local credential store.
+- **Names:** "vault", "cloud vault", `nexus-vault`, `cleo-vault`, "service vault", "universal service vault", `VaultError`, `cleo service`.
+- **Code owner:** (a) the **cloud vault**: `core/src/cloud/nexus-vault-keys.ts`, contracts `nexus-vault.ts`, `cleo cloud vault`. It holds E2E-encrypted snapshots in R2 (cleo-nexus README, Stage B). (b) The **service vault**: `core/src/store/service-connections-accessor.ts`, `service-oauth.ts`, `service-injection.ts`, `service-host-matcher.ts`, `openServiceVaultAtPath`, contracts `vault/` and `SERVICE_PROVIDERS` (epic T11765, saga SG-VAULT-CORE T10409). It is a local encrypted store of third-party service credentials (github, google, notion …) with policy-before-decrypt egress. Its CLI is `cleo service connect|list|revoke|status` (`packages/cleo/src/cli/commands/service.ts`, help text "Connect, list, revoke, and inspect service-vault credentials"); each verb delegates to a core `service.*` op.
+- **Conflicts:** one word names two unrelated stores: an encrypted backup store reached through `cleo cloud vault`, and a local credential store reached through `cleo service`. Neither CLI name says which vault it is.
 
 ### C6. Sync and replication
 - **Names:** "sync", "change journal", "replication journal", "sync stream", "cloud sync", "auto-sync", `refs/cleo/ledger`, `cleo remote`.
@@ -112,7 +118,7 @@ Each concept lists its names, the code that owns it, what that code does, and it
 - **Conflicts:** `sync` names five different operations. `cleo sync` mixes external-provider import with journal flags. `cleo remote` describes a pre-journal sync model.
 
 ### C7. Device keys
-- **Names:** "device key" (cleo-nexus: 578 matches in 41 files; core: 32), "device", "device assertion", `machine-key` (local-only).
+- **Names:** "device key" (cleo-nexus: 433 matches in 41 files; core: 20), "device", "device assertion", `machine-key` (local-only).
 - **Code owner:** `core/src/cloud/{keys,nexus-device,nexus-enrol,nexus-rotate}.ts`, and cleo-nexus `/connect` with device records.
 - **Conflicts:** minor. The cloud device key differs from the local `machine-key`, which never leaves the machine (ARCHITECTURE §3). The register keeps both names.
 
@@ -173,9 +179,9 @@ Costs are sized small, medium or large, from the counts in §2 and the command s
 | C1 | Project registry | **project registry**, CLI `cleo project` | Move `nexus init/register/unregister/list/status/permission/sync` and `nexus projects *` under `cleo project` (`list`, `register`, `remove`, `scan`, `clean`, `refresh`). Drop the duplicate verbs. | medium (about 12 verbs, skills ct-cleo and ct-orchestrator, CLEO-INJECTION triggers that name `cleo nexus projects clean`) | `cleo nexus <verb>` aliases with deprecation; keep `nexus.*` op ids |
 | C2 | Code symbol graph | **code graph**, CLI `cleo code` | Merge `cleo graph`, `cleo map` and the about 30 code verbs of `cleo nexus` into `cleo code`. Rename `cleo nexus graph` (task deps) to `cleo project deps`. | large (`nexus.ts` is about 3,400 lines; gate 39 startup budgets; the nexus skill and injection section) | aliases `cleo graph` and `cleo nexus <code-verb>` for two releases; a doc note in the `nexus` briefing section |
 | C3 | Cross-project layer | **cross-project** (verbs under `cleo project`); keep "Living Brain" only as an internal module name, or rename it to `cross-substrate context` | `federation` stays separate until C4 sharing ships, then is deprecated if Nexus sharing replaces it (owner Q4) | small | alias |
-| C4 | Cloud service | **Cleo Nexus** (product), CLI `cleo nexus` once C1 and C2 have moved, **or** keep `cleo cloud` (owner Q1) | Drop "Cleo Cloud" from strings (82 in CLI, 174 in core). Make `cleo login nexus` canonical. | medium | `cleo cloud` kept as an alias if the verb moves |
-| C5 | Vault | **vault** = the Nexus cloud vault (E2E snapshots); the local credential store becomes **credential store** (`cleo credentials`) | Rename the service-vault user strings and CLI verbs; keep `openServiceVaultAtPath` exported as a deprecated alias | small to medium (core 799 matches, but about 70 user-facing) | deprecated SDK export aliases for one major |
-| C6 | Sync | **sync** = the replication journal only (`cleo sync status/enable/disable`, `cleo nexus push/pull`). External providers become `cleo import --provider` or `cleo links`. `nexus sync` becomes `cleo project refresh`. `docs sync --from` becomes `cleo docs ingest`. `cleo remote` is deprecated (owner Q3). | medium | aliases; `cleo remote` warns, then is retired |
+| C4 | Cloud service | **Cleo Nexus** (product), CLI `cleo nexus` once C1 and C2 have moved, **or** keep `cleo cloud` (owner Q1) | Drop "Cleo Cloud" from strings (78 in CLI, 174 in core). Make `cleo login nexus` canonical. | medium | `cleo cloud` kept as an alias if the verb moves |
+| C5 | Vault | **vault** = the Nexus cloud vault only (E2E snapshots, `cleo cloud vault`); the local store becomes **service credentials**, keeping the existing `cleo service` CLI | Keep `cleo service connect/list/revoke/status` unchanged. Replace "service-vault" with "service credentials" in its help text and in user-facing strings. Keep `openServiceVaultAtPath` exported as a deprecated alias of a renamed export. | small (the CLI verbs stay; core has 436 word-bounded `vault` matches, but only `service.ts` help and about 15 `cleo service` mentions are user-facing) | no CLI alias needed; deprecated SDK export alias for one major |
+| C6 | Sync | **sync** = the replication journal only (`cleo sync status/enable/disable`, `cleo nexus push/pull`) | External providers move to `cleo import --provider` or `cleo links`. `nexus sync` becomes `cleo project refresh`. `docs sync --from` becomes `cleo docs ingest`. `cleo remote` is deprecated (owner Q3). | medium | aliases; `cleo remote` warns, then is retired |
 | C7 | Device keys | **device key** (cloud), **machine key** (local) | none, document only | small | none |
 | C8 | Long-term knowledge | **memory** for every user-facing surface; **BRAIN** only as the architecture name in ADRs (owner Q2) | Fold `cleo brain *` into `cleo memory` (`memory maintain`, `memory compact`, `memory purge`, `memory export` …), remove duplicate `backfill` and `stats`. Name the record kinds "memory decision" versus **owner decision** (D####), and "page graph" as **memory graph**. Fix ADR-069's `brain.db` row. | medium (cli 454, skills 57, docs 614, but most are ADR history and stay) | `cleo brain` alias for two releases; `@cleocode/brain` keeps its package name |
 | C9 | Working memory | **notes**: `cleo note` (task notes) and `cleo attention` (scoped jots); sticky is folded into attention | Merge `cleo sticky` into `cleo attention`; rename `refresh-memory` to `cleo memory bridge` | small to medium (data migration for sticky rows) | aliases; sticky rows migrated, not dropped |
@@ -189,7 +195,7 @@ These go to the lead as options. Recommended option first.
 
 **Q1. What does "Nexus" mean?**
 - **A (recommended): Nexus = the cloud product only.** Move the local registry to `cleo project` and the code graph to `cleo code`; then `cleo nexus` becomes the cloud verb and `cleo cloud` an alias. Matches cleocode.dev branding and the web app's "Cleo Nexus". Cost: large (about 70 nexus verbs move), done in two releases behind aliases.
-- **B: Nexus = local registry plus code graph; the cloud is "Cleo Cloud".** Rename the product in cleo-nexus web and docs (228 `cleo-nexus` and 82 `cleocode.dev` matches there). Smaller CLI change, but it contradicts the shipped web brand and ADR-095 and ADR-100.
+- **B: Nexus = local registry plus code graph; the cloud is "Cleo Cloud".** Rename the product in cleo-nexus web and docs (224 `cleo-nexus` and 82 `cleocode.dev` matches there). Smaller CLI change, but it contradicts the shipped web brand and ADR-095 and ADR-100.
 - **C: Leave it.** Zero cost. Agents and users keep confusing `cleo nexus` (local) with Cleo Nexus (cloud).
 
 **Q2. BRAIN or memory as the user-facing name?**
