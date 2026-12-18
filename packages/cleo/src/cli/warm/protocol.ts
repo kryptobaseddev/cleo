@@ -58,6 +58,18 @@ export function isWarmDaemonProcess(): boolean {
 export const WARM_SOCKET_NAME = 'warm.sock';
 /** File name of the 0600 per-user token inside the run directory. */
 export const WARM_TOKEN_NAME = 'warm.token';
+/** File name of the single-flight start lock (`{pid, nonce}`) inside the run directory (T15091). */
+export const WARM_LOCK_NAME = 'warm.lock';
+/** File name of the daemon's state (pid, version, served count, RSS) inside the run directory (T15091). */
+export const WARM_STATE_NAME = 'warm.json';
+/** File name of the daemon's log inside the run directory (T15091). */
+export const WARM_LOG_NAME = 'warm.log';
+/** A start lock older than this, or whose pid is gone, is stale (T15091). */
+export const WARM_LOCK_STALE_MS = 30_000;
+/** V8 heap cap the daemon is started with, MB (T15091). */
+export const WARM_DAEMON_HEAP_MB = 1536;
+/** Environment variable carrying the start lock's nonce to the daemon, which releases the lock with it (T15091). */
+export const WARM_START_NONCE_ENV = 'CLEO_WARM_START_NONCE';
 /** Run directory (mode 0700) under the CLEO home. */
 export const WARM_RUN_DIR = 'run';
 

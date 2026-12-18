@@ -18,6 +18,7 @@
  *   cleo daemon status                — show PID, running state, last GC run, disk %
  *   cleo daemon install               — register user-level system service
  *   cleo daemon uninstall             — disable and remove service unit/plist
+ *   cleo daemon warm start|stop|status — the warm CLI daemon (T15091)
  *
  * Running `cleo daemon` without a subcommand is equivalent to `cleo daemon status`.
  *
@@ -348,6 +349,99 @@ const statusCommand = defineCommand({
 });
 
 /**
+ * cleo daemon warm start — start the warm CLI daemon detached (T15091). Refused
+ * while one runs or another start holds the start lock.
+ */
+const warmStartCommand = defineCommand({
+  meta: { name: 'start', description: 'Start the warm CLI daemon (one per user)' },
+  args: { json: { type: 'boolean', description: 'Output result as JSON' } },
+  async run() {
+    const { spawnWarmDaemon, warmRunPaths } = await import('../warm/lifecycle.js');
+    try {
+      const result = await spawnWarmDaemon();
+      if (!result.started) {
+        const what = result.reason === 'running' ? 'already runs' : 'is already starting';
+        cliError(
+          `The warm daemon ${what}${result.pid ? ` (PID ${result.pid})` : ''}`,
+          'E_ALREADY_EXISTS',
+          { name: 'E_WARM_DAEMON_RUNNING', fix: 'cleo daemon warm status' },
+          { operation: 'daemon.warm.start' },
+        );
+        process.exit(1);
+      }
+      const log = warmRunPaths().log;
+      cliOutput(
+        { started: true, pid: result.pid, log },
+        {
+          command: 'daemon',
+          operation: 'daemon.warm.start',
+          message: `Warm daemon started (PID ${result.pid}) — Logs: ${log}`,
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      cliError(message, 'E_INTERNAL', { name: 'E_INTERNAL' }, { operation: 'daemon.warm.start' });
+      process.exit(1);
+    }
+  },
+});
+
+/** cleo daemon warm stop — stop the warm CLI daemon (SIGTERM, then SIGKILL) (T15091). */
+const warmStopCommand = defineCommand({
+  meta: { name: 'stop', description: 'Stop the warm CLI daemon' },
+  args: { json: { type: 'boolean', description: 'Output result as JSON' } },
+  async run() {
+    const { stopWarmDaemon } = await import('../warm/lifecycle.js');
+    const result = await stopWarmDaemon();
+    cliOutput(result, {
+      command: 'daemon',
+      operation: 'daemon.warm.stop',
+      message: result.stopped
+        ? `Warm daemon stopped (PID ${result.pid}, ${result.reason})`
+        : 'Warm daemon not running',
+    });
+  },
+});
+
+/** Print the warm daemon's status: running or starting, PID, version, served count and RSS (T15091). */
+async function showWarmStatus(): Promise<void> {
+  const { warmDaemonStatus } = await import('../warm/lifecycle.js');
+  const status = await warmDaemonStatus();
+  cliOutput(status, {
+    command: 'daemon',
+    operation: 'daemon.warm.status',
+    message: status.running
+      ? `Warm daemon: running (PID ${status.pid}, v${status.version}, served ${status.served}, RSS ${status.rssMb} MB)`
+      : `Warm daemon: ${status.starting ? 'starting' : 'stopped'}`,
+  });
+}
+
+/** cleo daemon warm status — pid, version, served count and RSS of the warm daemon (T15091). */
+const warmStatusCommand = defineCommand({
+  meta: {
+    name: 'status',
+    description:
+      'Show whether the warm CLI daemon runs, with its PID, version, served count and RSS',
+  },
+  args: { json: { type: 'boolean', description: 'Output result as JSON' } },
+  run: showWarmStatus,
+});
+
+/**
+ * cleo daemon warm — the warm CLI daemon that answers hot reads (T15091,
+ * spec `cli-warm-daemon`). Without a subcommand it shows the status.
+ */
+const warmCommand = defineCommand({
+  meta: { name: 'warm', description: 'Manage the warm CLI daemon (start, stop, status)' },
+  args: { json: { type: 'boolean', description: 'Output result as JSON' } },
+  subCommands: { start: warmStartCommand, stop: warmStopCommand, status: warmStatusCommand },
+  async run({ cmd, rawArgs }) {
+    if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
+    await showWarmStatus();
+  },
+});
+
+/**
  * cleo daemon install — register the CLEO daemon as a user-level system service.
  *
  * Writes a systemd user unit (Linux) or launchd plist (macOS) and activates it.
@@ -619,6 +713,7 @@ export const daemonCommand = defineCommand({
     serve: serveCommand,
     install: installCommand,
     uninstall: uninstallCommand,
+    warm: warmCommand,
   },
   async run({ args, cmd, rawArgs }) {
     // Parent run() fires after subcommand per citty@0.2.x — skip default

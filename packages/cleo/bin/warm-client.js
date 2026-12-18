@@ -14,15 +14,21 @@
  * timeout. Only read commands are sent, so a request the client abandoned and
  * the daemon still runs is harmless.
  *
+ * When it finds no daemon (no token, or nothing listening) it starts one
+ * detached for later calls ({@link autostartWarmDaemon}, T15091) and still
+ * returns null, so no call waits for a cold start.
+ *
  * No dependencies beyond Node and `@cleocode/paths`, so it adds almost
  * nothing to the Node floor.
  *
  * @task T15090
+ * @task T15091
  */
 
 import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
 export const WARM_PROTOCOL_VERSION = 2;
@@ -35,6 +41,10 @@ export const WARM_COMMANDS = Object.freeze(['show', 'current']);
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
 const DEFAULT_FIRST_FRAME_MS = 3000;
+/** Must equal WARM_LOCK_STALE_MS in src/cli/warm/protocol.ts. */
+export const WARM_LOCK_STALE_MS = 30_000;
+/** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/protocol.ts. */
+export const WARM_DAEMON_HEAP_MB = 1536;
 
 /**
  * Socket and token paths under a CLEO home; must match the daemon's
@@ -46,6 +56,106 @@ const DEFAULT_FIRST_FRAME_MS = 3000;
 export function warmPaths(cleoHome) {
   const dir = join(cleoHome, 'run');
   return { socket: join(dir, 'warm.sock'), token: join(dir, 'warm.token') };
+}
+
+/**
+ * Whether a process exists (EPERM counts: it exists).
+ *
+ * @param {number} pid
+ */
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'EPERM';
+  }
+}
+
+/**
+ * Take the single-flight start lock (O_EXCL), replacing a stale one (older
+ * than WARM_LOCK_STALE_MS, or its pid gone) once. Same rules as
+ * acquireStartLock in src/cli/warm/lifecycle.ts.
+ *
+ * @param {typeof import('node:fs')} fs
+ * @param {string} lock
+ * @param {string} nonce
+ * @returns {boolean}
+ */
+function acquireStartLock(fs, lock, nonce) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce }), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST' || attempt > 0) return false;
+      let stale;
+      try {
+        stale = Date.now() - fs.statSync(lock).mtimeMs > WARM_LOCK_STALE_MS;
+        if (!stale) {
+          const held = JSON.parse(fs.readFileSync(lock, 'utf8'));
+          stale = typeof held.pid === 'number' && !pidAlive(held.pid);
+        }
+      } catch {
+        // Unreadable and young: a start is still writing it.
+        stale = false;
+      }
+      if (!stale) return false;
+      fs.rmSync(lock, { force: true });
+    }
+  }
+  return false;
+}
+
+/**
+ * Start a warm daemon detached for later calls (T15091). At most one start per
+ * user runs at a time (the start lock); the daemon releases the lock once it
+ * listens, with the nonce passed in CLEO_WARM_START_NONCE. Never throws and
+ * never waits for the daemon. `CLEO_WARM_AUTOSTART=0` turns it off.
+ *
+ * @param {string} cleoHome
+ * @param {{ env?: NodeJS.ProcessEnv, entry?: string }} [opts] - Test seams.
+ * @returns {Promise<boolean>} Whether this call started one.
+ */
+export async function autostartWarmDaemon(cleoHome, opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.CLEO_WARM_AUTOSTART === '0') return false;
+  try {
+    const [{ spawn }, { randomBytes }, fs] = await Promise.all([
+      import('node:child_process'),
+      import('node:crypto'),
+      import('node:fs'),
+    ]);
+    // Must match WARM_RUN_DIR, WARM_LOCK_NAME and WARM_LOG_NAME in src/cli/warm/protocol.ts.
+    const dir = join(cleoHome, 'run');
+    const lock = join(dir, 'warm.lock');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const nonce = randomBytes(16).toString('hex');
+    if (!acquireStartLock(fs, lock, nonce)) return false;
+    const log = fs.openSync(join(dir, 'warm.log'), 'a', 0o600);
+    const child = spawn(
+      process.execPath,
+      [
+        `--max-old-space-size=${WARM_DAEMON_HEAP_MB}`,
+        '--disable-warning=ExperimentalWarning',
+        opts.entry ?? fileURLToPath(new URL('./warm-daemon.js', import.meta.url)),
+      ],
+      {
+        detached: true,
+        stdio: ['ignore', log, log],
+        cwd: dir,
+        env: { ...env, CLEO_WARM_START_NONCE: nonce },
+      },
+    );
+    child.on('error', () => {});
+    fs.closeSync(log);
+    child.unref();
+    fs.writeFileSync(lock, JSON.stringify({ pid: child.pid ?? 0, nonce }), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -75,20 +185,28 @@ export function callerEnv(env) {
  * @param {{ cleoHome?: string, version?: string, cwd?: string, env?: NodeJS.ProcessEnv,
  *   stdout?: { write(b: Uint8Array): unknown, isTTY?: boolean, columns?: number },
  *   stderr?: { write(b: Uint8Array): unknown, isTTY?: boolean },
- *   firstFrameMs?: number }} [opts] - Test seams; defaults are this process's.
+ *   firstFrameMs?: number, daemonEntry?: string }} [opts] - Test seams; defaults are this process's.
  * @returns {Promise<number | null>} The exit code, or null: run the direct path.
  */
 export async function tryWarmCli(args, opts = {}) {
   if (!WARM_COMMANDS.includes(args[0] ?? '') || args.includes('--help') || args.includes('-h'))
     return null;
+  let cleoHome;
   let paths;
   let token;
   let version;
   try {
-    const cleoHome = opts.cleoHome ?? (await import('@cleocode/paths')).getCleoHome();
+    cleoHome = opts.cleoHome ?? (await import('@cleocode/paths')).getCleoHome();
     paths = warmPaths(cleoHome);
     if (Buffer.byteLength(paths.socket) > MAX_SOCKET_PATH) return null;
-    token = readFileSync(paths.token, 'utf8');
+    try {
+      token = readFileSync(paths.token, 'utf8');
+    } catch {
+      // No token: no daemon runs. Start one for later calls; this one runs
+      // on the direct path.
+      await autostartWarmDaemon(cleoHome, { env: opts.env, entry: opts.daemonEntry });
+      return null;
+    }
     version =
       opts.version ??
       JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -127,9 +245,22 @@ export async function tryWarmCli(args, opts = {}) {
       socket.destroy();
       resolve(value);
     };
-    const lost = () => {
+    const lost = (/** @type {NodeJS.ErrnoException | undefined} */ err) => {
       if (settled) return;
-      if (!started) return settle(null);
+      if (!started) {
+        // Nothing listens on the socket (the daemon crashed or was killed):
+        // start a fresh one for later calls (T15091).
+        if (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT') {
+          settled = true;
+          clearTimeout(timer);
+          socket.destroy();
+          void autostartWarmDaemon(cleoHome, { env: opts.env, entry: opts.daemonEntry }).then(() =>
+            resolve(null),
+          );
+          return;
+        }
+        return settle(null);
+      }
       stderr.write(Buffer.from('[cleo] warm daemon connection lost before the command finished\n'));
       settle(1);
     };
@@ -152,11 +283,11 @@ export async function tryWarmCli(args, opts = {}) {
           const code = Number(payload.toString('utf8'));
           return settle(Number.isInteger(code) ? code : 1);
         } else {
-          return lost();
+          return lost(undefined);
         }
       }
     });
     socket.once('error', lost);
-    socket.once('close', lost);
+    socket.once('close', () => lost(undefined));
   });
 }
