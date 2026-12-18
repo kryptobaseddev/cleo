@@ -59,8 +59,6 @@ describe('T11030 — project move integration (cross-drive)', () => {
 
   beforeAll(async () => {
     // AC1: Create scratch project at /tmp/cleo-test-move-A
-    // Allow production DB access for integration test
-    process.env.CLEO_TEST_ALLOW_PROJECT_DB = 'true';
     // Production shape: no pin, so the moved project's own store is the one used (T14159).
     savedCleoDir = process.env['CLEO_DIR'];
     delete process.env['CLEO_DIR'];
@@ -77,7 +75,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
       const { projectRegistry, projectIdAliases } = await import(
         '../../../../../core/src/store/schema/nexus-schema.js'
       );
-      const db = await getNexusDb();
+      const db = await getNexusDb(sourceDir);
       const now = new Date().toISOString();
       await db
         .insert(projectRegistry)
@@ -150,7 +148,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
     const { projectRegistry } = await import(
       '../../../../../core/src/store/schema/nexus-schema.js'
     );
-    const db = await getNexusDb();
+    const db = await getNexusDb(sourceDir);
     const rows = await db
       .select()
       .from(projectRegistry)
@@ -237,7 +235,7 @@ describe('T11030 — project move integration (cross-drive)', () => {
       const { projectRegistry } = await import(
         '../../../../../core/src/store/schema/nexus-schema.js'
       );
-      const db = await getNexusDb();
+      const db = await getNexusDb(destDir);
       const rows = await db
         .select()
         .from(projectRegistry)

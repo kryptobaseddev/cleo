@@ -116,7 +116,11 @@ import {
   verifyOwnedTriggers,
 } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
-import { explainSchemaWriteDenial, installSchemaWriteGuard } from './worktree-build-guard.js';
+import {
+  explainSchemaWriteDenial,
+  installSchemaWriteGuard,
+  storeOutsideTestIsolation,
+} from './worktree-build-guard.js';
 import {
   assertStorePathIsNotWorktreeResident,
   invocationDirectory,
@@ -240,10 +244,11 @@ export interface OpenDualScopeAtPathOptions {
    * trigger is installed, verified or dropped, and the store is never bound
    * or rebound, so nothing it writes is sealed as a new replica's.
    *
-   * Defaults to `off` for a dedicated handle and for any path that is not a
+   * Defaults to `off` for a dedicated handle, for any path that is not a
    * canonical store (`<root>/.cleo/cleo.db`, or `<cleoHome>/cleo.db` for the
-   * global scope), and to `live` otherwise. A cached handle keeps the mode of
-   * the open that created it.
+   * global scope), and for a store outside the test sandbox this process's
+   * CLEO home sits in (T15087), and to `live` otherwise. A cached handle keeps
+   * the mode of the open that created it.
    */
   readonly syncMode?: StoreSyncMode;
 }
@@ -311,6 +316,14 @@ function isCanonicalStorePath(scope: DualScope, normalizedPath: string): boolean
 /**
  * The sync mode of a physical open (T13336): the caller's, else `off` for a
  * dedicated handle or a non-canonical path, else `live`.
+ *
+ * A test process opens any store outside its isolated roots `off`
+ * ({@link storeOutsideTestIsolation}, T15087). Its CLEO home holds its own
+ * device id, so a live open would read the real store as another device's and
+ * rebind it, and the next real open would rebind it back: two new replica ids
+ * per test run, and `cleo sync enable push` refused until `cleo project link`.
+ * The replica module refuses an explicit bind or rebind there with the same
+ * check.
  */
 export function resolveStoreSyncMode(
   scope: DualScope,
@@ -319,7 +332,9 @@ export function resolveStoreSyncMode(
 ): StoreSyncMode {
   if (options?.syncMode) return options.syncMode;
   if (options?.dedicated === true) return 'off';
-  return isCanonicalStorePath(scope, resolve(dbPath)) ? 'live' : 'off';
+  const store = resolve(dbPath);
+  if (!isCanonicalStorePath(scope, store)) return 'off';
+  return storeOutsideTestIsolation(store) ? 'off' : 'live';
 }
 
 // The refusal error lives with the abort records (exodus/abort-events.ts), a
