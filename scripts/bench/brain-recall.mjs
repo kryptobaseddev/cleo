@@ -59,7 +59,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -200,6 +200,7 @@ export function buildPrompt(questions) {
     'You are starting a fresh session in a project that keeps its durable memory in CLEO BRAIN.',
     'BRAIN is reachable only through the `cleo` CLI in this directory (for example `cleo memory find "<words>"`, `cleo memory fetch <id>`, `cleo memory decision-find "<words>"`; `cleo memory --help` lists more).',
     'Answer each question below using only what CLEO memory returns. Do not change any files or memory.',
+    'Run one cleo command per shell call: compound commands (loops, pipes, &&) may be refused.',
     'If memory does not hold the answer, answer exactly UNKNOWN. When a fact was superseded, give the current value.',
     'Reply with only a JSON object {"answers": {"<id>": "<short value>", ...}} covering every id.',
     '',
@@ -296,6 +297,8 @@ export function writeCleoShim(sandbox, cli) {
       // Drop any CLEO binding the agent harness inherited from the real machine.
       'for v in $(env | sed -n "s/^\\(CLEO_[A-Z_]*\\)=.*/\\1/p"); do unset "$v"; done',
       'unset NODE_OPTIONS',
+      // One line per call: the isolation check counts calls that reached the copy.
+      'printf "%s\\n" "cleo $1 $2" >> ' + q(join(sandbox.root, 'shim-calls.log')),
       ...keys.map((k) => 'export ' + k + '=' + q(env[k])),
       'exec ' + q(process.execPath) + ' ' + q(join(cli, 'bin/cleo.js')) + ' "$@"',
       '',
@@ -549,13 +552,59 @@ function answerSchema(questions) {
   };
 }
 
-/** The agent environment: the real one minus CLEO bindings, the shim first on PATH. */
-function agentEnv(bin) {
+/**
+ * The agent environment: the real one minus CLEO bindings, the shim first on
+ * PATH. Codex runs its commands in a login shell, whose profile (path_helper,
+ * brew shellenv) would put the installed cleo ahead of the shim, so Codex
+ * gets the sandbox HOME, whose profiles put the shim first again, plus the
+ * sandbox CLEO_HOME; its own sign-in stays reachable through CODEX_HOME.
+ * Claude keeps the real HOME (its sign-in and config live there).
+ * @param {{ root: string, home: string }} sandbox
+ * @param {string} bin
+ * @param {'claude' | 'codex'} provider
+ */
+function agentEnv(sandbox, bin, provider) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k.startsWith('CLEO_')) delete env[k];
   delete env.NODE_OPTIONS;
   env.PATH = bin + ':' + (env.PATH ?? '');
+  if (provider === 'codex') {
+    const sb = sandboxEnv(sandbox);
+    env.CODEX_HOME = process.env.CODEX_HOME ?? join(homedir(), '.codex');
+    for (const k of ['HOME', 'USERPROFILE', 'CLEO_HOME', 'TMPDIR', 'GIT_CEILING_DIRECTORIES'])
+      env[k] = sb[k];
+    for (const f of ['.zprofile', '.zshrc', '.bash_profile', '.bashrc', '.profile'])
+      writeFileSync(join(sandbox.home, f), 'export PATH=' + JSON.stringify(bin) + ':"$PATH"\n');
+  }
   return env;
+}
+
+/**
+ * Did the agent's cleo calls reach the copy? Counts shim calls made during
+ * the run and looks for paths of the real CLEO home in what the agent saw.
+ * @param {{ root: string }} sandbox
+ * @param {number} before - shim calls logged before the run
+ * @param {{ cmd: string, result?: string }[]} trace
+ */
+function isolationCheck(sandbox, before, trace) {
+  const shimCalls = shimCallCount(sandbox) - before;
+  const cleoCommands = trace.filter((t) => /\bcleo\b/.test(t.cmd)).length;
+  const realHome = homedir();
+  const leaked = trace.filter((t) =>
+    (t.result ?? '').includes(realHome + '/Library/Application Support/cleo'),
+  ).length;
+  return {
+    shimCalls,
+    cleoCommands,
+    leaked,
+    ok: leaked === 0 && (cleoCommands === 0 || shimCalls > 0),
+  };
+}
+
+/** Lines in the shim call log. */
+function shimCallCount(sandbox) {
+  const f = join(sandbox.root, 'shim-calls.log');
+  return existsSync(f) ? readFileSync(f, 'utf8').split('\n').length - 1 : 0;
 }
 
 /**
@@ -589,7 +638,7 @@ function runClaude(sandbox, bin, questions, opts) {
   const t0 = performance.now();
   const r = spawnSync('claude', args, {
     cwd: sandbox.project,
-    env: agentEnv(bin),
+    env: agentEnv(sandbox, bin, 'claude'),
     encoding: 'utf8',
     timeout: 1_200_000,
     maxBuffer: 64 * 1024 * 1024,
@@ -675,7 +724,7 @@ function runCodex(sandbox, bin, questions, opts) {
   const t0 = performance.now();
   const r = spawnSync('codex', args, {
     cwd: sandbox.project,
-    env: agentEnv(bin),
+    env: agentEnv(sandbox, bin, 'codex'),
     encoding: 'utf8',
     timeout: 1_200_000,
     maxBuffer: 64 * 1024 * 1024,
@@ -742,15 +791,18 @@ function askAll(sandbox, bin, variant, opts) {
   for (const p of opts.providers)
     for (let n = 1; n <= opts.repeats; n++) {
       process.stderr.write('  ' + variant + ': asking ' + p + ' (run ' + n + ')\n');
+      const before = shimCallCount(sandbox);
       const run =
         p === 'claude'
           ? runClaude(sandbox, bin, questions, { model: opts.claudeModel })
           : runCodex(sandbox, bin, questions, { model: opts.codexModel });
       const score = scoreAnswers(questions, run.answers);
+      const isolation = isolationCheck(sandbox, before, run.trace);
       const totalTokens = Object.values(run.tokens).reduce((a, b) => a + b, 0);
       out.push({
         variant,
         run: n,
+        isolation,
         ...run,
         totalTokens,
         latencyPerQuestionMs: Math.round(run.latencyMs / questions.length),
