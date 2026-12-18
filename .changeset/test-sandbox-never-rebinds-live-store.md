@@ -13,7 +13,11 @@ main checkout's store (`saga-T9787-multi-agent-race`) opened that store live,
 the open pass saw another device and rebound it, and the next real command
 rebound it back. Every rebind was `foreign-device` on the same file.
 
-A process whose CLEO home is a test sandbox now opens any store outside that
-sandbox with sync off: it never binds, rebinds or touches capture triggers
-there. A store copied to another path still rebinds, and so does a store that
-came from another machine.
+A test process (one under vitest, one scoped by `CLEO_TEST_ALLOWED_DB_ROOTS`,
+or one whose CLEO home is a marked test sandbox) now opens any store outside
+its isolated roots with sync off. Every explicit bind and rebind (project
+link, device re-enrolment, vault restore, the rebind at a pull's head) refuses
+such a store through the same check. `CLEO_TEST_ALLOW_PROJECT_DB=true` no
+longer lets a test open a store outside its sandbox, and saga-T9787 seeds its
+own sandbox project. A store copied to another path still rebinds, and so does
+a store that came from another machine.

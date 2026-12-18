@@ -81,12 +81,9 @@ describe('openNativeDatabase vitest guard', () => {
     expect(() => openNativeDatabase(`${home}/.cleo/tasks.db`)).toThrow(/CLEO test isolation guard/);
   });
 
-  it('honours CLEO_TEST_ALLOW_PROJECT_DB=true as an emergency override', () => {
+  it('CLEO_TEST_ALLOW_PROJECT_DB=true no longer opens a store outside the sandbox (T15087)', () => {
     process.env.CLEO_TEST_ALLOW_PROJECT_DB = 'true';
-    const dbPath = join(tempRoot, 'override.db');
-    const db = openNativeDatabase(dbPath);
-    db.close();
-    expect(true).toBe(true);
+    expect(() => openNativeDatabase('/etc/cleo/tasks.db')).toThrow(/CLEO test isolation guard/);
   });
 
   it('honours CLEO_TEST_ALLOWED_DB_ROOTS for opt-in integration paths', () => {

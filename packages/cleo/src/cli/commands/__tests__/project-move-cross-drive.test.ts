@@ -59,8 +59,6 @@ describe('T11030 — project move integration (cross-drive)', () => {
 
   beforeAll(async () => {
     // AC1: Create scratch project at /tmp/cleo-test-move-A
-    // Allow production DB access for integration test
-    process.env.CLEO_TEST_ALLOW_PROJECT_DB = 'true';
     // Production shape: no pin, so the moved project's own store is the one used (T14159).
     savedCleoDir = process.env['CLEO_DIR'];
     delete process.env['CLEO_DIR'];

@@ -118,7 +118,7 @@ import { assertWriterVersion } from './sync/writer-version.js';
 import {
   explainSchemaWriteDenial,
   installSchemaWriteGuard,
-  testSandboxRoot,
+  storeOutsideTestIsolation,
 } from './worktree-build-guard.js';
 import {
   assertStorePathIsNotWorktreeResident,
@@ -316,12 +316,13 @@ function isCanonicalStorePath(scope: DualScope, normalizedPath: string): boolean
  * The sync mode of a physical open (T13336): the caller's, else `off` for a
  * dedicated handle or a non-canonical path, else `live`.
  *
- * A process whose CLEO home is a test sandbox (`vitest.setup.ts` marks it,
- * and every CLI child a test spawns inherits it) opens any store outside that
- * sandbox `off` (T15087). Its home holds its own device id, so a live open
- * would read the real store as another device's and rebind it, and the next
- * real open would rebind it back: two new replica ids per test run, and
- * `cleo sync enable push` refused until `cleo project link`.
+ * A test process opens any store outside its isolated roots `off`
+ * ({@link storeOutsideTestIsolation}, T15087). Its CLEO home holds its own
+ * device id, so a live open would read the real store as another device's and
+ * rebind it, and the next real open would rebind it back: two new replica ids
+ * per test run, and `cleo sync enable push` refused until `cleo project link`.
+ * The replica module refuses an explicit bind or rebind there with the same
+ * check.
  */
 export function resolveStoreSyncMode(
   scope: DualScope,
@@ -332,8 +333,7 @@ export function resolveStoreSyncMode(
   if (options?.dedicated === true) return 'off';
   const store = resolve(dbPath);
   if (!isCanonicalStorePath(scope, store)) return 'off';
-  const sandbox = testSandboxRoot(join(getCleoHome(), 'cleo.db'));
-  return sandbox !== null && testSandboxRoot(store) !== sandbox ? 'off' : 'live';
+  return storeOutsideTestIsolation(store) ? 'off' : 'live';
 }
 
 // The refusal error lives with the abort records (exodus/abort-events.ts), a

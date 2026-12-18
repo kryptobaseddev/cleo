@@ -13,21 +13,33 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runSyncRepair } from '../../doctor/sync-repair.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
+import { createBackup } from '../../system/backup.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
   resolveStoreSyncMode,
 } from '../dual-scope-db.js';
+import { repairStoresFromDoctor } from '../repair-store.js';
 import { captureBracketHooks, dropCaptureTriggers, setCaptureEnabled } from '../sync/capture.js';
-import { repairSuspectTables } from '../sync/repair.js';
-import { activeReplica, listReplicas } from '../sync/replica.js';
+import {
+  activeReplica,
+  ensureGlobalReplica,
+  ensureProjectReplica,
+  listReplicas,
+  rebindAfterVaultRestore,
+  rebindReplica,
+} from '../sync/replica.js';
 import { classifyStoreTriggers } from '../sync/trigger-classes.js';
-import { TEST_SANDBOX_MARKER } from '../worktree-build-guard.js';
+import { storeOutsideTestIsolation, TEST_SANDBOX_MARKER } from '../worktree-build-guard.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
 const REPO = resolve(import.meta.dirname, '../../../../..');
+
+/** The fork's own allowed roots (vitest.setup.ts), restored after a test isolates further. */
+const SANDBOX_ROOTS = process.env.CLEO_TEST_ALLOWED_DB_ROOTS ?? '';
 
 let dir: string;
 let home: string;
@@ -155,55 +167,128 @@ describe('a sync-off open never touches capture triggers or the replica', () => 
  * spawned `cleo` against the live main-checkout store (saga-T9787) rebound it
  * as a foreign device, and the next real open rebound it back.
  */
-describe('a test-sandbox CLEO home never binds a store outside its sandbox', () => {
-  /** A second, nested sandbox home: another device id, like a fork's. */
-  function sandboxHome(): string {
+describe('a test process never binds a store outside its isolated roots', () => {
+  /**
+   * Isolate this process to a nested sandbox, as a fork whose roots exclude
+   * `dbPath`: its own marked CLEO home (another device id) and allowed roots.
+   */
+  function isolateTo(): string {
     const other = join(dir, 'other-fork');
     mkdirSync(other, { recursive: true });
     writeFileSync(join(other, TEST_SANDBOX_MARKER), 'nested fork sandbox (T15087)\n');
+    vi.stubEnv('CLEO_HOME', other);
+    vi.stubEnv('CLEO_TEST_ALLOWED_DB_ROOTS', other);
+    vi.stubEnv('XDG_STATE_HOME', join(dir, 'other-state'));
+    _resetDeviceIdCacheForTests();
+    _resetDualScopeDbCache();
     return other;
   }
 
-  it('resolves off for a canonical store outside the home sandbox, live inside it', () => {
-    const other = sandboxHome();
-    vi.stubEnv('CLEO_HOME', other);
+  /** Back to the fixture's own home and roots. */
+  function restoreHome(): void {
+    vi.stubEnv('CLEO_HOME', home);
+    vi.stubEnv('CLEO_TEST_ALLOWED_DB_ROOTS', SANDBOX_ROOTS);
+    vi.stubEnv('XDG_STATE_HOME', join(dir, 'state'));
+    _resetDeviceIdCacheForTests();
+    _resetDualScopeDbCache();
+  }
+
+  it('resolves off for a canonical store outside the roots, live inside them', () => {
+    const other = isolateTo();
     expect(resolveStoreSyncMode('project', dbPath)).toBe('off');
     expect(resolveStoreSyncMode('global', join(other, 'cleo.db'))).toBe('live');
     expect(resolveStoreSyncMode('project', join(other, 'p', '.cleo', 'cleo.db'))).toBe('live');
     expect(resolveStoreSyncMode('project', dbPath, { syncMode: 'live' })).toBe('live');
   });
 
-  it('keeps the store bound to its replica across a sandboxed open and the next real open', async () => {
+  it('a store in a nested sub-sandbox of the home sandbox stays live', () => {
+    const nested = join(dir, 'nested');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, TEST_SANDBOX_MARKER), 'nested sub-sandbox (T15087)\n');
+    expect(resolveStoreSyncMode('project', join(nested, 'p', '.cleo', 'cleo.db'))).toBe('live');
+  });
+
+  it('decides from the runner, the scoped roots or a marked home, and never restricts production', () => {
+    const marked = join(dir, 'marked');
+    mkdirSync(marked, { recursive: true });
+    writeFileSync(join(marked, TEST_SANDBOX_MARKER), 'marked home (T15087)\n');
+    const none = '/nonexistent-cleo-home-t15087';
+    expect(storeOutsideTestIsolation('/p/.cleo/cleo.db', { env: {}, cleoHome: none })).toBe(false);
+    expect(
+      storeOutsideTestIsolation('/p/.cleo/cleo.db', { env: { VITEST: 'true' }, cleoHome: none }),
+    ).toBe(true);
+    expect(
+      storeOutsideTestIsolation('/p/.cleo/cleo.db', {
+        env: { CLEO_TEST_ALLOWED_DB_ROOTS: marked },
+        cleoHome: none,
+      }),
+    ).toBe(true);
+    expect(storeOutsideTestIsolation('/p/.cleo/cleo.db', { env: {}, cleoHome: marked })).toBe(true);
+    expect(
+      storeOutsideTestIsolation(join(marked, 'p', '.cleo', 'cleo.db'), {
+        env: {},
+        cleoHome: marked,
+      }),
+    ).toBe(false);
+  });
+
+  it('keeps the store bound to its replica across an isolated open and the next real open', async () => {
     const { replicaId } = await boundCaptureStore();
     const rows = listReplicas(await open(dbPath)).length;
-    _resetDualScopeDbCache();
-    vi.stubEnv('CLEO_HOME', sandboxHome());
-    vi.stubEnv('XDG_STATE_HOME', join(dir, 'other-state'));
-    _resetDeviceIdCacheForTests();
+    isolateTo();
     expect(activeReplica(await open(dbPath), 'project')?.replicaId).toBe(replicaId);
-    _resetDualScopeDbCache();
-    vi.stubEnv('CLEO_HOME', home);
-    vi.stubEnv('XDG_STATE_HOME', join(dir, 'state'));
-    _resetDeviceIdCacheForTests();
+    restoreHome();
     const db = await open(dbPath);
     expect(activeReplica(db, 'project')?.replicaId).toBe(replicaId);
     expect(listReplicas(db)).toHaveLength(rows);
   });
+
+  it('refuses every explicit bind and rebind there: project link, re-enrol, vault restore, pull', async () => {
+    const { replicaId } = await boundCaptureStore();
+    isolateTo();
+    const db = await open(dbPath);
+    expect(() => ensureProjectReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
+    expect(() => ensureGlobalReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
+    // rebindReplica runs rebindReplicaWith, the rebind the pull at head makes (rebind.ts).
+    expect(() =>
+      rebindReplica(db, { dbPath, scope: 'project', mode: 'live' }, 'device-reenrolled'),
+    ).toThrow(/T15087/);
+    await expect(rebindAfterVaultRestore(dbPath, 'project', null)).rejects.toThrow(/T15087/);
+    restoreHome();
+    const after = await open(dbPath);
+    expect(activeReplica(after, 'project')?.replicaId).toBe(replicaId);
+    expect(listReplicas(after).filter((r) => r.retiredAt !== null)).toEqual([]);
+  });
 });
 
-describe('backup, repair and reopen keep the original store on its replica (T15087)', () => {
-  it('a VACUUM INTO backup, a .backup() copy, a sync-journal repair and a reopen never rebind it', async () => {
+describe('backup add, doctor repairs and an upgrade keep the store on its replica (T15087)', () => {
+  it('cleo backup add, doctor sync-journal --repair, doctor repair-store and a pending migration never rebind it', async () => {
     const { db, replicaId } = await boundCaptureStore();
-    const backups = join(dir, 'project', '.cleo', 'backups', 'sqlite');
-    mkdirSync(backups, { recursive: true });
-    db.exec(`VACUUM INTO '${join(backups, 'cleo-vacuum.db')}'`);
-    const { backup } = await import('node:sqlite');
-    await backup(db, join(backups, 'cleo-online.db'));
-    repairSuspectTables(db, { scope: 'project' });
+    const projectRoot = join(dir, 'project');
+    // `cleo backup add` dispatches to createBackup (admin backup.mutate).
+    const backup = await createBackup(projectRoot);
+    expect(backup.backupId).toBeTruthy();
+    // `cleo doctor sync-journal --repair`.
+    await runSyncRepair(projectRoot, { repair: true });
+    // `cleo doctor repair-store`.
+    const receipts = await repairStoresFromDoctor({ projectRoot, cwd: projectRoot });
+    expect(receipts.every((r) => r.integrityOK)).toBe(true);
+    // An upgrade: one released migration is pending again, and the next open runs it.
+    const removed = db
+      .prepare("DELETE FROM __drizzle_migrations WHERE name LIKE '%t14268-retire-active'")
+      .run();
+    expect(removed.changes).toBe(1);
     _resetDualScopeDbCache();
-    const reopened = await open(dbPath);
-    expect(activeReplica(reopened, 'project')?.replicaId).toBe(replicaId);
-    expect(listReplicas(reopened).filter((r) => r.retiredAt !== null)).toEqual([]);
+    const upgraded = await open(dbPath);
+    expect(
+      upgraded
+        .prepare(
+          "SELECT count(*) AS n FROM __drizzle_migrations WHERE name LIKE '%t14268-retire-active'",
+        )
+        .get(),
+    ).toEqual({ n: 1 });
+    expect(activeReplica(upgraded, 'project')?.replicaId).toBe(replicaId);
+    expect(listReplicas(upgraded).filter((r) => r.retiredAt !== null)).toEqual([]);
   });
 });
 

@@ -48,10 +48,11 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { getCleoHome } from '@cleocode/paths';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { CleoError } from '../errors.js';
 import { isGitLinkedCheckout } from '../project-scope.js';
@@ -162,6 +163,50 @@ export function testSandboxRoot(path: string): string | null {
     if (parent === dir) return null;
     dir = parent;
   }
+}
+
+/** Inputs of {@link storeOutsideTestIsolation}; defaults describe this process. */
+export interface TestIsolationOptions {
+  /** Environment consulted for the harness (`VITEST`, `CLEO_TEST_ALLOWED_DB_ROOTS`). */
+  readonly env?: NodeJS.ProcessEnv;
+  /** This process's CLEO home. Defaults to `getCleoHome()`. */
+  readonly cleoHome?: string;
+}
+
+/**
+ * Whether this process is a test process and `dbPath` lies outside every
+ * root the test harness isolates (T15087). A test process is one under the
+ * runner (`VITEST=true`), one the harness scoped (`CLEO_TEST_ALLOWED_DB_ROOTS`),
+ * or one whose CLEO home sits in a test sandbox ({@link TEST_SANDBOX_MARKER}):
+ * CLI children a test spawns carry at least one of these, even when the test
+ * hands them a CLEO home of their own. The isolated roots are the listed
+ * `CLEO_TEST_ALLOWED_DB_ROOTS` and the sandbox holding the CLEO home; a nested
+ * sub-sandbox inside one of them is inside it.
+ *
+ * Such a store is the real project's or the real CLEO home's: a test process
+ * must never bind, rebind or capture there. Its CLEO home holds its own device
+ * id, so a live open read the live store as another device's and rebound it.
+ * Outside the harness this is always false.
+ *
+ * @param dbPath - The store file.
+ * @param options - Environment and CLEO home overrides (tests).
+ * @returns True when a test process must leave the store's sync state alone.
+ * @task T15087
+ */
+export function storeOutsideTestIsolation(
+  dbPath: string,
+  options: TestIsolationOptions = {},
+): boolean {
+  const env = options.env ?? process.env;
+  const listed = (env['CLEO_TEST_ALLOWED_DB_ROOTS'] ?? '')
+    .split(delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const homeSandbox = testSandboxRoot(join(options.cleoHome ?? getCleoHome(), 'cleo.db'));
+  if (env['VITEST'] !== 'true' && listed.length === 0 && homeSandbox === null) return false;
+  const roots = homeSandbox === null ? listed : [...listed, homeSandbox];
+  const store = join(realOrResolved(dirname(resolve(dbPath))), basename(dbPath));
+  return !roots.some((root) => isWithin(realOrResolved(root), store));
 }
 
 /**
