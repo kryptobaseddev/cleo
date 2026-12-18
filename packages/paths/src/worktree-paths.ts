@@ -450,3 +450,80 @@ export function worktreeOwnerFromPath(
   }
   return null;
 }
+
+/**
+ * Worktree files an Orca-launched worker's MCP profile is written to (T15081):
+ * Orca's worker-start carries no harness flags, so the profile lives in the
+ * project-scoped config the harness reads from its worktree. Claude Code reads
+ * `allowedMcpServers` from `.claude/settings.local.json` (kept out of git by
+ * a self-ignoring `.claude/.gitignore`); Codex reads
+ * `[mcp_servers.<name>] enabled = false` from `.codex/config.toml` (a
+ * `.codex/` CLEO creates also gets a self-ignoring `.gitignore`). Worktree
+ * disposal treats these files as regenerable only when they hold exactly the
+ * bytes CLEO writes.
+ *
+ * @task T15081
+ */
+export const WORKER_MCP_PROFILE_FILES = {
+  claude: '.claude/settings.local.json',
+  claudeIgnore: '.claude/.gitignore',
+  codex: '.codex/config.toml',
+  codexIgnore: '.codex/.gitignore',
+} as const;
+
+/** First line of a worktree `.codex/config.toml` CLEO wrote for a worker MCP profile (T15081). */
+export const WORKER_MCP_CODEX_MARKER = '# CLEO worker MCP profile (generated; T15081)';
+
+/** Contents of the `.gitignore` CLEO puts in a `.codex/` it created (T15081). */
+export const WORKER_MCP_CODEX_IGNORE = '*\n';
+
+/** Contents of the self-ignoring `.claude/.gitignore` that keeps CLEO's profile out of git (T15081). */
+export const WORKER_MCP_CLAUDE_IGNORE = '/.gitignore\n/settings.local.json\n';
+
+/**
+ * The exact bytes of the `.claude/settings.local.json` CLEO writes for a
+ * worker MCP profile (T15081): `allowedMcpServers` by server name only, so no
+ * server argv (and no secret in it) is copied into the worktree. Disposal
+ * recognises the profile by these bytes.
+ *
+ * @param names - Server names the worker loads.
+ * @returns The file contents.
+ * @task T15081
+ */
+export function workerMcpClaudeSettings(names: readonly string[]): string {
+  const allowedMcpServers = names.map((serverName) => ({ serverName }));
+  return `${JSON.stringify({ allowedMcpServers }, null, 2)}\n`;
+}
+
+/**
+ * Whether `text` is exactly a `.claude/settings.local.json` CLEO wrote with
+ * {@link workerMcpClaudeSettings} (T15081): any other key, entry shape or
+ * formatting means someone else wrote or edited it.
+ *
+ * @param text - The file contents.
+ * @returns True only for CLEO's own bytes.
+ * @task T15081
+ */
+export function isWorkerMcpClaudeSettings(text: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== 'object' || parsed === null || !('allowedMcpServers' in parsed)) {
+    return false;
+  }
+  const entries = parsed.allowedMcpServers;
+  if (!Array.isArray(entries)) return false;
+  const names: string[] = [];
+  for (const entry of entries) {
+    const name: unknown =
+      typeof entry === 'object' && entry !== null && 'serverName' in entry
+        ? entry.serverName
+        : undefined;
+    if (typeof name !== 'string') return false;
+    names.push(name);
+  }
+  return text === workerMcpClaudeSettings(names);
+}

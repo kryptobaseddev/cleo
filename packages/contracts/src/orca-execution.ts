@@ -5,6 +5,7 @@
  * @packageDocumentation
  */
 import { z } from 'zod';
+import type { WorkerMcpReport } from './operations/orchestrate.js';
 
 /** Current public Orca launch APIs cannot carry the native lead's enforced guards. */
 export const ORCA_LEAD_LAUNCH_REFUSAL = {
@@ -349,6 +350,16 @@ export interface OrcaRoutingAdapter extends OrcaExecutionAdapter {
   currentRun(projectRoot: string, context: OrcaContext): Promise<string | null>;
   /** Host a provider's prepared guarded argv; unavailable ports must refuse leads. */
   startLead?: OrcaLeadTerminalLauncher;
+  /**
+   * Write a worker's MCP profile into its worktree before worker-start (T15081):
+   * Orca's launch carries no harness flags. Reports what the worker loads;
+   * `applied: false` when the harness has no worktree-level server selection.
+   */
+  prepareWorkerMcp?(
+    harness: OrcaLaunch['harness'],
+    worktreePath: string,
+    servers: readonly string[],
+  ): Promise<WorkerMcpReport>;
 }
 
 /** Provider-prepared lead command; no shell text or account selection is accepted. */

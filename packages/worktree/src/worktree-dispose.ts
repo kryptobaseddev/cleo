@@ -54,7 +54,14 @@ import type {
   WorktreeArchiveReceipt,
   WorktreeProofReads,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  isWorkerMcpClaudeSettings,
+  WORKER_MCP_CLAUDE_IGNORE,
+  WORKER_MCP_CODEX_IGNORE,
+  WORKER_MCP_CODEX_MARKER,
+  WORKER_MCP_PROFILE_FILES,
+} from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
   removeDir as napiRemoveDir,
@@ -267,6 +274,37 @@ export function workerScratchReport(
   return ingested.includes(digest) ? 'ingested' : 'not-ingested';
 }
 
+/**
+ * Whether an untracked or ignored path is only a worker MCP profile CLEO wrote
+ * for an Orca worker (T15081), and so regenerable. Each file must hold exactly
+ * the bytes CLEO writes: `.claude/settings.local.json` as
+ * {@link isWorkerMcpClaudeSettings} reads it, the self-ignoring
+ * `.claude/.gitignore` and `.codex/.gitignore`, or a `.codex/config.toml` that
+ * starts with CLEO's marker. Anything else (another key, an edited file, a
+ * read error) stays strict. The main checkout is never consulted: it may hold
+ * its own settings that no worktree copies.
+ *
+ * @param checkout - Checkout root.
+ * @param rel - Path relative to the checkout root.
+ * @returns True when the path is only CLEO's worker MCP profile.
+ * @task T15081
+ */
+export function isWorkerMcpProfile(checkout: string, rel: string): boolean {
+  const exact: Readonly<Record<string, (text: string) => boolean>> = {
+    [WORKER_MCP_PROFILE_FILES.claude]: isWorkerMcpClaudeSettings,
+    [WORKER_MCP_PROFILE_FILES.claudeIgnore]: (text) => text === WORKER_MCP_CLAUDE_IGNORE,
+    [WORKER_MCP_PROFILE_FILES.codexIgnore]: (text) => text === WORKER_MCP_CODEX_IGNORE,
+    [WORKER_MCP_PROFILE_FILES.codex]: (text) => text.startsWith(`${WORKER_MCP_CODEX_MARKER}\n`),
+  };
+  const matches = Object.hasOwn(exact, rel) ? exact[rel] : undefined;
+  if (!matches) return false;
+  try {
+    return matches(readFileSync(join(checkout, rel), 'utf-8'));
+  } catch {
+    return false;
+  }
+}
+
 /** Characters a declared build-output glob may use: names, `-`, `_`, `.`, `/`, `*` and `?`. */
 const OUTPUT_PATH_CHARS = /^[A-Za-z0-9_\-.*?/]+$/;
 
@@ -460,6 +498,8 @@ export function unprovenContent(
     // CLEO's own pnpm provisioning (a real pnpm store directory, and the
     // `.npmrc` byte-for-byte as provisioning wrote it) is regenerated on demand (T14552).
     if (untrackedOrIgnored && provisioning(rel)) continue;
+    // CLEO's worker MCP profile for an Orca worker is rewritten on every launch (T15081).
+    if (untrackedOrIgnored && isWorkerMcpProfile(path, rel)) continue;
     // A tracked change is never redundant; an untracked or ignored path is
     // when the main checkout holds the identical tree (a copied receipt).
     if (code === '??') {
