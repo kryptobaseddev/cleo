@@ -201,6 +201,10 @@ export async function observeBrain(
     return result.result;
   }
 
+  // Capture method alone does not establish owner authority.
+  const resolvedSourceConfidence: BrainSourceConfidence =
+    sourceConfidenceParam ?? (sourceType === 'session-debrief' ? 'task-outcome' : 'agent');
+
   // T992: Route through verifyCandidate gate unless called internally from
   // storeVerifiedCandidate (which already ran the gate before calling here).
   // Uses verifyCandidate (not verifyAndStore) so dedup check runs without
@@ -208,13 +212,6 @@ export async function observeBrain(
   if (!_skipGate) {
     const { verifyCandidate } = await import('../extraction-gate.js');
     const title = titleParam ?? text.slice(0, 120);
-    const resolvedSourceConf: import('../../store/schema/memory-schema.js').BrainSourceConfidence =
-      sourceConfidenceParam ??
-      (sourceType === 'manual'
-        ? 'owner'
-        : sourceType === 'session-debrief'
-          ? 'task-outcome'
-          : 'agent');
     const gateResult = await verifyCandidate(projectRoot, {
       text,
       title,
@@ -223,8 +220,8 @@ export async function observeBrain(
       confidence: 0.6,
       source: sourceType === 'manual' ? 'manual' : 'transcript',
       sourceSessionId,
-      sourceConfidence: resolvedSourceConf,
-      trusted: resolvedSourceConf === 'owner' || resolvedSourceConf === 'task-outcome',
+      sourceConfidence: resolvedSourceConfidence,
+      trusted: resolvedSourceConfidence === 'owner' || resolvedSourceConfidence === 'task-outcome',
       ...(typeParam !== undefined ? { observationType: typeParam } : {}),
     });
     const gateAction = gateResult.action;
@@ -246,19 +243,6 @@ export async function observeBrain(
   const type = typeParam ?? classifyObservationTypeByKeywords(text);
   const title = titleParam ?? text.slice(0, 120);
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  // T549 Wave 1-A: Tier routing for observations.
-  // sourceConfidence routing (spec §4.1 Decision Tree):
-  //   - sourceType 'manual' → 'owner' (owner-stated facts skip short-term in consolidator)
-  //   - sourceType 'session-debrief' → 'task-outcome' (synthesized summaries)
-  //   - otherwise → 'agent' (default for all hook/agent writes)
-  const resolvedSourceConfidence: BrainSourceConfidence =
-    sourceConfidenceParam ??
-    (sourceType === 'manual'
-      ? 'owner'
-      : sourceType === 'session-debrief'
-        ? 'task-outcome'
-        : 'agent');
 
   // T794 BRAIN-05: retention floor — auto-promote to 'medium' when the observation
   // references multiple tasks or has explicit cross-references.

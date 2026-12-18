@@ -40,7 +40,6 @@ function runCli(args: readonly string[], projectRoot: string): CliResult {
     CLEO_ROOT: projectRoot,
     CLEO_DIR: join(projectRoot, '.cleo'),
     CLEO_OUTPUT_FORMAT: 'json',
-    CLEO_TEST_ALLOW_PROJECT_DB: 'true',
   };
   // T12109: 30s was too tight under shard load — a spawned CLI hit the cap with
   // status null on ubuntu CI (run 32334556443). 120s headroom plus one retry on a

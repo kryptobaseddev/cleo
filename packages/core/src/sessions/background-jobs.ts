@@ -58,6 +58,8 @@ export interface RegisterBackgroundJobInput {
   pid?: number;
   /** The registering session. */
   sessionId: string;
+  /** Supervision of a server started by `cleo run --class server` (T15059). */
+  server?: SessionBackgroundJob['server'];
 }
 
 /**
@@ -175,6 +177,7 @@ export async function registerBackgroundJob(
     sessionId: input.sessionId,
     registeredAt: new Date().toISOString(),
     bootAt: new Date(probe.bootAtMs()).toISOString(),
+    ...(input.server !== undefined ? { server: input.server } : {}),
   };
   const path = registryPath(projectRoot);
   await withLock(path, async () => {
@@ -205,6 +208,8 @@ export function probeBackgroundJob(
   ) {
     return { ...job, state: 'gone', goneReason: 'reboot', nonDurable };
   }
+  // T15059: a supervised server its supervisor stopped is gone, even while the supervisor exits.
+  if (job.server?.stoppedAt) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
   if (job.pid === null) return { ...job, state: 'unknown', goneReason: null, nonDurable };
   return probe.isAlive(job.pid)
     ? { ...job, state: 'running', goneReason: null, nonDurable }
@@ -243,6 +248,33 @@ export async function listGoneBackgroundJobs(
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
 ): Promise<SessionBackgroundJobStatus[]> {
   return (await listBackgroundJobs(projectRoot, probe)).filter((job) => job.state === 'gone');
+}
+
+/**
+ * Rewrite one job in the registry under its lock.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param id - Job id.
+ * @param change - Returns the job to store.
+ * @returns The stored job, or `null` when no job has this id (it was removed).
+ * @task T15059
+ */
+export async function updateBackgroundJob(
+  projectRoot: string,
+  id: string,
+  change: (job: SessionBackgroundJob) => SessionBackgroundJob,
+): Promise<SessionBackgroundJob | null> {
+  const path = registryPath(projectRoot);
+  return withLock(path, async () => {
+    const registry = await readRegistry(path);
+    const index = registry.jobs.findIndex((j) => j.id === id);
+    const current = registry.jobs[index];
+    if (current === undefined) return null;
+    const next = change(current);
+    registry.jobs[index] = next;
+    await atomicWriteJson(path, registry);
+    return next;
+  });
 }
 
 /**

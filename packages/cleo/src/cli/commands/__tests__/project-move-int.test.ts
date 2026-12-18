@@ -59,7 +59,6 @@ describe('T11030 — project move integration (cross-drive)', () => {
   let savedCleoDir: string | undefined;
 
   beforeAll(async () => {
-    process.env.CLEO_TEST_ALLOW_PROJECT_DB = 'true';
     // Production shape: no pin, so the moved project's own store is the one used (T14159).
     savedCleoDir = process.env['CLEO_DIR'];
     delete process.env['CLEO_DIR'];

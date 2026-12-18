@@ -149,8 +149,11 @@ function isPathUnder(child: string, parent: string): boolean {
  *  - Anything below `os.tmpdir()` (canonicalised via realpath).
  *  - Anything below a directory listed in `CLEO_TEST_ALLOWED_DB_ROOTS`
  *    (`:`-separated list of absolute paths) — opt-in for integration tests.
- *  - All paths when `CLEO_TEST_ALLOW_PROJECT_DB=true` — emergency override
- *    for harness/integration suites that must touch a real project db.
+ *
+ * There is no override for a real project or CLEO-home store (T15087): the
+ * former `CLEO_TEST_ALLOW_PROJECT_DB=true` opened every path, and a test that
+ * used it rebound the live project store's replica. A test that needs a store
+ * builds one under its sandbox.
  *
  * Anything else throws synchronously, BEFORE the SQLite handle is opened.
  * Background: a vitest run leaked task fixtures (T9001…T9010) into the
@@ -161,7 +164,6 @@ function isPathUnder(child: string, parent: string): boolean {
  */
 function assertVitestSafePath(path: string): void {
   if (process.env.VITEST !== 'true') return;
-  if (process.env.CLEO_TEST_ALLOW_PROJECT_DB === 'true') return;
   if (path === ':memory:') return;
   if (path === '' || path === '/dev/null') return;
 
@@ -181,9 +183,8 @@ function assertVitestSafePath(path: string): void {
     `[CLEO test isolation guard] Refusing to open SQLite at "${resolved}" ` +
       `during a vitest run. Tests MUST use an isolated database under ` +
       `os.tmpdir() (e.g. via fs.mkdtemp(os.tmpdir(), 'cleo-test-')). ` +
-      `If this open is intentional (integration/e2e suite), set ` +
-      `CLEO_TEST_ALLOW_PROJECT_DB=true or extend ` +
-      `CLEO_TEST_ALLOWED_DB_ROOTS=<absPath>:<absPath>. ` +
+      `If this open is intentional (integration/e2e suite), extend ` +
+      `CLEO_TEST_ALLOWED_DB_ROOTS=<absPath>:<absPath> with a fixture root. ` +
       `Prevents the T9001-style production-fixture leak (2026-05-06).`,
   );
 }

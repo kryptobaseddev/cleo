@@ -22,6 +22,7 @@
  * | 7 | `tmpRemoved`             | Stale CLEO temp directories                          |
  * | 8 | `attachmentsRepaired`    | Attachment rows/files repaired                       |
  * | 9 | `configsRepaired`        | Corrupt config files restored                        |
+ * | 10 | `serversReaped`         | Supervised servers whose supervisor died (T15059)    |
  *
  * ## Amendment compliance
  *
@@ -142,6 +143,8 @@ export interface JanitorResult {
   readonly attachmentsRepaired: number;
   /** Corrupt config files restored from backup. */
   readonly configsRepaired: number;
+  /** Supervised servers whose supervisor died, stopped and recorded (T15059). */
+  readonly serversReaped: number;
   /** Total non-fatal errors encountered. */
   readonly errors: number;
   /** True when `dryRun: true` was set — no mutations were performed. */
@@ -192,6 +195,7 @@ export interface JanitorOptions {
     tmp?: boolean;
     attachments?: boolean;
     config?: boolean;
+    servers?: boolean;
   };
 }
 
@@ -1012,6 +1016,25 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
     }
   }
 
+  // ── Category 10: Supervised servers whose supervisor died (T15059) ────────
+  let serversReaped = 0;
+  if (!skip.servers && !dryRun) {
+    try {
+      const { reapOrphanedServers } = await import('../resources/supervised-server.js');
+      const ids = await reapOrphanedServers(join(cleoDir, '..'));
+      serversReaped = ids.length;
+      if (ids.length > 0) auditLog(cleoDir, 'reap-supervised-servers', { jobs: ids }, dryRun);
+    } catch (err) {
+      errors++;
+      auditLog(
+        cleoDir,
+        'error',
+        { category: 'servers', error: err instanceof Error ? err.message : String(err) },
+        dryRun,
+      );
+    }
+  }
+
   return {
     reaped,
     scopesStopped,
@@ -1022,6 +1045,7 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
     tmpRemoved,
     attachmentsRepaired,
     configsRepaired,
+    serversReaped,
     errors,
     dryRun,
   };
