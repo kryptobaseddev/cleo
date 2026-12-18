@@ -294,7 +294,7 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
       servers: [],
       missing: [],
       applied: false,
-      warning: `MCP profile not applied, an Orca ${harness} worker loads every configured server: no worktree-level server selection`,
+      warning: `MCP profile not applied, an Orca ${harness} worker loads every configured server: no worktree-level server selection yet (T15099)`,
     };
   }
 

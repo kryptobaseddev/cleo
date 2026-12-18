@@ -28,7 +28,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WORKER_MCP_CODEX_IGNORE, WORKER_MCP_CODEX_MARKER } from '@cleocode/paths';
+import {
+  WORKER_MCP_CLAUDE_IGNORE,
+  WORKER_MCP_CODEX_IGNORE,
+  WORKER_MCP_CODEX_MARKER,
+  workerMcpClaudeSettings,
+} from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { computeProjectHash, resolveWorktreeRootForHash } from '../paths.js';
 import { destroyWorktree } from '../worktree-destroy.js';
@@ -119,23 +124,34 @@ describe('disposeWorktree proof (T13924)', () => {
     expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain(wt);
   });
 
-  it('treats an Orca worker MCP profile as regenerable, and keeps an edited one (T15081)', () => {
-    const profile = (wt: string, settings: Record<string, unknown>): string => {
+  it('treats an Orca worker MCP profile as regenerable by its exact bytes, whatever the root holds (T15081)', () => {
+    // The main checkout has its own settings (hooks); worktrees never get a copy.
+    mkdirSync(join(repo, '.claude'));
+    writeFileSync(
+      join(repo, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { Stop: [] } }),
+    );
+    const profile = (wt: string, settings: string): string => {
       mkdirSync(join(wt, '.codex'));
       writeFileSync(join(wt, '.codex', '.gitignore'), WORKER_MCP_CODEX_IGNORE);
       writeFileSync(join(wt, '.codex', 'config.toml'), `${WORKER_MCP_CODEX_MARKER}\n`);
       mkdirSync(join(wt, '.claude'));
+      writeFileSync(join(wt, '.claude', '.gitignore'), WORKER_MCP_CLAUDE_IGNORE);
       const file = join(wt, '.claude', 'settings.local.json');
-      writeFileSync(file, JSON.stringify(settings));
+      writeFileSync(file, settings);
       return file;
     };
     const wt = worktree('T18');
-    profile(wt, { allowedMcpServers: [{ serverName: 'mbx' }] });
+    profile(wt, workerMcpClaudeSettings(['mbx', 'playwright']));
+    expect(git(wt, 'status', '--porcelain')).toBe('');
     expect(disposeWorktree({ worktreePath: wt, taskId: 'T18', reason: 'test' })).toMatchObject({
       removed: true,
     });
     const edited = worktree('T19');
-    const file = profile(edited, { allowedMcpServers: [], permissions: { allow: [] } });
+    const file = profile(
+      edited,
+      JSON.stringify({ allowedMcpServers: [{ serverName: 'mbx' }], permissions: { allow: [] } }),
+    );
     const kept = disposeWorktree({ worktreePath: edited, taskId: 'T19', reason: 'test' });
     expect(kept.removed).toBe(false);
     expect(existsSync(file)).toBe(true);

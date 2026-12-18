@@ -113,21 +113,22 @@ describe('worker MCP profile (T15065)', () => {
     expect(profile.report).toEqual({ servers: ['mbx'], missing: ['figma'], applied: true });
   });
 
-  it('orca claude: allows the profile in the worktree, the mailbox by its command (T15081)', async () => {
+  it('orca claude: allows the profile by name only, self-ignored, the mailbox by its command (T15081)', async () => {
     writeFileSync(
       join(root, '.claude.json'),
       JSON.stringify({
         mcpServers: {
           mailbox: { type: 'stdio', command: mbxBin, args: ['mcp'] },
-          playwright: { type: 'stdio', command: 'npx', args: ['@playwright/mcp'] },
+          playwright: {
+            type: 'stdio',
+            command: 'npx',
+            args: ['@playwright/mcp', '--token=SECRET'],
+          },
           context7: { type: 'http', url: 'https://example.invalid/mcp' },
           robloxstudio: { type: 'stdio', command: 'npx', args: ['robloxstudio-mcp'] },
         },
       }),
     );
-    const settings = join(project, '.claude', 'settings.local.json');
-    mkdirSync(join(project, '.claude'));
-    writeFileSync(settings, JSON.stringify({ permissions: { allow: ['Bash'] } }));
     const report = await writeClaudeWorktreeMcp(
       project,
       ['mbx', 'playwright', 'context7', 'nope'],
@@ -140,14 +141,34 @@ describe('worker MCP profile (T15065)', () => {
       missing: ['nope'],
       applied: true,
     });
-    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({
-      permissions: { allow: ['Bash'] },
+    const settings = readFileSync(join(project, '.claude', 'settings.local.json'), 'utf8');
+    expect(JSON.parse(settings)).toEqual({
       allowedMcpServers: [
-        { serverCommand: [mbxBin, 'mcp'] },
-        { serverCommand: ['npx', '@playwright/mcp'] },
+        { serverName: 'mailbox' },
+        { serverName: 'playwright' },
         { serverName: 'context7' },
       ],
     });
+    expect(settings).not.toContain('SECRET');
+    expect(readFileSync(join(project, '.claude', '.gitignore'), 'utf8')).toBe(
+      '/.gitignore\n/settings.local.json\n',
+    );
+    // A relaunch rewrites CLEO's own file.
+    expect((await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root })).applied).toBe(true);
+  });
+
+  it.each([
+    ['settings.local.json', '{"permissions":{"allow":["Bash"]}}'],
+    ['.gitignore', 'node_modules\n'],
+  ])('orca claude: a worktree %s CLEO did not write is left alone (T15081)', async (name, text) => {
+    mkdirSync(join(project, '.claude'));
+    writeFileSync(join(project, '.claude', name), text);
+    const report = await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root });
+    expect(report).toMatchObject({ applied: false });
+    expect(readFileSync(join(project, '.claude', name), 'utf8')).toBe(text);
+    expect(existsSync(join(project, '.claude', 'settings.local.json'))).toBe(
+      name === 'settings.local.json',
+    );
   });
 
   it('orca claude: without a valid mailbox nothing is written (T15081)', async () => {
