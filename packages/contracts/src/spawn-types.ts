@@ -10,7 +10,7 @@
  */
 
 import type { AgentSpawnCapability } from './agent-registry-v3.js';
-import type { LeadDeniedTool, LeadMcpReport } from './operations/orchestrate.js';
+import type { LeadDeniedTool, LeadMcpReport, WorkerMcpReport } from './operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaLeadTerminalLauncher } from './orca-execution.js';
 import type { AgentSuiteOwnership } from './spawn.js';
 import type { TaskPipelineStageSource } from './task.js';
@@ -130,6 +130,11 @@ export interface CLEOSpawnContext {
   onLeadStarted?: (pid: number) => void;
   /** Host the provider's guarded lead argv after verifying its local owner terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
+  /**
+   * MCP servers a worker spawn loads, by name (T15065); forwarded as
+   * `SpawnContext.workerMcpServers`. Absent for a lead spawn.
+   */
+  workerMcpServers?: readonly string[];
 }
 
 /**
@@ -173,6 +178,9 @@ export interface CLEOSpawnResult extends CAAMPSpawnResult {
 
   /** MCP servers a lead spawn loaded, passed on from `SpawnResult` (T14423). */
   leadMcp?: LeadMcpReport;
+
+  /** MCP servers a worker spawn loaded, passed on from `SpawnResult` (T15065). */
+  workerMcp?: WorkerMcpReport;
 
   /** A running lead's private temp directory, from `SpawnResult` (T14363). */
   leadTempDir?: string;

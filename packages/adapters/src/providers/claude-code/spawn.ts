@@ -34,6 +34,7 @@ import {
   type LeadMcpSetup,
   orcaLeadEnv,
   prepareLeadMcp,
+  prepareWorkerMcp,
   requireLeadProjectTrust,
   runnerOnlyLeadMcp,
 } from './lead-mcp.js';
@@ -104,6 +105,7 @@ interface TrackedProcess {
  * @param promptFile - Path of the prompt file passed as the final argument.
  * @param settingsArgs - Extra `--settings <file>` args (a tracked worker's exit hook, T14359).
  * @param leadMcp - A lead's MCP setup (from `prepareLeadMcp`). @defaultValue the runner alone, inline
+ * @param workerMcpArgs - A worker's MCP profile args (from `prepareWorkerMcp`, T15065). @defaultValue none: every configured server
  * @returns Argument list for the `claude` binary.
  * @task T14357
  */
@@ -112,6 +114,7 @@ export function buildClaudeArgs(
   promptFile: string,
   settingsArgs: readonly string[] = [],
   leadMcp: LeadMcpSetup = runnerOnlyLeadMcp(),
+  workerMcpArgs: readonly string[] = [],
 ): string[] {
   const denied = leadDeniedTools(context);
   if (denied === null) {
@@ -121,6 +124,7 @@ export function buildClaudeArgs(
       '--output-format',
       'json',
       ...settingsArgs,
+      ...workerMcpArgs,
       promptFile,
     ];
   }
@@ -321,8 +325,18 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
           };
         }
       }
+      // T15065: a worker starts only the MCP servers its profile names.
+      const workerMcp =
+        leadMcp === undefined && context.workerMcpServers
+          ? await prepareWorkerMcp(
+              dirname(tmpFile),
+              context.workingDirectory ?? process.cwd(),
+              context.workerMcpServers,
+              { ...process.env, ...envStrings(context.options) },
+            )
+          : undefined;
       // --settings: a tracked worker's exit hook, or a lead's session hooks
-      const claudeArgs = buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp);
+      const claudeArgs = buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp, workerMcp?.args);
 
       // T11998: Build the argv with per-session containment.
       // On Linux with systemd, this wraps 'claude' inside a transient
@@ -401,6 +415,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         // persist it or pass it to reapAgentSuite on session end.
         ownership,
         ...(leadMcp ? { leadMcp: leadMcp.report, leadTempDir: dirname(tmpFile) } : {}),
+        ...(workerMcp ? { workerMcp: workerMcp.report } : {}),
       };
     } catch (error) {
       if (tmpFile) {

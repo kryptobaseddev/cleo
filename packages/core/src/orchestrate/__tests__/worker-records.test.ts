@@ -172,6 +172,27 @@ describe('durable worker records (T14359)', () => {
     expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
   });
 
+  it('a worker spawn carries the MCP profile from its task labels (T15065)', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T002',
+        title: 'Needs a browser',
+        status: 'pending',
+        priority: 'medium',
+        labels: ['mcp:playwright'],
+      },
+    ]);
+    let seen: readonly string[] | undefined;
+    worker.beforeReturn = async (ctx) => {
+      seen = ctx.workerMcpServers;
+    };
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    await orchestrateSpawnExecute('T002', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+    });
+    expect(seen).toEqual(['mbx', 'playwright']);
+  });
+
   it('refuses incomplete open worker ownership in cleanup reads while preserving legacy listing', async () => {
     const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
     await recordWorker(

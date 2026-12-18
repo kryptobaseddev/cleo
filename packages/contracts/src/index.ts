@@ -1870,10 +1870,12 @@ export type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  WorkerMcpReport,
   WorkerProof,
   WorkerReport,
 } from './operations/orchestrate.js';
 export {
+  DEFAULT_WORKER_MCP_SERVERS,
   E_LEAD_NO_OWNER_CHANNEL,
   LEAD_ASK_TOOL,
   LEAD_CLEO_GLOBAL_FLAGS,
@@ -1884,6 +1886,7 @@ export {
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
   LEAD_RUNNER_TOOL_NAME,
+  WORKER_MCP_LABEL_PREFIX,
 } from './operations/orchestrate.js';
 // === Operation Output Contracts (T11692 / DHQ-057 — per-op result shape SSoT) ===
 // OUTPUT-side mirror of the input contracts. Surfaces the LAFS envelope `data`
