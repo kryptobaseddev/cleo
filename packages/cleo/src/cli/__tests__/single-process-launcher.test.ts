@@ -7,7 +7,16 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,7 +90,8 @@ describe.runIf(posix)('installed launcher (T15072)', () => {
     expect(envelope.error.message).toContain('512 MB');
     expect(envelope.error.message).toContain('"Reached heap limit"');
     expect(envelope.error.fix).toContain('"cleo doctor"');
-    expect(run.stderr).toContain('cleo: E_CLI_ABORTED:');
+    // Only our line: no shell job notice ("Abort trap: 6") ahead of it.
+    expect(run.stderr.trim().startsWith('cleo: E_CLI_ABORTED:')).toBe(true);
   });
 
   it('turns a real V8 heap-limit abort into the envelope (CLEO_MAX_OLD_SPACE_MB override)', () => {
@@ -131,6 +141,46 @@ describe.runIf(posix)('installed launcher (T15072)', () => {
     child.kill('SIGTERM');
     expect(await closed).toBe('SIGTERM');
     expect(() => process.kill(cliPid, 0)).toThrow();
+  });
+
+  it('a moved or copied install still runs in one node process (package dir found from $0)', () => {
+    installedPkg(REPORT_PROCESS);
+    const moved = mkdtempSync(join(tmpdir(), 'cleo-t15072-moved-'));
+    try {
+      cpSync(join(dir as string, 'node_modules'), join(moved, 'node_modules'), { recursive: true });
+      rmSync(dir as string, { recursive: true, force: true });
+      const run = exec(join(moved, 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js'), [
+        'show',
+      ]);
+      expect(run.stderr).toBe('');
+      expect(run.status).toBe(0);
+      const report = JSON.parse(run.stdout) as { execArgv: string[]; parent: string };
+      expect(report.execArgv).toContain('--max-old-space-size=512');
+      expect(basename(report.parent)).not.toMatch(/node/);
+    } finally {
+      rmSync(moved, { recursive: true, force: true });
+    }
+  });
+
+  it('follows an npm-style relative bin symlink to the package', () => {
+    installedPkg(REPORT_PROCESS);
+    const binDir = join(dir as string, 'node_modules', '.bin');
+    mkdirSync(binDir);
+    symlinkSync('../@cleocode/cleo/bin/cleo.js', join(binDir, 'cleo'));
+    const run = exec(join(binDir, 'cleo'), ['show']);
+    expect(run.status).toBe(0);
+    expect(basename((JSON.parse(run.stdout) as { parent: string }).parent)).not.toMatch(/node/);
+  });
+
+  it('falls back to the two-process shim when launcher.sh is missing, never failing to start', () => {
+    const bin = installedPkg(REPORT_PROCESS);
+    rmSync(join(dirname(bin), 'launcher.sh'));
+    const run = exec(bin, ['show']);
+    expect(run.status).toBe(0);
+    const report = JSON.parse(run.stdout) as { execArgv: string[]; parent: string };
+    // The JS shim re-exec: the CLI's parent is node, and it still carries a cap.
+    expect(basename(report.parent)).toMatch(/node/);
+    expect(report.execArgv.some((a) => a.startsWith('--max-old-space-size='))).toBe(true);
   });
 
   it('still runs as JavaScript under node (the prelude is a JS statement)', () => {

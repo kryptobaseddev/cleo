@@ -1774,6 +1774,23 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    if (process.platform !== 'win32') {
+      // T15072: postinstall must have installed the single-process launcher, and
+      // an exec of the bin (how users run cleo, through its shebang) must work.
+      const installedBin = readFileSync(realpathSync(binary), 'utf8').split('\n');
+      if (installedBin[0] !== '#!/bin/sh' || !installedBin[1]?.startsWith('":" //;'))
+        throw new Error('Installed CLI is missing the single-process launcher (T15072).');
+      const execVersion = (
+        await runInstalled(binary, ['--version'], {
+          cwd: env.CLEO_ROOT,
+          env,
+          timeout: 30_000,
+          systemdControl,
+        })
+      ).trim();
+      assertPackedVersion(execVersion, expected);
+      manifest.coverage.cliLauncher = 'verified-installed-exec';
+    }
     if (installOnly) {
       // T14629: the native optional dependencies may be skipped on this platform;
       // record which ones the install kept so a skip is visible, never silent.

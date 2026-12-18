@@ -1,8 +1,9 @@
 # CLEO single-process launcher (T15072). POSIX sh, sourced, never run alone.
 #
 # `bin/install-launcher.js` writes it into an installed `bin/cleo.js` on POSIX
-# hosts as a two-line `#!/bin/sh` prelude that sets CLEO_PKG_DIR and
-# CLEO_LAUNCH_HEAP_MB and sources this file. Node strips the `#!` line and
+# hosts as a two-line `#!/bin/sh` prelude that sets CLEO_PKG_DIR (resolved
+# from $0 at run time) and CLEO_LAUNCH_HEAP_MB and sources this file; without
+# this file the prelude falls back to `exec node bin/cleo.js`. Node strips the `#!` line and
 # reads the second line as a string statement plus a comment, so `node
 # bin/cleo.js` still runs the JS shim; only an exec of the file (the `cleo` on
 # PATH) comes here.
@@ -55,10 +56,11 @@ cleo_pid=$!
 exec 3<&-
 
 # A trapped signal interrupts wait (status > 128) while the CLI still runs.
-wait "$cleo_pid"
+# wait's stderr carries only the shell's job notice ("Abort trap: 6"); drop it.
+wait "$cleo_pid" 2>/dev/null
 cleo_rc=$?
 while [ "$cleo_rc" -gt 128 ] && kill -0 "$cleo_pid" 2>/dev/null; do
-  wait "$cleo_pid"
+  wait "$cleo_pid" 2>/dev/null
   cleo_rc=$?
 done
 

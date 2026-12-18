@@ -6,7 +6,8 @@
  * `--max-old-space-size` and boots node once only to start the CLI in a second
  * node process. On a POSIX install this rewrites the INSTALLED copy's first line
  * into a `#!/bin/sh` prelude that sources `bin/launcher.sh` with the heap cap
- * chosen now, so an exec of `cleo` boots node once. The rest of the file is
+ * chosen now, so an exec of `cleo` boots node once. The prelude finds the
+ * package from `$0` at run time, so a moved or copied install keeps working. The rest of the file is
  * left as it was: node strips the `#!` line and reads the prelude as a string
  * statement plus a comment, so `node bin/cleo.js` still runs the JS shim.
  *
@@ -30,22 +31,25 @@ export const SH_SHEBANG = '#!/bin/sh';
 /** How the launcher's second line starts: a JS string statement, then a JS comment. */
 export const PRELUDE_MARK = '":" //;';
 
-/** Quote a value for POSIX sh. */
-function shQuote(value) {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 /**
- * Build the two-line sh prelude for a package directory and heap cap.
+ * Build the two-line sh prelude for a heap cap.
  *
- * @param {string} pkgRoot - absolute path of the installed package.
+ * The package directory is resolved at run time from `$0`, following
+ * symlinks with plain `readlink` (POSIX, BusyBox and macOS), so a copied or
+ * moved install still finds its launcher. When `bin/launcher.sh` is not
+ * there, the prelude execs node on this file: the two-process JS shim, so
+ * `cleo` always starts.
+ *
  * @param {number} heapMb - V8 old-space cap in MB.
  * @returns {string} the prelude, ending in a newline.
  */
-export function launcherPrelude(pkgRoot, heapMb) {
+export function launcherPrelude(heapMb) {
   return (
     `${SH_SHEBANG}\n` +
-    `${PRELUDE_MARK} CLEO_PKG_DIR=${shQuote(pkgRoot)}; CLEO_LAUNCH_HEAP_MB=${heapMb}; . "$CLEO_PKG_DIR/bin/launcher.sh"\n`
+    `${PRELUDE_MARK} p=$0; case $p in */*) ;; *) p=./$p ;; esac; ` +
+    'while [ -h "$p" ]; do l=$(readlink "$p"); case $l in /*) p=$l ;; *) p=${p%/*}/$l ;; esac; done; ' +
+    `CLEO_PKG_DIR=\${p%/*}/..; CLEO_LAUNCH_HEAP_MB=${heapMb}; ` +
+    '[ -r "$CLEO_PKG_DIR/bin/launcher.sh" ] && . "$CLEO_PKG_DIR/bin/launcher.sh"; exec node "$0" "$@"\n'
   );
 }
 
@@ -69,7 +73,7 @@ export function installLauncher(pkgRoot, opts = {}) {
   const heapMb =
     opts.heapMb ?? resolveHeapCapMb({ env: {}, freeBytes: Number.POSITIVE_INFINITY, limitUsedBytes: -1 }).mb;
   const tmp = `${bin}.${process.pid}.tmp`;
-  writeFileSync(tmp, launcherPrelude(pkgRoot, heapMb) + body.join('\n'), { mode: statSync(bin).mode });
+  writeFileSync(tmp, launcherPrelude(heapMb) + body.join('\n'), { mode: statSync(bin).mode });
   renameSync(tmp, bin);
   return { installed: true, reason: `heap cap ${heapMb} MB` };
 }
