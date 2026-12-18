@@ -91,9 +91,9 @@ export interface EndWorkerDeps {
 export interface EndWorkerResult {
   readonly leasesReleased: number;
   readonly dequeued: boolean;
-  /** Worker records closed. */
+  /** Worker records closed (under `dryRun`: that would be). */
   readonly workersEnded: string[];
-  /** Process groups (or pids) that were signalled. */
+  /** Process groups (or pids) that were signalled (under `dryRun`: that would be). */
   readonly signalled: number[];
   /** Worker processes left running because they are the caller or its ancestors. */
   readonly leftRunning: number[];
@@ -191,13 +191,17 @@ const realDeps = (): EndWorkerDeps => ({
  * @param taskId - The finished task.
  * @param projectRoot - Its project root.
  * @param overrides - Fakes for the process table and stores (tests).
+ * @param opts - `dryRun` (T15063): run every ownership check and report the groups that
+ *   would be signalled, but signal nothing, close no record, release no lease and keep the
+ *   queue place.
  */
 export async function endTaskWorker(
   taskId: string,
   projectRoot: string,
   overrides: Partial<EndWorkerDeps> = {},
+  opts: { dryRun?: boolean } = {},
 ): Promise<EndWorkerResult> {
-  return endWorker(taskId, taskId, projectRoot, overrides);
+  return endWorker(taskId, taskId, projectRoot, overrides, opts.dryRun === true);
 }
 
 /**
@@ -214,7 +218,7 @@ export async function endSessionWorker(
   projectRoot: string,
   overrides: Partial<EndWorkerDeps> = {},
 ): Promise<EndWorkerResult> {
-  return endWorker({ sessionId }, null, projectRoot, overrides);
+  return endWorker({ sessionId }, null, projectRoot, overrides, false);
 }
 
 async function endWorker(
@@ -222,6 +226,7 @@ async function endWorker(
   recordsOfTask: string | null,
   projectRoot: string,
   overrides: Partial<EndWorkerDeps>,
+  dryRun: boolean,
 ): Promise<EndWorkerResult> {
   const root = resolve(projectRoot);
   const deps = { ...realDeps(), ...overrides };
@@ -256,7 +261,7 @@ async function endWorker(
       leftRunning.push(target);
       return;
     }
-    if (!deps.signal(pgid !== null ? -pgid : target, 'SIGTERM')) {
+    if (!dryRun && !deps.signal(pgid !== null ? -pgid : target, 'SIGTERM')) {
       leftRunning.push(target);
       return;
     }
@@ -266,7 +271,7 @@ async function endWorker(
   if (recordsOfTask !== null) {
     for (const w of await deps.runningWorkers(root, recordsOfTask)) {
       endProcess(w.pid, w.pgid, Date.parse(w.startedAt));
-      await deps.markExited(w.instanceId, root);
+      if (!dryRun) await deps.markExited(w.instanceId, root);
       workersEnded.push(w.instanceId);
     }
   }
@@ -274,6 +279,7 @@ async function endWorker(
   for (const p of deps.leaseProcesses(root, scope)) {
     if (p.procStartedAtMs !== null) endProcess(p.pid, p.pgid, p.procStartedAtMs);
   }
+  if (dryRun) return { leasesReleased: 0, dequeued: false, workersEnded, signalled, leftRunning };
   return {
     leasesReleased: deps.releaseLeases(root, scope),
     dequeued: recordsOfTask !== null ? deps.dequeue(root, recordsOfTask) : false,

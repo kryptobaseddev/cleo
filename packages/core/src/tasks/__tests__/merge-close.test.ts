@@ -62,6 +62,7 @@ import {
   looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
   MERGE_CLOSE_REFRESH_LOG,
+  MERGE_LIFECYCLE_AUDIT_ACTION,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
@@ -1499,6 +1500,137 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
       },
     );
     expect(endedFor).toEqual([[closedId]]);
+  });
+
+  /** Retirement deps that log each call with its dry-run flag (T15063). */
+  function retiring(deps: MergeCloseDeps, calls: string[]): MergeCloseDeps {
+    return {
+      ...deps,
+      endTaskWorkers: async (_root, taskIds, dryRun) => {
+        calls.push('stop:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return [5151];
+      },
+      endTaskSessions: async (_root, taskIds, dryRun) => {
+        calls.push('end:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return taskIds.map((t) => 'ses-' + t);
+      },
+      canCleanup: () => true,
+      cleanupMerged: async (_root, taskIds, dryRun) => {
+        calls.push('cleanup:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return {
+          dryRun: dryRun === true,
+          base: 'origin/main',
+          worktrees: taskIds.map((t) => ({
+            target: '/wt/' + t,
+            taskId: t,
+            removed: true,
+            reason: 'clean and merged into origin/main',
+            bytes: 1,
+          })),
+          localBranches: [],
+          remoteBranches: [],
+          nestedCopies: [],
+          bytesReclaimed: taskIds.length,
+        };
+      },
+    };
+  }
+
+  const lifecycleRows = (taskId: string) =>
+    env.accessor.queryAuditLog({ taskIds: [taskId], actions: [MERGE_LIFECYCLE_AUDIT_ACTION] });
+
+  it('plans under dry run, then retires a closed task once with a merge_lifecycle receipt (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(27, 'Closes: ' + id + ' AC1')]);
+    const sweepDeps = retiring(deps, calls);
+    const receipt = (dryRun: boolean) => ({
+      prNumber: 27,
+      taskId: id,
+      dryRun,
+      workersSignalled: [5151],
+      sessionsEnded: ['ses-' + id],
+      worktree: { path: '/wt/' + id, removed: true, reason: 'clean and merged into origin/main' },
+    });
+
+    const dry = await sweepMergedClosures(root, { force: true, dryRun: true }, sweepDeps);
+    expect(dry.closed).toEqual([id]);
+    expect(dry.hooks?.lifecycle).toEqual([receipt(true)]);
+    expect(dry.hooks?.workersEnded).toBeUndefined();
+    expect(dry.hooks?.cleanup).toBeUndefined();
+    expect(calls).toEqual([
+      'stop:' + id + ':true',
+      'end:' + id + ':true',
+      'cleanup:' + id + ':true',
+    ]);
+    expect(await lifecycleRows(id)).toHaveLength(0);
+
+    calls.length = 0;
+    const applied = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(applied.closed).toEqual([id]);
+    expect(applied.hooks?.lifecycle).toEqual([receipt(false)]);
+    expect(applied.hooks?.workersEnded).toEqual([5151]);
+    expect(applied.hooks?.cleanup).toHaveLength(1);
+    // The worker stops before its session ends, and both before its worktree goes.
+    expect(calls).toEqual([
+      'stop:' + id + ':false',
+      'end:' + id + ':false',
+      'cleanup:' + id + ':false',
+    ]);
+    const rows = await lifecycleRows(id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detailsJson ?? '{}')).toMatchObject({
+      ...receipt(false),
+      mergeSha: pr(27, '').mergeCommitSha,
+    });
+
+    calls.length = 0;
+    const again = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(again.prs[0]?.outcomes[0]?.action).toBe('already');
+    expect(calls).toEqual([]);
+    expect(again.hooks?.lifecycle).toBeUndefined();
+  });
+
+  it('retires a task finished by hand after its Refs: PR merged, once (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(28, 'Refs: ' + id + ' AC1')]);
+    const sweepDeps = retiring(deps, calls);
+    const bound = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(bound.bound).toEqual([id]);
+    expect(calls).toEqual([]);
+
+    await env.accessor.updateTaskFields(id, { status: 'done', pipelineStage: 'contribution' });
+    const caught = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(caught.hooks?.lifecycle?.map((r) => r.taskId)).toEqual([id]);
+    expect(calls).toEqual([
+      'stop:' + id + ':false',
+      'end:' + id + ':false',
+      'cleanup:' + id + ':false',
+    ]);
+    expect(await lifecycleRows(id)).toHaveLength(1);
+
+    calls.length = 0;
+    await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(calls).toEqual([]);
+  });
+
+  it('records why worktree cleanup did not run, and still ends the worker and sessions (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(29, 'Closes: ' + id + ' AC1')]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...retiring(deps, calls), canCleanup: () => false },
+    );
+    expect(calls).toEqual(['stop:' + id + ':false', 'end:' + id + ':false']);
+    expect(result.hooks?.lifecycle?.[0]).toMatchObject({
+      taskId: id,
+      sessionsEnded: ['ses-' + id],
+      cleanupSkipped: expect.stringContaining('cleanup is off'),
+    });
+    expect(result.hooks?.lifecycle?.[0]?.worktree).toBeUndefined();
   });
 });
 

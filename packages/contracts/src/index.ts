@@ -1312,6 +1312,7 @@ export type {
   MergeAttributionVerdict,
   MergeCloseRefreshResult,
   MergeDirective,
+  MergeLifecycleReceipt,
   MergePrOutcome,
   MergeReceipt,
   MergeSweepHooks,

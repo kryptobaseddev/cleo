@@ -107,6 +107,28 @@ describe('endTaskWorker (T14805)', () => {
     expect(signals).toEqual([[5005, 'SIGTERM']]);
   });
 
+  it('dry run (T15063): proves and reports the group, but signals, closes and releases nothing', async () => {
+    const { deps, signals, exited } = fakes();
+    const res = await endTaskWorker('T1', '/proj', deps, { dryRun: true });
+    expect(res).toMatchObject({
+      leasesReleased: 0,
+      dequeued: false,
+      workersEnded: ['i1'],
+      signalled: [4001],
+    });
+    expect(signals).toEqual([]);
+    expect(exited).toEqual([]);
+    expect(deps.releaseLeases).not.toHaveBeenCalled();
+    expect(deps.dequeue).not.toHaveBeenCalled();
+  });
+
+  it('dry run (T15063 AC2): plans no signal for a process it cannot prove is the worker', async () => {
+    const { deps, signals } = fakes({ processStartMs: () => STARTED_MS + 3_600_000 });
+    const res = await endTaskWorker('T1', '/proj', deps, { dryRun: true });
+    expect(res.signalled).toEqual([]);
+    expect(signals).toEqual([]);
+  });
+
   it('never signals pid 1 or a missing pid', async () => {
     const { deps, signals } = fakes({
       runningWorkers: async () => [
