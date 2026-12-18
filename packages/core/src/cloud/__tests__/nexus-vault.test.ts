@@ -99,7 +99,7 @@ import {
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
 import { ensureSyncSchema } from '../../store/sync/schema.js';
-import { collapseTwinTables } from '../../store/twin-collapse.js';
+import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
   emptyVaultTableHash,
@@ -1708,7 +1708,7 @@ async function twoMachines(): Promise<{ a: Machine; b: Machine }> {
 }
 
 /** B restores the project onto its machine and attaches its own replica. */
-async function restoreOntoB(b: Machine) {
+async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
   const relinked: string[] = [];
   const result = await on(b, () =>
     restoreNexusVault(
@@ -1718,6 +1718,7 @@ async function restoreOntoB(b: Machine) {
         into: b.root,
         relink: async (root: string) => {
           relinked.push(root);
+          beforeRelink?.();
           link(b);
           return [];
         },
@@ -5143,26 +5144,36 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
   const stamped = () =>
     logged.lines.filter((l) => /WITHOUT running|partially-applied|partial migration/.test(l.msg));
 
-  it('T15115: restores populated frozen docs with canonical memory and guards intact', async () => {
-    const a = await machine('a', DEVICE_A, REPLICA_A);
-    const b = await machine('b', DEVICE_B, REPLICA_B);
-    fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A, [REPLICA_B]: DEVICE_B });
-    await seedMigratedProject(a);
-    // Fresh schemas omit the old tables. Recreate their union shape to
-    // represent an upgraded store, then run the production collapse below.
-    const fixture = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
+  it.each([
+    false,
+    true,
+  ])('T15115: restores populated frozen docs with a published receiver %s', async (published) => {
+    setFreezeBuildForTests({ published: false, version: '2026.12.11' });
     try {
-      for (const twin of ['docs_attachments', 'docs_attachment_refs']) {
-        const ddl = fixture.prepare('SELECT sql FROM sqlite_master WHERE name = ?').get(twin)?.sql;
-        if (typeof ddl !== 'string') throw new Error(`fixture: no ${twin} schema`);
-        fixture.exec(ddl.replaceAll(twin, twin.replace('docs_', '')));
+      const a = await machine('a', DEVICE_A, REPLICA_A);
+      const b = await machine('b', DEVICE_B, REPLICA_B);
+      fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A, [REPLICA_B]: DEVICE_B });
+      await seedMigratedProject(a);
+      const { createProjectManifest } = await import('../../scaffold/project-identity.js');
+      expect(await createProjectManifest(a.root, LOCAL_PROJECT, 'demo')).toBe('written');
+      const projectIdentity = fs.readFileSync(path.join(a.root, '.cleo', 'project.json'), 'utf8');
+      // Fresh schemas omit the old tables. Recreate their union shape to
+      // represent an upgraded store, then run the production collapse below.
+      const fixture = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
+      try {
+        for (const twin of ['docs_attachments', 'docs_attachment_refs']) {
+          const ddl = fixture
+            .prepare('SELECT sql FROM sqlite_master WHERE name = ?')
+            .get(twin)?.sql;
+          if (typeof ddl !== 'string') throw new Error(`fixture: no ${twin} schema`);
+          fixture.exec(ddl.replaceAll(twin, twin.replace('docs_', '')));
+        }
+      } finally {
+        fixture.close();
       }
-    } finally {
-      fixture.close();
-    }
-    exec(
-      a,
-      `
+      exec(
+        a,
+        `
       INSERT INTO attachments (id, sha256, attachment_json, ref_count)
         VALUES ('legacy-doc', 'frozen-history', '{}', 1);
       INSERT INTO attachment_refs (attachment_id, owner_type, owner_id, attached_at)
@@ -5173,60 +5184,80 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       INSERT INTO brain_decisions (id, type, decision, rationale, confidence)
         VALUES ('D-recovery', 'technical', 'keep history', 'owner recovery requirement', 'high');
     `,
-    );
-    const frozen = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
-    try {
-      collapseTwinTables(frozen, path.join(a.root, '.cleo', 'cleo.db'));
-    } finally {
-      frozen.close();
-    }
-    // Bind the upgraded store normally, including identities for fixture rows.
-    await openStore(a);
-    expect(() => exec(a, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
-      'docs moved to docs_attachments',
-    );
-    link(a);
-    await on(a, () => pushNexusVault(vopts(a)));
-    // Settle the source connection's WAL before fingerprinting the main file.
-    _resetDualScopeDbCache();
-    const tables = [
-      'attachments',
-      'attachment_refs',
-      'docs_attachments',
-      'docs_attachment_refs',
-      'tasks_tasks',
-      'brain_observations',
-      'brain_decisions',
-    ];
-    const rows = tables.map((table) => sql(a, `SELECT * FROM ${table}`));
-    const guards = schemaOf(a);
-    const sourceHash = createHash('sha256')
-      .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
-      .digest('hex');
-    expect(rows[0]).toHaveLength(1);
-    expect(rows[2]).toHaveLength(1);
-
-    const { result } = await restoreOntoB(b);
-    expect(result.status).toBe('restored');
-    expect(result.verified).toBe(true);
-    for (const m of [a, b]) {
-      for (const [index, table] of tables.entries()) {
-        expect(sql(m, `SELECT * FROM ${table}`), `${m.name}:${table}`).toEqual(rows[index]);
+      );
+      const frozen = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
+      try {
+        collapseTwinTables(frozen, path.join(a.root, '.cleo', 'cleo.db'));
+      } finally {
+        frozen.close();
       }
-      expect(schemaOf(m)).toEqual(guards);
-      expect(() => exec(m, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+      // Bind the upgraded store normally, including identities for fixture rows.
+      await openStore(a);
+      expect(() => exec(a, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
         'docs moved to docs_attachments',
       );
-    }
-    await openStore(b);
-    expect(tables.map((table) => sql(b, `SELECT * FROM ${table}`))).toEqual(rows);
-    expect(schemaOf(b)).toEqual(guards);
-    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
-    expect(
-      createHash('sha256')
+      link(a);
+      await on(a, () => pushNexusVault(vopts(a)));
+      // Settle the source connection's WAL before fingerprinting the main file.
+      _resetDualScopeDbCache();
+      const tables = [
+        'attachments',
+        'attachment_refs',
+        'docs_attachments',
+        'docs_attachment_refs',
+        'tasks_tasks',
+        'brain_observations',
+        'brain_decisions',
+      ];
+      const rows = tables.map((table) => sql(a, `SELECT * FROM ${table}`));
+      const guards = schemaOf(a);
+      const sourceHash = createHash('sha256')
         .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
-        .digest('hex'),
-    ).toBe(sourceHash);
+        .digest('hex');
+      expect(rows[0]).toHaveLength(1);
+      expect(rows[2]).toHaveLength(1);
+
+      setFreezeBuildForTests({ published, version: '2026.12.11' });
+      const { result } = await restoreOntoB(b, () => {
+        expect(fs.readFileSync(path.join(b.root, '.cleo', 'project.json'), 'utf8')).toBe(
+          projectIdentity,
+        );
+        expect(fs.readFileSync(path.join(b.root, '.cleo', 'project-id'), 'utf8')).toBe(
+          `${LOCAL_PROJECT}\n`,
+        );
+        expect(
+          JSON.parse(fs.readFileSync(path.join(b.root, '.cleo', 'project-info.json'), 'utf8')),
+        ).toMatchObject({ projectId: LOCAL_PROJECT });
+      });
+      expect(result.status).toBe('restored');
+      expect(result.verified).toBe(true);
+      for (const m of [a, b]) {
+        for (const [index, table] of tables.entries()) {
+          expect(sql(m, `SELECT * FROM ${table}`), `${m.name}:${table}`).toEqual(rows[index]);
+        }
+        expect(schemaOf(m)).toEqual(guards);
+        expect(() => exec(m, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+          'docs moved to docs_attachments',
+        );
+      }
+      await openStore(b);
+      expect(tables.map((table) => sql(b, `SELECT * FROM ${table}`))).toEqual(rows);
+      if (!published) expect(schemaOf(b)).toEqual(guards);
+      expect(() => exec(b, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+        'docs moved to docs_attachments',
+      );
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      expect(
+        createHash('sha256')
+          .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
+          .digest('hex'),
+      ).toBe(sourceHash);
+      expect(fs.readFileSync(path.join(a.root, '.cleo', 'project.json'), 'utf8')).toBe(
+        projectIdentity,
+      );
+    } finally {
+      setFreezeBuildForTests(undefined);
+    }
   });
 
   it('a new machine gets the source journal and schema, and opens without stamping a migration', async () => {

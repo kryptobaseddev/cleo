@@ -32,6 +32,12 @@ import {
   SNAPSHOT_STATE_TABLES,
 } from '../table-classification.js';
 import {
+  DOCS_CHANGE_SEQ_KEY,
+  DOCS_FROZEN_BY_KEY,
+  docsFrozenMessage,
+  setFreezeBuildForTests,
+} from '../twin-collapse.js';
+import {
   buildVaultManifest,
   carryMachineState,
   compareVaultManifests,
@@ -67,6 +73,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setFreezeBuildForTests(undefined);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -350,6 +357,125 @@ describe('emptyVaultTableHash', () => {
 });
 
 describe('carryMachineState', () => {
+  function frozenDocsDb(name: string, version: string | null = null): string {
+    const file = projectDb(name);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('CREATE TABLE tasks_schema_meta (key TEXT PRIMARY KEY, value TEXT)');
+      if (version !== null)
+        db.prepare('INSERT INTO tasks_schema_meta VALUES (?, ?)').run(DOCS_FROZEN_BY_KEY, version);
+      for (const table of ['attachments', 'attachment_refs']) {
+        db.exec(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);
+        db.prepare(`INSERT INTO ${table} VALUES (?)`).run(name);
+        for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
+          db.exec(
+            `CREATE TRIGGER t12535_freeze_${table}_${op.toLowerCase()} BEFORE ${op} ON ${table} ` +
+              `BEGIN SELECT RAISE(ABORT, '${docsFrozenMessage(version).replace(/'/g, "''")}'); END`,
+          );
+          db.exec(
+            `CREATE TRIGGER t12535_track_${table}_${op.toLowerCase()} AFTER ${op} ON ${table} BEGIN ` +
+              `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('${DOCS_CHANGE_SEQ_KEY}', '0'); ` +
+              `UPDATE tasks_schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${DOCS_CHANGE_SEQ_KEY}'; END`,
+          );
+        }
+      }
+    } finally {
+      db.close();
+    }
+    return file;
+  }
+
+  it.each([
+    null,
+    '2026.12.10',
+  ])('recognizes snapshot version %s on a published receiver and keeps divergent frozen history (T15115)', (version) => {
+    const staged = frozenDocsDb('staged', version);
+    const live = frozenDocsDb('live', '2026.12.11');
+    const sourceHash = crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex');
+    setFreezeBuildForTests({ published: true, version: '2026.12.11' });
+    expect(carryMachineState(staged, live, 'project').preserved).toContain('_sync_replica');
+    expect(rows(staged, 'SELECT * FROM _sync_replica')).toEqual([
+      { replica_id: 'r-live', device_id: 'd-live' },
+    ]);
+    for (const [file, id] of [
+      [staged, 'staged'],
+      [live, 'live'],
+    ] as const) {
+      const db = new DatabaseSync(file);
+      try {
+        for (const table of ['attachments', 'attachment_refs']) {
+          expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([{ id }]);
+          expect(() => db.exec(`DELETE FROM ${table}`)).toThrow('docs moved to docs_attachments');
+        }
+      } finally {
+        db.close();
+      }
+    }
+    expect(crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex')).toBe(
+      sourceHash,
+    );
+  });
+
+  it.each([
+    'tracking-body',
+    'tracking-table',
+    'tracking-event',
+    'freeze-body',
+    'freeze-table',
+    'freeze-event',
+    'conditional-freeze',
+    'missing-freeze',
+  ])('refuses an ambiguous %s guard before any cleanup (T15115)', (kind) => {
+    const staged = frozenDocsDb('staged');
+    const live = projectDb('live');
+    const db = new DatabaseSync(staged);
+    const name = kind.startsWith('tracking')
+      ? 't12535_track_attachments_update'
+      : 't12535_freeze_attachments_delete';
+    const original = db.prepare('SELECT sql FROM sqlite_master WHERE name = ?').get(name)?.sql;
+    if (typeof original !== 'string') throw new Error('fixture guard is missing');
+    let altered = original;
+    if (kind === 'tracking-body')
+      altered = original.replace(/BEGIN .* END$/, 'BEGIN SELECT 1; END');
+    else if (kind.endsWith('-table'))
+      altered = original.replace(' ON attachments ', ' ON attachment_refs ');
+    else if (kind === 'tracking-event')
+      altered = original.replace(' AFTER UPDATE ', ' AFTER INSERT ');
+    else if (kind === 'freeze-event')
+      altered = original.replace(' BEFORE DELETE ', ' BEFORE UPDATE ');
+    else if (kind === 'freeze-body') altered = original.replace(' BEGIN ', ' BEGIN SELECT 1; ');
+    else if (kind === 'conditional-freeze') altered = original.replace(' BEGIN ', ' WHEN 0 BEGIN ');
+    db.exec(`DROP TRIGGER ${name}`);
+    if (kind !== 'missing-freeze') db.exec(altered);
+    db.close();
+    const stagedHash = crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex');
+    const sourceHash = crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex');
+    expect(() => carryMachineState(staged, live, 'project')).toThrow(
+      'ambiguous frozen docs guards',
+    );
+    expect(crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex')).toBe(
+      stagedHash,
+    );
+    expect(crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex')).toBe(
+      sourceHash,
+    );
+  });
+
+  it('refuses an owned docs guard attached to an unrelated table (T15115)', () => {
+    const staged = projectDb('staged');
+    const live = projectDb('live');
+    const db = new DatabaseSync(staged);
+    db.exec(
+      'CREATE TRIGGER t12535_track_attachments_update AFTER UPDATE ON _sync_replica BEGIN SELECT 1; END',
+    );
+    db.close();
+    const before = crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex');
+    expect(() => carryMachineState(staged, live, 'project')).toThrow(
+      'ambiguous frozen docs guards',
+    );
+    expect(crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex')).toBe(before);
+  });
+
   it('still carries unfrozen legacy docs as local state (T15115)', () => {
     const staged = projectDb('staged');
     const live = projectDb('live');
