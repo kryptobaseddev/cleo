@@ -17,7 +17,7 @@
  * - `dryRun: true` returns what would be removed without deleting.
  *
  * Consumed by:
- * - `cleo gc --worktrees` / `cleo gc --temp` (Group D)
+ * - `cleo gc worktrees` / `cleo gc temp` (Group D)
  * - `cleo doctor` orphan audit (Group C)
  *
  * @task T9043
@@ -421,22 +421,25 @@ export async function pruneOrphanWorktrees(
     if (activeTaskIds.size === 0 && existingWorktrees.length > 0) {
       // Write a structured audit warning to the quarantine audit log so the
       // operator can investigate. ZERO desktop output per binding amendment 6.
-      try {
-        const quarantineDir = join(worktreesRoot, '..', 'quarantine', 'worktrees');
-        mkdirSync(quarantineDir, { recursive: true });
-        const auditPath = join(quarantineDir, '..', 'audit.jsonl');
-        const entry = JSON.stringify({
-          ts: new Date().toISOString(),
-          action: 'prune-skip-fail-closed',
-          projectDir,
-          existingWorktreeCount: existingWorktrees.length,
-          reason:
-            'preserve set empty while worktrees exist — skipping to prevent mass-deletion (T11996 fail-closed)',
-          agentId: resolveAuditActor(),
-        });
-        appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
-      } catch {
-        // audit is best-effort
+      // A dry run writes nothing, this audit line included (T15067).
+      if (!dryRun) {
+        try {
+          const quarantineDir = join(worktreesRoot, '..', 'quarantine', 'worktrees');
+          mkdirSync(quarantineDir, { recursive: true });
+          const auditPath = join(quarantineDir, '..', 'audit.jsonl');
+          const entry = JSON.stringify({
+            ts: new Date().toISOString(),
+            action: 'prune-skip-fail-closed',
+            projectDir,
+            existingWorktreeCount: existingWorktrees.length,
+            reason:
+              'preserve set empty while worktrees exist — skipping to prevent mass-deletion (T11996 fail-closed)',
+            agentId: resolveAuditActor(),
+          });
+          appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
+        } catch {
+          // audit is best-effort
+        }
       }
       skipped += existingWorktrees.length;
       skippedFailClosed = true;
@@ -486,6 +489,23 @@ export async function pruneOrphanWorktrees(
     dryRun,
     ...(skippedFailClosed ? { skippedFailClosed: true } : {}),
   };
+}
+
+/**
+ * Ids of the project's tasks that are not terminal (not done, cancelled or
+ * archived): the preserve set for {@link pruneOrphanWorktrees} and the
+ * orphan-worktree doctor audit, so both judge the same worktrees.
+ *
+ * @param projectRoot - Project root whose task store is read.
+ * @returns The non-terminal task ids.
+ * @task T15067
+ */
+export async function loadActiveTaskIds(projectRoot: string): Promise<Set<string>> {
+  const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const { tasks } = await accessor.queryTasks({ excludeStatus: [...TERMINAL_TASK_STATUSES] });
+  return new Set(tasks.map((t) => t.id));
 }
 
 // ---------------------------------------------------------------------------

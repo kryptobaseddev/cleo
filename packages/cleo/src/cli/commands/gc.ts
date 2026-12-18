@@ -8,6 +8,7 @@
  *   cleo gc status      — show last run stats, disk%, escalation state
  *   cleo gc worktrees   — prune orphaned agent worktree directories
  *   cleo gc temp        — prune orphaned CLEO-generated temp directories
+ *   cleo gc --report    — read-only disk, RAM and stale-state report with remedies (T15067)
  *
  * The GC engine checks disk pressure on `~/.cleo/` and prunes transcripts
  * under `~/.claude/projects/` based on the five-tier threshold model.
@@ -298,7 +299,20 @@ const tempCommand = defineCommand({
 export const gcCommand = defineCommand({
   meta: {
     name: 'gc',
-    description: 'Transcript garbage collection: manual trigger and status',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
+  },
+  args: {
+    report: {
+      type: 'boolean',
+      description:
+        'Read-only report: disk, RAM and stale state, each item with its owner and dry-run-first remedy',
+      default: false,
+    },
+    stale: {
+      type: 'string',
+      description: 'With --report: idle age before a session counts as stale (default: 24h)',
+    },
   },
   subCommands: {
     run: runCommand,
@@ -306,9 +320,32 @@ export const gcCommand = defineCommand({
     worktrees: worktreesCommand,
     temp: tempCommand,
   },
-  async run({ cmd, rawArgs }) {
+  async run({ cmd, rawArgs, args }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
     if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;
-    await showUsage(cmd);
+    if (args.report !== true) {
+      await showUsage(cmd);
+      return;
+    }
+    const { collectGcReport } = await import('@cleocode/core/gc/report.js');
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    let projectRoot: string | null = null;
+    try {
+      projectRoot = getProjectRoot();
+    } catch {
+      projectRoot = null;
+    }
+    const report = await collectGcReport({
+      projectRoot,
+      ...(typeof args.stale === 'string' ? { staleAge: args.stale } : {}),
+    });
+    cliOutput(report, {
+      command: 'gc',
+      operation: 'gc.report',
+      message:
+        `GC report (read-only) — disk ${formatBytes(report.disk.totalBytes)} in ${report.disk.items.length} items, ` +
+        `RAM ${formatBytes(report.ram.totalBytes)} in ${report.ram.items.length}, ` +
+        `stale ${report.stale.items.length}`,
+    });
   },
 });

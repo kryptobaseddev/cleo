@@ -604,7 +604,14 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
   for (const sess of sessions) for (const r of subtree(tree, sess)) sessionOf.set(r.pid, sess.pid);
   const groups = new Map<
     string,
-    { count: number; rss: number; pids: number[]; sessions: Set<number>; orphans: number }
+    {
+      count: number;
+      rss: number;
+      outsideRss: number;
+      pids: number[];
+      sessions: Set<number>;
+      orphans: number;
+    }
   >();
   for (const r of rows) {
     const name = mcpServerName(r);
@@ -612,13 +619,24 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
     // Count a wrapper (`npm exec` → `node … mcp`) once: skip a server under another server.
     const parent = tree.byPid.get(r.ppid);
     if (parent && mcpServerName(parent) !== null) continue;
-    const g = groups.get(name) ?? { count: 0, rss: 0, pids: [], sessions: new Set(), orphans: 0 };
+    const g = groups.get(name) ?? {
+      count: 0,
+      rss: 0,
+      outsideRss: 0,
+      pids: [],
+      sessions: new Set(),
+      orphans: 0,
+    };
     g.count++;
-    g.rss += sumRss(subtree(tree, r));
+    const rss = sumRss(subtree(tree, r));
+    g.rss += rss;
     if (g.pids.length < 10) g.pids.push(r.pid);
     const sess = sessionOf.get(r.pid);
     if (sess !== undefined) g.sessions.add(sess);
-    else if (isOrphanParent(tree.byPid.get(r.ppid), r.ppid)) g.orphans++;
+    else {
+      g.outsideRss += rss;
+      if (isOrphanParent(tree.byPid.get(r.ppid), r.ppid)) g.orphans++;
+    }
     groups.set(name, g);
   }
   const out: Finding[] = [];
@@ -642,6 +660,8 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
         sessionsTotal: sessions.length,
         inEverySession: everySession,
         orphans: g.orphans,
+        // Copies outside every session tree; the rest are already in a session's RSS (T15067).
+        outsideSessionsRssMib: mib(g.outsideRss),
         samplePids: g.pids.map(String),
       },
       impactBytes: g.rss,

@@ -33,6 +33,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { auditOrphanWorktrees } from '../../validation/doctor/checks.js';
 import {
   CLEO_TEMP_PREFIXES,
   DEFAULT_TEMP_MAX_AGE_MS,
@@ -412,6 +413,43 @@ describe('pruneOrphanWorktrees', () => {
     // T9999 in 'other-hash' is untouched (scoped scan).
     expect(result.removed).toBe(3);
     expect(existsSync(join(other, 'T9999'))).toBe(true);
+  });
+
+  it('a dry run writes nothing, the fail-closed audit line included (T15067)', async () => {
+    const audit = join(worktreesRoot, '..', 'quarantine', 'audit.jsonl');
+    rmSync(join(worktreesRoot, '..', 'quarantine'), { recursive: true, force: true });
+
+    const dry = await pruneOrphanWorktrees({
+      worktreesRoot,
+      activeTaskIds: new Set<string>(),
+      dryRun: true,
+    });
+    expect(dry.skippedFailClosed).toBe(true);
+    expect(existsSync(audit)).toBe(false);
+
+    // Control: the real run still records why it skipped.
+    await pruneOrphanWorktrees({ worktreesRoot, activeTaskIds: new Set<string>() });
+    expect(existsSync(audit)).toBe(true);
+    rmSync(join(worktreesRoot, '..', 'quarantine'), { recursive: true, force: true });
+  });
+
+  it("the doctor's fix previews exactly the set the doctor found (T15067)", async () => {
+    mkdirSync(join(worktreesRoot, 'other-hash', 'T9999'), { recursive: true });
+    const check = auditOrphanWorktrees(worktreesRoot, new Set(['T1001']), PROJECT_HASH);
+    const found = (check.details?.['orphans'] as Array<{ path: string }>).map((o) => o.path);
+    expect(found.sort()).toEqual([join(projectDir, 'T1002'), join(projectDir, 'T1003')]);
+
+    const fix = String(check.fix);
+    expect(fix).toMatch(/^cleo gc worktrees --dry-run /);
+    const flag = (name: string) => fix.split(` --${name} `)[1]?.split(' ')[0];
+    const preview = await pruneOrphanWorktrees({
+      worktreesRoot,
+      projectHash: flag('project-hash'),
+      activeTaskIds: new Set(flag('preserve-tasks')?.split(',')),
+      dryRun: true,
+    });
+    expect(preview.skippedFailClosed).toBeUndefined();
+    expect([...preview.removedPaths, ...preview.quarantinedPaths].sort()).toEqual(found);
   });
 
   it('handles non-existent worktreesRoot gracefully', async () => {

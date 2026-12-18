@@ -2851,7 +2851,7 @@ export { adoptWorktree } from './worktree/worktree-adopt.js';
 // Test helpers (used by cleo test files)
 // ---------------------------------------------------------------------------
 
-// GC cleanup utilities — exposed for cleo gc --worktrees and cleo gc --temp (T9043)
+// GC cleanup utilities — exposed for cleo gc worktrees and cleo gc temp (T9043)
 export {
   CLEO_TEMP_PREFIXES,
   DEFAULT_TEMP_MAX_AGE_MS,
