@@ -84,13 +84,18 @@ export function buildStudioUrl(port: number, host: string): string {
  */
 export function openBrowser(url: string): void {
   try {
+    let child: ReturnType<typeof spawn> | undefined;
     if (process.platform === 'linux') {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+      child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
     } else if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+      child = spawn('open', [url], { detached: true, stdio: 'ignore' });
     } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+      child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
     }
+    // A missing opener (ENOENT) is reported asynchronously as an 'error' event,
+    // which try/catch cannot see; without a listener it crashes the process.
+    child?.on('error', () => {});
+    child?.unref();
     // Other platforms (FreeBSD, etc.) — no opener; the printed URL suffices.
   } catch {
     // Opener unavailable or spawn failed — the caller already printed the URL.
