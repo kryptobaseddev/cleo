@@ -1,12 +1,17 @@
 import type { AcceptanceGateResult } from '@cleocode/contracts';
 import { engineError } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
+import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { previewTaskGates } from '@cleocode/core/tasks/gate-preview';
 import { validateGateVerify } from '@cleocode/core/validation/engine-ops';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { reportRawError } from '../../adapters/cli.js';
 
 vi.mock('@cleocode/core/tasks/gate-preview', () => ({ previewTaskGates: vi.fn() }));
+vi.mock('@cleocode/core/memory/quality-feedback', () => ({
+  trackTaskMemoryOutcome: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock('../../lib/engine.js', () => ({
   validateSchemaOp: vi.fn(),
@@ -62,6 +67,29 @@ describe('CheckHandler operations', () => {
     // chain.validate / chain.gate removed in T11807 (Tessera/WarpChain collapse, T11764).
     expect(ops.query).not.toContain('chain.validate');
     expect(ops.query).not.toContain('chain.gate');
+  });
+
+  it('correlates verified use only after a successful gate write', async () => {
+    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: {} });
+    const response = await handler.mutate('gate.set', {
+      taskId: 'T100',
+      gate: 'implemented',
+      value: true,
+    });
+    await awaitBackgroundOps();
+    expect(response.success).toBe(true);
+    expect(trackTaskMemoryOutcome).toHaveBeenCalledWith(expect.any(String), 'T100', 'verified');
+  });
+
+  it.each([
+    { reset: true },
+    { gate: 'implemented', value: false },
+    {},
+  ])('does not treat a reset, false gate or status read as verification: %j', async (params) => {
+    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: {} });
+    await handler.mutate('gate.set', { taskId: 'T100', ...params });
+    await awaitBackgroundOps();
+    expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
   });
 
   it('returns E_INTERNAL for chain.gate (removed from check)', async () => {
@@ -172,6 +200,8 @@ describe('CheckHandler operations', () => {
     });
 
     expect(response.success).toBe(false);
+    await awaitBackgroundOps();
+    expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
     expect(response.error).toMatchObject({
       code: 'E_GATE_ADMISSION_REFUSED',
       fix: 'cleo verify T14536 --run',

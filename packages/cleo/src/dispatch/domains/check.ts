@@ -43,6 +43,7 @@ import type {
 import { resolveInvokingCheckout, resolveWorktreeRouting } from '@cleocode/core/core-paths';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import { joinCommandLine } from '@cleocode/core/tasks/command-line';
 import {
   checkComplianceRecord,
@@ -937,15 +938,22 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
       runTyped: params.runTyped,
     };
     const result = await validateGateVerify(projectRoot, gateParams);
-    // T994: Track memory usage on gate verification (fire-and-forget; must not block).
-    setImmediate(async () => {
-      try {
-        const { trackMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-        await trackMemoryUsage(projectRoot, params.taskId!, true, params.taskId!, 'verified');
-      } catch {
-        // Quality tracking errors must never surface to the verify flow
-      }
-    });
+    // T14759: status reads, resets and failed writes are not verification.
+    if (
+      result.success &&
+      !params.reset &&
+      params.value !== false &&
+      (params.gate || params.all || params.runTyped)
+    ) {
+      void trackBackgroundOp(async () => {
+        try {
+          const { trackTaskMemoryOutcome } = await import('@cleocode/core/memory/quality-feedback');
+          await trackTaskMemoryOutcome(projectRoot, params.taskId!, 'verified');
+        } catch {
+          // Quality tracking errors must never surface to the verify flow
+        }
+      });
+    }
     // T14299 + T14536: keep the verify refusal's own fix and exit code (e.g.
     // E_GATE_ADMISSION_REFUSED, exit 28) through the re-wrap.
     return wrapCoreResult(result, 'gate.set');
