@@ -18,7 +18,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { BrainCompactHit, FetchedBrainEntry, ObserveBrainResult } from '@cleocode/contracts';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
-import type { BrainSourceConfidence } from '../store/schema/memory-schema.js';
 import { classifyObservationTypeByKeywords } from './observation-type-decision.js';
 import { computeObservationQuality } from './quality-scoring.js';
 
@@ -32,6 +31,8 @@ async function globalNativeDb(): Promise<DatabaseSync> {
 
 /**
  * Save an observation to the main brain (global store).
+ * Capture method does not establish authority: new observations use agent
+ * confidence and remain unverified.
  *
  * @param params - Observation text plus optional title, type, agent and source type.
  * @returns The new observation's id, type and creation time, tagged `scope: 'global'`; when the
@@ -54,7 +55,7 @@ export async function observeGlobalBrain(params: {
   const type = params.type ?? classifyObservationTypeByKeywords(text);
   const title = params.title ?? text.slice(0, 120);
   const sourceType = params.sourceType ?? 'manual';
-  const sourceConfidence: BrainSourceConfidence = sourceType === 'manual' ? 'owner' : 'agent';
+  const sourceConfidence = 'agent';
   const createdAt = nowSql();
   // Random, not clock-based: two devices observing in one millisecond must not
   // collide, and sync never re-mints O- ids.
@@ -68,7 +69,7 @@ export async function observeGlobalBrain(params: {
     sourceType,
     agent: params.agent ?? null,
     sourceConfidence,
-    verified: sourceConfidence === 'owner',
+    verified: false,
     qualityScore: computeObservationQuality({
       text,
       title,
