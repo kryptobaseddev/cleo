@@ -214,8 +214,7 @@ const DARWIN_PRESSURE_CRITICAL = 4;
 /**
  * The headroom below which memory scores at any kernel level: a quarter of
  * RAM, at least one heavy worker's footprint ({@link GIB_PER_WORKER} GiB), and
- * never more than half of RAM. Also the ample-headroom threshold for the
- * normal-kernel swap exemption (T14530).
+ * never more than half of RAM.
  *
  * @param totalBytes - physical RAM in bytes.
  * @returns The shared Darwin headroom floor in bytes.
@@ -233,12 +232,33 @@ export function darwinHeadroomFloorBytes(totalBytes: number): number {
 }
 
 /**
+ * The headroom that exempts full swap at a normal kernel level (T14530,
+ * T15060): one heavy worker's footprint ({@link GIB_PER_WORKER} GiB), capped
+ * at {@link darwinHeadroomFloorBytes} on small machines. macOS sizes its swap
+ * file dynamically and shrinks it after a leak is killed, so swap percent of
+ * that file says little; memory that covers one spawn does.
+ *
+ * @param totalBytes - physical RAM in bytes.
+ * @returns The exemption threshold in bytes.
+ *
+ * @example
+ * ```ts
+ * swapExemptionHeadroomBytes(64 * 1024 ** 3); // 6 GiB
+ * swapExemptionHeadroomBytes(8 * 1024 ** 3);  // 4 GiB
+ * ```
+ */
+export function swapExemptionHeadroomBytes(totalBytes: number): number {
+  return Math.min(GIB_PER_WORKER * 1024 ** 3, darwinHeadroomFloorBytes(totalBytes));
+}
+
+/**
  * Whether memory is critical, not merely short (T14206): tasks are stalled
  * on memory (`full avg10` above {@link MEMORY_GATE_FULL_REFUSE_ABOVE}), macOS
  * reports its critical pressure level, or swap is at least
  * {@link CRITICAL_SWAP_FRACTION} full without proven normal-kernel headroom.
- * Only a normal kernel with headroom at least {@link darwinHeadroomFloorBytes}
- * exempts historical swap; unknown kernel or headroom readings retain the veto.
+ * Only a normal kernel with headroom at least {@link swapExemptionHeadroomBytes}
+ * exempts the swap; a warning or critical kernel level (a live leak) and
+ * unknown kernel or headroom readings retain the veto.
  * While critical, nothing starts through the latch, not even a small run.
  *
  * @param sample - a backend sample.
@@ -283,7 +303,7 @@ function criticalMemoryReason(sample: ResourceSample): string | null {
   const total = d.swapTotalBytes;
   if (used === null || total === null || total <= 0 || !(used / total >= CRITICAL_SWAP_FRACTION))
     return null;
-  const floor = darwinHeadroomFloorBytes(d.totalBytes);
+  const floor = swapExemptionHeadroomBytes(d.totalBytes);
   const headroom = d.reclaimableBytes ?? sample.memAvailableBytes;
   const floorKnown = Number.isFinite(floor) && floor > 0;
   const headroomKnown = headroom !== null && Number.isFinite(headroom);
