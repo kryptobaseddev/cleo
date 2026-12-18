@@ -33,9 +33,15 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { getCleoPlatformPaths } from '@cleocode/paths';
+import {
+  readScratchRecord,
+  type SweepScratchOptions,
+  type SweepScratchResult,
+  sweepScratch,
+} from '../paths.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ---------------------------------------------------------------------------
@@ -149,7 +155,7 @@ function physicalPath(path: string): string {
  * @task T15062
  */
 export function gcTempAllowedRoots(): string[] {
-  return [tmpdir(), '/private/tmp', getCleoPlatformPaths().temp];
+  return [tmpdir(), '/private/tmp', getCleoPlatformPaths().temp]; // scratch-allowed: lists temp roots to prune
 }
 
 /**
@@ -178,7 +184,7 @@ export function validateGcTempOptions(
       error: `--max-age-hours must be a positive finite number, got "${raw.maxAgeHours}"`,
     };
   }
-  const tempDir = physicalPath(raw.tempDir ?? tmpdir());
+  const tempDir = physicalPath(raw.tempDir ?? tmpdir()); // scratch-allowed: temp root to prune
   const inside = allowedRoots
     .map(physicalPath)
     .some((root) => tempDir === root || tempDir.startsWith(root.endsWith(sep) ? root : root + sep));
@@ -526,7 +532,7 @@ export async function loadActiveTaskIds(projectRoot: string): Promise<Set<string
  * @task T9043
  */
 export function pruneOrphanTempDirs(options: PruneOrphanTempDirsOptions = {}): CleanupResult {
-  const { maxAgeMs = DEFAULT_TEMP_MAX_AGE_MS, tempDir = tmpdir(), dryRun = false } = options;
+  const { maxAgeMs = DEFAULT_TEMP_MAX_AGE_MS, tempDir = tmpdir(), dryRun = false } = options; // scratch-allowed: temp root to prune
 
   const removed: string[] = [];
   const errors: Array<{ path: string; reason: string }> = [];
@@ -614,7 +620,7 @@ export function pruneOrphanTempDirs(options: PruneOrphanTempDirsOptions = {}): C
  */
 export function listOrphanTempDirs(
   maxAgeMs: number = DEFAULT_TEMP_MAX_AGE_MS,
-  tempDir: string = tmpdir(),
+  tempDir: string = tmpdir(), // scratch-allowed: temp root to audit
 ): OrphanEntry[] {
   const orphans: OrphanEntry[] = [];
   const now = Date.now();
@@ -712,4 +718,91 @@ export function listOrphanWorktrees(
   }
 
   return orphans.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+// ---------------------------------------------------------------------------
+// Public API — scratch reclaim (T15068)
+// ---------------------------------------------------------------------------
+
+/** Options for {@link reclaimScratch}. */
+export interface ReclaimScratchOptions extends SweepScratchOptions {
+  /** Liveness and start-time probe override (tests). @defaultValue the worktree package's `probeProcess` */
+  probe?: (pid: number) => { alive: boolean; startedAt: string | null };
+}
+
+/** Result of {@link reclaimScratch}. */
+export interface ReclaimScratchResult extends SweepScratchResult {
+  /** Scratch worktrees disposed of (or that would be, in a dry run). */
+  disposedWorktrees: string[];
+  /** Scratch worktrees kept, with the reason (owner alive or unproven, or disposal refused). */
+  keptWorktrees: Array<{ path: string; reason: string }>;
+}
+
+/**
+ * Sweep CLEO's scratch root ({@link sweepScratch}), then dispose of the scratch
+ * worktrees it holds (the merged-gate checkouts) whose owner is proven dead.
+ *
+ * A worktree is disposed of only when its record names this host and its
+ * owner pid is gone, or that pid now belongs to a process with another start
+ * time (a reused pid). Removal goes through the worktree package's
+ * `disposeWorktree` (arch gate 41), which keeps a worktree whose work is not
+ * provably preserved; the record goes once the worktree is gone.
+ *
+ * @param options - Root, clock, dry-run and probe overrides.
+ * @returns The sweep result plus the worktrees disposed of and kept.
+ *
+ * @task T15068
+ */
+export async function reclaimScratch(
+  options: ReclaimScratchOptions = {},
+): Promise<ReclaimScratchResult> {
+  const sweep = sweepScratch(options);
+  const result: ReclaimScratchResult = { ...sweep, disposedWorktrees: [], keptWorktrees: [] };
+  if (sweep.heldWorktrees.length === 0) return result;
+  // Lazy: setup-global imports this module, and gate jobs run without worktree's dist (T13696).
+  const { disposeWorktree, probeProcess } = await import('@cleocode/worktree');
+  const probe = options.probe ?? probeProcess;
+  const host = hostname();
+  for (const worktreePath of sweep.heldWorktrees) {
+    const record = readScratchRecord(`${worktreePath}.json`);
+    if (record === null || record.host !== host) {
+      result.keptWorktrees.push({
+        path: worktreePath,
+        reason: record === null ? 'no owner record' : `owner on host ${record.host}`,
+      });
+      continue;
+    }
+    const owner = probe(record.pid);
+    const reused =
+      owner.alive &&
+      typeof record.pidStart === 'string' &&
+      owner.startedAt !== null &&
+      owner.startedAt !== record.pidStart;
+    if (owner.alive && !reused) {
+      result.keptWorktrees.push({ path: worktreePath, reason: `owner pid ${record.pid} alive` });
+      continue;
+    }
+    const disposal = disposeWorktree({
+      worktreePath,
+      taskId: null,
+      reason: 'gc-scratch',
+      dryRun: options.dryRun === true,
+    });
+    if (disposal.keptReason !== undefined) {
+      result.keptWorktrees.push({ path: worktreePath, reason: disposal.keptReason });
+      continue;
+    }
+    if (disposal.removed) {
+      try {
+        rmSync(`${worktreePath}.json`, { force: true });
+      } catch (err) {
+        result.errors.push({
+          path: `${worktreePath}.json`,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    result.disposedWorktrees.push(worktreePath);
+  }
+  return result;
 }

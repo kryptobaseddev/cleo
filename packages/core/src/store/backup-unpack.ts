@@ -38,6 +38,7 @@ import type { Ajv as AjvInstance, ValidateFunction } from 'ajv';
 import { default as Ajv2020Import } from 'ajv/dist/2020.js';
 import { default as addFormatsImport } from 'ajv-formats';
 import { extract as tarExtract } from 'tar';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { decryptBundle, isEncryptedBundle } from './backup-crypto.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 
@@ -374,12 +375,12 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
   }
 
   // ----- Step 4: Create staging directory -----------------------------------
-  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-unpack-'));
+  const stagingDir = allocateScratch({ owner: 'store/backup-unpack', purpose: 'staging' });
 
   // From here on, any failure must clean up stagingDir (and tmpDecryptedPath).
   const cleanup = (): void => {
     try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
+      releaseScratch(stagingDir);
     } catch {
       // best-effort
     }
@@ -578,7 +579,7 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
  */
 export function cleanupStaging(stagingDir: string): void {
   try {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    releaseScratch(stagingDir);
   } catch {
     // best-effort — do not throw on cleanup
   }

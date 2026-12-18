@@ -77,7 +77,11 @@ export interface SectionRules {
   excludedDirs: Readonly<Record<string, string>>;
   /** Directory basenames excluded at ANY depth, with a reason. */
   excludedDirNamesAnywhere: Readonly<Record<string, string>>;
-  /** Files (relative paths) never exported, not even in encrypted bundles, with a reason. */
+  /**
+   * Files (relative paths) never exported, not even in encrypted bundles, with
+   * a reason. A key starting with `*` matches any file whose relative path
+   * ends with the rest (`*.db.bak`).
+   */
   excludedFiles?: Readonly<Record<string, string>>;
   /** Returns the remedy when `relPath` is a secret, else null. */
   secretRemedy: (relPath: string) => string | null;
@@ -291,6 +295,16 @@ function measureDir(absDir: string): { bytes: number; fileCount: number; complet
   return { bytes, fileCount, complete: true };
 }
 
+function matchExcludedFile(relPath: string, rules: SectionRules): string | null {
+  const files = rules.excludedFiles ?? {};
+  const exact = files[relPath];
+  if (exact !== undefined) return exact;
+  for (const [key, reason] of Object.entries(files)) {
+    if (key.startsWith('*') && relPath.endsWith(key.slice(1))) return reason;
+  }
+  return null;
+}
+
 function matchExcludedDir(relPath: string, name: string, rules: SectionRules): string | null {
   const anywhere = rules.excludedDirNamesAnywhere[name];
   if (anywhere !== undefined) return anywhere;
@@ -348,8 +362,8 @@ function classifyFile(
     });
     return;
   }
-  const never = rules.excludedFiles?.[relPath];
-  if (never !== undefined) {
+  const never = matchExcludedFile(relPath, rules);
+  if (never !== null) {
     let size = 0;
     try {
       size = fs.lstatSync(abs).size;

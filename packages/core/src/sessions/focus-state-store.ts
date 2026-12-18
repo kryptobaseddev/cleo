@@ -188,7 +188,7 @@ async function adoptLegacyFocus(
   const legacy = await accessor.getMetaValue<TaskWorkState>(LEGACY_FOCUS_STATE_KEY);
   const pointer = legacy?.currentTask ?? null;
   if (!pointer) return null;
-  if (staleFocusPointer(pointer, (await accessor.loadSingleTask(pointer))?.status)) return null;
+  if (staleFocusPointer(pointer, await pointedTaskStatus(accessor, pointer))) return null;
   const key = focusStateKey(sessionId);
   const adopt = async (
     set: (k: string, v: TaskWorkState) => Promise<void>,
@@ -448,6 +448,20 @@ export function staleFocusWarning(
 export interface LiveFocusAccessor extends FocusStateMetaAccessor {
   /** Load one task by id (any status, archived included); null when missing. */
   loadSingleTask(taskId: string): Promise<{ status: string } | null>;
+  /** One task's status alone (T15079); preferred over {@link loadSingleTask} when present. */
+  loadTaskStatus?(taskId: string): Promise<string | null>;
+}
+
+/**
+ * The live status of the pointed task, or undefined when it is missing. Reads
+ * the status column alone when the accessor can (T15079).
+ */
+async function pointedTaskStatus(
+  accessor: LiveFocusAccessor,
+  taskId: string,
+): Promise<string | undefined> {
+  if (accessor.loadTaskStatus) return (await accessor.loadTaskStatus(taskId)) ?? undefined;
+  return (await accessor.loadSingleTask(taskId))?.status;
 }
 
 /** A focus read validated against the pointed task's live status (T12684). */
@@ -488,7 +502,7 @@ export async function readLiveFocus(
   if (!pointer) return { state, currentTask: null, staleFocus: null };
   const staleFocus = staleFocusPointer(
     pointer,
-    (known?.get(pointer) ?? (await accessor.loadSingleTask(pointer)))?.status,
+    known?.get(pointer)?.status ?? (await pointedTaskStatus(accessor, pointer)),
   );
   return { state, currentTask: staleFocus ? null : pointer, staleFocus };
 }

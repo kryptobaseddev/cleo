@@ -73,11 +73,11 @@ import type {
   ProcessCaptureOptions,
   ProcessCaptureResult,
 } from '@cleocode/contracts/resource-governor';
-import { boundedExecOptions, findOnPath } from '@cleocode/paths';
+import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/paths';
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
-import { getProjectRoot } from '../paths.js';
+import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import { truncateString } from '../render/helpers.js';
 import {
@@ -981,15 +981,32 @@ export function mergedGateVerifyCommand(
 ): string {
   const nodeModules = join(root, 'node_modules');
   const checkout = '"$cleo_gate_checkout"';
+  // T15068: the checkout lives in CLEO's scratch root with a registry record
+  // (owner pid and start time = this shell), so when the shell dies cleo gc and
+  // the janitor dispose of it through disposeWorktree (reclaimScratch).
+  const scratchRoot = getCleoScratchRoot();
+  // The record is written when the shell runs (not when this string is
+  // built), so the printed command stays the same between calls.
+  const record =
+    `node -e 'const [d, p, s = ""] = process.argv.slice(1); const n = Date.now(); ` +
+    `require("fs").writeFileSync(d + ".json", JSON.stringify({ schemaVersion: 1, ` +
+    `owner: "tasks/gate-runner", purpose: "gate-checkout", pid: Number(p), ` +
+    `host: require("os").hostname(), createdAt: new Date(n).toISOString(), ` +
+    `expiresAt: new Date(n + ${DEFAULT_SCRATCH_TTL_MS}).toISOString(), ` +
+    `pidStart: s.trim().replace(/\\s+/g, " ") || null }))' "$cleo_gate_checkout" "$$" ` +
+    // The owner's start time, so a reused pid is not mistaken for the owner.
+    `"$(TZ=UTC LC_ALL=C LANG=C ps -o lstart= -p $$ 2>/dev/null)"`;
   return (
-    `( cleo_gate_checkout=$(mktemp -d) && git -C ${shellArg(root)} worktree add --detach ${checkout} ${shellArg(mergeSha)} || exit; ` +
+    `( mkdir -p ${shellArg(scratchRoot)} && ` +
+    `cleo_gate_checkout=$(mktemp -d ${shellArg(join(scratchRoot, 'tasks-gate-runner-gate-checkout-XXXXXX'))}) && ` +
+    `${record} && git -C ${shellArg(root)} worktree add --detach ${checkout} ${shellArg(mergeSha)} || exit; ` +
     `cleo_gate_cleanup() { ` +
     // Untracked, non-ignored install artefacts only; a quoted (unusual) path matches no pattern and is kept.
     `git -C ${checkout} ls-files --others --exclude-standard --directory | while IFS= read -r p; do ` +
     `case "$p" in node_modules|node_modules/|*/node_modules|*/node_modules/|.pnpm-store|.pnpm-store/) ` +
     // No trailing slash: rm -rf on "link/" could follow the root node_modules link.
     `rm -rf "$cleo_gate_checkout/\${p%/}";; esac; done; ` +
-    `git -C ${shellArg(root)} worktree remove ${checkout} || ` +
+    `git -C ${shellArg(root)} worktree remove ${checkout} && rm -f "$cleo_gate_checkout.json" || ` +
     `echo "cleo: kept the gate checkout $cleo_gate_checkout (git worktree remove refused)" >&2; }; ` +
     `trap 'cleo_gate_cleanup; exit 130' INT; trap 'cleo_gate_cleanup; exit 143' TERM; ` +
     `( cd ${checkout} && ` +
