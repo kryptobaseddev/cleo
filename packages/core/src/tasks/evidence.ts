@@ -56,6 +56,7 @@ import {
   E_EVIDENCE_GIT_ROOT,
   findNestedGitWorkTrees,
   findWorkTreeContainingCommit,
+  gitProbe,
   gitToplevel,
   isGitWorkTree,
   resolveDeclaredEvidenceGitRoot,
@@ -2007,23 +2008,10 @@ export function resolveEvidenceExecutionRoot(
   const declared = resolveDeclaredEvidenceGitRoot(projectRoot);
   if (declared !== null) return gitToplevel(declared.path) ?? declared.path;
 
-  let toplevel: string | null = null;
-  try {
-    toplevel =
-      execFileSync(
-        'git',
-        ['rev-parse', '--show-toplevel'],
-        boundedExecOptions({
-          cwd,
-          encoding: 'utf-8',
-          // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
-          env: discoveryEnv(),
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      ).trim() || null;
-  } catch {
-    toplevel = null; // not a git checkout — try the store root and its children
-  }
+  // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE (gitProbe
+  // strips them). Null when cwd is not a git checkout — try the store root and its
+  // children. T15078: gitProbe asks once per cwd inside a query scope.
+  const toplevel: string | null = gitProbe(cwd, ['rev-parse', '--show-toplevel']) || null;
 
   const sameProject = (a: string, b: string): boolean => {
     const norm = (x: string): string => {

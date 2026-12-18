@@ -29,13 +29,13 @@
  * @task T12635
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, matchesGlob, relative } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { boundedExecOptions } from '@cleocode/paths';
 import { originDefaultMergeBase } from '../git/base-ref.js';
+import { gitOutput } from '../git/work-tree.js';
 import { pushWarning } from '../output.js';
 import { isCiDocumentPath, readCiSatisfies } from '../release/ci-evidence.js';
 import { LIGHT_FOOTPRINT_BYTES } from '../resources/admission-ledger.js';
@@ -789,20 +789,9 @@ export function buildAffectedTestCommand(
   return { cmd: expanded[0] ?? '', args: expanded.slice(1) };
 }
 
+/** Read-only git in `cwd`, trimmed; `null` on failure. Reads share a query scope (T15078). */
 function git(cwd: string, args: readonly string[]): string | null {
-  try {
-    return execFileSync(
-      'git',
-      args,
-      boundedExecOptions({
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
-    ).trim();
-  } catch {
-    return null;
-  }
+  return gitOutput(cwd, args)?.trim() ?? null;
 }
 
 /**

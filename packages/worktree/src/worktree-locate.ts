@@ -38,6 +38,7 @@
  * @task T12086
  */
 
+import { cachedQuery } from '@cleocode/paths';
 import { getGitRoot, gitSync } from './git.js';
 
 /** A worktree as git itself reports it. */
@@ -149,7 +150,11 @@ export function listRegisteredWorktrees(projectRoot: string): LocatedWorktree[] 
  * @task T10866
  */
 export function readWorktreePorcelain(cwd: string): LocatedWorktree[] {
-  return parseWorktreePorcelain(gitSync(['worktree', 'list', '--porcelain'], cwd));
+  // T15078: one read per cwd inside a read-only command's query scope.
+  const porcelain = cachedQuery(`git\0worktree\0list\0--porcelain\0${cwd}`, () =>
+    gitSync(['worktree', 'list', '--porcelain'], cwd),
+  );
+  return parseWorktreePorcelain(porcelain);
 }
 
 /**

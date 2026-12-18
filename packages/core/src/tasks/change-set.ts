@@ -41,7 +41,8 @@ import type {
 } from '@cleocode/contracts';
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
 import { boundedExecOptions } from '@cleocode/paths';
-import { resolveOriginDefault } from '../git/base-ref.js';
+import { originDefaultMergeBase, resolveOriginDefault } from '../git/base-ref.js';
+import { gitOutput } from '../git/work-tree.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
 import {
@@ -185,23 +186,9 @@ export interface DeriveChangeSetInput {
   commit?: string;
 }
 
-/** Run git read-only in `cwd`; `null` on any failure. */
+/** Run git in `cwd`; `null` on any failure. Reads share a query scope (T15078). */
 function git(cwd: string, args: readonly string[], timeoutMs?: number): string | null {
-  try {
-    return execFileSync(
-      'git',
-      args,
-      boundedExecOptions({
-        ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 64 * 1024 * 1024,
-      }),
-    ).trimEnd();
-  } catch {
-    return null;
-  }
+  return gitOutput(cwd, args, timeoutMs)?.trimEnd() ?? null;
 }
 
 /** The files a merged change is compared on (a merge commit, its files and root). */
@@ -552,8 +539,8 @@ export async function defaultListMergedPrs(
   executionRoot: string,
   opts: { timeoutMs?: number } = {},
 ): Promise<{ ok: true; prs: MergedPrSummary[] } | { ok: false; reason: string }> {
-  const { isGhCliAvailable } = await import('../release/github-pr.js');
-  if (!isGhCliAvailable()) return { ok: false, reason: 'gh CLI is not available on PATH' };
+  // T15078: no `gh --version` probe first; a gh missing from PATH fails the first
+  // query with ENOENT, which reads as the same answer one process sooner.
   const fields = 'number,title,body,headRefName,mergedAt';
   const queries: string[][] = [
     ['--search', taskId],
@@ -578,6 +565,8 @@ export async function defaultListMergedPrs(
         if (typeof row?.number === 'number') byNumber.set(row.number, row);
       }
     } catch (err) {
+      if ((err as { code?: unknown }).code === 'ENOENT')
+        return { ok: false, reason: 'gh CLI is not available on PATH' };
       return {
         ok: false,
         reason: `gh pr list failed: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`,
@@ -1599,7 +1588,9 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
     return false;
   }
   const commitSha = git(root, ['rev-parse', headRef]);
-  const mergeBase = git(root, ['merge-base', baseRef, headRef]);
+  // T15078: for HEAD this is the question base-ref answers for every caller.
+  const mergeBase =
+    headRef === 'HEAD' ? originDefaultMergeBase(root) : git(root, ['merge-base', baseRef, headRef]);
   if (!commitSha || !mergeBase || commitSha === mergeBase) return false;
 
   const diff = parseNameStatus(

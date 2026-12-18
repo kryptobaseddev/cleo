@@ -68,7 +68,7 @@ import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedQuery, clearQueryCache } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger.js';
@@ -1228,6 +1228,9 @@ function spawnCmd(
   envOverlay?: Readonly<Record<string, string>>,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<CommandResult> {
+  // T15078: a project tool may change the working tree, so no tree or git answer
+  // cached before or during its run is reused after it.
+  if (cmd !== 'git') clearQueryCache();
   return new Promise((resolve) => {
     const stdoutBuf = new TailBuffer(STREAM_TAIL_CAP_BYTES);
     const stderrBuf = new TailBuffer(STREAM_TAIL_CAP_BYTES);
@@ -1275,6 +1278,7 @@ function spawnCmd(
 
     let spawnError: string | null = null;
     const finalise = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      if (cmd !== 'git') clearQueryCache();
       clearTimers();
       untrackGroup();
       syncTerminationCleanup();
@@ -1642,7 +1646,8 @@ export const MAX_UNTRACKED_HASH_BYTES = 5 * 1024 * 1024;
  * @task T12958
  */
 export async function captureTreeHash(root: string): Promise<string | null> {
-  return (await captureTree(root)).tree;
+  // T15078: one capture per root inside a query scope; a project tool run clears it.
+  return cachedQuery(`tree-hash\0${root}`, async () => (await captureTree(root)).tree);
 }
 
 /**

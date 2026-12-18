@@ -60,7 +60,11 @@ async function runBatchDone(
 ): Promise<void> {
   if (plan) {
     const { planTaskDone } = await import('@cleocode/core/tasks/done-plan.js');
-    const plans = await Promise.all(taskIds.map((id) => planTaskDone(id, options)));
+    const { withQueryCache } = await import('@cleocode/paths');
+    // T15078: one query scope for the invocation; the plans share each git/gh answer.
+    const plans = await withQueryCache(() =>
+      Promise.all(taskIds.map((id) => planTaskDone(id, options))),
+    );
     const data = { plans: plans.map((p, i) => ({ taskId: taskIds[i], ...p })) };
     return cliOutput(data, { command: 'done', operation: 'tasks.done.plan' });
   }
@@ -293,7 +297,8 @@ export const doneCommand = defineCommand({
       return;
     }
     if (args.plan === true) {
-      const plan = await planTaskDone(args.taskId, options);
+      const { withQueryCache } = await import('@cleocode/paths');
+      const plan = await withQueryCache(() => planTaskDone(args.taskId, options));
       if (!plan.success) {
         cliError(plan.error.message, plan.error.code, { fix: plan.error.fix });
         process.exitCode = plan.error.exitCode ?? 1;

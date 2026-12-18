@@ -57,7 +57,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedQuery } from '@cleocode/paths';
 import { type HeavyToolEnv, heavyToolEnv, isHeavyTool, parseHeapFlags } from './heavy-tool-env.js';
 import { DISABLE_ENV, MEMORY_MAX_ENV } from './heavy-tool-limit.js';
 import type { CanonicalTool } from './tool-resolver.js';
@@ -80,6 +80,14 @@ const INSTALL_SNAPSHOTS = [
 
 /** Directories of every tracked `package.json`, relative to `root`. */
 function workspacePackageDirs(root: string): string[] {
+  // T15078: one listing per root inside a query scope.
+  // A failed listing (null) is not cached and falls back to the root alone.
+  return (
+    cachedQuery(`workspace-package-dirs\0${root}`, () => listWorkspacePackageDirs(root)) ?? ['.']
+  );
+}
+
+function listWorkspacePackageDirs(root: string): string[] | null {
   try {
     const out = execFileSync(
       'git',
@@ -97,7 +105,7 @@ function workspacePackageDirs(root: string): string[] {
       .map((f) => dirname(f))
       .sort();
   } catch {
-    return ['.'];
+    return null;
   }
 }
 

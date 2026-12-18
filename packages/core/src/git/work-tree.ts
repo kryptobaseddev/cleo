@@ -23,7 +23,12 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  cachedQuery,
+  clearQueryCache,
+  isGitWriteInvocation,
+} from '@cleocode/paths';
 
 /**
  * Error code for "no git work tree at or above the evidence execution root".
@@ -97,10 +102,21 @@ export function discoveryEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   return copy;
 }
 
-/** Run a `git` probe in `dir`, returning trimmed stdout or `null` on any failure. */
-function gitProbe(dir: string, args: readonly string[]): string | null {
-  try {
-    const out = execFileSync(
+/**
+ * Run a read-only `git` probe in `dir` with the ambient repository variables
+ * stripped; asked once per `dir` and argv inside a query scope (T15078).
+ *
+ * @param dir - Directory git runs in.
+ * @param args - Git arguments, without `git`.
+ * @returns Trimmed stdout, or `null` on any failure.
+ * @example
+ * ```ts
+ * gitProbe('/repo', ['rev-parse', '--show-toplevel']); // '/repo'
+ * ```
+ */
+export function gitProbe(dir: string, args: readonly string[]): string | null {
+  const out = cachedGitAnswer(`git-probe\0${args.join('\0')}\0${dir}`, () =>
+    execFileSync(
       'git',
       ['--no-optional-locks', ...args],
       boundedExecOptions({
@@ -109,11 +125,81 @@ function gitProbe(dir: string, args: readonly string[]): string | null {
         env: discoveryEnv(),
         stdio: ['ignore', 'pipe', 'ignore'],
       }),
+    ),
+  );
+  return out === null ? null : out.trim();
+}
+
+/**
+ * Run `git` in `cwd` with the caller's environment and return its raw stdout,
+ * or `null` on any failure (a non-zero exit included). Inside a query scope a
+ * read is asked once per `cwd` and argv, shared by every helper that reads
+ * through here; a write (`fetch`, `add`, ...) runs uncached and clears the
+ * scope (T15078).
+ *
+ * @param cwd - Directory git runs in.
+ * @param args - Git arguments, without `git`.
+ * @param timeoutMs - Deadline for this call (default: the bounded-exec default).
+ * @returns Raw stdout (untrimmed), or `null` on failure.
+ * @example
+ * ```ts
+ * gitOutput('/repo', ['rev-parse', 'HEAD'])?.trim(); // '1a2b…'
+ * ```
+ */
+export function gitOutput(cwd: string, args: readonly string[], timeoutMs?: number): string | null {
+  const run = (): string =>
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+      }),
     );
-    return out.trim();
+  if (!isGitWriteInvocation(args)) return cachedGitAnswer(`git\0${args.join('\0')}\0${cwd}`, run);
+  let out: string | null = null;
+  try {
+    out = run();
   } catch {
-    return null;
+    out = null;
   }
+  clearQueryCache();
+  return out;
+}
+
+/**
+ * The answer to one read-only git query, kept for the active query scope
+ * (T15078). A query git answered by exiting (output, or a non-zero status such
+ * as "no such ref") is cached; one that timed out, was killed or could not
+ * spawn is a failure, never cached, so the next ask runs git again.
+ *
+ * @param key - The query: argv, cwd and anything else its answer depends on.
+ * @param run - Runs git; throws on a non-zero exit, as `execFileSync` does.
+ * @returns Stdout, or `null` when git failed or exited non-zero.
+ * @example
+ * ```ts
+ * cachedGitAnswer(`git\0rev-parse\0HEAD\0${cwd}`, () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }));
+ * ```
+ */
+export function cachedGitAnswer(key: string, run: () => string): string | null {
+  const answer = cachedQuery(key, (): { out: string | null } | null => {
+    try {
+      return { out: run() };
+    } catch (err) {
+      return exitedWithStatus(err) ? { out: null } : null;
+    }
+  });
+  return answer?.out ?? null;
+}
+
+/** True when the failed child exited by itself with a status: a definite answer from git. */
+function exitedWithStatus(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') return false;
+  const e = err as { status?: unknown; signal?: unknown; code?: unknown };
+  return typeof e.status === 'number' && e.signal == null && e.code !== 'ETIMEDOUT';
 }
 
 /** Resolve symlinks where possible, falling back to a plain absolute path. */

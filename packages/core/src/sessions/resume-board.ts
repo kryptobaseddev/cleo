@@ -50,6 +50,7 @@ import type {
   TaskVerification,
   TaskWaitingOn,
 } from '@cleocode/contracts';
+import { withQueryCache } from '@cleocode/paths';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -797,6 +798,15 @@ function pageCoverage(
 export async function computeResumeBoard(
   projectRoot: string,
   options: ResumeBoardOptions = {},
+): Promise<ResumeBoard> {
+  // T15078: one board read asks each git/gh question once (the worktree list is
+  // read by session recovery and by the worktree inventory).
+  return withQueryCache(() => readResumeBoard(projectRoot, options));
+}
+
+async function readResumeBoard(
+  projectRoot: string,
+  options: ResumeBoardOptions,
 ): Promise<ResumeBoard> {
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);

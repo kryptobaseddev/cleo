@@ -39,6 +39,26 @@ vi.mock('../../resources/top-memory.js', async (importOriginal) => ({
   topMemoryConsumers: () => [],
 }));
 
+// T15078: a pass-through spy on every synchronous child process, so the
+// query-scope tests can count git and gh invocations.
+const spawned = vi.hoisted(() => [] as string[]);
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const execFileSync = ((file: string, ...rest: unknown[]) => {
+    const args = Array.isArray(rest[0]) ? (rest[0] as string[]) : [];
+    const options = (Array.isArray(rest[0]) ? rest[1] : rest[0]) as { cwd?: string } | undefined;
+    spawned.push(`${file} ${args.join(' ')} @ ${options?.cwd ?? ''}`);
+    return (actual.execFileSync as (...a: unknown[]) => unknown)(file, ...rest);
+  }) as typeof actual.execFileSync;
+  return { ...actual, execFileSync };
+});
+
+/** git and gh command lines (done plan) that ran more than once. */
+function repeatedQueries(): string[] {
+  const queries = spawned.filter((c) => /^(git|gh) /.test(c));
+  return [...new Set(queries.filter((c, i) => queries.indexOf(c) !== i))];
+}
+
 import { engineSuccess } from '../../engine-result.js';
 import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
 import { ResourceMonitor } from '../../resources/monitor.js';
@@ -56,6 +76,7 @@ import {
   type DeriveTaskEvidenceOptions,
   deriveTaskEvidence,
   notReadyReason,
+  planTaskDone,
 } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import {
@@ -3093,5 +3114,23 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
     expect(after.blockers).toEqual([]);
     expect(after.waivers).toEqual([waiver]);
     expect(after.readyReason).toContain(`cancelled and closed by waiver ${waiver.id}`);
+  });
+});
+
+describe('query scope (T15078)', () => {
+  it('planTaskDone asks each distinct git or gh query once', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    await cacheTestPass();
+    spawned.length = 0;
+    const plan = await planTaskDone(id, { projectRoot: root, cwd: root, deps });
+    expect(plan.success).toBe(true);
+    expect(spawned.some((c) => c.startsWith('git worktree list --porcelain'))).toBe(true);
+    expect(repeatedQueries()).toEqual([]);
+    // Without planTaskDone's scope the same derivation repeats queries: the
+    // scope, not the fixture, is what removes them.
+    spawned.length = 0;
+    await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(repeatedQueries()).not.toEqual([]);
   });
 });

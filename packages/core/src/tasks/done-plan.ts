@@ -24,7 +24,6 @@
  * @task T12623
  */
 
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type {
@@ -45,10 +44,11 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { withQueryCache } from '@cleocode/paths';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
+import { gitOutput } from '../git/work-tree.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.js';
@@ -253,21 +253,12 @@ const defaultPreviewEvidence: DoneEvidencePreview = async (storeRoot, taskId, ga
       };
 };
 
-/** `git` read in `cwd`, trimmed; `null` on failure (a non-zero exit included). */
+/**
+ * `git` read in `cwd`, trimmed; `null` on failure (a non-zero exit included).
+ * Shares the plan's query scope with every other reader (T15078).
+ */
 function gitRead(cwd: string, args: readonly string[]): string | null {
-  try {
-    return execFileSync(
-      'git',
-      args,
-      boundedExecOptions({
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
-    ).trim();
-  } catch {
-    return null;
-  }
+  return gitOutput(cwd, args)?.trim() ?? null;
 }
 
 /**
@@ -1837,7 +1828,8 @@ export async function planTaskDone(
   opts: DeriveTaskEvidenceOptions = {},
 ): Promise<EngineResult<DonePlan>> {
   try {
-    return engineSuccess(await deriveTaskEvidence(taskId, opts));
+    // T15078: the plan is read-only, so each git/gh question is asked once.
+    return engineSuccess(await withQueryCache(() => deriveTaskEvidence(taskId, opts)));
   } catch (err) {
     // @sync-invariant none:input-shape the read-only plan writes nothing; its failure is reported as is
     return cleoErrorToEngineResult<DonePlan>(err, 'E_DONE_PLAN_FAILED', 'cleo done --plan failed');
