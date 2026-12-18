@@ -269,8 +269,8 @@ export async function listWorktrees(
     // T14236: every git test uses the worktree's OWN HEAD. A detached entry's
     // branch is the literal 'HEAD', which from projectRoot named the primary
     // checkout's commit.
-    const lastActivityMs =
-      (entry.head ? (commitTimes.get(entry.head) ?? null) : null) ?? mtimeMs(entry.path);
+    const headTime = entry.head ? commitTimes.get(entry.head) : undefined;
+    const lastActivityMs = headTime ?? mtimeMs(entry.path);
     const lastActivity = new Date(lastActivityMs).toISOString();
     const isPrimary = isPrimaryWorktree(entry.path, primaryWorktreePath);
     const isMerged =
