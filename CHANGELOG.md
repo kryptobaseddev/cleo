@@ -1,5 +1,16 @@
 # Changelog
 
+## [2026.12.11] (2026-12-18)
+
+### Added
+
+- A host signed in to Cleo Nexus links AgentMBX by itself, with no second sign-in, and says so when it cannot _(provenance: [T15015](https://github.com/kryptobaseddev/cleo/search?q=T15015&type=commits))_
+
+### Fixed
+
+- briefing lessons list this project's records first, newest first, then global lessons, and a project observation from the last hour appears in the next briefing _(provenance: [T15050](https://github.com/kryptobaseddev/cleo/search?q=T15050&type=commits))_
+- cleo doctor sync-journal --repair no longer counts rows kept local by their identity spec as rows without uid _(provenance: [T15056](https://github.com/kryptobaseddev/cleo/search?q=T15056&type=commits))_
+
 ## [2026.12.10] (2026-12-17)
 
 ### Added

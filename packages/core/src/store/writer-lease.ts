@@ -941,6 +941,13 @@ function tryClaimOnce(
             `VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`,
         )
         .run(scope, lane, holderId, process.pid, nextEpoch, now, now, ttlMs);
+      // Prune the lane's released rows (T15075). Every claim used to leave one
+      // behind, so the MAX(epoch) scan above grew without bound (154k rows on a
+      // real store). The new active row carries the highest epoch, so dropping
+      // the released ones keeps the epoch fence monotonic and the lane at one row.
+      nativeDb
+        .prepare(`DELETE FROM ${WRITER_LEASES_TABLE} WHERE scope = ? AND lane = ? AND active = 0`)
+        .run(scope, lane);
       nativeDb.exec('COMMIT');
       return nextEpoch;
     }
