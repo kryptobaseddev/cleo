@@ -39,6 +39,7 @@ import {
   listOrphanWorktrees,
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
+  VITEST_FORK_SANDBOX_PREFIX,
 } from '../cleanup.js';
 
 // ---------------------------------------------------------------------------
@@ -141,6 +142,25 @@ describe('pruneOrphanTempDirs', () => {
     expect(result.dryRun).toBe(true);
     // Must NOT have actually deleted it.
     expect(existsSync(old)).toBe(true);
+  });
+
+  it('prunes vitest fork sandboxes older than 2 days by age, dry run first (T15062)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const stale = mkdtempSync(join(tempBase, VITEST_FORK_SANDBOX_PREFIX));
+    const recent = mkdtempSync(join(tempBase, VITEST_FORK_SANDBOX_PREFIX));
+    backdateMtime(stale, 3 * DAY_MS);
+    backdateMtime(recent, DAY_MS);
+
+    const dry = pruneOrphanTempDirs({ maxAgeMs: 2 * DAY_MS, tempDir: tempBase, dryRun: true });
+    expect(dry.removedPaths).toEqual([stale]);
+    expect(existsSync(stale)).toBe(true);
+
+    const real = pruneOrphanTempDirs({ maxAgeMs: 2 * DAY_MS, tempDir: tempBase });
+    expect(real.removedPaths).toEqual([stale]);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+    // The age-blind global sweeper must never see a live fork sandbox.
+    expect(CLEO_TEMP_PREFIXES).not.toContain(VITEST_FORK_SANDBOX_PREFIX);
   });
 
   it('skips non-CLEO dirs', () => {

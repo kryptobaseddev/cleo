@@ -87,6 +87,25 @@ export const CLEO_TEMP_PREFIXES: readonly string[] = [
 ] as const;
 
 /**
+ * Prefix of the per-fork sandbox `vitest.setup.ts` creates. A fork removes
+ * its own sandbox in teardown, but a fork killed mid-file (SIGKILL, OOM) still
+ * leaves one, so GC prunes it by age. Deliberately NOT in
+ * {@link CLEO_TEMP_PREFIXES}: the global Vitest sweeper removes those regardless
+ * of age, which would delete the live sandbox of a concurrent test run.
+ *
+ * @task T15062
+ */
+export const VITEST_FORK_SANDBOX_PREFIX = 'cleo-vitest-fork-';
+
+/** True when an entry name is a CLEO temp dir that age-based GC may prune. */
+function isPrunableTempName(name: string): boolean {
+  return (
+    name.startsWith(VITEST_FORK_SANDBOX_PREFIX) ||
+    CLEO_TEMP_PREFIXES.some((p) => name.startsWith(p))
+  );
+}
+
+/**
  * Default maximum age (in milliseconds) for orphaned CLEO temp directories.
  *
  * Directories older than this threshold are eligible for pruning.
@@ -436,8 +455,7 @@ export function pruneOrphanTempDirs(options: PruneOrphanTempDirsOptions = {}): C
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
 
-    const matchesPrefix = CLEO_TEMP_PREFIXES.some((prefix) => entry.name.startsWith(prefix));
-    if (!matchesPrefix) continue;
+    if (!isPrunableTempName(entry.name)) continue;
 
     const fullPath = join(tempDir, entry.name);
 
@@ -514,7 +532,7 @@ export function listOrphanTempDirs(
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (!CLEO_TEMP_PREFIXES.some((p) => entry.name.startsWith(p))) continue;
+    if (!isPrunableTempName(entry.name)) continue;
 
     const fullPath = join(tempDir, entry.name);
     try {

@@ -225,6 +225,11 @@ const tempCommand = defineCommand({
       type: 'string',
       description: 'Maximum age (hours) before a temp dir is eligible for pruning (default: 2)',
     },
+    'temp-dir': {
+      type: 'string',
+      description:
+        'Temp directory to scan (default: os.tmpdir(); e.g. /private/tmp for test sandboxes)',
+    },
     'dry-run': {
       type: 'boolean',
       description: 'Report what would be pruned without deleting anything',
@@ -245,7 +250,7 @@ const tempCommand = defineCommand({
     try {
       const result = pruneOrphanTempDirs({
         maxAgeMs,
-        tempDir: tmpdir(),
+        tempDir: (args['temp-dir'] as string | undefined) ?? tmpdir(),
         dryRun,
       });
 
