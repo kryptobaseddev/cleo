@@ -40,7 +40,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import { rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { encodeHlc, MAX_PHYS } from './hlc.js';
@@ -139,6 +139,20 @@ export interface RepairOptions {
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 
+/**
+ * A `WHERE` over `x` keeping the rows of `table` that sync (T15056): a row its
+ * identity spec keeps local (`localWhenNull`, `localUnlessFirst`) has no uid
+ * by design and is never captured, so the repair neither diffs it nor counts
+ * it as unidentified. Empty for a table with no local rule.
+ */
+function syncedRowsFilter(scope: TableScope, table: string): string {
+  const spec = rowIdentitySpec(scope, table);
+  const synced = spec ? syncedRowsWhere(spec) : null;
+  return synced === null
+    ? ''
+    : ` WHERE x.rowid IN (SELECT rowid FROM main.${q(table)} WHERE ${synced})`;
+}
+
 const empty = (refused: string | null, dryRun: boolean): RepairReport => ({
   refused,
   dryRun,
@@ -226,7 +240,7 @@ export function planRepair(
   const live = new Set<string>();
   const rows = db
     .prepare(
-      `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x`,
+      `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x${syncedRowsFilter(scope, table)}`,
     )
     .iterate() as Iterable<{ uid: string | null; rk: string }>;
   for (const r of rows) {
@@ -520,7 +534,7 @@ export function baselineRowMeta(
     const rows: RepairRow[] = [];
     for (const r of db
       .prepare(
-        `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x`,
+        `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x${syncedRowsFilter(scope, table)}`,
       )
       .iterate() as Iterable<{ uid: string | null; rk: string }>) {
       const uid = r.uid ?? view.naturalUid(def, r.rk);

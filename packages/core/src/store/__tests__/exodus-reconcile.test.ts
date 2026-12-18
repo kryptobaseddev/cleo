@@ -1513,6 +1513,39 @@ describe('bare-strands reconcile: a populated store with stranded bare rows (T13
     expect(again.outcome).not.toBe('refused');
   });
 
+  it('every row the copy inserts into a syncing table carries its row identity (T15056)', async () => {
+    settleConflict();
+    const { reconcileSupersededStores } = await import('../exodus/index.js');
+    const result = await reconcileSupersededStores(join(root, 'project'), { bareStrands: true });
+    expect(result.outcome, result.reason).toBe('reconciled');
+    expect(result.rowsCopied).toBeGreaterThan(0);
+    // Read the file as the copy left it: no later open has filled anything.
+    const { ROW_IDENTITY, uidMissingWhere } = await import('../row-identity-registry.js');
+    const db = new DatabaseSync(liveDb, { readOnly: true });
+    try {
+      const has = (t: string) =>
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t) !==
+        undefined;
+      const missing = ROW_IDENTITY.project
+        .filter((spec) => has(spec.table))
+        .map((spec) => ({
+          table: spec.table,
+          n: (
+            db
+              .prepare(
+                `SELECT count(*) AS n FROM main."${spec.table}" WHERE ${uidMissingWhere(spec)}`,
+              )
+              .get() as { n: number }
+          ).n,
+        }))
+        .filter((r) => r.n > 0);
+      expect(missing).toEqual([]);
+      expect(scalar(liveDb, "SELECT uid IS NOT NULL FROM tasks_tasks WHERE id='T5'")).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it('a store with only skipped rows settles with a receipt, so the refusal clears', async () => {
     const live = new DatabaseSync(liveDb);
     live.exec(
