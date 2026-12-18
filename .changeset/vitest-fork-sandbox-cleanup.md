@@ -16,3 +16,7 @@ stops its forks with SIGTERM, so no exit hook ran. 8,824 had piled up under
   directory other than `os.tmpdir()`. Clear the backlog with
   `cleo gc temp --temp-dir /private/tmp --max-age-hours 48 --dry-run`, then
   run it again without `--dry-run`.
+- `cleo gc temp` refuses, with `E_VALIDATION`, a `--max-age-hours` that is not
+  a positive finite number (a NaN age used to prune every match) and a
+  `--temp-dir` that does not resolve inside `os.tmpdir()`, `/private/tmp` or
+  CLEO's temp root.

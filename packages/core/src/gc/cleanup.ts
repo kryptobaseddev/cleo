@@ -24,9 +24,18 @@
  */
 
 import type { Dirent } from 'node:fs';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
+import { getCleoPlatformPaths } from '@cleocode/paths';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ---------------------------------------------------------------------------
@@ -114,6 +123,73 @@ function isPrunableTempName(name: string): boolean {
  * @task T9043
  */
 export const DEFAULT_TEMP_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+/**
+ * Validated options for `cleo gc temp`, or the reason they were refused.
+ *
+ * @task T15062
+ */
+export type GcTempOptionsResult =
+  | { ok: true; maxAgeMs: number; tempDir: string }
+  | { ok: false; error: string };
+
+/** The physical path of `path`, or its absolute form when it does not exist. */
+function physicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * The directories `cleo gc temp --temp-dir` may scan: `os.tmpdir()`,
+ * `/private/tmp` (where test sandboxes land on macOS) and CLEO's own temp root.
+ *
+ * @task T15062
+ */
+export function gcTempAllowedRoots(): string[] {
+  return [tmpdir(), '/private/tmp', getCleoPlatformPaths().temp];
+}
+
+/**
+ * Validate the raw `cleo gc temp` flags before anything is pruned.
+ *
+ * `maxAgeHours` must be a positive finite number: a NaN age passes every
+ * `ageMs < maxAgeMs` check as false, which would prune every match, live
+ * fork sandboxes included. `tempDir` must resolve (symlinks followed) to one
+ * of `allowedRoots` or a directory inside one, so the prefix match can never
+ * reach an arbitrary tree.
+ *
+ * @param raw - The flag values as typed; undefined means the default.
+ * @param allowedRoots - Roots `tempDir` must resolve inside.
+ * @returns The validated options, or the refusal reason.
+ *
+ * @task T15062
+ */
+export function validateGcTempOptions(
+  raw: { maxAgeHours?: string; tempDir?: string },
+  allowedRoots: readonly string[] = gcTempAllowedRoots(),
+): GcTempOptionsResult {
+  const maxAgeHours = raw.maxAgeHours === undefined ? 2 : Number(raw.maxAgeHours);
+  if (raw.maxAgeHours?.trim() === '' || !Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
+    return {
+      ok: false,
+      error: `--max-age-hours must be a positive finite number, got "${raw.maxAgeHours}"`,
+    };
+  }
+  const tempDir = physicalPath(raw.tempDir ?? tmpdir());
+  const inside = allowedRoots
+    .map(physicalPath)
+    .some((root) => tempDir === root || tempDir.startsWith(root.endsWith(sep) ? root : root + sep));
+  if (!inside) {
+    return {
+      ok: false,
+      error: `--temp-dir must resolve inside one of ${allowedRoots.join(', ')}; got ${tempDir}`,
+    };
+  }
+  return { ok: true, maxAgeMs: maxAgeHours * 60 * 60 * 1000, tempDir };
+}
 
 // ---------------------------------------------------------------------------
 // Types
