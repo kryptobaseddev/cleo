@@ -5,8 +5,10 @@
  *
  * Covered:
  *   - a migrated doc resolves by uid, with no `W_DOC_NOT_MIGRATED` warning;
- *   - a doc with no identity resolves through its registry row, marked
- *     `legacy`, with the warning;
+ *   - an unmigrated store migrates its doc identities on the first resolve
+ *     (D11279): the doc resolves by uid with no warning and no refusal, a
+ *     second pass changes nothing, and a doc whose bytes are not local still
+ *     gets its identity;
  *   - a head moved by sync (its content has no registry row) takes its
  *     metadata from the slug row and its bytes from the head version;
  *   - an update reports the version count from the DAG.
@@ -31,7 +33,7 @@ import { encodeHlc } from '../../store/sync/hlc.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
 import { createDocsReadModel } from '../docs-read-model.js';
 import { updateDocBySlug } from '../docs-update.js';
-import { runLegacyDocMigration } from '../legacy-doc-migration.js';
+import { ensureDocIdentities, runLegacyDocMigration } from '../legacy-doc-migration.js';
 import { resolveDocRef } from '../slug-rename.js';
 
 let env: TestDbEnv;
@@ -102,14 +104,40 @@ describe('resolveDocRef (T14288)', () => {
     expect(warningCodes()).not.toContain('W_DOC_NOT_MIGRATED');
   });
 
-  it('a doc with no identity resolves through its row, marked legacy, with a warning', async () => {
+  it('an unmigrated store migrates on the first resolve, once, and resolves by slug (D11279)', async () => {
     const hash = await seedLegacyDoc('resolver-legacy', Buffer.from('# Legacy\n'));
+    // A row whose bytes never reached this device: no head can be recorded.
+    await (await getDb(env.tempDir))
+      .insert(docsAttachments)
+      .values({
+        id: 'att-resolver-remote',
+        sha256: 'f'.repeat(64),
+        attachmentJson: JSON.stringify({ kind: 'blob', mime: 'text/markdown' }),
+        slug: 'resolver-remote',
+        createdAt: '2026-09-01T00:00:00.000Z',
+      })
+      .run();
 
     const ref = await resolveDocRef(env.tempDir, 'resolver-legacy');
-    expect(ref?.identity).toBe('legacy');
-    expect(ref?.docUid).toBeNull();
+    expect(ref?.identity).toBe('uid');
     expect(ref?.sha256).toBe(hash);
-    expect(warningCodes()).toContain('W_DOC_NOT_MIGRATED');
+    if (!ref?.docUid || !ref.headVersionUid) throw new Error('expected a migrated doc');
+    expect(warningCodes()).not.toContain('W_DOC_NOT_MIGRATED');
+
+    // Idempotent: a second pass records no version and leaves the head.
+    await ensureDocIdentities(env.tempDir);
+    expect(await listConduitAttachmentVersions(env.tempDir, ref.docUid)).toHaveLength(1);
+    expect((await getConduitDocHead(env.tempDir, ref.docUid))?.headVersionUid).toBe(
+      ref.headVersionUid,
+    );
+
+    // Never refused: the doc with no local bytes resolves to its identity.
+    const remote = await resolveDocRef(env.tempDir, 'resolver-remote');
+    expect(remote?.identity).toBe('uid');
+    expect(remote?.docUid).not.toBeNull();
+    expect(remote?.headVersionUid).toBeNull();
+    expect(remote?.sha256).toBe('f'.repeat(64));
+    expect(warningCodes()).not.toContain('W_DOC_NOT_MIGRATED');
     expect(await resolveDocRef(env.tempDir, 'no-such-doc')).toBeNull();
   });
 

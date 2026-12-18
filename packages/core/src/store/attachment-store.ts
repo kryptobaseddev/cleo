@@ -654,7 +654,7 @@ export function createAttachmentStore(): AttachmentStore {
       // Module loading must finish before the supersession repair's write transaction.
       if (slug !== undefined) await import('../docs/supersede.js');
 
-      return withWriteLock(async () => {
+      const putResult = await withWriteLock(async () => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
         if (!nativeDb) throw new Error('Database not initialized');
@@ -923,6 +923,33 @@ export function createAttachmentStore(): AttachmentStore {
           throw err;
         }
       });
+      // T14288: a slugged doc resolves only through its identity's head, so
+      // every writer that names a slug gives the doc one (idempotent). It runs
+      // after the write lock is released: the projection opens its own
+      // transaction. The row is committed by now, so a failure warns with the
+      // command that finishes it instead of failing the completed write.
+      if (slug !== undefined) {
+        const { getProjectRoot } = await import('../paths.js');
+        try {
+          const { recordNewDocIdentity } = await import('../docs/docs-update.js');
+          await recordNewDocIdentity(cwd ?? getProjectRoot(), {
+            slug,
+            authorAgentId: attachedBy ?? 'system',
+            bytes: buf,
+          });
+        } catch (identityErr) {
+          const { pushWarning } = await import('../output.js');
+          const { boundedErrorMessage } = await import('../lib/error-message.js');
+          pushWarning({
+            // @sync-invariant none:input-shape the warning names a committed doc whose identity is still missing; it rejects and writes nothing
+            code: 'W_DOC_IDENTITY_DEFERRED',
+            message:
+              `doc '${slug}' was stored but has no identity yet (${boundedErrorMessage(identityErr)}); ` +
+              'run `cleo docs migrate` to give it one.',
+          });
+        }
+      }
+      return putResult;
     },
 
     async get(sha256, cwd) {

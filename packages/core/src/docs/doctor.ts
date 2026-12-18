@@ -1676,6 +1676,13 @@ export async function runDocsDoctor(
     };
   }
 
+  // D11279: an applying run first gives the store's legacy docs their
+  // identity, so no repair waits on a manual `cleo docs migrate`.
+  if (mutate) {
+    const { ensureDocIdentities } = await import('./legacy-doc-migration.js');
+    await ensureDocIdentities(projectRoot);
+  }
+
   // T14174 — scope to some repair classes.
   let only: readonly DocsDoctorRepairClass[] | null = null;
   if (opts.only !== undefined) {
