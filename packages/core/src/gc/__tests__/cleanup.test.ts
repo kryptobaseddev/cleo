@@ -26,6 +26,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -39,6 +40,8 @@ import {
   listOrphanWorktrees,
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
+  VITEST_FORK_SANDBOX_PREFIX,
+  validateGcTempOptions,
 } from '../cleanup.js';
 
 // ---------------------------------------------------------------------------
@@ -141,6 +144,55 @@ describe('pruneOrphanTempDirs', () => {
     expect(result.dryRun).toBe(true);
     // Must NOT have actually deleted it.
     expect(existsSync(old)).toBe(true);
+  });
+
+  it('prunes vitest fork sandboxes older than 2 days by age, dry run first (T15062)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const stale = mkdtempSync(join(tempBase, VITEST_FORK_SANDBOX_PREFIX));
+    const recent = mkdtempSync(join(tempBase, VITEST_FORK_SANDBOX_PREFIX));
+    backdateMtime(stale, 3 * DAY_MS);
+    backdateMtime(recent, DAY_MS);
+
+    const dry = pruneOrphanTempDirs({ maxAgeMs: 2 * DAY_MS, tempDir: tempBase, dryRun: true });
+    expect(dry.removedPaths).toEqual([stale]);
+    expect(existsSync(stale)).toBe(true);
+
+    const real = pruneOrphanTempDirs({ maxAgeMs: 2 * DAY_MS, tempDir: tempBase });
+    expect(real.removedPaths).toEqual([stale]);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+    // The age-blind global sweeper must never see a live fork sandbox.
+    expect(CLEO_TEMP_PREFIXES).not.toContain(VITEST_FORK_SANDBOX_PREFIX);
+  });
+
+  it('refuses a NaN, zero, negative or infinite --max-age-hours (T15062)', () => {
+    for (const bad of ['abc', 'NaN', '', '0', '-1', 'Infinity']) {
+      const result = validateGcTempOptions({ maxAgeHours: bad, tempDir: tempBase }, [tempBase]);
+      expect(result, bad).toMatchObject({ ok: false });
+    }
+    expect(validateGcTempOptions({ maxAgeHours: '48', tempDir: tempBase }, [tempBase])).toEqual({
+      ok: true,
+      maxAgeMs: 48 * 60 * 60 * 1000,
+      tempDir: realpathSync(tempBase),
+    });
+    expect(validateGcTempOptions({ tempDir: tempBase }, [tempBase])).toMatchObject({
+      ok: true,
+      maxAgeMs: DEFAULT_TEMP_MAX_AGE_MS,
+    });
+  });
+
+  it('refuses a --temp-dir outside the allowed roots, including through a symlink (T15062)', () => {
+    const allowed = mkdtempSync(join(tempBase, 'allowed-'));
+    const inside = mkdtempSync(join(allowed, 'sub-'));
+    const outside = mkdtempSync(join(tempBase, 'outside-'));
+    const link = join(allowed, 'escape');
+    symlinkSync(outside, link, 'dir');
+
+    expect(validateGcTempOptions({ tempDir: allowed }, [allowed])).toMatchObject({ ok: true });
+    expect(validateGcTempOptions({ tempDir: inside }, [allowed])).toMatchObject({ ok: true });
+    for (const bad of [outside, link, `${allowed}-sibling`, '/']) {
+      expect(validateGcTempOptions({ tempDir: bad }, [allowed]), bad).toMatchObject({ ok: false });
+    }
   });
 
   it('skips non-CLEO dirs', () => {
