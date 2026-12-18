@@ -850,7 +850,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'gc',
-    description: 'Transcript garbage collection: manual trigger and status',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
     dispatches: [],
     load: async () => (await import('../commands/gc.js')).gcCommand as CommandDef,
   },

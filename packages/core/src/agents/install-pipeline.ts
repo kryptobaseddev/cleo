@@ -12,9 +12,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
+import { allocateScratch, releaseScratch } from '../paths.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -70,8 +70,7 @@ export function resolveAgentCantPath(opts: ResolveAgentCantPathOptions): Resolve
   }
 
   if (stat.isFile() && ext === '.cantz') {
-    const tempDir = join(tmpdir(), `cleo-agent-install-${Date.now()}`);
-    mkdirSync(tempDir, { recursive: true });
+    const tempDir = allocateScratch({ owner: 'agents/install-pipeline', purpose: 'cantz-archive' });
 
     execFileSync('unzip', ['-o', '-q', resolvedPath, '-d', tempDir], {
       encoding: 'utf-8',
@@ -105,8 +104,10 @@ export function resolveAgentCantPath(opts: ResolveAgentCantPathOptions): Resolve
       throw new Error(`Agent directory must contain persona.cant: ${personaPath}`);
     }
 
-    const tempDir = join(tmpdir(), `cleo-agent-install-${Date.now()}`);
-    mkdirSync(tempDir, { recursive: true });
+    const tempDir = allocateScratch({
+      owner: 'agents/install-pipeline',
+      purpose: 'agent-directory',
+    });
     const cantPath = join(tempDir, `${agentName}.cant`);
     copyFileSync(personaPath, cantPath);
     return { cantPath, kind: 'agent-directory', tempDir };
@@ -130,7 +131,7 @@ export function resolveAgentCantPath(opts: ResolveAgentCantPathOptions): Resolve
 export function cleanupInstallTempDir(tempDir: string | null): void {
   if (!tempDir) return;
   try {
-    rmSync(tempDir, { recursive: true, force: true });
+    releaseScratch(tempDir);
   } catch {
     // best-effort — do not mask the primary error
   }

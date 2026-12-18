@@ -802,7 +802,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'gcCommand',
     name: 'gc',
-    description: 'Transcript garbage collection: manual trigger and status',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
     load: async () => (await import('../commands/gc.js')).gcCommand as CommandDef,
   },
   {

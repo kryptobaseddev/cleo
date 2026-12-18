@@ -63,7 +63,7 @@ import { repairConfigFile } from '../config/config-repair.js';
 import { getCleoHome, resolveOrCwd } from '../paths.js';
 import { repairAttachmentStore } from '../store/attachment-repair.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
-import { pruneOrphanTempDirs, pruneOrphanWorktrees } from './cleanup.js';
+import { pruneOrphanTempDirs, pruneOrphanWorktrees, reclaimScratch } from './cleanup.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -137,7 +137,7 @@ export interface JanitorResult {
   readonly worktreesPruned: number;
   /** Dirty/unpushed worktrees quarantined (not deleted). */
   readonly worktreesQuarantined: number;
-  /** Stale CLEO tmp dirs removed. */
+  /** Stale CLEO tmp dirs removed, plus reclaimed scratch dirs and gate checkouts (T15068). */
   readonly tmpRemoved: number;
   /** Attachment orphans marked or deleted. */
   readonly attachmentsRepaired: number;
@@ -939,6 +939,16 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
       if (tmpResult.errors.length > 0) errors += tmpResult.errors.length;
       for (const p of tmpResult.removedPaths) {
         auditLog(cleoDir, 'prune-tmp', { path: p }, dryRun);
+      }
+      // T15068: expired and dead-owner scratch dirs, and dead-owner gate checkouts.
+      const scratch = await reclaimScratch({ dryRun });
+      tmpRemoved += scratch.removed.length + scratch.disposedWorktrees.length;
+      errors += scratch.errors.length;
+      for (const r of scratch.removed) {
+        auditLog(cleoDir, 'prune-scratch', { path: r.path, reason: r.reason }, dryRun);
+      }
+      for (const p of scratch.disposedWorktrees) {
+        auditLog(cleoDir, 'prune-scratch', { path: p, reason: 'owner-gone-worktree' }, dryRun);
       }
     } catch (err) {
       errors++;

@@ -25,6 +25,7 @@ import type {
   TaskInsertIdentity,
   TaskRowIdentity,
   TaskStatus,
+  TaskText,
 } from '@cleocode/contracts';
 import { getLogger } from '../logger.js';
 import type {
@@ -214,6 +215,15 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
     return (await this.inner.findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
+  async loadTaskStatus(taskId: string): Promise<TaskStatus | null> {
+    if (this.inner.loadTaskStatus) return this.inner.loadTaskStatus(taskId);
+    return (await this.inner.loadSingleTask(taskId))?.status ?? null;
+  }
+
+  async loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>> {
+    return this.inner.loadTaskText(taskIds);
   }
 
   // ---- Relations (pass-through to inner, T5168) ----
