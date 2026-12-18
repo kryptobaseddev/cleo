@@ -10,17 +10,22 @@ On 2026-12-18 a worker's next-server grew to about 62 GB and drove swap to
 hand. Long-lived processes now have one governed path.
 
 - `cleo run --class server -- <cmd>` registers the server as a background job
-  (`cleo session job list`) and starts a detached supervisor, which runs it as
-  its own process group with a RAM-derived `--max-old-space-size` in
-  NODE_OPTIONS and its output in `.cleo/logs/servers/`.
-- The supervisor stops the server (SIGTERM, then SIGKILL after 10 s) when its
-  process tree goes over its memory ceiling (default a quarter of RAM, at least
-  2 GiB, `--ceiling-mb`, never above half of RAM), after 30 min without output
-  (`--idle-min`), after 240 min in total (`--ttl-min`), or when the agent
-  process that started it exits. The stop is written to the log, noted on the
-  owning task for its lead, and listed by `cleo session resume`.
-- `cleo complete`, the merge sweep and `cleo session end` stop the servers
-  their worker started.
+  (`cleo session job list`) and starts a detached supervisor. The server runs
+  under a guard that leads its process group and stops it when the supervisor
+  dies (even by SIGKILL), with a RAM-derived `--max-old-space-size` (a stricter
+  inherited one is kept) and its output in `.cleo/logs/servers/`.
+- The supervisor measures the PHYSICAL footprint of the tree (macOS
+  phys_footprint, Linux RSS + swap), so compressed and swapped pages count, and
+  stops the server (SIGTERM, then SIGKILL after 10 s) over its memory ceiling
+  (default a quarter of RAM, at least 2 GiB, `--ceiling-mb`, never above half
+  of RAM), after three unreadable samples in a row, after 30 min without output
+  (`--idle-min`), after 240 min in total (`--ttl-min`), when the agent process
+  that started it exits, or when its worker's claim is no longer live. The stop
+  is written to the log, noted on the owning task for its lead, and listed by
+  `cleo resume` (also for a server with no task).
+- `cleo complete`, the merge sweep, `cleo session end` and an ingested Orca
+  worker_done stop the servers their worker started; `cleo janitor run` stops
+  any whose supervisor died. Every signal checks the recorded pid's start time.
 - The spawn prompt, ct-task-executor and ct-orchestrator tell workers to start
   servers only this way, and `cleo run`'s refusal of a bare watch or dev
   command names it.

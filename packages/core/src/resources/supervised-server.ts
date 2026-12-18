@@ -6,20 +6,28 @@
  * on every project until a lead killed it by hand. `cleo run --class server`
  * starts such a process under a supervisor instead:
  *
- * - the server runs as its own process group with a RAM-derived
- *   `--max-old-space-size` in NODE_OPTIONS;
+ * - the server runs under a guard ({@link SERVER_GUARD_SCRIPT}) that leads its
+ *   process group and stops the group when the supervisor dies for any reason,
+ *   with a RAM-derived `--max-old-space-size` (never above a stricter one the
+ *   caller set);
  * - it is registered in the background job registry (T14923), so
- *   `cleo session job list` shows it and `cleo session resume` reports it
- *   once it is gone, with why it stopped;
- * - a detached supervisor samples its process tree's resident memory and
- *   stops it (SIGTERM, then SIGKILL after a grace period) when the tree goes
- *   over its memory ceiling, reaches its maximum lifetime, writes no output
- *   for its idle window, or when the agent process that started it exits;
- * - the end of its worker's task (`cleo complete`, the merge sweep) or
- *   session (`cleo session end`) stops it ({@link stopSupervisedServers}).
+ *   `cleo session job list` shows it and `cleo resume` lists it once stopped,
+ *   with why;
+ * - the detached supervisor samples the tree's PHYSICAL footprint (macOS
+ *   phys_footprint, Linux RSS + swap: compressed and swapped pages count) and
+ *   stops it (SIGTERM, then SIGKILL after a grace period) over its memory
+ *   ceiling, after repeated unreadable samples, at its maximum lifetime, after
+ *   its idle window, when the agent process that started it exits, or when its
+ *   worker's claim is no longer live;
+ * - the dispatch's end stops it: `cleo complete`, the merge sweep and
+ *   `cleo session end` (`endWorker`) and an ingested Orca worker_done
+ *   ({@link stopSupervisedServers}); the janitor stops one whose supervisor died
+ *   ({@link reapOrphanedServers}). Every signal checks the recorded pid's start
+ *   time, so a reused pid is never signalled.
  *
- * A stop for any reason but the dispatch's end is appended to the server log
- * and noted on the owning task, where its lead reads it.
+ * A stop for any reason but the dispatch's end is appended to the server log,
+ * noted on the owning task for its lead, and listed by `cleo resume` (also
+ * for a server with no task).
  *
  * @task T15059
  */
@@ -47,8 +55,12 @@ import {
   PPID_CHAIN_LAUNCHERS,
   resolveOwnerProcess,
 } from '../sessions/terminal-identity.js';
-import { defaultSingleProcessHeapMb, withHeapCeiling } from '../tasks/heavy-tool-env.js';
-import { processTreeUsage } from './run-admission.js';
+import {
+  defaultSingleProcessHeapMb,
+  inheritedHeapMb,
+  withHeapCeiling,
+} from '../tasks/heavy-tool-env.js';
+import { isSameProcess, processStartMs, processTreeFootprint } from './process-footprint.js';
 import { killProcessGroup } from './safe-signal.js';
 
 const MIB = 1024 ** 2;
@@ -65,6 +77,12 @@ export const SERVER_GRACE_MS = 10_000;
 
 /** How often the supervisor samples the server. */
 export const SERVER_SAMPLE_MS = 5_000;
+
+/** Footprint reads in a row that may fail before the server is stopped as unmeasurable. */
+export const SERVER_UNMEASURED_LIMIT = 3;
+
+/** How often the supervisor checks that its worker's dispatch is still live. */
+export const SERVER_DISPATCH_CHECK_MS = 60_000;
 
 /** The limits a server runs under. */
 export type ServerLimits = Pick<
@@ -134,22 +152,26 @@ export interface ServerSample {
   startedAtMs: number;
   /** When its log last grew, epoch ms. */
   lastOutputAtMs: number;
-  /** Resident memory of its process tree, bytes. */
-  rssBytes: number;
+  /** Physical footprint of its process tree, bytes; `null` when the read failed. */
+  footprintBytes: number | null;
+  /** Failed footprint reads in a row, this one included. */
+  unknownSamples: number;
   /** Whether the agent process that started it still runs. */
   ownerAlive: boolean;
 }
 
 /**
- * Whether a server must stop now, and why: the memory ceiling first, then
- * its owner's exit, its maximum lifetime and its idle window.
+ * Whether a server must stop now, and why: the memory ceiling first (or a
+ * footprint that could not be read {@link SERVER_UNMEASURED_LIMIT} times in a
+ * row: an unknown footprint is never read as 0 bytes), then its owner's exit,
+ * its maximum lifetime and its idle window.
  *
  * @param sample - The latest sample.
  * @param limits - The server's limits.
  * @returns The stop reason, or `null` while it may run on.
  * @example
  * ```ts
- * decideServerStop({ nowMs: 10, startedAtMs: 0, lastOutputAtMs: 0, rssBytes: 9, ownerAlive: true }, { ceilingBytes: 8, ttlMs: 99, idleMs: 99 }); // 'ceiling'
+ * decideServerStop({ nowMs: 10, startedAtMs: 0, lastOutputAtMs: 0, footprintBytes: 9, unknownSamples: 0, ownerAlive: true }, { ceilingBytes: 8, ttlMs: 99, idleMs: 99 }); // 'ceiling'
  * ```
  * @task T15059
  */
@@ -157,7 +179,11 @@ export function decideServerStop(
   sample: ServerSample,
   limits: Pick<ServerLimits, 'ceilingBytes' | 'ttlMs' | 'idleMs'>,
 ): SupervisedServerStopReason | null {
-  if (sample.rssBytes > limits.ceilingBytes) return 'ceiling';
+  if (sample.footprintBytes !== null && sample.footprintBytes > limits.ceilingBytes)
+    return 'ceiling';
+  if (sample.footprintBytes === null && sample.unknownSamples >= SERVER_UNMEASURED_LIMIT) {
+    return 'unmeasured';
+  }
   if (!sample.ownerAlive) return 'owner-exited';
   if (sample.nowMs - sample.startedAtMs >= limits.ttlMs) return 'ttl';
   if (sample.nowMs - sample.lastOutputAtMs >= limits.idleMs) return 'idle';
@@ -232,9 +258,11 @@ export async function startSupervisedServer(
       taskId: input.taskId,
       ownerPid: input.ownerPid,
       serverPid: null,
+      serverStartedAtMs: null,
+      supervisorStartedAtMs: null,
       stoppedAt: null,
       stopReason: null,
-      peakRssBytes: 0,
+      peakFootprintBytes: 0,
     },
   });
   const supervisor = spawn(input.supervisor.command, [...input.supervisor.args, job.id], {
@@ -256,7 +284,14 @@ export async function startSupervisedServer(
       },
     );
   }
-  return (await updateBackgroundJob(input.projectRoot, job.id, (j) => ({ ...j, pid }))) ?? job;
+  const startedAtMs = processStartMs(pid) ?? Date.now();
+  return (
+    (await updateBackgroundJob(input.projectRoot, job.id, (j) => ({
+      ...j,
+      pid,
+      ...(j.server ? { server: { ...j.server, supervisorStartedAtMs: startedAtMs } } : {}),
+    }))) ?? job
+  );
 }
 
 /** What `cleo run --class server` passes in. */
@@ -329,9 +364,65 @@ export async function startServerFromCli(
   return { job, logPath: job.server?.logPath ?? '', limits };
 }
 
+/**
+ * NODE_OPTIONS for a supervised server: the planned heap ceiling, or a
+ * stricter `--max-old-space-size` the caller already set, never a raise.
+ *
+ * @param existing - The inherited NODE_OPTIONS.
+ * @param heapMb - The planned ceiling, MiB.
+ * @param totalRamMb - Total RAM, MiB (for a percentage flag). @defaultValue os.totalmem()
+ * @returns The NODE_OPTIONS to run the server with.
+ * @example
+ * ```ts
+ * serverNodeOptions('--max-old-space-size=512', 4096); // '--max-old-space-size=512'
+ * ```
+ * @task T15059
+ */
+export function serverNodeOptions(
+  existing: string | undefined,
+  heapMb: number,
+  totalRamMb: number = totalmem() / MIB,
+): string {
+  const inherited = inheritedHeapMb(existing, totalRamMb);
+  return withHeapCeiling(existing, inherited !== null ? Math.min(inherited, heapMb) : heapMb);
+}
+
+/**
+ * The guard the server runs under, as a `node -e` script. It is the process
+ * group's leader and holds the read end of a pipe from its supervisor: when the
+ * supervisor dies for any reason (SIGKILL included) the pipe closes and the
+ * guard stops the whole group, SIGTERM then SIGKILL after the grace period, so
+ * a server never outlives its watchdog. It ignores SIGTERM itself, and exits
+ * with the server. Its spec (argv, grace) comes in `CLEO_SERVER_GUARD`.
+ *
+ * @task T15059
+ */
+export const SERVER_GUARD_SCRIPT = [
+  "const { spawn } = process.getBuiltinModule('node:child_process');",
+  "const spec = JSON.parse(process.env.CLEO_SERVER_GUARD || '{}');",
+  'delete process.env.CLEO_SERVER_GUARD;',
+  "for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => {});",
+  'const [file, ...args] = spec.argv;',
+  "const child = spawn(file, args, { stdio: ['ignore', 'inherit', 'inherit'] });",
+  'let orphaned = false;',
+  'const killGroup = (sig) => { try { process.kill(-process.pid, sig); } catch {} };',
+  "child.on('exit', (code) => { if (orphaned) killGroup('SIGKILL'); process.exit(code ?? 1); });",
+  "child.on('error', () => process.exit(127));",
+  'const onOrphan = () => {',
+  '  if (orphaned) return;',
+  '  orphaned = true;',
+  "  killGroup('SIGTERM');",
+  "  setTimeout(() => killGroup('SIGKILL'), spec.graceMs);",
+  '};',
+  "process.stdin.on('data', () => {});",
+  "process.stdin.on('end', onOrphan);",
+  "process.stdin.on('close', onOrphan);",
+  "process.stdin.on('error', onOrphan);",
+].join('\n');
+
 /** Host operations of the supervisor; tests inject fakes. */
 export interface SupervisorDeps {
-  /** Resident memory of the tree rooted at pid, bytes; `null` when it is gone. */
+  /** Physical footprint of the tree rooted at pid, bytes; `null` when it could not be read. */
   sample(pid: number): number | null;
   /** Whether a process runs. */
   isAlive(pid: number): boolean;
@@ -345,6 +436,14 @@ export interface SupervisorDeps {
   now(): number;
   /** Interval between samples, ms. */
   sampleMs: number;
+  /** Interval between dispatch checks, ms. */
+  dispatchCheckMs: number;
+  /**
+   * Whether the worker's dispatch is live: its session not ended and, with a
+   * task, the task open and its claim live and held by that session. `null`
+   * when it could not be read (the server runs on).
+   */
+  dispatchLive(projectRoot: string, job: SessionBackgroundJob): Promise<boolean | null>;
   /** Report a stop to the owning lead. */
   notify(job: SessionBackgroundJob, message: string): Promise<void>;
 }
@@ -358,9 +457,30 @@ function groupProbe(pgid: number): boolean {
   }
 }
 
+async function hostDispatchLive(
+  projectRoot: string,
+  job: SessionBackgroundJob,
+): Promise<boolean | null> {
+  try {
+    const { getSession } = await import('../store/session-store.js');
+    const session = await getSession(job.sessionId, projectRoot);
+    if (session && (session.status === 'ended' || session.status === 'orphaned')) return false;
+    const taskId = job.server?.taskId;
+    if (!taskId) return true;
+    const { getTaskAccessor } = await import('../store/data-accessor.js');
+    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+    if (!task) return null;
+    if (task.status === 'done' || task.status === 'cancelled') return false;
+    const { isLiveClaim } = await import('../store/task-claim.js');
+    return task.claim?.sessionId === job.sessionId && isLiveClaim(task.claim);
+  } catch {
+    return null;
+  }
+}
+
 /** The real host. */
 export const hostSupervisorDeps: SupervisorDeps = {
-  sample: (pid) => processTreeUsage(pid)?.rssBytes ?? null,
+  sample: (pid) => processTreeFootprint(pid),
   isAlive: (pid) => hostBackgroundJobProbe.isAlive(pid),
   groupAlive: groupProbe,
   signalGroup: killProcessGroup,
@@ -373,7 +493,11 @@ export const hostSupervisorDeps: SupervisorDeps = {
   },
   now: () => Date.now(),
   sampleMs: SERVER_SAMPLE_MS,
+  dispatchCheckMs: SERVER_DISPATCH_CHECK_MS,
+  dispatchLive: hostDispatchLive,
   async notify(job, message) {
+    // A server with no task is reported on the resume board instead: cleo
+    // resume lists every stopped job (stoppedJobs) with its stopReason.
     const taskId = job.server?.taskId;
     if (!taskId) return;
     const { updateTask } = await import('../tasks/update.js');
@@ -398,7 +522,7 @@ function wait(ms: number, stop: AbortSignal | undefined): Promise<void> {
  * Stop a process group: SIGTERM, then SIGKILL when anything is left after the
  * grace period.
  *
- * @param pgid - The group (the server's pid).
+ * @param pgid - The group (the server's guard pid).
  * @param graceMs - Wait before SIGKILL.
  * @param deps - Host operations.
  * @returns `true` when SIGKILL was needed.
@@ -425,8 +549,8 @@ export async function stopServerGroup(
 export interface SupervisedServerOutcome {
   /** Why it stopped. */
   reason: SupervisedServerStopReason;
-  /** Largest resident memory of its tree seen, bytes. */
-  peakRssBytes: number;
+  /** Largest physical footprint of its tree seen, bytes. */
+  peakFootprintBytes: number;
   /** Whether it ignored SIGTERM and was killed. */
   killed: boolean;
 }
@@ -444,14 +568,40 @@ function describeStop(
     idle: `it wrote no output for ${Math.round(server.idleMs / 60_000)} min`,
     'owner-exited': `the agent process that started it (pid ${server.ownerPid}) exited`,
     'dispatch-ended': "its worker's task or session ended",
+    unmeasured: `its memory footprint could not be read ${SERVER_UNMEASURED_LIMIT} times in a row`,
+    'supervisor-lost': 'its supervisor died, and the janitor stopped it',
     exited: 'it exited by itself',
   };
-  return `Supervised server stopped (${reason}): ${server.argv.join(' ')}: ${why[reason]}; peak ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
+  return `Supervised server stopped (${reason}): ${server.argv.join(' ')}: ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
+}
+
+/** Record a stop on the job, keeping a reason recorded first. */
+async function recordStop(
+  projectRoot: string,
+  jobId: string,
+  reason: SupervisedServerStopReason,
+  peakFootprintBytes: number,
+  nowMs: number,
+): Promise<SessionBackgroundJob | null> {
+  return updateBackgroundJob(projectRoot, jobId, (j) => ({
+    ...j,
+    ...(j.server
+      ? {
+          server: {
+            ...j.server,
+            stoppedAt: j.server.stoppedAt ?? new Date(nowMs).toISOString(),
+            stopReason: j.server.stopReason ?? reason,
+            peakFootprintBytes: Math.max(j.server.peakFootprintBytes, peakFootprintBytes),
+          },
+        }
+      : {}),
+  }));
 }
 
 /**
  * Run one registered server under supervision until it stops (the body of the
- * detached supervisor process).
+ * detached supervisor process). The server runs under a guard
+ * ({@link SERVER_GUARD_SCRIPT}) that stops it when this process dies.
  *
  * @param projectRoot - Absolute project root.
  * @param jobId - The registered server's job id.
@@ -468,119 +618,145 @@ export async function superviseServer(
   const deps: SupervisorDeps = { ...hostSupervisorDeps, ...options.deps };
   const job = (await listBackgroundJobs(projectRoot)).find((j) => j.id === jobId);
   const server = job?.server;
-  const [file, ...args] = server?.argv ?? [];
-  if (job === undefined || server === undefined || file === undefined) {
+  if (job === undefined || server === undefined || server.argv.length === 0) {
     // @sync-invariant none:local-only background-jobs.json is machine-local and never replicated
     throw new CleoError(ExitCode.NOT_FOUND, `No supervised server ${jobId}`, {
       fix: 'cleo session job list',
     });
   }
   const fd = openSync(server.logPath, 'a');
-  const child = spawn(file, args, {
+  const guard = spawn(process.execPath, ['-e', SERVER_GUARD_SCRIPT], {
     cwd: server.cwd,
-    env: { ...process.env, NODE_OPTIONS: withHeapCeiling(process.env.NODE_OPTIONS, server.heapMb) },
+    env: {
+      ...process.env,
+      NODE_OPTIONS: serverNodeOptions(process.env.NODE_OPTIONS, server.heapMb),
+      CLEO_SERVER_GUARD: JSON.stringify({ argv: server.argv, graceMs: server.graceMs }),
+    },
     detached: true,
-    stdio: ['ignore', fd, fd],
+    stdio: ['pipe', fd, fd],
   });
   let exited = false;
-  // Settles once the server has exited and been reaped: a killed child counts
+  // Settles once the guard has exited and been reaped: a killed child counts
   // as a group member (a zombie) until then.
   const gone = new Promise<void>((done) => {
-    child.on('exit', () => {
+    guard.on('exit', () => {
       exited = true;
       done();
     });
-    child.on('error', () => {
+    guard.on('error', () => {
       exited = true;
       done();
     });
   });
-  const serverPid = child.pid ?? null;
-  await updateBackgroundJob(projectRoot, jobId, (j) => ({
-    ...j,
-    pid: process.pid,
-    ...(j.server ? { server: { ...j.server, serverPid } } : {}),
-  }));
-
-  const startedAtMs = deps.now();
-  let lastOutputAtMs = startedAtMs;
-  let lastSize = deps.fileSize(server.logPath);
-  let peakRssBytes = 0;
+  // The pipe stays open while this process lives; its close stops the group.
+  guard.stdin?.on('error', () => undefined);
+  const serverPid = guard.pid ?? null;
   let reason: SupervisedServerStopReason | null = null;
-  while (reason === null) {
-    if (exited || serverPid === null) reason = 'exited';
-    else if (options.stop?.aborted) reason = 'dispatch-ended';
-    else {
-      const rssBytes = deps.sample(serverPid) ?? 0;
-      peakRssBytes = Math.max(peakRssBytes, rssBytes);
-      const size = deps.fileSize(server.logPath);
-      const nowMs = deps.now();
-      if (size !== lastSize) {
-        lastSize = size;
-        lastOutputAtMs = nowMs;
+  let peakFootprintBytes = 0;
+  let killed = false;
+  try {
+    await updateBackgroundJob(projectRoot, jobId, (j) => ({
+      ...j,
+      pid: process.pid,
+      ...(j.server
+        ? {
+            server: {
+              ...j.server,
+              serverPid,
+              serverStartedAtMs: serverPid === null ? null : deps.now(),
+              supervisorStartedAtMs: Math.round(deps.now() - process.uptime() * 1000),
+            },
+          }
+        : {}),
+    }));
+
+    const startedAtMs = deps.now();
+    let lastOutputAtMs = startedAtMs;
+    let lastSize = deps.fileSize(server.logPath);
+    let unknownSamples = 0;
+    let nextDispatchCheckMs = startedAtMs + deps.dispatchCheckMs;
+    while (reason === null) {
+      if (exited || serverPid === null) reason = 'exited';
+      else if (options.stop?.aborted) reason = 'dispatch-ended';
+      else {
+        const footprintBytes = deps.sample(serverPid);
+        unknownSamples = footprintBytes === null ? unknownSamples + 1 : 0;
+        peakFootprintBytes = Math.max(peakFootprintBytes, footprintBytes ?? 0);
+        const size = deps.fileSize(server.logPath);
+        const nowMs = deps.now();
+        if (size !== lastSize) {
+          lastSize = size;
+          lastOutputAtMs = nowMs;
+        }
+        const ownerAlive = server.ownerPid === null || deps.isAlive(server.ownerPid);
+        reason = decideServerStop(
+          { nowMs, startedAtMs, lastOutputAtMs, footprintBytes, unknownSamples, ownerAlive },
+          server,
+        );
+        if (reason === null && nowMs >= nextDispatchCheckMs) {
+          nextDispatchCheckMs = nowMs + deps.dispatchCheckMs;
+          if ((await deps.dispatchLive(projectRoot, job)) === false) reason = 'dispatch-ended';
+        }
+        if (reason === null) await wait(deps.sampleMs, options.stop);
       }
-      const ownerAlive = server.ownerPid === null || deps.isAlive(server.ownerPid);
-      reason = decideServerStop(
-        { nowMs, startedAtMs, lastOutputAtMs, rssBytes, ownerAlive },
-        server,
-      );
-      if (reason === null) await wait(deps.sampleMs, options.stop);
     }
+  } finally {
+    // Also on a throw: never leave the server running without its watchdog.
+    if (serverPid !== null && !exited) {
+      killed = await stopServerGroup(serverPid, server.graceMs, deps);
+      await Promise.race([gone, wait(server.graceMs, undefined)]);
+    }
+    guard.stdin?.destroy();
   }
-  const killed =
-    reason !== 'exited' && serverPid !== null
-      ? await stopServerGroup(serverPid, server.graceMs, deps)
-      : false;
-  if (serverPid !== null) await Promise.race([gone, wait(server.graceMs, undefined)]);
-  const message = describeStop(server, reason, peakRssBytes, killed);
+  const final = reason ?? 'exited';
+  const message = describeStop(server, final, peakFootprintBytes, killed);
   try {
     writeSync(fd, `\n[cleo supervisor] ${message}\n`);
   } finally {
     closeSync(fd);
   }
-  const stored = await updateBackgroundJob(projectRoot, jobId, (j) => ({
-    ...j,
-    ...(j.server
-      ? {
-          server: {
-            ...j.server,
-            stoppedAt: j.server.stoppedAt ?? new Date(deps.now()).toISOString(),
-            stopReason: j.server.stopReason ?? reason,
-            peakRssBytes,
-          },
-        }
-      : {}),
-  }));
-  if (stored !== null && reason !== 'dispatch-ended' && reason !== 'exited') {
+  const stored = await recordStop(projectRoot, jobId, final, peakFootprintBytes, deps.now());
+  if (stored !== null && final !== 'dispatch-ended' && final !== 'exited') {
     await deps.notify(stored, message).catch(() => undefined);
   }
-  return { reason, peakRssBytes, killed };
+  return { reason: final, peakFootprintBytes, killed };
 }
 
-/** Host operations of {@link stopSupervisedServers}; tests inject fakes. */
+/** Host operations of {@link stopSupervisedServers} and {@link reapOrphanedServers}; tests inject fakes. */
 export interface StopServersDeps {
-  /** Whether a process runs. */
-  isAlive(pid: number): boolean;
+  /** Whether `pid` is still the process recorded as starting at `startedAtMs`. */
+  sameProcess(pid: number, startedAtMs: number | null): boolean;
+  /** Whether any process is left in the group. */
+  groupAlive(pgid: number): boolean;
   /** Signal one process. */
   signal(pid: number, sig: NodeJS.Signals): void;
   /** Signal a process group; false when refused. */
   signalGroup(pgid: number, sig: NodeJS.Signals): boolean;
+  /** Now, epoch ms. */
+  now(): number;
 }
 
 const hostStopDeps: StopServersDeps = {
-  isAlive: (pid) => hostBackgroundJobProbe.isAlive(pid),
+  sameProcess: (pid, startedAtMs) => isSameProcess(pid, startedAtMs),
+  groupAlive: groupProbe,
   signal(pid, sig) {
     if (pid !== process.pid) process.kill(pid, sig);
   },
   signalGroup: killProcessGroup,
+  now: () => Date.now(),
 };
 
 /**
  * Stop the supervised servers a finished dispatch started: those of a task
- * (its id) or of a session (`{ sessionId }`). Each running supervisor gets
- * SIGTERM and stops its server (SIGTERM, then SIGKILL after the grace period);
- * a server whose supervisor is gone is killed at once. The jobs leave the
- * registry: nobody restarts a server whose dispatch ended.
+ * (its id) or of a session (`{ sessionId }`). A running supervisor (checked by
+ * pid and start time, so a reused pid is never signalled) gets SIGTERM and
+ * stops its server, SIGTERM then SIGKILL after the grace period; a server whose
+ * supervisor is gone is killed at once, again only after its start time
+ * matches. The jobs leave the registry: nobody restarts a server whose
+ * dispatch ended.
+ *
+ * Runs at `cleo complete`, the merge sweep and `cleo session end` (through
+ * `endWorker`) and when an Orca worker_done report is ingested.
  *
  * @param projectRoot - Absolute project root.
  * @param scope - A task id, or `{ sessionId }`.
@@ -596,18 +772,64 @@ export async function stopSupervisedServers(
   const stopped: string[] = [];
   for (const job of await listBackgroundJobs(projectRoot)) {
     const server = job.server;
-    if (server === undefined || server.stoppedAt !== null || job.state === 'gone') continue;
+    if (server === undefined || server.stoppedAt !== null) continue;
     const ours =
       typeof scope === 'string' ? server.taskId === scope : job.sessionId === scope.sessionId;
     if (!ours) continue;
     await removeBackgroundJob(projectRoot, job.id).catch(() => undefined);
     try {
-      if (job.pid !== null && deps.isAlive(job.pid)) deps.signal(job.pid, 'SIGTERM');
-      else if (server.serverPid !== null) deps.signalGroup(server.serverPid, 'SIGKILL');
+      if (job.pid !== null && deps.sameProcess(job.pid, server.supervisorStartedAtMs)) {
+        deps.signal(job.pid, 'SIGTERM');
+      } else if (
+        server.serverPid !== null &&
+        deps.sameProcess(server.serverPid, server.serverStartedAtMs)
+      ) {
+        deps.signalGroup(server.serverPid, 'SIGKILL');
+      }
     } catch {
       // Already gone.
     }
     stopped.push(job.id);
   }
   return stopped;
+}
+
+/**
+ * Stop supervised servers whose supervisor is gone (the janitor's sweep): the
+ * guard stops a server when its supervisor dies, and this catches anything
+ * left. A server is signalled only when its recorded pid still has its
+ * recorded start time. Each such job is recorded `supervisor-lost`, so
+ * `cleo resume` lists it, and the owning task gets a note.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param deps - Host operations.
+ * @param notify - Report a stop to the owning lead.
+ * @returns Ids of the jobs recorded stopped.
+ * @task T15059
+ */
+export async function reapOrphanedServers(
+  projectRoot: string,
+  deps: StopServersDeps = hostStopDeps,
+  notify: SupervisorDeps['notify'] = hostSupervisorDeps.notify,
+): Promise<string[]> {
+  const reaped: string[] = [];
+  for (const job of await listBackgroundJobs(projectRoot)) {
+    const server = job.server;
+    if (server === undefined || server.stoppedAt !== null) continue;
+    if (job.pid !== null && deps.sameProcess(job.pid, server.supervisorStartedAtMs)) continue;
+    // A job whose supervisor has not recorded itself yet is still starting.
+    if (server.supervisorStartedAtMs === null) continue;
+    let killed = false;
+    if (server.serverPid !== null && deps.sameProcess(server.serverPid, server.serverStartedAtMs)) {
+      killed = await stopServerGroup(server.serverPid, server.graceMs, deps);
+    }
+    const stored = await recordStop(projectRoot, job.id, 'supervisor-lost', 0, deps.now());
+    if (stored === null) continue;
+    reaped.push(job.id);
+    await notify(
+      stored,
+      describeStop(server, 'supervisor-lost', server.peakFootprintBytes, killed),
+    ).catch(() => undefined);
+  }
+  return reaped;
 }

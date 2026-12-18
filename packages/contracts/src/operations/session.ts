@@ -739,8 +739,10 @@ export interface SessionBackgroundJob {
  * Why a supervised server stopped (T15059): `ceiling` its process tree went over
  * its memory ceiling, `ttl` it reached its maximum lifetime, `idle` it wrote no
  * output for its idle window, `owner-exited` the agent process that started it
- * is gone, `dispatch-ended` its worker's task or session ended, `exited` it
- * exited by itself.
+ * is gone, `dispatch-ended` its worker's task or session ended (completed,
+ * worker_done, session end, or its claim no longer live), `unmeasured` its
+ * footprint could not be read for several samples in a row, `supervisor-lost`
+ * its supervisor died and the janitor stopped it, `exited` it exited by itself.
  */
 export type SupervisedServerStopReason =
   | 'ceiling'
@@ -748,6 +750,8 @@ export type SupervisedServerStopReason =
   | 'idle'
   | 'owner-exited'
   | 'dispatch-ended'
+  | 'unmeasured'
+  | 'supervisor-lost'
   | 'exited';
 
 /** The supervision of a long-lived server a worker started through CLEO (T15059). */
@@ -760,7 +764,7 @@ export interface SessionSupervisedServer {
   logPath: string;
   /** `--max-old-space-size` applied through NODE_OPTIONS, MiB. */
   heapMb: number;
-  /** Resident memory of its whole process tree above which it is stopped, bytes. */
+  /** Physical footprint of its whole process tree above which it is stopped, bytes. */
   ceilingBytes: number;
   /** Stopped after this long without output, ms. */
   idleMs: number;
@@ -772,14 +776,18 @@ export interface SessionSupervisedServer {
   taskId: string | null;
   /** The agent process that started it; its exit stops the server. */
   ownerPid: number | null;
-  /** Process id (and group) of the server itself, once started. */
+  /** Process id (and group) of the server's guard, once started; the server runs under it. */
   serverPid: number | null;
+  /** When the server's guard started, epoch ms: a reused pid is never signalled. */
+  serverStartedAtMs: number | null;
+  /** When the supervisor (the job's `pid`) started, epoch ms. */
+  supervisorStartedAtMs: number | null;
   /** ISO time it was stopped, or null while it runs. */
   stoppedAt: string | null;
   /** Why it stopped, or null while it runs. */
   stopReason: SupervisedServerStopReason | null;
-  /** Largest resident memory of its tree seen, bytes. */
-  peakRssBytes: number;
+  /** Largest physical footprint of its tree seen, bytes. */
+  peakFootprintBytes: number;
 }
 
 /** A registered background job with its probed state (T14923). */
