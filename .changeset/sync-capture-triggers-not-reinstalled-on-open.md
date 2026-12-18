@@ -10,6 +10,9 @@ every open, so each command, read-only ones included, dropped and re-created
 all capture triggers (640 DROP/CREATE TRIGGER statements on a test store,
 about 100 ms on the cleocode store). A store with nothing to fill and no
 re-mint due now skips the bracket. The open also stops attempting an
-`ALTER TABLE attachments` on every call: a version column is added only when
-it is missing. `cleo show` p50 on the hot-commands bench fell from 843 ms to
+`ALTER TABLE attachments` on every call (a version column is added only when
+it is missing), skips the writer-lease and journal-index `IF NOT EXISTS`
+bootstrap once those objects exist, and creates the per-connection row-uid
+TEMP triggers on the connection's first identity write instead of at open, so
+`cleo show` and `cleo find` run no DDL at all. `cleo show` p50 on the hot-commands bench fell from 843 ms to
 723 ms.

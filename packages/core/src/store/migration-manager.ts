@@ -735,10 +735,16 @@ function ensureJournalHashUnique(nativeDb: DatabaseSync): void {
         'DELETE FROM "__drizzle_migrations" WHERE id NOT IN ' +
           '(SELECT MIN(id) FROM "__drizzle_migrations" GROUP BY hash)',
       );
-    // A no-op that takes no lock once the index exists.
-    nativeDb.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
-    );
+    // Once the index exists, nothing runs: a read-only open executes no DDL (T15073).
+    const indexed =
+      nativeDb
+        .prepare("SELECT 1 AS found FROM main.sqlite_master WHERE type = 'index' AND name = ?")
+        .get(JOURNAL_HASH_UNIQUE_INDEX) !== undefined;
+    if (!indexed) {
+      nativeDb.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
+      );
+    }
   } catch {
     // Best-effort convergence aid — never block an open on the index/dedup.
     // INSERT OR IGNORE already guards duplicate inserts at the row level even

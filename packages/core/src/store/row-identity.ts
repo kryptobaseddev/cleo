@@ -66,7 +66,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
   RowIdentityRef,
   RowIdentityShareSignal,
@@ -1253,6 +1253,116 @@ export function installRowUidTriggers(db: DatabaseSync, scope: TableScope): void
   }
 }
 
+/** Statement text that can add or change rows. */
+const WRITE_SQL = /\b(?:INSERT|REPLACE|UPDATE|DELETE)\b/i;
+/** The table each INSERT or REPLACE in a statement writes. */
+const ADD_TARGET = /\b(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+(?:\w+\.)?["`[]?(\w+)/gi;
+/** The table each UPDATE or DELETE in a statement writes. */
+const CHANGE_TARGET = /\b(?:UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:\w+\.)?["`[]?(\w+)/gi;
+/** Foreign-key actions that make a parent write touch its child rows. */
+const FK_ACTION = /CASCADE|SET NULL|SET DEFAULT/i;
+
+const targets = (sql: string, rx: RegExp): string[] =>
+  [...sql.matchAll(rx)].map((m) => (m[1] as string).toLowerCase());
+
+/**
+ * The tables whose UPDATE or DELETE can add a row to an identity table: a
+ * table whose persistent trigger inserts into an identity table or into
+ * another such table, and the foreign-key parent whose action reaches one.
+ */
+function uidInsertFeeders(scope: TableScope, prepare: (sql: string) => StatementSync): Set<string> {
+  const identity = new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
+  const triggers = (
+    prepare(
+      "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+    ).all() as Array<{ t: string; sql: string }>
+  ).map((r) => ({ table: r.t.toLowerCase(), adds: targets(r.sql, ADD_TARGET) }));
+  const fks = (
+    prepare(
+      'SELECT m.name AS child, f."table" AS parent, f.on_delete AS d, f.on_update AS u FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = \'table\'',
+    ).all() as Array<{ child: string; parent: string; d: string; u: string }>
+  ).filter((f) => FK_ACTION.test(f.d) || FK_ACTION.test(f.u));
+  const feeders = new Set<string>();
+  const reaches = (t: string) => identity.has(t) || feeders.has(t);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const t of triggers) {
+      if (!feeders.has(t.table) && t.adds.some(reaches)) {
+        feeders.add(t.table);
+        grew = true;
+      }
+    }
+    for (const f of fks) {
+      const parent = f.parent.toLowerCase();
+      if (!feeders.has(parent) && feeders.has(f.child.toLowerCase())) {
+        feeders.add(parent);
+        grew = true;
+      }
+    }
+  }
+  return feeders;
+}
+
+/**
+ * Arm this connection's uid triggers ({@link installRowUidTriggers}) without
+ * creating them (T15073): they are created just before the connection first
+ * prepares or runs a statement that can add a row to an identity table (an
+ * INSERT into one, or an UPDATE or DELETE on a table whose triggers or
+ * foreign-key actions insert into one), so a read-only command runs no DDL.
+ * A statement naming a `trg_row_uid_` trigger creates them first too, so a
+ * caller that inspects or drops them sees what an eager install left.
+ * Requires {@link registerRowUidFunction}. Idempotent per connection.
+ *
+ * @param db - Connection on a `cleo.db`.
+ * @param scope - The store's scope.
+ * @task T15073
+ */
+export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
+  if (ROW_IDENTITY[scope].length === 0 || armedUidTriggers.has(db)) return;
+  armedUidTriggers.add(db);
+  // Looked up per call, so a spy or shim on the prototype still sees every statement.
+  const proto: DatabaseSync = Object.getPrototypeOf(db);
+  const rawPrepare = (sql: string) => proto.prepare.call(db, sql);
+  let created = false;
+  let identity: Set<string> | null = null;
+  let feeders: Set<string> | null = null;
+  const needsTriggers = (sql: string): boolean => {
+    if (sql.includes('trg_row_uid_')) return true;
+    if (!WRITE_SQL.test(sql)) return false;
+    identity ??= new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
+    feeders ??= uidInsertFeeders(scope, rawPrepare);
+    const known = identity;
+    const feeding = feeders;
+    return (
+      targets(sql, ADD_TARGET).some((t) => known.has(t) || feeding.has(t)) ||
+      targets(sql, CHANGE_TARGET).some((t) => feeding.has(t))
+    );
+  };
+  const create = (sql: string): void => {
+    if (created || !needsTriggers(sql)) return;
+    created = true;
+    try {
+      installRowUidTriggers(db, scope);
+    } catch (error) {
+      getLogger('row-identity').error(
+        { scope, error },
+        'row uid triggers not created; rows keep a NULL uid until a later open',
+      );
+    }
+  };
+  db.prepare = (sql: string) => {
+    create(sql);
+    return proto.prepare.call(db, sql);
+  };
+  db.exec = (sql: string) => {
+    create(sql);
+    proto.exec.call(db, sql);
+  };
+}
+
+/** Connections whose uid triggers {@link armRowUidTriggers} armed (T15073). */
+const armedUidTriggers = new WeakSet<DatabaseSync>();
+
 /**
  * Bring a freshly opened `cleo.db` connection's row identity up to date:
  * schema, graveyard re-link, fill, per-connection triggers. Never throws: a
@@ -2422,12 +2532,13 @@ export function prepareRowIdentity(
   const log = getLogger('row-identity');
   try {
     // T12341 C1: a store whose identity is already complete (and whose schema
-    // is whole) gets only this connection's uid triggers. No table is scanned,
-    // nothing is written, and the writers are never needed.
+    // is whole) gets only this connection's uid triggers, armed to be created
+    // on its first identity write (T15073). No table is scanned, nothing is
+    // written, and the writers are never needed.
     registerRowUidFunction(db, scope);
     const pending = options.pending ?? rowIdentityFillPending(db, scope);
     if (pending.length === 0) {
-      if (options.triggers !== false) installRowUidTriggers(db, scope);
+      if (options.triggers !== false) armRowUidTriggers(db, scope);
       return steadyReport();
     }
     const healed = [
