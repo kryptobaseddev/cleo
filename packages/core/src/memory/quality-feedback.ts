@@ -23,6 +23,8 @@
  * @task T555
  */
 
+import type { DatabaseSync } from 'node:sqlite';
+import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { typedAll } from '../store/typed-query.js';
 
 // ============================================================================
@@ -162,7 +164,8 @@ export async function trackMemoryUsage(
   taskId?: string,
   outcome: MemoryOutcome = 'unknown',
 ): Promise<void> {
-  if (!memoryId?.trim()) return;
+  const entryId = memoryId?.trim();
+  if (!entryId || isTaskId(entryId.split(/[-#]/, 1)[0])) return;
 
   // T14748: write THIS project's store, and fail by name when it has none.
   const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
@@ -172,15 +175,80 @@ export async function trackMemoryUsage(
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
   try {
-    nativeDb
-      .prepare(
-        `INSERT INTO brain_usage_log (entry_id, task_id, used, outcome, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(memoryId, taskId ?? null, used ? 1 : 0, outcome, now);
+    usageInsert(nativeDb).run(entryId, taskId ?? null, used ? 1 : 0, outcome, now);
   } catch {
     // best-effort
   }
+}
+
+/** Prepare the one existing usage writer for explicit reports and lifecycle correlation. */
+function usageInsert(nativeDb: DatabaseSync) {
+  return nativeDb.prepare(
+    `INSERT INTO brain_usage_log (entry_id, task_id, used, outcome, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+}
+
+/**
+ * Correlate a successful lifecycle operation with already reported memory use.
+ *
+ * A task link or retrieval is not evidence of use. Only the latest positive
+ * usage receipt for a real entry linked to this task can acquire an outcome.
+ * Missing/deleted entries and task-shaped historical receipts are ignored;
+ * retries do not append another receipt for the same entry/task/outcome.
+ * This records an association, not proof that the memory caused task success.
+ *
+ * @param projectRoot - Project whose BRAIN store owns the usage and links.
+ * @param taskId - Task whose lifecycle operation succeeded.
+ * @param outcome - Successful completion or verification, supplied by the caller.
+ * @returns Resolves after eligible outcome receipts have been written.
+ * @task T14759
+ */
+export async function trackTaskMemoryOutcome(
+  projectRoot: string,
+  taskId: string,
+  outcome: Extract<MemoryOutcome, 'success' | 'verified'>,
+): Promise<void> {
+  // @sync-invariant none:input-shape malformed task identifiers cannot select memory usage
+  if (!isTaskId(taskId)) return;
+  const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const nativeDb = await openProjectBrainNativeDb(projectRoot);
+  await ensureUsageLogTable(projectRoot);
+  const { withImmediateTransaction } = await import('../store/sync/clock-store.js');
+
+  const correlate = (): void => {
+    const entries = typedAll<Pick<UsageLogRow, 'entry_id'>>(
+      nativeDb.prepare(
+        `SELECT DISTINCT u.entry_id
+         FROM main.brain_usage_log u
+         JOIN main.brain_memory_links l ON l.memory_id = u.entry_id AND l.task_id = u.task_id
+         WHERE u.task_id = ? AND u.used = 1
+           AND u.entry_id NOT GLOB 'T[0-9]*'
+           AND u.id = (SELECT MAX(latest.id) FROM main.brain_usage_log latest
+                       WHERE latest.entry_id = u.entry_id AND latest.task_id = u.task_id)
+           AND (
+             (l.memory_type = 'observation' AND EXISTS
+               (SELECT 1 FROM main.brain_observations m WHERE m.id = l.memory_id)) OR
+             (l.memory_type = 'decision' AND EXISTS
+               (SELECT 1 FROM main.brain_decisions m WHERE m.id = l.memory_id)) OR
+             (l.memory_type = 'pattern' AND EXISTS
+               (SELECT 1 FROM main.brain_patterns m WHERE m.id = l.memory_id)) OR
+             (l.memory_type = 'learning' AND EXISTS
+               (SELECT 1 FROM main.brain_learnings m WHERE m.id = l.memory_id))
+           )
+           AND NOT EXISTS (SELECT 1 FROM main.brain_usage_log prior
+                           WHERE prior.entry_id = u.entry_id AND prior.task_id = u.task_id
+                             AND prior.outcome = ?)`,
+      ),
+      taskId,
+      outcome,
+    );
+    const insert = usageInsert(nativeDb);
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    for (const entry of entries) insert.run(entry.entry_id, taskId, 1, outcome, now);
+  };
+  if (nativeDb.isTransaction) correlate();
+  else withImmediateTransaction(nativeDb, correlate);
 }
 
 // ============================================================================

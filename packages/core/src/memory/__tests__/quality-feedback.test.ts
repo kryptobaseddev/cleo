@@ -10,6 +10,8 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { typedAll } from '../../store/typed-query.js';
+import type { UsageLogRow } from '../quality-feedback.js';
 
 let tempDir: string;
 let cleoDir: string;
@@ -86,6 +88,110 @@ describe('Memory Quality Feedback', () => {
       const { getBrainDb } = await import('../../store/memory-sqlite.js');
       await getBrainDb(tempDir);
       await expect(trackMemoryUsage(tempDir, '', true)).resolves.toBeUndefined();
+    });
+
+    it.each([
+      'T1',
+      ' T14759 ',
+      'T994-verify',
+      'T14759#AC1',
+    ])('ignores task-shaped memory ID %s without creating feedback', async (entryId) => {
+      const { trackMemoryUsage } = await import('../quality-feedback.js');
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(tempDir);
+      await trackMemoryUsage(tempDir, 'O-real-receipt', false);
+      await trackMemoryUsage(tempDir, entryId, true, 'T14759', 'success');
+      const rows = typedAll<UsageLogRow>(
+        getBrainNativeDb(tempDir)!.prepare('SELECT * FROM brain_usage_log'),
+      );
+      expect(rows.map((row) => row.entry_id)).toEqual(['O-real-receipt']);
+    });
+  });
+
+  describe('trackTaskMemoryOutcome', () => {
+    it.each([
+      'success',
+      'verified',
+    ] as const)('%s only correlates reported use of existing task-linked memory; retries are idempotent', async (outcome) => {
+      const { trackMemoryUsage, trackTaskMemoryOutcome } = await import('../quality-feedback.js');
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      await getBrainDb(tempDir);
+      const accessor = await getBrainAccessor(tempDir);
+      await accessor.addDecision({
+        id: 'D-used',
+        type: 'architecture',
+        decision: 'Use the existing store',
+        rationale: 'Preserve project boundaries',
+        confidence: 'high',
+      });
+      await accessor.addPattern({
+        id: 'P-used',
+        type: 'workflow',
+        pattern: 'Inspect source before editing',
+        context: 'Project maintenance',
+        frequency: 1,
+      });
+      await accessor.addLearning({
+        id: 'L-used',
+        insight: 'Retrieval is not application',
+        source: 'T100',
+        confidence: 0.8,
+        actionable: true,
+      });
+      for (const id of ['O-used', 'O-retrieved', 'O-unlinked', 'O-corrected', 'O-other-task']) {
+        await accessor.addObservation({
+          id,
+          type: 'discovery',
+          title: id,
+          narrative: 'A sourced observation used to test lifecycle outcome correlation.',
+          contentHash: id,
+          sourceType: 'agent',
+        });
+      }
+      for (const id of ['O-used', 'O-retrieved', 'O-missing', 'O-corrected', 'O-other-task']) {
+        await accessor.addLink({
+          memoryType: 'observation',
+          memoryId: id,
+          taskId: 'T100',
+          linkType: 'applies_to',
+        });
+      }
+      await accessor.addLink({
+        memoryType: 'observation',
+        memoryId: 'O-used',
+        taskId: 'T100',
+        linkType: 'informed_by',
+      });
+      for (const [memoryType, memoryId] of [
+        ['decision', 'D-used'],
+        ['pattern', 'P-used'],
+        ['learning', 'L-used'],
+      ] as const) {
+        await accessor.addLink({ memoryType, memoryId, taskId: 'T100', linkType: 'applies_to' });
+        await trackMemoryUsage(tempDir, memoryId, true, 'T100');
+      }
+      for (const id of ['O-used', 'O-unlinked', 'O-missing', 'O-corrected']) {
+        await trackMemoryUsage(tempDir, id, true, 'T100');
+      }
+      await trackMemoryUsage(tempDir, 'O-corrected', false, 'T100');
+      await trackMemoryUsage(tempDir, 'O-other-task', true, 'T200');
+      const { logRetrieval } = await import('../retrieval/log-retrieval.js');
+      await logRetrieval(tempDir, 'lifecycle evidence', ['O-retrieved'], 'find');
+
+      await trackTaskMemoryOutcome(tempDir, 'T100', outcome);
+      await trackTaskMemoryOutcome(tempDir, 'T100', outcome);
+      const rows = typedAll<UsageLogRow>(
+        getBrainNativeDb(tempDir)!.prepare('SELECT * FROM brain_usage_log WHERE outcome = ?'),
+        outcome,
+      );
+      expect(rows.map((row) => row.entry_id).sort()).toEqual([
+        'D-used',
+        'L-used',
+        'O-used',
+        'P-used',
+      ]);
+      expect(rows.every((row) => row.task_id === 'T100' && row.used === 1)).toBe(true);
     });
   });
 
