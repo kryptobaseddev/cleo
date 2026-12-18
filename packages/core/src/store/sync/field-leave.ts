@@ -23,14 +23,20 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { LedgerActor, LedgerWireValue } from '@cleocode/contracts/ledger';
-import { z } from 'zod';
+import type * as Ledger from '@cleocode/contracts/ledger';
+import type { LedgerWireValue } from '@cleocode/contracts/ledger';
+import { lazyModule, lazyZodSchema } from '../../lib/load-esm-sync.js';
 import { rankMaxFrontier } from './merge/engine.js';
 import { SYNC_MERGE_RULES } from './merge/rules.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** The stored frontier shape. */
-const FrontierJson = z.array(z.object({ value: LedgerWireValue, hlc: z.string() }).strict());
+const FrontierJson = lazyZodSchema((z) =>
+  z.array(z.object({ value: ledger().LedgerWireValue, hlc: z.string() }).strict()),
+);
+
+/** The ledger schemas, loaded (with zod) on first validation. */
+const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
 
 /** Column → encoded HLC of its latest explicit leave. */
 export type FieldLeaves = Readonly<Record<string, string>>;
@@ -104,7 +110,7 @@ export function readFieldFrontiers(
     .all(tbl, uid) as Array<{ col: string; frontier: string }>;
   const out: Record<string, FieldFrontier> = {};
   for (const r of rows) {
-    const parsed = FrontierJson.safeParse(JSON.parse(r.frontier));
+    const parsed = FrontierJson().safeParse(JSON.parse(r.frontier));
     if (parsed.success) out[r.col] = parsed.data;
   }
   return out;
@@ -200,7 +206,7 @@ export function actorOpOf(actor: string | null): string | null {
   } catch {
     return null;
   }
-  const r = LedgerActor.safeParse(parsed);
+  const r = ledger().LedgerActor.safeParse(parsed);
   return r.success ? (r.data.op ?? null) : null;
 }
 

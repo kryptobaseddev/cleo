@@ -46,7 +46,7 @@ import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { drainWarnings, type FormatOptions, formatSuccess } from '@cleocode/core/output';
 import type * as CoreRender from '@cleocode/core/render/index';
 import type { CliEnvelope, CliMeta, Warning } from '@cleocode/lafs';
-import { applyFieldFilter, extractFieldFromResult } from '@cleocode/lafs';
+import { applyFieldFilter, extractFieldFromResult } from '@cleocode/lafs/fieldExtraction';
 import type { DispatchResponseMeta } from '../../dispatch/types.js';
 import { getFieldContext } from '../field-context.js';
 import { getFormatContext } from '../format-context.js';

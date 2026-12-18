@@ -212,8 +212,9 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { CleoError } from '../errors.js';
+import { lazyZodSchema } from '../lib/load-esm-sync.js';
 import { getLogger } from '../logger.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
 import {
@@ -514,7 +515,7 @@ function archivedFromKeys(db: DatabaseSync, pair: TwinPair): string[] {
   try {
     if (pair.table === 'sticky_tags') {
       const rows = parseJson(readKv(db, pair.kvTable, STICKY_ARCHIVE_KEY) ?? '[]');
-      return StickyArchiveShape.safeParse(rows).success ? (rows as string[]) : [];
+      return isStickyArchive(rows) ? rows : [];
     }
     if (pair.table !== 'schema_meta') return [];
     return (
@@ -3204,14 +3205,24 @@ export const E_TWIN_COLLAPSE_RECOVER = 'E_TWIN_COLLAPSE_RECOVER';
 const STICKY_ARCHIVE_KEY = `${TWIN_COLLAPSE_ARCHIVE_PREFIX}sticky_tags`;
 
 /** A JSON object whose `sessionNotes` is an array (other fields pass through). */
-const FocusNotesShape = z.object({ sessionNotes: z.array(z.unknown()) }).passthrough();
-/** The sticky archive: `sticky_id\ttag` rows. */
-const StickyArchiveShape = z.array(z.string());
+const FocusNotesShape = lazyZodSchema((z) =>
+  z.object({ sessionNotes: z.array(z.unknown()) }).passthrough(),
+);
+/**
+ * The sticky archive: `sticky_id\ttag` rows. Exported for the
+ * zod-equivalence test (T15077).
+ *
+ * @param value - A parsed archive value.
+ * @returns True when it is an array of strings.
+ */
+export function isStickyArchive(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((row) => typeof row === 'string');
+}
 
 /** Session notes of a `focus_state` value; `[]` when it has none or is not JSON. */
 function sessionNotesOf(value: string | undefined): unknown[] {
   if (value === undefined) return [];
-  const parsed = FocusNotesShape.safeParse(parseJson(value));
+  const parsed = FocusNotesShape().safeParse(parseJson(value));
   return parsed.success ? parsed.data.sessionNotes : [];
 }
 
@@ -3285,33 +3296,35 @@ interface RecoveryWrites {
 
 const recoveryWrites = new WeakMap<TwinCollapseRecoveryPlan, RecoveryWrites>();
 
-const RecoveryReceiptShape = z.object({
-  task: z.literal('T12727'),
-  id: z.string(),
-  recoveredAt: z.string(),
-  snapshot: z.string().nullable(),
-  archived: z.array(z.object({ key: z.string(), archiveKey: z.string(), sha: z.string() })),
-  focusNotesAdded: z.number(),
-  stickyArchived: z.array(z.string()),
-  stickyArchiveKey: z.string(),
-  before: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
-  after: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
-  rolledBackAt: z.string().nullable(),
-});
+const RecoveryReceiptShape = lazyZodSchema((z) =>
+  z.object({
+    task: z.literal('T12727'),
+    id: z.string(),
+    recoveredAt: z.string(),
+    snapshot: z.string().nullable(),
+    archived: z.array(z.object({ key: z.string(), archiveKey: z.string(), sha: z.string() })),
+    focusNotesAdded: z.number(),
+    stickyArchived: z.array(z.string()),
+    stickyArchiveKey: z.string(),
+    before: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
+    after: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
+    rolledBackAt: z.string().nullable(),
+  }),
+);
 
 /**
  * Receipt an apply records under `twin_collapse_recovery:<recoveredAt>`
  * (never over an earlier one). `before` holds the values the apply replaced,
  * `after` the sha256 of what it wrote, so `--rollback` can undo it.
  */
-export type TwinCollapseRecoveryReceipt = z.infer<typeof RecoveryReceiptShape>;
+export type TwinCollapseRecoveryReceipt = z.infer<ReturnType<typeof RecoveryReceiptShape>>;
 
 /** Parsed receipt rows, by key. */
 function recoveryReceipts(live: DatabaseSync): Map<string, TwinCollapseRecoveryReceipt> {
   const out = new Map<string, TwinCollapseRecoveryReceipt>();
   for (const [key, value] of kvRows(live, 'tasks_schema_meta')) {
     if (!key.startsWith(TWIN_COLLAPSE_RECOVERY_PREFIX)) continue;
-    const parsed = RecoveryReceiptShape.safeParse(parseJson(value));
+    const parsed = RecoveryReceiptShape().safeParse(parseJson(value));
     if (parsed.success) out.set(key, parsed.data);
   }
   return out;
@@ -3405,7 +3418,7 @@ export function planTwinCollapseRecovery(
         // bound sessions keep their focus under `focus_state:<sessionId>`
         // (T11345, T12501), and the next keyless one would adopt a live legacy
         // pointer months stale. The full value stays in the archive (T12771).
-        const parsed = FocusNotesShape.safeParse(parseJson(twinValue));
+        const parsed = FocusNotesShape().safeParse(parseJson(twinValue));
         if (parsed.success) {
           focusState = JSON.stringify({ ...parsed.data, currentTask: null });
           focusNotesAdded = parsed.data.sessionNotes.length;
@@ -3428,16 +3441,16 @@ export function planTwinCollapseRecovery(
   const stickyRaw = hasMainTable(live, 'brain_schema_meta')
     ? readKv(live, 'brain_schema_meta', STICKY_ARCHIVE_KEY)
     : undefined;
-  const stickyParsed = StickyArchiveShape.safeParse(parseJson(stickyRaw ?? '[]'));
   // A row that is not a list of tags is someone's data: never overwrite it.
-  const stickyArchiveKey = stickyParsed.success
+  const stickyIsArchive = isStickyArchive(parseJson(stickyRaw ?? '[]'));
+  const stickyArchiveKey = stickyIsArchive
     ? STICKY_ARCHIVE_KEY
     : `${STICKY_ARCHIVE_KEY}:${sha(stickyRaw ?? '').slice(0, 8)}`;
-  const previousRaw = stickyParsed.success
+  const previousRaw = stickyIsArchive
     ? stickyRaw
     : readKv(live, 'brain_schema_meta', stickyArchiveKey);
-  const previous = StickyArchiveShape.safeParse(parseJson(previousRaw ?? '[]'));
-  const archivedTags = new Set(previous.success ? previous.data : []);
+  const previous = parseJson(previousRaw ?? '[]');
+  const archivedTags = new Set(isStickyArchive(previous) ? previous : []);
   const stickyArchived: string[] = [];
   for (const [id, tags] of st) {
     const bare = new Set(sb.get(id) ?? []);
@@ -3729,7 +3742,7 @@ export function rollbackTwinCollapseRecovery(
         else writeKv(live, 'tasks_schema_meta', 'focus_state', receipt.before.focusState);
         focusState = 'restored';
       } else if (current !== undefined) {
-        const parsed = FocusNotesShape.safeParse(parseJson(current));
+        const parsed = FocusNotesShape().safeParse(parseJson(current));
         if (parsed.success) {
           const kept = parsed.data.sessionNotes.filter((n) => !addedNotes.has(noteKey(n)));
           notesRemoved = parsed.data.sessionNotes.length - kept.length;
@@ -3762,11 +3775,11 @@ export function rollbackTwinCollapseRecovery(
             receipt.before.stickyArchive,
           );
       } else if (current !== undefined) {
-        const parsed = StickyArchiveShape.safeParse(parseJson(current));
-        if (parsed.success) {
+        const parsed = parseJson(current);
+        if (isStickyArchive(parsed)) {
           const added = new Set(receipt.stickyArchived);
-          const kept = parsed.data.filter((r) => !added.has(r));
-          stickyRemoved = parsed.data.length - kept.length;
+          const kept = parsed.filter((r) => !added.has(r));
+          stickyRemoved = parsed.length - kept.length;
           writeKv(live, 'brain_schema_meta', receipt.stickyArchiveKey, JSON.stringify(kept));
         }
       }

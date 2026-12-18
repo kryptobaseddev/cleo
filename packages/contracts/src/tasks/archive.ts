@@ -32,6 +32,7 @@
  */
 
 import { z } from 'zod';
+import { ARCHIVE_REASON_TOMBSTONE } from '../enums.js';
 
 /**
  * Canonical Zod enum for the six valid `archiveReason` values.
@@ -93,17 +94,7 @@ export type ArchiveReasonValue = z.infer<typeof ArchiveReason>;
  */
 export const ARCHIVE_REASON_VALUES = ArchiveReason.options;
 
-/**
- * The single tombstone value within {@link ArchiveReason}.
- *
- * Writing this value from non-migration code paths MUST throw
- * {@link ArchiveReasonTombstoneError}. The value exists in the enum so the
- * DB CHECK constraint accepts rows backfilled by the migration ingest, but
- * application code (CLI, archive bulk path, single-task archive) must
- * derive a more specific reason (`verified`, `reconciled`, `cancelled`,
- * etc.) before writing.
- */
-export const ARCHIVE_REASON_TOMBSTONE = 'completed-unverified' as const;
+export { ARCHIVE_REASON_TOMBSTONE };
 
 /**
  * Error thrown when application code attempts to write the tombstone
