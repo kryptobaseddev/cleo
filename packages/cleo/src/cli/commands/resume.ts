@@ -15,7 +15,7 @@
  * @task T14919
  */
 
-import type { ResumeRecovery, ResumeStateClass } from '@cleocode/contracts';
+import type { ResumeStateClass } from '@cleocode/contracts';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -87,37 +87,23 @@ export const resumeCommand = defineCommand({
       return;
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
-    const { computeResumeBoard, fitResumeBoard } = await import(
-      '@cleocode/core/sessions/resume-board.js'
-    );
+    const { computeFittedResumeBoard } = await import('@cleocode/core/sessions/resume-board.js');
     // This root command calls core directly, bypassing dispatch middleware, so it fits
     // its own ceiling. Never import dispatch/lib here: sharing those modules with the
     // dispatcher splits them into chunks every dispatched command loads (gate 39).
     // Truncate mode withholds trailing sections and names them; task rows are never
     // withheld, so a page that cannot fit is served smaller, with its own nextCursor.
-    // T14996: the first read closes orphaned sessions and settles dangling
-    // claims; a smaller page re-read carries that first pass's report.
-    let recovery: ResumeRecovery | undefined;
-    const read = async (pageLimit: number | undefined) => {
-      const full = await computeResumeBoard(getProjectRoot(), {
-        ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
-        ...(pageLimit !== undefined ? { limit: pageLimit } : {}),
-        ...(cursor !== undefined ? { cursor } : {}),
-        ...(gitCursor !== undefined ? { gitCursor } : {}),
-        prs: !negatedFlag(args, 'prs'),
-        mbx: !negatedFlag(args, 'mbx'),
-        ...(recovery === undefined ? { reconcile: true } : {}),
-      });
-      if (recovery === undefined) recovery = full.recovery;
-      else full.recovery = recovery;
-      return fitResumeBoard(full);
-    };
-    let served = limit;
-    let result = await read(served);
-    while (!result.withinBudget && served !== 1) {
-      served = Math.max(1, Math.floor((served ?? 50) / 2));
-      result = await read(served);
-    }
+    // Recovery and source reads happen once; smaller pages use the same snapshot.
+    const result = await computeFittedResumeBoard(getProjectRoot(), {
+      ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(gitCursor !== undefined ? { gitCursor } : {}),
+      prs: !negatedFlag(args, 'prs'),
+      mbx: !negatedFlag(args, 'mbx'),
+      reconcile: true,
+    });
+    const served = result.board.tasks?.coverage.limit;
     if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {
         name: 'E_MVI_BUDGET_EXCEEDED',
@@ -134,7 +120,7 @@ export const resumeCommand = defineCommand({
         _budgetEnforcement: {
           ...budget,
           mode: 'truncate',
-          ...(served !== limit ? { pageLimit: { requested: limit ?? 50, served } } : {}),
+          ...(served !== (limit ?? 50) ? { pageLimit: { requested: limit ?? 50, served } } : {}),
         },
       },
     });
