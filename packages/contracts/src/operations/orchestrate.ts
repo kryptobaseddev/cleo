@@ -971,6 +971,29 @@ export const WORKER_MCP_LABEL_PREFIX = 'mcp:';
 export const DEFAULT_WORKER_MCP_SERVERS: readonly string[] = [LEAD_MAILBOX_MCP_SERVER];
 
 /**
+ * Worktree files an Orca-launched worker's MCP profile is written to (T15081):
+ * Orca's worker-start carries no harness flags, so the profile lives in the
+ * project-scoped config the harness reads from its worktree. Claude Code reads
+ * `allowedMcpServers` from `.claude/settings.local.json`; Codex reads
+ * `[mcp_servers.<name>] enabled = false` from `.codex/config.toml` (a
+ * `.codex/` CLEO creates also gets a self-ignoring `.gitignore`). Worktree
+ * disposal treats these files as regenerable.
+ *
+ * @task T15081
+ */
+export const WORKER_MCP_PROFILE_FILES = {
+  claude: '.claude/settings.local.json',
+  codex: '.codex/config.toml',
+  codexIgnore: '.codex/.gitignore',
+} as const;
+
+/** First line of a worktree `.codex/config.toml` CLEO wrote for a worker MCP profile (T15081). */
+export const WORKER_MCP_CODEX_MARKER = '# CLEO worker MCP profile (generated; T15081)';
+
+/** Contents of the `.gitignore` CLEO puts in a `.codex/` it created (T15081). */
+export const WORKER_MCP_CODEX_IGNORE = '*\n';
+
+/**
  * The MCP servers a worker spawn loaded under its profile (T15065).
  *
  * @task T15065

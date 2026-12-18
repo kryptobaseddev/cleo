@@ -6,6 +6,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { WorkerMcpReport } from '@cleocode/contracts/operations/orchestrate.js';
 import type {
   OrcaAttempt,
   OrcaCommandReply,
@@ -263,6 +264,38 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
         process.env.ORCA_RUNTIME_SOURCE_ID ||
         process.env.ORCA_APP_VERSION,
     );
+  }
+
+  /**
+   * Write a worker's MCP profile into its worktree before worker-start (T15081).
+   * Claude Code and Codex read a project-scoped server selection from the
+   * worktree; OpenCode and Grok have none here, so their workers load every
+   * configured server and the report says so. The provider modules load on
+   * demand: they import this module.
+   * @param harness - The CLEO harness Orca launches.
+   * @param worktreePath - The worker's worktree.
+   * @param servers - Server names the worker loads.
+   * @returns What the worker loads.
+   */
+  async prepareWorkerMcp(
+    harness: OrcaLaunch['harness'],
+    worktreePath: string,
+    servers: readonly string[],
+  ): Promise<WorkerMcpReport> {
+    if (harness === 'claude-code') {
+      const { writeClaudeWorktreeMcp } = await import('./providers/claude-code/lead-mcp.js');
+      return writeClaudeWorktreeMcp(worktreePath, servers);
+    }
+    if (harness === 'codex') {
+      const { writeCodexWorktreeMcp } = await import('./providers/codex/spawn.js');
+      return writeCodexWorktreeMcp(worktreePath, servers);
+    }
+    return {
+      servers: [],
+      missing: [],
+      applied: false,
+      warning: `MCP profile not applied, an Orca ${harness} worker loads every configured server: no worktree-level server selection`,
+    };
   }
 
   /**

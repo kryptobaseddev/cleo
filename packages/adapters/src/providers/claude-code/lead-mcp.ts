@@ -29,7 +29,7 @@ import {
   type Stats,
   statSync,
 } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import type { LeadMcpReport, WorkerMcpReport } from '@cleocode/contracts';
@@ -37,6 +37,7 @@ import {
   LEAD_MAILBOX_MCP_SERVER,
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
+  WORKER_MCP_PROFILE_FILES,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
 import { OrcaExecutionError } from '../../orca-execution.js';
@@ -888,4 +889,89 @@ export async function prepareWorkerMcp(
     args: ['--mcp-config', file, '--strict-mcp-config'],
     report: { servers: Object.keys(mcpServers), missing, applied: true },
   };
+}
+
+/** One Claude Code `allowedMcpServers` entry: a stdio server by its argv, any other by name. */
+type AllowedMcpServer = { readonly serverCommand: string[] } | { readonly serverName: string };
+
+/**
+ * Write a Claude Code worker's MCP profile into its worktree (T15081), for a
+ * worker Orca launches: Orca's worker-start carries no `--mcp-config`, so the
+ * profile becomes `allowedMcpServers` in the worktree's
+ * `.claude/settings.local.json` (other keys there are kept). Claude Code then
+ * starts no other server: user, project, plugin and claude.ai servers alike.
+ * Each named server comes from the user-level `mcpServers` of Claude Code's
+ * user config; a stdio server is allowed by its exact argv (Claude Code
+ * matches stdio servers by command once any command entry is present).
+ *
+ * The mailbox is found by its command, never by its name: every user-level
+ * server running the `agentmbx` binary that passes the lead's checks is
+ * always allowed. With none, nothing is written and the worker loads every
+ * configured server, so it never starts without its mailbox.
+ *
+ * @param worktreePath - The worker's worktree, where Claude Code runs.
+ * @param servers - Server names the worker loads.
+ * @param env - Environment read for HOME and CLAUDE_CONFIG_DIR.
+ * @returns What the worker loads.
+ * @task T15081
+ */
+export async function writeClaudeWorktreeMcp(
+  worktreePath: string,
+  servers: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WorkerMcpReport> {
+  const configPath = claudeUserConfigPath(
+    worktreePath,
+    resolve(worktreePath, env.HOME || env.USERPROFILE || homedir()),
+    env,
+  );
+  const user = readJson(configPath);
+  const userServers =
+    typeof user === 'object' && user !== null && 'mcpServers' in user ? user.mcpServers : undefined;
+  const entries: Array<[string, Record<string, unknown>]> = [];
+  if (typeof userServers === 'object' && userServers !== null) {
+    for (const [name, entry] of Object.entries(userServers)) {
+      if (typeof entry === 'object' && entry !== null) entries.push([name, { ...entry }]);
+    }
+  }
+  const mailboxes = entries.filter(([, entry]) => mbxEntryProblem(entry, worktreePath) === null);
+  const notApplied = (warning: string): WorkerMcpReport => ({
+    servers: [],
+    missing: [],
+    applied: false,
+    warning: `MCP profile not applied, the worker loads every configured server: ${warning}`,
+  });
+  if (mailboxes.length === 0) {
+    return notApplied(`no user-level agentmbx server in ${configPath}, so it keeps its mailbox`);
+  }
+  const file = join(worktreePath, WORKER_MCP_PROFILE_FILES.claude);
+  const existing = existsSync(file) ? readJson(file) : {};
+  if (typeof existing !== 'object' || existing === null || Array.isArray(existing)) {
+    return notApplied(`${WORKER_MCP_PROFILE_FILES.claude} is not a JSON object`);
+  }
+  const loaded = new Map(mailboxes);
+  const missing: string[] = [];
+  for (const name of servers) {
+    if (name === LEAD_MAILBOX_MCP_SERVER) continue;
+    const entry = entries.find(([key]) => key === name)?.[1];
+    if (entry) loaded.set(name, entry);
+    else missing.push(name);
+  }
+  const allowed: AllowedMcpServer[] = [...loaded].map(([name, entry]) => {
+    const { command, args } = entry;
+    return typeof command === 'string'
+      ? {
+          serverCommand: [
+            command,
+            ...(Array.isArray(args) ? args.filter((a): a is string => typeof a === 'string') : []),
+          ],
+        }
+      : { serverName: name };
+  });
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    `${JSON.stringify({ ...existing, allowedMcpServers: allowed }, null, 2)}\n`,
+  );
+  return { servers: [...loaded.keys()], missing, applied: true };
 }

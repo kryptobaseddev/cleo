@@ -28,6 +28,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  WORKER_MCP_CODEX_IGNORE,
+  WORKER_MCP_CODEX_MARKER,
+} from '@cleocode/contracts/operations/orchestrate.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { computeProjectHash, resolveWorktreeRootForHash } from '../paths.js';
 import { destroyWorktree } from '../worktree-destroy.js';
@@ -116,6 +120,28 @@ describe('disposeWorktree proof (T13924)', () => {
     expect(r).toMatchObject({ removed: true });
     expect(existsSync(wt)).toBe(false);
     expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain(wt);
+  });
+
+  it('treats an Orca worker MCP profile as regenerable, and keeps an edited one (T15081)', () => {
+    const profile = (wt: string, settings: Record<string, unknown>): string => {
+      mkdirSync(join(wt, '.codex'));
+      writeFileSync(join(wt, '.codex', '.gitignore'), WORKER_MCP_CODEX_IGNORE);
+      writeFileSync(join(wt, '.codex', 'config.toml'), `${WORKER_MCP_CODEX_MARKER}\n`);
+      mkdirSync(join(wt, '.claude'));
+      const file = join(wt, '.claude', 'settings.local.json');
+      writeFileSync(file, JSON.stringify(settings));
+      return file;
+    };
+    const wt = worktree('T18');
+    profile(wt, { allowedMcpServers: [{ serverName: 'mbx' }] });
+    expect(disposeWorktree({ worktreePath: wt, taskId: 'T18', reason: 'test' })).toMatchObject({
+      removed: true,
+    });
+    const edited = worktree('T19');
+    const file = profile(edited, { allowedMcpServers: [], permissions: { allow: [] } });
+    const kept = disposeWorktree({ worktreePath: edited, taskId: 'T19', reason: 'test' });
+    expect(kept.removed).toBe(false);
+    expect(existsSync(file)).toBe(true);
   });
 
   it('treats an untracked node_modules symlink as redundant, and the archive skips it', () => {

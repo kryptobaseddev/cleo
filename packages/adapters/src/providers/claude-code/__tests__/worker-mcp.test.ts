@@ -18,8 +18,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SpawnContext } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { codexWorkerMcp } from '../../codex/spawn.js';
-import { prepareWorkerMcp, WORKER_MCP_FILE } from '../lead-mcp.js';
+import { codexWorkerMcp, writeCodexWorktreeMcp } from '../../codex/spawn.js';
+import { prepareWorkerMcp, WORKER_MCP_FILE, writeClaudeWorktreeMcp } from '../lead-mcp.js';
 import { buildClaudeArgs } from '../spawn.js';
 
 describe('worker MCP profile (T15065)', () => {
@@ -111,5 +111,78 @@ describe('worker MCP profile (T15065)', () => {
       'mcp_servers.robloxstudio.enabled=false',
     ]);
     expect(profile.report).toEqual({ servers: ['mbx'], missing: ['figma'], applied: true });
+  });
+
+  it('orca claude: allows the profile in the worktree, the mailbox by its command (T15081)', async () => {
+    writeFileSync(
+      join(root, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          mailbox: { type: 'stdio', command: mbxBin, args: ['mcp'] },
+          playwright: { type: 'stdio', command: 'npx', args: ['@playwright/mcp'] },
+          context7: { type: 'http', url: 'https://example.invalid/mcp' },
+          robloxstudio: { type: 'stdio', command: 'npx', args: ['robloxstudio-mcp'] },
+        },
+      }),
+    );
+    const settings = join(project, '.claude', 'settings.local.json');
+    mkdirSync(join(project, '.claude'));
+    writeFileSync(settings, JSON.stringify({ permissions: { allow: ['Bash'] } }));
+    const report = await writeClaudeWorktreeMcp(
+      project,
+      ['mbx', 'playwright', 'context7', 'nope'],
+      {
+        HOME: root,
+      },
+    );
+    expect(report).toEqual({
+      servers: ['mailbox', 'playwright', 'context7'],
+      missing: ['nope'],
+      applied: true,
+    });
+    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({
+      permissions: { allow: ['Bash'] },
+      allowedMcpServers: [
+        { serverCommand: [mbxBin, 'mcp'] },
+        { serverCommand: ['npx', '@playwright/mcp'] },
+        { serverName: 'context7' },
+      ],
+    });
+  });
+
+  it('orca claude: without a valid mailbox nothing is written (T15081)', async () => {
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: {} }));
+    const report = await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root });
+    expect(report).toMatchObject({ applied: false });
+    expect(report.warning).toMatch(/keeps its mailbox/);
+    expect(existsSync(join(project, '.claude'))).toBe(false);
+  });
+
+  it('orca codex: disables the rest in a self-ignoring worktree config, never the mailbox (T15081)', async () => {
+    writeFileSync(
+      join(root, 'config.toml'),
+      [
+        '[mcp_servers.mailbox]',
+        'command = "/opt/bin/agentmbx"',
+        'args = ["mcp"]',
+        '[mcp_servers.playwright]',
+        'command = "npx"',
+        '[mcp_servers.robloxstudio]',
+      ].join('\n'),
+    );
+    const report = await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    expect(report).toEqual({ servers: ['mailbox'], missing: [], applied: true });
+    expect(readFileSync(join(project, '.codex', 'config.toml'), 'utf8')).toBe(
+      [
+        '# CLEO worker MCP profile (generated; T15081)\n',
+        '[mcp_servers.playwright]\nenabled = false\n',
+        '[mcp_servers.robloxstudio]\nenabled = false\n',
+      ].join('\n'),
+    );
+    expect(readFileSync(join(project, '.codex', '.gitignore'), 'utf8')).toBe('*\n');
+    writeFileSync(join(project, '.codex', 'config.toml'), 'model = "x"\n');
+    const own = await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    expect(own).toMatchObject({ applied: false });
+    expect(readFileSync(join(project, '.codex', 'config.toml'), 'utf8')).toBe('model = "x"\n');
   });
 });

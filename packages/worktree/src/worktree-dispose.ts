@@ -53,6 +53,11 @@ import type {
   DisposeWorktreeResult,
   WorktreeArchiveReceipt,
 } from '@cleocode/contracts';
+import {
+  WORKER_MCP_CODEX_IGNORE,
+  WORKER_MCP_CODEX_MARKER,
+  WORKER_MCP_PROFILE_FILES,
+} from '@cleocode/contracts/operations/orchestrate.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
@@ -232,6 +237,50 @@ export function workerScratchReport(
   if (bytes === null) return null;
   const digest = createHash('sha256').update(bytes).digest('hex');
   return ingested.includes(digest) ? 'ingested' : 'not-ingested';
+}
+
+/** Parse a JSON file, or `undefined` when it is missing or unreadable. */
+function readJsonFile(file: string): unknown {
+  try {
+    return JSON.parse(readFileSync(file, 'utf-8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether an untracked or ignored path is only a worker MCP profile CLEO wrote
+ * for an Orca worker (T15081), and so regenerable: `.claude/settings.local.json`
+ * that equals the main checkout's copy (or `{}` when it has none) once its
+ * `allowedMcpServers` key is removed, a `.codex/config.toml` that starts with
+ * CLEO's marker, or the self-ignoring `.codex/.gitignore` CLEO wrote. Anything
+ * else (another key, an edited file, a read error) stays strict.
+ *
+ * @param checkout - Checkout root.
+ * @param projectRoot - The main checkout the settings copy is compared against.
+ * @param rel - Path relative to the checkout root.
+ * @returns True when the path is only CLEO's worker MCP profile.
+ * @task T15081
+ */
+export function isWorkerMcpProfile(checkout: string, projectRoot: string, rel: string): boolean {
+  try {
+    if (rel === WORKER_MCP_PROFILE_FILES.codex) {
+      return readFileSync(join(checkout, rel), 'utf-8').startsWith(`${WORKER_MCP_CODEX_MARKER}\n`);
+    }
+    if (rel === WORKER_MCP_PROFILE_FILES.codexIgnore) {
+      return readFileSync(join(checkout, rel), 'utf-8') === WORKER_MCP_CODEX_IGNORE;
+    }
+  } catch {
+    return false;
+  }
+  if (rel !== WORKER_MCP_PROFILE_FILES.claude) return false;
+  const settings = readJsonFile(join(checkout, rel));
+  if (typeof settings !== 'object' || settings === null || !('allowedMcpServers' in settings)) {
+    return false;
+  }
+  const { allowedMcpServers: _profile, ...rest } = settings;
+  const main = existsSync(join(projectRoot, rel)) ? readJsonFile(join(projectRoot, rel)) : {};
+  return main !== undefined && JSON.stringify(rest) === JSON.stringify(main);
 }
 
 /** Characters a declared build-output glob may use: names, `-`, `_`, `.`, `/`, `*` and `?`. */
@@ -416,6 +465,8 @@ export function unprovenContent(
     // CLEO's own pnpm provisioning (a real pnpm store directory, and the
     // `.npmrc` byte-for-byte as provisioning wrote it) is regenerated on demand (T14552).
     if (untrackedOrIgnored && provisioning(rel)) continue;
+    // CLEO's worker MCP profile for an Orca worker is rewritten on every launch (T15081).
+    if (untrackedOrIgnored && isWorkerMcpProfile(path, projectRoot, rel)) continue;
     // A tracked change is never redundant; an untracked or ignored path is
     // when the main checkout holds the identical tree (a copied receipt).
     if (code === '??') {
