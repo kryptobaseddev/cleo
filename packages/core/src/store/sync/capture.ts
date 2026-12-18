@@ -572,14 +572,7 @@ export function captureRemints(db: DatabaseSync, scope: TableScope): Record<stri
     const img = chunkedObject(
       idCols.map((c) => [c, `json_array('NULL', ${enc(`x.${q(c)}`)})`] as const),
     );
-    const rows = db
-      .prepare(
-        `SELECT c.rk AS rk, x.rowid AS rid FROM _sync_capture c JOIN ${q(table)} x ON ${rkExpr(def, 'x')} = c.rk ` +
-          `WHERE c.tbl = ${lit(table)} AND c.op = 'K' AND c.state = 'live' ` +
-          `AND c.seq = (SELECT max(m.seq) FROM _sync_capture m WHERE m.tbl = c.tbl AND m.rk = c.rk AND m.op = 'K' AND m.state = 'live') ` +
-          `AND json_extract(c.img, '$.${UID_COLUMN}[1]') = 'NULL' AND x.${q(UID_COLUMN)} IS NOT NULL`,
-      )
-      .all() as Array<{ rk: string; rid: number }>;
+    const rows = remintRows(db, def);
     if (rows.length === 0) continue;
     const ins = db.prepare(
       `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms) SELECT ${lit(table)}, 'K', ?, NULL, ${img}, ${AT_MS_SQL} FROM ${q(table)} x WHERE x.rowid = ?`,
@@ -594,6 +587,37 @@ export function captureRemints(db: DatabaseSync, scope: TableScope): Record<stri
     out[table] = rows.length;
   }
   return out;
+}
+
+/** Live rows whose latest K capture cleared their uid and that now carry one. */
+function remintRows(db: DatabaseSync, def: CaptureTableDef): Array<{ rk: string; rid: number }> {
+  const table = def.table;
+  return db
+    .prepare(
+      `SELECT c.rk AS rk, x.rowid AS rid FROM _sync_capture c JOIN ${q(table)} x ON ${rkExpr(def, 'x')} = c.rk ` +
+        `WHERE c.tbl = ${lit(table)} AND c.op = 'K' AND c.state = 'live' ` +
+        `AND c.seq = (SELECT max(m.seq) FROM _sync_capture m WHERE m.tbl = c.tbl AND m.rk = c.rk AND m.op = 'K' AND m.state = 'live') ` +
+        `AND json_extract(c.img, '$.${UID_COLUMN}[1]') = 'NULL' AND x.${q(UID_COLUMN)} IS NOT NULL`,
+    )
+    .all() as Array<{ rk: string; rid: number }>;
+}
+
+/**
+ * Whether {@link captureRemints} would write anything (T15073): the open pass
+ * skips its trigger-suspending bracket when no fill and no re-mint is due.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @param scope - Its scope.
+ * @returns True when some table has a row to re-mint.
+ * @task T15073
+ */
+export function captureRemintsPending(db: DatabaseSync, scope: TableScope): boolean {
+  if (!hasTable(db, '_sync_capture')) return false;
+  return syncSetTables(scope).some((table) => {
+    const def = captureTableDef(db, scope, table);
+    return def !== undefined && hasUid(def) && remintRows(db, def).length > 0;
+  });
 }
 
 /**

@@ -735,10 +735,16 @@ function ensureJournalHashUnique(nativeDb: DatabaseSync): void {
         'DELETE FROM "__drizzle_migrations" WHERE id NOT IN ' +
           '(SELECT MIN(id) FROM "__drizzle_migrations" GROUP BY hash)',
       );
-    // A no-op that takes no lock once the index exists.
-    nativeDb.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
-    );
+    // Once the index exists, nothing runs: a read-only open executes no DDL (T15073).
+    const indexed =
+      nativeDb
+        .prepare("SELECT 1 AS found FROM main.sqlite_master WHERE type = 'index' AND name = ?")
+        .get(JOURNAL_HASH_UNIQUE_INDEX) !== undefined;
+    if (!indexed) {
+      nativeDb.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
+      );
+    }
   } catch {
     // Best-effort convergence aid — never block an open on the index/dedup.
     // INSERT OR IGNORE already guards duplicate inserts at the row level even
@@ -1381,15 +1387,18 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   nativeDb: DatabaseSync,
   migrationsFolder: string,
 ): { marked: number; applied: number } {
-  nativeDb.exec(`
-    CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
-      id INTEGER PRIMARY KEY,
-      hash text NOT NULL,
-      created_at numeric,
-      name text,
-      applied_at TEXT
-    )
-  `);
+  // Skipped once the journal exists, so a steady open runs no DDL (T15073).
+  if (!tableExists(nativeDb, '__drizzle_migrations')) {
+    nativeDb.exec(`
+      CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+        id INTEGER PRIMARY KEY,
+        hash text NOT NULL,
+        created_at numeric,
+        name text,
+        applied_at TEXT
+      )
+    `);
+  }
   const localMigrations = sanitizeMigrationStatements(readMigrationFilesCached(migrationsFolder));
   const existingHashes = new Set(
     (
