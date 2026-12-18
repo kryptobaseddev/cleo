@@ -94,7 +94,18 @@ function getPackageVersion(): string {
   return pkg.version;
 }
 
-const CLI_VERSION = getPackageVersion();
+/** This CLI's package version (the warm daemon refuses clients of another version, T15090). */
+export const CLI_VERSION = getPackageVersion();
+
+/**
+ * Set on `globalThis` by the warm daemon entry before it imports this module
+ * (T15090): the module then runs no command at load, and the daemon runs one
+ * per request through {@link runWarmCliRequest}.
+ */
+const WARM_DAEMON_FLAG = Symbol.for('cleocode.cli.warmDaemon');
+
+/** True while a warm daemon request runs: skip the per-process teardown. */
+let warmRequest = false;
 
 // ---------------------------------------------------------------------------
 // Lazy command registration via build-generated manifest.
@@ -237,6 +248,10 @@ async function startCli(): Promise<void> {
       process.exit(2);
     }
     setOutputMode(resolvedMode);
+  } else {
+    // T15090: reset per invocation, so a warm daemon's previous request
+    // cannot leak its --output mode into this one.
+    setOutputMode('envelope');
   }
 
   // T9932 — 1-line-per-record summary render. See summary-context.ts for the
@@ -315,10 +330,10 @@ async function startCli(): Promise<void> {
     // warnings (T14644) and the pino fallback stay off stderr.
     // Only runs on the non-fast-path; --help/--version with --quiet stays cheap.
     const quiet = rawOpts['quiet'] === true;
-    if (quiet) {
-      const { setLoggerQuiet } = await import('@cleocode/core/logger');
-      setLoggerQuiet(true);
-    }
+    // T15090: set either way, so a warm daemon request never inherits the
+    // previous request's --quiet. The logger module loads next regardless.
+    const { setLoggerQuiet } = await import('@cleocode/core/logger');
+    setLoggerQuiet(quiet);
     // T14605 — start the pino file logger (`.cleo/logs/cleo.log`) once per
     // process, before anything logs. Without it every `getLogger()` returns
     // the stderr warn fallback and info/debug lines are dropped.
@@ -702,47 +717,57 @@ async function runMainWithLafsEnvelope(
       cliError(message, 1, { name: 'E_CLI_UNCAUGHT' });
       await settleThenExit(1);
     } finally {
-      // T11568 — the success path does NOT call process.exit(); it emits the
-      // LAFS envelope and returns, relying on the event loop draining so the
-      // process exits rc:0. Process-lifetime worker threads (the BRAIN
-      // single-writer worker behind `cleo memory observe` / brain.db writes, and
-      // the embedding queue) own a `MessagePort` that keeps the loop
-      // alive forever — so without coordinated teardown the command printed its
-      // success envelope and then HUNG (rc:124). Tear those down here, AFTER the
-      // envelope has been written, so the loop drains and the process exits.
-      // The error branches above already exit through `settleThenExit` (which
-      // bypasses this finally), so this runs only on the success path.
-      let teardown: ExitPath;
-      try {
-        teardown = await exitPath();
-      } catch (loadError) {
-        // T13159: the command succeeded, but an upgrade removed the teardown
-        // code mid-run. Keep the command's exit code; a hard exit releases the
-        // handles the teardown would have closed. Any other load error prints
-        // as itself.
-        process.stderr.write(exitPathLoadFailureNotice(loadError, CLI_VERSION));
-        process.exit(process.exitCode ?? 0);
-      }
-      const { shutdownCliRuntime, armExitBackstop, formatShutdownOutcomes } = teardown;
-      const outcomes = await shutdownCliRuntime();
-      // Preserve assessed failures, cancellation, and unstarted-resource reasons.
-      // Registry settlement alone does not certify individual producer success.
-      const diagnostics = formatShutdownOutcomes(outcomes);
-      if (diagnostics) process.stderr.write(diagnostics);
-
-      // Last resort. The timer is unref'd, so a process that drains promptly
-      // exits on its own and never reaches this — the "drain, then exit"
-      // contract (ADR-039 / T9633) is preserved for the common case.
-      //
-      // It is NOT true that only leaks reach it: an unref'd timer still fires
-      // when the loop is alive for any reason at that moment, including
-      // legitimate unawaited work such as the fire-and-forget BRAIN embedding
-      // scheduled by `cleo memory observe`, whose first call loads a ~22 MB
-      // model. The backstop's stderr line therefore says what was abandoned
-      // and how to recover it, rather than asserting the process was idle.
-      armExitBackstop();
+      // T15090: a warm daemon request keeps its stores and workers for the
+      // next request; the daemon tears down once, when it exits.
+      if (!warmRequest) await teardownCli();
     }
   });
+}
+
+/**
+ * The success path's coordinated teardown (T11568): drain background work,
+ * stop process-lifetime workers, close the stores, then arm the exit backstop.
+ */
+async function teardownCli(): Promise<void> {
+  // T11568 — the success path does NOT call process.exit(); it emits the
+  // LAFS envelope and returns, relying on the event loop draining so the
+  // process exits rc:0. Process-lifetime worker threads (the BRAIN
+  // single-writer worker behind `cleo memory observe` / brain.db writes, and
+  // the embedding queue) own a `MessagePort` that keeps the loop
+  // alive forever — so without coordinated teardown the command printed its
+  // success envelope and then HUNG (rc:124). Tear those down here, AFTER the
+  // envelope has been written, so the loop drains and the process exits.
+  // The error branches already exit through `settleThenExit` (which
+  // bypasses the finally that calls this), so this runs only on success.
+  let teardown: ExitPath;
+  try {
+    teardown = await exitPath();
+  } catch (loadError) {
+    // T13159: the command succeeded, but an upgrade removed the teardown
+    // code mid-run. Keep the command's exit code; a hard exit releases the
+    // handles the teardown would have closed. Any other load error prints
+    // as itself.
+    process.stderr.write(exitPathLoadFailureNotice(loadError, CLI_VERSION));
+    process.exit(process.exitCode ?? 0);
+  }
+  const { shutdownCliRuntime, armExitBackstop, formatShutdownOutcomes } = teardown;
+  const outcomes = await shutdownCliRuntime();
+  // Preserve assessed failures, cancellation, and unstarted-resource reasons.
+  // Registry settlement alone does not certify individual producer success.
+  const diagnostics = formatShutdownOutcomes(outcomes);
+  if (diagnostics) process.stderr.write(diagnostics);
+
+  // Last resort. The timer is unref'd, so a process that drains promptly
+  // exits on its own and never reaches this — the "drain, then exit"
+  // contract (ADR-039 / T9633) is preserved for the common case.
+  //
+  // It is NOT true that only leaks reach it: an unref'd timer still fires
+  // when the loop is alive for any reason at that moment, including
+  // legitimate unawaited work such as the fire-and-forget BRAIN embedding
+  // scheduled by `cleo memory observe`, whose first call loads a ~22 MB
+  // model. The backstop's stderr line therefore says what was abandoned
+  // and how to recover it, rather than asserting the process was idle.
+  armExitBackstop();
 }
 
 /**
@@ -1013,4 +1038,25 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+/**
+ * Run one CLI invocation inside the warm daemon (T15090). The daemon has
+ * already applied the caller's argv, environment, cwd and process identity;
+ * this runs the same path as a direct call, minus the per-process teardown, and
+ * resolves when the command has finished (a `process.exit` inside it is
+ * turned into a rejection by the daemon).
+ */
+export async function runWarmCliRequest(): Promise<void> {
+  warmRequest = true;
+  try {
+    if (process.env['CLEO_WORKTREE_ROOT']) {
+      const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
+      await runWithWorktreeScopeFromEnv(() => startCli());
+    } else {
+      await startCli();
+    }
+  } finally {
+    warmRequest = false;
+  }
+}
+
+if (Reflect.get(globalThis, WARM_DAEMON_FLAG) !== true) void bootstrap();

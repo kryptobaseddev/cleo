@@ -1029,7 +1029,7 @@ function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): Termina
   return [...keys, anchorKey(anchor, agentId, keys[0])];
 }
 
-/** Memoised ancestor anchors of the live process, by `CLEO_AGENT_ID` ('' = unset). */
+/** Memoised ancestor anchors of the live process, by parent pid and `CLEO_AGENT_ID` ('' = unset). */
 const liveAnchors = new Map<string, AncestorAnchor | null>();
 
 /**
@@ -1058,7 +1058,9 @@ function resolveAnchor(
       agentId,
     );
   }
-  const memoKey = agentId ?? '';
+  // Keyed by the parent pid as well: the warm CLI daemon (T15090) runs many
+  // callers in one process and presents each caller's pid as process.ppid.
+  const memoKey = `${process.ppid}:${agentId ?? ''}`;
   if (!liveAnchors.has(memoKey)) {
     liveAnchors.set(memoKey, resolveLiveAnchor(process.ppid, readProcessRow, agentId, providerKey));
   }
