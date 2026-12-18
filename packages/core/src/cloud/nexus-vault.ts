@@ -102,7 +102,7 @@ import { extract as tarExtract } from 'tar';
 import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { currentDeviceId } from '../nexus/path-map.js';
-import { allocateScratch, getCleoHome, resolveOrCwd } from '../paths.js';
+import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
 import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
@@ -1526,7 +1526,7 @@ async function parentLocalRows(
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
     return (await snapshotManifest(extractDir, manifest, t)).localRows;
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -1934,7 +1934,7 @@ async function pushJournalCheckpoint(
         throw err;
       }
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      releaseScratch(work);
     }
   }
 }
@@ -2135,7 +2135,7 @@ async function pushNexusVaultImpl(
       throw err;
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -2598,7 +2598,7 @@ async function enableSyncPushImpl(
         }
         throw err;
       } finally {
-        fs.rmSync(work, { recursive: true, force: true });
+        releaseScratch(work);
       }
     }
 
@@ -2953,7 +2953,7 @@ async function withMergedScratch<T>(
       baselineHandle.close();
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -3626,7 +3626,7 @@ async function safetyInventory(
     for (const d of section?.databases ?? []) out.set(d.relPath, null);
     return out;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    releaseScratch(dir);
   }
 }
 
@@ -3878,7 +3878,7 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -4295,7 +4295,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       warnings,
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 

@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import {
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
+  reclaimScratch,
   validateGcTempOptions,
 } from '@cleocode/core/gc/cleanup.js';
 import { runGC } from '@cleocode/core/gc/runner.js';
@@ -221,7 +222,8 @@ const worktreesCommand = defineCommand({
 const tempCommand = defineCommand({
   meta: {
     name: 'temp',
-    description: 'Prune orphaned CLEO-generated temp directories from os.tmpdir()',
+    description:
+      'Prune orphaned CLEO-generated temp directories from os.tmpdir(), and reclaim expired or dead-owner dirs in the CLEO scratch root',
   },
   args: {
     'max-age-hours': {
@@ -263,19 +265,27 @@ const tempCommand = defineCommand({
         tempDir,
         dryRun,
       });
+      // T15068: expired and dead-owner scratch dirs, and dead-owner gate checkouts.
+      const scratch = await reclaimScratch({ dryRun });
+      const scratchCount = scratch.removed.length + scratch.disposedWorktrees.length;
 
       const dryLabel = dryRun ? ' (dry run)' : '';
       const humanMsg =
         `GC temp${dryLabel} — ` +
         `${dryRun ? 'Would remove' : 'Removed'}: ${result.removed} director${result.removed === 1 ? 'y' : 'ies'}, ` +
         `skipped: ${result.skipped}` +
-        (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '');
+        (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '') +
+        `; scratch: ${dryRun ? 'would reclaim' : 'reclaimed'} ${scratchCount}, kept ${scratch.kept + scratch.keptWorktrees.length}` +
+        (scratch.errors.length > 0 ? `, ${scratch.errors.length} error(s)` : '');
 
-      cliOutput(result, {
-        command: 'gc',
-        operation: 'gc.temp',
-        message: humanMsg,
-      });
+      cliOutput(
+        { ...result, scratch },
+        {
+          command: 'gc',
+          operation: 'gc.temp',
+          message: humanMsg,
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(

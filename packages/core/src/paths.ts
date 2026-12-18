@@ -2452,6 +2452,11 @@ export interface ScratchRecord {
   createdAt: string;
   /** ISO time after which a sweep removes the directory. */
   expiresAt: string;
+  /**
+   * Owner start time (`ps -o lstart=` under UTC and the C locale), when
+   * recorded. A live pid whose start time differs is a reused pid, not the owner.
+   */
+  pidStart?: string | null;
 }
 
 /** Options for {@link allocateScratch}. */
@@ -2487,7 +2492,7 @@ export interface SweepScratchResult {
   removed: Array<{ path: string; reason: ScratchRemovalReason; owner?: string; purpose?: string }>;
   /** Live entries kept. */
   kept: number;
-  /** Git worktrees left in place: a sweep never deletes one (remove it with git). */
+  /** Git worktrees left in place: a sweep never deletes one (gc's reclaimScratch disposes of them). */
   heldWorktrees: string[];
   /** Removals that failed; never fatal. */
   errors: Array<{ path: string; reason: string }>;
@@ -2516,7 +2521,13 @@ function scratchPidAlive(pid: number): boolean {
   }
 }
 
-function readScratchRecord(file: string): ScratchRecord | null {
+/**
+ * Read and validate a scratch registry record.
+ *
+ * @param file - The record file, `<dir>.json`.
+ * @returns The record, or `null` when it is missing or malformed.
+ */
+export function readScratchRecord(file: string): ScratchRecord | null {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<ScratchRecord>;
     if (

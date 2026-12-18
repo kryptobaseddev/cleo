@@ -83,6 +83,8 @@ function stubCleo(pkgDir: string, dep: string, verifyTail: string): NodeJS.Proce
       'dirty=$(git status --porcelain --untracked-files=no)',
       'tree=$(git rev-parse HEAD^{tree})',
       `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" > ${JSON.stringify(report())}`,
+      // T15068: keep the checkout's scratch record, which the cleanup removes.
+      `cp "$PWD.json" ${JSON.stringify(join(base, 'record.json'))} 2>/dev/null || true`,
       verifyTail,
       '',
     ].join('\n'),
@@ -255,6 +257,26 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
     expect(existsSync(`${run.checkout}.json`)).toBe(false);
     expect(worktrees(root)).toHaveLength(1);
     expect(run.stderr).not.toContain('kept the gate checkout');
+  });
+
+  it('records the running shell and its start time as the checkout owner (T15068)', async () => {
+    const { root, merge } = plainRepo();
+    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+      env: stubCleo('.', 'none', 'exit 0'),
+      stdio: 'ignore',
+    });
+    const status = await new Promise<number | null>((done) => child.on('close', done));
+    expect(status).toBe(0);
+    const record = JSON.parse(readFileSync(join(base, 'record.json'), 'utf-8')) as {
+      owner: string;
+      purpose: string;
+      pid: number;
+      pidStart: string | null;
+    };
+    expect(record).toMatchObject({ owner: 'tasks/gate-runner', purpose: 'gate-checkout' });
+    // The shell's own pid ($$), so a sweep can tell when the owner is gone.
+    expect(record.pid).toBe(child.pid);
+    expect(record.pidStart).toMatch(/\d{4}$/);
   });
 
   it('unlinks the root node_modules link it made, so removal is not refused', () => {
