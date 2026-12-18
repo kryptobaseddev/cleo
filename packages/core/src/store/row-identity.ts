@@ -88,6 +88,7 @@ import {
   UID_COLUMN,
   uidMissingWhere,
 } from './row-identity-registry.js';
+import { type SchemaObjectType, schemaObjectExists, tableColumns } from './schema-snapshot.js';
 import { readSyncFlags } from './sync/flags.js';
 import {
   hasTriggerSuspendTable,
@@ -779,18 +780,14 @@ export function registerRowUidFunction(db: DatabaseSync, scope: TableScope): voi
   db.function(ROW_RANDOM_UID_SQL_FUNCTION, { deterministic: false }, () => mintRowUid());
 }
 
-/** Whether a table exists in `main`. */
+/** Whether a table exists in `main` (from the open pass's schema snapshot, T15076). */
 function hasTable(db: DatabaseSync, table: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', table);
 }
 
 /** Column names of a `main` table. */
 function columnsOf(db: DatabaseSync, table: string): Set<string> {
-  const rows = db.prepare('SELECT name FROM pragma_table_info(?)').all(table) as { name: string }[];
-  return new Set(rows.map((r) => r.name));
+  return new Set(tableColumns(db, table).map((c) => c.name));
 }
 
 /** Declared tables present in this store, minted before natural, owners before children. */
@@ -825,11 +822,7 @@ function fillOrder(db: DatabaseSync, scope: TableScope): RowIdentitySpec[] {
 
 /** Whether the uid column is the table's primary key (no separate index needed). */
 function uidIsPrimaryKey(db: DatabaseSync, table: string): boolean {
-  const rows = db.prepare('SELECT name, pk FROM pragma_table_info(?)').all(table) as {
-    name: string;
-    pk: number;
-  }[];
-  return rows.some((r) => r.name === UID_COLUMN && r.pk > 0);
+  return tableColumns(db, table).some((r) => r.name === UID_COLUMN && r.pk > 0);
 }
 
 /**
@@ -864,11 +857,7 @@ export function ensureRowIdentitySchema(db: DatabaseSync, scope: TableScope): st
     }
     for (const stmt of indexes) {
       const name = /INDEX IF NOT EXISTS main\."([^"]+)"/.exec(stmt)?.[1];
-      const exists =
-        db
-          .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ?")
-          .get(name ?? '') !== undefined;
-      if (exists) continue;
+      if (schemaObjectExists(db, 'index', name ?? '')) continue;
       db.exec(stmt);
       healed.push(stmt);
     }
@@ -1374,11 +1363,8 @@ const IDENTITY_TABLE_DDL: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** Whether a schema object of `type` named `name` exists in `main`. */
-function hasObject(db: DatabaseSync, type: string, name: string): boolean {
-  return (
-    db.prepare('SELECT 1 FROM main.sqlite_master WHERE type = ? AND name = ?').get(type, name) !==
-    undefined
-  );
+function hasObject(db: DatabaseSync, type: SchemaObjectType, name: string): boolean {
+  return schemaObjectExists(db, type, name);
 }
 
 /**

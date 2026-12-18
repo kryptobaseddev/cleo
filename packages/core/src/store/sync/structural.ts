@@ -210,15 +210,20 @@ export function touchSet(db: DatabaseSync, tables: readonly string[]): string[] 
   ).map((r) => r.name);
   const existing = new Set(all);
   const children = new Map<string, Set<string>>();
-  for (const child of all) {
-    const fks = db.prepare(`PRAGMA main.foreign_key_list("${child}")`).all() as unknown as FkRow[];
-    for (const fk of fks) {
-      const acts =
-        /CASCADE|SET NULL|SET DEFAULT/i.test(fk.on_delete) || /CASCADE/i.test(fk.on_update);
-      if (!acts) continue;
-      if (!children.has(fk.table)) children.set(fk.table, new Set());
-      children.get(fk.table)?.add(child);
-    }
+  // Every table's foreign keys in one statement, not one PRAGMA per table (T15076).
+  const fks = db
+    .prepare(
+      `SELECT m.name AS child, f."table" AS "table", f.on_update AS on_update, f.on_delete AS on_delete
+         FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f
+        WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'`,
+    )
+    .all() as Array<FkRow & { child: string }>;
+  for (const fk of fks) {
+    const acts =
+      /CASCADE|SET NULL|SET DEFAULT/i.test(fk.on_delete) || /CASCADE/i.test(fk.on_update);
+    if (!acts) continue;
+    if (!children.has(fk.table)) children.set(fk.table, new Set());
+    children.get(fk.table)?.add(fk.child);
   }
   const triggers = db
     .prepare("SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger'")

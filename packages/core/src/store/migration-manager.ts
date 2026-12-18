@@ -21,6 +21,7 @@ import { migrateSync } from 'drizzle-orm/sqlite-core';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { readMigrationFilesCached } from './migration-files.js';
+import { schemaObjectExists, tableColumns } from './schema-snapshot.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
@@ -338,10 +339,7 @@ export function findPostCutoverHashDrift(
  * Check whether a table exists in a SQLite database.
  */
 export function tableExists(nativeDb: DatabaseSync, tableName: string): boolean {
-  const result = nativeDb
-    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
-    .get(tableName) as Record<string, unknown> | undefined;
-  return !!result;
+  return schemaObjectExists(nativeDb, 'table', tableName);
 }
 
 /**
@@ -375,10 +373,7 @@ function insertJournalEntry(
   // Ensure the name and applied_at columns exist (Drizzle v1 beta schema).
   // These are added by upgradeSyncIfNeeded, but reconcileJournal may run before
   // the first migrate() call that triggers the upgrade.
-  const columns = nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{
-    name: string;
-  }>;
-  const colNames = new Set(columns.map((c) => c.name));
+  const colNames = new Set(tableColumns(nativeDb, '__drizzle_migrations').map((c) => c.name));
   if (!colNames.has('name')) {
     nativeDb.exec('ALTER TABLE "__drizzle_migrations" ADD COLUMN "name" text');
   }
@@ -813,13 +808,7 @@ export function upgradeSharedJournalFormat(
   lineageFolders: readonly string[],
 ): { named: number; unnamed: number } | null {
   if (!tableExists(nativeDb, '__drizzle_migrations')) return null;
-  const cols = new Set(
-    (
-      nativeDb.prepare('PRAGMA main.table_info("__drizzle_migrations")').all() as Array<{
-        name: string;
-      }>
-    ).map((c) => c.name),
-  );
+  const cols = new Set(tableColumns(nativeDb, '__drizzle_migrations').map((c) => c.name));
   if (cols.has('name')) return null;
   const nameByHash = new Map<string, string>();
   for (const folder of lineageFolders) {
@@ -1021,9 +1010,9 @@ export function reconcileJournal(
       name: string | null;
     };
     // `name` arrived with drizzle v1; an older journal has no such column.
-    const journalHasName = (
-      nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{ name: string }>
-    ).some((c) => c.name === 'name');
+    const journalHasName = tableColumns(nativeDb, '__drizzle_migrations').some(
+      (c) => c.name === 'name',
+    );
     const dbEntries = nativeDb
       .prepare(
         `SELECT id, hash, created_at, ${journalHasName ? 'name' : 'NULL AS name'} FROM "__drizzle_migrations"`,
@@ -1299,10 +1288,9 @@ export function reconcileJournal(
   // hash matches a known local migration file.
   if (tableExists(nativeDb, '__drizzle_migrations') && tableExists(nativeDb, existenceTable)) {
     // Check if the name column exists before querying it
-    const migCols = nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{
-      name: string;
-    }>;
-    const hasMigNameCol = migCols.some((c) => c.name === 'name');
+    const hasMigNameCol = tableColumns(nativeDb, '__drizzle_migrations').some(
+      (c) => c.name === 'name',
+    );
     if (!hasMigNameCol) return; // name column absent — upgradeSyncIfNeeded will handle it
 
     const localMigrations = readMigrationFilesCached(migrationsFolder);
@@ -1755,11 +1743,7 @@ export function requiredColumnsPresent(
   requiredColumns: readonly RequiredColumn[],
 ): boolean {
   if (!tableExists(nativeDb, tableName)) return true;
-  const existing = new Set(
-    (nativeDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map(
-      (c) => c.name,
-    ),
-  );
+  const existing = new Set(tableColumns(nativeDb, tableName).map((c) => c.name));
   return requiredColumns.every((req) => existing.has(req.name));
 }
 
@@ -1773,10 +1757,7 @@ export function ensureColumns(
   if (!tableExists(nativeDb, tableName)) return;
   if (requiredColumns.length === 0) return;
 
-  const columns = nativeDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
-    name: string;
-  }>;
-  const existingCols = new Set(columns.map((c) => c.name));
+  const existingCols = new Set(tableColumns(nativeDb, tableName).map((c) => c.name));
 
   for (const req of requiredColumns) {
     if (!existingCols.has(req.name)) {

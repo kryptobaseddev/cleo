@@ -60,6 +60,7 @@ import {
   sanitizeMigrationStatements,
   tableExists,
 } from './migration-manager.js';
+import { schemaObjectExists, tableColumns } from './schema-snapshot.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
@@ -600,18 +601,8 @@ function journalRows(nativeDb: DatabaseSync): JournalRow[] {
  */
 export function lineageAtHead(nativeDb: DatabaseSync, migrationsFolder: string): boolean {
   if (!tableExists(nativeDb, MIGRATIONS_TABLE)) return false;
-  const columns = new Set(
-    (
-      nativeDb.prepare(`PRAGMA main.table_info("${MIGRATIONS_TABLE}")`).all() as Array<{
-        name: string;
-      }>
-    ).map((c) => c.name),
-  );
-  if (!columns.has('name')) return false;
-  const indexed =
-    nativeDb
-      .prepare("SELECT 1 AS found FROM main.sqlite_master WHERE type = 'index' AND name = ?")
-      .get(JOURNAL_HASH_UNIQUE_INDEX) !== undefined;
+  if (!tableColumns(nativeDb, MIGRATIONS_TABLE).some((c) => c.name === 'name')) return false;
+  const indexed = schemaObjectExists(nativeDb, 'index', JOURNAL_HASH_UNIQUE_INDEX);
   if (!indexed || journalHasDuplicateHashes(nativeDb)) return false;
   if (!lineageFullyJournaled(nativeDb, migrationsFolder)) return false;
   const migrations = sanitizeMigrationStatements(readMigrationFilesCached(migrationsFolder));

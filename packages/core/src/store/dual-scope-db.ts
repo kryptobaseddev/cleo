@@ -103,6 +103,7 @@ import {
   upgradeBrainFtsUpdateTriggers,
 } from './row-identity.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
+import { withSchemaSnapshot } from './schema-snapshot.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { captureOpenPassReadOnly, syncCaptureOpenPass } from './sync/capture.js';
 import { anySyncFlagOn } from './sync/flags.js';
@@ -1653,9 +1654,17 @@ export async function openDualScopeDbAtPath(
       // claiming the lease (its claim is a BEGIN IMMEDIATE that made every open,
       // read commands included, wait behind any other writer). Any doubt, and
       // every store owing schema work, takes the lease.
-      const handle = openSchemaAtHead(scope, nativeDb, migrationsFolder, syncMode)
-        ? await coldOpen()
-        : await withColdOpenLease(scope, nativeDb, coldOpen, { execution });
+      // T15076: the schema pass answers its existence and column questions
+      // from one schema snapshot. The at-head test and the unleased pass share
+      // one; the leased pass takes its own inside the lease, so it never reads
+      // a schema another writer changed while this open waited for it.
+      const handle =
+        (await withSchemaSnapshot(nativeDb, async () =>
+          openSchemaAtHead(scope, nativeDb, migrationsFolder, syncMode) ? coldOpen() : undefined,
+        )) ??
+        (await withColdOpenLease(scope, nativeDb, () => withSchemaSnapshot(nativeDb, coldOpen), {
+          execution,
+        }));
 
       // ── Exodus-on-open (E6 · T11553) — runs AFTER the cold-open lease releases ──
       // Data-continuity safety net: on a canonical open where the consolidated

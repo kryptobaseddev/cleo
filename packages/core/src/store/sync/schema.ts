@@ -22,6 +22,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
+import { schemaObjectExists } from '../schema-snapshot.js';
 
 /** The migrations sub-directory that holds the sync schema. */
 export const SYNC_SCHEMA_SET = 'sync-journal';
@@ -70,10 +71,7 @@ const sha256 = (text: string): string => createHash('sha256').update(text).diges
 
 /** Whether a table exists in the `main` schema. Read-only. */
 export function hasTable(db: DatabaseSync, table: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', table);
 }
 
 // The audit-scrub marker read lives here, not in audit-scrub.ts: the store open
