@@ -130,7 +130,6 @@ import {
   taskClaimedError,
   taskClaimLeaseMs,
 } from './task-claim.js';
-import { readThroughTaskRowCache, taskRowCacheEnabled } from './task-row-cache.js';
 import {
   nextTaskVersion,
   type TaskVersionSource,
@@ -3740,7 +3739,11 @@ async function createOwnedSqliteDataAccessor(
 
   // T15095: inside the warm daemon, queryTasks results are kept until the
   // store changes (data_version) or a lease they were read against lapses.
-  if (taskRowCacheEnabled()) {
+  // The key is TASK_ROW_CACHE_KEY, set by enableTaskRowCache(); checked here
+  // without importing task-row-cache.ts, so a direct run never loads it
+  // (gate 39 module budgets).
+  if (Reflect.has(globalThis, Symbol.for('cleocode.core.taskRowCache'))) {
+    const { readThroughTaskRowCache } = await import('./task-row-cache.js');
     const queryTasksNow = accessor.queryTasks.bind(accessor);
     accessor.queryTasks = (filters) => {
       const now = claimClockNow();

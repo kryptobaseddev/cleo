@@ -27,7 +27,8 @@
  *
  * State lives on `globalThis` under {@link TASK_ROW_CACHE_KEY}: core's entry
  * bundles each carry their own copy of this module, and every copy must share
- * one cache.
+ * one cache. `sqlite-data-accessor.ts` checks that key before it imports this
+ * module, so a direct run never loads it.
  *
  * @task T15095
  */
