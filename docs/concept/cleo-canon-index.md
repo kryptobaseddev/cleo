@@ -95,6 +95,8 @@ revision, while current code and CLI help remain the implementation authority.
 - [Brain recovery runbook](../note/brain-recovery-runbook.md) — recovery prerequisites, data-loss expectations and fallback procedure.
 - [Agent memory architecture notes](../research/agent-memory-architecture-notes.md) — external research, explicitly separate from CLEO decisions and measurements.
 - [Machine worktree census](../research/machine-worktree-census.md) — the evidence and integration map behind machine-hygiene reporting.
+- [BRAIN quality audit](../research/brain-quality-audit.md) — measured junk, duplication and reader coverage in the BRAIN store, with what should change.
+- [CLEO terminology register](../research/cleo-terminology-register.md) — every name for memory, graph, cloud, sync and messaging concepts, with proposed canonical names.
 
 ---
 
