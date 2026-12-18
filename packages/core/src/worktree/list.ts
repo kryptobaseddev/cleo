@@ -223,6 +223,15 @@ export async function listWorktrees(
   // ON it carries no commits of its own (a fresh branch, or a detached
   // checkout of a main commit), so it is never "merged".
   const mainLine = mainBranch ? readFirstParentLine(projectRoot, mainBranch) : new Set<string>();
+  // T15016: one git call each for every worktree's HEAD commit time and for
+  // main's reachable set, not one `git log` and one `merge-base` per worktree.
+  const mainReachable = mainBranch
+    ? readFirstParentLine(projectRoot, mainBranch, false)
+    : new Set<string>();
+  const commitTimes = readCommitTimestamps(
+    porcelainEntries.flatMap((entry) => (entry.head ? [entry.head] : [])),
+    projectRoot,
+  );
 
   // Pre-resolve the primary worktree path. The primary worktree is the
   // canonical project checkout (NOT a `git worktree add` derivative) — it
@@ -261,13 +270,12 @@ export async function listWorktrees(
     // branch is the literal 'HEAD', which from projectRoot named the primary
     // checkout's commit.
     const lastActivityMs =
-      (entry.head ? getLastCommitTimestampMs(entry.head, projectRoot) : null) ??
-      mtimeMs(entry.path);
+      (entry.head ? (commitTimes.get(entry.head) ?? null) : null) ?? mtimeMs(entry.path);
     const lastActivity = new Date(lastActivityMs).toISOString();
     const isPrimary = isPrimaryWorktree(entry.path, primaryWorktreePath);
     const isMerged =
       mainBranch !== null && entry.head !== null
-        ? headIsMergedWork(entry.head, projectRoot, mainBranch, mainLine)
+        ? headIsMergedWork(entry.head, projectRoot, mainBranch, mainLine, mainReachable)
         : false;
     const owningTaskStatus = taskId ? (taskStatusByid.get(taskId) ?? null) : null;
     const owningAgent = sentinelByPath.get(entry.path)?.adoptedBy ?? null;
@@ -424,19 +432,26 @@ export function enumerateWorktrees(projectRoot: string): PorcelainEntry[] {
 }
 
 /**
- * The commits on `mainBranch`'s first-parent line (T14236). Empty when git
- * fails, which makes {@link headIsMergedWork} answer "not merged".
+ * The commits on `mainBranch`'s first-parent line (T14236), or with
+ * `firstParent: false` every commit reachable from it (T15016). Empty when
+ * git fails: an empty first-parent line makes {@link headIsMergedWork} answer
+ * "not merged", an empty reachable set makes it ask git per head.
  *
  * @param projectRoot - Project root for the git invocation.
  * @param mainBranch - Upstream branch.
+ * @param firstParent - Follow only first parents (default `true`).
  * @returns The set of full commit shas.
  * @internal Exported for tests only.
  */
-export function readFirstParentLine(projectRoot: string, mainBranch: string): Set<string> {
+export function readFirstParentLine(
+  projectRoot: string,
+  mainBranch: string,
+  firstParent = true,
+): Set<string> {
   try {
     const out = execFileSync(
       'git',
-      ['rev-list', '--first-parent', mainBranch],
+      firstParent ? ['rev-list', '--first-parent', mainBranch] : ['rev-list', mainBranch],
       boundedExecOptions({
         cwd: projectRoot,
         encoding: 'utf-8',
@@ -462,6 +477,8 @@ export function readFirstParentLine(projectRoot: string, mainBranch: string): Se
  * @param projectRoot - Project root for the git invocation.
  * @param mainBranch - Upstream branch.
  * @param mainLine - {@link readFirstParentLine} of `mainBranch`.
+ * @param reachable - Every commit reachable from `mainBranch` (T15016); when
+ *   empty, `git merge-base --is-ancestor` answers for this head.
  * @returns true only for merged work.
  * @internal Exported for tests only.
  */
@@ -470,9 +487,55 @@ export function headIsMergedWork(
   projectRoot: string,
   mainBranch: string,
   mainLine: ReadonlySet<string>,
+  reachable: ReadonlySet<string> = new Set(),
 ): boolean {
   if (mainLine.size === 0 || mainLine.has(head)) return false;
+  if (reachable.size > 0) return reachable.has(head);
   return branchIsMergedToMain(head, projectRoot, mainBranch);
+}
+
+/**
+ * The committer time (ms since epoch) of each commit, read in one
+ * `git log --no-walk` (T15016). When that call fails (one unreadable commit
+ * fails it whole), each commit is read alone through
+ * {@link getLastCommitTimestampMs}; a commit git cannot read is absent.
+ *
+ * @param heads - Full commit shas.
+ * @param projectRoot - Project root for the git invocation.
+ * @returns sha → ms since epoch.
+ * @internal Exported for tests only.
+ */
+export function readCommitTimestamps(
+  heads: readonly string[],
+  projectRoot: string,
+): Map<string, number> {
+  const unique = [...new Set(heads)];
+  const out = new Map<string, number>();
+  if (unique.length === 0) return out;
+  try {
+    const text = execFileSync(
+      'git',
+      ['log', '--no-walk=unsorted', '--format=%H %cI', ...unique],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    );
+    for (const line of text.split('\n')) {
+      const [sha, iso] = line.trim().split(' ');
+      const ms = iso ? Date.parse(iso) : Number.NaN;
+      if (sha && !Number.isNaN(ms)) out.set(sha, ms);
+    }
+    return out;
+  } catch {
+    for (const head of unique) {
+      const ms = getLastCommitTimestampMs(head, projectRoot);
+      if (ms !== null) out.set(head, ms);
+    }
+    return out;
+  }
 }
 
 /**
