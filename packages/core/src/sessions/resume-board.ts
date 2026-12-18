@@ -798,6 +798,11 @@ export async function computeResumeBoard(
   projectRoot: string,
   options: ResumeBoardOptions = {},
 ): Promise<ResumeBoard> {
+  return (await readResumeBoardSnapshot(projectRoot, options)).board;
+}
+
+/** Read one consistent board and retain the task keys needed to resize its page. */
+async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoardOptions) {
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
@@ -1075,7 +1080,7 @@ export async function computeResumeBoard(
     ? summary.open[options.state]
     : Object.values(summary.open).reduce((sum, n) => sum + n, 0);
 
-  return {
+  const board: ResumeBoard = {
     generatedAt: new Date().toISOString(),
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
@@ -1103,6 +1108,49 @@ export async function computeResumeBoard(
     },
     warnings,
   };
+  return { board, rows: page.rows, more: page.more };
+}
+
+/**
+ * Read and fit one resume snapshot, reducing only its in-memory task and Git
+ * pages when necessary. Budget retries never repeat mailbox, Git, decision or
+ * recovery work, and each smaller page retains its own continuation cursor.
+ *
+ * @param projectRoot - Project whose board is being resumed.
+ * @param options - Task and Git page selection and optional source readers.
+ * @param budget - Token ceiling, defaulting to the normal resume ceiling.
+ * @returns The fitted board, or a failed fit when one row still exceeds the ceiling.
+ */
+export async function computeFittedResumeBoard(
+  projectRoot: string,
+  options: ResumeBoardOptions = {},
+  budget: number = RESUME_TOKEN_CEILING,
+): Promise<ResumeBudgetFit> {
+  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options);
+  const { resizeResumeGitPage } = await import('./resume-git.js');
+  let limit = board.tasks.coverage.limit;
+  let result = await fitResumeBoard(board, budget);
+  while (!result.withinBudget && limit > 1) {
+    limit = Math.max(1, Math.floor(limit / 2));
+    const retained = rows.slice(0, limit);
+    result = await fitResumeBoard(
+      {
+        ...board,
+        tasks: {
+          items: board.tasks.items.slice(0, limit),
+          coverage: pageCoverage(
+            retained,
+            more || retained.length < rows.length,
+            board.tasks.coverage.total,
+            limit,
+          ),
+        },
+        git: resizeResumeGitPage(board.git, limit),
+      },
+      budget,
+    );
+  }
+  return result;
 }
 
 /**
