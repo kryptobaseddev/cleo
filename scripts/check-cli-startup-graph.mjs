@@ -476,7 +476,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 800,
+    maxModules: 690,
     maxRssMb: 260,
   },
   {
