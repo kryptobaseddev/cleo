@@ -73,6 +73,10 @@ import type {
   WorktreeHook,
 } from '@cleocode/contracts';
 import {
+  DEFAULT_WORKER_MCP_SERVERS,
+  WORKER_MCP_LABEL_PREFIX,
+} from '@cleocode/contracts/operations/orchestrate.js';
+import {
   ORCA_LEAD_LAUNCH_REFUSAL,
   type OrcaLeadTerminal,
   type OrcaLeadTerminalLauncher,
@@ -673,6 +677,26 @@ async function bindSpawnWorktree(
       'worktree session binding failed; the worker needs CLEO_SESSION_ID',
     );
   }
+}
+
+/**
+ * The MCP servers a task's worker loads (T15065): {@link DEFAULT_WORKER_MCP_SERVERS}
+ * plus each server the task names with an `mcp:<server>` label, deduplicated.
+ *
+ * @param labels - The task's labels.
+ * @returns Server names, the defaults first.
+ * @example
+ * ```ts
+ * workerMcpServers(['perf', 'mcp:playwright']); // ['mbx', 'playwright']
+ * ```
+ * @task T15065
+ */
+export function workerMcpServers(labels: readonly string[] | undefined): string[] {
+  const extra = (labels ?? [])
+    .filter((label) => label.startsWith(WORKER_MCP_LABEL_PREFIX))
+    .map((label) => label.slice(WORKER_MCP_LABEL_PREFIX.length).trim())
+    .filter((name) => name.length > 0);
+  return [...new Set([...DEFAULT_WORKER_MCP_SERVERS, ...extra])];
 }
 
 /**
@@ -1487,6 +1511,11 @@ export async function orchestrateSpawnExecute(
       ...(opts.lead?.onStarted ? { onLeadStarted: opts.lead.onStarted } : {}),
       ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
+    // T15065 — a worker loads only the MCP servers its task needs.
+    if (opts.lead === undefined) {
+      const spawnTask = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
+      cleoSpawnContext.workerMcpServers = workerMcpServers(spawnTask?.labels);
+    }
     if (opts.lead?.sessionId !== undefined) {
       cleoSpawnContext.options = {
         ...cleoSpawnContext.options,
@@ -1764,6 +1793,8 @@ export async function orchestrateSpawnExecute(
         harnessHint: payload.harnessHint,
         // T14423 — the MCP servers a lead spawn loaded.
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
+        // T15065 — the MCP servers a worker spawn loaded.
+        ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),

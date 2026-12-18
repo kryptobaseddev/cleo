@@ -954,6 +954,35 @@ export interface LeadMcpReport {
 }
 
 /**
+ * Task label prefix that asks for an extra MCP server in the task's worker:
+ * a task labelled `mcp:playwright` gets the user's `playwright` server on top
+ * of {@link DEFAULT_WORKER_MCP_SERVERS} (T15065).
+ *
+ * @task T15065
+ */
+export const WORKER_MCP_LABEL_PREFIX = 'mcp:';
+
+/**
+ * MCP servers every spawned worker loads: the AgentMBX mailbox only. Each
+ * other configured server would start one more process per worker (T15065).
+ *
+ * @task T15065
+ */
+export const DEFAULT_WORKER_MCP_SERVERS: readonly string[] = [LEAD_MAILBOX_MCP_SERVER];
+
+/**
+ * The MCP servers a worker spawn loaded under its profile (T15065).
+ *
+ * @task T15065
+ */
+export interface WorkerMcpReport {
+  /** Requested server names the worker loads. */
+  readonly servers: readonly string[];
+  /** Requested server names the user has not configured (or that were refused); not loaded. */
+  readonly missing: readonly string[];
+}
+
+/**
  * Tool policy applied to a lead spawn under the lead/worker split.
  *
  * @task T14356

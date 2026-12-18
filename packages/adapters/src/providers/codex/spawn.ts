@@ -25,12 +25,66 @@
  */
 
 import type { SpawnOptions } from 'node:child_process';
-import type { AdapterSpawnProvider, SpawnContext, SpawnResult } from '@cleocode/contracts';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type {
+  AdapterSpawnProvider,
+  SpawnContext,
+  SpawnResult,
+  WorkerMcpReport,
+} from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { findOnPath } from '@cleocode/paths';
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+
+/** A bare TOML table header `[mcp_servers.<name>]` in Codex's config. */
+const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \t]*(?:#.*)?$/gm;
+
+/** A worker's Codex MCP profile: the `-c` overrides and the report of what loads. */
+export interface CodexWorkerMcp {
+  /** `-c mcp_servers.<name>.enabled=false` for each configured server outside the profile. */
+  readonly args: string[];
+  /** What the worker loads. */
+  readonly report: WorkerMcpReport;
+}
+
+/**
+ * Codex args that keep a worker to its MCP profile (T15065): every server
+ * declared in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) and
+ * not in `servers` is disabled for this run with a `-c` override. Servers a
+ * Codex plugin provides are not in that file and stay on, as do servers
+ * declared with a quoted table name.
+ *
+ * @param servers - Server names the worker loads.
+ * @param configPath - Codex config file. @defaultValue `$CODEX_HOME/config.toml`
+ * @returns The overrides and what loads.
+ * @task T15065
+ */
+export function codexWorkerMcp(
+  servers: readonly string[],
+  configPath: string = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'),
+): CodexWorkerMcp {
+  let text = '';
+  try {
+    text = readFileSync(configPath, 'utf-8');
+  } catch {
+    // No readable config: no user-declared server to disable.
+  }
+  const declared = new Set([...text.matchAll(CODEX_MCP_TABLE)].map((match) => match[1] ?? ''));
+  const keep = new Set(servers);
+  return {
+    args: [...declared]
+      .filter((name) => !keep.has(name))
+      .flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
+    report: {
+      servers: servers.filter((name) => declared.has(name)),
+      missing: servers.filter((name) => !declared.has(name)),
+    },
+  };
+}
 
 /** Internal tracking entry for a spawned process. */
 interface TrackedProcess {
@@ -110,8 +164,12 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
 
       tmpFile = await writeSpawnPromptFile('codex-spawn', enrichedPrompt);
 
+      // T15065: a worker starts only the MCP servers its profile names.
+      const workerMcp = context.workerMcpServers
+        ? codexWorkerMcp(context.workerMcpServers)
+        : undefined;
       // --full-auto: non-interactive batch mode (auto-approve all actions)
-      const args = ['--full-auto', tmpFile];
+      const args = [...(workerMcp?.args ?? []), '--full-auto', tmpFile];
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: 'ignore',
@@ -144,6 +202,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
         providerId: 'codex',
         status: 'running',
         startTime,
+        ...(workerMcp ? { workerMcp: workerMcp.report } : {}),
       };
     } catch (error) {
       console.error(`[CodexSpawnProvider] Failed to spawn: ${getErrorMessage(error)}`);

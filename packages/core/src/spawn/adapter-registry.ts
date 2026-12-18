@@ -256,6 +256,10 @@ export function bridgeSpawnAdapter(
         ...(isLead && context.leadTerminalLauncher
           ? { leadTerminalLauncher: context.leadTerminalLauncher }
           : {}),
+        // T15065 — a worker's MCP profile.
+        ...(!isLead && context.workerMcpServers
+          ? { workerMcpServers: context.workerMcpServers }
+          : {}),
       };
       const result: SpawnResult = await delegate.spawn(contractContext);
       return {
@@ -273,6 +277,8 @@ export function bridgeSpawnAdapter(
         ...(result.ownership ? { ownership: result.ownership } : {}),
         // T14423 — which MCP servers a lead loaded.
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
+        // T15065 — which MCP servers a worker loaded.
+        ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),
       };

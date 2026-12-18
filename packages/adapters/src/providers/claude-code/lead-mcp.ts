@@ -32,7 +32,7 @@ import {
 import { writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
-import type { LeadMcpReport } from '@cleocode/contracts';
+import type { LeadMcpReport, WorkerMcpReport } from '@cleocode/contracts';
 import {
   LEAD_MAILBOX_MCP_SERVER,
   LEAD_RUNNER_MCP_SERVER,
@@ -805,5 +805,70 @@ export async function prepareLeadMcp(
       mailbox: mbx.kind === 'found' ? 'loaded' : mbx.kind,
       ...(mbx.kind === 'refused' ? { warning: mbx.reason } : {}),
     },
+  };
+}
+
+/** File name of a worker's MCP config inside the spawn's private temp directory (T15065). */
+export const WORKER_MCP_FILE = 'worker-mcp.json';
+
+/** A worker's MCP setup: the `claude` args that load it and the report of what loads. */
+export interface WorkerMcpSetup {
+  /** `--mcp-config <file> --strict-mcp-config`: only the profile's servers start. */
+  readonly args: readonly string[];
+  /** What the worker loads. */
+  readonly report: WorkerMcpReport;
+}
+
+/**
+ * Write a worker's MCP profile (T15065): only the named servers, each taken
+ * from the user-level `mcpServers` of Claude Code's user config, never from
+ * the repository; mbx must pass the same checks as a lead's
+ * ({@link resolveMbxMcpServer}). With `--strict-mcp-config` every other server
+ * (user, project, plugin) stays off, so the worker does not start one process
+ * per configured server. The file (mode 0600: entries may carry env secrets)
+ * lives in the spawn's private temp directory, removed when the worker exits.
+ *
+ * @param dir - The spawn's private temp directory.
+ * @param projectDir - Directory the worker runs in.
+ * @param servers - Server names the worker loads.
+ * @param env - The worker's environment, read for HOME and CLAUDE_CONFIG_DIR.
+ * @returns The args for `claude` and what loads.
+ * @task T15065
+ */
+export async function prepareWorkerMcp(
+  dir: string,
+  projectDir: string,
+  servers: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WorkerMcpSetup> {
+  const configPath = claudeUserConfigPath(
+    projectDir,
+    resolve(projectDir, env.HOME || env.USERPROFILE || homedir()),
+    env,
+  );
+  const user = readJson(configPath);
+  const userServers =
+    typeof user === 'object' && user !== null && 'mcpServers' in user ? user.mcpServers : undefined;
+  const mcpServers: Record<string, McpServerEntry> = {};
+  const missing: string[] = [];
+  for (const name of servers) {
+    if (name === LEAD_MAILBOX_MCP_SERVER) {
+      const mbx = resolveMbxMcpServer(projectDir, configPath);
+      if (mbx.kind === 'found') mcpServers[name] = mbx.entry;
+      else missing.push(name);
+      continue;
+    }
+    const entry =
+      typeof userServers === 'object' && userServers !== null
+        ? Object.entries(userServers).find(([key]) => key === name)?.[1]
+        : undefined;
+    if (typeof entry === 'object' && entry !== null) mcpServers[name] = { ...entry };
+    else missing.push(name);
+  }
+  const file = join(dir, WORKER_MCP_FILE);
+  await writeFile(file, JSON.stringify({ mcpServers }), { mode: 0o600 });
+  return {
+    args: ['--mcp-config', file, '--strict-mcp-config'],
+    report: { servers: Object.keys(mcpServers), missing },
   };
 }
