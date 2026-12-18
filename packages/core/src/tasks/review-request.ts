@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { ReviewDeps } from './review-verdict.js';
 
 /** The audit action a reviewer request or withdrawal is recorded under. */
 export const REVIEW_REQUEST_ACTION = 'review.request';
@@ -33,6 +34,14 @@ export interface ReviewRequestRow {
   reason?: string;
   /** How it got here: the CLI, or the merge train reading the PR body. */
   source: 'cli' | 'pr-body';
+  /**
+   * The bound session that ran `cleo review request` (T15055), resolved like a reviewer's,
+   * never read from a caller-set field. Only a request with a requester that is not an
+   * author lets the named reviewer record verdicts without a dispatch.
+   */
+  requesterSessionId?: string;
+  /** The requester's agent (its session handle), with {@link requesterSessionId}. */
+  requesterAgentId?: string;
   /** ISO-8601 time. */
   createdAt: string;
 }
@@ -77,6 +86,13 @@ export async function recordReviewRequest(
   if (input.withdraw === true && !reason)
     // @sync-invariant none:input-shape a withdrawal without a reason is refused before anything is written
     throw new Error('Withdrawing a named reviewer needs --reason (it is audited).');
+  // T15055: an author may not name the reviewer of its own task.
+  const requester =
+    input.withdraw !== true && input.source !== 'pr-body'
+      ? await assertRequesterNotAuthor(projectRoot, [input.taskId], env, {
+          prNumber: input.prNumber,
+        })
+      : null;
   // A PR body naming the author is judged (and held) by the gates; only a deliberate
   // request refuses at once. All agents share one gh login, so compare agent names.
   if (input.withdraw !== true && input.source !== 'pr-body') {
@@ -97,6 +113,9 @@ export async function recordReviewRequest(
     by,
     ...(reason ? { reason } : {}),
     source: input.source ?? 'cli',
+    ...(requester
+      ? { requesterSessionId: requester.sessionId, requesterAgentId: requester.agentId }
+      : {}),
     createdAt: new Date().toISOString(),
   };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
@@ -109,6 +128,104 @@ export async function recordReviewRequest(
     details: row,
   });
   return row;
+}
+
+/**
+ * The caller of `cleo review request` (T15055): its bound session and agent, resolved as a
+ * reviewer's are, or null when it has none (an unbound request still names the reviewer for
+ * the merge gates but lets it record nothing without a dispatch).
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - Every task the request names.
+ * @param env - The caller's environment.
+ * @param pr - The PR, so a dispatch marker (T15055) is judged against its commits; without
+ *   it, or when they cannot be read, a dispatcher stays an author.
+ * @returns The requester, or null when unbound.
+ * @throws Error when the requester is an author (claim, hand-off, take-over or assignee) of any named task.
+ */
+export async function assertRequesterNotAuthor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  pr?: { prNumber: number; deps?: Pick<ReviewDeps, 'prCommitMessages' | 'prCommitsFrom'> },
+): Promise<{ sessionId: string; agentId: string } | null> {
+  const {
+    CLAIM_AUTHOR_ACTIONS,
+    clearedDispatchHeads,
+    defaultReviewDeps,
+    resolveReviewer,
+    reviewAuthors,
+    reviewerIsAuthor,
+  } = await import('./review-verdict.js');
+  const { TASK_CLAIM_DISPATCH_ACTION } = await import('../store/task-claim.js');
+  let requester: { sessionId: string; agentId: string } | null;
+  try {
+    requester = await resolveReviewer(projectRoot, env);
+  } catch {
+    return null;
+  }
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  for (const taskId of taskIds) {
+    const task = await accessor.loadSingleTask(taskId);
+    if (task === null) continue;
+    const rows = await accessor.queryAuditLog({ taskIds: [taskId], actions: CLAIM_AUTHOR_ACTIONS });
+    let messages: readonly string[] = [];
+    let cleared: ReadonlySet<string> | null = null;
+    if (pr !== undefined && rows.some((row) => row.action === TASK_CLAIM_DISPATCH_ACTION)) {
+      const deps = pr.deps ?? defaultReviewDeps;
+      messages = (await deps.prCommitMessages(projectRoot, pr.prNumber).catch(() => null)) ?? [];
+      cleared = await clearedDispatchHeads(projectRoot, pr.prNumber, rows, deps);
+    }
+    const authors = reviewAuthors(task, rows, messages, undefined, cleared);
+    if (typeof task.assignee === 'string' && task.assignee !== '')
+      authors.agentIds.push(task.assignee);
+    if (reviewerIsAuthor(authors, requester))
+      // @sync-invariant none:input-shape an author naming the reviewer of its own task is refused before anything is written
+      throw new Error(
+        `The requester (session ${requester.sessionId}, agent ${requester.agentId}) is an author of ${taskId}; a reviewer is named by someone who did not author the task.`,
+      );
+  }
+  return requester;
+}
+
+/**
+ * The stored request and withdrawal rows of a PR across its tasks, oldest first (T15055).
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - The tasks the PR delivers.
+ * @param prNumber - The PR.
+ */
+export async function reviewRequestRowsFor(
+  projectRoot: string,
+  taskIds: readonly string[],
+  prNumber: number,
+): Promise<ReviewRequestRow[]> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const rows: ReviewRequestRow[] = [];
+  for (const taskId of taskIds) {
+    for (const entry of await accessor.queryAuditLog({
+      taskIds: [taskId],
+      actions: [REVIEW_REQUEST_ACTION],
+    })) {
+      try {
+        const d = JSON.parse(entry.detailsJson ?? 'null') as Partial<ReviewRequestRow> | null;
+        if (
+          d &&
+          d.prNumber === prNumber &&
+          d.taskId === taskId &&
+          typeof d.reviewer === 'string' &&
+          (d.kind === 'request' || d.kind === 'withdraw') &&
+          typeof d.createdAt === 'string'
+        )
+          rows.push(d as ReviewRequestRow);
+      } catch {
+        // an unreadable row names nobody
+      }
+    }
+  }
+  return rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 /**
@@ -215,31 +332,7 @@ export async function reviewerStateFor(
   taskIds: readonly string[],
   prNumber: number,
 ): Promise<{ named: string[]; withdrawn: string[] }> {
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const accessor = await getTaskAccessor(projectRoot);
-  const rows: ReviewRequestRow[] = [];
-  for (const taskId of taskIds) {
-    for (const entry of await accessor.queryAuditLog({
-      taskIds: [taskId],
-      actions: [REVIEW_REQUEST_ACTION],
-    })) {
-      try {
-        const d = JSON.parse(entry.detailsJson ?? 'null') as Partial<ReviewRequestRow> | null;
-        if (
-          d &&
-          d.prNumber === prNumber &&
-          d.taskId === taskId &&
-          typeof d.reviewer === 'string' &&
-          (d.kind === 'request' || d.kind === 'withdraw') &&
-          typeof d.createdAt === 'string'
-        )
-          rows.push(d as ReviewRequestRow);
-      } catch {
-        // an unreadable row names nobody
-      }
-    }
-  }
-  rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const rows = await reviewRequestRowsFor(projectRoot, taskIds, prNumber);
   const latest = new Map<string, ReviewRequestRow>();
   for (const r of rows) latest.set(reviewerKey(r.reviewer), r);
   const named: string[] = [];

@@ -8,8 +8,10 @@
  * @task T14122
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
@@ -21,6 +23,8 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { TASK_CLAIM_DISPATCH_ACTION } from '../../store/task-claim.js';
+import { claimSpawnedTask, probeSpawnHead, type SpawnHead } from '../../task-work/claims.js';
 import { addTask } from '../add.js';
 import {
   CONFUSABLES_DATA,
@@ -29,6 +33,7 @@ import {
 } from '../confusables.generated.js';
 import { checkPrTaskLinkage, reviewedDirectiveLinkage } from '../evidence.js';
 import { approvePr } from '../review-approve.js';
+import { prCommitsDescendFrom } from '../review-carry.js';
 import {
   acTextSha256,
   buildReviewPacket,
@@ -46,6 +51,9 @@ import {
 } from '../review-verdict.js';
 
 const HEAD = 'a'.repeat(40);
+/** The commit a spawned worker starts from in the store tests: a clean hand-off (T15055). */
+const SPAWN_BASE = 'c'.repeat(40);
+const cleanSpawn = (): SpawnHead => ({ headSha: SPAWN_BASE, baseSha: SPAWN_BASE, clean: true });
 const NEXT = 'b'.repeat(40);
 
 /** A diff that implements AC1 (a limit option) and not AC2 (an error on a negative limit). */
@@ -67,12 +75,18 @@ const DIFF = [
   '',
 ].join('\n');
 
-function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDeps {
+function stubGh(
+  heads: string[],
+  diff = DIFF,
+  commits: string[] = [],
+  commitsFrom: boolean | null = true,
+): ReviewDeps {
   let i = 0;
   return {
     prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
     prDiff: async () => diff,
     prCommitMessages: async () => commits,
+    prCommitsFrom: async () => commitsFrom,
   };
 }
 
@@ -727,6 +741,270 @@ describe('recording a verdict (T14122)', () => {
     expect(v.authors.agentIds).toEqual(['agent-author']);
   });
 
+  it('T15055: a lead take-over of an expired claim made to dispatch a worker does not make the lead an author', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead00');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await env.accessor.unclaimTask('T001', { sessionId: lead });
+    // The spawn (orchestrate spawn) hands the task to the worker's own session.
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      cleanSpawn,
+    );
+    const markers = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: [TASK_CLAIM_DISPATCH_ACTION],
+    });
+    expect(markers.map((m) => m.sessionId)).toEqual([lead]);
+
+    const v = await record();
+    expect(v.reviewer.sessionId).toBe(lead);
+    expect(v.authors).toEqual({
+      sessionIds: ['ses_old', 'ses_worker'],
+      agentIds: ['agent-w', 'lane-s'],
+    });
+    // The worker still cannot review its own work.
+    await bindTestSession(env, 'ses_worker');
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-w');
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+    // A lead commit on the PR makes the lead an author again.
+    await bindTestSession(env, lead);
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+    await expect(
+      recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'limit applied',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD], DIFF, [`fix: T001\n\nCleo-Session: ${lead}`]) },
+      ),
+    ).rejects.toThrow(/is an author of T001/);
+  });
+
+  it('T15055: the realistic path: the lead takes over and still holds the lease, and the spawn hands it off', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead02');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      cleanSpawn,
+    );
+    expect(
+      (await env.accessor.queryAuditLog({ taskIds: ['T001'], actions: ['task_claim_handoff'] }))
+        .length,
+    ).toBe(1);
+    const v = await record();
+    expect(v.authors.sessionIds).toEqual(['ses_old', 'ses_worker']);
+  });
+
+  it('T15055 re-review: the marker clears the lead only from a clean recorded head that every PR commit descends from', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead05');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    // The lead committed on the task branch while it held the task: the head is not clean.
+    const dirty = 'd'.repeat(40);
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      () => ({
+        headSha: dirty,
+        baseSha: SPAWN_BASE,
+        clean: false,
+      }),
+    );
+    const [marker] = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: [TASK_CLAIM_DISPATCH_ACTION],
+    });
+    expect(JSON.parse(marker?.detailsJson ?? '{}')).toMatchObject({
+      headSha: dirty,
+      baseSha: SPAWN_BASE,
+      clean: false,
+    });
+    const verdictWith = async (commitsFrom: boolean | null): Promise<ReviewVerdict> => {
+      const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'limit applied',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD], DIFF, [], commitsFrom) },
+      );
+    };
+    await expect(verdictWith(true)).rejects.toThrow(/is an author of T001/);
+  });
+
+  it('T15055 re-review: from a clean head, a PR commit not descended from it keeps the lead an author', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead06');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      cleanSpawn,
+    );
+    const seen: string[] = [];
+    const verdictWith = async (commitsFrom: boolean | null): Promise<ReviewVerdict> => {
+      const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+      const deps = stubGh([HEAD], DIFF, [], commitsFrom);
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'limit applied',
+          packetSha256: packet.packetSha256,
+        },
+        {
+          deps: {
+            ...deps,
+            prCommitsFrom: async (cwd, pr, from) => {
+              seen.push(from);
+              return deps.prCommitsFrom?.(cwd, pr, from) ?? null;
+            },
+          },
+        },
+      );
+    };
+    await expect(verdictWith(false)).rejects.toThrow(/is an author of T001/);
+    await expect(verdictWith(null)).rejects.toThrow(/is an author of T001/);
+    const v = await verdictWith(true);
+    expect(v.authors.sessionIds).toEqual(['ses_old', 'ses_worker']);
+    expect(new Set(seen)).toEqual(new Set([SPAWN_BASE]));
+  });
+
+  it('T15055: a lead that took over, held the task (renewing its lease) and spawned later stays an author', async () => {
+    const t = (min: number): string => new Date(Date.now() - min * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: t(120),
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead03');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+      now: t(25),
+    });
+    // Renewals write no audit row; the window runs from the take-over row regardless.
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'renew',
+      now: t(1),
+    });
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      cleanSpawn,
+    );
+    expect(
+      await env.accessor.queryAuditLog({
+        taskIds: ['T001'],
+        actions: [TASK_CLAIM_DISPATCH_ACTION],
+      }),
+    ).toEqual([]);
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+  });
+
+  it('T15055: a lead that wrote to the task between its take-over and the spawn stays an author', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead04');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    await env.accessor.appendLog({
+      action: 'task_updated',
+      taskId: 'T001',
+      actor: 'cleocode-lead',
+      sessionId: lead,
+      details: { field: 'notes' },
+    });
+    await claimSpawnedTask(
+      env.tempDir,
+      'T001',
+      { sessionId: 'ses_worker', agentId: 'agent-w' },
+      cleanSpawn,
+    );
+    await expect(record()).rejects.toThrow(/is an author of T001/);
+  });
+
   it('refuses a stale packet: the head moved since the reviewer read it', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_author',
@@ -934,6 +1212,177 @@ describe('reviewAuthors (T14122)', () => {
       agentIds: ['agent-w'],
     });
     expect(reviewAuthors({ claim: null }, [], [], {})).toEqual({ sessionIds: [], agentIds: [] });
+  });
+});
+
+describe('reviewAuthors and the dispatch marker (T15055)', () => {
+  const at = (m: number): string => new Date(Date.UTC(2026, 11, 17, 6, m)).toISOString();
+  const takeover = {
+    action: 'task_claim_takeover',
+    sessionId: 'ses_lead',
+    timestamp: at(1),
+    detailsJson: JSON.stringify({ mode: 'take-over', leaseExpired: true }),
+    beforeJson: JSON.stringify({ sessionId: 'ses_old', agentId: 'lane-s' }),
+    afterJson: JSON.stringify({ sessionId: 'ses_lead', agentId: 'lead' }),
+  };
+  const release = {
+    action: 'task_claim_released',
+    sessionId: 'ses_lead',
+    timestamp: at(2),
+    detailsJson: null,
+    beforeJson: JSON.stringify({ sessionId: 'ses_lead', agentId: 'lead' }),
+    afterJson: null,
+  };
+  const workerClaim = {
+    action: 'task_claimed',
+    sessionId: 'ses_w',
+    timestamp: at(3),
+    detailsJson: null,
+    beforeJson: null,
+    afterJson: JSON.stringify({ sessionId: 'ses_w', agentId: 'agent-w' }),
+  };
+  const H = 'e'.repeat(40);
+  const marker = {
+    action: TASK_CLAIM_DISPATCH_ACTION,
+    sessionId: 'ses_lead',
+    timestamp: at(3),
+    detailsJson: JSON.stringify({ headSha: H, baseSha: H, clean: true }),
+    beforeJson: null,
+    afterJson: null,
+  };
+  const held = {
+    claim: { sessionId: 'ses_w', agentId: 'agent-w', claimedAt: at(3), leaseExpiresAt: at(33) },
+  };
+  const lead = { sessionId: 'ses_lead', agentId: 'lead' };
+
+  it('leaves out a dispatcher whose only hold was an expired take-over', () => {
+    const authors = reviewAuthors(
+      held,
+      [takeover, release, workerClaim, marker],
+      [],
+      undefined,
+      new Set([H]),
+    );
+    expect(authors).toEqual({ sessionIds: ['ses_old', 'ses_w'], agentIds: ['agent-w', 'lane-s'] });
+    expect(reviewerIsAuthor(authors, lead)).toBe(false);
+  });
+
+  it('re-review: keeps the dispatcher an author when its recorded head is not cleared, not clean, or unknown', () => {
+    const author = (
+      rows: Parameters<typeof reviewAuthors>[1],
+      cleared: Set<string> | null,
+    ): boolean => reviewerIsAuthor(reviewAuthors(held, rows, [], undefined, cleared), lead);
+    const rows = [takeover, release, workerClaim, marker];
+    expect(author(rows, new Set([H]))).toBe(false);
+    expect(author(rows, new Set())).toBe(true);
+    expect(author(rows, null)).toBe(true);
+    const dirty = {
+      ...marker,
+      detailsJson: JSON.stringify({ headSha: H, baseSha: H, clean: false }),
+    };
+    expect(author([takeover, release, workerClaim, dirty], new Set([H]))).toBe(true);
+    const noHead = { ...marker, detailsJson: null };
+    expect(author([takeover, release, workerClaim, noHead], new Set([H]))).toBe(true);
+  });
+
+  it('keeps the dispatcher an author without the marker, with any other claim, a trailer, a live take-over, or a take-over after the marker', () => {
+    const author = (rows: Parameters<typeof reviewAuthors>[1], commits: string[] = []): boolean =>
+      reviewerIsAuthor(reviewAuthors(held, rows, commits, undefined, new Set([H])), lead);
+    expect(author([takeover, release, workerClaim])).toBe(true);
+    const ownClaim = { ...workerClaim, sessionId: 'ses_lead', afterJson: takeover.afterJson };
+    expect(author([ownClaim, takeover, release, workerClaim, marker])).toBe(true);
+    expect(author([takeover, release, workerClaim, marker], ['x\n\nCleo-Session: ses_lead'])).toBe(
+      true,
+    );
+    const live = { ...takeover, detailsJson: JSON.stringify({ leaseExpired: false }) };
+    expect(author([live, release, workerClaim, marker])).toBe(true);
+    expect(author([{ ...takeover, timestamp: at(9) }, release, workerClaim, marker])).toBe(true);
+    // A marker written long after the take-over does not clear the holder.
+    expect(author([takeover, release, workerClaim, { ...marker, timestamp: at(30) }])).toBe(true);
+    // Still holding the task: an author.
+    expect(
+      reviewerIsAuthor(
+        reviewAuthors(
+          { claim: { ...held.claim, sessionId: 'ses_lead' } },
+          [takeover, workerClaim, marker],
+          [],
+        ),
+        lead,
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('the hand-off head is judged by ancestry, never by commit dates (T15055 re-review)', () => {
+  let repo: string;
+  const git = (args: string[], env: Record<string, string> = {}): string =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { cwd: repo, encoding: 'utf-8', env: { ...process.env, ...env } },
+    ).trim();
+  const commit = (msg: string, env: Record<string, string> = {}): string => {
+    git(['commit', '--allow-empty', '-q', '-m', msg], env);
+    return git(['rev-parse', 'HEAD']);
+  };
+  const prCommits = (base: string, head: string): string[] =>
+    git(['rev-list', head, '^' + base])
+      .split('\n')
+      .filter((l) => l !== '');
+
+  beforeEach(() => {
+    repo = mkdtempSync(path.join(tmpdir(), 'cleo-t15055-'));
+    git(['init', '-q', '-b', 'main']);
+    const base = commit('base');
+    git(['update-ref', 'refs/remotes/origin/main', base]);
+  });
+  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+  it('a clean hand-off: no task branch yet, the worker starts from the base and every PR commit descends from it', () => {
+    const spawn = probeSpawnHead(repo, 'T1');
+    const base = git(['rev-parse', 'refs/remotes/origin/main']);
+    expect(spawn).toEqual({ headSha: base, baseSha: base, clean: true });
+    git(['checkout', '-q', '-b', 'task/T1', base]);
+    commit('worker 1');
+    const head = commit('worker 2');
+    expect(prCommitsDescendFrom(repo, base, head, prCommits(base, head))).toBe(true);
+  });
+
+  it('a lead commit on the task branch before the spawn makes the head unclean', () => {
+    const base = git(['rev-parse', 'refs/remotes/origin/main']);
+    git(['checkout', '-q', '-b', 'task/T1', base]);
+    const lead = commit('lead work');
+    const spawn = probeSpawnHead(repo, 'T1');
+    expect(spawn).toEqual({ headSha: lead, baseSha: base, clean: false });
+    const head = commit('worker');
+    // From the base, the lead's commit is one of the PR's: the check would count it too.
+    expect(prCommits(base, head)).toContain(lead);
+  });
+
+  it('a postdated lead commit is caught by ancestry whatever its dates say', () => {
+    const base = git(['rev-parse', 'refs/remotes/origin/main']);
+    git(['checkout', '-q', '-b', 'task/T1', base]);
+    const future = '2099-01-01T00:00:00Z';
+    const lead = commit('lead work, postdated', {
+      GIT_AUTHOR_DATE: future,
+      GIT_COMMITTER_DATE: future,
+    });
+    expect(probeSpawnHead(repo, 'T1')).toMatchObject({ headSha: lead, clean: false });
+    // Recorded from a clean base instead, a PR that still carries the lead commit, or a head
+    // that does not descend from the recorded one, is refused.
+    const head = commit('worker');
+    git(['checkout', '-q', '-b', 'other', base]);
+    const stray = commit('unrelated');
+    expect(prCommitsDescendFrom(repo, head, stray, [stray])).toBe(false);
+    expect(prCommitsDescendFrom(repo, lead, head, [lead, head])).toBe(false);
   });
 });
 
