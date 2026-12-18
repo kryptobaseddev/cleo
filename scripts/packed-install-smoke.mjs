@@ -794,6 +794,19 @@ export async function verifyPackedProviderProcess(app, input, expected) {
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+/**
+ * T15072: on a POSIX install, postinstall rewrites the installed cleo
+ * bin/cleo.js's first line into a two-line `#!/bin/sh` launcher prelude
+ * (packages/cleo/bin/install-launcher.js). Put the packed shebang back so the
+ * rest of the file is still verified byte for byte.
+ */
+function withoutLauncherPrelude(pkgName, path, bytes) {
+  if (pkgName !== '@cleocode/cleo' || path !== 'bin/cleo.js') return bytes;
+  const lines = bytes.toString('utf8').split('\n');
+  if (lines[0] !== '#!/bin/sh' || !lines[1]?.startsWith('":" //;')) return bytes;
+  return Buffer.from(['#!/usr/bin/env node', ...lines.slice(2)].join('\n'), 'utf8');
+}
+
 const STUDIO_GUARD =
   "import childProcess from 'node:child_process';\nimport net from 'node:net';\nimport { appendFileSync } from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst port = Number(process.env.CLEO_TEST_STUDIO_PORT);\nconst entry = process.env.CLEO_TEST_STUDIO_ENTRY;\nconst receipt = process.env.CLEO_TEST_RUNTIME_RECEIPT;\nfunction record(action, details) { appendFileSync(receipt, JSON.stringify({pid:process.pid,action,details})+'\\n'); }\nfunction deny(action, details) { record('denied:'+action, details); throw new Error('Runtime fixture denied '+action); }\nconst spawn = childProcess.spawn;\nchildProcess.spawn = function(command, args, options) {\n if (command !== 'node' || args?.length !== 1 || args[0] !== entry) return deny('spawn', {command,args});\n const child = spawn.call(this,command,args,options); record('studio-child',{pid:child.pid,entry}); return child;\n};\nfor (const name of ['exec','execSync','execFile','execFileSync','spawnSync','fork']) childProcess[name] = (...args) => deny(name, String(args[0]));\nconst listen = net.Server.prototype.listen;\nnet.Server.prototype.listen = function(...args) {\n const opt = typeof args[0] === 'object' ? args[0] : {port:args[0],host:args[1]};\n if (Number(opt.port) !== port || opt.host !== '127.0.0.1') return deny('listen',opt);\n record('listen',{port,host:opt.host}); return listen.apply(this,args);\n};\nconst connect = net.Socket.prototype.connect;\nnet.Socket.prototype.connect = function(...args) {\n const first = Array.isArray(args[0]) ? args[0][0] : args[0];\n const opt = typeof first === 'object' ? first : {port:first,host:args[1]};\n if (Number(opt.port) !== port || opt.host !== '127.0.0.1') return deny('connect',opt);\n return connect.apply(this,args);\n};\nconst fetch = globalThis.fetch;\nglobalThis.fetch = function(input, init) {\n const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);\n if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || Number(url.port) !== port) return deny('fetch',url.href);\n return fetch(input,init);\n};\nsyncBuiltinESMExports();\n";
 const MODEL_GUARD =
@@ -1687,7 +1700,7 @@ async function main({
         const installedFile = join(installedRoot, file.path);
         if (!realpathSync(installedFile).startsWith(installedRoot + '/'))
           throw new Error(`Installed file escapes package: ${file.path}`);
-        const bytes = readFileSync(installedFile);
+        const bytes = withoutLauncherPrelude(pkg.name, file.path, readFileSync(installedFile));
         if (bytes.length !== file.bytes || sha256(bytes) !== file.sha256)
           throw new Error(`Installed content differs: ${pkg.name}/${file.path}`);
       }
@@ -1761,6 +1774,23 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    if (process.platform !== 'win32') {
+      // T15072: postinstall must have installed the single-process launcher, and
+      // an exec of the bin (how users run cleo, through its shebang) must work.
+      const installedBin = readFileSync(realpathSync(binary), 'utf8').split('\n');
+      if (installedBin[0] !== '#!/bin/sh' || !installedBin[1]?.startsWith('":" //;'))
+        throw new Error('Installed CLI is missing the single-process launcher (T15072).');
+      const execVersion = (
+        await runInstalled(binary, ['--version'], {
+          cwd: env.CLEO_ROOT,
+          env,
+          timeout: 30_000,
+          systemdControl,
+        })
+      ).trim();
+      assertPackedVersion(execVersion, expected);
+      manifest.coverage.cliLauncher = 'verified-installed-exec';
+    }
     if (installOnly) {
       // T14629: the native optional dependencies may be skipped on this platform;
       // record which ones the install kept so a skip is visible, never silent.

@@ -18,8 +18,12 @@
  * CPU profile per command reduced to its hottest files (file-level evidence).
  *
  * Two kinds of run per command:
- *   - "user" runs: the installed entry (bin/cleo.js), untraced, wall time only.
- *     This is what an agent waits for, including bin/cleo.js's heap-cap re-exec.
+ *   - "user" runs: an exec of the installed entry (bin/cleo.js) through its
+ *     shebang, the way `cleo` on PATH runs, untraced, wall time only. This is
+ *     what an agent waits for: on a POSIX install the single-process launcher
+ *     postinstall writes (T15072), else bin/cleo.js's heap-cap re-exec.
+ *   - "node" runs: `node bin/cleo.js`, which always takes the JS shim's
+ *     re-exec. Alternated with the user runs, so the gap is the launcher's gain.
  *   - "traced" runs: the CLI entry (dist/cli/index.js) in-process, the way the
  *     re-exec child runs it, with a load hook and node:sqlite instrumentation.
  *
@@ -547,40 +551,46 @@ function resolveCli(cli) {
 
 /**
  * Run one command once and return its measurements.
- * @param {'user' | 'traced' | 'profile'} mode
+ * @param {'user' | 'node' | 'traced' | 'profile'} mode
  * @param {string[]} args
  * @param {{ cli: string, sandbox: { root: string, home: string, project: string }, env: NodeJS.ProcessEnv, tracer: string, shim: string, n: number }} ctx
  */
 function runOnce(mode, args, ctx) {
-  const entry = join(ctx.cli, mode === 'user' ? 'bin/cleo.js' : 'dist/cli/index.js');
+  const shimRun = mode === 'user' || mode === 'node';
+  const entry = join(ctx.cli, shimRun ? 'bin/cleo.js' : 'dist/cli/index.js');
   const traceOut = join(ctx.sandbox.root, 'trace-' + ctx.n + '.json');
   const profDir = join(ctx.sandbox.root, 'prof-' + ctx.n);
-  const nodeArgs =
-    mode === 'user'
-      ? [entry]
-      : [
-          '--max-old-space-size=1536',
-          '--disable-warning=ExperimentalWarning',
-          ...(mode === 'profile'
-            ? ['--cpu-prof', '--cpu-prof-dir', profDir, '--cpu-prof-interval', '250']
-            : ['--import', pathToFileURL(ctx.tracer).href]),
-          entry,
-        ];
+  const nodeArgs = shimRun
+    ? [entry]
+    : [
+        '--max-old-space-size=1536',
+        '--disable-warning=ExperimentalWarning',
+        ...(mode === 'profile'
+          ? ['--cpu-prof', '--cpu-prof-dir', profDir, '--cpu-prof-interval', '250']
+          : ['--import', pathToFileURL(ctx.tracer).href]),
+        entry,
+      ];
   const t0 = performance.now();
-  const child = spawnSync(process.execPath, [...nodeArgs, ...args], {
-    cwd: ctx.sandbox.project,
-    encoding: 'utf8',
-    timeout: 180_000,
-    maxBuffer: 64 * 1024 * 1024,
-    env: {
-      ...ctx.env,
-      CLEO_BENCH_TRACE_OUT: traceOut,
-      CLEO_BENCH_SHIM: pathToFileURL(ctx.shim).href,
+  // T15072: "user" execs the entry itself, so its shebang (or launcher) decides.
+  const direct = mode === 'user' && process.platform !== 'win32';
+  const child = spawnSync(
+    direct ? entry : process.execPath,
+    direct ? args : [...nodeArgs, ...args],
+    {
+      cwd: ctx.sandbox.project,
+      encoding: 'utf8',
+      timeout: 180_000,
+      maxBuffer: 64 * 1024 * 1024,
+      env: {
+        ...ctx.env,
+        CLEO_BENCH_TRACE_OUT: traceOut,
+        CLEO_BENCH_SHIM: pathToFileURL(ctx.shim).href,
+      },
     },
-  });
+  );
   const wallMs = performance.now() - t0;
   const ok = child.status === 0;
-  if (mode === 'user') {
+  if (shimRun) {
     const failure = ok
       ? ''
       : (String(child.stdout).slice(0, 300) + String(child.stderr).slice(-300)).trim();
@@ -689,8 +699,13 @@ export function runBenchmark(opts) {
       process.stderr.write('  ' + cmd.name + ': cleo ' + args.join(' ') + '\n');
       runOnce('user', args, ctx()); // warm-up: page cache, first-run migrations
       const user = [];
+      const viaNode = [];
       const traced = [];
-      for (let i = 0; i < opts.runs; i++) user.push(runOnce('user', args, ctx()));
+      for (let i = 0; i < opts.runs; i++) {
+        // Alternate the order so drift in machine load hits both paths alike.
+        const pair = i % 2 ? ['node', 'user'] : ['user', 'node'];
+        for (const m of pair) (m === 'user' ? user : viaNode).push(runOnce(m, args, ctx()));
+      }
       for (let i = 0; i < opts.runs; i++) traced.push(runOnce('traced', args, ctx()));
       const hot = runOnce('profile', args, ctx());
       const last = traced[traced.length - 1];
@@ -698,9 +713,10 @@ export function runBenchmark(opts) {
       results.push({
         name: cmd.name,
         args,
-        exitCodes: [...new Set(user.map((r) => r.exit))],
-        failure: user.find((r) => !r.ok)?.failure || undefined,
+        exitCodes: [...new Set([...user, ...viaNode].map((r) => r.exit))],
+        failure: [...user, ...viaNode].find((r) => !r.ok)?.failure || undefined,
         userWall: summarize(user.map((r) => r.wallMs)),
+        nodeWall: summarize(viaNode.map((r) => r.wallMs)),
         tracedWall: col('wallMs'),
         startup: col('startupMs'),
         open: col('openMs'),
@@ -748,12 +764,14 @@ export function runBenchmark(opts) {
 function printTable(report) {
   const f = (s) => s.p50.toFixed(0).padStart(6) + '/' + s.p95.toFixed(0).padEnd(6);
   process.stderr.write(
-    '\ncommand         user p50/p95  startup       open          query         work          modules\n',
+    '\ncommand         user p50/p95  node p50/p95  startup       open          query         work          modules\n',
   );
   for (const c of report.commands) {
     process.stderr.write(
       c.name.padEnd(15) +
         f(c.userWall) +
+        ' ' +
+        f(c.nodeWall) +
         ' ' +
         f(c.startup) +
         ' ' +
