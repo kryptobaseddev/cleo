@@ -29,6 +29,14 @@
  * deletes it afterwards (keep it with --keep). Commands that write (resume,
  * briefing) write only to the copy.
  *
+ * Isolation: the global copy's project registry (nexus_project_*,
+ * session_manifest, ...) names the source checkout and other paths under the
+ * real HOME. Every such path in the global copy is rewritten into the sandbox
+ * (source project root -> sandbox project, real HOME -> sandbox home) so no
+ * command resolves, opens or runs git in a path outside the temp root; git
+ * runs in the sandbox's own repository, and GIT_CEILING_DIRECTORIES stops it
+ * climbing out. The project copy keeps such paths only in history text.
+ *
  * A backup carries no doc blob bytes (only their list, docs-bytes.json), so
  * `docs fetch` needs --blobs: the source project's .cleo/blobs/blobs directory.
  * Only the listed files are cloned out of it; it is read, never written.
@@ -60,8 +68,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -94,7 +103,7 @@ const OPEN_SQL =
  * at exit. node:sqlite is redirected to a shim so DatabaseSync constructors
  * (the open itself) are timed too.
  */
-const TRACER_SOURCE = String.raw`
+export const TRACER_SOURCE = String.raw`
 import { registerHooks } from 'node:module';
 import { writeFileSync } from 'node:fs';
 import * as sqlite from 'node:sqlite';
@@ -112,12 +121,12 @@ registerHooks({
   },
   load(url, context, next) { T.modules.push([url, now()]); return next(url, context); },
 });
-const record = (sql, ms) => {
+const record = (sql, ms, call = true) => {
   const key = String(sql).replace(/\s+/g, ' ').trim().slice(0, 160);
   const isOpen = OPEN_SQL.test(key);
   if (isOpen) T.openSqlMs += ms; else T.querySqlMs += ms;
   const e = T.sql.get(key) ?? { ms: 0, n: 0, open: isOpen };
-  e.ms += ms; e.n += 1; T.sql.set(key, e);
+  e.ms += ms; if (call) e.n += 1; T.sql.set(key, e);
 };
 const sqlOf = new WeakMap();
 const DP = sqlite.DatabaseSync.prototype;
@@ -134,7 +143,18 @@ for (const m of ['all', 'get', 'run', 'iterate']) {
   const orig = SP[m];
   if (typeof orig !== 'function') continue;
   SP[m] = function (...a) {
-    const t = now(); try { return orig.apply(this, a); } finally { record(sqlOf.get(this) ?? '(unknown)', now() - t); }
+    const sql = sqlOf.get(this) ?? '(unknown)';
+    const t = now();
+    let out;
+    try { out = orig.apply(this, a); } finally { record(sql, now() - t); }
+    if (m === 'iterate' && out && typeof out.next === 'function') {
+      // Rows are stepped lazily: time every next() too, or iteration is undercounted.
+      const step = out.next;
+      out.next = function (...x) {
+        const t1 = now(); try { return step.apply(out, x); } finally { record(sql, now() - t1, false); }
+      };
+    }
+    return out;
   };
 }
 process.on('exit', (code) => {
@@ -150,7 +170,7 @@ process.on('exit', (code) => {
 `;
 
 /** The node:sqlite shim: a DatabaseSync whose constructor (the open) is timed. */
-const SHIM_SOURCE = String.raw`
+export const SHIM_SOURCE = `
 import * as real from 'node:sqlite';
 const T = globalThis.__cleoBench;
 export class DatabaseSync extends real.DatabaseSync {
@@ -292,12 +312,14 @@ function snapshotFile(dir, prefix) {
 }
 
 /**
- * Environment for a sandboxed run: throwaway HOME and CLEO_HOME, no inherited
- * CLEO / Claude session binding, no NODE_OPTIONS (same rule as gate 39).
- * @param {string} home
+ * Environment for a sandboxed run: throwaway HOME, CLEO_HOME and TMPDIR, git
+ * fenced into the sandbox, no inherited CLEO / Claude session binding, no
+ * NODE_OPTIONS (same rule as gate 39).
+ * @param {{ root: string, home: string }} sandbox
  * @returns {NodeJS.ProcessEnv}
  */
-function sandboxEnv(home) {
+export function sandboxEnv(sandbox) {
+  const { root, home } = sandbox;
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith('CLEO_') || key.startsWith('CLAUDE_')) delete env[key];
@@ -308,6 +330,9 @@ function sandboxEnv(home) {
     HOME: home,
     USERPROFILE: home,
     CLEO_HOME: join(home, '.cleo'),
+    TMPDIR: join(root, 'tmp'),
+    GIT_CEILING_DIRECTORIES: root,
+    GIT_CONFIG_NOSYSTEM: '1',
     CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
     LOG_LEVEL: 'silent',
     CLEO_LOG_LEVEL: 'silent',
@@ -318,18 +343,23 @@ function sandboxEnv(home) {
  * Build the sandbox from a \`cleo backup add --destination <dir> --global\` directory.
  * @param {string} snapshot
  * @param {string | undefined} blobs - source .cleo/blobs/blobs directory
- * @returns {{ root: string, home: string, project: string, blobsCopied: number }}
+ * @param {{ realHome?: string, repoRoot?: string }} [opts] - test seams: the HOME
+ *   whose paths are fenced out, and the checkout the identity files come from
+ * @returns {{ root: string, home: string, project: string, blobsCopied: number, pathsRewritten: number }}
  */
-function buildSandbox(snapshot, blobs) {
+export function buildSandbox(snapshot, blobs, opts = {}) {
+  const realHome = opts.realHome ?? homedir();
+  const repoRoot = opts.repoRoot ?? REPO_ROOT;
   const projectDb = snapshotFile(snapshot, 'cleo.db.snapshot-');
   if (!projectDb)
     throw new Error(
       'no cleo.db.snapshot-* in ' + snapshot + ': run cleo backup add --destination <dir> --global',
     );
-  const root = mkdtempSync(join(tmpdir(), 'cleo-hot-bench-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-hot-bench-')));
   const home = join(root, 'home');
   const project = join(root, 'project');
   mkdirSync(home, { recursive: true });
+  mkdirSync(join(root, 'tmp'), { recursive: true });
   spawnSync('git', ['init', '-q', project]);
   spawnSync('git', [
     '-C',
@@ -358,11 +388,21 @@ function buildSandbox(snapshot, blobs) {
   }
   // Identity files are tracked in git: take them from this checkout.
   for (const f of ['project.json', 'project-id', 'project-context.json']) {
-    const src = join(REPO_ROOT, '.cleo', f);
+    const src = join(repoRoot, '.cleo', f);
     if (existsSync(src)) cloneFile(src, join(dotCleo, f));
   }
   const globalDb = snapshotFile(join(snapshot, 'global'), 'cleo.db.snapshot-');
-  if (globalDb) cloneFile(globalDb, join(home, '.cleo', 'cleo.db'));
+  let pathsRewritten = 0;
+  if (globalDb) {
+    const copy = join(home, '.cleo', 'cleo.db');
+    cloneFile(globalDb, copy);
+    pathsRewritten = fenceGlobalPaths(copy, readProjectId(dotCleo), {
+      root,
+      project,
+      home,
+      realHome,
+    });
+  }
   let blobsCopied = 0;
   const listing = snapshotFile(snapshot, 'docs-bytes.json.snapshot-');
   if (blobs && listing) {
@@ -373,7 +413,118 @@ function buildSandbox(snapshot, blobs) {
       blobsCopied++;
     }
   }
-  return { root, home, project, blobsCopied };
+  return { root, home, project, blobsCopied, pathsRewritten };
+}
+
+/**
+ * The project id of the copied identity file, or null.
+ * @param {string} dotCleo
+ * @returns {string | null}
+ */
+function readProjectId(dotCleo) {
+  const f = join(dotCleo, 'project.json');
+  return existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')).id ?? null) : null;
+}
+
+/**
+ * Rewrite every path in the global store copy that points outside the
+ * sandbox: the registered root of this project becomes the sandbox project,
+ * then anything under the real HOME moves under the sandbox home. Runs on the
+ * throwaway copy only; the global store has no capture triggers to fire.
+ * @param {string} dbPath - the global cleo.db COPY inside the sandbox
+ * @param {string | null} projectId
+ * @param {{ root: string, project: string, home: string, realHome: string }} to
+ * @returns {number} rows changed
+ */
+export function fenceGlobalPaths(dbPath, projectId, to) {
+  const db = new DatabaseSync(dbPath); // db-open-allowed: throwaway benchmark copy, never a live store
+  try {
+    const hasRegistry =
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nexus_project_registry'",
+        )
+        .get() !== undefined;
+    const source =
+      projectId && hasRegistry
+        ? db
+            .prepare('SELECT project_path AS p FROM nexus_project_registry WHERE project_id = ?')
+            .get(projectId)?.p
+        : undefined;
+    // macOS and Windows paths are case-insensitive: /users/x is the real HOME too.
+    const variants = (from, dest) =>
+      process.platform === 'linux' || from.toLowerCase() === from
+        ? [[from, dest]]
+        : [
+            [from, dest],
+            [from.toLowerCase(), dest],
+          ];
+    const pairs = [
+      ...(source ? variants(source, to.project) : []),
+      ...variants(to.realHome, to.home),
+    ];
+    let changed = 0;
+    const tables = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'",
+      )
+      .all()
+      .map((r) => r.name);
+    db.exec('BEGIN');
+    for (const t of tables) {
+      const cols = db
+        .prepare('SELECT name, type FROM pragma_table_info(?)')
+        .all(t)
+        .filter((c) => !/INT|REAL|BLOB|NUM/i.test(c.type));
+      for (const c of cols) {
+        for (const [from, dest] of pairs) {
+          const q = (s) => '"' + s.replaceAll('"', '""') + '"';
+          changed += Number(
+            db
+              .prepare(
+                `UPDATE ${q(t)} SET ${q(c.name)} = replace(${q(c.name)}, ?, ?) WHERE instr(${q(c.name)}, ?) > 0 AND instr(${q(c.name)}, ?) = 0`,
+              )
+              .run(from, dest, from, to.root).changes,
+          );
+        }
+      }
+    }
+    db.exec('COMMIT');
+    return changed;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Absolute paths named in a store that lie outside root (string values that
+ * start with "/" and contain no whitespace). Used to prove the fence.
+ * @param {string} dbPath
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function pathsOutside(dbPath, root) {
+  const db = new DatabaseSync(dbPath, { readOnly: true }); // db-open-allowed: throwaway benchmark copy, never a live store
+  try {
+    const out = [];
+    for (const { name: t } of db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'",
+      )
+      .all()) {
+      const stmt = db.prepare(`SELECT * FROM "${t.replaceAll('"', '""')}"`);
+      stmt.setReadBigInts(true);
+      for (const row of stmt.iterate()) {
+        for (const v of Object.values(row)) {
+          if (typeof v === 'string' && /^\/\S+$/.test(v) && relative(root, v).startsWith('..'))
+            out.push(v);
+        }
+      }
+    }
+    return out;
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -447,6 +598,18 @@ function runOnce(mode, args, ctx) {
     );
   const t = JSON.parse(readFileSync(traceOut, 'utf8'));
   rmSync(traceOut);
+  return { exit: child.status, ...splitPhases(t, wallMs) };
+}
+
+/**
+ * Split one traced run into phases. startup ends at the first SQLite open;
+ * open is constructor time plus open-class SQL; query is the other SQL
+ * (statement calls and iterator steps); work is the in-process remainder;
+ * outside is wall time not spent in the process (spawn, exit teardown).
+ * @param {{ exitAt: number, firstOpenAt: number | null, opens: { path: string, ms: number }[], openSqlMs: number, querySqlMs: number, modules: [string, number][], maxRssMb: number, sql: object[] }} t
+ * @param {number} wallMs
+ */
+export function splitPhases(t, wallMs) {
   const inProc = t.exitAt;
   const startup = t.firstOpenAt ?? inProc;
   const open = t.opens.reduce((s, o) => s + o.ms, 0) + t.openSqlMs;
@@ -454,7 +617,6 @@ function runOnce(mode, args, ctx) {
   const afterOpen = t.firstOpenAt === null ? [] : t.modules.filter(([, at]) => at >= t.firstOpenAt);
   return {
     wallMs,
-    exit: child.status,
     startupMs: startup,
     openMs: open,
     queryMs: query,
@@ -476,43 +638,52 @@ function runOnce(mode, args, ctx) {
 export function runBenchmark(opts) {
   const cli = resolveCli(opts.cli);
   const sandbox = buildSandbox(opts.snapshot, opts.blobs);
-  const env = sandboxEnv(sandbox.home);
+  const env = sandboxEnv(sandbox);
   const tracer = join(sandbox.root, 'tracer.mjs');
   const shim = join(sandbox.root, 'sqlite-shim.mjs');
-  writeFileSync(tracer, TRACER_SOURCE);
-  writeFileSync(shim, SHIM_SOURCE);
   let n = 0;
   const ctx = () => ({ cli, sandbox, env, tracer, shim, n: n++ });
-  const version = JSON.parse(
-    spawnSync(process.execPath, [join(cli, 'bin/cleo.js'), '--version'], { encoding: 'utf8', env })
-      .stdout,
-  ).data.version;
-  // Bind the hot commands to a session of the copy, as an agent's are.
-  const ses = spawnSync(
-    process.execPath,
-    [
-      join(cli, 'bin/cleo.js'),
-      'session',
-      'start',
-      '--scope',
-      'global',
-      '--name',
-      'hot-commands bench',
-    ],
-    { cwd: sandbox.project, encoding: 'utf8', env, timeout: 180_000 },
-  );
-  const sessionId = /"(ses_[0-9a-z_]+)"/.exec(ses.stdout)?.[1];
-  if (sessionId) env.CLEO_SESSION_ID = sessionId;
   const commands = HOT_COMMANDS.filter((c) => !opts.only || opts.only.includes(c.name));
   const results = [];
-  // The floor no CLI change can beat: spawning node and exiting.
   const floor = [];
-  for (let i = 0; i < opts.runs; i++) {
-    const t0 = performance.now();
-    spawnSync(process.execPath, ['-e', ''], { env });
-    floor.push(performance.now() - t0);
-  }
+  let version;
+  let sessionId;
   try {
+    writeFileSync(tracer, TRACER_SOURCE);
+    writeFileSync(shim, SHIM_SOURCE);
+    version = JSON.parse(
+      spawnSync(process.execPath, [join(cli, 'bin/cleo.js'), '--version'], {
+        encoding: 'utf8',
+        env,
+      }).stdout,
+    ).data.version;
+    // Bind the hot commands to a session of the copy, as an agent's are.
+    const ses = spawnSync(
+      process.execPath,
+      [
+        join(cli, 'bin/cleo.js'),
+        'session',
+        'start',
+        '--scope',
+        'global',
+        '--name',
+        'hot-commands bench',
+        // A copied store holds other agents' live sessions: start our own beside them.
+        '--agent',
+        'hot-commands-bench',
+      ],
+      { cwd: sandbox.project, encoding: 'utf8', env, timeout: 180_000 },
+    );
+    sessionId = /"(ses_[0-9a-z_]+)"/.exec(ses.stdout)?.[1];
+    if (!sessionId)
+      throw new Error('session start failed in the sandbox: ' + ses.stdout.slice(0, 400));
+    if (sessionId) env.CLEO_SESSION_ID = sessionId;
+    // The floor no CLI change can beat: spawning node and exiting.
+    for (let i = 0; i < opts.runs; i++) {
+      const t0 = performance.now();
+      spawnSync(process.execPath, ['-e', ''], { env });
+      floor.push(performance.now() - t0);
+    }
     for (const cmd of commands) {
       const args = cmd.args.map((a) => a.replace('{task}', opts.task).replace('{doc}', opts.doc));
       process.stderr.write('  ' + cmd.name + ': cleo ' + args.join(' ') + '\n');
@@ -563,7 +734,12 @@ export function runBenchmark(opts) {
       snapshot: opts.snapshot,
       sessionId: sessionId ?? null,
       blobsCopied: sandbox.blobsCopied,
+      globalPathsFenced: sandbox.pathsRewritten,
     },
+    notes: [
+      'query includes every StatementSync call and every iterate() step (rows consumed lazily)',
+      'work includes the JS side of the store open pass; see hottestFunctions',
+    ],
     commands: results,
   };
 }
