@@ -183,6 +183,37 @@ describe.runIf(posix)('installed launcher (T15072)', () => {
     expect(report.execArgv.some((a) => a.startsWith('--max-old-space-size='))).toBe(true);
   });
 
+  it('stops a symlink cycle after 40 hops and falls back to exec node "$0"', () => {
+    const bin = installedPkg('');
+    const root = dir as string;
+    // A cycle the kernel never execs: run the prelude line with $0 set to it.
+    symlinkSync(join(root, 'loop-b'), join(root, 'loop-a'));
+    symlinkSync(join(root, 'loop-a'), join(root, 'loop-b'));
+    const fakeBin = join(root, 'fake-bin');
+    mkdirSync(fakeBin);
+    writeFileSync(join(fakeBin, 'node'), '#!/bin/sh\necho "fallback:$1"\n', { mode: 0o755 });
+    const prelude = readFileSync(bin, 'utf8').split('\n')[1] as string;
+    const run = spawnSync('sh', ['-c', prelude, join(root, 'loop-a')], {
+      env: { ...env(), PATH: fakeBin + delimiter + (process.env.PATH ?? '') },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(run.error).toBeUndefined();
+    expect(run.stdout.trim()).toBe('fallback:' + join(root, 'loop-a'));
+  });
+
+  it('leaves an exported p or l untouched for the CLI (prelude variables are namespaced)', () => {
+    installedPkg(
+      'process.stdout.write(JSON.stringify([process.env.p, process.env.l, process.env.__cleo_p]));\n',
+    );
+    const binDir = join(dir as string, 'node_modules', '.bin');
+    mkdirSync(binDir);
+    symlinkSync('../@cleocode/cleo/bin/cleo.js', join(binDir, 'cleo'));
+    const run = exec(join(binDir, 'cleo'), ['show'], { p: 'mine-p', l: 'mine-l' });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual(['mine-p', 'mine-l', null]);
+  });
+
   it('still runs as JavaScript under node (the prelude is a JS statement)', () => {
     const bin = installedPkg("process.stdout.write('ok');\n");
     const run = spawnSync(process.execPath, [bin, 'show', 'T1'], {

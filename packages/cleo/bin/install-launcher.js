@@ -38,7 +38,9 @@ export const PRELUDE_MARK = '":" //;';
  * symlinks with plain `readlink` (POSIX, BusyBox and macOS), so a copied or
  * moved install still finds its launcher. When `bin/launcher.sh` is not
  * there, the prelude execs node on this file: the two-process JS shim, so
- * `cleo` always starts.
+ * `cleo` always starts. The symlink walk stops after 40 hops (a cycle) and
+ * falls back the same way; its variables are namespaced and unset, so an
+ * exported `p` or `l` reaches node unchanged.
  *
  * @param {number} heapMb - V8 old-space cap in MB.
  * @returns {string} the prelude, ending in a newline.
@@ -46,9 +48,11 @@ export const PRELUDE_MARK = '":" //;';
 export function launcherPrelude(heapMb) {
   return (
     `${SH_SHEBANG}\n` +
-    `${PRELUDE_MARK} p=$0; case $p in */*) ;; *) p=./$p ;; esac; ` +
-    'while [ -h "$p" ]; do l=$(readlink "$p"); case $l in /*) p=$l ;; *) p=${p%/*}/$l ;; esac; done; ' +
-    `CLEO_PKG_DIR=\${p%/*}/..; CLEO_LAUNCH_HEAP_MB=${heapMb}; ` +
+    `${PRELUDE_MARK} __cleo_p=$0; __cleo_n=0; case $__cleo_p in */*) ;; *) __cleo_p=./$__cleo_p ;; esac; ` +
+    'while [ -h "$__cleo_p" ] && [ "$__cleo_n" -lt 40 ]; do __cleo_l=$(readlink "$__cleo_p"); ' +
+    'case $__cleo_l in /*) __cleo_p=$__cleo_l ;; *) __cleo_p=${__cleo_p%/*}/$__cleo_l ;; esac; __cleo_n=$((__cleo_n + 1)); done; ' +
+    'if [ -h "$__cleo_p" ]; then unset __cleo_p __cleo_l __cleo_n; exec node "$0" "$@"; fi; ' +
+    `CLEO_PKG_DIR=\${__cleo_p%/*}/..; CLEO_LAUNCH_HEAP_MB=${heapMb}; unset __cleo_p __cleo_l __cleo_n; ` +
     '[ -r "$CLEO_PKG_DIR/bin/launcher.sh" ] && . "$CLEO_PKG_DIR/bin/launcher.sh"; exec node "$0" "$@"\n'
   );
 }
