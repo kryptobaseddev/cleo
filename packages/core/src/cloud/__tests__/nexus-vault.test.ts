@@ -49,6 +49,7 @@ import {
   type Segment,
   type TableDeltas,
 } from '@cleocode/contracts/cloud';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { create as tarCreate, extract as tarExtract } from 'tar';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1858,6 +1859,12 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(vb.devices).toEqual([
       expect.objectContaining({ deviceId: DEVICE_A, deviceName: 'a-laptop', matchesHead: true }),
     ]);
+    // T15068: push, restore and verify released every work dir with its scratch record.
+    const scratchRoot = getCleoScratchRoot();
+    const left = fs.existsSync(scratchRoot)
+      ? fs.readdirSync(scratchRoot).filter((n) => n.startsWith('cloud-nexus-vault-'))
+      : [];
+    expect(left).toEqual([]);
   });
 
   it('a project restore refuses a target holding another project unless --force (T12976)', async () => {

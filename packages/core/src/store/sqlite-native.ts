@@ -47,7 +47,7 @@ import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 // cycle described in T1331/T1325. The cycle risk was from full CLEO imports; a
 // type-only import leaf is safe. Confirmed by the full Vitest suite passing.
 import { openUnlessRestoring } from './restore-marker.js';
-import { applyPerfPragmas, testForeignKeysOff } from './sqlite-pragmas.js';
+import { applyPerfPragmas, readJournalMode, testForeignKeysOff } from './sqlite-pragmas.js';
 
 const _require = createRequire(import.meta.url);
 
@@ -246,9 +246,10 @@ export function openNativeDatabase(
   if (options?.enableWal !== false) {
     const MAX_WAL_RETRIES = 3;
     const RETRY_DELAY_MS = 200;
-    let walSet = false;
+    // WAL persists in the file: a store already in WAL needs no write (T15080).
+    let walSet = readJournalMode(db) === 'wal';
 
-    for (let attempt = 1; attempt <= MAX_WAL_RETRIES; attempt++) {
+    for (let attempt = 1; !walSet && attempt <= MAX_WAL_RETRIES; attempt++) {
       db.exec('PRAGMA journal_mode=WAL');
 
       // CRITICAL: Verify WAL was actually set — the PRAGMA returns the mode

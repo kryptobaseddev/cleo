@@ -50,6 +50,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { DISPATCH_TAKEOVER_WINDOW_MS, TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
 import { CONFUSABLES_DATA } from './confusables.generated.js';
 import {
   carriesOn,
@@ -58,6 +59,7 @@ import {
   type GitRunner,
   gitPatchFingerprint,
   type PatchFingerprint,
+  prCommitsDescendFrom,
 } from './review-carry.js';
 
 /** The audit action a verdict is recorded under. */
@@ -168,7 +170,9 @@ function isWorkerVerdict(v: ReviewVerdict, workerSessions: ReadonlySet<string>):
 /**
  * Audit actions that name a task's claim holders (T14213): a fresh claim, a
  * holder's own release, and every replacement or forced release. A holder
- * stays an author after its claim is released or refocused.
+ * stays an author after its claim is released or refocused. The dispatch
+ * marker (T15055) names no author; it lets {@link reviewAuthors} leave out a
+ * dispatcher whose only hold was a take-over of an expired claim.
  */
 export const CLAIM_AUTHOR_ACTIONS = [
   'task_claimed',
@@ -177,7 +181,135 @@ export const CLAIM_AUTHOR_ACTIONS = [
   'task_claim_force',
   'task_claim_takeover',
   'task_claim_force_release',
+  TASK_CLAIM_DISPATCH_ACTION,
 ];
+
+/** A claim audit row as {@link reviewAuthors} reads it. */
+type ClaimAuthorRow = Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
+  Partial<Pick<TaskAuditLogRow, 'action' | 'timestamp' | 'detailsJson'>>;
+
+/** The `sessionId` a row's JSON column names, or null. */
+function jsonSession(json: string | null | undefined): string | null {
+  if (json === null || json === undefined) return null;
+  try {
+    const v = (JSON.parse(json) as { sessionId?: unknown } | null)?.sessionId;
+    return typeof v === 'string' && v !== '' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sessions that only dispatched the task (T15055): each has a dispatch marker
+ * ({@link TASK_CLAIM_DISPATCH_ACTION}) and every claim row naming it as holder
+ * is a take-over of an EXPIRED lease made at most {@link DISPATCH_TAKEOVER_WINDOW_MS} before
+ * that marker, or its own
+ * release. A session that ever claimed the task another way, still holds it,
+ * or signed a commit (`excluded`) stays an author. Fails closed: a row with no
+ * timestamp or unreadable details keeps the session an author. A git commit writes no audit
+ * row and its dates can be forged, so the check is structural (T15055 re-review): the marker's
+ * recorded branch head must have carried no commits of its own beyond the base at hand-off
+ * (`clean`) and be in `clearedHeads` ({@link clearedDispatchHeads}: every PR commit lies in
+ * recordedHead..prHead). Otherwise the dispatcher stays an author.
+ */
+function dispatchOnlySessions(
+  currentHolder: string | null,
+  claimRows: readonly ClaimAuthorRow[],
+  excluded: ReadonlySet<string>,
+  clearedHeads: ReadonlySet<string> | null,
+): Set<string> {
+  if (clearedHeads === null) return new Set();
+  const marked = new Map<string, ClaimAuthorRow & { timestamp: string }>();
+  for (const row of claimRows) {
+    if (row.action !== TASK_CLAIM_DISPATCH_ACTION) continue;
+    if (typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+    if (typeof row.timestamp !== 'string') continue;
+    const prev = marked.get(row.sessionId);
+    if (prev === undefined || row.timestamp > prev.timestamp)
+      marked.set(row.sessionId, { ...row, timestamp: row.timestamp });
+  }
+  const out = new Set<string>();
+  for (const [session, markerRow] of marked) {
+    const at = markerRow.timestamp;
+    if (session === currentHolder || excluded.has(session)) continue;
+    const head = dispatchMarkerHead(markerRow);
+    if (head === null || !clearedHeads.has(head)) continue;
+    let tookOver = false;
+    const onlyDispatched = claimRows.every((row) => {
+      if (row.action === TASK_CLAIM_DISPATCH_ACTION) return true;
+      const holder = jsonSession(row.afterJson);
+      const actor =
+        row.action !== undefined && RELEASER_ACTIONS.has(row.action) ? null : row.sessionId;
+      if (holder !== session && actor !== session) return true;
+      if (row.action === 'task_claim_released') return jsonSession(row.beforeJson) === session;
+      if (row.action !== 'task_claim_takeover' || holder !== session) return false;
+      if (typeof row.timestamp !== 'string' || row.timestamp > at) return false;
+      // The hand-off must follow the take-over closely; a later spawn does not clear the holder.
+      if (!(Date.parse(at) - Date.parse(row.timestamp) <= DISPATCH_TAKEOVER_WINDOW_MS))
+        return false;
+      try {
+        const details = JSON.parse(row.detailsJson ?? 'null') as { leaseExpired?: unknown } | null;
+        if (details?.leaseExpired !== true) return false;
+      } catch {
+        return false;
+      }
+      tookOver = true;
+      return true;
+    });
+    if (onlyDispatched && tookOver) out.add(session);
+  }
+  return out;
+}
+
+/**
+ * The branch head a dispatch marker recorded at hand-off (T15055), or null when the marker
+ * names none or recorded that the branch already carried commits of its own beyond the base.
+ */
+function dispatchMarkerHead(row: Pick<ClaimAuthorRow, 'detailsJson'>): string | null {
+  try {
+    const d = JSON.parse(row.detailsJson ?? 'null') as {
+      headSha?: unknown;
+      clean?: unknown;
+    } | null;
+    return d?.clean === true && typeof d.headSha === 'string' && /^[0-9a-f]{40}$/.test(d.headSha)
+      ? d.headSha
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The recorded hand-off heads of a task's dispatch markers whose PR commits all lie in
+ * recordedHead..prHead (T15055), read through {@link ReviewDeps.prCommitsFrom}; null when the
+ * task has no clean marker, so no git or gh call is made.
+ *
+ * @param projectRoot - Project root.
+ * @param prNumber - The PR.
+ * @param claimRows - The task's claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}).
+ * @param deps - GitHub and git access.
+ * @returns The heads that clear their dispatcher, or null.
+ */
+export async function clearedDispatchHeads(
+  projectRoot: string,
+  prNumber: number,
+  claimRows: readonly ClaimAuthorRow[],
+  deps: Pick<ReviewDeps, 'prCommitsFrom'>,
+): Promise<ReadonlySet<string> | null> {
+  const heads = new Set<string>();
+  for (const row of claimRows) {
+    if (row.action !== TASK_CLAIM_DISPATCH_ACTION) continue;
+    const head = dispatchMarkerHead(row);
+    if (head !== null) heads.add(head);
+  }
+  if (heads.size === 0) return null;
+  const cleared = new Set<string>();
+  for (const head of heads) {
+    const ok = await deps.prCommitsFrom?.(projectRoot, prNumber, head).catch(() => null);
+    if (ok === true) cleared.add(head);
+  }
+  return cleared;
+}
 
 /** The forced release's row session is the releaser, never an author. */
 const RELEASER_ACTIONS = new Set(['task_claim_force_release']);
@@ -193,6 +325,12 @@ export interface ReviewDeps {
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
+  /**
+   * Whether `fromSha` is an ancestor of the PR head and every commit on the PR lies in
+   * fromSha..head (T15055), or null when that cannot be read. Unset, false or null: no dispatch
+   * marker clears its dispatcher.
+   */
+  prCommitsFrom?(cwd: string, prNumber: number, fromSha: string): Promise<boolean | null>;
   /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
   prBody?(cwd: string, prNumber: number): Promise<string | null>;
   /**
@@ -289,6 +427,28 @@ export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps
       fetchPrRefs(cwd, base, prNumber, git);
       for (const sha of shas) out.set(sha, gitPatchFingerprint(cwd, 'origin/' + base, sha, git));
       return out;
+    },
+    async prCommitsFrom(cwd, prNumber, fromSha) {
+      if (!/^[0-9a-f]{40}$/.test(fromSha)) return null;
+      const out = gh(
+        run,
+        ['pr', 'view', String(prNumber), '--json', 'commits,headRefOid,baseRefName'],
+        cwd,
+      );
+      const parsed = JSON.parse(out) as {
+        commits?: { oid?: unknown }[];
+        headRefOid?: unknown;
+        baseRefName?: unknown;
+      };
+      const head = parsed.headRefOid;
+      const base = parsed.baseRefName;
+      if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) return null;
+      if (typeof base !== 'string' || !/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)) return null;
+      if (!Array.isArray(parsed.commits)) return null;
+      const oids = parsed.commits.map((c) => c.oid);
+      if (!oids.every((o): o is string => typeof o === 'string')) return null;
+      fetchPrRefs(cwd, base, prNumber, git);
+      return prCommitsDescendFrom(cwd, fromSha, head, oids, git);
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -488,18 +648,22 @@ export async function buildReviewPacket(
  * the PR's commits (T14718). The filer (the task's provenance) is not an
  * author while any of those exist: filing a task is not producing its change.
  * With a `fallback` (T14850) and none of those, the assignee, else the filer, is presumed.
+ * A session whose only hold was a take-over of an expired claim, made to dispatch a worker
+ * ({@link TASK_CLAIM_DISPATCH_ACTION}, T15055), is left out unless a trailer or the current
+ * claim names it or its marker is not cleared (`clearedHeads`, {@link clearedDispatchHeads}).
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
  * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
  * @param fallback - Presume the assignee, else the filer, when nothing else names an author (T14850).
+ * @param clearedHeads - Hand-off heads whose PR commits all descend from them ({@link clearedDispatchHeads}); null leaves every dispatcher an author.
  */
 export function reviewAuthors(
   task: Pick<Task, 'claim'> & Partial<Pick<Task, 'assignee' | 'provenance'>>,
-  claimRows: readonly (Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
-    Partial<Pick<TaskAuditLogRow, 'action'>>)[],
+  claimRows: readonly ClaimAuthorRow[],
   commitMessages: readonly string[],
   fallback: ReviewAuthorFallback | undefined = undefined,
+  clearedHeads: ReadonlySet<string> | null = null,
 ): ReviewAuthors {
   const sessions = new Set<string>();
   const agents = new Set<string>();
@@ -510,18 +674,32 @@ export function reviewAuthors(
     if (typeof holder?.agentId === 'string' && holder.agentId !== '') agents.add(holder.agentId);
   };
   add(task.claim);
-  for (const sessionId of trailerValues(commitMessages, COMMIT_SESSION_TRAILER)) add({ sessionId });
+  const trailerSessions = trailerValues(commitMessages, COMMIT_SESSION_TRAILER);
+  for (const sessionId of trailerSessions) add({ sessionId });
   for (const agentId of trailerValues(commitMessages, COMMIT_AGENT_TRAILER)) add({ agentId });
+  // T15055: a lead that took over an expired claim only to dispatch a worker is not an author.
+  const dispatchers = dispatchOnlySessions(
+    task.claim?.sessionId ?? null,
+    claimRows,
+    new Set(trailerSessions),
+    clearedHeads,
+  );
   for (const row of claimRows) {
+    if (row.action === TASK_CLAIM_DISPATCH_ACTION) continue;
     for (const json of [row.beforeJson, row.afterJson]) {
       if (json === null) continue;
       try {
-        add(JSON.parse(json) as { sessionId?: unknown; agentId?: unknown });
+        const holder = JSON.parse(json) as { sessionId?: unknown; agentId?: unknown } | null;
+        if (typeof holder?.sessionId === 'string' && dispatchers.has(holder.sessionId)) continue;
+        add(holder);
       } catch {
         // A malformed row names nobody.
       }
     }
-    if (row.action === undefined || !RELEASER_ACTIONS.has(row.action)) {
+    if (
+      (row.action === undefined || !RELEASER_ACTIONS.has(row.action)) &&
+      !(typeof row.sessionId === 'string' && dispatchers.has(row.sessionId))
+    ) {
       add({ sessionId: row.sessionId });
     }
   }
@@ -842,7 +1020,9 @@ export async function recordReviewVerdict(
   }
   // T14850: a task filed with `cleo add` and delivered without `cleo claim` or commit
   // trailers falls back to its assignee, then its filer, rather than refusing every reviewer.
-  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows });
+  // T15055: a dispatch marker counts only when every PR commit descends from its recorded head.
+  const clearedHeads = await clearedDispatchHeads(projectRoot, input.prNumber, claimRows, deps);
+  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows }, clearedHeads);
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(
@@ -886,11 +1066,31 @@ export async function recordReviewVerdict(
   // the session the dispatch created, this head and the dispatch's mode. A
   // `reviewer-*` id or a dispatched session alone proves nothing.
   const dispatches = await reviewDispatchesFor(projectRoot, input.taskId, input.prNumber);
+  const dispatchedSession = dispatches.some((d) => d.reviewerSessionId === reviewer.sessionId);
   const workerClaimed =
     input.shadow === true ||
     (reviewer.agentId?.startsWith(REVIEWER_AGENT_PREFIX) ?? false) ||
-    dispatches.some((d) => d.reviewerSessionId === reviewer.sessionId);
-  if (workerClaimed) {
+    dispatchedSession;
+  // T15055: a reviewer named for this task and PR with `cleo review request` records counted
+  // verdicts under its own session without a dispatch (a lead-reserved PR is never dispatched).
+  // The author check above still applies; a dispatched session, a dispatched agent id or a
+  // shadow verdict stays bound to its dispatch, so a request cannot launder a dispatch identity.
+  const namedState =
+    workerClaimed && input.shadow !== true && !dispatchedSession
+      ? await namedReviewerVerdict(projectRoot, input, reviewer.agentId, dispatches, authors)
+      : 'not-named';
+  if (namedState === 'author') {
+    // @sync-invariant none:input-shape a named reviewer whose agent ran an author session is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The named reviewer ${reviewer.agentId} ran a session that authored ${input.taskId}; a verdict must come from someone else`,
+      {
+        fix: 'Hand the packet to a reviewer agent that never claimed or committed to the task, under its own CLEO session and agent id.',
+      },
+    );
+  }
+  const named = namedState === 'named';
+  if (workerClaimed && !named) {
     const bound = dispatches.find(
       (d) =>
         d.reviewerAgentId === reviewer.agentId &&
@@ -903,7 +1103,7 @@ export async function recordReviewVerdict(
         ExitCode.VALIDATION_ERROR,
         `No dispatch of ${input.taskId} on PR #${input.prNumber} at head ${packet.headSha.slice(0, 7)} names agent ${reviewer.agentId ?? '(none)'} with session ${reviewer.sessionId}`,
         {
-          fix: 'A reviewer worker records only under the CLEO_SESSION_ID and CLEO_AGENT_ID its `cleo review dispatch` brief names, on that head; the lead records without --shadow under its own identity.',
+          fix: `A reviewer worker records only under the CLEO_SESSION_ID and CLEO_AGENT_ID its \`cleo review dispatch\` brief names, on that head; a reviewer named with \`cleo review request ${input.prNumber} --task ${input.taskId} --reviewer <agent>\` records counted verdicts under its own session; the lead records without --shadow under its own identity.`,
         },
       );
     }
@@ -995,6 +1195,50 @@ export async function recordReviewVerdict(
     details: verdict,
   });
   return verdict;
+}
+
+/**
+ * Whether `agentId` may record as a reviewer named for the task on the PR (T15055):
+ * `named` when no dispatch names that agent id and its newest request row is a
+ * `cleo review request` run by a bound session that is not an author (a withdrawal, a PR
+ * body line or an unbound request grants nothing, and none revives an older request); `author` when any author session
+ * ran under that agent; otherwise `not-named`. Names compare by `reviewerKey`.
+ */
+async function namedReviewerVerdict(
+  projectRoot: string,
+  input: Pick<ReviewVerdictInput, 'taskId' | 'prNumber'>,
+  agentId: string,
+  dispatches: readonly ReviewDispatch[],
+  authors: ReviewAuthors,
+): Promise<'named' | 'author' | 'not-named'> {
+  const { reviewRequestRowsFor, reviewerKey } = await import('./review-request.js');
+  const key = reviewerKey(agentId);
+  if (key === '' || dispatches.some((d) => reviewerKey(d.reviewerAgentId) === key))
+    return 'not-named';
+  const rows = (await reviewRequestRowsFor(projectRoot, [input.taskId], input.prNumber)).filter(
+    (r) => reviewerKey(r.reviewer) === key,
+  );
+  // Only the newest row counts: a withdrawal ends the vouch, and a later PR-body name (which
+  // carries no requester) never revives an older CLI request.
+  const newest = rows.at(-1);
+  const vouched =
+    newest !== undefined &&
+    newest.kind === 'request' &&
+    newest.source === 'cli' &&
+    typeof newest.requesterSessionId === 'string' &&
+    newest.requesterSessionId !== '' &&
+    !reviewerIsAuthor(authors, {
+      sessionId: newest.requesterSessionId,
+      agentId: newest.requesterAgentId ?? null,
+    });
+  if (!vouched) return 'not-named';
+  const { getSession } = await import('../store/session-store.js');
+  for (const sessionId of authors.sessionIds) {
+    const s = await getSession(sessionId, projectRoot).catch(() => null);
+    const handle = s?.agentHandle || s?.agentIdentifier || '';
+    if (handle !== '' && identityKey(handle) === identityKey(agentId)) return 'author';
+  }
+  return 'named';
 }
 
 /**

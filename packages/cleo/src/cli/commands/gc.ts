@@ -8,6 +8,7 @@
  *   cleo gc status      — show last run stats, disk%, escalation state
  *   cleo gc worktrees   — prune orphaned agent worktree directories
  *   cleo gc temp        — prune orphaned CLEO-generated temp directories
+ *   cleo gc --report    — read-only disk, RAM and stale-state report with remedies (T15067)
  *
  * The GC engine checks disk pressure on `~/.cleo/` and prunes transcripts
  * under `~/.claude/projects/` based on the five-tier threshold model.
@@ -21,9 +22,13 @@
  * @epic T726
  */
 
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pruneOrphanTempDirs, pruneOrphanWorktrees } from '@cleocode/core/gc/cleanup.js';
+import {
+  pruneOrphanTempDirs,
+  pruneOrphanWorktrees,
+  reclaimScratch,
+  validateGcTempOptions,
+} from '@cleocode/core/gc/cleanup.js';
 import { runGC } from '@cleocode/core/gc/runner.js';
 import { readGCState } from '@cleocode/core/gc/state.js';
 import { getCleoWorktreesRoot, resolveLegacyCleoDir } from '@cleocode/paths';
@@ -218,12 +223,18 @@ const worktreesCommand = defineCommand({
 const tempCommand = defineCommand({
   meta: {
     name: 'temp',
-    description: 'Prune orphaned CLEO-generated temp directories from os.tmpdir()',
+    description:
+      'Prune orphaned CLEO-generated temp directories from os.tmpdir(), and reclaim expired or dead-owner dirs in the CLEO scratch root',
   },
   args: {
     'max-age-hours': {
       type: 'string',
       description: 'Maximum age (hours) before a temp dir is eligible for pruning (default: 2)',
+    },
+    'temp-dir': {
+      type: 'string',
+      description:
+        'Temp directory to scan (default: os.tmpdir(); e.g. /private/tmp for test sandboxes)',
     },
     'dry-run': {
       type: 'boolean',
@@ -237,30 +248,45 @@ const tempCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const maxAgeHoursRaw = args['max-age-hours'] as string | undefined;
-    const maxAgeHours = maxAgeHoursRaw !== undefined ? Number(maxAgeHoursRaw) : 2;
-    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
+    const options = validateGcTempOptions({
+      maxAgeHours: args['max-age-hours'] as string | undefined,
+      tempDir: args['temp-dir'] as string | undefined,
+    });
+    if (!options.ok) {
+      cliError(options.error, 'E_VALIDATION', { name: 'E_VALIDATION' }, { operation: 'gc.temp' });
+      process.exitCode = 6;
+      return;
+    }
+    const { maxAgeMs, tempDir } = options;
     const dryRun = args['dry-run'];
 
     try {
       const result = pruneOrphanTempDirs({
         maxAgeMs,
-        tempDir: tmpdir(),
+        tempDir,
         dryRun,
       });
+      // T15068: expired and dead-owner scratch dirs, and dead-owner gate checkouts.
+      const scratch = await reclaimScratch({ dryRun });
+      const scratchCount = scratch.removed.length + scratch.disposedWorktrees.length;
 
       const dryLabel = dryRun ? ' (dry run)' : '';
       const humanMsg =
         `GC temp${dryLabel} — ` +
         `${dryRun ? 'Would remove' : 'Removed'}: ${result.removed} director${result.removed === 1 ? 'y' : 'ies'}, ` +
         `skipped: ${result.skipped}` +
-        (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '');
+        (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '') +
+        `; scratch: ${dryRun ? 'would reclaim' : 'reclaimed'} ${scratchCount}, kept ${scratch.kept + scratch.keptWorktrees.length}` +
+        (scratch.errors.length > 0 ? `, ${scratch.errors.length} error(s)` : '');
 
-      cliOutput(result, {
-        command: 'gc',
-        operation: 'gc.temp',
-        message: humanMsg,
-      });
+      cliOutput(
+        { ...result, scratch },
+        {
+          command: 'gc',
+          operation: 'gc.temp',
+          message: humanMsg,
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(
@@ -283,7 +309,20 @@ const tempCommand = defineCommand({
 export const gcCommand = defineCommand({
   meta: {
     name: 'gc',
-    description: 'Transcript garbage collection: manual trigger and status',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
+  },
+  args: {
+    report: {
+      type: 'boolean',
+      description:
+        'Read-only report: disk, RAM and stale state, each item with its owner and dry-run-first remedy',
+      default: false,
+    },
+    stale: {
+      type: 'string',
+      description: 'With --report: idle age before a session counts as stale (default: 24h)',
+    },
   },
   subCommands: {
     run: runCommand,
@@ -291,9 +330,32 @@ export const gcCommand = defineCommand({
     worktrees: worktreesCommand,
     temp: tempCommand,
   },
-  async run({ cmd, rawArgs }) {
+  async run({ cmd, rawArgs, args }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
     if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;
-    await showUsage(cmd);
+    if (args.report !== true) {
+      await showUsage(cmd);
+      return;
+    }
+    const { collectGcReport } = await import('@cleocode/core/gc/report.js');
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    let projectRoot: string | null = null;
+    try {
+      projectRoot = getProjectRoot();
+    } catch {
+      projectRoot = null;
+    }
+    const report = await collectGcReport({
+      projectRoot,
+      ...(typeof args.stale === 'string' ? { staleAge: args.stale } : {}),
+    });
+    cliOutput(report, {
+      command: 'gc',
+      operation: 'gc.report',
+      message:
+        `GC report (read-only) — disk ${formatBytes(report.disk.totalBytes)} in ${report.disk.items.length} items, ` +
+        `RAM ${formatBytes(report.ram.totalBytes)} in ${report.ram.items.length}, ` +
+        `stale ${report.stale.items.length}`,
+    });
   },
 });

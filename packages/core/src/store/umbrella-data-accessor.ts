@@ -36,6 +36,8 @@ import type {
   TaskInsertIdentity,
   TaskQueryFilters,
   TaskRowIdentity,
+  TaskStatus,
+  TaskText,
   TaskWriteGuard,
   TelemetryAccessor,
   TransactionAccessor,
@@ -265,6 +267,16 @@ export class UmbrellaDataAccessor implements DataAccessor {
 
   async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
     return (await (await this.tasks()).findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
+  async loadTaskStatus(taskId: string): Promise<TaskStatus | null> {
+    const tasks = await this.tasks();
+    if (tasks.loadTaskStatus) return tasks.loadTaskStatus(taskId);
+    return (await tasks.loadSingleTask(taskId))?.status ?? null;
+  }
+
+  async loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>> {
+    return (await this.tasks()).loadTaskText(taskIds);
   }
 
   async addRelation(

@@ -67,7 +67,9 @@ export async function coreTaskNext(
   totalCandidates: number;
 }> {
   const accessor = await getTaskAccessor(projectRoot);
-  const { tasks: allTasks } = await accessor.queryTasks({});
+  // T15079: ranking reads no free text, so summary rows (no description,
+  // notes, acceptance, files or verification to read and parse).
+  const { tasks: allTasks } = await accessor.queryTasks({ summary: true });
   const { ranked, totalCandidates } = await rankReadyTasks(accessor, allTasks, {
     currentPhase: await resolveRankingPhase(accessor, projectRoot),
     // T12689: a one-line hint (`brain: false`) opens no brain store.

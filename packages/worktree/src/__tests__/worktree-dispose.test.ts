@@ -464,6 +464,21 @@ describe("CLEO's pnpm provisioning is regenerable (T14552)", () => {
       (store: string) => writeFileSync(join(store, 'v10', 'files', '0a', 'draft.ts'), 'x\n'),
     ],
     [
+      // T15016: entry types come from the directory read and never follow a link.
+      'a symlink in place of a content file',
+      (store: string) =>
+        symlinkSync(join(repo, 'a.ts'), join(store, 'v10', 'files', '0a', 'e'.repeat(126))),
+    ],
+    [
+      'a symlink in place of a shard directory',
+      (store: string) =>
+        symlinkSync(join(store, 'v10', 'files', '0a'), join(store, 'v10', 'files', '0b')),
+    ],
+    [
+      'a directory in place of a projects/ symlink',
+      (store: string) => mkdirSync(join(store, 'v10', 'projects', 'beef')),
+    ],
+    [
       'a symlink under tmp/',
       (store: string) => {
         mkdirSync(join(store, 'v10', 'tmp'));

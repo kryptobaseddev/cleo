@@ -106,6 +106,27 @@ export function getCleoStateDir(): string {
 }
 
 /**
+ * Get the root of CLEO's scratch space: `<OS cache dir>/scratch`.
+ *
+ * Every temporary directory CLEO creates lives below this root, allocated and
+ * released through core's scratch API (`allocateScratch`/`releaseScratch`),
+ * which records an owner, purpose and expiry beside each directory so a
+ * crashed process's leftovers can be found and removed (T15068 · D11282).
+ *
+ * Linux:   `$XDG_CACHE_HOME/cleo/scratch` (default `~/.cache/cleo/scratch`)
+ * macOS:   `~/Library/Caches/cleo/scratch`
+ * Windows: `%LOCALAPPDATA%\cleo\Cache\scratch`
+ *
+ * @returns Absolute path of the scratch root. Not created.
+ *
+ * @public
+ * @task T15068
+ */
+export function getCleoScratchRoot(): string {
+  return join(cleoResolver.getPlatformPaths().cache, 'scratch');
+}
+
+/**
  * Path of the persisted stable device id — `<cleoHome>/device-id`.
  *
  * Core's `getStableDeviceId()` creates it; `@cleocode/worktree` reads it to

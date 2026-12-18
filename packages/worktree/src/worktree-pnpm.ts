@@ -318,25 +318,26 @@ const STORE_INDEX_NAME = /^[0-9a-f]{62}-[^/]+\.json$/;
  */
 function isPnpmStoreDir(worktreePath: string): boolean {
   const isDir = (p: string) => lstatSync(p).isDirectory();
+  // T15016: entry types come from the directory read itself (`withFileTypes`,
+  // never following a symlink), not one lstat per store file: a 2 GB store
+  // holds ~56k files, and an lstat each cost ~2 s per worktree listed.
+  const entries = (p: string) => readdirSync(p, { withFileTypes: true });
   // Regular files, not symlinks. A hardlink is allowed: pnpm hardlinks store
   // files into node_modules, and removing one name of a content-addressed
   // file loses nothing.
-  const isFile = (p: string) => lstatSync(p).isFile();
   const shards = (p: string, name: RegExp): boolean =>
-    readdirSync(p).every(
+    entries(p).every(
       (shard) =>
-        /^[0-9a-f]{2}$/.test(shard) &&
-        isDir(join(p, shard)) &&
-        readdirSync(join(p, shard)).every((n) => name.test(n) && isFile(join(p, shard, n))),
+        /^[0-9a-f]{2}$/.test(shard.name) &&
+        shard.isDirectory() &&
+        entries(join(p, shard.name)).every((f) => name.test(f.name) && f.isFile()),
     );
   const section = (p: string, n: string): boolean => {
     if (!isDir(p)) return false;
     if (n === 'files') return shards(p, STORE_FILE_NAME);
     if (n === 'index') return shards(p, STORE_INDEX_NAME);
     if (n === 'projects')
-      return readdirSync(p).every(
-        (e) => /^[0-9a-f]+$/.test(e) && lstatSync(join(p, e)).isSymbolicLink(),
-      );
+      return entries(p).every((e) => /^[0-9a-f]+$/.test(e.name) && e.isSymbolicLink());
     if (n === 'tmp') return readdirSync(p).length === 0;
     return false;
   };

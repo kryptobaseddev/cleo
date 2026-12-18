@@ -29,7 +29,7 @@ import {
 } from '../../task-tools/score-task-priority.js';
 import { analyzeTaskPriority } from '../analyze.js';
 import { coreTaskAnalyze } from '../task-analyze.js';
-import { coreTaskNext } from '../task-next.js';
+import { coreTaskNext, rankReadyTasks } from '../task-next.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.now();
@@ -271,5 +271,23 @@ describe('T12661 — timestamps are compared as UTC instants', () => {
       { nowMs: Date.UTC(2026, 8, 2) },
     ).map((r) => r.task.id);
     expect(ranked).toEqual(['TB', 'TA', 'TC']);
+  });
+});
+
+describe('cleo next ranks summary rows (T15079)', () => {
+  it('ranks the same from summary rows as from whole rows', async () => {
+    const root = await axiomFixture();
+    const acc = await getTaskAccessor(root);
+    const nowMs = Date.now();
+    const rank = async (summary: boolean): Promise<Array<[string, number]>> => {
+      const { tasks } = await acc.queryTasks(summary ? { summary: true } : {});
+      const { ranked } = await rankReadyTasks(acc, tasks, { currentPhase: null, nowMs });
+      return ranked.map((r) => [r.task.id, r.score]);
+    };
+    const whole = await rank(false);
+    expect(whole.length).toBeGreaterThan(0);
+    expect(await rank(true)).toEqual(whole);
+    const next = await coreTaskNext(root, { count: whole.length, brain: false });
+    expect(next.suggestions.map((s) => [s.id, s.score])).toEqual(whole);
   });
 });
