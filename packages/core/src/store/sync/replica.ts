@@ -43,8 +43,9 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { uuidv7 } from '../../cloud/crypto.js';
+import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
+import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
 import { healClock, loadClock, storeClock, withImmediateTransaction } from './clock-store.js';
 import { anySyncFlagOn } from './flags.js';
 import { encodeHlc } from './hlc.js';
@@ -545,7 +546,7 @@ function register(
  * Called by every canonical `live` chokepoint open (`openDualScopeDbAtPath`, T13336).
  */
 export function syncOpenPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
-  if (opts.mode === 'off') return { status: 'off' };
+  if (opts.mode === 'off' || storeOutsideTestIsolation(opts.dbPath)) return { status: 'off' };
   if (!anySyncFlagOn(db)) return { status: 'disabled' };
   return bindPass(db, opts);
 }
@@ -614,8 +615,25 @@ export function ensureGlobalReplica(
   };
 }
 
+/**
+ * Refuse to bind or rebind a store a test process must not touch (T15087):
+ * the one check every bind and rebind passes through ({@link bindPass},
+ * {@link rebindReplicaWith}). A test process's CLEO home holds its own device
+ * id, so binding the real project store from it rebinds that store.
+ *
+ * @throws {Error} When {@link storeOutsideTestIsolation} holds for `dbPath`.
+ */
+function assertBindable(dbPath: string): void {
+  if (!storeOutsideTestIsolation(dbPath)) return;
+  // @sync-invariant none:local-only a test process never binds or rebinds a store outside its sandbox
+  throw new Error(
+    `refusing to bind or rebind ${dbPath}: a test process may not touch the sync state of a store outside its sandbox (T15087)`,
+  );
+}
+
 /** The bind half of {@link syncOpenPass}: everything after the flag check. */
 function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
+  assertBindable(opts.dbPath);
   const now = opts.now?.() ?? new Date();
   const { deviceId, registry } = resolveContext(opts);
   ensureSyncSchema(db, { root: opts.schemaRoot, now });
@@ -767,6 +785,7 @@ export function rebindReplicaWith<T>(
   rebindOpts: RebindReplicaOptions,
   within: RebindWithin<T>,
 ): { replicaId: string; previousReplicaId: string; result: T } {
+  assertBindable(opts.dbPath);
   const now = opts.now?.() ?? new Date();
   const { deviceId, registry } = resolveContext(opts);
   const identity = fileIdentity(opts.dbPath, opts.stat);

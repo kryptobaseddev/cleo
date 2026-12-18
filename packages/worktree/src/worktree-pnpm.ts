@@ -16,6 +16,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   closeSync,
+  type Dirent,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -26,6 +27,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
 
@@ -315,45 +317,84 @@ const STORE_INDEX_NAME = /^[0-9a-f]{62}-[^/]+\.json$/;
  *
  * A symlink or file in place of the store, any other name, a nested directory
  * where a file belongs, or a read error fails.
+ *
+ * The walk is written once over its directory reads (T15084): it yields each
+ * directory and receives its entries, or `null` when the read failed.
+ * {@link isPnpmStoreDir} answers it with blocking reads, {@link readPnpmStoreProvisioning}
+ * with non-blocking ones so a listing can walk several stores side by side.
+ * Every type comes from a directory read (`withFileTypes`, never following a
+ * symlink), including the store's own, read from the worktree root (T15016:
+ * a 2 GB store holds ~56k files, and an lstat each cost ~2 s per worktree).
+ * Regular files, not symlinks; a hardlink is allowed: pnpm hardlinks store
+ * files into node_modules, and removing one name of a content-addressed file
+ * loses nothing.
  */
-function isPnpmStoreDir(worktreePath: string): boolean {
-  const isDir = (p: string) => lstatSync(p).isDirectory();
-  // T15016: entry types come from the directory read itself (`withFileTypes`,
-  // never following a symlink), not one lstat per store file: a 2 GB store
-  // holds ~56k files, and an lstat each cost ~2 s per worktree listed.
-  const entries = (p: string) => readdirSync(p, { withFileTypes: true });
-  // Regular files, not symlinks. A hardlink is allowed: pnpm hardlinks store
-  // files into node_modules, and removing one name of a content-addressed
-  // file loses nothing.
-  const shards = (p: string, name: RegExp): boolean =>
-    entries(p).every(
-      (shard) =>
-        /^[0-9a-f]{2}$/.test(shard.name) &&
-        shard.isDirectory() &&
-        entries(join(p, shard.name)).every((f) => name.test(f.name) && f.isFile()),
-    );
-  const section = (p: string, n: string): boolean => {
-    if (!isDir(p)) return false;
-    if (n === 'files') return shards(p, STORE_FILE_NAME);
-    if (n === 'index') return shards(p, STORE_INDEX_NAME);
-    if (n === 'projects')
-      return entries(p).every((e) => /^[0-9a-f]+$/.test(e.name) && e.isSymbolicLink());
-    if (n === 'tmp') return readdirSync(p).length === 0;
-    return false;
-  };
+function* pnpmStoreWalk(worktreePath: string): Generator<string, boolean, Dirent[] | null> {
+  const store = (yield worktreePath)?.find((e) => e.name === '.pnpm-store');
+  // The store itself is a real directory, never a symlink or a file.
+  if (store === undefined || !store.isDirectory()) return false;
   const root = join(worktreePath, '.pnpm-store');
-  try {
-    // The store itself is a real directory, never a symlink or a file.
-    if (!isDir(root)) return false;
-    return readdirSync(root).every(
-      (v) =>
-        /^v\d+$/.test(v) &&
-        isDir(join(root, v)) &&
-        readdirSync(join(root, v)).every((n) => section(join(root, v, n), n)),
-    );
-  } catch {
-    return false;
+  const versions = yield root;
+  if (versions === null) return false;
+  for (const v of versions) {
+    if (!/^v\d+$/.test(v.name) || !v.isDirectory()) return false;
+    const sections = yield join(root, v.name);
+    if (sections === null) return false;
+    for (const s of sections) {
+      if (!s.isDirectory()) return false;
+      const dir = join(root, v.name, s.name);
+      const inner = yield dir;
+      if (inner === null) return false;
+      if (s.name === 'files' || s.name === 'index') {
+        const name = s.name === 'files' ? STORE_FILE_NAME : STORE_INDEX_NAME;
+        for (const shard of inner) {
+          if (!/^[0-9a-f]{2}$/.test(shard.name) || !shard.isDirectory()) return false;
+          const files = yield join(dir, shard.name);
+          if (files === null || !files.every((f) => name.test(f.name) && f.isFile())) return false;
+        }
+      } else if (s.name === 'projects') {
+        if (!inner.every((e) => /^[0-9a-f]+$/.test(e.name) && e.isSymbolicLink())) return false;
+      } else if (s.name !== 'tmp' || inner.length !== 0) {
+        return false;
+      }
+    }
   }
+  return true;
+}
+
+/** {@link pnpmStoreWalk} with blocking directory reads. */
+function isPnpmStoreDir(worktreePath: string): boolean {
+  const walk = pnpmStoreWalk(worktreePath);
+  let step = walk.next();
+  while (!step.done) {
+    let read: Dirent[] | null;
+    try {
+      read = readdirSync(step.value, { withFileTypes: true });
+    } catch {
+      read = null;
+    }
+    step = walk.next(read);
+  }
+  return step.value;
+}
+
+/**
+ * Whether `<worktree>/.pnpm-store` is a real pnpm store directory and nothing
+ * else: {@link pnpmProvisioningProbe}'s store answer, walked with non-blocking
+ * directory reads so a listing can walk several worktrees' stores
+ * concurrently (T15084). Pass it back as the probe's `store` argument.
+ *
+ * @param worktreePath - The worktree root.
+ * @returns The same answer the probe computes for itself.
+ * @task T15084
+ */
+export async function readPnpmStoreProvisioning(worktreePath: string): Promise<boolean> {
+  const walk = pnpmStoreWalk(worktreePath);
+  let step = walk.next();
+  while (!step.done) {
+    step = walk.next(await readdir(step.value, { withFileTypes: true }).catch(() => null));
+  }
+  return step.value;
 }
 
 /**
@@ -366,11 +407,15 @@ function isPnpmStoreDir(worktreePath: string): boolean {
  * strict.
  *
  * @param worktreePath - The worktree root.
+ * @param storeRead - The store answer a listing read ahead ({@link readPnpmStoreProvisioning}, T15084); walked now when omitted.
  * @returns A predicate over paths relative to the worktree root, `/`-separated.
  * @task T14552
  */
-export function pnpmProvisioningProbe(worktreePath: string): (rel: string) => boolean {
-  let store: boolean | undefined;
+export function pnpmProvisioningProbe(
+  worktreePath: string,
+  storeRead?: boolean,
+): (rel: string) => boolean {
+  let store: boolean | undefined = storeRead;
   let npmrc: boolean | undefined;
   return (rel) => {
     if (rel === '.pnpm-store' || rel.startsWith('.pnpm-store/')) {

@@ -1593,6 +1593,17 @@ const COLD_OPEN_LEASE_BOOTSTRAP_DDL: readonly string[] = [
  * so a re-open over an already-migrated DB is a no-op.
  */
 function ensureColdOpenLeaseTables(nativeDb: DatabaseSync): void {
+  // Every object present: run no DDL at all, so a read-only open stays DDL-free (T15073).
+  const present = nativeDb
+    .prepare('SELECT count(*) AS n FROM main.sqlite_master WHERE name IN (?, ?, ?, ?, ?)')
+    .get(
+      '__drizzle_migrations',
+      WRITER_LEASES_TABLE,
+      WRITER_LEASES_ACTIVE_INDEX,
+      WRITER_QUEUE_TABLE,
+      'ix_writer_queue_order',
+    ) as { n: number };
+  if (present.n === COLD_OPEN_LEASE_BOOTSTRAP_DDL.length) return;
   for (const stmt of COLD_OPEN_LEASE_BOOTSTRAP_DDL) {
     nativeDb.exec(stmt);
   }

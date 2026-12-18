@@ -63,6 +63,7 @@ import {
   resolveDualScopeDbPath,
   withStoreSchemaOwnership,
 } from '../dual-scope-db.js';
+import { withSchemaSnapshot } from '../sqlite-native.js';
 import { explainSchemaWriteDenial } from '../worktree-build-guard.js';
 
 /**
@@ -266,8 +267,10 @@ async function bindAgainst<TDb>(
     const run = async (): Promise<BindingRow> => {
       const membership: DomainEstablishmentScope = { parent, key, active: true };
       try {
+        // T15076: establish answers its schema questions from one snapshot,
+        // taken inside the lease when the lease is held.
         const db = await domainEstablishment.run(membership, () =>
-          establish(native, store as never),
+          withSchemaSnapshot(native, () => establish(native, store as never)),
         );
         return { store, native, db };
       } catch (error) {
@@ -281,9 +284,12 @@ async function bindAgainst<TDb>(
     // the domain reads as already at head gets none, so establish runs without
     // claiming the lease (its claim is a BEGIN IMMEDIATE that waited behind any
     // other writer, read commands included). Anything else takes the lease.
-    const row = schemaAtHead(native, atHead)
-      ? await run()
-      : await withStoreSchemaOwnership(store, native, run);
+    // T15076: the at-head test and an unleased establish share one schema
+    // snapshot; a leased establish takes its own inside the lease (in run).
+    const row =
+      (await withSchemaSnapshot(native, async () =>
+        schemaAtHead(native, atHead) ? run() : undefined,
+      )) ?? (await withStoreSchemaOwnership(store, native, run));
     // Ownership and file-generation checks complete before publishing the binding.
     // A deliberate callback close releases its independent lease handle first;
     // bindLive can then reacquire without waiting on its own stranded claim.

@@ -1,12 +1,17 @@
 import type { AcceptanceGateResult } from '@cleocode/contracts';
 import { engineError } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
+import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { previewTaskGates } from '@cleocode/core/tasks/gate-preview';
-import { validateGateVerify } from '@cleocode/core/validation/engine-ops';
+import { type GateVerifyResult, validateGateVerify } from '@cleocode/core/validation/engine-ops';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { reportRawError } from '../../adapters/cli.js';
 
 vi.mock('@cleocode/core/tasks/gate-preview', () => ({ previewTaskGates: vi.fn() }));
+vi.mock('@cleocode/core/memory/quality-feedback', () => ({
+  trackTaskMemoryOutcome: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock('../../lib/engine.js', () => ({
   validateSchemaOp: vi.fn(),
@@ -47,6 +52,43 @@ vi.mock('../../../../../core/src/paths.js', async () => {
 
 import { CheckHandler } from '../check.js';
 
+/** A typed engine response, including the action it actually performed. */
+function gateResult(
+  action: NonNullable<GateVerifyResult['action']>,
+  value = true,
+): GateVerifyResult {
+  const writes = action === 'set_gate' || action === 'set_all';
+  const gates: GateVerifyResult['verification']['gates'] = {
+    implemented: writes && value,
+    testsPassed: action === 'set_all' && value,
+    qaPassed: action === 'set_all' && value,
+  };
+  const passed = Object.values(gates).every(Boolean);
+  const requiredGates: GateVerifyResult['requiredGates'] = [
+    'implemented',
+    'testsPassed',
+    'qaPassed',
+  ];
+  return {
+    taskId: 'T100',
+    action,
+    verification: {
+      passed,
+      round: 1,
+      gates,
+      lastAgent: null,
+      lastUpdated: null,
+      failureLog: [],
+      initializedAt: new Date().toISOString(),
+    },
+    verificationStatus: passed ? 'passed' : 'pending',
+    passed,
+    round: 1,
+    requiredGates,
+    missingGates: requiredGates.filter((gate) => !gates[gate]),
+  };
+}
+
 describe('CheckHandler operations', () => {
   let handler: CheckHandler;
 
@@ -62,6 +104,37 @@ describe('CheckHandler operations', () => {
     // chain.validate / chain.gate removed in T11807 (Tessera/WarpChain collapse, T11764).
     expect(ops.query).not.toContain('chain.validate');
     expect(ops.query).not.toContain('chain.gate');
+  });
+
+  it.each(['set_gate', 'set_all'] as const)('correlates a successful %s write', async (action) => {
+    vi.mocked(validateGateVerify).mockResolvedValue({ success: true, data: gateResult(action) });
+    const response = await handler.mutate('gate.set', {
+      taskId: 'T100',
+      ...(action === 'set_gate' ? { gate: 'implemented' } : { all: true }),
+      value: true,
+    });
+    await awaitBackgroundOps();
+    expect(response.success).toBe(true);
+    expect(trackTaskMemoryOutcome).toHaveBeenCalledWith(expect.any(String), 'T100', 'verified');
+  });
+
+  it.each([
+    { params: { reset: true }, action: 'reset', value: true },
+    { params: { gate: 'implemented', value: false }, action: 'set_gate', value: false },
+    { params: {}, action: 'view', value: true },
+    { params: { runTyped: true }, action: 'view', value: true },
+  ] as const)('does not treat a reset, false gate or view as verification: %j', async ({
+    params,
+    action,
+    value,
+  }) => {
+    vi.mocked(validateGateVerify).mockResolvedValue({
+      success: true,
+      data: gateResult(action, value),
+    });
+    await handler.mutate('gate.set', { taskId: 'T100', ...params });
+    await awaitBackgroundOps();
+    expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
   });
 
   it('returns E_INTERNAL for chain.gate (removed from check)', async () => {
@@ -172,6 +245,8 @@ describe('CheckHandler operations', () => {
     });
 
     expect(response.success).toBe(false);
+    await awaitBackgroundOps();
+    expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
     expect(response.error).toMatchObject({
       code: 'E_GATE_ADMISSION_REFUSED',
       fix: 'cleo verify T14536 --run',

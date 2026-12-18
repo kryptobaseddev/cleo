@@ -66,7 +66,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
   RowIdentityRef,
   RowIdentityShareSignal,
@@ -88,6 +88,7 @@ import {
   UID_COLUMN,
   uidMissingWhere,
 } from './row-identity-registry.js';
+import { type SchemaObjectType, schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { readSyncFlags } from './sync/flags.js';
 import {
   hasTriggerSuspendTable,
@@ -779,18 +780,14 @@ export function registerRowUidFunction(db: DatabaseSync, scope: TableScope): voi
   db.function(ROW_RANDOM_UID_SQL_FUNCTION, { deterministic: false }, () => mintRowUid());
 }
 
-/** Whether a table exists in `main`. */
+/** Whether a table exists in `main` (from the open pass's schema snapshot, T15076). */
 function hasTable(db: DatabaseSync, table: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', table);
 }
 
 /** Column names of a `main` table. */
 function columnsOf(db: DatabaseSync, table: string): Set<string> {
-  const rows = db.prepare('SELECT name FROM pragma_table_info(?)').all(table) as { name: string }[];
-  return new Set(rows.map((r) => r.name));
+  return new Set(tableColumns(db, table).map((c) => c.name));
 }
 
 /** Declared tables present in this store, minted before natural, owners before children. */
@@ -825,11 +822,7 @@ function fillOrder(db: DatabaseSync, scope: TableScope): RowIdentitySpec[] {
 
 /** Whether the uid column is the table's primary key (no separate index needed). */
 function uidIsPrimaryKey(db: DatabaseSync, table: string): boolean {
-  const rows = db.prepare('SELECT name, pk FROM pragma_table_info(?)').all(table) as {
-    name: string;
-    pk: number;
-  }[];
-  return rows.some((r) => r.name === UID_COLUMN && r.pk > 0);
+  return tableColumns(db, table).some((r) => r.name === UID_COLUMN && r.pk > 0);
 }
 
 /**
@@ -864,11 +857,7 @@ export function ensureRowIdentitySchema(db: DatabaseSync, scope: TableScope): st
     }
     for (const stmt of indexes) {
       const name = /INDEX IF NOT EXISTS main\."([^"]+)"/.exec(stmt)?.[1];
-      const exists =
-        db
-          .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ?")
-          .get(name ?? '') !== undefined;
-      if (exists) continue;
+      if (schemaObjectExists(db, 'index', name ?? '')) continue;
       db.exec(stmt);
       healed.push(stmt);
     }
@@ -1253,6 +1242,157 @@ export function installRowUidTriggers(db: DatabaseSync, scope: TableScope): void
   }
 }
 
+/** A statement opening a write transaction. */
+const WRITE_BEGIN = /^\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b/i;
+/** Statement text that can add or change rows. */
+const WRITE_SQL = /\b(?:INSERT|REPLACE|UPDATE|DELETE)\b/i;
+/** The table each INSERT or REPLACE in a statement writes. */
+const ADD_TARGET = /\b(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+(?:\w+\.)?["`[]?(\w+)/gi;
+/** The table each UPDATE or DELETE in a statement writes. */
+const CHANGE_TARGET = /\b(?:UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:\w+\.)?["`[]?(\w+)/gi;
+/** Foreign-key actions that make a parent write touch its child rows. */
+const FK_ACTION = /CASCADE|SET NULL|SET DEFAULT/i;
+
+const targets = (sql: string, rx: RegExp): string[] =>
+  [...sql.matchAll(rx)].map((m) => (m[1] as string).toLowerCase());
+
+/**
+ * The tables whose UPDATE or DELETE can add a row to an identity table: a
+ * table whose persistent trigger inserts into an identity table or into
+ * another such table, or updates or deletes rows of another such table, and
+ * the foreign-key parent whose action reaches one.
+ *
+ * @param scope - The store's scope.
+ * @param prepare - Prepares a statement on the store's connection.
+ * @returns Lower-cased names of the feeding tables.
+ * @internal Exported for the schema-wide coverage test.
+ * @task T15073
+ */
+export function uidInsertFeeders(
+  scope: TableScope,
+  prepare: (sql: string) => StatementSync,
+): Set<string> {
+  const identity = new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
+  const triggers = (
+    prepare(
+      "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+    ).all() as Array<{ t: string; sql: string }>
+  ).map((r) => ({
+    table: r.t.toLowerCase(),
+    adds: targets(r.sql, ADD_TARGET),
+    changes: targets(r.sql, CHANGE_TARGET),
+  }));
+  const fks = (
+    prepare(
+      'SELECT m.name AS child, f."table" AS parent, f.on_delete AS d, f.on_update AS u FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = \'table\'',
+    ).all() as Array<{ child: string; parent: string; d: string; u: string }>
+  ).filter((f) => FK_ACTION.test(f.d) || FK_ACTION.test(f.u));
+  const feeders = new Set<string>();
+  const reaches = (t: string) => identity.has(t) || feeders.has(t);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const t of triggers) {
+      if (
+        !feeders.has(t.table) &&
+        (t.adds.some(reaches) || t.changes.some((c) => feeders.has(c)))
+      ) {
+        feeders.add(t.table);
+        grew = true;
+      }
+    }
+    for (const f of fks) {
+      const parent = f.parent.toLowerCase();
+      if (!feeders.has(parent) && feeders.has(f.child.toLowerCase())) {
+        feeders.add(parent);
+        grew = true;
+      }
+    }
+  }
+  return feeders;
+}
+
+/**
+ * Arm this connection's uid triggers ({@link installRowUidTriggers}) without
+ * creating them (T15073): they are created just before the connection first
+ * prepares or runs a statement that can add a row to an identity table (an
+ * INSERT into one, or an UPDATE or DELETE on a table whose triggers or
+ * foreign-key actions insert into one), so a read-only command runs no DDL.
+ * A statement naming a `trg_row_uid_` trigger creates them first too, so a
+ * caller that inspects or drops them sees what an eager install left, and so
+ * does `BEGIN IMMEDIATE`/`EXCLUSIVE`, so a write transaction's ROLLBACK
+ * cannot take them away. TEMP DDL rolls back with its transaction, so
+ * triggers created inside one are trusted only after a statement outside a
+ * transaction finds them; until then each identity write checks they exist
+ * and re-creates them when a rollback removed them.
+ * Requires {@link registerRowUidFunction}. Idempotent per connection.
+ *
+ * @param db - Connection on a `cleo.db`.
+ * @param scope - The store's scope.
+ * @task T15073
+ */
+export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
+  if (ROW_IDENTITY[scope].length === 0 || armedUidTriggers.has(db)) return;
+  armedUidTriggers.add(db);
+  // Looked up per call, so a spy or shim on the prototype still sees every statement.
+  const proto: DatabaseSync = Object.getPrototypeOf(db);
+  const rawPrepare = (sql: string) => proto.prepare.call(db, sql);
+  // True once the triggers were created outside a transaction: only then do
+  // they outlive every ROLLBACK (TEMP DDL rolls back with its transaction).
+  let settled = false;
+  let installing = false;
+  let identity: Set<string> | null = null;
+  let feeders: Set<string> | null = null;
+  const needsTriggers = (sql: string): boolean => {
+    // A write transaction is about to open: create them before it does, so no
+    // ROLLBACK can take them away (T15073).
+    if (WRITE_BEGIN.test(sql)) return true;
+    if (sql.includes('trg_row_uid_')) return true;
+    if (!WRITE_SQL.test(sql)) return false;
+    identity ??= new Set(ROW_IDENTITY[scope].map((s) => s.table.toLowerCase()));
+    feeders ??= uidInsertFeeders(scope, rawPrepare);
+    const known = identity;
+    const feeding = feeders;
+    return (
+      targets(sql, ADD_TARGET).some((t) => known.has(t) || feeding.has(t)) ||
+      targets(sql, CHANGE_TARGET).some((t) => feeding.has(t))
+    );
+  };
+  const present = (): boolean =>
+    rawPrepare(
+      "SELECT 1 FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE 'trg\\_row\\_uid\\_%' ESCAPE '\\' LIMIT 1",
+    ).get() !== undefined;
+  const create = (sql: string): void => {
+    if (settled || installing || !needsTriggers(sql)) return;
+    const inTransaction = db.isTransaction;
+    installing = true;
+    try {
+      // Inside a transaction the triggers may be rolled back later, so their
+      // presence is checked on every such statement until one runs outside.
+      if (!present()) installRowUidTriggers(db, scope);
+      if (!inTransaction) settled = true;
+    } catch (error) {
+      settled = true;
+      getLogger('row-identity').error(
+        { scope, err: error },
+        'row uid triggers not created; rows keep a NULL uid until a later open',
+      );
+    } finally {
+      installing = false;
+    }
+  };
+  db.prepare = (sql: string) => {
+    create(sql);
+    return proto.prepare.call(db, sql);
+  };
+  db.exec = (sql: string) => {
+    create(sql);
+    proto.exec.call(db, sql);
+  };
+}
+
+/** Connections whose uid triggers {@link armRowUidTriggers} armed (T15073). */
+const armedUidTriggers = new WeakSet<DatabaseSync>();
+
 /**
  * Bring a freshly opened `cleo.db` connection's row identity up to date:
  * schema, graveyard re-link, fill, per-connection triggers. Never throws: a
@@ -1374,11 +1514,8 @@ const IDENTITY_TABLE_DDL: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** Whether a schema object of `type` named `name` exists in `main`. */
-function hasObject(db: DatabaseSync, type: string, name: string): boolean {
-  return (
-    db.prepare('SELECT 1 FROM main.sqlite_master WHERE type = ? AND name = ?').get(type, name) !==
-    undefined
-  );
+function hasObject(db: DatabaseSync, type: SchemaObjectType, name: string): boolean {
+  return schemaObjectExists(db, type, name);
 }
 
 /**
@@ -2422,12 +2559,13 @@ export function prepareRowIdentity(
   const log = getLogger('row-identity');
   try {
     // T12341 C1: a store whose identity is already complete (and whose schema
-    // is whole) gets only this connection's uid triggers. No table is scanned,
-    // nothing is written, and the writers are never needed.
+    // is whole) gets only this connection's uid triggers, armed to be created
+    // on its first identity write (T15073). No table is scanned, nothing is
+    // written, and the writers are never needed.
     registerRowUidFunction(db, scope);
     const pending = options.pending ?? rowIdentityFillPending(db, scope);
     if (pending.length === 0) {
-      if (options.triggers !== false) installRowUidTriggers(db, scope);
+      if (options.triggers !== false) armRowUidTriggers(db, scope);
       return steadyReport();
     }
     const healed = [

@@ -733,10 +733,77 @@ function buildDraft(
         u: uid,
         ...(bfp ? { bfp } : {}),
         ...natural,
-        b: withoutSecrets(def, imageValues(ctx, def, img, true)),
+        // An orphan's row is gone: its before-image is the last one this
+        // replica journaled (T15089). Its writer journals no orphan without one.
+        b: withoutSecrets(
+          def,
+          orphan && c.uid !== null
+            ? orphanImage(ctx, c.tbl, c.uid)
+            : imageValues(ctx, def, img, true),
+        ),
       };
     }
   }
+}
+
+/** An orphan D's before-image ({@link journaledRowImage}); refused when the journal has none. */
+function orphanImage(ctx: TableContext, table: string, uid: string): Record<string, WireValue> {
+  const img = journaledRowImage(ctx.db, table, uid);
+  if (img === null) {
+    // @sync-invariant none:input-shape an orphan delete with no journaled image is quarantined; its writers forget such rows instead
+    throw new SealInputError(`${table}/${uid}: orphan delete with no journaled before-image`);
+  }
+  return img;
+}
+
+/**
+ * The last image of a row this replica's journal holds (T15089): its newest
+ * insert with every later update over it, or the before-image of the delete
+ * that removed it. A repair or rebind D of a row gone without a capture (an
+ * orphan) carries it, so no op ever travels with an empty before-image.
+ *
+ * @param db - The store.
+ * @param table - The row's table.
+ * @param uid - The row's uid.
+ * @returns The wire image, or null when no sealed op of the row has one.
+ */
+export function journaledRowImage(
+  db: DatabaseSync,
+  table: string,
+  uid: string,
+): Record<string, WireValue> | null {
+  if (!hasTable(db, '_sync_op')) return null;
+  let img: Record<string, WireValue> | null = null;
+  for (const r of db
+    .prepare(
+      `SELECT o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE o.tbl = ? AND o.uid = ? ORDER BY t.local_seq, o.idx`,
+    )
+    .all(table, uid) as Array<{ body: string }>) {
+    const op = JSON.parse(r.body) as {
+      o: string;
+      a?: Record<string, WireValue | { $inc: number }>;
+      b?: Record<string, WireValue>;
+    };
+    if (op.o === 'D') {
+      if (op.b && Object.keys(op.b).length > 0) img = { ...op.b };
+      continue;
+    }
+    // A K moves nothing; a U before any insert or delete is only part of a row.
+    if ((op.o !== 'I' && op.o !== 'U') || (op.o === 'U' && img === null)) continue;
+    const next: Record<string, WireValue> = op.o === 'I' || img === null ? {} : { ...img };
+    for (const [col, v] of Object.entries(op.a ?? {})) {
+      const cur = next[col];
+      next[col] = isIncrement(v) ? (typeof cur === 'number' ? cur : 0) + v.$inc : v;
+    }
+    img = next;
+  }
+  return img !== null && Object.keys(img).length > 0 ? img : null;
+}
+
+/** A counter delta (`{ $inc }`, §2.6) rather than a value. */
+function isIncrement(v: WireValue | { $inc: number }): v is { $inc: number } {
+  return typeof v === 'object' && v !== null && '$inc' in v;
 }
 
 /** A before-image without secret columns (§2.7: before-images never hold secret values). */
@@ -1604,7 +1671,10 @@ function sealInTransaction(
       }
     }
     drafts = drafts.filter((d) => !dead.has(d.seq));
-    const netted = netTransaction(drafts, metaFacts, { keyColumns: (t) => ctx.keyColumns(t) });
+    const netted = netTransaction(drafts, metaFacts, {
+      keyColumns: (t) => ctx.keyColumns(t),
+      columns: (t) => ctx.def(t).columns,
+    });
     const wait = netted.ops.map((op) => unsealable(ctx, op)).find((r) => r !== null) ?? null;
     if (wait !== null) {
       // §2.9: stop here. Nothing after a waiting group seals before it.

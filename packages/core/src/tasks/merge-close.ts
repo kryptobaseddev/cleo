@@ -47,6 +47,7 @@ import type {
   MergeCloseRefreshResult,
   MergeDirective,
   MergedCleanupResult,
+  MergeLifecycleReceipt,
   MergePrOutcome,
   MergeReceipt,
   MergeSweepHooks,
@@ -70,6 +71,9 @@ export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
 
 /** The audit action of the one rerun of a merge commit's cancelled CI run (never repeated). */
 export const MERGE_CLOSE_RERUN_ACTION = 'merge_close_rerun';
+
+/** The audit action of a merged task's retirement receipt (T15063): worker, sessions, worktree. */
+export const MERGE_LIFECYCLE_AUDIT_ACTION = 'merge_lifecycle';
 
 /** The audit action of a refusal already reported on the PR (posted once). */
 export const MERGE_CLOSE_REFUSED_ACTION = 'merge_close_refused';
@@ -223,24 +227,32 @@ export interface MergeCloseDeps {
    * `task/*` branches, nested repository copies. Runs only when
    * {@link MergeCloseDeps.canCleanup} says so.
    */
-  cleanupMerged?(storeRoot: string, taskIds: string[]): Promise<MergedCleanupResult>;
+  cleanupMerged?(
+    storeRoot: string,
+    taskIds: string[],
+    dryRun?: boolean,
+  ): Promise<MergedCleanupResult>;
   /**
    * Stop the worker processes of the tasks a merged PR closed (T14805), with the
    * same per-task `endTaskWorker` that `cleo complete` runs: the task's own recorded
    * process group only, never another task's or lane's. Runs on every applied sweep,
-   * before any cleanup or session end. Returns the groups (or pids) signalled.
+   * before any cleanup or session end; throws when a stop fails. Returns the groups (or pids) signalled;
+   * under `dryRun` (T15063), those every ownership check proves and would signal.
    */
-  endTaskWorkers?(storeRoot: string, taskIds: string[]): Promise<number[]>;
+  endTaskWorkers?(storeRoot: string, taskIds: string[], dryRun?: boolean): Promise<number[]>;
   /**
    * Whether this sweep may delete (T14142). Off by default: a sweep that
    * deletes on its own proves itself on a few releases first.
    */
   canCleanup?(): boolean;
   /**
-   * End the worker sessions bound to tasks a merged PR closed (T14803); returns
-   * the ended session ids. Idempotent: an ended session is skipped.
+   * End the spawned worker sessions of tasks a merged PR closed (T14803): only a
+   * session the spawn created whose `taskWork` names the task, never a lead's, a
+   * human's or the caller's own (T15063); throws when one could not end. Returns
+   * the ended session ids (under `dryRun`, T15063: those that would end). Idempotent:
+   * an ended session is skipped.
    */
-  endTaskSessions?(storeRoot: string, taskIds: string[]): Promise<string[]>;
+  endTaskSessions?(storeRoot: string, taskIds: string[], dryRun?: boolean): Promise<string[]>;
   /**
    * Reconcile the newest published release's provenance (T14102).
    */
@@ -1514,41 +1526,130 @@ async function applyMergedPrs(
         .catch(() => []);
       hooks.docsRot = [...(hooks.docsRot ?? []), ...flagged];
     }
-    // T14142: clean up after the tasks this PR completed, only when opted in. A
-    // `Refs:` (bound) task is still in progress: its worktree and branch stay.
-    const closed = entry.outcomes.filter((o) => o.action === 'closed');
-    // T14805: the merged task's worker stops first, before its worktree or session goes
-    // (a session end releases the lease that records the worker's process group).
-    if (!dryRun && deps.endTaskWorkers && closed.length > 0) {
-      const signalled = await deps
-        .endTaskWorkers(
-          storeRoot,
-          closed.map((o) => o.taskId),
-        )
-        .catch(() => [] as number[]);
-      if (signalled.length > 0) hooks.workersEnded = [...(hooks.workersEnded ?? []), ...signalled];
-    }
-    // T14803: the merged task's worker session ends with its PR.
-    if (!dryRun && deps.endTaskSessions && closed.length > 0) {
-      await deps
-        .endTaskSessions(
-          storeRoot,
-          closed.map((o) => o.taskId),
-        )
-        .catch(() => []);
-    }
-    if (!dryRun && deps.cleanupMerged && deps.canCleanup?.() === true && closed.length > 0) {
-      const cleaned = await deps
-        .cleanupMerged(
-          storeRoot,
-          closed.map((o) => o.taskId),
-        )
-        .catch(() => null);
-      if (cleaned !== null) hooks.cleanup = [...(hooks.cleanup ?? []), cleaned];
+    // T14142/T14803/T14805/T15063: retire what each task this PR finished left
+    // behind, once per (PR, task), with a stored receipt. A `Refs:` (bound) task is
+    // still in progress: its worker, sessions, worktree and branch stay.
+    for (const receipt of await retireMergedTasks(storeRoot, pr, entry.outcomes, deps, dryRun)) {
+      hooks.lifecycle = [...(hooks.lifecycle ?? []), receipt.lifecycle];
+      if (!dryRun && receipt.lifecycle.workersSignalled.length > 0)
+        hooks.workersEnded = [...(hooks.workersEnded ?? []), ...receipt.lifecycle.workersSignalled];
+      if (!dryRun && receipt.cleanup !== null)
+        hooks.cleanup = [...(hooks.cleanup ?? []), receipt.cleanup];
     }
     result.prs.push(entry);
   }
   return hooks;
+}
+
+/**
+ * Retire what a merged PR's finished tasks left behind (T15063, AC1-AC3): for
+ * each task it closed, or found already done or cancelled with no receipt yet
+ * for this PR, stop the task's own worker (every ownership check of
+ * `endTaskWorker`), end its worker sessions, then dispose its worktree through
+ * `cleanupMergedWork` (the `disposeWorktree` engine, archive first, gate 41).
+ * Order matters: a session end releases the lease that records the worker's
+ * process group, and a live worker keeps its worktree in use.
+ *
+ * Each step runs per task and fails alone. Unless `dryRun`, a task whose every
+ * step completed gets one `merge_lifecycle` audit row, so a rerun of the PR never
+ * repeats it; a failed step or a kept worktree stores none, and is retried the
+ * next time a sweep reads the PR (`cleo done --from-merge <pr>` reads it on demand). A dry run
+ * plans the same steps, signalling, ending and removing nothing. An unmerged PR
+ * (a pre-merge dry run) retires nothing.
+ */
+async function retireMergedTasks(
+  storeRoot: string,
+  pr: MergedPrRecord,
+  outcomes: readonly MergeTaskOutcome[],
+  deps: MergeCloseDeps,
+  dryRun: boolean,
+): Promise<Array<{ lifecycle: MergeLifecycleReceipt; cleanup: MergedCleanupResult | null }>> {
+  if (pr.mergedAt === '') return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const taskIds: string[] = [];
+  for (const o of outcomes) {
+    if (taskIds.includes(o.taskId)) continue;
+    if (o.action === 'closed') {
+      taskIds.push(o.taskId);
+      continue;
+    }
+    if (o.action !== 'already') continue;
+    // Finished another way (a `Refs:` task completed by hand, a rerun): retire it once.
+    const task = await accessor.loadSingleTask(o.taskId).catch(() => null);
+    if (task?.status !== 'done' && task?.status !== 'cancelled') continue;
+    const rows: TaskAuditLogRow[] = await accessor
+      .queryAuditLog({ taskIds: [o.taskId], actions: [MERGE_LIFECYCLE_AUDIT_ACTION] })
+      .catch(() => []);
+    const retired = rows.some(
+      (row) =>
+        (JSON.parse(row.detailsJson ?? '{}') as { prNumber?: number }).prNumber === pr.number,
+    );
+    if (!retired) taskIds.push(o.taskId);
+  }
+  const cleanupOn = deps.cleanupMerged !== undefined && deps.canCleanup?.() === true;
+  const receipts: Array<{ lifecycle: MergeLifecycleReceipt; cleanup: MergedCleanupResult | null }> =
+    [];
+  for (const taskId of taskIds) {
+    // T15063: a step that fails or keeps the worktree leaves the task unreceipted, so the
+    // next sweep that reads this PR (or `cleo done --from-merge`) retries it.
+    const pending: string[] = [];
+    const failed = (step: string) => (err: Error) => {
+      pending.push(`${step}: ${err.message}`);
+    };
+    let workersSignalled: number[] = [];
+    if (deps.endTaskWorkers)
+      await deps
+        .endTaskWorkers(storeRoot, [taskId], dryRun)
+        .then((signalled) => {
+          workersSignalled = signalled;
+        })
+        .catch(failed('worker stop'));
+    let sessionsEnded: string[] = [];
+    if (deps.endTaskSessions)
+      await deps
+        .endTaskSessions(storeRoot, [taskId], dryRun)
+        .then((ended) => {
+          sessionsEnded = ended;
+        })
+        .catch(failed('session end'));
+    let cleanup: MergedCleanupResult | null = null;
+    let cleanupSkipped: string | undefined;
+    if (cleanupOn && deps.cleanupMerged) {
+      cleanup = await deps.cleanupMerged(storeRoot, [taskId], dryRun).catch((err: Error) => {
+        cleanupSkipped = `cleanup failed: ${err.message}`;
+        pending.push(cleanupSkipped);
+        return null;
+      });
+      if (cleanup?.skippedReason) {
+        cleanupSkipped = cleanup.skippedReason;
+        pending.push(`cleanup: ${cleanup.skippedReason}`);
+      }
+    } else {
+      cleanupSkipped = 'merge-sweep cleanup is off (CLEO_MERGE_SWEEP_CLEANUP=0, or CI)';
+    }
+    const item = cleanup?.worktrees.find((w) => w.taskId === taskId);
+    if (item && !item.removed) pending.push(`worktree kept: ${item.reason}`);
+    const lifecycle: MergeLifecycleReceipt = {
+      prNumber: pr.number,
+      taskId,
+      dryRun,
+      workersSignalled,
+      sessionsEnded,
+      ...(item
+        ? { worktree: { path: item.target, removed: item.removed, reason: item.reason } }
+        : {}),
+      ...(cleanupSkipped !== undefined ? { cleanupSkipped } : {}),
+      ...(pending.length > 0 ? { pending } : {}),
+    };
+    if (!dryRun && pending.length === 0)
+      await appendMergeAudit(storeRoot, MERGE_LIFECYCLE_AUDIT_ACTION, taskId, {
+        ...lifecycle,
+        mergeSha: pr.mergeCommitSha,
+      }).catch(() => undefined);
+    receipts.push({ lifecycle, cleanup });
+  }
+  return receipts;
 }
 
 /**
@@ -2735,42 +2836,72 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
     return authorKeysFor(storeRoot, taskIds, messages);
   },
-  async endTaskWorkers(storeRoot, taskIds) {
+  async endTaskWorkers(storeRoot, taskIds, dryRun) {
     const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
     const signalled: number[] = [];
     for (const taskId of taskIds) {
-      const ended = await endTaskWorker(taskId, storeRoot).catch(() => null);
-      if (ended !== null) signalled.push(...ended.signalled);
+      // T15063: a failure propagates, so the sweep keeps no receipt and retries.
+      signalled.push(...(await endTaskWorker(taskId, storeRoot, {}, { dryRun })).signalled);
     }
     return signalled;
   },
-  async cleanupMerged(storeRoot, taskIds) {
+  async cleanupMerged(storeRoot, taskIds, dryRun) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
     // T14803: rescue unsaved work to rescue/<lane>/<task> before removal.
-    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false, rescue: true });
+    return cleanupMergedWork({
+      projectRoot: storeRoot,
+      taskIds,
+      dryRun: dryRun === true,
+      rescue: true,
+    });
   },
   canCleanup() {
     // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
     // rescued first; opt out with CLEO_MERGE_SWEEP_CLEANUP=0. Never in CI.
     return process.env['CLEO_MERGE_SWEEP_CLEANUP'] !== '0' && process.env['CI'] !== 'true';
   },
-  async endTaskSessions(storeRoot, taskIds) {
+  async endTaskSessions(storeRoot, taskIds, dryRun) {
     const sessions = await import('../sessions/index.js');
+    const { excludeLeadSessions, isSpawnedWorkerSession } = await import(
+      '../sessions/retire-worker-session.js'
+    );
+    const { getActiveSessionInfo } = await import('../sessions/session-enforcement.js');
     const wanted = new Set(taskIds);
-    const active = await sessions.listSessions(storeRoot, { status: 'active' }).catch(() => []);
+    // T15063: never the caller's own session (the sweep's, or the agent that ran it).
+    const caller = new Set(
+      [
+        process.env['CLEO_SESSION_ID'],
+        (await getActiveSessionInfo(storeRoot).catch(() => null))?.id,
+      ].filter((id): id is string => typeof id === 'string' && id !== ''),
+    );
+    const active = await sessions.listSessions(storeRoot, { status: 'active' });
+    // `cleo start` writes taskWork on any bound session: only a proven spawned
+    // worker (spawn-written, not a lead) of the task is ended.
+    const candidates = active.filter(
+      (s) =>
+        !caller.has(s.id) &&
+        isSpawnedWorkerSession(s) &&
+        typeof s.taskWork?.taskId === 'string' &&
+        wanted.has(s.taskWork.taskId),
+    );
+    if (candidates.length === 0) return [];
+    const { getTaskAccessor } = await import('../store/data-accessor.js');
+    const all = await (await getTaskAccessor(storeRoot)).loadSessions();
+    const workers = await excludeLeadSessions(storeRoot, candidates, all);
+    if (dryRun) return workers.map((s) => s.id);
     const ended: string[] = [];
-    for (const session of active) {
-      const taskId = session.taskWork?.taskId;
-      if (!taskId || !wanted.has(taskId)) continue;
-      const done = await sessions
+    const failed: string[] = [];
+    for (const session of workers) {
+      await sessions
         .endSession(storeRoot, {
           sessionId: session.id,
-          note: 'task ' + taskId + ' merged (T14803)',
+          note: 'task ' + session.taskWork?.taskId + ' merged (T14803)',
         })
-        .then(() => true)
-        .catch(() => false);
-      if (done) ended.push(session.id);
+        .then(() => ended.push(session.id))
+        .catch((err: Error) => failed.push(session.id + ': ' + err.message));
     }
+    // T15063: a failed end propagates, so the sweep keeps no receipt and retries.
+    if (failed.length > 0) throw new Error('could not end ' + failed.join('; ')); // @sync-invariant none:local-only the sweep's retry signal, caught in retireMergedTasks; nothing is written
     return ended;
   },
   async attribute(storeRoot, root, pr, taskId, required, dryRun) {

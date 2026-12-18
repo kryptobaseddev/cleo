@@ -319,6 +319,24 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
       'Process supervisor bin+lib crate (R1 / T11252, SG-RUNTIME-UNIFICATION T11243): pidfile + tokio::process child spawn/monitor + SIGTERM-grace/SIGCHLD reaping (Unix) / Job Object (Windows) + exponential restart-backoff (30s cap) + tracing-appender log rotation. publish=false; distributed via napi-style Pattern P2 (GitHub Release + checked-in sha256 manifest) + Pattern P1 linux-x64-gnu fallback bundled in @cleocode/core — zero binary OIDC (D14prime). Consumes the frozen supervisor-ipc v1.0 contract (packages/contracts/src/supervisor-ipc); first consumer is R2 @cleocode/runtime/daemon (T11253). Idle-RSS budget 15MB.',
   },
   {
+    module: 'cleo-warm-client',
+    intent: 'scaffold-pending-consumer',
+    rustCore: 'crates/cleo-warm-client',
+    canonicalHome: 'cleocode',
+    plannedConsumerEta: '2027-03-31',
+    perfBudget: {
+      startup_max_ms: 5,
+      memory_max_mb: 5,
+    },
+    safetyBudget: {
+      panic_unwind: 'forbidden',
+      root_escape: 'forbidden',
+    },
+    amendments: ['adr-078-boundary-registry'],
+    rationale:
+      'Native thin client of the warm CLI daemon (T15090 prototype, spec cli-warm-daemon): std-only bin that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; its consumer is the packaged cleo entry (T15092).',
+  },
+  {
     module: 'integration-tests',
     intent: 'cpu-bound',
     rustCore: 'crates/integration-tests',

@@ -1372,7 +1372,9 @@ export async function orchestrateSpawnExecute(
       }
       try {
         const { launchRoutedOrcaWorker } = await import('./orca-routing.js');
-        const record = await launchRoutedOrcaWorker(
+        // T15081 — an Orca worker loads only the MCP servers its task needs.
+        const orcaTask = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
+        const { record, workerMcp } = await launchRoutedOrcaWorker(
           {
             projectId: identity.projectId,
             projectRoot: cwd,
@@ -1391,7 +1393,11 @@ export async function orchestrateSpawnExecute(
           orca,
           opts.orca,
           adapterId,
+          workerMcpServers(orcaTask?.labels),
         );
+        if (workerMcp?.warning) {
+          getLogger('engine:orchestrate').warn({ taskId, workerMcp }, workerMcp.warning);
+        }
         const execution = record.execution;
         // @sync-invariant none:local-only admission requires the persisted external binding
         if (!execution) throw new Error('The Orca worker has no durable execution binding.');
@@ -1423,6 +1429,8 @@ export async function orchestrateSpawnExecute(
             role: payload.role,
             tier: tier ?? null,
             atomicity: payload.atomicity,
+            // T15081 — the MCP servers the Orca worker loads.
+            ...(workerMcp ? { workerMcp } : {}),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,

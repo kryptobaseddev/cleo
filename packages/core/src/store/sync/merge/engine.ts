@@ -51,12 +51,8 @@
  * @task T12344
  */
 
-import {
-  LEDGER_TXN_VERSION,
-  type LedgerOp,
-  type LedgerValue,
-  type LedgerWireValue,
-} from '@cleocode/contracts/ledger';
+import type { LedgerOp, LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { transformColumnValue } from '../../schema/schema-utils.js';
 import { compareHlc, parseHlc } from '../hlc.js';

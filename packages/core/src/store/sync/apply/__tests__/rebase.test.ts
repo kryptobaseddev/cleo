@@ -25,12 +25,19 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
+import { ROW_IDENTITY_SYNCED_KEY } from '../../../row-identity.js';
 import {
   captureTableDef,
   finishCaptureFrame,
   openCaptureFrame,
+  repairImageSql,
   setCaptureEnabled,
 } from '../../capture.js';
+import {
+  FK_ORPHAN_SENTINEL_ID,
+  FK_ORPHAN_SENTINEL_UID,
+  repairFkOrphans,
+} from '../../fk-orphans.js';
 import { setSyncFlag } from '../../flags.js';
 import { HELD_WARN_DAYS, listHeldOps, SyncHeldError } from '../../held.js';
 import { stageTxns } from '../../inbox.js';
@@ -38,10 +45,12 @@ import { planRepair, repairSuspectTables } from '../../repair.js';
 import { sealPending } from '../../sealer.js';
 import { buildSegment } from '../../segments.js';
 import {
+  FK_ORPHANS_ACTOR,
   FOREIGN_TOUCH_COUNT_KEY,
   FOREIGN_TOUCH_INCOMPLETE_KEY,
   FOREIGN_TOUCH_MAX,
   undoBudget,
+  unsequencedLocalTxns,
 } from '../../sequencing.js';
 import { type ApplyReport, type ApplyStagedOptions, applyStagedTxns } from '../applier.js';
 
@@ -1233,5 +1242,252 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
       ).key_json,
       after_full: null,
     });
+  });
+
+  /** Mark `table` suspect, so the repair diff re-checks it. */
+  const suspect = (r: Replica, table: string): void => {
+    r.db
+      .prepare(
+        "INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, 'm', 'm') ON CONFLICT (key) DO NOTHING",
+      )
+      .run(`suspect:${table}`);
+  };
+
+  /** The newest sealed repair transaction. */
+  const repairTxn = (r: Replica): string =>
+    (
+      r.db
+        .prepare("SELECT txn FROM _sync_txn WHERE kind = 'repair' ORDER BY local_seq DESC")
+        .get() as { txn: string }
+    ).txn;
+
+  it('a rewound repair restores no row and deletes none: its orphan D and its I journal rows as they stood (T15089)', async () => {
+    const [a] = await threeReplicas();
+    // An uncaptured delete (the orphan D, empty before-image) and insert (an I).
+    uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'y'; ${addTask('Z', 'z')}`);
+    expect(repair(a).refused).toBeNull();
+    const rtx = repairTxn(a);
+    // A later local write on the repair's footprint forces a rebase of its echo.
+    write(a, "UPDATE tasks_tasks SET title = 'later' WHERE uid = 'z'");
+    publish(a, rtx);
+    // Before T15089 the rewind re-inserted 'y' from the empty image: NOT NULL failed.
+    expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    expect(outcome(a, rtx)).toBe('applied');
+    expect(row(a, 'y')).toBeUndefined();
+    expect(row(a, 'z')).toMatchObject({ title: 'later' });
+    // The orphan D travels with the image the journal last held of Y, never {}.
+    const d = (published.at(-1) as { txns: LedgerTxn[] }).txns[0]?.ops.find(
+      (o) => o.o === 'D' && o.u === 'y',
+    );
+    expect(d?.b).toMatchObject({ title: 'title Y', status: 'pending' });
+  });
+
+  it('an orphan this replica never journaled is forgotten, never sent as a D with an empty image (T15089)', async () => {
+    const [a, b] = await threeReplicas();
+    // B holds Y only from the stream: its own journal has no image of it.
+    uncaptured(b, "DELETE FROM tasks_tasks WHERE uid = 'y'");
+    const r = repair(b);
+    expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
+    expect(n(b.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'repair'")).toBe(0);
+    expect(
+      n(b.db, "SELECT deleted AS n FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'y'"),
+    ).toBe(1);
+    // Nothing was sent: every other replica keeps Y.
+    expect(row(a, 'y')).toMatchObject({ title: 'title Y' });
+  });
+
+  it("a rewound repair's echo of a write-once row writes nothing the row already holds (T15089)", async () => {
+    const [a] = await threeReplicas();
+    a.db.exec('BEGIN IMMEDIATE');
+    a.db.exec("INSERT INTO cleo_trigger_suspend VALUES ('capture')");
+    a.db.exec(
+      "INSERT INTO tasks_sessions (id, name, uid, birth_fp) VALUES ('ses-1', 's1', 's1', 'fp-s1')",
+    );
+    a.db.exec(
+      "INSERT INTO tasks_session_handoff_entries (session_id, handoff_json, uid) VALUES ('ses-1', '{}', 'h1')",
+    );
+    a.db.exec('DELETE FROM cleo_trigger_suspend');
+    a.db.exec('COMMIT');
+    suspect(a, 'tasks_sessions');
+    suspect(a, 'tasks_session_handoff_entries');
+    expect(repair(a).refused).toBeNull();
+    const rtx = repairTxn(a);
+    write(a, "UPDATE tasks_sessions SET name = 'renamed' WHERE uid = 's1'");
+    publish(a, rtx);
+    // An UPDATE of the handoff row, even to its own values, trips its write-once guard.
+    expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    expect(outcome(a, rtx)).toBe('applied');
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
+    expect(a.db.prepare("SELECT name FROM tasks_sessions WHERE uid = 's1'").get()).toEqual({
+      name: 'renamed',
+    });
+  });
+});
+
+describe('merge groups travel whole (T15089)', () => {
+  const COMPLETED = '2026-12-18T00:00:00.000Z';
+
+  /**
+   * X done everywhere, then a rename of X published as a U carrying the
+   * status group's `status` alone and no before-image, under `via`.
+   */
+  async function partialGroupU(via: LedgerTxn['via']) {
+    const [a, b] = await threeReplicas();
+    publish(
+      a,
+      write(
+        a,
+        `UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution', completed_at = '${COMPLETED}' WHERE uid = 'x'`,
+      ),
+    );
+    for (const r of [a, b]) sync(r);
+    const sent = write(a, "UPDATE tasks_tasks SET title = 'renamed' WHERE uid = 'x'");
+    publish(a, sent);
+    const seg = published.at(-1) as { txns: LedgerTxn[] };
+    const txn = seg.txns[0] as LedgerTxn;
+    seg.txns[0] = {
+      ...txn,
+      via,
+      kind: via === 'rebind' ? 'repair' : txn.kind,
+      // As a rebind reconcile sealed a row it re-inserted over live meta before
+      // T15089: an insert image (NULL columns omitted) sent as a U, no before.
+      ops: txn.ops.map(({ b: _b, ...op }) => ({ ...op, a: { title: 'renamed', status: 'done' } })),
+    };
+    return { a, b, sent };
+  }
+
+  const xRow = (r: Replica) =>
+    r.db.prepare("SELECT title, status, completed_at FROM tasks_tasks WHERE uid = 'x'").get();
+
+  it('a journal-only U carrying part of a merge group applies on its echo and on every peer, the missing members as each row holds them', async () => {
+    const { a, b, sent } = await partialGroupU('rebind');
+    expect(sync(b)).toMatchObject({ refusedSchema: 0, void: 0, conflict: 0 });
+    expect(xRow(b)).toEqual({ title: 'renamed', status: 'done', completed_at: COMPLETED });
+    expect(sync(a)).toMatchObject({ refusedSchema: 0, void: 0, conflict: 0 });
+    expect(outcome(a, sent)).toBe('applied');
+    expect(xRow(a)).toEqual({ title: 'renamed', status: 'done', completed_at: COMPLETED });
+  });
+
+  it('a write carrying part of a merge group is still refused as malformed, its own echo included', async () => {
+    const { a, b, sent } = await partialGroupU('accessor');
+    expect(sync(b)).toMatchObject({ refusedSchema: 1 });
+    expect(xRow(b)).toEqual({ title: 'title X', status: 'done', completed_at: COMPLETED });
+    expect(sync(a)).toMatchObject({ refusedSchema: 1 });
+    expect(outcome(a, sent)).not.toBe('applied');
+  });
+
+  it('a repair image of touched columns carries every member of the groups they touch', async () => {
+    const a = await replica(RA);
+    const def = captureTableDef(a.db, 'project', 'tasks_sessions');
+    expect(def).toBeDefined();
+    const sql = repairImageSql(def as NonNullable<typeof def>, 'x', new Set(['status'])).update;
+    expect(sql).toContain("'ended_at'");
+    expect(sql).not.toContain("'name'");
+  });
+});
+
+describe('an fk_orphans repair rewinds as the write it is (T15089)', () => {
+  /** Mark the store synced and point its task `uid` at a parent no replica has. */
+  function orphanParent(r: Replica, uid: string): void {
+    r.db
+      .prepare(
+        'INSERT INTO tasks_row_identity_meta (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING',
+      )
+      .run(ROW_IDENTITY_SYNCED_KEY, '1');
+    r.db.exec('PRAGMA foreign_keys = OFF');
+    r.db.exec("INSERT INTO cleo_trigger_suspend VALUES ('capture')");
+    r.db.prepare("UPDATE tasks_tasks SET parent_id = 'T999' WHERE uid = ?").run(uid);
+    r.db.exec('DELETE FROM cleo_trigger_suspend');
+    r.db.exec('PRAGMA foreign_keys = ON');
+  }
+
+  /** Re-parent the orphan to the sentinel (parent unknown everywhere); its sealed txn. */
+  function fkRepair(r: Replica): string {
+    const out = repairFkOrphans(r.db, 'project', {
+      parentState: () => ({ state: 'unknown' }),
+      restoreParent: () => {},
+      recordConflict: () => {},
+    });
+    expect(out.orphans.map((o) => o.outcome)).toEqual(['sentinel']);
+    seal(r);
+    return (
+      r.db.prepare('SELECT txn FROM _sync_txn ORDER BY local_seq DESC LIMIT 1').get() as {
+        txn: string;
+      }
+    ).txn;
+  }
+
+  const parent = (r: Replica, uid: string) =>
+    (
+      r.db.prepare('SELECT parent_id FROM tasks_tasks WHERE uid = ?').get(uid) as {
+        parent_id: string | null;
+      }
+    ).parent_id;
+
+  it('two replicas creating the sentinel converge on one row when one rewinds its repair under the other', async () => {
+    const [a, b] = await threeReplicas();
+    orphanParent(a, 'x');
+    orphanParent(b, 'y');
+    const fa = fkRepair(a);
+    const fb = fkRepair(b);
+    expect(unsequencedLocalTxns(a.db).find((t) => t.txn === fa)?.journalOnly).toBe(false);
+    publish(b, fb);
+    publish(a, fa);
+    // A rewinds its repair (the sentinel insert and the re-parent undone as
+    // writes), applies B's twin sentinel and re-parent, then replays its own.
+    expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    expect(outcome(a, fa)).toBe('applied');
+    expect(sync(b)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
+    for (const r of [a, b]) {
+      expect(
+        n(r.db, 'SELECT count(*) AS n FROM tasks_tasks WHERE uid = ?', FK_ORPHAN_SENTINEL_UID),
+      ).toBe(1);
+      expect(parent(r, 'x')).toBe(FK_ORPHAN_SENTINEL_ID);
+      expect(parent(r, 'y')).toBe(FK_ORPHAN_SENTINEL_ID);
+    }
+    converged([a, b]);
+  });
+
+  it('only the repair diff and the rebind reconcile rewind journal-only; a legacy fk_orphans repair frame does not', async () => {
+    const a = await replica(RA);
+    publish(a, write(a, addTask('X', 'x')));
+    sync(a);
+    a.db.exec('BEGIN IMMEDIATE');
+    // How an fk_orphans repair was framed before T15089: kind 'repair'.
+    const frame = openCaptureFrame(a.db, 'repair', FK_ORPHANS_ACTOR);
+    a.db.exec("UPDATE tasks_tasks SET title = 'fixed' WHERE uid = 'x'");
+    finishCaptureFrame(a.db, frame);
+    a.db.exec('COMMIT');
+    seal(a);
+    a.db.exec("INSERT INTO cleo_trigger_suspend VALUES ('capture')");
+    a.db.exec("UPDATE tasks_tasks SET title = 'uncaptured' WHERE uid = 'x'");
+    a.db.exec('DELETE FROM cleo_trigger_suspend');
+    a.db
+      .prepare(
+        "INSERT INTO _sync_meta (key, value, updated_at) VALUES ('suspect:tasks_tasks', 'm', 'm') ON CONFLICT (key) DO NOTHING",
+      )
+      .run();
+    expect(
+      repairSuspectTables(a.db, {
+        scope: 'project',
+        replica: a.id,
+        env: {},
+        allowUnreleased: true,
+        now: () => ++clock,
+      }).refused,
+    ).toBeNull();
+    const flags = Object.fromEntries(
+      (
+        a.db.prepare('SELECT txn, via, actor FROM _sync_txn').all() as Array<{
+          txn: string;
+          via: string;
+          actor: string | null;
+        }>
+      ).map((t) => [
+        `${t.via}:${t.actor ?? ''}`,
+        unsequencedLocalTxns(a.db).find((u) => u.txn === t.txn)?.journalOnly,
+      ]),
+    );
+    expect(flags).toMatchObject({ [`repair:${FK_ORPHANS_ACTOR}`]: false, 'repair:': true });
   });
 });

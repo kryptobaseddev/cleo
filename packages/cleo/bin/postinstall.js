@@ -114,6 +114,17 @@ async function verifyDependencies() {
 }
 
 async function runPostinstall() {
+  // T15072: an exec of the installed `cleo` runs the CLI in one node process.
+  // Any POSIX install, global or local; never a source checkout. Non-fatal.
+  try {
+    const { installLauncher } = await import('./install-launcher.js');
+    const result = installLauncher(getPackageRoot());
+    if (result.installed) console.log(`CLEO: Single-process launcher installed (${result.reason})`);
+  } catch (err) {
+    console.log('CLEO: Single-process launcher skipped; cleo runs through bin/cleo.js');
+    if (process.env.CLEO_DEBUG) console.error('CLEO: Launcher detail:', err);
+  }
+
   if (!isGlobalInstall()) {
     console.log('CLEO: Skipping global bootstrap (not global install)');
     return;

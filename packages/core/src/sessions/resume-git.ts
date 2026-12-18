@@ -244,6 +244,47 @@ export function unassessedResumeGit(limit: number, reason: string): ResumeGitSta
   };
 }
 
+/**
+ * Serve a smaller prefix of an already assessed Git page without probing Git again.
+ * Keep inventory failures distinct from missing row assessments and retain the
+ * keyset cursor so the omitted branches remain reachable.
+ */
+export function resizeResumeGitPage(state: ResumeGitState, limit: number): ResumeGitState {
+  const branches = state.branches.slice(0, limit);
+  const last = branches.at(-1);
+  const truncated = state.coverage.truncated || branches.length < state.branches.length;
+  const refs = new Set(branches.map((row) => row.ref));
+  const paths = new Set(branches.map((row) => row.worktreePath));
+  const tasks = new Set(branches.map((row) => row.taskId));
+  const inventoryFailures = Math.max(
+    0,
+    state.coverage.unassessed - state.branches.filter((row) => row.unassessed.length).length,
+  );
+  return {
+    branches,
+    anomalies: state.anomalies.filter((anomaly) => {
+      if ('ref' in anomaly) return refs.has(anomaly.ref);
+      if ('path' in anomaly) return paths.has(anomaly.path);
+      if (anomaly.kind === 'multi-branch-task') return tasks.has(anomaly.taskId);
+      return branches.some(
+        (row) => row.taskId === anomaly.taskId && row.prs.some((pr) => pr.number === anomaly.pr),
+      );
+    }),
+    coverage: {
+      ...state.coverage,
+      returned: branches.length,
+      limit,
+      truncated,
+      nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
+      assessed: branches.filter((row) => !row.unassessed.length).length,
+      unassessed: branches.filter((row) => row.unassessed.length).length + inventoryFailures,
+      reasons: inventoryFailures
+        ? state.coverage.reasons
+        : [...new Set(branches.flatMap((row) => row.unassessed))],
+    },
+  };
+}
+
 /** Join by source branch even when the local checkout is ahead of the reviewed head. */
 export function attachResumePrs(state: ResumeGitState, queue: ResumeMergeQueue): void {
   for (const { headRef, number, headSha, review, closes } of queue.prs) {

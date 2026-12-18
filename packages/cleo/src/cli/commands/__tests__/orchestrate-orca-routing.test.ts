@@ -363,6 +363,36 @@ describe('Orca AC1 routing across product worker entry points', () => {
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
   });
 
+  it('writes the worker MCP profile into the worktree before worker-start and reports it (T15081)', async () => {
+    configure({ leadWorker: { v1: false } });
+    const codexHome = join(env.tempDir, 'codex-home');
+    mkdirSync(codexHome);
+    writeFileSync(
+      join(codexHome, 'config.toml'),
+      '[mcp_servers.mailbox]\ncommand = "/opt/bin/agentmbx"\n[mcp_servers.playwright]\ncommand = "npx"\n',
+    );
+    vi.stubEnv('CODEX_HOME', codexHome);
+    const prepare = vi.spyOn(OrcaExecutionBackend.prototype, 'prepareWorkerMcp');
+    const result = await spawn();
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        backend: 'orca',
+        providerId: 'codex',
+        workerMcp: { servers: ['mailbox'], missing: [], applied: true },
+      },
+    });
+    const worktree = resolveTaskWorktreePath(computeProjectHash(env.tempDir), 'T001');
+    expect(prepare).toHaveBeenCalledWith('codex', worktree, ['mbx']);
+    const [start] = starts();
+    const startOrder =
+      fixtureRunner.mock.invocationCallOrder[fixtureRunner.mock.calls.indexOf(start!)];
+    expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(startOrder ?? 0);
+    expect(readFileSync(join(worktree, '.codex', 'config.toml'), 'utf8')).toContain(
+      '[mcp_servers.playwright]\nenabled = false',
+    );
+  });
+
   it('omits the configured tier-0 mailbox when leadMbx is absent and leadWorker.v1 is off', async () => {
     configure({
       leadWorker: { v1: false },

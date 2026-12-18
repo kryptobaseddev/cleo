@@ -25,7 +25,8 @@
 
 import type { RecordProjectionDisclosure } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { projectionFieldBytes, TokenEstimator } from '@cleocode/lafs';
+import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
+import { TokenEstimator } from '@cleocode/lafs/tokenEstimator';
 import { CleoError } from '../errors.js';
 
 /**

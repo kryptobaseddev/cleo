@@ -132,6 +132,18 @@ export const ARCHIVE_REASONS = [
 ] as const;
 
 /**
+ * The single tombstone value within {@link ARCHIVE_REASONS}.
+ *
+ * Writing this value from non-migration code paths MUST throw
+ * `ArchiveReasonTombstoneError` (`./tasks/archive.ts`). The value exists in the enum so the
+ * DB CHECK constraint accepts rows backfilled by the migration ingest, but
+ * application code (CLI, archive bulk path, single-task archive) must
+ * derive a more specific reason (`verified`, `reconciled`, `cancelled`,
+ * etc.) before writing.
+ */
+export const ARCHIVE_REASON_TOMBSTONE = 'completed-unverified' as const;
+
+/**
  * Task relation types matching the DB CHECK constraint on
  * `task_relations.relation_type`.
  *

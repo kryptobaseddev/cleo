@@ -323,6 +323,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleo-warm-client"
+version = "2026.5.105"
+
+[[package]]
 name = "cleocode-workspace"
 version = "2026.5.104"
 

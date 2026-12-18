@@ -29,7 +29,7 @@ import {
   type Stats,
   statSync,
 } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import type { LeadMcpReport, WorkerMcpReport } from '@cleocode/contracts';
@@ -39,6 +39,12 @@ import {
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
+import {
+  isWorkerMcpClaudeSettings,
+  WORKER_MCP_CLAUDE_IGNORE,
+  WORKER_MCP_PROFILE_FILES,
+  workerMcpClaudeSettings,
+} from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
 
 /** One Claude Code MCP server entry, kept verbatim. */
@@ -888,4 +894,84 @@ export async function prepareWorkerMcp(
     args: ['--mcp-config', file, '--strict-mcp-config'],
     report: { servers: Object.keys(mcpServers), missing, applied: true },
   };
+}
+
+/**
+ * Write a Claude Code worker's MCP profile into its worktree (T15081), for a
+ * worker Orca launches: Orca's worker-start carries no `--mcp-config`, so the
+ * profile becomes `allowedMcpServers` in the worktree's
+ * `.claude/settings.local.json`, by server name only (no argv, so no secret
+ * in a server's arguments is copied). Claude Code then starts no other
+ * server: user, project, plugin and claude.ai servers alike. A self-ignoring
+ * `.claude/.gitignore` keeps the file out of git in any project. Each named
+ * server must be in the user-level `mcpServers` of Claude Code's user config.
+ *
+ * The profile is not applied, and nothing is written, when the worktree
+ * already has a `settings.local.json` or `.claude/.gitignore` CLEO did not
+ * write: CLEO never edits or hides a file someone else owns.
+ *
+ * The mailbox is found by its command, never by its name: every user-level
+ * server running the `agentmbx` binary that passes the lead's checks is
+ * always allowed. With none, nothing is written and the worker loads every
+ * configured server, so it never starts without its mailbox.
+ *
+ * @param worktreePath - The worker's worktree, where Claude Code runs.
+ * @param servers - Server names the worker loads.
+ * @param env - Environment read for HOME and CLAUDE_CONFIG_DIR.
+ * @returns What the worker loads.
+ * @task T15081
+ */
+export async function writeClaudeWorktreeMcp(
+  worktreePath: string,
+  servers: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WorkerMcpReport> {
+  const configPath = claudeUserConfigPath(
+    worktreePath,
+    resolve(worktreePath, env.HOME || env.USERPROFILE || homedir()),
+    env,
+  );
+  const user = readJson(configPath);
+  const userServers =
+    typeof user === 'object' && user !== null && 'mcpServers' in user ? user.mcpServers : undefined;
+  const entries: Array<[string, Record<string, unknown>]> = [];
+  if (typeof userServers === 'object' && userServers !== null) {
+    for (const [name, entry] of Object.entries(userServers)) {
+      if (typeof entry === 'object' && entry !== null) entries.push([name, { ...entry }]);
+    }
+  }
+  const mailboxes = entries
+    .filter(([, entry]) => mbxEntryProblem(entry, worktreePath) === null)
+    .map(([name]) => name);
+  const notApplied = (warning: string): WorkerMcpReport => ({
+    servers: [],
+    missing: [],
+    applied: false,
+    warning: `MCP profile not applied, the worker loads every configured server: ${warning}`,
+  });
+  if (mailboxes.length === 0) {
+    return notApplied(`no user-level agentmbx server in ${configPath}, so it keeps its mailbox`);
+  }
+  const file = join(worktreePath, WORKER_MCP_PROFILE_FILES.claude);
+  const ignore = join(worktreePath, WORKER_MCP_PROFILE_FILES.claudeIgnore);
+  if (existsSync(file) && !isWorkerMcpClaudeSettings(readFileSync(file, 'utf-8'))) {
+    return notApplied(`the worktree has its own ${WORKER_MCP_PROFILE_FILES.claude}`);
+  }
+  if (existsSync(ignore) && readFileSync(ignore, 'utf-8') !== WORKER_MCP_CLAUDE_IGNORE) {
+    return notApplied(
+      `the worktree has its own ${WORKER_MCP_PROFILE_FILES.claudeIgnore}, so the profile could be committed`,
+    );
+  }
+  const loaded = new Set(mailboxes);
+  const missing: string[] = [];
+  for (const name of servers) {
+    if (name === LEAD_MAILBOX_MCP_SERVER) continue;
+    if (entries.some(([key]) => key === name)) loaded.add(name);
+    else missing.push(name);
+  }
+  await mkdir(dirname(file), { recursive: true });
+  // The ignore file first: the profile is never on disk unignored.
+  await writeFile(ignore, WORKER_MCP_CLAUDE_IGNORE);
+  await writeFile(file, workerMcpClaudeSettings([...loaded]));
+  return { servers: [...loaded], missing, applied: true };
 }
