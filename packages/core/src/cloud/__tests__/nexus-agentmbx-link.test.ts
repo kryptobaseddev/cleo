@@ -15,17 +15,19 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { MbxRunner, MbxRunOptions } from '../../orchestrate/agentmbx.js';
 import { startAgentMbxLinkRefresh } from '../agentmbx-link-refresh.js';
+import {
+  AGENTMBX_LINK_FIX,
+  readAgentMbxLinkStatus,
+  W_AGENTMBX_NOT_LINKED,
+} from '../agentmbx-link-status.js';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import {
   AGENTMBX_CLOUD_AUDIENCE,
-  AGENTMBX_LINK_FIX,
   ensureAgentMbxLinked,
   linkAgentMbxAfterLogin,
   NEXUS_HOST_ENROLMENTS_PATH,
   NEXUS_IDENTITY_ASSERTION_PATH,
-  readAgentMbxLinkStatus,
-  W_AGENTMBX_NOT_LINKED,
 } from '../nexus-agentmbx-link.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import { applyEnrolment, NexusDeviceEnrolment, NexusDeviceStore } from '../nexus-device.js';
