@@ -205,13 +205,18 @@ function jsonSession(json: string | null | undefined): string | null {
  * that marker, or its own
  * release. A session that ever claimed the task another way, still holds it,
  * or signed a commit (`excluded`) stays an author. Fails closed: a row with no
- * timestamp or unreadable details keeps the session an author.
+ * timestamp or unreadable details keeps the session an author, and so does any PR commit
+ * dated at or before the marker (T15055 re-review: a commit writes no audit row).
  */
 function dispatchOnlySessions(
   currentHolder: string | null,
   claimRows: readonly ClaimAuthorRow[],
   excluded: ReadonlySet<string>,
+  commitTimes: readonly string[] | null,
 ): Set<string> {
+  // A git commit writes no audit row, so the dispatcher could have committed while it held
+  // the task: without the PR's commit times, no marker clears anyone (fail closed).
+  if (commitTimes === null) return new Set();
   const markedAt = new Map<string, string>();
   for (const row of claimRows) {
     if (row.action !== TASK_CLAIM_DISPATCH_ACTION) continue;
@@ -223,6 +228,9 @@ function dispatchOnlySessions(
   const out = new Set<string>();
   for (const [session, at] of markedAt) {
     if (session === currentHolder || excluded.has(session)) continue;
+    // Every PR commit must come after the hand-off; one made before it may be the dispatcher's.
+    const spawnedAt = Date.parse(at);
+    if (!commitTimes.every((t) => Date.parse(t) > spawnedAt)) continue;
     let tookOver = false;
     const onlyDispatched = claimRows.every((row) => {
       if (row.action === TASK_CLAIM_DISPATCH_ACTION) return true;
@@ -264,6 +272,11 @@ export interface ReviewDeps {
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
+  /**
+   * The time of every commit on the PR (the earlier of its author and committer dates), or null
+   * when they cannot be read (T15055). Unset or null: no dispatch marker clears its dispatcher.
+   */
+  prCommitTimes?(cwd: string, prNumber: number): Promise<string[] | null>;
   /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
   prBody?(cwd: string, prNumber: number): Promise<string | null>;
   /**
@@ -361,6 +374,10 @@ export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps
       for (const sha of shas) out.set(sha, gitPatchFingerprint(cwd, 'origin/' + base, sha, git));
       return out;
     },
+    async prCommitTimes(cwd, prNumber) {
+      const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
+      return commitTimesOf(out);
+    },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
       try {
@@ -376,6 +393,30 @@ export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps
       }
     },
   };
+}
+
+/**
+ * The time of each commit in `gh pr view --json commits` output (T15055): the earlier of its
+ * authored and committed dates, or null when any commit has neither.
+ */
+export function commitTimesOf(json: string): string[] | null {
+  try {
+    const parsed = JSON.parse(json) as {
+      commits?: { authoredDate?: unknown; committedDate?: unknown }[];
+    };
+    if (!Array.isArray(parsed.commits)) return null;
+    const times: string[] = [];
+    for (const c of parsed.commits) {
+      const dates = [c.authoredDate, c.committedDate].filter(
+        (d): d is string => typeof d === 'string' && !Number.isNaN(Date.parse(d)),
+      );
+      if (dates.length === 0) return null;
+      times.push(dates.reduce((a, b) => (Date.parse(a) <= Date.parse(b) ? a : b)));
+    }
+    return times;
+  } catch {
+    return null;
+  }
 }
 
 /** The commit-message trailer naming the CLEO session that made a commit (T14718). */
@@ -561,18 +602,20 @@ export async function buildReviewPacket(
  * With a `fallback` (T14850) and none of those, the assignee, else the filer, is presumed.
  * A session whose only hold was a take-over of an expired claim, made to dispatch a worker
  * ({@link TASK_CLAIM_DISPATCH_ACTION}, T15055), is left out unless a trailer or the current
- * claim names it.
+ * claim names it or a PR commit predates the hand-off (`commitTimes`).
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
  * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
  * @param fallback - Presume the assignee, else the filer, when nothing else names an author (T14850).
+ * @param commitTimes - The PR's commit times ({@link ReviewDeps.prCommitTimes}); null leaves every dispatcher an author.
  */
 export function reviewAuthors(
   task: Pick<Task, 'claim'> & Partial<Pick<Task, 'assignee' | 'provenance'>>,
   claimRows: readonly ClaimAuthorRow[],
   commitMessages: readonly string[],
   fallback: ReviewAuthorFallback | undefined = undefined,
+  commitTimes: readonly string[] | null = null,
 ): ReviewAuthors {
   const sessions = new Set<string>();
   const agents = new Set<string>();
@@ -591,6 +634,7 @@ export function reviewAuthors(
     task.claim?.sessionId ?? null,
     claimRows,
     new Set(trailerSessions),
+    commitTimes,
   );
   for (const row of claimRows) {
     if (row.action === TASK_CLAIM_DISPATCH_ACTION) continue;
@@ -928,7 +972,11 @@ export async function recordReviewVerdict(
   }
   // T14850: a task filed with `cleo add` and delivered without `cleo claim` or commit
   // trailers falls back to its assignee, then its filer, rather than refusing every reviewer.
-  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows });
+  // T15055: a dispatch marker counts only against the PR's commit times; read them only when one exists.
+  const commitTimes = claimRows.some((r) => r.action === TASK_CLAIM_DISPATCH_ACTION)
+    ? ((await deps.prCommitTimes?.(projectRoot, input.prNumber).catch(() => null)) ?? null)
+    : null;
+  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows }, commitTimes);
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(
@@ -1105,9 +1153,9 @@ export async function recordReviewVerdict(
 
 /**
  * Whether `agentId` may record as a reviewer named for the task on the PR (T15055):
- * `named` when it is still named, no dispatch names that agent id, and a
- * `cleo review request` run by a bound session that is not an author named it (a PR
- * body line or an unbound request grants nothing); `author` when any author session
+ * `named` when no dispatch names that agent id and its newest request row is a
+ * `cleo review request` run by a bound session that is not an author (a withdrawal, a PR
+ * body line or an unbound request grants nothing, and none revives an older request); `author` when any author session
  * ran under that agent; otherwise `not-named`. Names compare by `reviewerKey`.
  */
 async function namedReviewerVerdict(
@@ -1124,18 +1172,19 @@ async function namedReviewerVerdict(
   const rows = (await reviewRequestRowsFor(projectRoot, [input.taskId], input.prNumber)).filter(
     (r) => reviewerKey(r.reviewer) === key,
   );
-  if (rows.at(-1)?.kind !== 'request') return 'not-named';
-  const vouched = rows.some(
-    (r) =>
-      r.kind === 'request' &&
-      r.source === 'cli' &&
-      typeof r.requesterSessionId === 'string' &&
-      r.requesterSessionId !== '' &&
-      !reviewerIsAuthor(authors, {
-        sessionId: r.requesterSessionId,
-        agentId: r.requesterAgentId ?? null,
-      }),
-  );
+  // Only the newest row counts: a withdrawal ends the vouch, and a later PR-body name (which
+  // carries no requester) never revives an older CLI request.
+  const newest = rows.at(-1);
+  const vouched =
+    newest !== undefined &&
+    newest.kind === 'request' &&
+    newest.source === 'cli' &&
+    typeof newest.requesterSessionId === 'string' &&
+    newest.requesterSessionId !== '' &&
+    !reviewerIsAuthor(authors, {
+      sessionId: newest.requesterSessionId,
+      agentId: newest.requesterAgentId ?? null,
+    });
   if (!vouched) return 'not-named';
   const { getSession } = await import('../store/session-store.js');
   for (const sessionId of authors.sessionIds) {

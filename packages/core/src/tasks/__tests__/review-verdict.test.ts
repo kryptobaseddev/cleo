@@ -69,12 +69,18 @@ const DIFF = [
   '',
 ].join('\n');
 
-function stubGh(heads: string[], diff = DIFF, commits: string[] = []): ReviewDeps {
+function stubGh(
+  heads: string[],
+  diff = DIFF,
+  commits: string[] = [],
+  times: string[] | null = [],
+): ReviewDeps {
   let i = 0;
   return {
     prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
     prDiff: async () => diff,
     prCommitMessages: async () => commits,
+    prCommitTimes: async () => times,
   };
 }
 
@@ -807,6 +813,51 @@ describe('recording a verdict (T14122)', () => {
     expect(v.authors.sessionIds).toEqual(['ses_old', 'ses_worker']);
   });
 
+  it('T15055 re-review: a lead that committed before the spawn stays an author; commits after it do not count', async () => {
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_old',
+      agentId: 'lane-s',
+      mode: 'acquire',
+      now: past,
+    });
+    const lead = await bindTestSession(env, 'ses_20261217000000_1ead05');
+    vi.stubEnv('CLEO_AGENT_ID', 'cleocode-lead');
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'take-over',
+    });
+    // The lead edits and commits while it holds the task: git writes no audit row.
+    const committed = new Date(Date.now() - 1000).toISOString();
+    await claimSpawnedTask(env.tempDir, 'T001', { sessionId: 'ses_worker', agentId: 'agent-w' });
+    const [marker] = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: [TASK_CLAIM_DISPATCH_ACTION],
+    });
+    expect(marker).toBeDefined();
+    const later = new Date(Date.parse(marker?.timestamp ?? '') + 60_000).toISOString();
+    const verdictWith = async (times: string[] | null): Promise<ReviewVerdict> => {
+      const packet = await buildReviewPacket(env.tempDir, 7, 'T001', stubGh([HEAD]));
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'limit applied',
+          packetSha256: packet.packetSha256,
+        },
+        { deps: stubGh([HEAD], DIFF, [], times) },
+      );
+    };
+    await expect(verdictWith([committed, later])).rejects.toThrow(/is an author of T001/);
+    await expect(verdictWith(null)).rejects.toThrow(/is an author of T001/);
+    const v = await verdictWith([later]);
+    expect(v.authors.sessionIds).toEqual(['ses_old', 'ses_worker']);
+  });
+
   it('T15055: a lead that took over, held the task (renewing its lease) and spawned later stays an author', async () => {
     const t = (min: number): string => new Date(Date.now() - min * 60 * 1000).toISOString();
     await env.accessor.claimTask('T001', {
@@ -1116,14 +1167,27 @@ describe('reviewAuthors and the dispatch marker (T15055)', () => {
   const lead = { sessionId: 'ses_lead', agentId: 'lead' };
 
   it('leaves out a dispatcher whose only hold was an expired take-over', () => {
-    const authors = reviewAuthors(held, [takeover, release, workerClaim, marker], []);
+    const authors = reviewAuthors(held, [takeover, release, workerClaim, marker], [], undefined, [
+      at(4),
+    ]);
     expect(authors).toEqual({ sessionIds: ['ses_old', 'ses_w'], agentIds: ['agent-w', 'lane-s'] });
     expect(reviewerIsAuthor(authors, lead)).toBe(false);
   });
 
+  it('re-review: keeps the dispatcher an author when a PR commit predates the hand-off, or the commit times are unknown', () => {
+    const rows = [takeover, release, workerClaim, marker];
+    const author = (times: string[] | null): boolean =>
+      reviewerIsAuthor(reviewAuthors(held, rows, [], undefined, times), lead);
+    expect(author([at(4), at(5)])).toBe(false);
+    expect(author([at(2), at(5)])).toBe(true);
+    expect(author([at(3)])).toBe(true);
+    expect(author(null)).toBe(true);
+    expect(reviewerIsAuthor(reviewAuthors(held, rows, []), lead)).toBe(true);
+  });
+
   it('keeps the dispatcher an author without the marker, with any other claim, a trailer, a live take-over, or a take-over after the marker', () => {
     const author = (rows: Parameters<typeof reviewAuthors>[1], commits: string[] = []): boolean =>
-      reviewerIsAuthor(reviewAuthors(held, rows, commits), lead);
+      reviewerIsAuthor(reviewAuthors(held, rows, commits, undefined, []), lead);
     expect(author([takeover, release, workerClaim])).toBe(true);
     const ownClaim = { ...workerClaim, sessionId: 'ses_lead', afterJson: takeover.afterJson };
     expect(author([ownClaim, takeover, release, workerClaim, marker])).toBe(true);

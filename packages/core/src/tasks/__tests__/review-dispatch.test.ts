@@ -512,6 +512,26 @@ describe('a reviewer named with cleo review request (T15055)', () => {
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
   });
 
+  it('re-review: only the newest request state counts; a PR-body name never revives a withdrawn CLI request', async () => {
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      withdraw: true,
+      reason: 'reassigned',
+    });
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      source: 'pr-body',
+    });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e51'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+  });
+
   it('a named reviewer whose agent ran a session that claimed the task is refused', async () => {
     const used = 'ses_20261217000000_a0a0a0';
     const now = new Date().toISOString();

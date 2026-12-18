@@ -316,7 +316,8 @@ const requestCommand = defineCommand({
     }
     try {
       // T15055: refuse before any row is written when the requester authored a named task.
-      if (args.withdraw !== true) await assertRequesterNotAuthor(root, taskIds);
+      if (args.withdraw !== true)
+        await assertRequesterNotAuthor(root, taskIds, process.env, { prNumber: pr });
       for (const taskId of taskIds)
         await recordReviewRequest(root, {
           taskId,

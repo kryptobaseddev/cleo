@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { ReviewDeps } from './review-verdict.js';
 
 /** The audit action a reviewer request or withdrawal is recorded under. */
 export const REVIEW_REQUEST_ACTION = 'review.request';
@@ -88,7 +89,9 @@ export async function recordReviewRequest(
   // T15055: an author may not name the reviewer of its own task.
   const requester =
     input.withdraw !== true && input.source !== 'pr-body'
-      ? await assertRequesterNotAuthor(projectRoot, [input.taskId], env)
+      ? await assertRequesterNotAuthor(projectRoot, [input.taskId], env, {
+          prNumber: input.prNumber,
+        })
       : null;
   // A PR body naming the author is judged (and held) by the gates; only a deliberate
   // request refuses at once. All agents share one gh login, so compare agent names.
@@ -135,6 +138,8 @@ export async function recordReviewRequest(
  * @param projectRoot - Project root.
  * @param taskIds - Every task the request names.
  * @param env - The caller's environment.
+ * @param pr - The PR, so a dispatch marker (T15055) is judged against its commits; without
+ *   it, or when they cannot be read, a dispatcher stays an author.
  * @returns The requester, or null when unbound.
  * @throws Error when the requester is an author (claim, hand-off, take-over or assignee) of any named task.
  */
@@ -142,10 +147,16 @@ export async function assertRequesterNotAuthor(
   projectRoot: string,
   taskIds: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
+  pr?: { prNumber: number; deps?: Pick<ReviewDeps, 'prCommitMessages' | 'prCommitTimes'> },
 ): Promise<{ sessionId: string; agentId: string } | null> {
-  const { CLAIM_AUTHOR_ACTIONS, resolveReviewer, reviewAuthors, reviewerIsAuthor } = await import(
-    './review-verdict.js'
-  );
+  const {
+    CLAIM_AUTHOR_ACTIONS,
+    defaultReviewDeps,
+    resolveReviewer,
+    reviewAuthors,
+    reviewerIsAuthor,
+  } = await import('./review-verdict.js');
+  const { TASK_CLAIM_DISPATCH_ACTION } = await import('../store/task-claim.js');
   let requester: { sessionId: string; agentId: string } | null;
   try {
     requester = await resolveReviewer(projectRoot, env);
@@ -158,7 +169,14 @@ export async function assertRequesterNotAuthor(
     const task = await accessor.loadSingleTask(taskId);
     if (task === null) continue;
     const rows = await accessor.queryAuditLog({ taskIds: [taskId], actions: CLAIM_AUTHOR_ACTIONS });
-    const authors = reviewAuthors(task, rows, []);
+    let messages: readonly string[] = [];
+    let times: readonly string[] | null = null;
+    if (pr !== undefined && rows.some((row) => row.action === TASK_CLAIM_DISPATCH_ACTION)) {
+      const deps = pr.deps ?? defaultReviewDeps;
+      messages = (await deps.prCommitMessages(projectRoot, pr.prNumber).catch(() => null)) ?? [];
+      times = (await deps.prCommitTimes?.(projectRoot, pr.prNumber).catch(() => null)) ?? null;
+    }
+    const authors = reviewAuthors(task, rows, messages, undefined, times);
     if (typeof task.assignee === 'string' && task.assignee !== '')
       authors.agentIds.push(task.assignee);
     if (reviewerIsAuthor(authors, requester))

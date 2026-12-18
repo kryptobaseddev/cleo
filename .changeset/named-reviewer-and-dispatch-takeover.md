@@ -13,7 +13,8 @@ identity could record verdicts (#3212, T14288).
   records counted verdicts under its own session, bound to the PR head, only
   when the request was made by a bound session that is not an author of the
   task. An author's request is refused, and a reviewer named only in the PR
-  body or by an unbound caller gets no verdict path. The verdict is refused
+  body or by an unbound caller gets no verdict path. Only the newest request
+  row counts, so a withdrawn request is not revived by a later PR-body name. The verdict is refused
   when the reviewer is an author, or when any author session ran under its
   agent id. A shadow verdict, a
   dispatched session or a dispatched reviewer id still needs its dispatch and
@@ -22,6 +23,8 @@ identity could record verdicts (#3212, T14288).
   session took the task over from an expired claim at most 10 minutes earlier
   and recorded nothing on the task since except claim and spawn steps, a
   `task_claim_dispatch` audit row marks it. The window runs from the take-over
-  row, so lease renewals cannot stretch it. The review author check
+  row, so lease renewals cannot stretch it. At review time the marker counts
+  only when every PR commit is dated after it; with an earlier commit, or
+  commit times that cannot be read, the dispatcher stays an author. The review author check
   then leaves that session out, unless it claimed the task another way, still
   holds it, or signed a commit on the PR.
