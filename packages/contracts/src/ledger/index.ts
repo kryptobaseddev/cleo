@@ -19,8 +19,7 @@
 import { z } from 'zod';
 import { Hlc } from '../cloud/ids.js';
 
-/** The transaction format version this build writes and reads (`LedgerTxn.v`). */
-export const LEDGER_TXN_VERSION = 1;
+export { LEDGER_TXN_VERSION } from './version.js';
 
 /**
  * A typed wire value: a string, null, a safe integer, or a typed escape for an

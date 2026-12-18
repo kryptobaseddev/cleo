@@ -538,7 +538,7 @@ async function runMainWithLafsEnvelope(
   //
   // The dynamic import keeps the lafs symbol off the help / version fast-path
   // (already short-circuited above).
-  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
+  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs/envelope');
   const collector = new WarningCollector();
   // T13159: load what runs after the command (teardown, error renderer) NOW,
   // while the files exist. A long command can outlive an in-place upgrade that

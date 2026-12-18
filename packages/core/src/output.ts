@@ -23,7 +23,8 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import type { LafsEnvelope, LafsError, LafsSuccess } from '@cleocode/contracts';
 import type { CliEnvelope, CliEnvelopeError, CliMeta, LAFSPage, Warning } from '@cleocode/lafs';
-import { getCurrentWarningCollector, validateEnvelope } from '@cleocode/lafs';
+import { getCurrentWarningCollector } from '@cleocode/lafs/envelope';
+import { validateEnvelope } from '@cleocode/lafs/validateEnvelope';
 import { CleoError } from './errors.js';
 // Imported AFTER context-alert deliberately: that module already pulls in
 // `../paths.js`, so this adds no new edge — but placing it EARLIER changes

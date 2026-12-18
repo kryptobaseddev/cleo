@@ -79,7 +79,7 @@ import type {
   StoreRestoreIntentMarker,
 } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { pushWarning } from '@cleocode/lafs';
+import { pushWarning } from '@cleocode/lafs/envelope';
 import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';

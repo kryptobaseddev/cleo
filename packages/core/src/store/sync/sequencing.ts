@@ -31,7 +31,9 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { LedgerActor, LedgerOp, type LedgerWireValue } from '@cleocode/contracts/ledger';
+import type * as Ledger from '@cleocode/contracts/ledger';
+import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { lazyModule } from '../../lib/load-esm-sync.js';
 import {
   actorOpOf,
   type FieldStateSnapshot,
@@ -41,6 +43,9 @@ import {
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
+
+/** The ledger schemas, loaded (with zod) on first validation. */
+const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
 
 /** The foreign-touch index's bound (spec R7-6). */
 export const FOREIGN_TOUCH_MAX = 200_000;
@@ -345,7 +350,7 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
     let actor: LedgerActor | null = null;
     if (t.actor?.startsWith('{')) {
       try {
-        const parsed = LedgerActor.safeParse(JSON.parse(t.actor));
+        const parsed = ledger().LedgerActor.safeParse(JSON.parse(t.actor));
         if (parsed.success) actor = parsed.data;
       } catch {
         actor = null;
@@ -356,7 +361,7 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map((o) =>
-        LedgerOp.parse(JSON.parse(o.body)),
+        ledger().LedgerOp.parse(JSON.parse(o.body)),
       ),
     };
   });
