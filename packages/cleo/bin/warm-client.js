@@ -41,9 +41,9 @@ export const WARM_COMMANDS = Object.freeze(['show', 'current']);
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
 const DEFAULT_FIRST_FRAME_MS = 3000;
-/** Must equal WARM_LOCK_STALE_MS in src/cli/warm/protocol.ts. */
+/** Must equal WARM_LOCK_STALE_MS in src/cli/warm/lifecycle.ts. */
 export const WARM_LOCK_STALE_MS = 30_000;
-/** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/protocol.ts. */
+/** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/lifecycle.ts. */
 export const WARM_DAEMON_HEAP_MB = 1536;
 
 /**
@@ -127,7 +127,7 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
       import('node:crypto'),
       import('node:fs'),
     ]);
-    // Must match WARM_RUN_DIR, WARM_LOCK_NAME and WARM_LOG_NAME in src/cli/warm/protocol.ts.
+    // Must match WARM_RUN_DIR, WARM_LOCK_NAME and WARM_LOG_NAME in src/cli/warm/lifecycle.ts.
     const dir = join(cleoHome, 'run');
     const lock = join(dir, 'warm.lock');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

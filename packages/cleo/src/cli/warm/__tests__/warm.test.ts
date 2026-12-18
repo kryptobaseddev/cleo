@@ -22,6 +22,7 @@ import {
   warmPaths,
 } from '../../../../bin/warm-client.js';
 import { settleThenExit } from '../../lib/settle-then-exit.js';
+import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from '../lifecycle.js';
 import {
   WARM_COMMANDS,
   WARM_DAEMON_FLAG,
@@ -30,9 +31,6 @@ import {
   WARM_FRAME_STDERR,
   WARM_FRAME_STDOUT,
   WARM_PROTOCOL_VERSION,
-  WARM_RUN_DIR,
-  WARM_SOCKET_NAME,
-  WARM_TOKEN_NAME,
 } from '../protocol.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 

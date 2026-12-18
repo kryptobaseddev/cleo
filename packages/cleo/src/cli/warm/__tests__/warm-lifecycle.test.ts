@@ -28,11 +28,13 @@ import {
   socketIsLive,
   spawnWarmDaemon,
   stopWarmDaemon,
+  WARM_DAEMON_HEAP_MB,
+  WARM_LOCK_STALE_MS,
+  WARM_START_NONCE_ENV,
   type WarmRunPaths,
   warmDaemonStatus,
   warmRunPaths,
 } from '../lifecycle.js';
-import { WARM_DAEMON_HEAP_MB, WARM_LOCK_STALE_MS, WARM_START_NONCE_ENV } from '../protocol.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 
 /** The fake daemon: run directory is its cwd (the spawners set it). */

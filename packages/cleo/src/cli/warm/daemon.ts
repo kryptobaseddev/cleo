@@ -24,11 +24,11 @@ import { fileURLToPath } from 'node:url';
 import {
   readWarmState,
   releaseStartLock,
+  WARM_START_NONCE_ENV,
   type WarmDaemonState,
   warmRunPaths,
   writeWarmState,
 } from './lifecycle.js';
-import { WARM_START_NONCE_ENV } from './protocol.js';
 import { startWarmServer } from './server.js';
 
 /** What the CLI entry hands the daemon. */
