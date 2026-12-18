@@ -2860,6 +2860,19 @@ export {
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
 } from './gc/cleanup.js';
+// T15068 — scratch API: every CLEO temp dir, with owner, purpose and expiry.
+export {
+  type AllocateScratchOptions,
+  allocateScratch,
+  DEFAULT_SCRATCH_TTL_MS,
+  releaseScratch,
+  SCRATCH_ORPHAN_GRACE_MS,
+  type ScratchRecord,
+  type ScratchRemovalReason,
+  type SweepScratchOptions,
+  type SweepScratchResult,
+  sweepScratch,
+} from './paths.js';
 // T11568 — coordinated CLI teardown: terminates the brain-writer worker thread
 // + log file + DB handles so short-lived commands exit rc:0 instead
 // of hanging on a live MessagePort.

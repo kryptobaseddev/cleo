@@ -55,7 +55,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -103,7 +102,7 @@ import { extract as tarExtract } from 'tar';
 import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { currentDeviceId } from '../nexus/path-map.js';
-import { getCleoHome, resolveOrCwd } from '../paths.js';
+import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
 import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
@@ -271,6 +270,11 @@ export const VAULT_GLOBAL_EXCLUSIONS = {
     'decide/spend.json':
       "this machine's decision spend ledger (in-flight reservations); never in a vault snapshot",
     'decide/budget.json': "this machine's decision request token bucket; never in a vault snapshot",
+    // A pre-consolidation copy of a legacy store (`cleo-pre-cleo.db.bak`): its
+    // old schema holds credentials the redaction list does not name, and the
+    // live store already carries its data (T15088).
+    '*.db.bak':
+      'legacy store backup left by a migration (machine-local); never in a vault snapshot',
   },
 } as const;
 
@@ -1293,8 +1297,9 @@ function sectionScan(t: VaultTarget): {
   };
 }
 
+/** A registered scratch dir (T15068); callers remove it, and a sweep drops the stale record. */
 function tempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return allocateScratch({ owner: 'cloud/nexus-vault', purpose: prefix });
 }
 
 /** `cleo cloud push`. */
@@ -1526,7 +1531,7 @@ async function parentLocalRows(
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
     return (await snapshotManifest(extractDir, manifest, t)).localRows;
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -1934,7 +1939,7 @@ async function pushJournalCheckpoint(
         throw err;
       }
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      releaseScratch(work);
     }
   }
 }
@@ -2135,7 +2140,7 @@ async function pushNexusVaultImpl(
       throw err;
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -2598,7 +2603,7 @@ async function enableSyncPushImpl(
         }
         throw err;
       } finally {
-        fs.rmSync(work, { recursive: true, force: true });
+        releaseScratch(work);
       }
     }
 
@@ -2953,7 +2958,7 @@ async function withMergedScratch<T>(
       baselineHandle.close();
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -3626,7 +3631,7 @@ async function safetyInventory(
     for (const d of section?.databases ?? []) out.set(d.relPath, null);
     return out;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    releaseScratch(dir);
   }
 }
 
@@ -3878,7 +3883,7 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -4295,7 +4300,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       warnings,
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 

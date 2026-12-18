@@ -410,6 +410,7 @@ export type {
   TaskPopulation,
   TaskQueryFilters,
   TaskRowIdentity,
+  TaskText,
   TaskWriteGuard,
   TransactionAccessor,
 } from './data-accessor.js';

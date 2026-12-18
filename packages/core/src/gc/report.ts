@@ -309,7 +309,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
               dryRun: `ls -d ${join(root.root, prefix)}*`,
               apply: null,
               note: g.registered
-                ? `cleo gc temp scans only ${tmpdir()}, not ${root.root}: no CLEO command removes these yet.`
+                ? `cleo gc temp scans only ${tmpdir()}, not ${root.root}: no CLEO command removes these yet.` // scratch-allowed: names the temp root gc temp scans
                 : `${prefix} is not in CLEO_TEMP_PREFIXES (packages/core/src/gc/cleanup.ts), so cleo gc temp never removes it: register the prefix, or remove the dirs by hand once no process uses them.`,
             },
         needsOwnerChoice: !removable,
@@ -503,7 +503,7 @@ export function scanTempRoots(
   deadline: number,
   measure: GcSizeReader,
 ): GcTempRoot[] {
-  const gcTempRoot = canonical(tmpdir());
+  const gcTempRoot = canonical(tmpdir()); // scratch-allowed: compares against the temp root gc temp scans
   const seen = new Set<string>();
   const out: GcTempRoot[] = [];
   for (const raw of roots) {
@@ -733,7 +733,7 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
     started,
   );
   const tempRoots = scanTempRoots(
-    opts.tempRoots ?? (process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp']),
+    opts.tempRoots ?? (process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp']), // scratch-allowed: temp roots to report
     deadline,
     sizes.read,
   );

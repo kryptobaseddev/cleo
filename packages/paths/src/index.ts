@@ -39,6 +39,7 @@ export {
   getCanonicalTemplatesTildePath,
   getCleoHome,
   getCleoPlatformPaths,
+  getCleoScratchRoot,
   getCleoStateDir,
   getCleoSystemInfo,
   getCleoTemplatesTildePath,
