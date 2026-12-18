@@ -12,7 +12,9 @@
  * @epic T12497
  */
 
+import { execFileSync } from 'node:child_process';
 import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
 import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -390,14 +392,16 @@ const DISPATCH_STEP_ACTIONS = new Set([
  * {@link DISPATCH_TAKEOVER_WINDOW_MS} old and nothing but claim and spawn steps was
  * recorded on the task in its session since. The window runs from the durable
  * take-over row, so lease renewals (which write no row) cannot stretch it, and a lead
- * that holds the task to work on it and spawns later stays an author. Best-effort: a
- * failed write leaves the dispatcher an author, as before.
+ * that holds the task to work on it and spawns later stays an author. The marker records
+ * the commit the worker starts from ({@link SpawnHead}); with no answer from git, no marker
+ * is written. Best-effort: a failed write leaves the dispatcher an author, as before.
  */
 async function recordDispatchTakeover(
   acc: DataAccessor,
   taskId: string,
   dispatcher: { id: string; agentHandle?: string | null },
   worker: { sessionId: string; agentId: string | null },
+  spawnHead: () => SpawnHead | null,
 ): Promise<void> {
   try {
     const rows = await acc.queryAuditLog({ taskIds: [taskId] });
@@ -441,6 +445,10 @@ async function recordDispatchTakeover(
         !DISPATCH_STEP_ACTIONS.has(r.action),
     );
     if (worked) return;
+    // T15055: a git commit writes no audit row, so the marker records the commit the worker
+    // starts from; the review check clears the dispatcher only from a clean head.
+    const head = spawnHead();
+    if (head === null) return;
     await acc.appendLog({
       action: TASK_CLAIM_DISPATCH_ACTION,
       taskId,
@@ -450,6 +458,9 @@ async function recordDispatchTakeover(
       details: {
         dispatcherSessionId: dispatcher.id,
         takeoverAt: first,
+        headSha: head.headSha,
+        baseSha: head.baseSha,
+        clean: head.clean,
         workerSessionId: worker.sessionId,
         workerAgentId: worker.agentId,
       },
@@ -458,6 +469,58 @@ async function recordDispatchTakeover(
     // the dispatcher stays an author of the task
   }
 }
+
+/** The commit a spawned worker starts from (T15055). */
+export interface SpawnHead {
+  /** The task branch head (local, else remote), or the base when the branch does not exist yet. */
+  headSha: string;
+  /** The base the branch is judged against (`origin/HEAD`, else `origin/main`). */
+  baseSha: string;
+  /** Whether every existing task branch head is an ancestor of the base: no commits of its own. */
+  clean: boolean;
+}
+
+/** Reads the {@link SpawnHead} of a task, or null when git cannot answer. Injected by tests. */
+export type SpawnHeadProbe = (projectRoot: string, taskId: string) => SpawnHead | null;
+
+/**
+ * The default {@link SpawnHeadProbe}: `task/<taskId>` (local and `origin/`) against
+ * `origin/HEAD`, else `origin/main`, in the project's git clone (T15055).
+ */
+export const probeSpawnHead: SpawnHeadProbe = (projectRoot, taskId) => {
+  const git = (args: string[]): string =>
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 30_000,
+      }),
+    ).trim();
+  const sha = (ref: string): string | null => {
+    try {
+      const s = git(['rev-parse', '--verify', '-q', ref + '^{commit}']);
+      return /^[0-9a-f]{40}$/.test(s) ? s : null;
+    } catch {
+      return null;
+    }
+  };
+  const baseSha = sha('refs/remotes/origin/HEAD') ?? sha('refs/remotes/origin/main');
+  if (baseSha === null) return null;
+  const branches = [sha(`refs/heads/task/${taskId}`), sha(`refs/remotes/origin/task/${taskId}`)];
+  const heads = branches.filter((b): b is string => b !== null);
+  const clean = heads.every((b) => {
+    try {
+      git(['merge-base', '--is-ancestor', b, baseSha]);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return { headSha: heads[0] ?? baseSha, baseSha, clean };
+};
 
 /**
  * What {@link claimSpawnedTask} changed, so a failed spawn can undo it with
@@ -489,6 +552,7 @@ export interface SpawnClaimReceipt {
  * @param projectRoot - Project root.
  * @param taskId - The task being spawned.
  * @param identity - The spawned agent's session and agent id.
+ * @param probe - Reads the commit the worker starts from, for the dispatch marker (T15055).
  * @returns The lease taken and the lease it replaced (for rollback).
  * @throws CleoError `E_TASK_CLAIMED` when another session holds the task.
  * @example
@@ -500,6 +564,7 @@ export async function claimSpawnedTask(
   projectRoot: string,
   taskId: string,
   identity: { sessionId: string; agentId: string | null },
+  probe: SpawnHeadProbe = probeSpawnHead,
 ): Promise<SpawnClaimReceipt> {
   const acc = await getTaskAccessor(projectRoot);
   const task = await acc.loadSingleTask(taskId);
@@ -521,7 +586,9 @@ export async function claimSpawnedTask(
     handoffFrom: orchestrator?.id ?? null,
   });
   if (claim && orchestrator && orchestrator.id !== identity.sessionId) {
-    await recordDispatchTakeover(acc, taskId, orchestrator, identity);
+    await recordDispatchTakeover(acc, taskId, orchestrator, identity, () =>
+      probe(projectRoot, taskId),
+    );
   }
   return { claim, previous: task.claim ?? null };
 }

@@ -23,8 +23,10 @@ identity could record verdicts (#3212, T14288).
   session took the task over from an expired claim at most 10 minutes earlier
   and recorded nothing on the task since except claim and spawn steps, a
   `task_claim_dispatch` audit row marks it. The window runs from the take-over
-  row, so lease renewals cannot stretch it. At review time the marker counts
-  only when every PR commit is dated after it; with an earlier commit, or
-  commit times that cannot be read, the dispatcher stays an author. The review author check
+  row, so lease renewals cannot stretch it. The marker records the task
+  branch head the worker starts from. At review time it counts only when that
+  head carried no commits of its own beyond the base at hand-off and every PR
+  commit lies in recordedHead..prHead (checked by git ancestry, never by
+  commit dates, which can be forged); otherwise the dispatcher stays an author. The review author check
   then leaves that session out, unless it claimed the task another way, still
   holds it, or signed a commit on the PR.

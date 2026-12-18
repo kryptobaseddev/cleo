@@ -147,10 +147,11 @@ export async function assertRequesterNotAuthor(
   projectRoot: string,
   taskIds: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
-  pr?: { prNumber: number; deps?: Pick<ReviewDeps, 'prCommitMessages' | 'prCommitTimes'> },
+  pr?: { prNumber: number; deps?: Pick<ReviewDeps, 'prCommitMessages' | 'prCommitsFrom'> },
 ): Promise<{ sessionId: string; agentId: string } | null> {
   const {
     CLAIM_AUTHOR_ACTIONS,
+    clearedDispatchHeads,
     defaultReviewDeps,
     resolveReviewer,
     reviewAuthors,
@@ -170,13 +171,13 @@ export async function assertRequesterNotAuthor(
     if (task === null) continue;
     const rows = await accessor.queryAuditLog({ taskIds: [taskId], actions: CLAIM_AUTHOR_ACTIONS });
     let messages: readonly string[] = [];
-    let times: readonly string[] | null = null;
+    let cleared: ReadonlySet<string> | null = null;
     if (pr !== undefined && rows.some((row) => row.action === TASK_CLAIM_DISPATCH_ACTION)) {
       const deps = pr.deps ?? defaultReviewDeps;
       messages = (await deps.prCommitMessages(projectRoot, pr.prNumber).catch(() => null)) ?? [];
-      times = (await deps.prCommitTimes?.(projectRoot, pr.prNumber).catch(() => null)) ?? null;
+      cleared = await clearedDispatchHeads(projectRoot, pr.prNumber, rows, deps);
     }
-    const authors = reviewAuthors(task, rows, messages, undefined, times);
+    const authors = reviewAuthors(task, rows, messages, undefined, cleared);
     if (typeof task.assignee === 'string' && task.assignee !== '')
       authors.agentIds.push(task.assignee);
     if (reviewerIsAuthor(authors, requester))
