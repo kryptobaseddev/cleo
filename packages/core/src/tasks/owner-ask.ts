@@ -131,6 +131,9 @@ export interface AnswerOwnerResult {
 /** Process env shape read for the caller's session and harness. */
 type Env = Readonly<Record<string, string | undefined>>;
 
+/** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
+const UNPARKED_MARK = 'Parks no task.';
+
 /** Prefix of the asking-session line in a question's rationale. */
 const ASKED_BY = 'Asked by session ';
 
@@ -218,6 +221,7 @@ async function storeOwnerQuestion(
     rationale: [
       `Recommended: ${request.recommended.trim()}.`,
       `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+      ...(taskId === null ? [UNPARKED_MARK] : []),
     ].join(' '),
     confidence: 'medium',
     outcome: 'pending',
@@ -366,8 +370,13 @@ export async function answerOwner(
       },
     );
   }
-  // A question asked with askOwnerUnparked (machine maintenance, T15069) parks no task.
+  // Only a question asked with askOwnerUnparked (machine maintenance, T15069)
+  // parks no task; a task question that lost its task id is still refused.
   const taskId = asked.contextTaskId ?? null;
+  if (taskId === null && !asked.rationale.includes(UNPARKED_MARK)) {
+    // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
+    throw new CleoError(ExitCode.NOT_FOUND, `${input.decisionId} names no task to resume`);
+  }
 
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
   const session = await resolveBoundSessionId(projectRoot, env);

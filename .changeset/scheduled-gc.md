@@ -22,12 +22,15 @@ Each class has a policy (`GC_CLASS_POLICY`):
   `cleo briefing` and answered with `cleo ask answer <id> --option ...`. Only
   "Archive and remove" lets a later run dispose of them, through the disposal engine
   with `force` (a `refs/cleo/archive/` ref plus a patch before removal); "Keep them"
-  stops the question for those paths.
+  stops the question for those paths. An approved item stays approved until it is
+  handled, so a deadline or the item cap leaves the rest for the next run.
 
-Every applied removal is appended to `<cleoHome>/gc/receipts.jsonl` with its bytes,
-where it was archived and the command that undoes it. The last run (what it removed,
+Every removal writes an intent line to `<cleoHome>/gc/receipts.jsonl` before it starts
+and its receipt (bytes, where it was archived, the command that undoes it) after. The
+census child gives GC its own hard exit 90 s past the GC deadline, and the machine-wide
+classes and each project's approvals take separate claims. The last run (what it removed,
 freed and archived, and the approval state) is kept in `<cleoHome>/gc/scheduled.json`
-and shown by `cleo gc status`.
+and shown by `cleo gc status` and `cleo gc --report` (`lastScheduledRun`).
 
 `cleo ask` questions may now park no task (`askOwnerUnparked`); answering one records
 the answer without resuming a task, and `ownerAnswerOption` reads the chosen option

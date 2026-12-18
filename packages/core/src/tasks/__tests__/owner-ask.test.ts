@@ -295,4 +295,22 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     // No task was parked or resumed.
     expect((await coreTaskNext(env.tempDir, { brain: false })).suggestions[0]?.id).toBe('T001');
   });
+
+  it('T15069: a task question that lost its task id is still refused', async () => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    const stored = await storeDecision(env.tempDir, {
+      type: 'process',
+      decision: 'Owner question on T001 (2026-12-18T00:00:00Z): Which store keeps the cache?',
+      rationale: 'Recommended: SQLite. Asked by session none.',
+      confidence: 'medium',
+      outcome: 'pending',
+      alternatives: ['SQLite — One file', 'Redis — Fast fan-out'],
+      contextPhase: 'owner-question',
+      confirmationState: 'proposed',
+      decidedBy: 'agent',
+    });
+    await expect(
+      answerOwner(env.tempDir, { decisionId: stored.id, option: 'SQLite' }, headless(OWNER)),
+    ).rejects.toThrow(/names no task to resume/);
+  });
 });
