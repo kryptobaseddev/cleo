@@ -159,7 +159,13 @@ describe('warm CLI daemon (T15090)', () => {
       cleoHome: home,
       version: extra.version ?? VERSION,
       cwd: project,
-      env: { WARM_TEST_MARKER: 'caller', PATH: process.env['PATH'] ?? '' },
+      // Autostart (T15091) is covered by warm-lifecycle.test.ts; here no
+      // client may spawn a real daemon.
+      env: {
+        WARM_TEST_MARKER: 'caller',
+        PATH: process.env['PATH'] ?? '',
+        CLEO_WARM_AUTOSTART: '0',
+      },
       stdout,
       stderr,
       firstFrameMs: extra.firstFrameMs ?? 2000,

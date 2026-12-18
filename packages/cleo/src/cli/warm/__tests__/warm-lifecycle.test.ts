@@ -1,0 +1,219 @@
+/**
+ * Warm daemon lifecycle (T15091): autostart by the client on a miss (one start
+ * at a time, the call itself falls back), restart after a crash, idle and
+ * memory-cap exit, a second start refused while one runs, and
+ * `cleo daemon warm` status and stop.
+ *
+ * A small fake daemon stands in for `bin/warm-daemon.js` (which needs the
+ * built CLI): it listens where the real one does, records its state and
+ * releases the start lock with the nonce it was handed, as `daemon.ts` does.
+ *
+ * @task T15091
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  autostartWarmDaemon,
+  WARM_DAEMON_HEAP_MB as CLIENT_HEAP_MB,
+  WARM_LOCK_STALE_MS as CLIENT_LOCK_STALE_MS,
+  tryWarmCli,
+} from '../../../../bin/warm-client.js';
+import {
+  acquireStartLock,
+  pidAlive,
+  readWarmState,
+  socketIsLive,
+  spawnWarmDaemon,
+  stopWarmDaemon,
+  type WarmRunPaths,
+  warmDaemonStatus,
+  warmRunPaths,
+} from '../lifecycle.js';
+import { WARM_DAEMON_HEAP_MB, WARM_LOCK_STALE_MS, WARM_START_NONCE_ENV } from '../protocol.js';
+import { startWarmServer, type WarmServerHandle } from '../server.js';
+
+/** The fake daemon: run directory is its cwd (the spawners set it). */
+const FAKE_DAEMON = `
+import { createServer } from 'node:net';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const dir = process.cwd();
+const nonce = process.env.${WARM_START_NONCE_ENV};
+const socket = join(dir, 'warm.sock');
+rmSync(socket, { force: true });
+const server = createServer((s) => s.end());
+server.listen(socket, () => {
+  writeFileSync(join(dir, 'warm.json'), JSON.stringify({ pid: process.pid, version: 'fake',
+    startedAt: new Date().toISOString(), served: 0, rssMb: 1, lastRequestAt: null }));
+  try {
+    if (JSON.parse(readFileSync(join(dir, 'warm.lock'), 'utf8')).nonce === nonce)
+      rmSync(join(dir, 'warm.lock'));
+  } catch {}
+});
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+setTimeout(() => process.exit(0), 20000);
+`;
+
+/** Poll until the check holds (or about 5 s pass). */
+async function until(check: () => boolean | Promise<boolean>): Promise<boolean> {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+describe('warm daemon lifecycle (T15091)', () => {
+  let home: string;
+  let paths: WarmRunPaths;
+  let entry: string;
+  let handle: WarmServerHandle | null;
+
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'cwl-')));
+    paths = warmRunPaths(home);
+    entry = join(home, 'fake-daemon.mjs');
+    writeFileSync(entry, FAKE_DAEMON);
+    handle = null;
+  });
+
+  afterEach(async () => {
+    await handle?.close();
+    const pid = readWarmState(paths.state)?.pid;
+    if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** An in-process warm server on the user's socket. */
+  function serve(limits: { idleMs?: number; maxRssMb?: number } = {}, closed: string[] = []) {
+    return startWarmServer({
+      socketPath: paths.socket,
+      tokenPath: paths.token,
+      version: '1.0.0',
+      entryPath: '/pkg/dist/cli/index.js',
+      run: async () => {
+        process.stdout.write('ok\n');
+      },
+      onClose: (reason) => closed.push(reason),
+      ...limits,
+    });
+  }
+
+  it('keeps the client copies of the lifecycle constants in step', () => {
+    expect(CLIENT_LOCK_STALE_MS).toBe(WARM_LOCK_STALE_MS);
+    expect(CLIENT_HEAP_MB).toBe(WARM_DAEMON_HEAP_MB);
+  });
+
+  it('autostarts one daemon on a miss while the call itself falls back', async () => {
+    const env = { PATH: process.env['PATH'] ?? '' };
+    const [first, second] = await Promise.all([
+      autostartWarmDaemon(home, { env, entry }),
+      autostartWarmDaemon(home, { env, entry }),
+    ]);
+    // At most one start per user at a time.
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    // The daemon released the start lock once it listened.
+    expect(await until(() => !existsSync(paths.lock))).toBe(true);
+
+    const status = await warmDaemonStatus(paths);
+    expect(status).toMatchObject({ running: true, starting: false, version: 'fake', served: 0 });
+    expect(status.pid).toBeGreaterThan(0);
+    expect(status.rssMb).toBeGreaterThan(0);
+
+    expect(await stopWarmDaemon(paths)).toEqual({
+      stopped: true,
+      pid: status.pid,
+      reason: 'terminated',
+    });
+    expect((await warmDaemonStatus(paths)).running).toBe(false);
+    expect(await stopWarmDaemon(paths)).toEqual({
+      stopped: false,
+      pid: null,
+      reason: 'not running',
+    });
+  });
+
+  it('falls back and starts a fresh daemon when the last one crashed', async () => {
+    const first = await spawnWarmDaemon({ paths, entry, waitMs: 5000 });
+    if (!first.started) throw new Error('fake daemon did not start');
+    writeFileSync(paths.token, 'old-token');
+    // A crash leaves its token and a socket file that nothing listens on.
+    process.kill(first.pid, 'SIGKILL');
+    expect(await until(() => !pidAlive(first.pid))).toBe(true);
+    expect(existsSync(paths.socket)).toBe(true);
+    expect(await socketIsLive(paths.socket)).toBe(false);
+
+    const code = await tryWarmCli(['show', 'T1'], {
+      cleoHome: home,
+      version: '1.0.0',
+      env: { PATH: process.env['PATH'] ?? '' },
+      daemonEntry: entry,
+      firstFrameMs: 2000,
+    });
+    expect(code).toBeNull();
+    expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    expect(await until(() => (readWarmState(paths.state)?.pid ?? first.pid) !== first.pid)).toBe(
+      true,
+    );
+  });
+
+  it('refuses a second start while one runs, or while another start holds the lock', async () => {
+    handle = await serve();
+    await expect(spawnWarmDaemon({ paths, entry })).resolves.toMatchObject({
+      started: false,
+      reason: 'running',
+    });
+    await expect(serve()).rejects.toThrow(/already listens/);
+    await handle.close();
+    handle = null;
+
+    // A live start holds the lock (this process's pid): refused, not raced.
+    expect(acquireStartLock(paths.lock, 'other-start')).toBe(true);
+    await expect(spawnWarmDaemon({ paths, entry })).resolves.toMatchObject({
+      started: false,
+      reason: 'starting',
+      pid: process.pid,
+    });
+    expect((await warmDaemonStatus(paths)).starting).toBe(true);
+  });
+
+  it('replaces a stale start lock whose starter is gone', async () => {
+    mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(paths.lock, JSON.stringify({ pid: 2 ** 22 + 1, nonce: 'dead' }));
+    const result = await spawnWarmDaemon({ paths, entry, waitMs: 5000 });
+    expect(result).toMatchObject({ started: true });
+    expect(await socketIsLive(paths.socket)).toBe(true);
+  });
+
+  it('exits after the idle window and removes its socket and token', async () => {
+    const closed: string[] = [];
+    handle = await serve({ idleMs: 100 }, closed);
+    expect(await until(() => closed.length > 0)).toBe(true);
+    expect(closed).toEqual(['idle']);
+    expect(existsSync(paths.socket)).toBe(false);
+    expect(existsSync(paths.token)).toBe(false);
+    handle = null;
+  });
+
+  it('exits after a request that leaves it above its memory cap', async () => {
+    const closed: string[] = [];
+    handle = await serve({ maxRssMb: 1 }, closed);
+    const out: Buffer[] = [];
+    const code = await tryWarmCli(['show', 'T1'], {
+      cleoHome: home,
+      version: '1.0.0',
+      env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+      stdout: { write: (b: Uint8Array) => out.push(Buffer.from(b)) },
+      stderr: { write: () => true },
+    });
+    expect(code).toBe(0);
+    expect(Buffer.concat(out).toString()).toBe('ok\n');
+    expect(await until(() => closed.length > 0)).toBe(true);
+    expect(closed).toEqual(['memory']);
+    handle = null;
+  });
+});

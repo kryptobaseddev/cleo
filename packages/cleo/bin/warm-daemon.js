@@ -11,6 +11,10 @@
  * @task T15090
  */
 
+// T15091: a daemon started by a client inherits that client's environment.
+// Requests bring their own identity; drop the starter's so the daemon's own
+// teardown never acts as that session or agent.
+for (const key of ['CLEO_SESSION_ID', 'CLEO_AGENT_ID', 'CLEO_AGENT_ROLE']) delete process.env[key];
 Reflect.set(globalThis, Symbol.for('cleocode.cli.warmDaemon'), true);
 const { startWarmDaemon } = await import('../dist/cli/index.js');
 await startWarmDaemon();
