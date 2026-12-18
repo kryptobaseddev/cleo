@@ -734,6 +734,39 @@ export interface DisposeWorktreeOptions {
    * with `dryRun`; any other disposal scans afresh.
    */
   dependentsScan?: WorktreeDependentsScan;
+  /**
+   * The git reads of this checkout's content and commit proofs, made ahead by
+   * a listing that runs them concurrently (T15084). Used only with `dryRun`;
+   * any other disposal reads git afresh.
+   */
+  proofReads?: WorktreeProofReads;
+}
+
+/**
+ * One row of the binding-only worktree read (`cleo worktree list --bindings`,
+ * T15084): which task a checkout belongs to, with no disposal proof, task
+ * store or git history behind it. The same three values {@link WorktreeInfo}
+ * reports for that checkout.
+ *
+ * @task T15084
+ */
+export type WorktreeBinding = Pick<WorktreeInfo, 'path' | 'branch' | 'taskId'>;
+
+/**
+ * The git reads a disposal proof makes for one checkout, read ahead by
+ * `readWorktreeProofReads` so a listing can run them concurrently (T15084).
+ * The proof itself is unchanged: it judges these answers exactly as it judges
+ * its own git calls.
+ *
+ * @task T15084
+ */
+export interface WorktreeProofReads {
+  /** `git status --porcelain -z -uall --ignored=matching` stdout, or `null` when git failed. */
+  status: string | null;
+  /** Whether the checkout's `.pnpm-store` is a real pnpm store directory and nothing else (T14552). */
+  pnpmStore: boolean;
+  /** The commit proof's answer: why the commits are not preserved, or `null` when they are. */
+  unpreservedCommits: string | null;
 }
 
 /**

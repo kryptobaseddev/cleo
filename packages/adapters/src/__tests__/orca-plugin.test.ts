@@ -748,4 +748,14 @@ describe('Orca task binding', () => {
       await binding(async () => ({ ok: true, data: { worktrees: [row, row] } }), local),
     ).toBeNull();
   });
+
+  it('asks CLEO for the binding-only read, never the classified listing (T15084)', async () => {
+    const calls: Array<readonly string[]> = [];
+    const read = async (argv: readonly string[]) => {
+      calls.push(argv);
+      return { ok: true as const, data: { worktrees: [row] } };
+    };
+    expect(await binding(read, local)).toBe('T41');
+    expect(calls).toEqual([['worktree', 'list', '--bindings', '--json']]);
+  });
 });
