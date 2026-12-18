@@ -543,6 +543,52 @@ describe('carryMachineState', () => {
     }
   };
 
+  it('rolls back prior carry when local cleanup reaches the real frozen-doc DELETE guard (T15115)', () => {
+    const staged = frozenDocsDb('staged');
+    const live = projectDb('live');
+    const db = new DatabaseSync(staged);
+    db.exec(`CREATE TABLE _writer_queue (id TEXT PRIMARY KEY);
+      INSERT INTO _writer_queue VALUES ('snapshot');
+      CREATE TRIGGER fixture_docs_cleanup BEFORE DELETE ON _writer_queue
+      WHEN EXISTS (SELECT 1 FROM _sync_replica WHERE replica_id = 'r-live')
+      BEGIN DELETE FROM attachments WHERE id = 'staged'; END;`);
+    const replica = db.prepare('SELECT * FROM _sync_replica').all();
+    const guards = db
+      .prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+      .all();
+    db.close();
+    const stagedHash = crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex');
+    const sourceHash = crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex');
+
+    expect(() => carryMachineState(staged, live, 'project')).toThrow(
+      'docs moved to docs_attachments',
+    );
+    const restored = new DatabaseSync(staged);
+    try {
+      expect(restored.prepare('SELECT * FROM _sync_replica').all()).toEqual(replica);
+      expect(restored.prepare('SELECT * FROM _writer_queue').all()).toEqual([{ id: 'snapshot' }]);
+      expect(restored.prepare('SELECT * FROM attachments').all()).toEqual([{ id: 'staged' }]);
+      expect(
+        restored
+          .prepare(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+          )
+          .all(),
+      ).toEqual(guards);
+      expect(() => restored.exec('DELETE FROM attachments')).toThrow(
+        'docs moved to docs_attachments',
+      );
+    } finally {
+      restored.close();
+    }
+    expect(crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex')).toBe(
+      stagedHash,
+    );
+    expect(crypto.createHash('sha256').update(fs.readFileSync(live)).digest('hex')).toBe(
+      sourceHash,
+    );
+  });
+
   it('carries local-only rows into the staged copy and leaves syncing rows alone', () => {
     const staged = projectDb('staged', {
       tasks: [
