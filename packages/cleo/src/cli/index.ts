@@ -60,7 +60,7 @@ import {
 } from './lib/exit-path.js';
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
-import { settleThenExit } from './lib/settle-then-exit.js';
+import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
 import { normalizeGlobalValueFlags } from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
@@ -69,7 +69,6 @@ import { resolveOutputMode, setOutputMode } from './output-context.js';
 import { setProjectionOptOut } from './projection-context.js';
 import { resolveSubCommandForHelp } from './resolve-subcommand.js';
 import { setSummaryMode } from './summary-context.js';
-import { isWarmDaemonProcess } from './warm/protocol.js';
 
 // Node version guard — first executable statement. Runs before any command
 // dispatch (which lazily `import()`s @cleocode/core → node:sqlite), so an
