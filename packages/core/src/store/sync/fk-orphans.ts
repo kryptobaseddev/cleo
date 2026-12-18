@@ -15,7 +15,8 @@
  * - **unknown** (never seen): re-parent to the deterministic sentinel where
  *   the column defines one, else NULL where the column is nullable, else
  *   report. A conflict record is written in every case. The writes are an
- *   ordinary `repair` frame: captured, sealed, sent, so every replica
+ *   ordinary `write` frame (actor {@link FK_ORPHANS_ACTOR}; T15089):
+ *   captured, sealed, sent and rewound like any write, so every replica
  *   converges.
  *
  * Before `row_identity_synced` exists there is no merged state: the repair is
@@ -148,6 +149,13 @@ function nullable(db: DatabaseSync, table: string, column: string): boolean {
 // ---------------------------------------------------------------------------
 // The sentinel
 // ---------------------------------------------------------------------------
+
+/**
+ * The actor of an `fk_orphans` repair frame. Before T15089 the frame was a
+ * `repair` frame, sealed `via: 'repair'` like the journal-only repair diff;
+ * the actor tells those real writes apart from it.
+ */
+export const FK_ORPHANS_ACTOR = 'fk_orphans';
 
 /** Where the sentinel lives, and which orphaned children it may parent. */
 interface SentinelPolicy {
@@ -370,7 +378,9 @@ export function repairFkOrphans(
     // Never seen anywhere: sentinel, else NULL, else report; always a conflict.
     const done: Array<FkOrphan & { outcome: FkOrphanOutcome }> = [];
     withImmediateTransaction(db, () => {
-      const frame = openCaptureFrame(db, 'repair', 'fk_orphans');
+      // A real write (a sentinel row, a re-parent), so an ordinary `write`
+      // frame: a `repair` one would be sealed journal-only (T15089).
+      const frame = openCaptureFrame(db, 'write', FK_ORPHANS_ACTOR);
       for (const c of children) {
         const may = policy?.children[`${c.table}.${c.column}`];
         if (

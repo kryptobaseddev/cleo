@@ -38,6 +38,7 @@ import {
   readFieldFrontiers,
   readFieldLeaves,
 } from './field-leave.js';
+import { FK_ORPHANS_ACTOR } from './fk-orphans.js';
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
@@ -319,12 +320,29 @@ export function markSequenced(
 
 /** One sealed, unsequenced local transaction, with its ops (a rebase's unit). */
 export interface UnsequencedTxn extends LocalTxn {
-  /** The sealed transaction's kind (`_sync_txn.kind`: `write`, `repair`, …). */
-  readonly kind: string;
+  /**
+   * The transaction only journals rows as they already stood (T15089): a
+   * repair diff or rebind reconcile frame (`via` `repair` / `rebind`). An
+   * `fk_orphans` repair writes for real; before T15089 it was sealed as
+   * `via: 'repair'` too, and its actor tells it apart.
+   */
+  readonly journalOnly: boolean;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
   readonly ops: readonly LedgerOp[];
+}
+
+/**
+ * Whether a transaction's `via` names a journal-only writer (T15089): the
+ * repair diff (`repair`) or the rebind reconcile (`rebind`). Their ops record
+ * rows as they already stand and change no value.
+ *
+ * @param via - The transaction's `via`.
+ * @returns True for `repair` and `rebind`.
+ */
+export function isJournalVia(via: string): boolean {
+  return via === 'repair' || via === 'rebind';
 }
 
 /**
@@ -336,11 +354,11 @@ export interface UnsequencedTxn extends LocalTxn {
 export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.kind, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; kind: string; actor: string | null }>;
+    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   return txns.map((t) => {
     const local = unsequencedLocalTxn(db, t.txn) as LocalTxn;
@@ -355,7 +373,7 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
     }
     return {
       ...local,
-      kind: t.kind,
+      journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map((o) =>
