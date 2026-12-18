@@ -156,7 +156,11 @@ function refreshTriggers(db: DatabaseSync, snapshot: Snapshot): void {
 
 /** Read one table's columns directly. */
 function readColumns(db: DatabaseSync, table: string): SchemaColumn[] {
-  return db.prepare('SELECT name, type, pk FROM pragma_table_info(?)').all(table) as SchemaColumn[];
+  return db.prepare('SELECT name, type, pk FROM pragma_table_info(?)').all(table) as Array<{
+    name: string;
+    type: string;
+    pk: number;
+  }>;
 }
 
 /**
@@ -185,13 +189,13 @@ function observe(db: DatabaseSync, scope: Scope): () => void {
       throw err;
     }
   };
-  db.prepare = ((sql: string, ...rest: never[]) => {
+  db.prepare = (sql: string) => {
     if (statementMayChangeSchema(sql)) {
       scope.snapshot = undefined;
       scope.bypass = true;
     }
-    return prepare.call(db, sql, ...rest);
-  }) as DatabaseSync['prepare'];
+    return prepare.call(db, sql);
+  };
   return () => {
     if (ownExec) Object.defineProperty(db, 'exec', ownExec);
     else Reflect.deleteProperty(db, 'exec');
@@ -332,7 +336,7 @@ function readAllColumns(db: DatabaseSync, snapshot: Snapshot): Map<string, Schem
             AND (m.type = 'view' OR m.rootpage <> 0)
           ORDER BY m.name, p.cid`,
       )
-      .all() as Array<SchemaColumn & { tbl: string }>;
+      .all() as Array<{ tbl: string; name: string; type: string; pk: number }>;
     for (const { tbl, name, type, pk } of rows) {
       const list = columns.get(tbl) ?? [];
       list.push({ name, type, pk });

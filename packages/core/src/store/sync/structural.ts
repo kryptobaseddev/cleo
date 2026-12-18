@@ -217,7 +217,7 @@ export function touchSet(db: DatabaseSync, tables: readonly string[]): string[] 
          FROM main.sqlite_master m, pragma_foreign_key_list(m.name) f
         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'`,
     )
-    .all() as Array<FkRow & { child: string }>;
+    .all() as Array<{ child: string; table: string; on_update: string; on_delete: string }>;
   for (const fk of fks) {
     const acts =
       /CASCADE|SET NULL|SET DEFAULT/i.test(fk.on_delete) || /CASCADE/i.test(fk.on_update);
