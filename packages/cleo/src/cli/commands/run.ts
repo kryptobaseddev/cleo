@@ -154,13 +154,31 @@ export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>',
+      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Start a long-lived dev server, watcher or browser only with cleo run --class server -- <command...>: it runs supervised in the background with a heap cap, idle and maximum lifetime, a memory ceiling, and stops when your task or session ends',
   },
   args: {
     class: {
       type: 'string',
       description:
-        'Resource class: test, build, typecheck, install, scan, full-build, db (default: inferred from the command)',
+        'Resource class: test, build, typecheck, install, scan, full-build, db (default: inferred from the command), or server: start a long-lived server under supervision in the background (T15059)',
+    },
+    'ceiling-mb': {
+      type: 'string',
+      description:
+        'With --class server: memory ceiling of its whole process tree in MiB (default a quarter of RAM, at least 2 GiB; never above half of RAM)',
+    },
+    'idle-min': {
+      type: 'string',
+      description:
+        'With --class server: stop it after this many minutes without output (default 30)',
+    },
+    'ttl-min': {
+      type: 'string',
+      description: 'With --class server: stop it after this many minutes in total (default 240)',
+    },
+    purpose: {
+      type: 'string',
+      description: 'With --class server: why the server runs (shown in cleo session job list)',
     },
     wait: {
       type: 'boolean',
@@ -215,13 +233,35 @@ export const runCommand = defineCommand({
       );
     }
 
+    // T15059: a long-lived server runs supervised in the background, not admitted.
+    if (args.class === 'server') {
+      const { startServerFromCli } = await import('@cleocode/core/resources/supervised-server.js');
+      const started = await startServerFromCli({
+        argv,
+        cwd: process.cwd(),
+        sessionId: process.env.CLEO_SESSION_ID ?? null,
+        flags: {
+          ceilingMb: args['ceiling-mb'],
+          idleMinutes: args['idle-min'],
+          ttlMinutes: args['ttl-min'],
+          purpose: args.purpose,
+        },
+        supervisor: {
+          command: process.execPath,
+          args: [...process.argv.slice(1, 2), 'session', 'job', 'supervise'],
+        },
+      });
+      cliOutput(started, { command: 'run', operation: 'resources.run' });
+      return;
+    }
+
     // A watcher or server never exits: admitted, it would hold its slot (for
     // turbo/nx, the single machine-wide full-build slot) forever. An explicit
     // --class asserts a bounded job and skips the check (R7-2).
     if (args.class === undefined && isWatchCommand(argv)) {
       invalid(
         `cleo run refuses watch/dev/serve commands, which never exit and would hold a resource slot forever: ${argv.join(' ')}`,
-        'Run the watcher directly, without cleo run. If it is a bounded job, say so with --class (cleo run --class test -- <cmd>)',
+        'Start a server or watcher supervised: cleo run --class server -- <cmd>. If it is a bounded job, say so with --class (cleo run --class test -- <cmd>)',
         passthrough,
       );
     }

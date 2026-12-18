@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.19.0
+version: 2.20.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.19.0
+  version: 2.20.0
   tier: core
   install: harness
   covers:
@@ -25,11 +25,12 @@ metadata:
     - packages/cleo/src/cli/commands/complete.ts
     - packages/cleo/src/cli/commands/start.ts
     - packages/cleo/src/cli/commands/claim.ts
+    - packages/core/src/resources/supervised-server.ts
     - packages/core/src/doctor/container-reaper.ts
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-16
+  lastReviewed: 2026-12-18
   stability: stable
 ---
 
@@ -133,6 +134,13 @@ A database or service started for a test run must not outlive it. A `docker run`
 - One-shot: `docker run --rm --label cleo.task=T#### --label cleo.ttl=4h postgres:17 …`
 - Reused across runs: a named volume (`-v t####-pgdata:/var/lib/postgresql/data`) plus the same two labels, and stop the container when the task ends.
 - `cleo doctor system` reports long-running database containers and dangling volumes. `cleo doctor system --repair` lists, as a dry run, the STOPPED `cleo.ttl` containers that stopped longer ago than their ttl (or were created that long ago and never started), and the anonymous dangling volumes (including ones left by non-CLEO containers). `--repair --apply` removes only those. It never removes a running container: one running past its ttl since its last start is reported for you to stop. It never touches an unlabelled container or a named volume. Removing them is the owner's call, so relay the list through your orchestrator first.
+
+### Long-Lived Processes (dev servers, watchers, browsers)
+
+Start a dev server, watcher or browser only with `cleo run --class server -- <command>`: never directly, in the background (`&`), or with `nohup`. On 2026-12-18 an unsupervised next-server grew to about 62 GB, drove swap to 97% and stalled every worker on the machine.
+
+- The server runs supervised in the background with a heap cap derived from RAM, an idle window (default 30 min without output, `--idle-min`), a maximum lifetime (default 240 min, `--ttl-min`) and a memory ceiling for its whole process tree (default a quarter of RAM, `--ceiling-mb`). Over its ceiling it gets SIGTERM, then SIGKILL after a grace period.
+- The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo session resume`.
 
 ### Post-Execution
 

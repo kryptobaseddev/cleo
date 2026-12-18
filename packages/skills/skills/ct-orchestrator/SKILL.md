@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.35.0
+  version: 4.36.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-13
+  lastReviewed: 2026-12-18
   stability: stable
 ---
 
@@ -667,7 +667,10 @@ through `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75:
 not admitted yet, wait and retry). Never wrap `cleo run` or `cleo verify` in
 another queue or wrapper, never put one inside them (the lock systems
 deadlock), and never raise heap or worker counts (`NODE_OPTIONS`,
-`--maxWorkers`).
+`--maxWorkers`). Long-lived processes (dev servers, watchers, browsers) start
+only with `cleo run --class server -- <cmd>` (T15059): supervised, with a heap
+cap, idle and maximum lifetime and a memory ceiling, and stopped when the
+worker's task or session ends.
 
 A spawn prompt names the spawned project's own commands, read from its
 `.cleo/project-context.json` (`build.command`, `testing.command`), never
