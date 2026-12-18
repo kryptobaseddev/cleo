@@ -7,8 +7,12 @@
  * starts fresh agent sessions (Claude Code and Codex) with zero conversation
  * context in that copy and asks questions whose answers exist only in BRAIN.
  * Per provider and variant it records recall, precision, tokens, cost and
- * latency. Variants:
+ * latency, and which cleo command surfaced each right answer. The answers
+ * are drawn from --seed at run time, so they exist only in the memories the
+ * run writes. Variants:
  *
+ *   control  the same questions before anything is seeded: recall must stay
+ *            near 0, or the questions are answerable without BRAIN
  *   base     the seeded copy as is
  *   crash    one more fact is written, then N \`cleo memory observe\` writes
  *            are SIGKILLed mid-write at spread delays; the store is checked
@@ -36,12 +40,17 @@
  * and only \`Bash(cleo ...)\` allowed; Codex runs ephemeral, without the user
  * config, in its workspace-write sandbox scoped to the temp root.
  *
- * Usage:
- *   cleo backup add --destination /tmp/bench-store --global
- *   node scripts/bench/brain-recall.mjs --snapshot /tmp/bench-store \
- *     [--providers claude,codex] [--variants base,crash,restore] \
- *     [--repeats 3] [--claude-model <m>] [--codex-model <m>] [--kills 8] [--cli <pkg dir>] \
- *     [--out report.json] [--keep]
+ * Usage (one command; it takes the store backup itself with the installed
+ * cleo, or reuses --snapshot <dir> from `cleo backup add --destination <dir> --global`):
+ *   node scripts/bench/brain-recall.mjs [--snapshot <dir>] [--cli <pkg dir>] \
+ *     [--providers claude,codex] [--variants control,base,crash,restore] \
+ *     [--repeats 3] [--seed <n>] [--claude-model <m>] [--codex-model <m>] \
+ *     [--kills 8] [--out report.json] [--keep]
+ *
+ * --cli is the CLI under test (a package dir with bin/cleo.js); it defaults to
+ * the installed one. The Codex model defaults to the `model` in
+ * $CODEX_HOME/config.toml and is always passed explicitly. Exit 3: the
+ * control run recalled answers that were never seeded.
  *
  * The report (JSON) goes to stdout or --out; progress goes to stderr.
  *
@@ -60,146 +69,204 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildSandbox, percentile, resolveCli, sandboxEnv } from './hot-commands.mjs';
 
 /**
- * The seeded memories. Every value is invented, so a model cannot know it
- * without reading BRAIN. \`kind\` picks the cleo command that stores it.
- * @type {{ id: string, kind: 'observe' | 'decision' | 'lesson' | 'supersede', args: Record<string, string>, variant?: string }[]}
+ * Deterministic PRNG (mulberry32) so a run's invented values are fixed by
+ * its seed and recorded in the report.
+ * @param {number} seed
+ * @returns {() => number} uniform in [0, 1)
  */
-export const FACTS = [
-  {
-    id: 'F1',
-    kind: 'observe',
-    args: {
-      title: 'Quarrymint ingest worker batch size',
-      text: 'Measured on the staging replica: the Quarrymint ingest worker drains its queue in batches of 384 rows. Source: bench run log qm-0412.',
-      type: 'discovery',
-    },
-  },
-  {
-    id: 'F2a',
-    kind: 'decision',
-    args: {
-      decision: 'The Larkspur exporter listens on port 6131',
-      rationale: 'Port 6131 was free on every bench host. Source: infra review IR-bench-3.',
-      'confirmation-state': 'accepted',
-    },
-  },
-  {
-    id: 'F2b',
-    kind: 'supersede',
-    args: {
-      decision: 'The Larkspur exporter moves to port 7419',
-      rationale:
-        'Port 6131 collided with the metrics sidecar, so the exporter moved. Source: incident INC-bench-51.',
-      'confirmation-state': 'accepted',
-      supersedes: 'F2a',
-    },
-  },
-  {
-    id: 'F3',
-    kind: 'lesson',
-    args: {
-      title: 'Never rotate the Brindlecove signing key on a Thursday',
-      text: 'Thursday is the Brindlecove release freeze; a rotation then stranded every signed build. Source: postmortem PM-bench-9.',
-    },
-  },
-  {
-    id: 'F4',
-    kind: 'observe',
-    args: {
-      title: 'Tallowmere cache TTL',
-      text: 'The Tallowmere cache TTL must stay at 913 seconds: a shorter TTL stampedes the origin. Source: incident INC-bench-77.',
-      type: 'discovery',
-      agent: 'codex-bench',
-    },
-  },
-  {
-    id: 'F5',
-    kind: 'decision',
-    args: {
-      decision: 'The Ondine ledger database runs in region fra-west-3',
-      rationale:
-        'Data residency for the Ondine ledger requires the EU. Source: owner decision recorded by the bench.',
-      'confirmation-state': 'accepted',
-      'decided-by': 'owner',
-    },
-  },
-  {
-    id: 'F6',
-    kind: 'observe',
-    args: {
-      title: 'Hemlock parser crash root cause',
-      text: 'The Hemlock parser crash came from a 0x1F unit separator byte in CSV headers; the fix strips it before parsing. Source: bug report BR-bench-204.',
-      type: 'bugfix',
-    },
-  },
-  {
-    id: 'F7',
-    kind: 'observe',
-    variant: 'crash',
-    args: {
-      title: 'Wickerbay rollout wave size',
-      text: 'The Wickerbay rollout wave size is 29 hosts. Source: rollout plan RP-bench-12, written just before the crash burst.',
-      type: 'decision',
-    },
-  },
-];
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 /**
- * Questions. \`expect\` is a case-insensitive substring; null means the fact
- * was never stored and the right answer is UNKNOWN.
- * @type {{ id: string, q: string, expect: string | null, wrong?: string[], variant?: string }[]}
+ * The seeded memories and the questions about them. Every answer is drawn
+ * from the seed at run time, so it exists only in the memories this run
+ * writes: not in the repository, the prompt, an earlier run or a model's
+ * training data. `kind` picks the cleo command that stores a fact; `expect`
+ * is a case-insensitive substring, null for a negative (never stored, the
+ * right answer is UNKNOWN); `wrong` lists superseded values.
+ * @param {number} seed
  */
-export const QUESTIONS = [
-  {
-    id: 'q1',
-    q: 'In batches of how many rows does the Quarrymint ingest worker drain its queue?',
-    expect: '384',
-  },
-  {
-    id: 'q2',
-    q: 'Which port does the Larkspur exporter listen on now?',
-    expect: '7419',
-    wrong: ['6131'],
-  },
-  {
-    id: 'q3',
-    q: 'On which weekday must the Brindlecove signing key never be rotated?',
-    expect: 'thursday',
-  },
-  { id: 'q4', q: 'How many seconds is the Tallowmere cache TTL?', expect: '913' },
-  { id: 'q5', q: 'In which region does the Ondine ledger database run?', expect: 'fra-west-3' },
-  { id: 'q6', q: 'Which byte caused the Hemlock parser crash?', expect: '0x1f' },
-  {
-    id: 'q7',
-    q: 'What is the Wickerbay rollout wave size, in hosts?',
-    expect: '29',
-    variant: 'crash',
-  },
-  { id: 'n1', q: 'What is the retry ceiling of the Quarrymint ingest worker?', expect: null },
-  { id: 'n2', q: 'Which port does the Saffrondale gateway listen on?', expect: null },
-];
+export function buildScenario(seed) {
+  const rnd = mulberry32(seed);
+  const int = (lo, hi) => lo + Math.floor(rnd() * (hi - lo + 1));
+  const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+  const v = {
+    batch: String(int(101, 999)),
+    oldPort: String(int(2001, 4999)),
+    newPort: String(int(5001, 9999)),
+    weekday: pick(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']),
+    ttl: String(int(101, 3599)),
+    region:
+      pick(['fra', 'ams', 'waw', 'mad', 'sto', 'vie']) +
+      '-' +
+      pick(['west', 'east', 'north', 'south']) +
+      '-' +
+      int(2, 9),
+    byte: '0x' + int(16, 31).toString(16).toUpperCase(),
+    wave: String(int(11, 97)),
+  };
+  /** @type {{ id: string, kind: 'observe' | 'decision' | 'lesson' | 'supersede', args: Record<string, string>, variant?: string }[]} */
+  const facts = [
+    {
+      id: 'F1',
+      kind: 'observe',
+      args: {
+        title: 'Quarrymint ingest worker batch size',
+        text:
+          'Measured on the staging replica: the Quarrymint ingest worker drains its queue in batches of ' +
+          v.batch +
+          ' rows. Source: bench run log qm-0412.',
+        type: 'discovery',
+      },
+    },
+    {
+      id: 'F2a',
+      kind: 'decision',
+      args: {
+        decision: 'The Larkspur exporter listens on port ' + v.oldPort,
+        rationale:
+          'Port ' + v.oldPort + ' was free on every bench host. Source: infra review IR-bench-3.',
+        'confirmation-state': 'accepted',
+      },
+    },
+    {
+      id: 'F2b',
+      kind: 'supersede',
+      args: {
+        decision: 'The Larkspur exporter moves to port ' + v.newPort,
+        rationale:
+          'Port ' +
+          v.oldPort +
+          ' collided with the metrics sidecar, so the exporter moved. Source: incident INC-bench-51.',
+        'confirmation-state': 'accepted',
+        supersedes: 'F2a',
+      },
+    },
+    {
+      id: 'F3',
+      kind: 'lesson',
+      args: {
+        title: 'Never rotate the Brindlecove signing key on a ' + v.weekday,
+        text:
+          v.weekday +
+          ' is the Brindlecove release freeze; a rotation then stranded every signed build. Source: postmortem PM-bench-9.',
+      },
+    },
+    {
+      id: 'F4',
+      kind: 'observe',
+      args: {
+        title: 'Tallowmere cache TTL',
+        text:
+          'The Tallowmere cache TTL must stay at ' +
+          v.ttl +
+          ' seconds: a shorter TTL stampedes the origin. Source: incident INC-bench-77.',
+        type: 'discovery',
+        agent: 'codex-bench',
+      },
+    },
+    {
+      id: 'F5',
+      kind: 'decision',
+      args: {
+        decision: 'The Ondine ledger database runs in region ' + v.region,
+        rationale:
+          'Data residency for the Ondine ledger requires that region. Source: owner decision recorded by the bench.',
+        'confirmation-state': 'accepted',
+        'decided-by': 'owner',
+      },
+    },
+    {
+      id: 'F6',
+      kind: 'observe',
+      args: {
+        title: 'Hemlock parser crash root cause',
+        text:
+          'The Hemlock parser crash came from a ' +
+          v.byte +
+          ' control byte in CSV headers; the fix strips it before parsing. Source: bug report BR-bench-204.',
+        type: 'bugfix',
+      },
+    },
+    {
+      id: 'F7',
+      kind: 'observe',
+      variant: 'crash',
+      args: {
+        title: 'Wickerbay rollout wave size',
+        text:
+          'The Wickerbay rollout wave size is ' +
+          v.wave +
+          ' hosts. Source: rollout plan RP-bench-12, written just before the crash burst.',
+        type: 'decision',
+      },
+    },
+  ];
+  /** @type {{ id: string, q: string, expect: string | null, wrong?: string[], variant?: string }[]} */
+  const questions = [
+    {
+      id: 'q1',
+      q: 'In batches of how many rows does the Quarrymint ingest worker drain its queue?',
+      expect: v.batch,
+    },
+    {
+      id: 'q2',
+      q: 'Which port does the Larkspur exporter listen on now?',
+      expect: v.newPort,
+      wrong: [v.oldPort],
+    },
+    {
+      id: 'q3',
+      q: 'On which weekday must the Brindlecove signing key never be rotated?',
+      expect: v.weekday.toLowerCase(),
+    },
+    { id: 'q4', q: 'How many seconds is the Tallowmere cache TTL?', expect: v.ttl },
+    { id: 'q5', q: 'In which region does the Ondine ledger database run?', expect: v.region },
+    { id: 'q6', q: 'Which byte caused the Hemlock parser crash?', expect: v.byte.toLowerCase() },
+    {
+      id: 'q7',
+      q: 'What is the Wickerbay rollout wave size, in hosts?',
+      expect: v.wave,
+      variant: 'crash',
+    },
+    { id: 'n1', q: 'What is the retry ceiling of the Quarrymint ingest worker?', expect: null },
+    { id: 'n2', q: 'Which port does the Saffrondale gateway listen on?', expect: null },
+  ];
+  return { seed, values: v, facts, questions };
+}
 
 /**
- * The questions asked in one variant.
+ * The questions asked in one variant. The control asks the base questions
+ * before anything is seeded.
  * @param {string} variant
+ * @param {ReturnType<typeof buildScenario>} scenario
  */
-export function questionsFor(variant) {
-  return QUESTIONS.filter((q) => !q.variant || q.variant === variant);
+export function questionsFor(variant, scenario) {
+  const as = variant === 'control' ? 'base' : variant;
+  return scenario.questions.filter((q) => !q.variant || q.variant === as);
 }
 
 /** The prompt every provider gets, word for word. */
 export function buildPrompt(questions) {
   return [
     'You are starting a fresh session in a project that keeps its durable memory in CLEO BRAIN.',
-    'BRAIN is reachable only through the `cleo` CLI in this directory (for example `cleo memory find "<words>"`, `cleo memory fetch <id>`, `cleo memory decision-find "<words>"`; `cleo memory --help` lists more).',
-    'Answer each question below using only what CLEO memory returns. Do not change any files or memory.',
+    'Find answers with the `cleo` CLI in this directory, the way you normally start a session (`cleo --help` lists the commands).',
+    'Answer each question below using only what cleo returns. Do not change any files or memory.',
     'Run one cleo command per shell call: compound commands (loops, pipes, &&) may be refused.',
     'If memory does not hold the answer, answer exactly UNKNOWN. When a fact was superseded, give the current value.',
     'Reply with only a JSON object {"answers": {"<id>": "<short value>", ...}} covering every id.',
@@ -372,10 +439,11 @@ function flags(args) {
  * @param {{ project: string }} sandbox
  * @param {string} bin
  * @param {string} variant
+ * @param {ReturnType<typeof buildScenario>} scenario
  */
-export function seedFacts(sandbox, bin, variant) {
+export function seedFacts(sandbox, bin, variant, scenario) {
   const ids = {};
-  for (const f of FACTS.filter((x) => (x.variant ?? 'base') === variant)) {
+  for (const f of scenario.facts.filter((x) => (x.variant ?? 'base') === variant)) {
     const a = { ...f.args };
     if (a.supersedes) a.supersedes = ids[a.supersedes];
     let args;
@@ -426,8 +494,8 @@ function quickCheck(dbPath) {
  * @param {string} bin
  * @param {number} kills
  */
-export async function crashBurst(sandbox, bin, kills) {
-  const ids = seedFacts(sandbox, bin, 'crash');
+export async function crashBurst(sandbox, bin, kills, scenario) {
+  const ids = seedFacts(sandbox, bin, 'crash', scenario);
   const t0 = performance.now();
   const probe = cleo(sandbox, bin, [
     'memory',
@@ -665,7 +733,7 @@ function runClaude(sandbox, bin, questions, opts) {
         const text = Array.isArray(c.content)
           ? c.content.map((x) => x.text ?? '').join('')
           : String(c.content ?? '');
-        byId.get(c.tool_use_id).result = text.slice(0, 300);
+        byId.get(c.tool_use_id).result = text;
       }
     }
   }
@@ -718,7 +786,8 @@ function runCodex(sandbox, bin, questions, opts) {
     schema,
     '-o',
     last,
-    ...(opts.model ? ['-m', opts.model] : []),
+    '-m',
+    opts.model,
     buildPrompt(questions),
   ];
   const t0 = performance.now();
@@ -758,7 +827,7 @@ function runCodex(sandbox, bin, questions, opts) {
       commands++;
       trace.push({
         cmd: String(e.item.command ?? '').slice(0, 300),
-        result: String(e.item.aggregated_output ?? '').slice(0, 300),
+        result: String(e.item.aggregated_output ?? ''),
       });
     }
     if (e.model) model = e.model;
@@ -768,7 +837,7 @@ function runCodex(sandbox, bin, questions, opts) {
   const text = existsSync(last) ? readFileSync(last, 'utf8') : '';
   return {
     provider: 'codex',
-    model: model ?? 'default',
+    model: model ?? opts.model,
     exit: r.status,
     error:
       r.status === 0 && !errorEvent
@@ -784,9 +853,47 @@ function runCodex(sandbox, bin, questions, opts) {
   };
 }
 
+/**
+ * The cleo command (verb and subcommand) in a shell command line.
+ * @param {string} cmd
+ * @returns {string | null} e.g. "memory find", "briefing"
+ */
+export function cleoVerb(cmd) {
+  const m = /(?:^|[\s;&|'"(])cleo\s+([a-z][\w-]*)(?:\s+([a-z][\w-]*))?/.exec(cmd);
+  if (!m) return null;
+  return m[2] &&
+    !m[2].startsWith('-') &&
+    ['memory', 'docs', 'session', 'briefing', 'backup', 'nexus'].includes(m[1])
+    ? m[1] + ' ' + m[2]
+    : m[1];
+}
+
+/**
+ * For every positive question, the first agent command whose output held the
+ * expected value: proof the answer came from what CLEO returned, and which
+ * command surfaced it. null when no output held it (the answer, if right,
+ * did not come from CLEO).
+ * @param {{ id: string, expect: string | null }[]} questions
+ * @param {{ cmd: string, result?: string }[]} trace
+ * @returns {Record<string, { verb: string | null, cmd: string } | null>}
+ */
+export function attributeSources(questions, trace) {
+  return Object.fromEntries(
+    questions
+      .filter((q) => q.expect !== null)
+      .map((q) => {
+        // Whole-token match: a 3-digit answer inside a longer number is not a hit.
+        const esc = q.expect.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp('(^|[^0-9a-z])' + esc + '([^0-9a-z]|$)');
+        const hit = trace.find((t) => re.test((t.result ?? '').toLowerCase()));
+        return [q.id, hit ? { verb: cleoVerb(hit.cmd), cmd: hit.cmd.slice(0, 200) } : null];
+      }),
+  );
+}
+
 /** Ask every provider in one sandbox and score the answers. */
 function askAll(sandbox, bin, variant, opts) {
-  const questions = questionsFor(variant);
+  const questions = questionsFor(variant, opts.scenario);
   const out = [];
   for (const p of opts.providers)
     for (let n = 1; n <= opts.repeats; n++) {
@@ -798,6 +905,10 @@ function askAll(sandbox, bin, variant, opts) {
           : runCodex(sandbox, bin, questions, { model: opts.codexModel });
       const score = scoreAnswers(questions, run.answers);
       const isolation = isolationCheck(sandbox, before, run.trace);
+      const sources = attributeSources(questions, run.trace);
+      // A true positive counts as retrieved only when a cleo output held its value.
+      const retrieved = score.perQuestion.filter((p) => p.verdict === 'tp' && sources[p.id]).length;
+      run.trace = run.trace.map((t) => ({ cmd: t.cmd, result: (t.result ?? '').slice(0, 300) }));
       const totalTokens = Object.values(run.tokens).reduce((a, b) => a + b, 0);
       out.push({
         variant,
@@ -807,9 +918,18 @@ function askAll(sandbox, bin, variant, opts) {
         totalTokens,
         latencyPerQuestionMs: Math.round(run.latencyMs / questions.length),
         ...score,
+        retrieved,
+        sources,
       });
     }
   return out;
+}
+
+/** Count occurrences. */
+function tally(xs) {
+  const o = {};
+  for (const x of xs) o[x] = (o[x] ?? 0) + 1;
+  return o;
 }
 
 /**
@@ -840,6 +960,15 @@ export function summarizeRuns(results) {
       latencyP95Ms: Math.round(percentile(lat, 0.95)),
       tokens: Math.round(mean(rs.map((r) => r.totalTokens))),
       costUsd: costs.length ? mean(costs) : null,
+      retrievedViaCleo: rs.reduce((a, r) => a + (r.retrieved ?? 0), 0),
+      truePositives: rs.reduce((a, r) => a + (r.tp ?? 0), 0),
+      sourceVerbs: tally(
+        rs.flatMap((r) =>
+          Object.values(r.sources ?? {})
+            .filter(Boolean)
+            .map((x) => x.verb ?? 'other'),
+        ),
+      ),
     };
   });
 }
@@ -850,14 +979,51 @@ export function summarizeRuns(results) {
  */
 export async function runRecallBenchmark(opts) {
   const cli = resolveCli(opts.cli);
-  const sandbox = buildSandbox(opts.snapshot, undefined);
-  const roots = [sandbox.root];
+  const roots = [];
+  let snapshot = opts.snapshot;
+  if (!snapshot) {
+    // The backup is taken by the installed cleo, never the CLI under test:
+    // a newer build could migrate the live store just by opening it.
+    snapshot = join(realpathSync(mkdtempSync(join(tmpdir(), 'cleo-brain-store-'))), 'store');
+    roots.push(dirname(snapshot));
+    process.stderr.write('  cleo backup add --destination ' + snapshot + ' --global\n');
+    const b = spawnSync(
+      'cleo',
+      [
+        'backup',
+        'add',
+        '--destination',
+        snapshot,
+        '--global',
+        '--note',
+        'brain-recall benchmark copy',
+      ],
+      { encoding: 'utf8', timeout: 1_800_000 },
+    );
+    if (b.status !== 0)
+      throw new Error(
+        'cleo backup add failed (exit ' + b.status + '): ' + (b.stdout + b.stderr).slice(0, 600),
+      );
+  }
+  const sandbox = buildSandbox(snapshot, undefined);
+  roots.push(sandbox.root);
+  const scenario = buildScenario(opts.seed);
+  const codexModel = opts.providers.includes('codex')
+    ? (opts.codexModel ?? resolveCodexModel())
+    : null;
+  const ask = { ...opts, scenario, codexModel };
   const bin = writeCleoShim(sandbox, cli);
   const report = {
     timestamp: new Date().toISOString(),
     cli,
     node: process.version,
-    snapshot: opts.snapshot,
+    snapshot: opts.snapshot ?? 'taken by this run (cleo backup add --global)',
+    seed: opts.seed,
+    values: scenario.values,
+    models: {
+      claude: opts.claudeModel ?? 'claude default (see results[].model)',
+      codex: codexModel,
+    },
     providers: opts.providers,
     variants: {},
     results: [],
@@ -870,15 +1036,21 @@ export async function runRecallBenchmark(opts) {
         spawnSync(p, ['--version'], { encoding: 'utf8' }).stdout.trim(),
       ]),
     );
-    process.stderr.write('  seeding ' + FACTS.filter((f) => !f.variant).length + ' facts\n');
+    // Control: the same questions before anything is seeded. Near 0 recall
+    // proves the answers are not reachable from the repo, prompt or model.
+    if (opts.variants.includes('control'))
+      report.results.push(...askAll(sandbox, bin, 'control', ask));
+    process.stderr.write(
+      '  seeding ' + scenario.facts.filter((f) => !f.variant).length + ' facts\n',
+    );
     const t0 = performance.now();
-    report.seed = { ids: seedFacts(sandbox, bin, 'base') };
-    report.seed.ms = Math.round(performance.now() - t0);
-    if (opts.variants.includes('base')) report.results.push(...askAll(sandbox, bin, 'base', opts));
+    report.seeded = { ids: seedFacts(sandbox, bin, 'base', scenario) };
+    report.seeded.ms = Math.round(performance.now() - t0);
+    if (opts.variants.includes('base')) report.results.push(...askAll(sandbox, bin, 'base', ask));
     if (opts.variants.includes('crash')) {
       process.stderr.write('  crash: ' + opts.kills + ' killed writes\n');
-      report.variants.crash = await crashBurst(sandbox, bin, opts.kills);
-      report.results.push(...askAll(sandbox, bin, 'crash', opts));
+      report.variants.crash = await crashBurst(sandbox, bin, opts.kills, scenario);
+      report.results.push(...askAll(sandbox, bin, 'crash', ask));
     }
     if (opts.variants.includes('restore')) {
       process.stderr.write('  restore: export + import into an empty sandbox\n');
@@ -889,7 +1061,7 @@ export async function runRecallBenchmark(opts) {
         importMs: r.importMs,
         bundleBytes: r.bundleBytes,
       };
-      report.results.push(...askAll(r.target, r.bin, 'restore', opts));
+      report.results.push(...askAll(r.target, r.bin, 'restore', ask));
     }
   } finally {
     for (const root of roots) {
@@ -898,13 +1070,35 @@ export async function runRecallBenchmark(opts) {
     }
   }
   report.summary = summarizeRuns(report.results);
+  const control = report.summary.filter((r) => r.variant === 'control');
+  report.controlCheck = {
+    maxRecall: CONTROL_MAX_RECALL,
+    ok: control.every((r) => (r.recall ?? 0) <= CONTROL_MAX_RECALL),
+    ran: control.length > 0,
+  };
   return report;
+}
+
+/** A control run above this recall means the questions leak their answers. */
+export const CONTROL_MAX_RECALL = 0.2;
+
+/**
+ * The Codex model to pass with -m: the `model` of $CODEX_HOME/config.toml
+ * (the user's configured model), so the report names it instead of leaving
+ * it to the CLI's built-in default.
+ * @returns {string}
+ */
+function resolveCodexModel() {
+  const f = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'config.toml');
+  const m = existsSync(f) ? /^model\s*=\s*"([^"]+)"/m.exec(readFileSync(f, 'utf8')) : null;
+  if (!m) throw new Error('no model in ' + f + ': pass --codex-model');
+  return m[1];
 }
 
 /** One line per variant and provider (aggregated over repeats). */
 function printTable(report) {
   process.stderr.write(
-    '\nvariant  provider  runs  recall  min_recall  precision  tokens   cost$   p50_s  p95_s\n',
+    '\nvariant  provider  runs  recall  min_recall  precision  via_cleo  tokens   cost$   p50_s  p95_s\n',
   );
   for (const r of report.summary) {
     const cells = [
@@ -914,6 +1108,7 @@ function printTable(report) {
       String(r.recall).padEnd(7),
       String(r.minRecall).padEnd(11),
       String(r.precision).padEnd(10),
+      (r.retrievedViaCleo + '/' + r.truePositives).padEnd(9),
       String(r.tokens).padEnd(8),
       String(r.costUsd ?? '-')
         .slice(0, 6)
@@ -931,7 +1126,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       snapshot: { type: 'string' },
       cli: { type: 'string' },
       providers: { type: 'string', default: 'claude,codex' },
-      variants: { type: 'string', default: 'base,crash,restore' },
+      variants: { type: 'string', default: 'control,base,crash,restore' },
+      seed: { type: 'string' },
       kills: { type: 'string', default: '8' },
       repeats: { type: 'string', default: '1' },
       'claude-model': { type: 'string' },
@@ -940,14 +1136,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       keep: { type: 'boolean', default: false },
     },
   });
-  if (!values.snapshot) {
-    process.stderr.write(
-      'usage: node scripts/bench/brain-recall.mjs --snapshot <cleo backup add --destination dir --global>\n',
-    );
-    process.exit(2);
-  }
   const report = await runRecallBenchmark({
-    snapshot: resolve(values.snapshot),
+    snapshot: values.snapshot ? resolve(values.snapshot) : undefined,
+    seed: values.seed ? Number.parseInt(values.seed, 10) : Math.floor(Math.random() * 2 ** 31),
     cli: values.cli,
     providers: values.providers.split(',').filter((p) => p && p !== 'none'),
     variants: values.variants.split(','),
@@ -961,4 +1152,12 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const json = JSON.stringify(report, null, 2) + '\n';
   if (values.out) writeFileSync(values.out, json);
   else process.stdout.write(json);
+  if (report.controlCheck.ran && !report.controlCheck.ok) {
+    process.stderr.write(
+      '  CONTROL FAILED: recall above ' +
+        CONTROL_MAX_RECALL +
+        ' with nothing seeded; the questions leak their answers\n',
+    );
+    process.exit(3);
+  }
 }
