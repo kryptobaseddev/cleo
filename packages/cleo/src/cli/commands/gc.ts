@@ -115,16 +115,25 @@ const statusCommand = defineCommand({
 
     try {
       const state = await readGCState(statePath);
+      // T15069: the scheduled policy run (safe-auto classes, owner approvals).
+      const { describeScheduledGcRun, readScheduledGcState } = await import(
+        '@cleocode/core/gc/scheduled.js'
+      );
+      const scheduled = readScheduledGcState();
       const diskStr =
         state.lastDiskUsedPct !== null ? `${state.lastDiskUsedPct.toFixed(1)}%` : 'unknown';
-      cliOutput(state, {
-        command: 'gc',
-        operation: 'gc.status',
-        message:
-          `Last run: ${state.lastRunAt ?? 'never'}, ` +
-          `Disk: ${diskStr}, ` +
-          `Escalation: ${state.escalationNeeded ? 'YES — run cleo gc run' : 'no'}`,
-      });
+      cliOutput(
+        { ...state, scheduled },
+        {
+          command: 'gc',
+          operation: 'gc.status',
+          message:
+            `Last run: ${state.lastRunAt ?? 'never'}, ` +
+            `Disk: ${diskStr}, ` +
+            `Escalation: ${state.escalationNeeded ? 'YES — run cleo gc run' : 'no'}; ` +
+            describeScheduledGcRun(scheduled.lastRun),
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(
@@ -349,13 +358,21 @@ export const gcCommand = defineCommand({
       projectRoot,
       ...(typeof args.stale === 'string' ? { staleAge: args.stale } : {}),
     });
-    cliOutput(report, {
-      command: 'gc',
-      operation: 'gc.report',
-      message:
-        `GC report (read-only) — disk ${formatBytes(report.disk.totalBytes)} in ${report.disk.items.length} items, ` +
-        `RAM ${formatBytes(report.ram.totalBytes)} in ${report.ram.items.length}, ` +
-        `stale ${report.stale.items.length}`,
-    });
+    // T15069: the last scheduled GC run, what it removed and freed.
+    const { describeScheduledGcRun, readScheduledGcState } = await import(
+      '@cleocode/core/gc/scheduled.js'
+    );
+    const lastScheduledRun = readScheduledGcState().lastRun;
+    cliOutput(
+      { ...report, lastScheduledRun },
+      {
+        command: 'gc',
+        operation: 'gc.report',
+        message:
+          `GC report (read-only) — disk ${formatBytes(report.disk.totalBytes)} in ${report.disk.items.length} items, ` +
+          `RAM ${formatBytes(report.ram.totalBytes)} in ${report.ram.items.length}, ` +
+          `stale ${report.stale.items.length}; ${describeScheduledGcRun(lastScheduledRun)}`,
+      },
+    );
   },
 });

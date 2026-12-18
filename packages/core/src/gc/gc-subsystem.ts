@@ -172,6 +172,9 @@ export function createGcSubsystem(cleoDir: string): Subsystem<GcSubsystemContext
             if (live !== undefined) {
               live.runs += 1;
             }
+            // T15069: the safe-auto GC classes, with receipts (claims its own interval).
+            const { runScheduledGc } = await import('./scheduled.js');
+            await runScheduledGc();
           } catch {
             // Log failures via stderr (redirected to gc.log by spawn)
             const currentState = await readGCState(statePath);
