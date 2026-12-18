@@ -11,7 +11,7 @@ import {
   schemaObjectSql,
   tableColumns,
   withSchemaSnapshot,
-} from '../schema-snapshot.js';
+} from '../sqlite-native.js';
 
 const open: DatabaseSync[] = [];
 

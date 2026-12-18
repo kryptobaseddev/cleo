@@ -21,7 +21,7 @@ import { migrateSync } from 'drizzle-orm/sqlite-core';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { readMigrationFilesCached } from './migration-files.js';
-import { schemaObjectExists, tableColumns } from './schema-snapshot.js';
+import { schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 

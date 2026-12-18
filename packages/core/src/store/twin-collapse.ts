@@ -228,7 +228,7 @@ import { blobFileForRow, pinBlob, restoreBlob } from './blob-keep.js';
 import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
 import { DRAINED_TWINS } from './row-identity-registry.js';
 import { transformColumnValue } from './schema/schema-utils.js';
-import { schemaObjectExists, schemaObjectSql } from './schema-snapshot.js';
+import { schemaObjectExists, schemaObjectSql } from './sqlite-native.js';
 import { withSuspectAccounting } from './sync/structural.js';
 
 const log = getLogger('twin-collapse');

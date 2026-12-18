@@ -63,7 +63,7 @@ import {
   resolveDualScopeDbPath,
   withStoreSchemaOwnership,
 } from '../dual-scope-db.js';
-import { withSchemaSnapshot } from '../schema-snapshot.js';
+import { withSchemaSnapshot } from '../sqlite-native.js';
 import { explainSchemaWriteDenial } from '../worktree-build-guard.js';
 
 /**

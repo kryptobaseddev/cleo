@@ -103,7 +103,7 @@ import {
   upgradeBrainFtsUpdateTriggers,
 } from './row-identity.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
-import { withSchemaSnapshot } from './schema-snapshot.js';
+import { withSchemaSnapshot } from './sqlite-native.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { captureOpenPassReadOnly, syncCaptureOpenPass } from './sync/capture.js';
 import { anySyncFlagOn } from './sync/flags.js';

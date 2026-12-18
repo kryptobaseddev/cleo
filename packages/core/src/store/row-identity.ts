@@ -88,7 +88,7 @@ import {
   UID_COLUMN,
   uidMissingWhere,
 } from './row-identity-registry.js';
-import { type SchemaObjectType, schemaObjectExists, tableColumns } from './schema-snapshot.js';
+import { type SchemaObjectType, schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { readSyncFlags } from './sync/flags.js';
 import {
   hasTriggerSuspendTable,

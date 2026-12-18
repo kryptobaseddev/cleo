@@ -39,7 +39,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
-import { schemaObjectExists } from '../schema-snapshot.js';
+import { schemaObjectExists } from '../sqlite-native.js';
 import { classifyTable } from '../table-classification.js';
 
 /** A trigger class. */

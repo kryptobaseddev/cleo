@@ -22,7 +22,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
-import { schemaObjectExists } from '../schema-snapshot.js';
+import { schemaObjectExists } from '../sqlite-native.js';
 
 /** The migrations sub-directory that holds the sync schema. */
 export const SYNC_SCHEMA_SET = 'sync-journal';

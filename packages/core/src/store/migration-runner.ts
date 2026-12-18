@@ -60,7 +60,7 @@ import {
   sanitizeMigrationStatements,
   tableExists,
 } from './migration-manager.js';
-import { schemaObjectExists, tableColumns } from './schema-snapshot.js';
+import { schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
