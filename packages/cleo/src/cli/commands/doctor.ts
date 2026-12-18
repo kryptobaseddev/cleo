@@ -840,7 +840,16 @@ export const doctorCommand = defineCommand({
       } else if (args['audit-worktrees']) {
         progress.step(0, 'Auditing orphaned agent worktrees');
         const { auditOrphanWorktrees } = await import('@cleocode/core/gc/index.js');
-        const checkResult = auditOrphanWorktrees();
+        const { loadActiveTaskIds } = await import('@cleocode/core/gc/cleanup.js');
+        const { computeProjectHash } = await import('@cleocode/paths');
+        // T15067: judge with the project's real preserve set, scoped to its hash
+        // directory, so the fix previews the same set (gc fails closed on none).
+        const projectRoot = getProjectRoot();
+        const checkResult = auditOrphanWorktrees(
+          undefined,
+          await loadActiveTaskIds(projectRoot),
+          computeProjectHash(projectRoot),
+        );
         progress.complete(`Worktree audit complete — ${checkResult.status}`);
 
         cliOutput(checkResult, { command: 'doctor', operation: 'doctor.audit-worktrees' });

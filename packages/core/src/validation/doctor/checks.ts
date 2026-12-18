@@ -1673,18 +1673,24 @@ export function checkNoLocalSchemas(projectRoot?: string): CheckResult {
  *
  * Lists all directories under `getCleoWorktreesRoot()` (the platform CLEO
  * data dir, where `cleo orchestrate spawn` provisions) whose names are NOT in the provided
- * `activeTaskIds` set. Surfaces them as a `warning` so the operator can
- * clean them with `cleo gc worktrees`.
+ * `activeTaskIds` set. Surfaces them as a `warning` whose fix is the
+ * `cleo gc worktrees --dry-run` call that previews exactly this set (same
+ * preserve set, same project scope). Without an active-task set nothing can be
+ * called orphaned, and `cleo gc worktrees` fails closed on an empty preserve
+ * set, so the check only counts the directories (`info`).
  *
  * @param worktreesRoot - Override for the worktrees root (testing).
  * @param activeTaskIds - Set of currently active task IDs to preserve.
+ * @param projectHash - Scope to one project's hash directory (the one `activeTaskIds` belongs to).
  * @returns CheckResult with orphan paths in `details.orphans`.
  *
  * @task T9043
+ * @task T15067
  */
 export function auditOrphanWorktrees(
   worktreesRoot?: string,
   activeTaskIds: Set<string> = new Set(),
+  projectHash?: string,
 ): CheckResult {
   const root = worktreesRoot ?? getCleoWorktreesRoot();
 
@@ -1717,8 +1723,8 @@ export function auditOrphanWorktrees(
   }
 
   const now = Date.now();
-  for (const projectHash of projectEntries) {
-    const projectDir = join(root, projectHash);
+  for (const hash of projectHash === undefined ? projectEntries : [projectHash]) {
+    const projectDir = join(root, hash);
     try {
       if (!statSync(projectDir).isDirectory()) continue;
     } catch {
@@ -1760,13 +1766,25 @@ export function auditOrphanWorktrees(
     };
   }
 
+  if (activeTaskIds.size === 0) {
+    return {
+      id: 'orphan_worktrees',
+      category: 'worktree',
+      status: 'info',
+      message: `${orphans.length} worktree director${orphans.length === 1 ? 'y' : 'ies'} found; no active-task set was given, so none is called orphaned`,
+      details: { root, orphans: [], worktrees: orphans.length },
+      fix: 'cleo doctor --audit-worktrees',
+    };
+  }
+
+  const scope = projectHash === undefined ? '' : ` --project-hash ${projectHash}`;
   return {
     id: 'orphan_worktrees',
     category: 'worktree',
     status: 'warning',
     message: `${orphans.length} orphaned worktree director${orphans.length === 1 ? 'y' : 'ies'} found`,
     details: { root, orphans, count: orphans.length },
-    fix: 'cleo gc worktrees --dry-run',
+    fix: `cleo gc worktrees --dry-run${scope} --preserve-tasks ${[...activeTaskIds].sort().join(',')}`,
   };
 }
 

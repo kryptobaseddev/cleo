@@ -70,7 +70,7 @@ describe('auditOrphanWorktrees', () => {
     const result = auditOrphanWorktrees(tempBase, new Set(['T1001']));
 
     expect(result.status).toBe('warning');
-    expect(result.fix).toBe('cleo gc worktrees --dry-run');
+    expect(result.fix).toBe('cleo gc worktrees --dry-run --preserve-tasks T1001');
     const orphans = result.details?.['orphans'] as Array<{ path: string }>;
     expect(orphans).toHaveLength(1);
     expect(orphans[0]!.path).toContain('T1002');
@@ -79,6 +79,26 @@ describe('auditOrphanWorktrees', () => {
   it('uses category worktree', () => {
     const result = auditOrphanWorktrees(tempBase);
     expect(result.category).toBe('worktree');
+  });
+
+  it('calls nothing orphaned without an active-task set, since gc would fail closed (T15067)', () => {
+    mkdirSync(join(tempBase, HASH, 'T1002'), { recursive: true });
+    const result = auditOrphanWorktrees(tempBase);
+    expect(result.status).toBe('info');
+    expect(result.details?.['orphans']).toEqual([]);
+    expect(result.details?.['worktrees']).toBe(1);
+    expect(result.fix).toBe('cleo doctor --audit-worktrees');
+  });
+
+  it('scopes to one project hash and names it in the fix (T15067)', () => {
+    mkdirSync(join(tempBase, HASH, 'T1002'), { recursive: true });
+    mkdirSync(join(tempBase, 'other-hash', 'T5555'), { recursive: true });
+    const result = auditOrphanWorktrees(tempBase, new Set(['T1001']), HASH);
+    const orphans = result.details?.['orphans'] as Array<{ path: string }>;
+    expect(orphans.map((o) => o.path)).toEqual([join(tempBase, HASH, 'T1002')]);
+    expect(result.fix).toBe(
+      `cleo gc worktrees --dry-run --project-hash ${HASH} --preserve-tasks T1001`,
+    );
   });
 });
 

@@ -17,15 +17,25 @@
  * Two halves, so the analysis is testable on a fixture machine state:
  * {@link collectGcReport} reads the machine (bounded by a wall-clock budget;
  * every size it could not finish is marked partial) and {@link buildGcReport}
- * is pure. Nothing here deletes, signals or writes.
+ * is pure. Nothing here deletes or signals; the only write is the
+ * per-directory size cache ({@link cachedSizeReader}).
  *
  * @task T15067
  * @epic T15061
  */
 
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import type { SessionEndStaleResult } from '@cleocode/contracts';
 import type { SystemHealthReport } from '../doctor/system-health.js';
 import type { CensusRecord } from '../hygiene/census.js';
@@ -39,6 +49,9 @@ export const GC_REPORT_STALE_AGE = '24h';
 
 /** At most this many items per section; the rest are counted in `omitted`. */
 export const GC_REPORT_MAX_ITEMS = 200;
+
+/** A walked size is reused for this long while its directory's mtime is unchanged. */
+export const GC_SIZE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 /** The fix for one report item: always a read-only command first. */
 export interface GcReportRemedy {
@@ -60,6 +73,11 @@ export interface GcReportItem {
   readonly bytes: number | null;
   /** True when `bytes` is a lower bound (the budget ran out while measuring). */
   readonly partial: boolean;
+  /**
+   * Seconds since `bytes` was measured: 0 when walked by this call, more when
+   * read from the size cache or the census record; `null` for live readings.
+   */
+  readonly sizeAgeSec: number | null;
   /** How many directories, processes or sessions it groups. */
   readonly count: number;
   /** One line for the owner. */
@@ -71,7 +89,11 @@ export interface GcReportItem {
 
 /** One report section. */
 export interface GcReportSection {
-  /** Sum of the items' measured bytes (stale items repeat bytes counted under disk). */
+  /**
+   * Bytes the section accounts for. Disk: the items' sum. RAM: each pid once
+   * (MCP servers inside a session tree are not added again). Stale: repeats
+   * bytes already counted under disk.
+   */
   readonly totalBytes: number;
   /** Largest first. */
   readonly items: readonly GcReportItem[];
@@ -89,7 +111,7 @@ export interface GcReportCoverage {
 
 /** The `cleo gc --report` result. */
 export interface GcReport {
-  /** Always true: the report never deletes, signals or writes. */
+  /** Always true: the report never deletes or signals; it writes only its own size cache. */
   readonly readOnly: true;
   readonly generatedAt: string;
   /** The wall-clock budget the collection ran under, in ms. */
@@ -106,8 +128,22 @@ export interface GcTempEntry {
   /** Apparent bytes, a lower bound when `partial`. */
   readonly bytes: number;
   readonly partial: boolean;
+  /** Seconds since `bytes` was measured (0: this call; more: from the size cache). */
+  readonly sizeAgeSec: number;
   readonly mtimeMs: number;
 }
+
+/** One measured apparent size. */
+export interface GcMeasuredSize {
+  readonly bytes: number;
+  /** True when the walk stopped at the deadline: `bytes` is a lower bound. */
+  readonly partial: boolean;
+  /** Seconds since it was measured (0: just now; more: from the size cache). */
+  readonly ageSec: number;
+}
+
+/** Measures one directory's apparent size before `deadline` (ms epoch). */
+export type GcSizeReader = (path: string, deadline: number) => GcMeasuredSize;
 
 /** The CLEO temp directories under one temp root. */
 export interface GcTempRoot {
@@ -125,6 +161,7 @@ export interface GcCacheInput {
   readonly path: string;
   readonly bytes: number;
   readonly partial: boolean;
+  readonly sizeAgeSec: number;
   readonly remedy: GcReportRemedy;
 }
 
@@ -159,10 +196,10 @@ function hours(ms: number): string {
   return `${Math.round((ms / 3_600_000) * 10) / 10}h`;
 }
 
-function section(items: GcReportItem[]): GcReportSection {
+function section(items: GcReportItem[], totalBytes?: number): GcReportSection {
   const sorted = [...items].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1));
   return {
-    totalBytes: items.reduce((n, i) => n + (i.bytes ?? 0), 0),
+    totalBytes: totalBytes ?? items.reduce((n, i) => n + (i.bytes ?? 0), 0),
     items: sorted.slice(0, GC_REPORT_MAX_ITEMS),
     omitted: Math.max(0, sorted.length - GC_REPORT_MAX_ITEMS),
   };
@@ -195,6 +232,10 @@ function diskItems(s: GcMachineState): GcReportItem[] {
   const items: GcReportItem[] = [];
   const census = s.census;
   if (census !== null) {
+    const censusAge = Math.max(
+      0,
+      Math.round((s.now - Date.parse(census.finishedAt ?? census.startedAt)) / 1000),
+    );
     const age = `census of ${census.finishedAt ?? census.startedAt}${census.partial ? ' (partial)' : ''}`;
     for (const p of census.projects ?? []) {
       items.push({
@@ -202,6 +243,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         owner: p.project ?? `unregistered worktree folder ${p.projectHash}`,
         bytes: p.apparentBytes,
         partial: census.partial,
+        sizeAgeSec: censusAge,
         count: p.worktrees,
         detail: `${p.worktrees} worktrees, ${size(p.apparentBytes)} (${age})`,
         remedy:
@@ -225,6 +267,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         owner: 'pnpm content-addressable store',
         bytes: census.pnpmStore.apparentBytes,
         partial: census.partial,
+        sizeAgeSec: censusAge,
         count: 1,
         detail: `${census.pnpmStore.path}, ${size(census.pnpmStore.apparentBytes)} (${age})`,
         remedy: {
@@ -253,6 +296,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         owner: `CLEO temp dirs ${prefix}*`,
         bytes,
         partial: g.entries.some((e) => e.partial),
+        sizeAgeSec: Math.max(...g.entries.map((e) => e.sizeAgeSec)),
         count: g.entries.length,
         detail: `${g.entries.length} dirs in ${root.root}, ${size(bytes)}, oldest ${hours(s.now - oldest)} old`,
         remedy: removable
@@ -278,6 +322,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
       owner: c.owner,
       bytes: c.bytes,
       partial: c.partial,
+      sizeAgeSec: c.sizeAgeSec,
       count: 1,
       detail: `${c.path}, ${size(c.bytes)}${c.partial ? ' (at least)' : ''}`,
       remedy: c.remedy,
@@ -301,6 +346,7 @@ function ramItems(s: GcMachineState): GcReportItem[] {
       owner: `${m.harness} pid ${m.pid}${task ? ` task ${task}` : ''} in ${m.project ?? m.cwd ?? 'unknown dir'}`,
       bytes: m.rssMib * MIB,
       partial: false,
+      sizeAgeSec: null,
       count: 1,
       detail: `up ${hours(m.elapsedSec * 1000)}, ${idle}, ${m.signals.activeChildren} active children${m.quiet ? ', quiet' : ''}`,
       remedy: {
@@ -321,6 +367,7 @@ function ramItems(s: GcMachineState): GcReportItem[] {
       owner: `MCP server ${String(f.evidence.server)}`,
       bytes: f.impactBytes,
       partial: false,
+      sizeAgeSec: null,
       count: typeof processes === 'number' ? processes : 0,
       detail: f.title,
       remedy: {
@@ -334,6 +381,23 @@ function ramItems(s: GcMachineState): GcReportItem[] {
   return items;
 }
 
+/**
+ * Resident memory of the RAM section, each pid counted once: session trees
+ * already contain the MCP servers they started, so only MCP RSS outside every
+ * session tree is added on top.
+ */
+function ramTotalBytes(s: GcMachineState): number {
+  if (s.system === null) return 0;
+  let total = s.system.sessions.reduce((n, m) => n + m.rssMib * MIB, 0);
+  for (const f of s.system.findings) {
+    if (f.category !== 'mcp-fanout') continue;
+    const outside = f.evidence.outsideSessionsRssMib;
+    if (typeof outside === 'number') total += outside * MIB;
+    else if (f.impactBytes !== null) total += f.impactBytes;
+  }
+  return total;
+}
+
 const DONE_STATUSES = new Set(['done', 'cancelled', 'archived']);
 
 function staleItems(s: GcMachineState): GcReportItem[] {
@@ -345,6 +409,7 @@ function staleItems(s: GcMachineState): GcReportItem[] {
       owner: 'CLEO sessions',
       bytes: null,
       partial: false,
+      sizeAgeSec: null,
       count: st.ended.length,
       detail:
         `${st.ended.length} active sessions idle past ${st.stale} with no live claim, agent or harness` +
@@ -358,14 +423,20 @@ function staleItems(s: GcMachineState): GcReportItem[] {
       needsOwnerChoice: false,
     });
   }
-  for (const r of s.census?.rows ?? []) {
+  const census = s.census;
+  const censusAge =
+    census === null
+      ? null
+      : Math.max(0, Math.round((s.now - Date.parse(census.finishedAt ?? census.startedAt)) / 1000));
+  for (const r of census?.rows ?? []) {
     if (!r.taskStatus || !DONE_STATUSES.has(r.taskStatus) || r.removed) continue;
     const redundant = r.category === 'redundant';
     items.push({
       id: `done-worktree:${r.path}`,
       owner: `task ${r.taskId ?? '?'} (${r.taskStatus}) in ${r.project ?? r.projectHash}`,
       bytes: r.apparentBytes,
-      partial: s.census?.partial ?? false,
+      partial: census?.partial ?? false,
+      sizeAgeSec: censusAge,
       count: 1,
       detail: `${r.path}, ${size(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}`,
       remedy: {
@@ -412,7 +483,7 @@ export function buildGcReport(s: GcMachineState): GcReport {
     generatedAt: new Date(s.now).toISOString(),
     budgetMs: s.budgetMs,
     disk: section(diskItems(s)),
-    ram: section(ramItems(s)),
+    ram: section(ramItems(s), ramTotalBytes(s)),
     stale: section(staleItems(s)),
     coverage,
   };
@@ -423,14 +494,14 @@ export function buildGcReport(s: GcMachineState): GcReport {
  *
  * @param roots - Temp roots to scan; duplicates (by real path) are read once.
  * @param deadline - Wall-clock bound (ms epoch); sizes past it are lower bounds.
- * @param measure - Apparent-size reader (the census's bounded walk).
+ * @param measure - Size reader (the cached, bounded census walk in production).
  * @returns One entry per distinct root that exists.
  * @task T15067
  */
 export function scanTempRoots(
   roots: readonly string[],
   deadline: number,
-  measure: (path: string, deadline: number) => number,
+  measure: GcSizeReader,
 ): GcTempRoot[] {
   const gcTempRoot = canonical(tmpdir());
   const seen = new Set<string>();
@@ -451,8 +522,14 @@ export function scanTempRoots(
       try {
         const st = statSync(path);
         if (!st.isDirectory()) continue;
-        const bytes = Date.now() > deadline ? 0 : measure(path, deadline);
-        entries.push({ name, bytes, partial: Date.now() > deadline, mtimeMs: st.mtimeMs });
+        const m = measure(path, deadline);
+        entries.push({
+          name,
+          bytes: m.bytes,
+          partial: m.partial,
+          sizeAgeSec: m.ageSec,
+          mtimeMs: st.mtimeMs,
+        });
       } catch {
         // vanished
       }
@@ -470,7 +547,90 @@ function canonical(path: string): string {
   }
 }
 
-/** Options of {@link collectGcReport}. */
+/** One size-cache record. */
+interface SizeCacheEntry {
+  /** The directory's mtime when it was measured. */
+  mtimeMs: number;
+  bytes: number;
+  /** Epoch ms of the measurement. */
+  measuredAt: number;
+}
+
+/** A size reader backed by a cache file, and the call that persists it. */
+export interface CachedSizeReader {
+  readonly read: GcSizeReader;
+  /** Write the cache when it changed (atomic tmp + rename); never throws. */
+  save(): void;
+}
+
+/**
+ * Wrap a bounded size walk in a per-directory cache: a complete measurement is
+ * reused while the directory's mtime is unchanged and it is younger than
+ * `ttlMs`; anything else is walked again. Partial walks are never cached. The
+ * cache file is the only thing `cleo gc --report` writes.
+ *
+ * @param cachePath - JSON cache file.
+ * @param walk - The bounded walk (`apparentBytes`).
+ * @param now - Clock, epoch ms.
+ * @param ttlMs - Reuse window; default {@link GC_SIZE_CACHE_TTL_MS}.
+ * @returns The reader and its save call.
+ * @task T15067
+ */
+export function cachedSizeReader(
+  cachePath: string,
+  walk: (path: string, deadline: number) => number,
+  now: number,
+  ttlMs: number = GC_SIZE_CACHE_TTL_MS,
+): CachedSizeReader {
+  let cache: Record<string, SizeCacheEntry> = {};
+  try {
+    cache = JSON.parse(readFileSync(cachePath, 'utf-8')) as Record<string, SizeCacheEntry>;
+  } catch {
+    cache = {};
+  }
+  let dirty = false;
+  const read: GcSizeReader = (path, deadline) => {
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(path).mtimeMs;
+    } catch {
+      return { bytes: 0, partial: false, ageSec: 0 };
+    }
+    const hit = cache[path];
+    if (hit && hit.mtimeMs === mtimeMs && now - hit.measuredAt < ttlMs) {
+      return {
+        bytes: hit.bytes,
+        partial: false,
+        ageSec: Math.round((now - hit.measuredAt) / 1000),
+      };
+    }
+    if (Date.now() > deadline) return { bytes: 0, partial: true, ageSec: 0 };
+    const bytes = walk(path, deadline);
+    const partial = Date.now() > deadline;
+    if (!partial) {
+      cache[path] = { mtimeMs, bytes, measuredAt: now };
+      dirty = true;
+    }
+    return { bytes, partial, ageSec: 0 };
+  };
+  const save = (): void => {
+    if (!dirty) return;
+    const fresh = Object.fromEntries(
+      Object.entries(cache).filter(([, e]) => now - e.measuredAt < ttlMs),
+    );
+    try {
+      mkdirSync(dirname(cachePath), { recursive: true });
+      const tmp = `${cachePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(fresh));
+      renameSync(tmp, cachePath);
+    } catch {
+      // a cache that cannot be written only costs the next call a walk
+    }
+  };
+  return { read, save };
+}
+
+/** Options of {@link collectGcReport}. Everything past `budgetMs` is a test seam. */
 export interface CollectGcReportOptions {
   /** The current project, or `null` outside one (the stale-session source is then skipped). */
   readonly projectRoot: string | null;
@@ -478,13 +638,26 @@ export interface CollectGcReportOptions {
   readonly staleAge?: string;
   /** Wall-clock budget in ms; default {@link GC_REPORT_BUDGET_MS}. */
   readonly budgetMs?: number;
+  /** Temp roots to scan; default `os.tmpdir()` and `/tmp`. */
+  readonly tempRoots?: readonly string[];
+  /** Transcript directory; default `~/.claude/projects`. */
+  readonly transcriptsDir?: string;
+  /** Census record directory; default the machine's. */
+  readonly censusDir?: string;
+  /** Size cache file; default `<cleoHome>/gc/report-sizes.json`. */
+  readonly sizeCachePath?: string;
+  /** Worktree root; default the machine's. */
+  readonly worktreesRoot?: string;
+  /** RAM source; default `cleo doctor system`'s snapshot and assessment. */
+  readonly readSystem?: () => Promise<SystemHealthReport>;
 }
 
 /**
- * Read the machine and build the report. Read-only and bounded: one
- * `cleo doctor system` snapshot, the newest census record (never a new
- * census), a `session end --stale` dry run, and size walks that stop at the
- * budget and mark what they did not finish.
+ * Read the machine and build the report. Bounded: one `cleo doctor system`
+ * snapshot, the newest census record (never a new census), a
+ * `session end --stale` dry run, and size walks that stop at the budget and
+ * mark what they did not finish. Sizes are cached per directory (see
+ * {@link cachedSizeReader}); that cache is the only file it writes.
  *
  * @param opts - See {@link CollectGcReportOptions}.
  * @returns The report.
@@ -496,10 +669,11 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
   const deadline = started + budgetMs;
   const staleAge = opts.staleAge ?? GC_REPORT_STALE_AGE;
   const skipped: GcReportCoverage[] = [];
-  const { getCleoWorktreesRoot } = await import('@cleocode/paths');
+  const { getCleoHome, getCleoWorktreesRoot } = await import('@cleocode/paths');
   const { apparentBytes, readLatestCensus } = await import('../hygiene/census.js');
 
-  const census = readLatestCensus();
+  const census =
+    opts.censusDir === undefined ? readLatestCensus() : readLatestCensus(opts.censusDir);
   if (census === null)
     skipped.push({
       section: 'disk',
@@ -510,10 +684,14 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
 
   let system: SystemHealthReport | null = null;
   try {
-    const { assessSystemHealth, collectSystemSnapshot } = await import(
-      '../doctor/system-health.js'
-    );
-    system = assessSystemHealth(await collectSystemSnapshot({ projectRoot: opts.projectRoot }));
+    if (opts.readSystem) {
+      system = await opts.readSystem();
+    } else {
+      const { assessSystemHealth, collectSystemSnapshot } = await import(
+        '../doctor/system-health.js'
+      );
+      system = assessSystemHealth(await collectSystemSnapshot({ projectRoot: opts.projectRoot }));
+    }
   } catch (err) {
     skipped.push({
       section: 'ram',
@@ -549,21 +727,27 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
     }
   }
 
-  const tempRoots = scanTempRoots(
-    process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp'],
-    deadline,
+  const sizes = cachedSizeReader(
+    opts.sizeCachePath ?? join(getCleoHome(), 'gc', 'report-sizes.json'),
     apparentBytes,
+    started,
   );
-  const transcripts = join(homedir(), '.claude', 'projects');
+  const tempRoots = scanTempRoots(
+    opts.tempRoots ?? (process.platform === 'win32' ? [tmpdir()] : [tmpdir(), '/tmp']),
+    deadline,
+    sizes.read,
+  );
+  const transcripts = opts.transcriptsDir ?? join(homedir(), '.claude', 'projects');
   const caches: GcCacheInput[] = [];
   if (existsSync(transcripts)) {
-    const bytes = apparentBytes(transcripts, deadline);
+    const m = sizes.read(transcripts, deadline);
     caches.push({
       id: 'cache:transcripts',
       owner: 'Claude Code transcripts',
       path: transcripts,
-      bytes,
-      partial: Date.now() > deadline,
+      bytes: m.bytes,
+      partial: m.partial,
+      sizeAgeSec: m.ageSec,
       remedy: {
         dryRun: 'cleo gc run --dry-run',
         apply: 'cleo gc run',
@@ -571,11 +755,12 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
       },
     });
   }
+  sizes.save();
 
   return buildGcReport({
     now: started,
     budgetMs,
-    worktreesRoot: getCleoWorktreesRoot(),
+    worktreesRoot: opts.worktreesRoot ?? getCleoWorktreesRoot(),
     census,
     tempRoots,
     caches,
