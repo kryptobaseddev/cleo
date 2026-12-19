@@ -18,11 +18,17 @@
  * @task T15090
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCleoHome } from '@cleocode/paths';
-import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from './protocol.js';
+import {
+  readWarmState,
+  releaseStartLock,
+  WARM_START_NONCE_ENV,
+  type WarmDaemonState,
+  warmRunPaths,
+  writeWarmState,
+} from './lifecycle.js';
 import { startWarmServer } from './server.js';
 
 /** What the CLI entry hands the daemon. */
@@ -75,11 +81,31 @@ function installFiles(entryPath: string): string[] {
  * @param opts - Version, entry path and request runner from the CLI entry.
  */
 export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
-  const runDir = join(getCleoHome(), WARM_RUN_DIR);
-  const socketPath = join(runDir, WARM_SOCKET_NAME);
+  const paths = warmRunPaths();
+  const socketPath = paths.socket;
+  // T15091: the start lock's nonce, handed over by the spawner; released once
+  // this daemon listens or fails to, never another start's lock.
+  const nonce = process.env[WARM_START_NONCE_ENV];
+  delete process.env[WARM_START_NONCE_ENV];
+  const startedAt = new Date().toISOString();
+  const record = (served: number): void => {
+    const state: WarmDaemonState = {
+      pid: process.pid,
+      version: opts.version,
+      startedAt,
+      served,
+      rssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      lastRequestAt: served > 0 ? new Date().toISOString() : null,
+    };
+    try {
+      writeWarmState(paths.state, state);
+    } catch {
+      // Status only; serving never depends on it.
+    }
+  };
   const handle = await startWarmServer({
     socketPath,
-    tokenPath: join(runDir, WARM_TOKEN_NAME),
+    tokenPath: paths.token,
     version: opts.version,
     entryPath: opts.entryPath,
     staleWatchPaths: installFiles(opts.entryPath),
@@ -87,7 +113,9 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
     run: opts.run,
     idleMs: positive(process.env['CLEO_WARM_IDLE_MS']),
     maxRssMb: positive(process.env['CLEO_WARM_MAX_RSS_MB']),
+    onServed: record,
     onClose: (reason) => {
+      if (readWarmState(paths.state)?.pid === process.pid) rmSync(paths.state, { force: true });
       void (async () => {
         process.stderr.write(`[cleo warm] closing: ${reason}\n`);
         // Bounded: after a request timeout the hung command may hold what
@@ -101,7 +129,10 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
         }
       })();
     },
+  }).finally(() => {
+    if (nonce) releaseStartLock(paths.lock, nonce);
   });
+  record(0);
   // `on`, never `once`: an exit hook a command loads (the signal-exit
   // pattern) re-raises the signal when it finds itself the only listener left,
   // which would kill the daemon before it closes. close() runs once.
