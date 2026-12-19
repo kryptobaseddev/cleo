@@ -103,7 +103,9 @@ export interface PullStreamOptions {
   /** Seals pending local captures before a rebase (the applier's `seal`). */
   readonly seal: ApplyStagedOptions['seal'];
   /** Applier options passed through (pages, budget). */
-  readonly apply?: Partial<Pick<ApplyStagedOptions, 'pageOps' | 'pageMs' | 'undoBudgetBytes'>>;
+  readonly apply?: Partial<
+    Pick<ApplyStagedOptions, 'pageOps' | 'pageMs' | 'undoBudgetBytes' | 'budgetMs'>
+  >;
   /**
    * Opens the staged sealed secrets (§2.7, T13467): unseals each and
    * re-encrypts it under this machine's key, AFTER staging and BEFORE the

@@ -180,6 +180,34 @@ const statuses = (db: DatabaseSync) =>
       .all() as Array<{ seq: number; txn_idx: number; status: string }>
   ).map((r) => `${r.seq}.${r.txn_idx}:${r.status}`);
 
+describe('a bounded apply (T15192)', () => {
+  it('starts no page past its budget, leaves the rest staged, and the next apply finishes them', async () => {
+    const db = await store();
+    stage(
+      db,
+      segment(R1, [
+        txn('R1:1', [insert('b1', h(1))]),
+        txn('R1:2', [insert('b2', h(2))]),
+        txn('R1:3', [insert('b3', h(3))]),
+      ]),
+    );
+    let t = T0 + 60_000;
+    const r = applyStagedTxns(db, {
+      scope: 'project',
+      stream: STREAM,
+      replica: LOCAL,
+      now: () => (t += 1),
+      seal: () => seal(db),
+      pageOps: 1,
+      budgetMs: 0,
+    });
+    expect(r).toMatchObject({ applied: 1, deferred: 2 });
+    expect(statuses(db)).toEqual(['1.0:applied', '1.1:staged', '1.2:staged']);
+    expect(apply(db)).toMatchObject({ applied: 2, deferred: 0 });
+    expect(task(db, 'b3')?.title).toBe('title b3');
+  });
+});
+
 describe('applyStagedTxns: insert, update, delete (§3.2)', () => {
   it('applies each, sets row meta from the stream, and the sealer echoes nothing', async () => {
     const db = await store();

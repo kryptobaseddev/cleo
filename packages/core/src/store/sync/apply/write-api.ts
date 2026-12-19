@@ -29,7 +29,7 @@
  * @task T12344
  */
 
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
@@ -66,6 +66,35 @@ export class ApplyWriteError extends Error {
     super(message);
     this.name = 'ApplyWriteError';
   }
+}
+
+/** Most statements {@link cachedStatement} keeps per connection before it starts over. */
+const STATEMENT_CACHE_MAX = 512;
+
+/** Each connection's prepared statements, by SQL text (T15192). */
+const statementCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+/**
+ * A prepared statement for `sql` on `db`, reused across calls and frames
+ * (T15192). Preparing a write on a table recompiles every trigger on it: on a
+ * store the size of cleocode that was most of an apply frame's time, held
+ * under the write lock. Every statement here runs to completion in one call
+ * (`get`, `run`, `all`), so reuse never interleaves two executions.
+ */
+function cachedStatement(db: DatabaseSync, sql: string, readBigInts: boolean): StatementSync {
+  let byText = statementCache.get(db);
+  if (!byText) {
+    byText = new Map();
+    statementCache.set(db, byText);
+  }
+  let st = byText.get(sql);
+  if (!st) {
+    if (byText.size >= STATEMENT_CACHE_MAX) byText.clear();
+    st = db.prepare(sql);
+    byText.set(sql, st);
+  }
+  st.setReadBigInts(readBigInts);
+  return st;
 }
 
 /** Quote an SQL identifier. */
@@ -283,6 +312,8 @@ export function createApplyWriteApi(
   frame: string | null,
   assertActive: () => void,
 ): ApplyWriteApi {
+  const prepare = (sql: string, readBigInts = false): StatementSync =>
+    cachedStatement(db, sql, readBigInts);
   const defs = new Map<string, CaptureTableDef>();
   const defOf = (table: string): CaptureTableDef => {
     let def = defs.get(table);
@@ -312,7 +343,7 @@ export function createApplyWriteApi(
       const def = defOf(table);
       const captured = new Set([...def.columns, ...def.identity, UID_COLUMN]);
       cols = (
-        db.prepare('SELECT name FROM pragma_table_info(?)').all(table) as Array<{ name: string }>
+        prepare('SELECT name FROM pragma_table_info(?)').all(table) as Array<{ name: string }>
       )
         .map((r) => r.name)
         .filter((c) => !captured.has(c));
@@ -326,15 +357,15 @@ export function createApplyWriteApi(
   const rowKeyColumns = (table: string): string[] => {
     let cols = keyCols.get(table);
     if (!cols) {
-      const wr = db
-        .prepare("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?")
-        .get(table) as { wr: number } | undefined;
+      const wr = prepare("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?").get(
+        table,
+      ) as { wr: number } | undefined;
       cols =
         wr?.wr === 1
           ? (
-              db
-                .prepare('SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk')
-                .all(table) as Array<{ name: string }>
+              prepare('SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk').all(
+                table,
+              ) as Array<{ name: string }>
             ).map((r) => r.name)
           : ['rowid'];
       keyCols.set(table, cols);
@@ -344,10 +375,10 @@ export function createApplyWriteApi(
   /** Rows of `table` where `col = v`, with `rowid` when the table has one. */
   // Integers are read as BigInt so a snapshot keeps every 64-bit value (T13272).
   const rowsWhere = (table: string, col: string, v: SQLInputValue) => {
-    const st = db.prepare(
+    const st = prepare(
       `SELECT ${rowKeyColumns(table)[0] === 'rowid' ? 'rowid AS "rowid", ' : ''}* FROM main.${ident(table)} WHERE ${ident(col)} = ?`,
+      true,
     );
-    st.setReadBigInts(true);
     return st.all(v) as Array<Record<string, SQLInputValue>>;
   };
   const collectDescendants = (
@@ -393,7 +424,7 @@ export function createApplyWriteApi(
     }
   };
   const rowExists = (table: string, uid: string): boolean =>
-    db.prepare(`SELECT 1 FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).get(uid) !==
+    prepare(`SELECT 1 FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).get(uid) !==
     undefined;
   let childKeys: ReadonlyMap<string, readonly ChildKey[]> | undefined;
   /** The live sync-set rows referencing `table`/`uid` through a foreign key. */
@@ -404,17 +435,13 @@ export function createApplyWriteApi(
     childKeys ??= syncSetChildKeys(db, scope);
     const out: Array<{ key: ChildKey; uid: string }> = [];
     for (const key of childKeys.get(table) ?? []) {
-      const parent = db
-        .prepare(
-          `SELECT ${ident(key.to)} AS v FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
-        )
-        .get(uid) as { v: SQLInputValue } | undefined;
+      const parent = prepare(
+        `SELECT ${ident(key.to)} AS v FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+      ).get(uid) as { v: SQLInputValue } | undefined;
       if (!parent || parent.v === null) continue;
-      const rows = db
-        .prepare(
-          `SELECT ${ident(UID_COLUMN)} AS uid FROM main.${ident(key.child)} WHERE ${ident(key.from)} = ? AND ${ident(UID_COLUMN)} IS NOT NULL`,
-        )
-        .all(parent.v) as Array<{ uid: string }>;
+      const rows = prepare(
+        `SELECT ${ident(UID_COLUMN)} AS uid FROM main.${ident(key.child)} WHERE ${ident(key.from)} = ? AND ${ident(UID_COLUMN)} IS NOT NULL`,
+      ).all(parent.v) as Array<{ uid: string }>;
       for (const r of rows) out.push({ key, uid: r.uid });
     }
     return out;
@@ -458,11 +485,9 @@ export function createApplyWriteApi(
    * skill rows (from this device's .cant file) are kept.
    */
   const refreshAgentJunctions = (uid: string): void => {
-    const agent = db
-      .prepare(
-        `SELECT id, capabilities, skills FROM main.agent_registry_agents WHERE ${ident(UID_COLUMN)} = ?`,
-      )
-      .get(uid) as { id: string; capabilities: string; skills: string } | undefined;
+    const agent = prepare(
+      `SELECT id, capabilities, skills FROM main.agent_registry_agents WHERE ${ident(UID_COLUMN)} = ?`,
+    ).get(uid) as { id: string; capabilities: string; skills: string } | undefined;
     if (!agent) return;
     const slugs = (json: string): string[] => {
       try {
@@ -472,19 +497,17 @@ export function createApplyWriteApi(
         return [];
       }
     };
-    db.prepare('DELETE FROM main.agent_registry_agent_capabilities WHERE agent_id = ?').run(
-      agent.id,
-    );
-    db.prepare(
+    prepare('DELETE FROM main.agent_registry_agent_capabilities WHERE agent_id = ?').run(agent.id);
+    prepare(
       "DELETE FROM main.agent_registry_agent_skills WHERE agent_id = ? AND source <> 'cant'",
     ).run(agent.id);
-    const cap = db.prepare(
+    const cap = prepare(
       `INSERT INTO main.agent_registry_agent_capabilities (agent_id, capability_id)
        SELECT ?, id FROM main.agent_registry_capabilities WHERE slug = ?
        ON CONFLICT DO NOTHING`,
     );
     for (const c of slugs(agent.capabilities)) cap.run(agent.id, c);
-    const skill = db.prepare(
+    const skill = prepare(
       `INSERT INTO main.agent_registry_agent_skills (agent_id, skill_id)
        SELECT ?, id FROM main.agent_registry_skills WHERE slug = ?
        ON CONFLICT DO NOTHING`,
@@ -500,12 +523,10 @@ export function createApplyWriteApi(
       const cols = Object.keys(values).sort();
       if (cols.length === 0) return {};
       checkColumns(def, cols);
-      const row = db
-        .prepare(
-          `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
-            `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
-        )
-        .get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
+      const row = prepare(
+        `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
+          `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
+      ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
         | Record<string, unknown>
         | undefined;
       if (!row) {
@@ -537,16 +558,14 @@ export function createApplyWriteApi(
       const all = def.columns;
       // A TEXT local key never travels: the received row takes its uid (T12915).
       const local = def.localKeyIsUid && def.localRowid ? [def.localRowid] : [];
-      const row = db
-        .prepare(
-          `INSERT INTO main.${ident(table)} (${[UID_COLUMN, ...local, ...cols].map(ident).join(', ')}) ` +
-            `VALUES (${['?', ...local.map(() => '?'), ...cols.map(() => '?')].join(', ')}) RETURNING ${returning(all)}`,
-        )
-        .get(
-          uid,
-          ...local.map(() => uid),
-          ...cols.map((c) => wireToSql(asStored(table, c, values[c]))),
-        ) as Record<string, unknown>;
+      const row = prepare(
+        `INSERT INTO main.${ident(table)} (${[UID_COLUMN, ...local, ...cols].map(ident).join(', ')}) ` +
+          `VALUES (${['?', ...local.map(() => '?'), ...cols.map(() => '?')].join(', ')}) RETURNING ${returning(all)}`,
+      ).get(
+        uid,
+        ...local.map(() => uid),
+        ...cols.map((c) => wireToSql(asStored(table, c, values[c]))),
+      ) as Record<string, unknown>;
       const stored = unpack(row, all);
       record([
         { tbl: table, uid, col: INTENT_INSERT, enc: '' },
@@ -562,9 +581,9 @@ export function createApplyWriteApi(
       assertActive();
       defOf(table);
       const nulled = children(table, uid).filter((c) => c.key.onDelete === 'SET NULL');
-      const res = db
-        .prepare(`DELETE FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`)
-        .run(uid);
+      const res = prepare(`DELETE FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).run(
+        uid,
+      );
       if (Number(res.changes) === 0) return false;
       record([
         { tbl: table, uid, col: INTENT_DELETE, enc: '' },
@@ -581,11 +600,9 @@ export function createApplyWriteApi(
       // is UNIQUE, so 0 or 1 row matches.
       return (
         Number(
-          db
-            .prepare(
-              `UPDATE main.${ident(table)} SET ${ident(UID_COLUMN)} = ? WHERE ${ident(UID_COLUMN)} IS NULL AND ${def.key.map((k) => `${ident(k)} IS ?`).join(' AND ')}`,
-            )
-            .run(uid, ...def.key.map((k) => wireToSql(localKey[k] as LedgerWireValue))).changes,
+          prepare(
+            `UPDATE main.${ident(table)} SET ${ident(UID_COLUMN)} = ? WHERE ${ident(UID_COLUMN)} IS NULL AND ${def.key.map((k) => `${ident(k)} IS ?`).join(' AND ')}`,
+          ).run(uid, ...def.key.map((k) => wireToSql(localKey[k] as LedgerWireValue))).changes,
         ) === 1
       );
     },
@@ -594,13 +611,11 @@ export function createApplyWriteApi(
       assertActive();
       const def = defOf(table);
       const setBfp = newBfp !== null && def.identity.includes(BIRTH_FP_COLUMN);
-      const res = db
-        .prepare(
-          `UPDATE main.${ident(table)} SET ${ident(UID_COLUMN)} = ?` +
-            (setBfp ? `, ${ident(BIRTH_FP_COLUMN)} = ?` : '') +
-            ` WHERE ${ident(UID_COLUMN)} = ?`,
-        )
-        .run(...(setBfp ? [newUid, newBfp, uid] : [newUid, uid]));
+      const res = prepare(
+        `UPDATE main.${ident(table)} SET ${ident(UID_COLUMN)} = ?` +
+          (setBfp ? `, ${ident(BIRTH_FP_COLUMN)} = ?` : '') +
+          ` WHERE ${ident(UID_COLUMN)} = ?`,
+      ).run(...(setBfp ? [newUid, newBfp, uid] : [newUid, uid]));
       if (Number(res.changes) === 0) return false;
       record([{ tbl: table, uid, col: INTENT_REKEY, enc: newUid }]);
       if (newUid !== uid || newBfp !== null) moveRowMeta(db, table, uid, newUid, newBfp);
@@ -612,11 +627,9 @@ export function createApplyWriteApi(
       assertActive();
       const cols = localOnlyColumns(table);
       if (cols.length === 0) return rowExists(table, uid) ? {} : null;
-      const row = db
-        .prepare(
-          `SELECT ${cols.map(ident).join(', ')} FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
-        )
-        .get(uid) as Record<string, SQLInputValue> | undefined;
+      const row = prepare(
+        `SELECT ${cols.map(ident).join(', ')} FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+      ).get(uid) as Record<string, SQLInputValue> | undefined;
       return row ?? null;
     },
 
@@ -631,16 +644,14 @@ export function createApplyWriteApi(
       const interim =
         key !== undefined && cols.includes(key)
           ? (
-              db
-                .prepare(
-                  `SELECT ${ident(key)} AS k FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
-                )
-                .get(uid) as { k: SQLInputValue } | undefined
+              prepare(
+                `SELECT ${ident(key)} AS k FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+              ).get(uid) as { k: SQLInputValue } | undefined
             )?.k
           : undefined;
       const moved = key !== undefined && interim !== undefined && interim !== values[key];
       if (moved) db.exec('PRAGMA defer_foreign_keys = ON');
-      db.prepare(
+      prepare(
         `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} WHERE ${ident(UID_COLUMN)} = ?`,
       ).run(...cols.map((c) => values[c] as SQLInputValue), uid);
       if (!moved) return;
@@ -648,7 +659,7 @@ export function createApplyWriteApi(
         const def = captureTableDef(db, scope, t);
         for (const [col, ref] of def?.refs ?? []) {
           if (ref.table !== table || ref.key !== key) continue;
-          db.prepare(`UPDATE main.${ident(t)} SET ${ident(col)} = ? WHERE ${ident(col)} = ?`).run(
+          prepare(`UPDATE main.${ident(t)} SET ${ident(col)} = ? WHERE ${ident(col)} = ?`).run(
             values[key] as SQLInputValue,
             interim,
           );
@@ -672,13 +683,13 @@ export function createApplyWriteApi(
       assertActive();
       for (const r of snapshot.rows) {
         const cols = Object.keys(r.values);
-        db.prepare(
+        prepare(
           `INSERT INTO main.${ident(r.table)} (${cols.map(ident).join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING`,
         ).run(...cols.map((c) => r.values[c] as SQLInputValue));
       }
       for (const c of snapshot.cleared) {
         const keys = Object.keys(c.where);
-        db.prepare(
+        prepare(
           `UPDATE main.${ident(c.table)} SET ${ident(c.column)} = ? WHERE ${keys.map((k) => `${ident(k)} = ?`).join(' AND ')}`,
         ).run(c.value, ...keys.map((k) => c.where[k] as SQLInputValue));
       }
@@ -694,11 +705,9 @@ export function createApplyWriteApi(
       assertActive();
       const def = defOf(table);
       const cols = def.columns;
-      const row = db
-        .prepare(
-          `SELECT ${returning(cols)} FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
-        )
-        .get(uid) as Record<string, unknown> | undefined;
+      const row = prepare(
+        `SELECT ${returning(cols)} FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+      ).get(uid) as Record<string, unknown> | undefined;
       if (!row) return null;
       const out: Record<string, LedgerWireValue> = {};
       for (const [c, e] of Object.entries(unpack(row, cols))) out[c] = decodeEnc(e);

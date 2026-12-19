@@ -103,7 +103,7 @@ import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
-import { withLock } from '../store/lock.js';
+import { acquireLock, withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
 import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
 import {
@@ -3263,6 +3263,8 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     rebind: { dbPath: t.dbPath, mode: 'live' },
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
+    // T15192: a bounded apply; the rest stays staged for the next sync.
+    apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
   // Its server half at once, so this run's next push announces the retire.
   if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
@@ -3452,7 +3454,11 @@ async function syncOneStream(
     staged: pull.staged,
     redelivered: pull.redelivered,
     applied: apply?.applied ?? 0,
-    held: (apply?.pending ?? 0) + (apply?.heldSkew ?? 0) + (apply?.refusedSchema ?? 0),
+    held:
+      (apply?.pending ?? 0) +
+      (apply?.heldSkew ?? 0) +
+      (apply?.refusedSchema ?? 0) +
+      (apply?.deferred ?? 0),
     conflicts: apply?.conflict ?? 0,
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
@@ -4808,7 +4814,50 @@ export function pullSyncStream(opts: NexusVaultCommandOptions = {}): Promise<Pul
 export function cloudSync(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
-  return mapped(() => cloudSyncImpl(opts));
+  return mapped(async () => {
+    const release = await acquireCloudSyncLock();
+    try {
+      return await cloudSyncImpl(opts);
+    } finally {
+      await release().catch(() => undefined);
+    }
+  });
+}
+
+/** How long one stream's apply may run in a `cloud sync` before the rest waits for the next (T15192). */
+export const CLOUD_SYNC_APPLY_BUDGET_MS = 30_000;
+
+/** A sync whose holder stopped refreshing its lock this long ago is gone (a sync blocks for seconds at most). */
+const CLOUD_SYNC_LOCK_STALE_MS = 5 * 60_000;
+
+/**
+ * Take this machine's single-flight lock for `cloud sync` (T15192): a manual
+ * sync, the command piggyback, session end and the sentient tick never run
+ * two syncs at once, each one competing with CLI writers for the store.
+ *
+ * @returns Releases the lock.
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_STORE_BUSY` while another sync holds it.
+ */
+async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
+  const lockFile = path.join(getCleoHome(), 'cloud-sync.lock');
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  // The lock needs its target to exist; appending nothing creates it.
+  fs.writeFileSync(lockFile, '', { flag: 'a' });
+  try {
+    return await acquireLock(lockFile, {
+      retries: 0,
+      stale: CLOUD_SYNC_LOCK_STALE_MS,
+      // A lost lock only loses single-flight; never crash the sync over it.
+      onCompromised: () => undefined,
+    });
+  } catch {
+    // @sync-invariant none:local-only a refusal before any read or write: another sync holds the machine's sync lock
+    throw vaultError(
+      'E_NEXUS_VAULT_STORE_BUSY',
+      'another cloud sync is already running on this machine',
+      'wait for it to finish, then run `cleo cloud sync` again',
+    );
+  }
 }
 
 /**

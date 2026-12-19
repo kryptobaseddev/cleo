@@ -236,6 +236,27 @@ describe('autoCloudSync (T13468)', () => {
     expect(sync).not.toHaveBeenCalled();
   });
 
+  it('a store another process is writing to defers the sync, so the writer goes first (T15192)', async () => {
+    // The project store (not the global one under the CLEO home) has a writer.
+    const { opts, sync } = seams({ writerActive: (db) => db !== join(home, 'cleo.db') });
+    expect(await autoCloudSync(project, 'session-end', opts)).toBe('deferred');
+    expect(sync).not.toHaveBeenCalled();
+    // Nothing attempted: the next trigger is not throttled by this one.
+    expect(readAutoSyncState(home).lastAttemptAt).toBeUndefined();
+  });
+
+  it('a manual cloud sync holding the machine lock makes the automatic one busy, never a warning (T15192)', async () => {
+    const { opts } = seams({
+      sync: async () => {
+        throw Object.assign(new Error('another cloud sync is already running'), {
+          code: 'E_NEXUS_VAULT_STORE_BUSY',
+        });
+      },
+    });
+    expect(await autoCloudSync(project, 'session-end', opts)).toBe('busy');
+    expect(autoSyncWarning(home)).toBeNull();
+  });
+
   it('the default sync-enabled check reads the real stores: absent stores are off', async () => {
     const { syncEnabled: _s, ...opts } = seams().opts;
     expect(await autoCloudSync(project, 'session-end', opts)).toBe('skipped');
