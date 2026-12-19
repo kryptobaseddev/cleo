@@ -62,6 +62,25 @@ import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
 /** `_sync_meta` key prefix of a table whose row meta covers every live row. */
 export const BASELINE_KEY_PREFIX = 'baseline:';
 
+/**
+ * `cleo doctor sync-journal --repair` for a scope's store (T15146): the
+ * global store needs `--scope global`, or it would repair the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncJournalRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-journal --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * `cleo doctor sync-triggers --repair` for a scope's store (T15146).
+ *
+ * @param scope - The store's scope.
+ */
+export function syncTriggersRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
 /** How many uids a report lists per kind (the counts are always complete). */
 export const REPAIR_SAMPLE_SIZE = 20;
 
@@ -223,7 +242,7 @@ export function planRepair(
   if (!def) return plan('not in the sync set');
   if (!def.identity.includes(UID_COLUMN)) return plan('table has no uid column');
   if (!captureTriggersPresent(db, table)) {
-    return plan('capture triggers missing: run cleo doctor sync-triggers --repair first');
+    return plan(`capture triggers missing: run ${syncTriggersRepairCommand(scope)} first`);
   }
   if (waiting(db, table) > 0) return plan('captures still waiting to seal');
   const baselined = metaValue(db, `${BASELINE_KEY_PREFIX}${table}`) !== undefined;

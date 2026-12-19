@@ -705,7 +705,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'sync-journal',
     description:
-      "Plan the repair diff of the project store's suspect tables (rows written uncaptured). ",
+      "Plan the repair diff of the project (or --scope global) store's suspect tables (rows written uncaptured). ",
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-sync-journal.js')).doctorSyncJournalCommand as CommandDef,
@@ -713,7 +713,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'sync-triggers',
     description:
-      "Check the project store's triggers: the suspension table, owned guard triggers, capture ",
+      "Check the project (or --scope global) store's triggers: the suspension table, owned guard triggers, capture ",
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-sync-triggers.js')).doctorSyncTriggersCommand as CommandDef,
