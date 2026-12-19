@@ -76,6 +76,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { canSignalGroup } from '../ci-flaky-quarantine.mjs';
 import { buildSandbox, percentile, resolveCli, sandboxEnv } from './hot-commands.mjs';
 
 /**
@@ -403,7 +404,9 @@ function cleo(sandbox, bin, args, opts = {}) {
  * Start cleo in its own process group and SIGKILL the whole group after
  * killAfterMs. bin/cleo.js re-execs a child with a heap cap, so killing only
  * the parent would leave the writer running; a group kill stops both, as a
- * crash or kill -9 of the tree would.
+ * crash or kill -9 of the tree would. The group kill goes through the shared
+ * safe-signal guard (T15159): an unset pid must never become a SIGKILL to the
+ * bench's own group; without a safe group only the child is killed.
  * @param {{ project: string }} sandbox
  * @param {string} bin
  * @param {string[]} args
@@ -420,7 +423,8 @@ function cleoKilled(sandbox, bin, args, killAfterMs) {
     let killed = false;
     const timer = setTimeout(() => {
       try {
-        process.kill(-child.pid, 'SIGKILL');
+        if (canSignalGroup(child.pid)) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
         killed = true;
       } catch {}
     }, killAfterMs);
