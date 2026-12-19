@@ -740,6 +740,30 @@ export async function runUpgrade(
     }
   }
 
+  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
+  try {
+    const { registerOrchestrator } = await import('./system/orchestrator.js');
+    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
+    actions.push({
+      action: 'orchestrator_registration',
+      status:
+        reg.outcome === 'created'
+          ? 'applied'
+          : reg.outcome === 'would-create'
+            ? 'preview'
+            : reg.outcome === 'invalid'
+              ? 'error'
+              : 'skipped',
+      details:
+        reg.outcome === 'invalid'
+          ? `orchestrator record ${reg.path} left unchanged: ${reg.reason}`
+          : `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
+      ...(reg.outcome === 'invalid' ? { fix: 'cleo orchestrator status' } : {}),
+    });
+  } catch {
+    // Registration is best-effort; `cleo orchestrator status` reports it.
+  }
+
   // ── Step 4: Gitignore integrity repair ───────────────────────────
   try {
     const projectRoot = getProjectRoot(options.cwd);
