@@ -37,7 +37,9 @@ import type { TableScope } from '@cleocode/contracts';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { isVaultRemotePath, VAULT_REMOTE_PATH_PREFIX } from '@cleocode/paths';
 import {
+  forEachRowidPage,
   RELOCATED_JSON_FILES,
+  ROWID_PAGE_KEY,
   relocatableColumn,
   relocateCell,
   relocatedJsonText,
@@ -899,8 +901,11 @@ export function carryMachineState(
       );
     const infoOf = (db: DatabaseSync, t: string) =>
       db.prepare(`PRAGMA table_info(${quoteIdent(t)})`).all() as unknown as ColumnInfo[];
-    const rowsOf = (db: DatabaseSync, t: string) => {
-      const select = db.prepare(`SELECT * FROM ${quoteIdent(t)}`);
+    // `cols`: only these columns (`null`: every column) (T15132).
+    const rowsOf = (db: DatabaseSync, t: string, cols: readonly string[] | null = null) => {
+      const list =
+        cols === null ? '*' : cols.length === 0 ? '1 AS present' : cols.map(quoteIdent).join(', ');
+      const select = db.prepare(`SELECT ${list} FROM ${quoteIdent(t)}`);
       // Integers past 2^53 (nanosecond times, inode numbers) would throw as numbers.
       select.setReadBigInts(true);
       return select.all() as Array<Record<string, Cell>>;
@@ -1032,7 +1037,18 @@ export function carryMachineState(
           const common = new Set(stagedCols.filter((n) => liveCols.includes(n)));
           const local = vaultLocalColumns(scope, t).filter((n) => stagedCols.includes(n));
           if (c.class !== 'portable-secret' && local.length === 0) continue;
-          const liveRows = liveTables.has(t) ? rowsOf(live, t) : [];
+          // This machine's rows: a secret table's whole (kept whole or inserted);
+          // any other table's key, merged and credential columns only (T15132).
+          const liveRowsOf = (cols: readonly string[]) =>
+            !liveTables.has(t)
+              ? []
+              : rowsOf(
+                  live,
+                  t,
+                  c.class === 'portable-secret'
+                    ? null
+                    : [...new Set(cols)].filter((n) => liveCols.includes(n)),
+                );
           // A table this store lacks matches no live row; its key still names placeholders.
           const stable = stableKey(
             staged,
@@ -1044,6 +1060,7 @@ export function carryMachineState(
           const liveKeys = new Set<string>();
 
           if (stable === null) {
+            const liveRows = liveRowsOf(credentialCols);
             if (c.class === 'portable-secret' && liveTables.has(t) && sameShape) {
               // No key to match rows by: this machine's secrets are kept whole.
               replaceWhole(liveRows);
@@ -1058,6 +1075,7 @@ export function carryMachineState(
               c.class === 'portable-secret'
                 ? [...common].filter((n) => !key.includes(n) && !unstablePk.includes(n))
                 : local.filter((n) => common.has(n) && !(stripped[t] ?? []).includes(n));
+            const liveRows = liveRowsOf([...key, ...merge, ...credentialCols]);
             const where = key.map((k) => `${quoteIdent(k)} = ?`).join(' AND ');
             const exists = staged.prepare(`SELECT 1 FROM ${quoteIdent(t)} WHERE ${where} LIMIT 1`);
             const update =
@@ -1121,47 +1139,52 @@ export function carryMachineState(
           const info = new Map(stagedInfo.map((x) => [x.name, x]));
           const scrubKey = stable?.key ?? null;
           let scrubbed = 0;
-          const select = staged.prepare(`SELECT rowid AS rid, * FROM ${quoteIdent(t)}`);
-          select.setReadBigInts(true);
-          for (const r of select.all() as Array<Record<string, Cell>>) {
-            const k = scrubKey === null ? null : keyOf(r, scrubKey);
-            if (k !== null && liveKeys.has(k)) continue;
-            const sets: string[] = [];
-            const values: Cell[] = [];
-            const defaults: string[] = [];
-            for (const col of local) {
-              const v = r[col] ?? null;
-              if (!hasValue(v) || isVaultRemotePath(typeof v === 'string' ? v : null)) continue;
-              const relocatable = relocatableColumn(t, col, false) === 'path';
-              if (relocatedHere(v, relocatable)) continue;
-              const column = info.get(col);
-              if (column?.notnull !== 1) {
-                // Another machine's claim, lease, counter or path (T13007 N5): NULL here.
-                sets.push(`${quoteIdent(col)} = NULL`);
-              } else if (foreignPath(v, relocatable)) {
-                // A NOT NULL path: a placeholder that is not a path and never an orphan.
-                sets.push(`${quoteIdent(col)} = ?`);
-                values.push(`${VAULT_REMOTE_PATH_PREFIX}${t}:${k ?? String(r['rid'])}:${col}`);
-              } else if (column.dflt_value !== null) {
-                // A NOT NULL value with a declared default: the default (the schema's own text).
-                defaults.push(`${quoteIdent(col)} = ${column.dflt_value}`);
+          // Only the key and local columns, in complete keyset pages updated by
+          // rowid: never a whole row's unrelated payload, never a cursor open on
+          // the table being updated (T15132).
+          const scrubCols = [...new Set([...(scrubKey ?? []), ...local])];
+          forEachRowidPage(staged, t, scrubCols.map(quoteIdent), null, [], (page) => {
+            for (const r of page) {
+              const rid = r[ROWID_PAGE_KEY] ?? null;
+              const k = scrubKey === null ? null : keyOf(r, scrubKey);
+              if (k !== null && liveKeys.has(k)) continue;
+              const sets: string[] = [];
+              const values: Cell[] = [];
+              const defaults: string[] = [];
+              for (const col of local) {
+                const v = r[col] ?? null;
+                if (!hasValue(v) || isVaultRemotePath(typeof v === 'string' ? v : null)) continue;
+                const relocatable = relocatableColumn(t, col, false) === 'path';
+                if (relocatedHere(v, relocatable)) continue;
+                const column = info.get(col);
+                if (column?.notnull !== 1) {
+                  // Another machine's claim, lease, counter or path (T13007 N5): NULL here.
+                  sets.push(`${quoteIdent(col)} = NULL`);
+                } else if (foreignPath(v, relocatable)) {
+                  // A NOT NULL path: a placeholder that is not a path and never an orphan.
+                  sets.push(`${quoteIdent(col)} = ?`);
+                  values.push(`${VAULT_REMOTE_PATH_PREFIX}${t}:${k ?? String(rid)}:${col}`);
+                } else if (column.dflt_value !== null) {
+                  // A NOT NULL value with a declared default: the default (the schema's own text).
+                  defaults.push(`${quoteIdent(col)} = ${column.dflt_value}`);
+                }
               }
+              if (sets.length + defaults.length === 0) continue;
+              const scrub = (assignments: readonly string[]) =>
+                staged
+                  .prepare(`UPDATE ${quoteIdent(t)} SET ${assignments.join(', ')} WHERE rowid = ?`)
+                  .run(...values, rid);
+              try {
+                scrub([...sets, ...defaults]);
+              } catch (err) {
+                // A default another row already holds under a UNIQUE index: that value stays.
+                if (sets.length === 0) continue;
+                if (defaults.length === 0) throw err;
+                scrub(sets);
+              }
+              scrubbed += 1;
             }
-            if (sets.length + defaults.length === 0) continue;
-            const scrub = (assignments: readonly string[]) =>
-              staged
-                .prepare(`UPDATE ${quoteIdent(t)} SET ${assignments.join(', ')} WHERE rowid = ?`)
-                .run(...values, r['rid'] ?? null);
-            try {
-              scrub([...sets, ...defaults]);
-            } catch (err) {
-              // A default another row already holds under a UNIQUE index: that value stays.
-              if (sets.length === 0) continue;
-              if (defaults.length === 0) throw err;
-              scrub(sets);
-            }
-            scrubbed += 1;
-          }
+          });
           if (scrubbed > 0) out.scrubbed.push({ table: t, rows: scrubbed });
         }
         // The bare tables are this machine's now: keep the record (the
