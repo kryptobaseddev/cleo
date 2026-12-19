@@ -405,7 +405,10 @@ describe('claim', () => {
     const decline = showOffice(db, PROJECT, { now: at(2 * HOUR) }).events.find(
       (e) => e.kind === 'decline',
     );
-    expect(JSON.parse(decline?.detail ?? '{}')).toEqual({ reason: 'silence', pendingDesignationDropped: true });
+    expect(JSON.parse(decline?.detail ?? '{}')).toEqual({
+      reason: 'silence',
+      pendingDesignationDropped: true,
+    });
   });
 
   it('an explicit decline clears the offer; a claim at a stale epoch is refused', () => {

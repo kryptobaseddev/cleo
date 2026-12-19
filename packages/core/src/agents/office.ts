@@ -339,7 +339,15 @@ type OfficeTx = Pick<NodeSQLiteDatabase, 'select' | 'insert' | 'update'>;
 
 /** Run `fn` in one `BEGIN IMMEDIATE` transaction, so read-check-write is atomic across processes. */
 function inTx<T>(db: OfficeStoreHandle, fn: (tx: OfficeTx) => T): T {
-  return db.transaction((tx) => fn(tx), { behavior: 'immediate' });
+  let result: { value: T } | undefined;
+  db.transaction(
+    (tx) => {
+      result = { value: fn(tx) };
+    },
+    { behavior: 'immediate' },
+  );
+  if (!result) throw new Error('office transaction returned no result');
+  return result.value;
 }
 
 function readRow(db: OfficeTx, id: string): OfficeRow | undefined {
