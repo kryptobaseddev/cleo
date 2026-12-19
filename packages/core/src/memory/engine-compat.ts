@@ -1051,18 +1051,48 @@ export async function memoryObserve(
   // T13949: process lessons are cross-project, so they default to the main brain.
   const scope = params.scope ?? (params.type === 'lesson' ? 'global' : undefined);
   try {
+    let captureParams = params;
+    if (
+      params.project === undefined ||
+      params.sourceSessionId === undefined ||
+      params.agent === undefined
+    ) {
+      let contextRoot: string | undefined;
+      try {
+        contextRoot = resolveRoot(projectRoot);
+      } catch {
+        // Global capture also works outside a project; project writes retain their refusal below.
+      }
+      if (contextRoot) {
+        const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+        const identity = readDeclaredProjectIdentity(contextRoot);
+        if (identity) {
+          const { resolveBoundSession } = await import('../store/session-store.js');
+          const bound =
+            params.sourceSessionId === undefined || params.agent === undefined
+              ? await resolveBoundSession(contextRoot)
+              : null;
+          captureParams = {
+            ...params,
+            project: params.project ?? identity.projectId,
+            sourceSessionId: params.sourceSessionId ?? bound?.session.id,
+            agent: params.agent ?? bound?.session.agentIdentifier ?? undefined,
+          };
+        }
+      }
+    }
     if (scope === 'global') {
-      return { success: true, data: await observeGlobalBrain(params) };
+      return { success: true, data: await observeGlobalBrain(captureParams) };
     }
     const root = resolveRoot(projectRoot);
     const observeParams: ObserveBrainParams = {
       text: params.text,
       title: params.title,
       type: params.type as ObserveBrainParams['type'],
-      project: params.project,
-      sourceSessionId: params.sourceSessionId,
+      project: captureParams.project,
+      sourceSessionId: captureParams.sourceSessionId,
       sourceType: params.sourceType as ObserveBrainParams['sourceType'],
-      agent: params.agent,
+      agent: captureParams.agent,
       attachmentRefs: params.attachmentRefs,
       origin: params.origin,
       provenanceChain: params.provenanceChain,
@@ -1073,10 +1103,10 @@ export async function memoryObserve(
     // the async reinforcement queue for non-blocking writes (ULTRAPLAN L5).
     // All other observations use the existing synchronous path.
     let result: Awaited<ReturnType<typeof observeBrain>>;
-    if (isMentalModelObservation(observeParams) && observeParams.agent) {
+    if (isMentalModelObservation(observeParams) && params.agent) {
       result = await mentalModelQueue.enqueue(root, {
         ...observeParams,
-        agent: observeParams.agent,
+        agent: params.agent,
       });
     } else {
       result = await observeBrain(root, observeParams);
