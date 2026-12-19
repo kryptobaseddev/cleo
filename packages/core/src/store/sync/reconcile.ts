@@ -237,16 +237,25 @@ export function gatherInherited(
   //    order: what they changed, and the row counts they already moved.
   let txns = 0;
   if (hasTable(db, '_sync_txn')) {
+    // A transaction a pushed segment carries is on the stream already: its
+    // echo lands as history, so re-emitting it would only re-stamp its fields
+    // at a new HLC (T15148: the apply inherits a retired replica's pushed txns).
+    const unpushed =
+      hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment')
+        ? ` AND NOT EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
+           ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
+          WHERE m.txn = _sync_txn.txn AND s.state = 'pushed')`
+        : '';
     const txnRows = (
       o.previousReplica === null
         ? db
             .prepare(
-              "SELECT txn FROM _sync_txn WHERE state = 'inherited' AND kind != 'retire' ORDER BY local_seq",
+              `SELECT txn FROM _sync_txn WHERE state = 'inherited' AND kind != 'retire'${unpushed} ORDER BY local_seq`,
             )
             .all()
         : db
             .prepare(
-              "SELECT txn FROM _sync_txn WHERE state = 'inherited' AND replica = ? ORDER BY local_seq",
+              `SELECT txn FROM _sync_txn WHERE state = 'inherited' AND replica = ?${unpushed} ORDER BY local_seq`,
             )
             .all(o.previousReplica)
     ) as Array<{ txn: string }>;

@@ -17,9 +17,11 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
+import { applyStagedTxns } from '../apply/applier.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
-import { markInheritedRows } from '../inherit.js';
+import { inheritRetiredTxns, markInheritedRows } from '../inherit.js';
+import { gatherInherited } from '../reconcile.js';
 import { activeReplica, rebindReplica, type SyncOpenOptions, syncOpenPass } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { sealPending } from '../sealer.js';
@@ -217,5 +219,50 @@ describe('a rebind marks the old replica outbox inherited (T12753)', () => {
     db.exec('DROP TABLE _sync_txn');
     db.exec('DROP TABLE _sync_capture');
     expect(markInheritedRows(db)).toEqual({ captures: 0, txns: 0, segments: 0 });
+  });
+
+  it('the next apply inherits what a retired replica pushed and never sequenced, and no reconcile re-emits it (T15148)', async () => {
+    const db = await store(dbPath);
+    const original = bind(db, dbPath);
+    addTask(db, 'T1');
+    seal(db);
+    addTask(db, 'T2');
+    seal(db);
+    const [pushed, unsent] = txnIds(db);
+    db.exec("UPDATE _sync_txn SET state = 'segmented'");
+    // T1 rode a segment the server holds; T2 a segment never pushed.
+    const segment = db.prepare(
+      `INSERT INTO _sync_segment (stream, replica_id, replica_seq, meta_json, sealed, segment_hash, state, created_at)
+       VALUES ('s', ?, ?, '{}', x'00', 'h', ?, 'now')`,
+    );
+    const carries = db.prepare(
+      "INSERT INTO _sync_segment_txn (stream, replica_id, replica_seq, idx, txn) VALUES ('s', ?, ?, 0, ?)",
+    );
+    segment.run(original, 0, 'pushed');
+    carries.run(original, 0, pushed ?? '');
+    segment.run(original, 1, 'sealed');
+    carries.run(original, 1, unsent ?? '');
+    const successor = rebindReplica(db, openOpts(dbPath)).replicaId;
+    expect(successor).not.toBe(original);
+    // The rebind inherits the unsent one only: the pushed one's echo arrives under the old replica.
+    expect(db.prepare('SELECT state FROM _sync_txn WHERE txn = ?').get(pushed ?? '')).toEqual({
+      state: 'segmented',
+    });
+    addTask(db, 'T3');
+    seal(db);
+    const apply = () =>
+      applyStagedTxns(db, { scope: 'project', stream: 's', replica: successor, now: () => T0 });
+    apply();
+    expect(db.prepare('SELECT state FROM _sync_txn WHERE txn = ?').get(pushed ?? '')).toEqual({
+      state: 'inherited',
+    });
+    // This replica's own transaction stays; a second apply changes nothing.
+    expect(states(db, '_sync_txn')).toEqual({ inherited: 2, sealed: 1 });
+    apply();
+    expect(inheritRetiredTxns(db, 'project', successor)).toBe(0);
+    // A reconcile re-emits what the stream never saw: the unsent T2, never the pushed T1.
+    const gathered = gatherInherited(db, 'project', null);
+    expect(gathered.txns).toBe(1);
+    expect([...gathered.rows.values()].map((r) => r.uid)).toEqual(['uid-T2']);
   });
 });

@@ -99,6 +99,7 @@ import {
   type StagedTxn,
   stagedTxns,
 } from '../inbox.js';
+import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
 import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import {
@@ -1998,6 +1999,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     };
   }
   reopenRefusedSchema(db, opts.stream);
+  inheritRetiredTxns(db, opts.scope, opts.replica);
   opts.seal?.();
   const sequencingOn = hasTable(db, '_sync_sequenced');
   const defCache = new Map<string, CaptureTableDef | null>();

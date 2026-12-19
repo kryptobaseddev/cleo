@@ -387,8 +387,8 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 2,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278)`,
+      count: 3,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
     },
     _sync_segment: {
       count: 1,
