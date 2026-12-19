@@ -29,6 +29,7 @@ import {
   DocKindRegistry,
   ExitCode,
 } from '@cleocode/contracts';
+import type { DocsFetchResult } from '@cleocode/contracts/operations/docs';
 import {
   detectStrayCleoDb,
   getAgentOutputsAbsolute,
@@ -42,9 +43,15 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { readJson } from '@cleocode/core/store/json';
 import { describeOperation } from '@cleocode/lafs';
 import { defineCommand, showUsage } from 'citty';
-import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import {
+  dispatchFromCli,
+  dispatchRaw,
+  handleRawError,
+  maybeEmitDescribe,
+} from '../../dispatch/adapters/cli.js';
 import { resolve as resolveOperation } from '../../dispatch/registry.js';
 import { diagnoseDocsAddSources, docsAddMissingFileError } from '../lib/docs-add-args.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
@@ -670,7 +677,8 @@ const fetchCommand = defineCommand({
     name: 'fetch',
     description:
       'Retrieve attachment metadata and bytes by slug, attachment ID (att_*), or SHA-256 hex. ' +
-      'Files <= 1 MB are returned base64-encoded inline; larger files report the storage path only. ' +
+      'Files <= 1 MB carry decoded text or base64 binary inline; larger files report the storage path only. ' +
+      'Pass --no-content for a metadata-only envelope; it takes precedence over --content/--decoded in either order. ' +
       'Pass --content (alias --decoded) to emit the decoded UTF-8 document body to stdout instead ' +
       'of the LAFS envelope — the agent-friendly shortcut over piping bytesBase64 through base64 -d (T10970). ' +
       'Output flags: --json and --output envelope|id|table|count|silent are accepted consistently.',
@@ -689,7 +697,7 @@ const fetchCommand = defineCommand({
       type: 'boolean',
       description:
         'Emit the decoded UTF-8 document body to stdout instead of the LAFS envelope (text docs only). ' +
-        'Replaces the `--field /data/bytesBase64 | base64 -d` two-step (T10970).',
+        'Use --no-content for metadata only; it takes precedence over --content/--decoded in either order.',
     },
     decoded: {
       type: 'boolean',
@@ -699,7 +707,7 @@ const fetchCommand = defineCommand({
     verbose: {
       type: 'boolean',
       description:
-        'Return the full attachment metadata block instead of the MVI projection. The byte payload is always returned. T9922.',
+        'Return the full attachment metadata block instead of the MVI projection. Body bytes are omitted by --no-content. T9922.',
     },
     full: {
       type: 'boolean',
@@ -707,8 +715,22 @@ const fetchCommand = defineCommand({
     },
     ...docsOutputArgs,
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const ref = String(args['attachment-ref']);
+    // Preserve an explicit opt-out even when citty's last positive flag wins.
+    const noContent = negatedFlag(args, 'content') || rawArgs.includes('--no-content');
+
+    if (noContent) {
+      const outputOptions = { command: 'docs fetch', operation: 'docs.fetch' };
+      if (maybeEmitDescribe('query', 'docs', 'fetch', outputOptions)) return;
+      const response = await dispatchRaw('query', 'docs', 'fetch', { attachmentRef: ref });
+      handleRawError(response, outputOptions);
+      const data = { ...(response.data as DocsFetchResult), inlined: false };
+      delete data.content;
+      delete data.bytesBase64;
+      cliOutput(data, { ...outputOptions, responseMeta: response.meta });
+      return;
+    }
 
     // T10970 — decoded-text content mode. Resolve through the canonical
     // DocsReadModel (same surface the envelope path uses) and write the raw
