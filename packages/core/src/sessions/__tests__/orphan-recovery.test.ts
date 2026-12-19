@@ -23,6 +23,7 @@
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { eq, getTableName, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionComputeDebrief, sessionEnd, sessionStart } from '../../session/engine-ops.js';
@@ -688,6 +689,8 @@ describe('crash-safe sessions (T14996)', () => {
     const provider = 'env:CLAUDE_CODE_SESSION_ID=e2e';
     /** One run: a real process holds a session and claims two tasks, then ends cleanly or is killed. */
     const run = async (finish: 'clean' | 'kill'): Promise<ResumeBoard> => {
+      const identity = readDeclaredProjectIdentity(env.tempDir);
+      expect(identity?.source).toBe('project-info');
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
         stdio: 'ignore',
       });
@@ -720,7 +723,14 @@ describe('crash-safe sessions (T14996)', () => {
       }
       await exited;
       // A fresh CLEO call: `cleo resume` with the real liveness probe, nothing injected.
-      return computeResumeBoard(env.tempDir, { prs: false, reconcile: true });
+      const board = await computeResumeBoard(env.tempDir, { prs: false, reconcile: true });
+      expect(board.summary.projectAnchors).toMatchObject({
+        status: 'absent',
+        projectRoot: env.tempDir,
+        expectedProjectId: identity?.projectId,
+        file: join(env.tempDir, '.cleo', 'project.json'),
+      });
+      return board;
     };
 
     const clean = await run('clean');
@@ -736,6 +746,7 @@ describe('crash-safe sessions (T14996)', () => {
     // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
     // - continuity[].continuation and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
+    // - anchor source identity: each fixture's actual identity is checked above.
     const comparable = (board: ResumeBoard): unknown =>
       JSON.parse(
         JSON.stringify({
@@ -745,6 +756,15 @@ describe('crash-safe sessions (T14996)', () => {
           orphans: undefined,
           projectHandoff: undefined,
           continuity: board.continuity.map((c) => ({ ...c, continuation: undefined })),
+          summary: {
+            ...board.summary,
+            projectAnchors: {
+              ...board.summary.projectAnchors,
+              projectRoot: '<fixture-root>',
+              expectedProjectId: '<fixture-project-id>',
+              file: '<fixture-root>/.cleo/project.json',
+            },
+          },
         }).replace(/"(endedAt|closedAt)":"[^"]+"/g, '"$1":0'),
       );
     expect(comparable(crashed)).toEqual(comparable(clean));
