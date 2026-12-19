@@ -1041,6 +1041,12 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/note.js')).noteCommand as CommandDef,
   },
   {
+    exportName: 'officeCommand',
+    name: 'office',
+    description: 'Show who owns what: offices at every scope (read-only)',
+    load: async () => (await import('../commands/office.js')).officeCommand as CommandDef,
+  },
+  {
     exportName: 'opsCommand',
     name: 'ops',
     description:

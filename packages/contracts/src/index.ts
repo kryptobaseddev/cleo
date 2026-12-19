@@ -1410,6 +1410,25 @@ export type {
   WikiStateFile,
   WikiSymbolRow,
 } from './nexus-wiki-ops.js';
+// === Office record (T15167 · who owns what at every scope) ===
+export type {
+  OfficeDuty,
+  OfficeDutySample,
+  OfficeDutyVerdict,
+  OfficeEvent,
+  OfficeEventKind,
+  OfficeListResult,
+  OfficeOffer,
+  OfficePendingDesignation,
+  OfficeRecord,
+  OfficeReminder,
+  OfficeScope,
+  OfficeScopeKind,
+  OfficeSeatBackend,
+  OfficeShowResult,
+  OfficeState,
+} from './office.js';
+export { OFFICE_SCOPE_KINDS } from './office.js';
 // === Operation-aware LAFS envelope validation (T10610) ===
 export type {
   OperationEnvelopeName,
