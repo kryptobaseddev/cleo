@@ -50,6 +50,11 @@ import type {
   TaskVerification,
   TaskWaitingOn,
 } from '@cleocode/contracts';
+import type {
+  ResumeProjectAnchorReference,
+  ResumeProjectAnchorResolution,
+  ResumeProjectAnchors,
+} from '@cleocode/contracts/resume.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -307,8 +312,188 @@ function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWait
   return groups;
 }
 
-/** Whole-store counts and the classified open counts, all aggregates. */
-function summarize(db: DatabaseSync, now: string): ResumeSummary {
+/** Resolve only the bounded references in the explicit project's portable declaration. */
+async function readProjectAnchors(
+  projectRoot: string,
+  db: DatabaseSync,
+  now: string,
+): Promise<ResumeProjectAnchors> {
+  const { projectManifestPath, readDeclaredProjectIdentity, readPortableProjectId } = await import(
+    '@cleocode/paths'
+  );
+  const origin: ResumeProjectAnchors = {
+    status: 'unavailable',
+    projectRoot,
+    expectedProjectId: null,
+    projectId: null,
+    file: projectManifestPath(projectRoot),
+    sha256: null,
+    authority: 'unassessed',
+    conflicts: 'unassessed',
+    roots: [],
+  };
+  try {
+    const identity = readDeclaredProjectIdentity(projectRoot);
+    if (identity === null) {
+      const portable = readPortableProjectId(projectRoot);
+      return {
+        ...origin,
+        status: portable.status === 'absent' ? 'absent' : 'unavailable',
+        reason:
+          portable.status === 'invalid'
+            ? portable.reason
+            : 'No declared project identity is available to bind resume anchors.',
+      };
+    }
+    origin.expectedProjectId = identity.projectId;
+    const { readProjectResumeAnchors } = await import('../project-info.js');
+    const snapshot = readProjectResumeAnchors(projectRoot, identity.projectId);
+    origin.projectId = snapshot.projectId;
+    origin.sha256 = snapshot.sha256;
+    const declaration = snapshot.declaration;
+    if (declaration.status !== 'valid')
+      return {
+        ...origin,
+        status: declaration.status,
+        reason:
+          declaration.status === 'absent'
+            ? 'This project has no portable resume declaration; recent handoffs are historical only.'
+            : declaration.reason,
+      };
+
+    const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
+    const resolveReference = (
+      reference: ResumeProjectAnchorReference,
+    ): Promise<ResumeProjectAnchorResolution> => {
+      const key =
+        reference.kind === 'document'
+          ? `${reference.kind}:${reference.slug}:${reference.sha256}`
+          : `${reference.kind}:${reference.id}`;
+      const cached = resolved.get(key);
+      if (cached) return cached;
+      const read = async (): Promise<ResumeProjectAnchorResolution> => {
+        try {
+          if (reference.kind === 'task') {
+            const [before, after] = liveClaimSqlParts('t');
+            const row = db
+              .prepare(
+                `WITH ${boardCte(now)} SELECT t.id, t.title,
+                  ${derivedStatusSqlAt('t', now)} AS status, b.state,
+                  t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.verification_json,
+                  CASE WHEN ${before}'${now}'${after} AND EXISTS
+                    (SELECT 1 FROM tasks_sessions s WHERE s.id = t.claimed_by_session
+                      AND s.status = 'active') THEN 1 ELSE 0 END AS live
+                  FROM tasks_tasks t LEFT JOIN board b ON b.id = t.id WHERE t.id = ?`,
+              )
+              .get(reference.id);
+            if (!row)
+              return { reference, status: 'missing', reason: 'Task not found in this project.' };
+            const { linkedPrsFor } = await import('../tasks/pr-link.js');
+            const sessionId = textOrNull(row, 'claimed_by_session');
+            return {
+              reference,
+              status: 'resolved',
+              task: {
+                id: text(row, 'id'),
+                title: text(row, 'title'),
+                status: oneOf(row, 'status', STATUS_VALUES, 'pending'),
+                stateClass:
+                  RESUME_STATE_ORDER.find((state) => state === textOrNull(row, 'state')) ?? null,
+                claim: sessionId
+                  ? {
+                      sessionId,
+                      agentId: textOrNull(row, 'claimed_by_agent'),
+                      leaseExpiresAt: text(row, 'lease_expires_at'),
+                      live: num(row, 'live') === 1,
+                    }
+                  : null,
+                liveness: 'unknown',
+                lastEvidence: lastEvidenceOf(
+                  parseVerification(textOrNull(row, 'verification_json')),
+                ),
+                linkedPrs: await linkedPrsFor(projectRoot, [reference.id]),
+              },
+            };
+          }
+          if (reference.kind === 'document') {
+            const { resolveDocRef } = await import('../docs/slug-rename.js');
+            const doc = await resolveDocRef(projectRoot, reference.slug, { quiet: true });
+            if (!doc)
+              return {
+                reference,
+                status: 'missing',
+                reason: 'Document not found in this project.',
+              };
+            const matches = doc.sha256 === reference.sha256;
+            return {
+              reference,
+              status: matches ? 'resolved' : 'mismatched',
+              ...(!matches && {
+                reason: 'The declared hash differs from the current document metadata.',
+              }),
+              document: {
+                slug: doc.slug,
+                docUid: doc.docUid,
+                headVersionUid: doc.headVersionUid,
+                sha256: doc.sha256,
+                lifecycleStatus: doc.meta.lifecycleStatus,
+                contentVerified: false,
+              },
+            };
+          }
+          const { getBrainAccessor } = await import('../store/memory-accessor.js');
+          const decision = await (await getBrainAccessor(projectRoot)).getDecision(reference.id);
+          return decision
+            ? {
+                reference,
+                status: 'resolved',
+                decision: {
+                  id: decision.id,
+                  confidence: decision.confidence,
+                  outcome: decision.outcome,
+                  sourceConfidence: decision.sourceConfidence,
+                  verified: decision.verified,
+                  decidedBy: decision.decidedBy,
+                  confirmationState: decision.confirmationState,
+                  invalidAt: decision.invalidAt,
+                  supersededBy: decision.supersededBy,
+                },
+              }
+            : { reference, status: 'missing', reason: 'Decision not found in this project.' };
+        } catch (error) {
+          return {
+            reference,
+            status: 'unavailable',
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      };
+      const pending = read();
+      resolved.set(key, pending);
+      return pending;
+    };
+    const anchors = declaration.anchors;
+    return {
+      ...origin,
+      status: 'valid',
+      roots: await Promise.all(
+        anchors.rootTaskIds.map((id) => resolveReference({ kind: 'task', id })),
+      ),
+      ...(anchors.index && { index: await resolveReference(anchors.index) }),
+      ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
+      source: await resolveReference(anchors.source),
+    };
+  } catch (error) {
+    return { ...origin, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Whole-store counts and classified open counts, plus project-owned source references. */
+async function summarize(
+  projectRoot: string,
+  db: DatabaseSync,
+  now: string,
+): Promise<ResumeSummary> {
   const totals: ResumeSummary['totals'] = { all: 0 };
   const rows = db
     .prepare(
@@ -323,6 +508,7 @@ function summarize(db: DatabaseSync, now: string): ResumeSummary {
     totals.all += n;
   }
   return {
+    projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open: stateCounts(db, now),
     respawn: topIds(db, now, 'paused', 20),
@@ -337,8 +523,10 @@ function summarize(db: DatabaseSync, now: string): ResumeSummary {
  * The compact board summary `cleo briefing`, `cleo session start` and
  * `cleo session resume` carry by default (T14919): whole-store counts, open
  * counts per state class (SQL aggregates, never a row scan into memory), and
- * the first few tasks to respawn, answer or start. `next` names the command
- * that prints the board.
+ * the first few tasks to respawn, answer or start. Project-owned portable
+ * anchors resolve independently of recent workers or the selected task page;
+ * missing/invalid sources are diagnostics, never inferred authority. `next`
+ * names the command that prints the board. Output budgeting is separate.
  *
  * @param projectRoot - Project root.
  * @returns The summary.
@@ -349,7 +537,7 @@ function summarize(db: DatabaseSync, now: string): ResumeSummary {
  */
 export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
   await getTaskAccessor(projectRoot); // opens the store
-  return summarize(nativeDb(projectRoot), claimClockNow());
+  return summarize(projectRoot, nativeDb(projectRoot), claimClockNow());
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -830,7 +1018,7 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
   }
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
-  const summary = summarize(db, now);
+  const summary = await summarize(projectRoot, db, now);
   const page = readPage(db, now, {
     ...(options.state ? { state: options.state } : {}),
     ...(after ? { after } : {}),
