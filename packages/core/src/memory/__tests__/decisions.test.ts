@@ -130,6 +130,183 @@ describe('Decision Memory', () => {
     });
   });
 
+  describe('decision source authority', () => {
+    it.each([
+      'agent',
+      'council',
+      undefined,
+      'owner',
+    ] as const)('persists the declared %s source through a physical reopen and the candidate gate', async (decidedBy) => {
+      const { storeDecision, recallDecision } = await import('../decisions.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const gate = await import('../extraction-gate.js');
+      const verify = vi.spyOn(gate, 'verifyCandidate');
+      const owner = decidedBy === 'owner';
+      try {
+        const saved = await storeDecision(tempDir, {
+          type: 'technical',
+          decision: 'Synthetic source authority fixture',
+          rationale: 'Recorded by the named source',
+          confidence: 'medium',
+          decidedBy,
+        });
+        expect(verify).toHaveBeenCalledWith(
+          tempDir,
+          expect.objectContaining({ sourceConfidence: owner ? 'owner' : 'agent', trusted: owner }),
+        );
+        closeBrainDb();
+        const reopened = await recallDecision(tempDir, saved.id);
+        expect(reopened).toMatchObject({
+          id: saved.id,
+          decidedBy: decidedBy ?? 'agent',
+          sourceConfidence: owner ? 'owner' : 'agent',
+          verified: owner,
+          memoryTier: 'medium',
+        });
+        expect(reopened?.qualityScore).toBeCloseTo(owner ? 0.75 : 0.54);
+      } finally {
+        verify.mockRestore();
+      }
+    });
+
+    it('updates an agent duplicate without an owner score or a second row', async () => {
+      const { storeDecision, recallDecision, listDecisions } = await import('../decisions.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const first = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic duplicate authority fixture',
+        rationale: 'Initial agent rationale',
+        confidence: 'medium',
+        decidedBy: 'agent',
+      });
+      const updated = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: first.decision,
+        rationale: 'Changed agent rationale',
+        confidence: 'high',
+        decidedBy: 'agent',
+      });
+      closeBrainDb();
+      const reopened = await recallDecision(tempDir, first.id);
+      expect(updated.id).toBe(first.id);
+      expect(reopened).toMatchObject({
+        sourceConfidence: 'agent',
+        verified: false,
+        decidedBy: 'agent',
+      });
+      expect(reopened?.qualityScore).toBeCloseTo(0.68);
+      expect((await listDecisions(tempDir)).total).toBe(1);
+    });
+
+    it('honors an explicit owner on an existing agent decision', async () => {
+      const { storeDecision, recallDecision } = await import('../decisions.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const first = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic explicit approval fixture',
+        rationale: 'Agent proposal',
+        confidence: 'medium',
+        decidedBy: 'agent',
+      });
+      await storeDecision(tempDir, {
+        type: 'technical',
+        decision: first.decision,
+        rationale: 'Explicit owner approval',
+        confidence: 'high',
+        decidedBy: 'owner',
+      });
+      closeBrainDb();
+      expect(await recallDecision(tempDir, first.id)).toMatchObject({
+        decidedBy: 'owner',
+        sourceConfidence: 'owner',
+        verified: true,
+      });
+    });
+
+    it('repairs authority only on the explicitly rewritten legacy agent row', async () => {
+      const { storeDecision, recallDecision } = await import('../decisions.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const first = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic legacy agent fixture',
+        rationale: 'Agent-authored historical fixture',
+        confidence: 'medium',
+        decidedBy: 'agent',
+      });
+      await (await getBrainAccessor(tempDir)).updateDecision(first.id, {
+        sourceConfidence: 'owner',
+        verified: true,
+      });
+      await storeDecision(tempDir, {
+        type: 'technical',
+        decision: first.decision,
+        rationale: 'Explicitly re-recorded by agent',
+        confidence: 'medium',
+        decidedBy: 'agent',
+      });
+      closeBrainDb();
+      expect(await recallDecision(tempDir, first.id)).toMatchObject({
+        decidedBy: 'agent',
+        sourceConfidence: 'agent',
+        verified: false,
+      });
+    });
+
+    it('preserves historical owner authority when a duplicate omits its source', async () => {
+      const { storeDecision, recallDecision } = await import('../decisions.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const owner = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic historical owner fixture',
+        rationale: 'Explicit owner record',
+        confidence: 'medium',
+        decidedBy: 'owner',
+      });
+      await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic unrelated agent fixture',
+        rationale: 'No bulk authority migration',
+        confidence: 'medium',
+        decidedBy: 'agent',
+      });
+      expect(await recallDecision(tempDir, owner.id)).toEqual(owner);
+      await storeDecision(tempDir, {
+        type: 'technical',
+        decision: owner.decision,
+        rationale: 'Existing-source update',
+        confidence: 'high',
+      });
+      closeBrainDb();
+      const reopened = await recallDecision(tempDir, owner.id);
+      expect(reopened).toMatchObject({
+        decidedBy: 'owner',
+        sourceConfidence: 'owner',
+        verified: true,
+      });
+      expect(reopened?.qualityScore).toBeCloseTo(0.95);
+    });
+
+    it('does not promote an agent through the internal gate bypass', async () => {
+      const { storeDecision, recallDecision } = await import('../decisions.js');
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      const saved = await storeDecision(tempDir, {
+        type: 'technical',
+        decision: 'Synthetic internal extraction fixture',
+        rationale: 'Gate bypass is not owner approval',
+        confidence: 'medium',
+        decidedBy: 'agent',
+        _skipGate: true,
+      });
+      closeBrainDb();
+      expect(await recallDecision(tempDir, saved.id)).toMatchObject({
+        sourceConfidence: 'agent',
+        verified: false,
+        decidedBy: 'agent',
+      });
+    });
+  });
+
   describe('recallDecision', () => {
     it('should retrieve a stored decision by ID', async () => {
       const { storeDecision, recallDecision } = await import('../decisions.js');

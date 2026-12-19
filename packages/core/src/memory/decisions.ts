@@ -62,7 +62,8 @@ export interface StoreDecisionParams {
   /**
    * Who approved / originated this decision.
    *
-   * Defaults to `'agent'` for new rows.
+   * Defaults to `'agent'` for new rows; an omitted source on a duplicate
+   * preserves its recorded authority. Only explicit owner input receives owner confidence.
    */
   decidedBy?: BrainDecisionRow['decidedBy'];
   /**
@@ -660,11 +661,15 @@ export async function storeDecision(
     }
   }
 
+  // An agent-written decision is not an owner verification (T15127).
+  const sourceConfidence = params.decidedBy === 'owner' ? 'owner' : 'agent';
+  const verified = params.decidedBy === 'owner';
+
   // T992: Route through verifyCandidate gate unless called internally from
   // storeVerifiedCandidate (which already ran the gate before calling here).
   // Uses verifyCandidate (not verifyAndStore) to avoid double-writes — this
   // function handles its own storage in the code below.
-  // Note: decisions use 'trusted:true' so only Check A (hash dedup) applies.
+  // Only explicit owner input retains the comparison bypass.
   if (!params._skipGate) {
     const { verifyCandidate } = await import('./extraction-gate.js');
     // Convert BrainDecisionRow confidence enum to numeric for gate
@@ -678,8 +683,8 @@ export async function storeDecision(
       tier: 'medium',
       confidence: numericConf,
       source: 'manual',
-      sourceConfidence: 'owner',
-      trusted: true,
+      sourceConfidence,
+      trusted: verified,
     });
     if (gateResult.action !== 'stored') {
       // Gate merged or rejected — return existing decision if possible
@@ -689,7 +694,7 @@ export async function storeDecision(
       if (existing) {
         return existing;
       }
-      // Fallback: proceed with write so decisions (owner-level trust) are never silently dropped
+      // Preserve the existing fallback for decisions without a matching row.
     }
     // Gate approved — fall through to native storage below (no recursion needed).
   }
@@ -705,6 +710,14 @@ export async function storeDecision(
   if (duplicate) {
     // Update the existing decision
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const updatedQuality = computeDecisionQuality({
+      confidence: params.confidence,
+      rationale: params.rationale.trim(),
+      contextTaskId: duplicate.contextTaskId,
+      sourceConfidence:
+        params.decidedBy === undefined ? (duplicate.sourceConfidence ?? 'agent') : sourceConfidence,
+      memoryTier: duplicate.memoryTier ?? 'medium',
+    });
     await accessor.updateDecision(duplicate.id, {
       rationale: params.rationale.trim(),
       confidence: params.confidence,
@@ -713,6 +726,10 @@ export async function storeDecision(
         ? JSON.stringify(params.alternatives)
         : duplicate.alternativesJson,
       updatedAt: now,
+      qualityScore: updatedQuality,
+      ...(params.decidedBy === undefined
+        ? {}
+        : { decidedBy: params.decidedBy, sourceConfidence, verified }),
     });
     const updated = await accessor.getDecision(duplicate.id);
     // The rationale changed, so the stored vector is stale (T13740).
@@ -723,11 +740,6 @@ export async function storeDecision(
     );
 
     // Refresh the graph node for the updated decision (best-effort).
-    const updatedQuality = computeDecisionQuality({
-      confidence: params.confidence,
-      rationale: params.rationale.trim(),
-      contextTaskId: params.contextTaskId ?? null,
-    });
     upsertGraphNode(
       projectRoot,
       `decision:${duplicate.id}`,
@@ -759,14 +771,11 @@ export async function storeDecision(
   // T549 Wave 1-A: Tier routing for decisions.
   // Decisions are always medium-term semantic entries — they are intentional acts,
   // always manually entered via cleo memory decision-store or the CLI.
-  // sourceConfidence = 'owner' (decisions are owner-stated facts by definition)
-  // verified = true (the act of deciding IS verification)
+  // Source confidence and verification follow the explicit writer above.
   // memoryTier = 'medium' (decisions skip short-term; may promote to long after 7d+outcome:success)
   // memoryType = 'semantic' (decisions are declarative architectural facts)
   const memoryTier = 'medium' as const;
   const memoryType = 'semantic' as const;
-  const sourceConfidence = 'owner' as const;
-  const verified = true;
 
   // Compute quality score from confidence level, rationale richness, task linkage,
   // and T549 source multiplier (owner = 1.0, medium tier = +0.05).
@@ -810,7 +819,7 @@ export async function storeDecision(
     adrPath: params.adrPath,
     supersedes: params.supersedes,
     confirmationState: params.confirmationState,
-    decidedBy: params.decidedBy,
+    decidedBy: params.decidedBy ?? 'agent',
   };
 
   // T11552: Insert with the sequential id allocated ATOMICALLY inside the
