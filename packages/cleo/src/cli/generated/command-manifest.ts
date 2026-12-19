@@ -990,7 +990,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'memoryCommand',
     name: 'memory',
     description:
-      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
+      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
   },
   {
