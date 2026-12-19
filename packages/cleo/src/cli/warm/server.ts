@@ -33,9 +33,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createConnection, createServer, type Server, type Socket } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { socketIsLive } from './lifecycle.js';
 import {
   checkWarmRequestShape,
   encodeWarmFrame,
@@ -79,6 +80,8 @@ export interface WarmServerOptions {
   readonly idleMs?: number;
   /** Exit after a request leaves the resident set above this many MB (default 1024). */
   readonly maxRssMb?: number;
+  /** Called after each request with the number served so far (T15091: the state file). */
+  readonly onServed?: (served: number) => void;
   /** Called once when the server has closed (idle, stale, memory cap or close()). */
   readonly onClose?: (reason: string) => void;
 }
@@ -210,22 +213,6 @@ function filesIdentity(paths: readonly string[]): string {
       }
     })
     .join('|');
-}
-
-/**
- * Whether a live daemon already answers on the socket path.
- *
- * @param socketPath - Socket to probe.
- */
-function socketIsLive(socketPath: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const probe = createConnection(socketPath);
-    probe.once('connect', () => {
-      probe.destroy();
-      resolve(true);
-    });
-    probe.once('error', () => resolve(false));
-  });
 }
 
 /**
@@ -433,6 +420,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
         // The daemon's own cwd vanished; nothing resolves against it.
       }
       served++;
+      opts.onServed?.(served);
       resetIdle();
       if (process.memoryUsage().rss / 1_048_576 > maxRssMb) void close('memory');
     }
