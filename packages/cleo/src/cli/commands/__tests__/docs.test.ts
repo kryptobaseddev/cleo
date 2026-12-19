@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { docsCommand } from '../commands/docs.js';
+import { docsCommand } from '../docs.js';
 
 describe('docsCommand (native citty)', () => {
   it('exports a command with the correct name', () => {
