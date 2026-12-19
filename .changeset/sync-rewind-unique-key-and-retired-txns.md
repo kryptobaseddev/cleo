@@ -14,5 +14,7 @@ the insert still held it, and the whole apply failed.
 - A rebind left the old replica's pushed, unsequenced transactions as local
   work that every rebase rewound from under inherited history. The apply now
   inherits them, which also heals a store that rebound before this release.
+  A later rebind reconcile re-emits only inherited transactions no pushed
+  segment carries, so those already on the stream are never re-stamped.
 - Listing unsequenced local transactions reads every undo position in one
   query instead of one table scan per transaction.

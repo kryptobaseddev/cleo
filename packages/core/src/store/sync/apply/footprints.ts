@@ -236,7 +236,9 @@ function uniqueKeyFootprint(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp
   const images = op.o === 'I' ? [op.a] : op.o === 'U' ? [op.a, op.b] : op.o === 'D' ? [op.b] : [];
   for (const cols of uniqueIndexes(db, def)) {
     for (const image of images) {
-      // A U that sets part of the key: the rest is the row's current value (T13274).
+      // A U that sets part of the key: the rest is the row's current value
+      // (T13274). The op left those parts as they were, so its before-image key
+      // holds them too, unless a later op moved them: that op claims its own key.
       const missing = op.o === 'U' ? cols.filter((c) => !(image !== undefined && c in image)) : [];
       if (missing.length === cols.length) continue; // the key does not move
       const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};
