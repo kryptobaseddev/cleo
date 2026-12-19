@@ -149,6 +149,7 @@ import {
   type ReconcileCopyReport,
   reconcileCopy,
 } from '../store/sync/reconcile-copy.js';
+import { syncEnablePushCommand } from '../store/sync/repair.js';
 import { migrationJournalHash, replayPinOf } from '../store/sync/replay-pin.js';
 import {
   activeReplica,
@@ -2368,7 +2369,7 @@ async function enableSyncPushImpl(
           throw vaultError(
             'E_NEXUS_SYNC_REFUSED',
             new MergeKeyCollisionError(collisions).message,
-            "nothing was joined or changed; give this store's row a key the stream does not hold, then run `cleo sync enable push` again",
+            `nothing was joined or changed; give this store's row a key the stream does not hold, then run \`${syncEnablePushCommand(tableScopeOf(t))}\` again`,
           );
         }
         // The merge decides field by field which side's value stays: keep the
@@ -2463,7 +2464,7 @@ async function enableSyncPushImpl(
       throw vaultError(
         'E_NEXUS_SYNC_STREAM_JOURNALED',
         `${t.streamId} already carries the change journal: its head snapshot ${parent.checkpointId} is a journal checkpoint this store has not restored`,
-        'nothing was cut; restore the journal checkpoint (`cleo cloud restore`), then join the stream with `cleo sync enable push`',
+        `nothing was cut; restore the journal checkpoint (\`cleo cloud restore${tableScopeOf(t) === 'global' ? ' --scope global' : ''}\`), then join the stream with \`${syncEnablePushCommand(tableScopeOf(t))}\``,
       );
     }
     // Unchanged since the restore: the rows match the checkpoint's manifest
@@ -2482,7 +2483,7 @@ async function enableSyncPushImpl(
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
         `this store changed since it restored ${parent.checkpointId} (${changed.slice(0, 8).join(', ')}); joining would lose those changes`,
-        'nothing was joined; restore the journal checkpoint again (`cleo cloud restore --force`, a safety backup is taken first), then `cleo sync enable push`',
+        `nothing was joined; restore the journal checkpoint again (\`cleo cloud restore --force${tableScopeOf(t) === 'global' ? ' --scope global' : ''}\`, a safety backup is taken first), then \`${syncEnablePushCommand(tableScopeOf(t))}\``,
       );
     }
     const joined = joinStream(db, {

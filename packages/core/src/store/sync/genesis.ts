@@ -46,6 +46,7 @@ import { isSyncFlagOn, readSyncFlags, setSyncFlag } from './flags.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
 import {
   baselineRowMeta,
+  identityFillAdvice,
   planRepair,
   syncJournalRepairCommand,
   syncTriggersRepairCommand,
@@ -214,20 +215,22 @@ export function genesisPreconditions(
   }
   if (hasTriggerSuspendTable(db)) {
     const owned = verifyOwnedTriggers(db).map((f) => `${f.name} (${f.problem})`);
-    if (owned.length > 0) return `owned triggers are unsound: ${owned.slice(0, 3).join(', ')}`;
+    if (owned.length > 0) {
+      return `owned triggers are unsound: ${owned.slice(0, 3).join(', ')}: run \`${syncTriggersRepairCommand(opts.scope)}\``;
+    }
   }
   const seal = sealPreconditions(db, env, opts.allowUnreleased === true);
   if (seal) return seal;
   if (!activeReplica(db, opts.scope)) return 'no bound replica';
   if (!rowIdentityRecipeCurrent(db, opts.scope)) {
-    return 'row identity does not follow the current recipe: run the identity fill first';
+    return 'row identity does not follow the current recipe: run `cleo doctor row-identity --refill` to plan the refill (`--refill --apply` runs it)';
   }
   const unidentified = Object.entries(unidentifiedRows(db, opts.scope));
   if (unidentified.length > 0) {
     return `rows without uid or birth_fp (${unidentified
       .slice(0, 3)
       .map(([t, n]) => `${t}: ${n}`)
-      .join(', ')}): run the identity fill first`;
+      .join(', ')}): ${identityFillAdvice(opts.scope)}`;
   }
   const suspect = db
     .prepare("SELECT substr(key, 9) AS t FROM _sync_meta WHERE key LIKE 'suspect:%' LIMIT 3")
@@ -283,7 +286,7 @@ function drain(
     if (r.pending.length > 0) {
       return {
         sealed,
-        refused: `captures cannot seal yet (${r.pending[0]?.reason ?? 'pending'}): run the identity fill first`,
+        refused: `captures cannot seal yet (${r.pending[0]?.reason ?? 'pending'}): ${identityFillAdvice(opts.scope)}`,
       };
     }
     if (r.quarantined.length > 0) {

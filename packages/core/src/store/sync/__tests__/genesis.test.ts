@@ -268,14 +268,16 @@ describe('genesis preconditions (T13032 AC2 step 0): a refusal cuts nothing', ()
   it('identity not on the current recipe', async () => {
     const { db } = await store();
     db.prepare(`DELETE FROM ${ROW_IDENTITY_META_TABLE} WHERE key = ?`).run(ROW_IDENTITY_RECIPE_KEY);
-    expect(cut(db).refused).toMatch(/current recipe/);
+    expect(cut(db).refused).toMatch(/current recipe: run `cleo doctor row-identity --refill`/);
     expectUncut(db);
   });
 
   it('a minted row without birth_fp', async () => {
     const { db } = await store();
     db.exec("UPDATE tasks_tasks SET birth_fp = NULL WHERE id = 'T0'");
-    expect(cut(db).refused).toMatch(/tasks_tasks: 1.*identity fill/);
+    expect(cut(db).refused).toMatch(
+      /tasks_tasks: 1.*identity fill runs when the store opens: run `cleo doctor sync-journal --repair`, which opens it; if rows stay unidentified, run `cleo doctor row-identity`$/,
+    );
     expectUncut(db);
   });
 
@@ -283,7 +285,7 @@ describe('genesis preconditions (T13032 AC2 step 0): a refusal cuts nothing', ()
     const { db } = await store();
     db.exec('DROP TRIGGER tasks_tasks_parent_cycle_guard_insert');
     expect(cut(db).refused).toMatch(
-      /owned triggers are unsound: tasks_tasks_parent_cycle_guard_insert \(missing\)/,
+      /owned triggers are unsound: tasks_tasks_parent_cycle_guard_insert \(missing\): run `cleo doctor sync-triggers --repair`$/,
     );
     expectUncut(db);
   });

@@ -20,6 +20,7 @@ import {
 } from '../../../doctor/sync-triggers.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { setCaptureEnabled } from '../capture.js';
+import { identityFillAdvice, syncEnablePushCommand } from '../repair.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
 
@@ -199,6 +200,38 @@ describe('cleo doctor sync-triggers --repair (T12754)', () => {
     expect(triggerExists(db, 't12754_foreign')).toBe(true);
     expect(result.after.status).toBe('error');
     expect(result.after.message).toContain('t12754_foreign (table t12754_side)');
+  });
+
+  it('--scope global inspects and repairs the global store, and its fix names --scope global (T15146)', async () => {
+    const globalPath = join(dir, 'cleo', 'cleo.db');
+    const db = (await openDualScopeDbAtPath('global', globalPath)).db.$client as DatabaseSync;
+    setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_SCHEMA });
+    db.exec('DROP TABLE _sync_capture');
+    expect(inspectSyncTriggers(undefined, 'global').dbPath).toBe(globalPath);
+    const check = syncTriggersDoctorCheck(undefined, 'global');
+    expect(check.status).toBe('error');
+    expect(check.fix).toContain("Run 'cleo doctor sync-triggers --repair --scope global'");
+    const result = await repairSyncTriggers(undefined, 'global');
+    expect(result.actions).toContain('recreated _sync_capture');
+    expect(result.after.status).toBe('ok');
+    // The project store is never touched: it does not exist.
+    expect(syncTriggersDoctorCheck(projectRoot()).message).toBe('no project store yet');
+  });
+
+  it('the project fix keeps naming the project command', async () => {
+    const db = await openStore();
+    db.exec('DROP TABLE cleo_trigger_suspend');
+    expect(syncTriggersDoctorCheck(projectRoot()).fix).toContain(
+      "Run 'cleo doctor sync-triggers --repair' (",
+    );
+  });
+
+  it('scoped command text (T15146)', () => {
+    expect(syncEnablePushCommand('project')).toBe('cleo sync enable push');
+    expect(syncEnablePushCommand('global')).toBe('cleo sync enable push --scope global');
+    expect(identityFillAdvice('global')).toBe(
+      'the identity fill runs when the store opens: run `cleo doctor sync-journal --repair --scope global`, which opens it',
+    );
   });
 
   it('a healthy store: nothing to do', async () => {

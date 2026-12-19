@@ -33,6 +33,7 @@ import type { TableScope } from '@cleocode/contracts';
 import { SERVER_CLOCK_KEY } from './clock-store.js';
 import { isSyncFlagOn } from './flags.js';
 import { genesisCutOf, genesisPending } from './genesis.js';
+import { syncEnablePushCommand } from './repair.js';
 import { reconcileDue, storeHwm } from './replica.js';
 import type { ReplicaRegistry } from './replica-registry.js';
 import { hasTable } from './schema.js';
@@ -183,13 +184,13 @@ export async function pushStream(
     return empty(o.stream, { refused: 'sync.push is off', refusedKind: 'push-off' });
   if (genesisCutOf(db, o.stream) === undefined) {
     return empty(o.stream, {
-      refused: `${o.stream} has no genesis cut on this store: run \`cleo sync enable push\``,
+      refused: `${o.stream} has no genesis cut on this store: run \`${syncEnablePushCommand(o.scope)}\``,
       refusedKind: 'no-genesis',
     });
   }
   if (genesisPending(db, o.stream)) {
     return empty(o.stream, {
-      refused: `${o.stream}'s genesis checkpoint is not stored yet: run \`cleo sync enable push\` again`,
+      refused: `${o.stream}'s genesis checkpoint is not stored yet: run \`${syncEnablePushCommand(o.scope)}\` again`,
       refusedKind: 'genesis-pending',
     });
   }

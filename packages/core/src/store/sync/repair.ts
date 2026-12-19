@@ -81,6 +81,31 @@ export function syncTriggersRepairCommand(scope: TableScope): string {
   return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
 }
 
+/**
+ * `cleo sync enable push` for a scope's store (T15146): without
+ * `--scope global` it would act on the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncEnablePushCommand(scope: TableScope): string {
+  return `cleo sync enable push${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * What to do about rows without uid or birth_fp (T15146). No command runs the
+ * identity fill by itself: it runs whenever the store opens, so the advice
+ * names a command that opens the store, and `cleo doctor row-identity` for a
+ * project store whose rows stay unidentified.
+ *
+ * @param scope - The store's scope.
+ */
+export function identityFillAdvice(scope: TableScope): string {
+  const open = `the identity fill runs when the store opens: run \`${syncJournalRepairCommand(scope)}\`, which opens it`;
+  return scope === 'project'
+    ? `${open}; if rows stay unidentified, run \`cleo doctor row-identity\``
+    : open;
+}
+
 /** How many uids a report lists per kind (the counts are always complete). */
 export const REPAIR_SAMPLE_SIZE = 20;
 
@@ -646,7 +671,7 @@ function verifyAndClear(
     const plan = planRepair(db, scope, table, view);
     if (plan.skipped) return plan.skipped;
     if (plan.unidentified > 0) {
-      return `${plan.unidentified} row(s) without uid: run the identity fill first`;
+      return `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`;
     }
     const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
     if (left > 0) return `the rescan still finds ${left} row(s) to repair`;
