@@ -7,7 +7,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { freemem, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -128,11 +128,36 @@ describe('resolveHeapCapMb (T14856)', () => {
   });
 
   it('counts reclaimable memory as available, so macOS freemem dips do not shrink the cap (T14856)', () => {
-    const avail = readAvailableBytes();
-    expect(avail).toBeGreaterThanOrEqual(freemem());
-    if (typeof process.availableMemory === 'function') {
-      expect(avail).toBeGreaterThanOrEqual(process.availableMemory());
-    }
+    // Injected readings: two live samples taken moments apart differ, so a
+    // comparison against a second live read was flaky (T15182).
+    const MIB = 1024 ** 2;
+    // macOS: freemem reads ~80 MB while 40 GB is reclaimable.
+    expect(
+      readAvailableBytes(
+        () => 80 * MIB,
+        () => 40 * GIB,
+      ),
+    ).toBe(40 * GIB);
+    // availableMemory may read lower than freemem; the larger wins.
+    expect(
+      readAvailableBytes(
+        () => 6 * GIB,
+        () => 2 * GIB,
+      ),
+    ).toBe(6 * GIB);
+    // Node without process.availableMemory: freemem alone.
+    expect(readAvailableBytes(() => 3 * GIB, null)).toBe(3 * GIB);
+    // A reader that throws counts as no reading.
+    expect(
+      readAvailableBytes(
+        () => 3 * GIB,
+        () => {
+          throw new Error('unsupported');
+        },
+      ),
+    ).toBe(3 * GIB);
+    // The live default still reads something positive on a real host.
+    expect(readAvailableBytes()).toBeGreaterThan(0);
   });
 
   it('uses the container limit when the host RAM cannot be read, and the default only with no limit either (T14856)', () => {
