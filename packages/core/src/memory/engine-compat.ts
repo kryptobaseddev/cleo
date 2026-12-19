@@ -23,9 +23,11 @@ import type { EngineResult } from '../engine-result.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
+import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
+import type { BoundSessionResolution } from '../store/session-store.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
@@ -1007,6 +1009,14 @@ export async function memoryFetch(
  * @remarks
  * Creates a new observation entry in brain.db with an O-prefixed ID.
  * Optionally refreshes the memory bridge after storing.
+ * Omitted project metadata comes from the declared project identity; omitted
+ * session and agent metadata describe this capture's active, bound publisher.
+ * Supplied provenance retains its existing validation and is never replaced.
+ * Optional caller lookup failures warn without blocking a global write.
+ * Unattended sentient daemons do not borrow an inherited terminal/environment
+ * identity; an active request-scoped connection can still identify its caller.
+ * Attribution of processing work to its live caller does not invent the
+ * authorship or derivation sources of the facts being processed.
  *
  * @example
  * ```typescript
@@ -1067,16 +1077,33 @@ export async function memoryObserve(
         const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
         const identity = readDeclaredProjectIdentity(contextRoot);
         if (identity) {
-          const { resolveBoundSession } = await import('../store/session-store.js');
-          const bound =
-            params.sourceSessionId === undefined || params.agent === undefined
-              ? await resolveBoundSession(contextRoot)
-              : null;
+          const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
+          let bound: BoundSessionResolution | null = null;
+          if (
+            (params.sourceSessionId === undefined || params.agent === undefined) &&
+            (!daemon || getCurrentConnectionSessionId() !== null)
+          ) {
+            try {
+              const { resolveBoundSession } = await import('../store/session-store.js');
+              bound = await resolveBoundSession(contextRoot);
+            } catch (error) {
+              pushWarning({
+                // @sync-invariant none:local-only lookup warning; capture continues without inferred attribution
+                code: 'W_MEMORY_CAPTURE_CONTEXT_UNAVAILABLE',
+                severity: 'warn',
+                message: `Capture continued without caller session metadata: ${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
+          }
+          const caller =
+            bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
+              ? bound.session
+              : undefined;
           captureParams = {
             ...params,
             project: params.project ?? identity.projectId,
-            sourceSessionId: params.sourceSessionId ?? bound?.session.id,
-            agent: params.agent ?? bound?.session.agentIdentifier ?? undefined,
+            sourceSessionId: params.sourceSessionId ?? caller?.id,
+            agent: params.agent ?? caller?.agentIdentifier ?? undefined,
           };
         }
       }

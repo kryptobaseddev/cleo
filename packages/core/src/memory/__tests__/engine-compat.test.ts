@@ -14,6 +14,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drainWarnings } from '../../output.js';
+import { runWithConnectionHandle } from '../../sessions/connection-session-handle.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -411,12 +413,14 @@ describe('capture bound context', () => {
   const agent = 'capture-fixture-agent';
 
   beforeEach(async () => {
+    drainWarnings();
     for (const key of [
       'CLEO_SESSION_ID',
       'CLEO_SESSION',
       'CLAUDE_SESSION_ID',
       'AIDER_SESSION_ID',
       'CLEO_AGENT_ID',
+      'CLEO_SENTIENT_DAEMON',
       'CLAUDE_CODE_SESSION_ID',
       'CODEX_THREAD_ID',
       'GEMINI_SESSION_ID',
@@ -468,6 +472,7 @@ describe('capture bound context', () => {
     await closeAllDatabases();
     _resetDualScopeDbCache();
     vi.restoreAllMocks();
+    drainWarnings();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   });
 
@@ -588,6 +593,93 @@ describe('capture bound context', () => {
     expect(
       (await native(scope)).prepare('SELECT * FROM brain_observations WHERE id = ?').get(source.id),
     ).toEqual(before);
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('does not infer provenance from an ended caller in %s', async (scope) => {
+    expect(
+      await updateSession(boundId, { status: 'ended', endedAt: '2026-01-02T00:00:00Z' }, project),
+    ).toMatchObject({
+      id: boundId,
+      status: 'ended',
+      agentIdentifier: agent,
+    });
+    const id = await capture({
+      text: 'Synthetic ended caller remains a historical session, not the publisher.',
+      type: 'discovery',
+      scope,
+    });
+    expect(await reopen(id, scope)).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('does not borrow an inherited daemon identity in %s', async (scope) => {
+    vi.stubEnv('CLEO_SENTIENT_DAEMON', '1');
+    const queue = vi.spyOn(mentalModelQueue, 'enqueue');
+    const id = await capture({
+      text: 'Synthetic unattended digest cannot borrow the launching terminal identity.',
+      type: 'discovery',
+      scope,
+    });
+    expect(queue).not.toHaveBeenCalled();
+    expect(await reopen(id, scope)).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('retains an active request-scoped connection in a daemon host', async () => {
+    vi.stubEnv('CLEO_SENTIENT_DAEMON', '1');
+    vi.stubEnv('CLEO_SESSION_ID', 'S-not-the-request');
+    const id = await runWithConnectionHandle(
+      'capture-request',
+      () =>
+        capture({
+          text: 'Synthetic request owns its publisher context independently of daemon environment.',
+          type: 'discovery',
+          scope: 'global',
+        }),
+      boundId,
+    );
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: projectId,
+      source_session_id: boundId,
+      agent,
+    });
+  });
+
+  it('persists a global lesson with a warning when the project session store is unreadable', async () => {
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    const projectDb = join(project, '.cleo', 'cleo.db');
+    rmSync(projectDb);
+    mkdirSync(projectDb);
+    const id = await capture({
+      text: 'Synthetic global lessons remain writable when optional project provenance cannot be read.',
+      type: 'lesson',
+      title: 'Keep global capture available when project provenance is unreadable',
+    });
+    expect(drainWarnings()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'W_MEMORY_CAPTURE_CONTEXT_UNAVAILABLE', severity: 'warn' }),
+      ]),
+    );
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+      source_confidence: 'agent',
+      verified: 0,
+    });
   });
 
   it('does not attribute an unbound caller to the newest active session or a raw agent hint', async () => {
