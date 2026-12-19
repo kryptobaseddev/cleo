@@ -1,6 +1,6 @@
 # Cleo orchestrator: one owner-named orchestrator above every project
 
-Status: draft (step 1 implemented in T15166). Epic T15152. Source brief: `cleo-orchestrator-office-brief` (agentmbx project; the owner's words in its section 1 win over this spec). Council verdict: `council-run-850d1128` (agentmbx project). Decisions: D049, D051, D054, and the owner's 2026-12-19 rule that an unclaimed office is held by Cleo as caretaker with an acknowledged owner alert that climbs after 1 h.
+Status: draft (step 1 implemented in T15166). Epic T15152. Source brief: `cleo-orchestrator-office-brief` (agentmbx project; the owner's words in its section 1 win over this spec). Council verdict: `council-run-850d1128` (agentmbx project). Decisions: D049, D051, D054, D11286 (the owner named the orchestrator `cleo`), and the owner's 2026-12-19 rule that an unclaimed office is held by Cleo as caretaker with an acknowledged owner alert that climbs after 1 h.
 
 ## Goal
 
@@ -11,7 +11,7 @@ Give every owner one long-lived orchestrator that sits above all projects on the
 1. The orchestrator record lives in the CLEO system tier, outside any project (section 3).
 2. Install and upgrade register it idempotently; an existing record is never overwritten and an unreadable one is never replaced (section 5).
 3. `cleo orchestrator status` shows the persona, device, registered projects and live sessions from any directory, opening only the global store (section 6).
-4. The name is owner-chosen, asked once, default `cleo` (section 2).
+4. The name is owner-chosen: the owner chose `cleo` (D11286), the name install and upgrade register (section 2).
 5. Logic in core, types in contracts, CLI in cleo (section 9).
 
 ## Non-Goals
@@ -36,7 +36,7 @@ It has two modes:
 
 ## 2. Identity
 
-- **Name.** Owner-chosen, lowercase kebab-case, 1 to 64 characters. Default `cleo`. The owner is asked once, through the ask path (an agent asks with its ask tool, or parks it with `cleo ask`), and the answer is recorded with `cleo orchestrator register --name <name>`. Until then the record says `nameSource: default` and `cleo orchestrator status` shows `nameConfirmed: false` with that command as its fix. Install and upgrade never rename.
+- **Name.** Owner-chosen, lowercase kebab-case, 1 to 64 characters. The owner named it `cleo` (D11286), so install and upgrade register `cleo` with `nameSource: owner` and no name question is asked. A later rename is recorded with `cleo orchestrator register --name <name>`. A record written before D11286 says `nameSource: default`; `cleo orchestrator status` shows it with `nameConfirmed: false` and the fix `cleo orchestrator register --name cleo`. Install and upgrade never rename.
 - **Persona.** The global CleoOS identity (`<cleoHome>/CLEOOS-IDENTITY.md`) is the persona text; the orchestrator record names it and binds it to this owner and device.
 - **Device.** The stable device id (`<cleoHome>/device-id`), the host name and the platform at registration.
 - **Owner.** The owner profile (section 4.3) is the orchestrator's model of the owner: coding style, tools, infrastructure, stack and connections.
@@ -67,8 +67,8 @@ When the environment and owner-profile tables land, the record moves into a glob
 | Field | Type | Meaning |
 |---|---|---|
 | schemaVersion | 1 | record version |
-| name | string | owner-chosen name, default `cleo` |
-| nameSource | `default` \| `owner` | whether the owner has answered the name question |
+| name | string | owner-chosen name, `cleo` (D11286) |
+| nameSource | `default` \| `owner` | `owner` for every new record; `default` only before D11286 |
 | mode | `local` | `nexus` once the cloud lease lands |
 | deviceId | string | stable device id |
 | hostname | string | host name at registration |
@@ -109,8 +109,8 @@ All three later tables are syncing global tables: they need Gate A classificatio
 
 - **Install.** The npm postinstall runs `bootstrapGlobalCleo`, whose step 5d registers the orchestrator (`trigger: install`). `cleo install-global` runs the same bootstrap.
 - **Upgrade.** `cleo upgrade` (and `cleo self-update`, which runs it after the npm install) registers it (`trigger: upgrade`), so a device whose postinstall was skipped (for example by an npm allow-scripts policy) still gets a record. Dry runs report `would-create` and write nothing.
-- **Idempotent.** A second install or upgrade leaves the record byte-for-byte unchanged. Registration failures are warnings; they never fail the install or the upgrade.
-- **Owner questions** (asked by an agent through the ask tool, never by the installer, which has no owner channel): the name (once), then later the default duty thresholds. Environment detection runs without asking.
+- **Idempotent.** A second install or upgrade leaves the record byte-for-byte unchanged. Registration failures are warnings; they never fail the install or the upgrade. In `cleo upgrade`, an invalid or foreign record and a thrown registration error are each a `skipped` `orchestrator_registration` step with the reason and a fix (move the bad file aside, then `cleo orchestrator register`), and the upgrade still succeeds.
+- **Owner questions** (asked by an agent through the ask tool, never by the installer, which has no owner channel): the default duty thresholds, later. The name is already answered (D11286). Environment detection runs without asking.
 
 ## 6. Discovery: every project and every agent on the device
 
@@ -119,7 +119,7 @@ All three later tables are syncing global tables: they need Gate A classificatio
 - the record (or `registered: false` with `fix: cleo orchestrator register`), and `nameConfirmed`;
 - this device (id, host name, platform);
 - every project in the registry (`nexus_project_registry`: id, name, path, health, and whether it lives on another device);
-- every active session on the device, from the cross-project `session_manifest` mirror, joined to project names.
+- every active session on the device, from the cross-project `session_manifest` mirror, joined to project names. These are active session rows, not proof of a live agent: a session that was never ended still appears live, and agents that run no CLEO session (AgentMBX-only) are not seen yet; T15170-T15174 cover that discovery. The status output says so in `agentsNote` and its message.
 
 It opens only the global store: no project store is opened, so it stays fast with many projects. Each part that cannot be read becomes a warning and the rest is still shown. The session manifest is a mirror (best effort); exact state stays in each project's `tasks_sessions`. AgentMBX presence (agents that run no CLEO session) joins this view through the AgentMBX link in a later step; AgentMBX stays the protocol and its code is not changed from CleoCode.
 

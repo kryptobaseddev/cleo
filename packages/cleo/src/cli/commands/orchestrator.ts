@@ -37,7 +37,7 @@ const statusSubcommand = defineCommand({
       command: 'orchestrator',
       operation: 'orchestrator.status',
       message: status.registered
-        ? `orchestrator '${status.orchestrator?.name}' on ${status.device.hostname}: ${status.projects.length} project(s), ${status.agents.length} live session(s)`
+        ? `orchestrator '${status.orchestrator?.name}' on ${status.device.hostname}: ${status.projects.length} project(s), ${status.agents.length} active session row(s) (${status.agentsNote})`
         : 'no orchestrator registered',
     });
   },

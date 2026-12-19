@@ -306,6 +306,28 @@ describe('runUpgrade locking (T4723)', () => {
     expect(readFileSync(record, 'utf8')).toBe(bytes);
   });
 
+  it.each([
+    ['corrupt', '{not json'],
+    ['foreign', JSON.stringify({ schemaVersion: 9, owner: 'someone-else' })],
+  ])('reports a %s orchestrator record as skipped and still succeeds (T15166)', async (_kind, body) => {
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    const record = join(getCleoHome(), 'orchestrator.json');
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, body);
+
+    const result = await runUpgrade({ cwd: tmpDir });
+    const step = result.actions.find((a) => a.action === 'orchestrator_registration');
+    expect(step?.status).toBe('skipped');
+    expect(step?.reason).toContain(record);
+    expect(step?.fix).toContain('cleo orchestrator register');
+    expect(
+      result.actions.some((a) => a.status === 'error' && a.action === 'orchestrator_registration'),
+    ).toBe(false);
+    expect(result.errors.some((e) => e.includes('orchestrator'))).toBe(false);
+    expect(readFileSync(record, 'utf8')).toBe(body);
+    rmSync(record, { force: true });
+  });
+
   it('should block concurrent migration when lock is held', async () => {
     // Setup: Create valid JSON files that indicate migration needed
     // When config has no engine specified and no tasks.db exists,

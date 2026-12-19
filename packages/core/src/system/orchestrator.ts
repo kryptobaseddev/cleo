@@ -32,6 +32,10 @@ import { CleoError } from '../errors.js';
 import { getCleoHome } from '../paths.js';
 import { atomicWriteJson } from '../store/atomic.js';
 
+/** What the `agents` list is, and what it misses (T15170-T15174 cover discovery). */
+const AGENTS_NOTE =
+  'agents are active session rows: a session never ended still appears live, and agents that run no CLEO session (AgentMBX-only) are not shown yet (T15170-T15174)';
+
 /** Lowercase kebab-case, 1 to 64 characters, starting with a letter. */
 const NAME_RE = /^[a-z][a-z0-9-]{0,63}$/;
 
@@ -130,7 +134,7 @@ export interface RegisterOrchestratorOptions {
 
 /**
  * Register the system-tier orchestrator. Idempotent: the first call creates the
- * record (name `cleo` unless the owner gave one); later calls without a name
+ * record (name `cleo`, the owner's choice in D11286, unless a name is given); later calls without a name
  * leave it unchanged; a call with a new owner name renames it. An unreadable
  * record is reported as `invalid` and never overwritten.
  *
@@ -176,7 +180,8 @@ export async function registerOrchestrator(
   const record: OrchestratorRecord = {
     schemaVersion: 1,
     name: name ?? DEFAULT_ORCHESTRATOR_NAME,
-    nameSource: name === undefined ? 'default' : 'owner',
+    // D11286: the owner chose `cleo`, so the default name is already the owner's.
+    nameSource: 'owner',
     mode: 'local',
     deviceId: currentDeviceId(),
     hostname: hostname(),
@@ -261,11 +266,12 @@ export async function getOrchestratorStatus(cleoHome?: string): Promise<Orchestr
     device,
     projects,
     agents,
+    agentsNote: AGENTS_NOTE,
     warnings,
   };
   if (orchestrator === null && read.kind === 'absent') status.fix = 'cleo orchestrator register';
   else if (orchestrator !== null && orchestrator.nameSource === 'default') {
-    status.fix = 'cleo orchestrator register --name <owner-chosen-name>';
+    status.fix = `cleo orchestrator register --name ${DEFAULT_ORCHESTRATOR_NAME}`;
   }
   return status;
 }

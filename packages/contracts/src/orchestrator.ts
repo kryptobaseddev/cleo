@@ -12,7 +12,10 @@
  * @epic T15152
  */
 
-/** Name the orchestrator gets until the owner chooses one (D051). */
+/**
+ * The orchestrator's name: the owner named it `cleo` (D11286), so install and
+ * upgrade register it under this name as the owner's choice.
+ */
 export const DEFAULT_ORCHESTRATOR_NAME = 'cleo';
 
 /** File name of the orchestrator record under the CLEO home directory. */
@@ -22,8 +25,9 @@ export const ORCHESTRATOR_RECORD_FILE = 'orchestrator.json';
 export type OrchestratorTrigger = 'install' | 'upgrade' | 'manual';
 
 /**
- * Where the name came from: `default` until the owner answers the one-time
- * name question, then `owner`.
+ * Where the name came from: `owner` for the owner's choice (D11286 for
+ * `cleo`, or `register --name`); `default` only on records written before
+ * D11286, which `cleo orchestrator register --name cleo` confirms.
  */
 export type OrchestratorNameSource = 'default' | 'owner';
 
@@ -116,8 +120,14 @@ export interface OrchestratorStatus {
   device: { deviceId: string; hostname: string; platform: string };
   /** Every project in the registry. */
   projects: OrchestratorProjectView[];
-  /** Active sessions on this device. */
+  /** Active session rows on this device (see {@link OrchestratorStatus.agentsNote}). */
   agents: OrchestratorAgentView[];
+  /**
+   * What `agents` can and cannot show: active session-manifest rows, so a
+   * session never ended still appears live, and agents that run no CLEO
+   * session (AgentMBX-only) are not seen yet (T15170-T15174).
+   */
+  agentsNote: string;
   /** Parts that could not be read; the rest of the view is still returned. */
   warnings: string[];
   /** The next command, when something is missing. */

@@ -36,13 +36,13 @@ afterEach(() => {
 });
 
 describe('registerOrchestrator', () => {
-  it('creates the record once with the default name, then leaves it unchanged', async () => {
+  it("creates the record once with the owner's name cleo (D11286), then leaves it unchanged", async () => {
     const first = await registerOrchestrator({ trigger: 'install', cleoHome: home });
     expect(first.outcome).toBe('created');
     expect(first.record).toMatchObject({
       schemaVersion: 1,
       name: 'cleo',
-      nameSource: 'default',
+      nameSource: 'owner',
       mode: 'local',
       registeredBy: 'install',
     });
@@ -140,12 +140,38 @@ describe('getOrchestratorStatus', () => {
     expect(Array.isArray(status.agents)).toBe(true);
   });
 
-  it('reports the persona and asks for the owner name while it is the default', async () => {
+  it('reports the persona under the owner name cleo with nothing to fix', async () => {
     await registerOrchestrator({ trigger: 'install', cleoHome: home });
     const status = await getOrchestratorStatus(home);
     expect(status.registered).toBe(true);
     expect(status.orchestrator?.name).toBe('cleo');
+    expect(status.nameConfirmed).toBe(true);
+    expect(status.fix).toBeUndefined();
+    expect(status.agentsNote).toMatch(/active session rows.*AgentMBX-only/);
+  });
+
+  it('asks to confirm the name on a record written before D11286', async () => {
+    const legacy = {
+      schemaVersion: 1,
+      name: 'cleo',
+      nameSource: 'default',
+      mode: 'local',
+      deviceId: 'dev-1',
+      hostname: 'host',
+      platform: 'darwin',
+      registeredAt: '2026-12-01T00:00:00.000Z',
+      registeredBy: 'install',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    writeFileSync(orchestratorRecordPath(home), JSON.stringify(legacy));
+    const status = await getOrchestratorStatus(home);
     expect(status.nameConfirmed).toBe(false);
-    expect(status.fix).toBe('cleo orchestrator register --name <owner-chosen-name>');
+    expect(status.fix).toBe('cleo orchestrator register --name cleo');
+    const confirmed = await registerOrchestrator({
+      trigger: 'manual',
+      name: 'cleo',
+      cleoHome: home,
+    });
+    expect(confirmed.record).toMatchObject({ name: 'cleo', nameSource: 'owner' });
   });
 });
