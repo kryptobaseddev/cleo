@@ -727,6 +727,13 @@ export function resolveProjectByCwd(cwd?: string): ResolvedProject | null {
  * This enables cross-project lookups: given a stable project ID, resolve where
  * that project lives on disk without walking from a working directory.
  *
+ * **Kept open (T15093):** one read-only connection to the global `cleo.db`
+ * stays open between calls and answers are cached on it until
+ * `PRAGMA data_version` changes (any other connection, in this process or
+ * another, committed) or the file is replaced. A warm process therefore pays
+ * one stat and one pragma per call instead of an open; a registry change is
+ * seen by the next call. {@link releaseCanonicalCleoDirLookup} closes it.
+ *
  * @param projectId - The project ID to look up. Can be a canonical 12-hex-char
  *   ID, a legacy UUID, or a legacy base64url(path) ID.
  * @returns Absolute path to the `.cleo/` directory, or `null` if the
@@ -735,87 +742,191 @@ export function resolveProjectByCwd(cwd?: string): ResolvedProject | null {
  * @task T11008
  * @task T11023
  * @task T11569
+ * @task T15093
  */
 export function resolveCanonicalCleoDir(projectId: string): string | null {
-  const cleoHome = getCleoHome();
   // T11569: read the consolidated GLOBAL `cleo.db` (the registry moved out of
   // the now-gone `nexus.db` at E6-L4/T11524). T11578 · AC3: the PREFIXED
   // `nexus_project_registry` table inside `cleo.db` is the live runtime registry
   // SSoT.
-  const globalDbPath = join(cleoHome, 'cleo.db');
-
-  if (!existsSync(globalDbPath)) return null;
-
-  let db: DatabaseSyncType | undefined;
+  const lookup = registryLookupFor(join(getCleoHome(), 'cleo.db'));
+  if (lookup === null) return null;
+  const hit = lookup.answers.get(projectId);
+  if (hit !== undefined) return hit;
   try {
-    const DatabaseSync = getDatabaseSyncCtor();
-    db = new DatabaseSync(globalDbPath, { readOnly: true }); // db-open-allowed: leaf path package cannot depend on core DB chokepoint
-
-    // Try direct nexus_project_registry lookup first (T11578 · AC3).
-    const directStmt = db.prepare(
-      'SELECT project_path FROM nexus_project_registry WHERE project_id = ? LIMIT 1',
-    );
-    const directRow = directStmt.get(projectId) as { project_path: string } | undefined;
-
-    if (
-      directRow &&
-      typeof directRow.project_path === 'string' &&
-      directRow.project_path.length > 0
-    ) {
-      return join(directRow.project_path, '.cleo');
-    }
-
-    // T11023 AC4: Fall back to nexus_project_id_aliases for legacy ID resolution
-    // (T11578 · AC3 prefixed table). Legacy base64url(path) IDs and old UUIDs are
-    // mapped to canonical IDs in the aliases table. Try resolving the input as a
-    // legacy ID first, then look up the canonical ID.
-    try {
-      const aliasStmt = db.prepare(
-        'SELECT canonical_id FROM nexus_project_id_aliases WHERE legacy_id = ? LIMIT 1',
-      );
-      const aliasRow = aliasStmt.get(projectId) as { canonical_id: string } | undefined;
-
-      if (
-        aliasRow &&
-        typeof aliasRow.canonical_id === 'string' &&
-        aliasRow.canonical_id.length > 0
-      ) {
-        // T12589: a truncated legacy key shared by several projects names none.
-        const recorded: RecordedProjectPath[] = db
-          .prepare('SELECT project_id, project_path FROM nexus_project_registry')
-          .all()
-          .map((row) => ({
-            projectId: String(row['project_id']),
-            path: String(row['project_path']),
-          }));
-        if (legacyAliasClaimants(projectId, aliasRow.canonical_id, recorded).length > 1)
-          return null;
-        // Resolved a legacy alias — look up the canonical ID.
-        const canonicalRow = directStmt.get(aliasRow.canonical_id) as
-          | { project_path: string }
-          | undefined;
-        if (
-          canonicalRow &&
-          typeof canonicalRow.project_path === 'string' &&
-          canonicalRow.project_path.length > 0
-        ) {
-          return join(canonicalRow.project_path, '.cleo');
-        }
-      }
-    } catch {
-      // nexus_project_id_aliases table may not exist yet (pre-migration) — non-fatal.
-    }
-
-    return null;
+    const answer = lookupCanonicalCleoDir(lookup.db, projectId);
+    lookup.answers.set(projectId, answer);
+    return answer;
   } catch {
+    // Not cached: a transient failure (a lock in rollback-journal mode) must
+    // not pin a null answer.
     return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Best-effort close
-    }
   }
+}
+
+/**
+ * The registry lookup state {@link resolveCanonicalCleoDir} keeps between
+ * calls (T15093): one read-only connection to the global `cleo.db` and the
+ * answers read through it, valid while `PRAGMA data_version` on that
+ * connection is unchanged. SQLite changes that value whenever ANY other
+ * connection (another process, or this process's own read-write handle)
+ * commits, so a registry change is seen by the next lookup.
+ */
+interface RegistryLookup {
+  /** Absolute path of the global `cleo.db` the connection reads. */
+  readonly path: string;
+  /** Device and inode of that file at open: a replaced file (restore, re-init) reopens. */
+  readonly dev: number;
+  readonly ino: number;
+  /** The read-only connection. */
+  readonly db: DatabaseSyncType;
+  /** `PRAGMA data_version` when {@link answers} was last known current. */
+  version: number;
+  /** projectId → `.cleo` directory (null: not registered). */
+  readonly answers: Map<string, string | null>;
+}
+
+let registryLookup: RegistryLookup | null = null;
+
+/**
+ * Read `PRAGMA data_version` on a connection.
+ *
+ * @param db - The connection.
+ * @returns The data version.
+ */
+function dataVersion(db: DatabaseSyncType): number {
+  return Number((db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
+}
+
+/**
+ * The registry lookup for `globalDbPath`, its cached answers dropped when the
+ * store changed since they were read. Opens the connection only when there is
+ * none for this file (first call, another `CLEO_HOME`, a replaced file).
+ *
+ * @param globalDbPath - Absolute path of the global `cleo.db`.
+ * @returns The lookup, or null when the file is absent or cannot be opened.
+ */
+function registryLookupFor(globalDbPath: string): RegistryLookup | null {
+  let file: { dev: number; ino: number };
+  try {
+    file = statSync(globalDbPath);
+  } catch {
+    releaseCanonicalCleoDirLookup();
+    return null;
+  }
+  const held = registryLookup;
+  try {
+    if (
+      held !== null &&
+      held.path === globalDbPath &&
+      held.dev === file.dev &&
+      held.ino === file.ino &&
+      held.db.isOpen
+    ) {
+      const version = dataVersion(held.db);
+      if (version !== held.version) {
+        held.answers.clear();
+        held.version = version;
+      }
+      return held;
+    }
+    releaseCanonicalCleoDirLookup();
+    const DatabaseSync = getDatabaseSyncCtor();
+    const db = new DatabaseSync(globalDbPath, { readOnly: true }); // db-open-allowed: leaf path package cannot depend on core DB chokepoint; one read-only handle kept for the registry lookup (T15093)
+    registryLookup = {
+      path: globalDbPath,
+      dev: file.dev,
+      ino: file.ino,
+      db,
+      version: dataVersion(db),
+      answers: new Map(),
+    };
+    return registryLookup;
+  } catch {
+    releaseCanonicalCleoDirLookup();
+    return null;
+  }
+}
+
+/**
+ * Close the read-only global `cleo.db` connection {@link resolveCanonicalCleoDir}
+ * keeps between calls and drop its answers. Safe to call when none is open;
+ * the next lookup reopens. Core's `closeAllDatabases` calls it, so a teardown
+ * leaves no handle on the global store (a Windows temp-dir removal needs that).
+ *
+ * @public
+ * @task T15093
+ */
+export function releaseCanonicalCleoDirLookup(): void {
+  const held = registryLookup;
+  registryLookup = null;
+  try {
+    held?.db.close();
+  } catch {
+    // Already closed.
+  }
+}
+
+/**
+ * Look `projectId` up in the registry, then in its legacy aliases.
+ *
+ * @param db - A connection to the global `cleo.db`.
+ * @param projectId - Canonical, legacy UUID or legacy base64url(path) id.
+ * @returns The project's `.cleo` directory, or null when not registered.
+ * @throws When the registry table cannot be read.
+ */
+function lookupCanonicalCleoDir(db: DatabaseSyncType, projectId: string): string | null {
+  // Try direct nexus_project_registry lookup first (T11578 · AC3).
+  const directStmt = db.prepare(
+    'SELECT project_path FROM nexus_project_registry WHERE project_id = ? LIMIT 1',
+  );
+  const directRow = directStmt.get(projectId) as { project_path: string } | undefined;
+
+  if (
+    directRow &&
+    typeof directRow.project_path === 'string' &&
+    directRow.project_path.length > 0
+  ) {
+    return join(directRow.project_path, '.cleo');
+  }
+
+  // T11023 AC4: Fall back to nexus_project_id_aliases for legacy ID resolution
+  // (T11578 · AC3 prefixed table). Legacy base64url(path) IDs and old UUIDs are
+  // mapped to canonical IDs in the aliases table. Try resolving the input as a
+  // legacy ID first, then look up the canonical ID.
+  try {
+    const aliasStmt = db.prepare(
+      'SELECT canonical_id FROM nexus_project_id_aliases WHERE legacy_id = ? LIMIT 1',
+    );
+    const aliasRow = aliasStmt.get(projectId) as { canonical_id: string } | undefined;
+
+    if (aliasRow && typeof aliasRow.canonical_id === 'string' && aliasRow.canonical_id.length > 0) {
+      // T12589: a truncated legacy key shared by several projects names none.
+      const recorded: RecordedProjectPath[] = db
+        .prepare('SELECT project_id, project_path FROM nexus_project_registry')
+        .all()
+        .map((row) => ({
+          projectId: String(row['project_id']),
+          path: String(row['project_path']),
+        }));
+      if (legacyAliasClaimants(projectId, aliasRow.canonical_id, recorded).length > 1) return null;
+      // Resolved a legacy alias — look up the canonical ID.
+      const canonicalRow = directStmt.get(aliasRow.canonical_id) as
+        | { project_path: string }
+        | undefined;
+      if (
+        canonicalRow &&
+        typeof canonicalRow.project_path === 'string' &&
+        canonicalRow.project_path.length > 0
+      ) {
+        return join(canonicalRow.project_path, '.cleo');
+      }
+    }
+  } catch {
+    // nexus_project_id_aliases table may not exist yet (pre-migration) — non-fatal.
+  }
+
+  return null;
 }
 
 /**

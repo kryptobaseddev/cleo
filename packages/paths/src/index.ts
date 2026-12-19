@@ -48,6 +48,7 @@ export {
   type RecordedProjectPath,
   type ResolvedProject,
   readDeclaredProjectIdentity,
+  releaseCanonicalCleoDirLookup,
   resolveCanonicalCleoDir,
   resolveLegacyCleoDir,
   resolveNexusCredentialsPath,
