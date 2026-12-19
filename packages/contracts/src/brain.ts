@@ -7,6 +7,38 @@
  * @task T5800
  */
 
+import type { TaskId } from './task-id.js';
+
+/** An agent's explicit report of whether it applied a project-local memory to a task. */
+export interface MemoryUsageReport {
+  /** Existing memory identifier in the named project's BRAIN store. */
+  readonly memoryId: string;
+  /** Existing task identifier in that same project. */
+  readonly taskId: string;
+  /** False is an explicit unused report; an absent report remains unreported. */
+  readonly used: boolean;
+}
+
+/** A committed usage row, bound to the project, memory and task that were validated. */
+export interface MemoryUsageReceipt {
+  /** Persisted brain_usage_log row identifier. */
+  readonly usageId: number;
+  /** Portable identity read from the project's identity file. */
+  readonly projectId: string;
+  /** Absolute project root owning the persisted row. */
+  readonly projectRoot: string;
+  /** Existing project-local memory identifier. */
+  readonly memoryId: string;
+  /** Validated project-local task identifier. */
+  readonly taskId: TaskId;
+  /** The explicit report, without inferring use from retrieval or linking. */
+  readonly used: boolean;
+  /** Reporting use does not establish a successful task outcome. */
+  readonly outcome: 'unknown';
+  /** UTC timestamp read back from the persisted usage row. */
+  readonly createdAt: string;
+}
+
 // ============================================================
 // T549: Tiered + Typed Memory Architecture types
 // ============================================================
