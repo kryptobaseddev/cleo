@@ -23,6 +23,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { PortablePathFinding, PortableRelocationReport } from '@cleocode/contracts';
 import { isAbsolutePath } from '@cleocode/paths';
+import { frozenDocsTables } from './twin-collapse.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 
 const _require = createRequire(import.meta.url);
@@ -299,6 +300,7 @@ export function forEachRowidPage(
 
 /**
  * Relocate one SQLite database from `from` to `to`.
+ * Canonically frozen legacy docs are reported without modifying their rows or guards.
  *
  * @param dbPath - Staged database (modified in place).
  * @param dbLabel - Label used in finding locations (e.g. `cleo.db`).
@@ -326,6 +328,8 @@ export function relocateDatabase(
   const db = new DatabaseSync(dbPath);
   installSchemaWriteGuard(db); // T12687
   try {
+    // T15145: validate frozen history before any writes, then only report its paths.
+    const frozenHistory = new Set(frozenDocsTables(db));
     const tables = db
       .prepare(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -343,7 +347,9 @@ export function relocateDatabase(
       ).map((c) => c.name);
       for (const column of columns) {
         const location = `${dbLabel}:${table.name}.${column}`;
-        const kind = relocatableColumn(table.name, column, withoutRowid);
+        const kind = frozenHistory.has(table.name)
+          ? null
+          : relocatableColumn(table.name, column, withoutRowid);
         const pathColumn = kind === 'path';
         const jsonColumn = kind === 'json';
         const col = quoteIdent(column);
