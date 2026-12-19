@@ -657,7 +657,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorSyncJournalCommand',
     name: 'sync-journal',
     description:
-      "Plan the repair diff of the project store's suspect tables (rows written uncaptured). ",
+      "Plan the repair diff of the project (or --scope global) store's suspect tables (rows written uncaptured). ",
     load: async () =>
       (await import('../commands/doctor-sync-journal.js')).doctorSyncJournalCommand as CommandDef,
   },
@@ -665,7 +665,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorSyncTriggersCommand',
     name: 'sync-triggers',
     description:
-      "Check the project store's triggers: the suspension table, owned guard triggers, capture ",
+      "Check the project (or --scope global) store's triggers: the suspension table, owned guard triggers, capture ",
     load: async () =>
       (await import('../commands/doctor-sync-triggers.js')).doctorSyncTriggersCommand as CommandDef,
   },

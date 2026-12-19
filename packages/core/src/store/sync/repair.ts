@@ -62,6 +62,50 @@ import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
 /** `_sync_meta` key prefix of a table whose row meta covers every live row. */
 export const BASELINE_KEY_PREFIX = 'baseline:';
 
+/**
+ * `cleo doctor sync-journal --repair` for a scope's store (T15146): the
+ * global store needs `--scope global`, or it would repair the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncJournalRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-journal --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * `cleo doctor sync-triggers --repair` for a scope's store (T15146).
+ *
+ * @param scope - The store's scope.
+ */
+export function syncTriggersRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * `cleo sync enable push` for a scope's store (T15146): without
+ * `--scope global` it would act on the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncEnablePushCommand(scope: TableScope): string {
+  return `cleo sync enable push${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * What to do about rows without uid or birth_fp (T15146). No command runs the
+ * identity fill by itself: it runs whenever the store opens, so the advice
+ * names a command that opens the store, and `cleo doctor row-identity` for a
+ * project store whose rows stay unidentified.
+ *
+ * @param scope - The store's scope.
+ */
+export function identityFillAdvice(scope: TableScope): string {
+  const open = `the identity fill runs when the store opens: run \`${syncJournalRepairCommand(scope)}\`, which opens it`;
+  return scope === 'project'
+    ? `${open}; if rows stay unidentified, run \`cleo doctor row-identity\``
+    : open;
+}
+
 /** How many uids a report lists per kind (the counts are always complete). */
 export const REPAIR_SAMPLE_SIZE = 20;
 
@@ -223,7 +267,7 @@ export function planRepair(
   if (!def) return plan('not in the sync set');
   if (!def.identity.includes(UID_COLUMN)) return plan('table has no uid column');
   if (!captureTriggersPresent(db, table)) {
-    return plan('capture triggers missing: run cleo doctor sync-triggers --repair first');
+    return plan(`capture triggers missing: run ${syncTriggersRepairCommand(scope)} first`);
   }
   if (waiting(db, table) > 0) return plan('captures still waiting to seal');
   const baselined = metaValue(db, `${BASELINE_KEY_PREFIX}${table}`) !== undefined;
@@ -627,7 +671,7 @@ function verifyAndClear(
     const plan = planRepair(db, scope, table, view);
     if (plan.skipped) return plan.skipped;
     if (plan.unidentified > 0) {
-      return `${plan.unidentified} row(s) without uid: run the identity fill first`;
+      return `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`;
     }
     const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
     if (left > 0) return `the rescan still finds ${left} row(s) to repair`;
