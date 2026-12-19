@@ -6,11 +6,14 @@
  * @task T555
  */
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { typedAll } from '../../store/typed-query.js';
+import { captureProjectScope, worktreeScope } from '../../project-scope.js';
+import { typedAll, typedGet } from '../../store/typed-query.js';
 import type { UsageLogRow } from '../quality-feedback.js';
 
 let tempDir: string;
@@ -42,6 +45,305 @@ describe('Memory Quality Feedback', () => {
   // ==========================================================================
   // trackMemoryUsage
   // ==========================================================================
+
+  describe('reportMemoryUsage', () => {
+    const projectId = 'b4dc1054-2283-40e9-9adf-534bb17791be';
+    let db: DatabaseSync;
+
+    async function seedContext(root: string, identity: string, memoryId: string, taskId: string) {
+      await mkdir(join(root, '.cleo'), { recursive: true });
+      await writeFile(join(root, '.cleo', 'project-id'), `${identity}\n`);
+      return worktreeScope.run(captureProjectScope(root, undefined), async () => {
+        const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+        const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+        await getBrainDb(root);
+        const native = getBrainNativeDb(root)!;
+        const now = new Date().toISOString();
+        const task = native.prepare(
+          `INSERT INTO main.tasks_tasks (id, title, status, priority, type, parent_id, created_at, updated_at)
+           VALUES (?, ?, 'pending', 'medium', ?, ?, ?, ?)`,
+        );
+        task.run('T1', 'Report fixture epic', 'epic', null, now, now);
+        task.run(taskId, 'Apply sourced memory', 'task', 'T1', now, now);
+        const accessor = await getBrainAccessor(root);
+        await accessor.addObservation({
+          id: memoryId,
+          type: 'discovery',
+          title: 'Explicit report fixture',
+          narrative: 'Only a deliberate report establishes whether this memory was applied.',
+          contentHash: memoryId,
+          sourceType: 'agent',
+        });
+        return native;
+      });
+    }
+
+    function usageCount(native: DatabaseSync): number {
+      if (!native.prepare("SELECT 1 FROM sqlite_master WHERE name = 'brain_usage_log'").get())
+        return 0;
+      return Number(native.prepare('SELECT COUNT(*) AS n FROM brain_usage_log').get()?.n);
+    }
+
+    beforeEach(async () => {
+      db = await seedContext(tempDir, projectId, 'O-explicit', 'T100');
+    });
+
+    it.each([
+      true,
+      false,
+    ])('persists a first used=%s report with a committed receipt and reopen readback', async (used) => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      const { closeBrainDb, getBrainDb, getBrainNativeDb } = await import(
+        '../../store/memory-sqlite.js'
+      );
+      expect(usageCount(db)).toBe(0);
+      const receipt = await reportMemoryUsage(tempDir, {
+        memoryId: 'O-explicit',
+        taskId: 'T100',
+        used,
+      });
+      expect(receipt).toEqual({
+        usageId: expect.any(Number),
+        projectId,
+        projectRoot: tempDir,
+        memoryId: 'O-explicit',
+        taskId: 'T100',
+        used,
+        outcome: 'unknown',
+        createdAt: expect.any(String),
+      });
+      expect(db.isTransaction).toBe(false);
+      const independent = new DatabaseSync(join(cleoDir, 'cleo.db'), { readOnly: true });
+      try {
+        expect(
+          typedGet<UsageLogRow>(
+            independent.prepare('SELECT * FROM brain_usage_log WHERE id = ?'),
+            receipt.usageId,
+          ),
+        ).toMatchObject({
+          entry_id: receipt.memoryId,
+          task_id: receipt.taskId,
+          used: used ? 1 : 0,
+          outcome: 'unknown',
+          created_at: receipt.createdAt,
+        });
+      } finally {
+        independent.close();
+      }
+      closeBrainDb();
+      await getBrainDb(tempDir);
+      expect(
+        typedGet<UsageLogRow>(
+          getBrainNativeDb(tempDir)!.prepare('SELECT * FROM brain_usage_log WHERE id = ?'),
+          receipt.usageId,
+        ),
+      ).toMatchObject({
+        entry_id: 'O-explicit',
+        task_id: 'T100',
+        used: used ? 1 : 0,
+        outcome: 'unknown',
+      });
+    });
+
+    it('accepts existing decisions, patterns and learnings without a prior usage report', async () => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const accessor = await getBrainAccessor(tempDir);
+      await accessor.addDecision({
+        id: 'D-explicit',
+        type: 'architecture',
+        decision: 'Reuse the writer',
+        rationale: 'Honest receipts',
+        confidence: 'high',
+      });
+      await accessor.addPattern({
+        id: 'P-explicit',
+        type: 'workflow',
+        pattern: 'Read before editing',
+        context: 'Reports',
+        frequency: 1,
+      });
+      await accessor.addLearning({
+        id: 'L-explicit',
+        insight: 'A report is not a successful outcome',
+        source: 'T100',
+        confidence: 0.8,
+        actionable: true,
+      });
+      for (const memoryId of ['D-explicit', 'P-explicit', 'L-explicit']) {
+        await expect(
+          reportMemoryUsage(tempDir, { memoryId, taskId: 'T100', used: true }),
+        ).resolves.toMatchObject({ projectId, memoryId, outcome: 'unknown' });
+      }
+      expect(usageCount(db)).toBe(3);
+    });
+
+    it.each([
+      'T100',
+      'T123:AC1',
+      'T123.1',
+      'T123#AC1',
+      'T123-verify',
+      't123',
+      '',
+      ' O-explicit ',
+    ])('refuses invalid memory ID %s without a usage write', async (memoryId) => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      await expect(
+        reportMemoryUsage(tempDir, { memoryId, taskId: 'T100', used: true }),
+      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      expect(usageCount(db)).toBe(0);
+    });
+
+    it.each([
+      ['T999', ExitCode.NOT_FOUND],
+      ['T100.1', ExitCode.VALIDATION],
+      ['T100:AC1', ExitCode.VALIDATION],
+      ['', ExitCode.VALIDATION],
+      ['T100 ', ExitCode.VALIDATION],
+    ] as const)('refuses missing or malformed task %s without a usage write', async (taskId, code) => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      await expect(
+        reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId, used: true }),
+      ).rejects.toMatchObject({ code });
+      expect(usageCount(db)).toBe(0);
+    });
+
+    it('refuses malformed reports and invented outcomes before a usage write', async () => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      await expect(
+        reportMemoryUsage(tempDir, {
+          memoryId: 'O-explicit',
+          taskId: 'T100',
+          // @ts-expect-error - exercise the untyped provider boundary.
+          used: 'true',
+        }),
+      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      await expect(
+        reportMemoryUsage(tempDir, {
+          memoryId: 'O-explicit',
+          taskId: 'T100',
+          used: true,
+          // @ts-expect-error - an explicit report cannot supply a successful outcome.
+          outcome: 'success',
+        }),
+      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      // @ts-expect-error - null is malformed external input.
+      await expect(reportMemoryUsage(tempDir, null)).rejects.toMatchObject({
+        code: ExitCode.VALIDATION,
+      });
+      expect(usageCount(db)).toBe(0);
+    });
+
+    it('refuses nonexistent and foreign memory/task records despite conflicting ambient pins', async () => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      const foreign = join(tempDir, 'foreign');
+      const other = await seedContext(
+        foreign,
+        '5527a086-2b59-4866-b798-2acc3f9121c2',
+        'O-foreign',
+        'T200',
+      );
+      process.env['CLEO_DIR'] = join(foreign, '.cleo');
+      try {
+        for (const report of [
+          { memoryId: 'O-missing', taskId: 'T100', used: true },
+          { memoryId: 'O-foreign', taskId: 'T100', used: true },
+          { memoryId: 'O-explicit', taskId: 'T200', used: false },
+          { memoryId: 'O-foreign', taskId: 'T200', used: true },
+        ])
+          await expect(reportMemoryUsage(tempDir, report)).rejects.toMatchObject({
+            code: ExitCode.NOT_FOUND,
+          });
+        expect(usageCount(db)).toBe(0);
+        expect(usageCount(other)).toBe(0);
+        await expect(
+          reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: false }),
+        ).resolves.toMatchObject({ projectId, projectRoot: tempDir, used: false });
+        expect(usageCount(db)).toBe(1);
+        expect(usageCount(other)).toBe(0);
+      } finally {
+        process.env['CLEO_DIR'] = cleoDir;
+      }
+    });
+
+    it('persists the validated input snapshot despite caller mutation during async work', async () => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      const report = { memoryId: 'O-explicit', taskId: 'T100', used: false };
+      const pending = reportMemoryUsage(tempDir, report);
+      report.memoryId = 'T123:AC1';
+      report.taskId = 'T999';
+      report.used = true;
+      await expect(pending).resolves.toMatchObject({
+        memoryId: 'O-explicit',
+        taskId: 'T100',
+        used: false,
+      });
+      expect(usageCount(db)).toBe(1);
+    });
+
+    it('refuses invalid project identity and caller-owned transactions without a usage write', async () => {
+      const { reportMemoryUsage } = await import('../quality-feedback.js');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        await expect(
+          reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true }),
+        ).rejects.toThrow('own its commit');
+        expect(usageCount(db)).toBe(0);
+      } finally {
+        db.exec('ROLLBACK');
+      }
+      await rm(join(cleoDir, 'project-id'), { force: true });
+      await rm(join(cleoDir, 'project.json'), { force: true });
+      await expect(
+        reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true }),
+      ).rejects.toThrow('project identity');
+      expect(usageCount(db)).toBe(0);
+    });
+
+    it('propagates an injected SQLite writer failure while the legacy writer stays best effort', async () => {
+      const { reportMemoryUsage, trackMemoryUsage } = await import('../quality-feedback.js');
+      await trackMemoryUsage(tempDir, 'O-explicit', false, 'T100');
+      db.exec('DELETE FROM brain_usage_log');
+      db.exec(
+        "CREATE TRIGGER reject_usage BEFORE INSERT ON brain_usage_log BEGIN SELECT RAISE(ABORT, 'injected usage writer failure'); END",
+      );
+      await expect(
+        reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true }),
+      ).rejects.toThrow('injected usage writer failure');
+      expect(db.isTransaction).toBe(false);
+      expect(usageCount(db)).toBe(0);
+      await expect(trackMemoryUsage(tempDir, 'O-explicit', true, 'T100')).resolves.toBeUndefined();
+      expect(usageCount(db)).toBe(0);
+    });
+
+    it('keeps retrieval and links unreported and respects a later explicit unused correction', async () => {
+      const { reportMemoryUsage, trackTaskMemoryOutcome } = await import('../quality-feedback.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const { logRetrieval } = await import('../retrieval/log-retrieval.js');
+      await (await getBrainAccessor(tempDir)).addLink({
+        memoryType: 'observation',
+        memoryId: 'O-explicit',
+        taskId: 'T100',
+        linkType: 'applies_to',
+      });
+      await logRetrieval(tempDir, 'explicit report', ['O-explicit'], 'find');
+      await trackTaskMemoryOutcome(tempDir, 'T100', 'verified');
+      expect(usageCount(db)).toBe(0);
+      await reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true });
+      await reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: false });
+      await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+      expect(
+        typedAll<UsageLogRow>(db.prepare('SELECT * FROM brain_usage_log')).map((r) => [
+          r.used,
+          r.outcome,
+        ]),
+      ).toEqual([
+        [1, 'unknown'],
+        [0, 'unknown'],
+      ]);
+    });
+  });
 
   describe('trackMemoryUsage', () => {
     it('should insert a usage log row without throwing', async () => {
@@ -95,6 +397,9 @@ describe('Memory Quality Feedback', () => {
       ' T14759 ',
       'T994-verify',
       'T14759#AC1',
+      'T123:AC1',
+      'T123.1',
+      't123',
     ])('ignores task-shaped memory ID %s without creating feedback', async (entryId) => {
       const { trackMemoryUsage } = await import('../quality-feedback.js');
       const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');

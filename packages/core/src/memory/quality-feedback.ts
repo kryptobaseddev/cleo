@@ -4,10 +4,11 @@
  * Closes the retrieval→usage→outcome loop so that memory quality scores
  * reflect real-world utility, not just insert-time heuristics.
  *
- * Three operations:
+ * Operations:
  *
  * 1. trackMemoryUsage — record whether a retrieved memory was actually used
  *    by an agent after task completion.
+ *    reportMemoryUsage validates explicit reports and returns a committed receipt.
  *
  * 2. correlateOutcomes — scan the retrieval log, join against task outcomes,
  *    and apply quality adjustments:
@@ -24,8 +25,13 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import type { MemoryUsageReceipt, MemoryUsageReport } from '@cleocode/contracts/brain.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
-import { typedAll } from '../store/typed-query.js';
+import { readPortableProjectId } from '@cleocode/paths';
+import { CleoError } from '../errors.js';
+import { captureProjectScope, worktreeScope } from '../project-scope.js';
+import { typedAll, typedGet } from '../store/typed-query.js';
 
 // ============================================================================
 // Types
@@ -106,9 +112,17 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
   if (!nativeDb) return;
 
   try {
-    nativeDb
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS brain_usage_log (
+    createUsageLogTable(nativeDb);
+  } catch {
+    // best-effort: DDL failures are non-fatal
+  }
+}
+
+/** Shared schema bootstrap; explicit reports must observe any failure. */
+function createUsageLogTable(nativeDb: DatabaseSync): void {
+  nativeDb
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS brain_usage_log (
           id         INTEGER PRIMARY KEY AUTOINCREMENT,
           entry_id   TEXT    NOT NULL,
           task_id    TEXT,
@@ -116,32 +130,157 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
           outcome    TEXT    NOT NULL DEFAULT 'unknown',
           created_at TEXT    NOT NULL DEFAULT (datetime('now'))
         )`,
-      )
-      .run();
+    )
+    .run();
 
-    // Index to speed up correlateOutcomes JOIN on entry_id.
-    nativeDb
-      .prepare(
-        `CREATE INDEX IF NOT EXISTS idx_brain_usage_log_entry_id
+  // Index to speed up correlateOutcomes JOIN on entry_id.
+  nativeDb
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_brain_usage_log_entry_id
          ON brain_usage_log(entry_id)`,
-      )
-      .run();
+    )
+    .run();
 
-    // Index to speed up pruning scan (entries never retrieved).
-    nativeDb
-      .prepare(
-        `CREATE INDEX IF NOT EXISTS idx_brain_usage_log_task_id
+  // Index to speed up pruning scan (entries never retrieved).
+  nativeDb
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_brain_usage_log_task_id
          ON brain_usage_log(task_id)`,
-      )
-      .run();
-  } catch {
-    // best-effort: DDL failures are non-fatal
-  }
+    )
+    .run();
 }
 
 // ============================================================================
 // 1. trackMemoryUsage
 // ============================================================================
+
+/** Task identifiers, including historical criterion/suffix forms, are never memory IDs. */
+function isTaskShapedMemoryId(entryId: string): boolean {
+  return /^T[0-9]/i.test(entryId);
+}
+
+/** Keep explicit-report refusals actionable without upgrading a caller's authority. */
+function invalidUsageReport(message: string): CleoError {
+  // @sync-invariant none:local-only explicit reporting preconditions concern this local invocation
+  return new CleoError(ExitCode.VALIDATION, message, {
+    fix: 'Use a project with a valid identity, an existing local memory/task and a boolean used flag.',
+  });
+}
+
+/**
+ * Persist the first or a subsequent explicit used/unused report for a local memory and task.
+ *
+ * No prior report or memory link is required. The API owns its transaction and
+ * returns only after commit; an existing outer transaction is refused. Storage
+ * failures propagate, and a report never assigns owner authority or task success.
+ *
+ * @param projectRoot - Project owning both the memory and task.
+ * @param report - Only the memory ID, task ID and explicit boolean report.
+ * @returns The usage row read back and committed in that project's store.
+ * @throws {CleoError} For malformed reports, invalid project context or missing local records.
+ * @throws {Error} When the write, readback or commit fails; no receipt is returned.
+ * @task T15120
+ */
+export async function reportMemoryUsage(
+  projectRoot: string,
+  report: MemoryUsageReport,
+): Promise<MemoryUsageReceipt> {
+  const memoryId = report?.memoryId;
+  const taskId = report?.taskId;
+  const used = report?.used;
+  if (
+    typeof projectRoot !== 'string' ||
+    projectRoot.trim().length === 0 ||
+    !report ||
+    typeof report !== 'object' ||
+    Array.isArray(report) ||
+    Object.keys(report).some((key) => !['memoryId', 'taskId', 'used'].includes(key)) ||
+    typeof memoryId !== 'string' ||
+    memoryId.length === 0 ||
+    memoryId !== memoryId.trim() ||
+    isTaskShapedMemoryId(memoryId) ||
+    !isTaskId(taskId) ||
+    typeof used !== 'boolean'
+  ) {
+    // @sync-invariant none:input-shape malformed reports are refused before any usage write
+    throw invalidUsageReport('Malformed explicit memory-use report.');
+  }
+  const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
+  const root = scope.worktreeRoot;
+  const identity = readPortableProjectId(root);
+  if (identity.status !== 'valid') {
+    // @sync-invariant none:local-only identity files bind this local report's source
+    throw invalidUsageReport('Explicit memory-use reporting requires a valid project identity.');
+  }
+  return worktreeScope.run(scope, async () => {
+    const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
+    const nativeDb = await openProjectBrainNativeDb(root);
+    if (nativeDb.isTransaction) {
+      // @sync-invariant none:local-only a local receipt requires this call to own its commit
+      throw invalidUsageReport('An explicit memory-use report must own its commit.');
+    }
+    const { withImmediateTransaction } = await import('../store/sync/clock-store.js');
+    scope.execution?.assertActive();
+    return withImmediateTransaction(nativeDb, (): MemoryUsageReceipt => {
+      const currentIdentity = readPortableProjectId(root);
+      if (currentIdentity.status !== 'valid' || currentIdentity.projectId !== identity.projectId) {
+        // @sync-invariant none:local-only the captured report source must retain its local identity
+        throw invalidUsageReport('The report project identity changed before persistence.');
+      }
+      if (!nativeDb.prepare('SELECT 1 FROM main.tasks_tasks WHERE id = ?').get(taskId)) {
+        // @sync-invariant none:local-only eligibility is checked at report time, not a lasting task FK
+        throw new CleoError(ExitCode.NOT_FOUND, 'The report task does not exist in this project.');
+      }
+      if (
+        !nativeDb
+          .prepare(
+            `SELECT 1 FROM main.brain_observations WHERE id = ?
+             UNION ALL SELECT 1 FROM main.brain_decisions WHERE id = ?
+             UNION ALL SELECT 1 FROM main.brain_patterns WHERE id = ?
+             UNION ALL SELECT 1 FROM main.brain_learnings WHERE id = ? LIMIT 1`,
+          )
+          .get(memoryId, memoryId, memoryId, memoryId)
+      ) {
+        // @sync-invariant none:local-only eligibility is checked at report time, not a lasting memory FK
+        throw new CleoError(
+          ExitCode.NOT_FOUND,
+          'The report memory does not exist in this project.',
+        );
+      }
+      createUsageLogTable(nativeDb);
+      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const written = usageInsert(nativeDb).run(memoryId, taskId, used ? 1 : 0, 'unknown', now);
+      const row = typedGet<UsageLogRow>(
+        nativeDb.prepare('SELECT * FROM main.brain_usage_log WHERE id = ?'),
+        written.lastInsertRowid,
+      );
+      if (
+        Number(written.changes) !== 1 ||
+        !row ||
+        !Number.isSafeInteger(row.id) ||
+        row.id <= 0 ||
+        row.entry_id !== memoryId ||
+        row.task_id !== taskId ||
+        row.used !== (used ? 1 : 0) ||
+        row.outcome !== 'unknown' ||
+        row.created_at !== now
+      ) {
+        // @sync-invariant none:local-only failed local readback rolls back instead of returning a receipt
+        throw new Error('The explicit memory-use write did not persist its requested row.');
+      }
+      return {
+        usageId: row.id,
+        projectId: identity.projectId,
+        projectRoot: root,
+        memoryId: row.entry_id,
+        taskId,
+        used: row.used === 1,
+        outcome: row.outcome,
+        createdAt: row.created_at,
+      };
+    });
+  });
+}
 
 /**
  * Record whether a retrieved memory entry was actually used by an agent.
@@ -156,6 +295,7 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
  * @param taskId      - Optional task ID for outcome correlation
  * @param outcome     - Optional task outcome; defaults to 'unknown' until correlated
  * @throws {CleoError} `E_BRAIN_STORE_MISSING` when `projectRoot` has no brain store.
+ * @deprecated Explicit callers should use reportMemoryUsage for validation and a committed receipt.
  */
 export async function trackMemoryUsage(
   projectRoot: string,
@@ -165,7 +305,7 @@ export async function trackMemoryUsage(
   outcome: MemoryOutcome = 'unknown',
 ): Promise<void> {
   const entryId = memoryId?.trim();
-  if (!entryId || isTaskId(entryId.split(/[-#]/, 1)[0])) return;
+  if (!entryId || isTaskShapedMemoryId(entryId)) return;
 
   // T14748: write THIS project's store, and fail by name when it has none.
   const { openProjectBrainNativeDb } = await import('../store/memory-sqlite.js');
@@ -223,7 +363,7 @@ export async function trackTaskMemoryOutcome(
          FROM main.brain_usage_log u
          JOIN main.brain_memory_links l ON l.memory_id = u.entry_id AND l.task_id = u.task_id
          WHERE u.task_id = ? AND u.used = 1
-           AND u.entry_id NOT GLOB 'T[0-9]*'
+           AND upper(u.entry_id) NOT GLOB 'T[0-9]*'
            AND u.id = (SELECT MAX(latest.id) FROM main.brain_usage_log latest
                        WHERE latest.entry_id = u.entry_id AND latest.task_id = u.task_id)
            AND (
