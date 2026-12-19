@@ -3,10 +3,11 @@
  *
  * Wraps all memory writes with three ordered checks:
  *   A. Content-hash deduplication (always runs — fast, no embedding needed)
+ *   C. Confidence threshold enforcement (before similarity outcomes)
  *   B. Similarity candidate discovery (runs when embedding is available; skipped for trusted sources)
- *   C. Confidence threshold enforcement (always runs)
  *
- * Trusted sources (manual, owner) bypass Check B but still run A and C.
+ * Explicit comparison trust bypasses Check B but still runs A and C.
+ * Capture source labels alone never grant trust or stored owner verification.
  *
  * Design goals:
  * - Failed required checks reject storage rather than authorize unverified writes
@@ -60,12 +61,14 @@ export interface MemoryCandidate {
   sourceSessionId?: string;
   /**
    * Source reliability level for the memory entry.
-   * Manual/owner sources skip similarity check (trusted bypass).
+   * Owner/task-outcome confidence retains the comparison bypass unless trusted is false.
+   * This does not establish stored owner verification.
    */
   sourceConfidence?: BrainSourceConfidence;
   /**
-   * When true, skip Checks A-B (similarity/contradiction) — only Check C applies.
-   * Automatically set for 'manual' source and 'owner'/'task-outcome' sourceConfidence.
+   * When true, skip Check B (similarity/contradiction); A0, A and C still apply.
+   * When false, run normal comparison even for owner/task-outcome sourceConfidence.
+   * The capture source label does not set this flag.
    */
   trusted?: boolean;
   /**
@@ -291,12 +294,11 @@ async function hashDedupCheck(
  * Determine whether the candidate is from a trusted source that bypasses
  * the similarity/contradiction checks (Checks B).
  *
- * Trusted: explicit candidate.trusted flag, source='manual', or
- * sourceConfidence='owner' or 'task-outcome'.
+ * Explicit false wins over the supported owner/task-outcome comparison bypass.
  */
 function isTrustedSource(candidate: MemoryCandidate): boolean {
+  if (candidate.trusted === false) return false;
   if (candidate.trusted === true) return true;
-  if (candidate.source === 'manual') return true;
   if (candidate.sourceConfidence === 'owner' || candidate.sourceConfidence === 'task-outcome') {
     return true;
   }
@@ -332,8 +334,8 @@ export async function checkHashDedup(
  * Checks (in order):
  *   A0. Title-prefix blocklist (T993) — rejects known-noise titles before any DB work
  *   A. Content-hash deduplication (required; unavailable reads reject verification)
+ *   C. Confidence threshold >= 0.40 (before similarity outcomes)
  *   B. Similarity and contradiction candidates (skipped for trusted sources)
- *   C. Confidence threshold >= 0.40 (always)
  *
  * The gate NEVER stores the entry itself — it only decides whether the caller
  * should store, merge into an existing entry, queue as pending, or reject.
@@ -398,6 +400,17 @@ export async function verifyCandidate(
       }
 
       // -----------------------------------------------------------------------
+      // Check C: Confidence threshold, before any similarity result can admit a new entry.
+      // -----------------------------------------------------------------------
+      if (candidate.confidence < MINIMUM_CONFIDENCE) {
+        return {
+          action: 'pending',
+          id: null,
+          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
+        };
+      }
+
+      // -----------------------------------------------------------------------
       // Check B: Cosine similarity + contradiction (skip for trusted sources)
       // -----------------------------------------------------------------------
       const trusted = isTrustedSource(candidate);
@@ -446,17 +459,6 @@ export async function verifyCandidate(
           scope.execution?.assertActive();
           // Embedding/similarity check failed — degrade to hash-only (already passed above)
         }
-      }
-
-      // -----------------------------------------------------------------------
-      // Check C: Confidence threshold
-      // -----------------------------------------------------------------------
-      if (candidate.confidence < MINIMUM_CONFIDENCE) {
-        return {
-          action: 'pending',
-          id: null,
-          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
-        };
       }
 
       // All checks passed — caller may store only within the original lifetime.

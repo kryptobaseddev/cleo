@@ -6,6 +6,7 @@
  *   cleo memory find        — cross-table FTS5 search
  *   cleo memory stats       — pattern + learning statistics
  *   cleo memory observe     — save observation to brain.db
+ *   cleo memory usage-report — explicitly report used/unused memory for a local task
  *   cleo memory timeline    — chronological context around anchor
  *   cleo memory fetch       — full details for observation IDs
  *   cleo memory decision-find   — search architectural decisions (primary lookup)
@@ -43,6 +44,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
 import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
 import { importMemoryFiles } from '@cleocode/core/memory/import-from-provider.js';
@@ -54,6 +57,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -409,6 +413,51 @@ const observeCommand = defineCommand({
       },
       { command: 'memory', operation: 'memory.observe' },
     );
+  },
+});
+
+/** cleo memory usage-report — commit an explicit project-local memory-use report. */
+const usageReportCommand = defineCommand({
+  meta: {
+    name: 'usage-report',
+    description:
+      'Report memory application with --task T123 --used true|false. ' +
+      'Missing reports remain unreported; false explicitly records unused. ' +
+      'Lifecycle outcome remains unknown; reporting does not verify an owner or task success.',
+  },
+  args: {
+    'memory-id': {
+      type: 'positional',
+      required: true,
+      description: 'Existing project-local memory ID',
+    },
+    task: { type: 'string', required: true, description: 'Existing task in this project' },
+    used: {
+      type: 'string',
+      required: true,
+      description: 'Explicit true (applied) or false (unused); no default',
+    },
+  },
+  async run({ args, rawArgs }) {
+    try {
+      assertKnownFlags(rawArgs, usageReportCommand.args, 'memory usage-report');
+    } catch (error) {
+      if (!(error instanceof UnknownFlagError)) throw error;
+      throw new CleoError(ExitCode.VALIDATION_ERROR, error.message, {
+        codeName: error.code,
+        fix: error.fix,
+      });
+    }
+    if (args.used !== 'true' && args.used !== 'false') {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--used must be exactly true or false.');
+    }
+    const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
+    const receipt = await reportMemoryUsage(getProjectRoot(), {
+      memoryId: args['memory-id'],
+      taskId: args.task,
+      used: args.used === 'true',
+    });
+    cliOutput(receipt, { command: 'memory usage-report', operation: 'memory.usage.report' });
   },
 });
 
@@ -2759,13 +2808,14 @@ export const memoryCommand = defineCommand({
   meta: {
     name: 'memory',
     description:
-      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
+      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
   },
   subCommands: {
     store: storeCommand,
     find: findCommand,
     stats: statsCommand,
     observe: observeCommand,
+    'usage-report': usageReportCommand,
     timeline: timelineCommand,
     fetch: fetchCommand,
     'decision-find': decisionFindCommand,
