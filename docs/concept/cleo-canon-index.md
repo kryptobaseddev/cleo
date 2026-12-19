@@ -97,6 +97,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [Machine worktree census](../research/machine-worktree-census.md) — the evidence and integration map behind machine-hygiene reporting.
 - [BRAIN quality audit](../research/brain-quality-audit.md) — measured junk, duplication and reader coverage in the BRAIN store, with what should change.
 - [CLEO terminology register](../research/cleo-terminology-register.md) — every name for memory, graph, cloud, sync and messaging concepts, with proposed canonical names.
+- [BRAIN recall benchmark](../research/brain-recall-benchmark.md) — the measured baseline for whether a fresh agent recalls sourced BRAIN facts, after a crash and after a restore; every later BRAIN change is measured against it.
 
 ---
 

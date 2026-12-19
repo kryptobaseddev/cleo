@@ -6,9 +6,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const updateTask = vi.fn(async () => ({ task: {}, changes: [] }));
@@ -100,6 +101,36 @@ describe('scanDocsRot', () => {
       { doc: 'docs/notes.md', reason: 'unreferenced' },
     ]);
     expect(report.covering).toBe(2);
+  });
+
+  it('T15169: a change that adds an unreferenced doc is an orphan until something links it', () => {
+    write('docs/new-research.md', '# New research\n\nFindings.\n');
+    commit('add a research doc nothing links');
+    expect(scanDocsRot({ projectRoot: root }).orphans).toEqual([
+      { doc: 'docs/new-research.md', reason: 'unreferenced' },
+    ]);
+    write('docs/guide.md', '# Guide\n\nRead release.md and new-research.md.\n');
+    commit('link it from the guide');
+    expect(scanDocsRot({ projectRoot: root }).orphans).toEqual([]);
+  });
+
+  it('T15169: required CI runs docs rot --strict on every PR, docs-only ones included', () => {
+    const ci = readFileSync(
+      fileURLToPath(new URL('../../../../../.github/workflows/ci.yml', import.meta.url)),
+      'utf8',
+    );
+    const job = (name: string): string => {
+      const start = ci.indexOf(`\n  ${name}:\n`);
+      expect(start).toBeGreaterThan(-1);
+      const next = ci.slice(start + 1).search(/\n {2}[a-z][\w-]*:\n/);
+      return next === -1 ? ci.slice(start) : ci.slice(start, start + 1 + next);
+    };
+    const step = job('post-build-checks')
+      .split('\n      - ')
+      .find((s) => s.includes('docs rot --strict'));
+    expect(step).toBeDefined();
+    expect(step).toContain('if: ${{ !cancelled() }}');
+    expect(job('ci')).toMatch(/\n {6}- post-build-checks\n/);
   });
 
   it('AC3: scans in well under a second', () => {
