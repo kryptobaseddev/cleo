@@ -1491,3 +1491,46 @@ describe('an fk_orphans repair rewinds as the write it is (T15089)', () => {
     expect(flags).toMatchObject({ [`repair:${FK_ORPHANS_ACTOR}`]: false, 'repair:': true });
   });
 });
+
+describe('a rewind claims back the UNIQUE key it freed (T15148)', () => {
+  const sha = (c: string) => c.repeat(64);
+  const addDoc = (id: string, s: string, slug: string) =>
+    `INSERT INTO docs_attachments (id, sha256, attachment_json, created_at, ref_count, slug, type)
+       VALUES ('${id}', '${s}', '${JSON.stringify({ kind: 'blob', mime: 'text/markdown', sha256: s, size: 1 })}',
+               '2026-12-18T00:00:00.000Z', 0, '${slug}', 'note')`;
+  const slugs = (r: Replica) =>
+    r.db.prepare('SELECT sha256, slug FROM docs_attachments ORDER BY sha256').all();
+
+  it('a foreign write to the row that freed a slug rewinds the later insert that took it', async () => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    for (const r of [a, b]) {
+      r.db.exec(
+        'CREATE UNIQUE INDEX IF NOT EXISTS uniq_docs_attachments_slug ON docs_attachments (slug) WHERE slug IS NOT NULL',
+      );
+    }
+    publish(a, write(a, addDoc('d1', sha('a'), 'warm')));
+    for (const r of [a, b]) sync(r);
+    // A new version takes the slug, as docs update writes it: the old row frees it first.
+    const free = write(a, `UPDATE docs_attachments SET slug = NULL WHERE sha256 = '${sha('a')}'`);
+    const take = write(a, addDoc('d2', sha('b'), 'warm'));
+    // The foreign write meets the old row only, so only the footprint of the
+    // slug it freed pulls the insert into the rewind.
+    publish(
+      b,
+      write(
+        b,
+        `UPDATE docs_attachments SET lifecycle_status = 'superseded' WHERE sha256 = '${sha('a')}'`,
+      ),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    expect(slugs(a)).toEqual([
+      { sha256: sha('a'), slug: null },
+      { sha256: sha('b'), slug: 'warm' },
+    ]);
+    publish(a, free, take);
+    for (const r of [a, b]) sync(r);
+    expect(slugs(b)).toEqual(slugs(a));
+    expect(outcome(a, take)).toBe('applied');
+  });
+});

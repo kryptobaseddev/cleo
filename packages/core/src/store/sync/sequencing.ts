@@ -371,8 +371,23 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
     )
     .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
+  // Every frame's undo position in one pass (T15148): `_sync_undo` has no
+  // `txn_local` index, and a lookup per transaction scanned it each time.
+  const positions = new Map(
+    (
+      db
+        .prepare(
+          'SELECT txn_local AS frame, min(seq) AS p FROM _sync_undo WHERE txn_local IS NOT NULL GROUP BY txn_local',
+        )
+        .all() as Array<{ frame: string; p: number }>
+    ).map((r) => [r.frame, Number(r.p)]),
+  );
   return txns.map((t) => {
-    const local = unsequencedLocalTxn(db, t.txn) as LocalTxn;
+    const local: LocalTxn = {
+      txn: t.txn,
+      frame: t.frame,
+      position: t.frame === null ? null : (positions.get(t.frame) ?? null),
+    };
     let actor: LedgerActor | null = null;
     if (t.actor?.startsWith('{')) {
       try {

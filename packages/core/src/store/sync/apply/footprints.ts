@@ -227,19 +227,23 @@ function uniqueIndexes(db: DatabaseSync, def: CaptureTableDef): string[][] {
  * tasks, `idempotency_key`; for evidence bindings, atom + AC + type). Each
  * key an op writes in full (an insert, or an update setting every column of
  * the key) is a pseudo-row of the footprint (`#<cols>=<values>`, in wire
- * values, so references compare as uids on every replica). A key with a NULL
- * part never collides and is skipped.
+ * values, so references compare as uids on every replica). So is the key an
+ * update or a delete frees, from its before-image: rewinding the op claims
+ * it back, so a later op that took the key must rewind first (T15148). A key
+ * with a NULL part never collides and is skipped.
  */
 function uniqueKeyFootprint(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp, add: Add): void {
-  if (op.o !== 'I' && op.o !== 'U') return;
+  const images = op.o === 'I' ? [op.a] : op.o === 'U' ? [op.a, op.b] : op.o === 'D' ? [op.b] : [];
   for (const cols of uniqueIndexes(db, def)) {
-    // A U that sets part of the key: the rest is the row's current value (T13274).
-    const missing = op.o === 'U' ? cols.filter((c) => !(op.a !== undefined && c in op.a)) : [];
-    if (missing.length === cols.length) continue; // the key does not move
-    const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};
-    const values = cols.map((c) => (op.a !== undefined && c in op.a ? op.a[c] : current[c]));
-    if (values.some((v) => v === undefined || v === null)) continue;
-    add(def.table, `#${cols.join(',')}=${JSON.stringify(values)}`);
+    for (const image of images) {
+      // A U that sets part of the key: the rest is the row's current value (T13274).
+      const missing = op.o === 'U' ? cols.filter((c) => !(image !== undefined && c in image)) : [];
+      if (missing.length === cols.length) continue; // the key does not move
+      const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};
+      const values = cols.map((c) => (image !== undefined && c in image ? image[c] : current[c]));
+      if (values.some((v) => v === undefined || v === null)) continue;
+      add(def.table, `#${cols.join(',')}=${JSON.stringify(values)}`);
+    }
   }
 }
 

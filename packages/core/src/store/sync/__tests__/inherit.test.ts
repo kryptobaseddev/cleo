@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
-import { markInheritedRows } from '../inherit.js';
+import { inheritRetiredTxns, markInheritedRows } from '../inherit.js';
 import { activeReplica, rebindReplica, type SyncOpenOptions, syncOpenPass } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { sealPending } from '../sealer.js';
@@ -217,5 +217,27 @@ describe('a rebind marks the old replica outbox inherited (T12753)', () => {
     db.exec('DROP TABLE _sync_txn');
     db.exec('DROP TABLE _sync_capture');
     expect(markInheritedRows(db)).toEqual({ captures: 0, txns: 0, segments: 0 });
+  });
+
+  it('the next apply inherits what a retired replica pushed and never sequenced (T15148)', async () => {
+    const db = await store(dbPath);
+    const original = bind(db, dbPath);
+    addTask(db, 'T1');
+    seal(db);
+    const [pushed] = txnIds(db);
+    db.exec("UPDATE _sync_txn SET state = 'segmented'");
+    const successor = rebindReplica(db, openOpts(dbPath)).replicaId;
+    expect(successor).not.toBe(original);
+    // The rebind keeps a pushed transaction: its echo arrives under the old replica.
+    expect(states(db, '_sync_txn')).toEqual({ segmented: 1 });
+    addTask(db, 'T2');
+    seal(db);
+    expect(inheritRetiredTxns(db, 'project', successor)).toBe(1);
+    expect(db.prepare('SELECT state FROM _sync_txn WHERE txn = ?').get(pushed ?? '')).toEqual({
+      state: 'inherited',
+    });
+    // This replica's own transaction stays; a second run changes nothing.
+    expect(states(db, '_sync_txn')).toEqual({ inherited: 1, sealed: 1 });
+    expect(inheritRetiredTxns(db, 'project', successor)).toBe(0);
   });
 });
