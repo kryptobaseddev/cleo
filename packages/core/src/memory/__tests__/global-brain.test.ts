@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { BrainCompactHit, FetchedBrainEntry } from '@cleocode/contracts';
+import type { BrainCompactHit, FetchedBrainEntry, ObserveBrainResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeBriefing } from '../../sessions/briefing.js';
 import {
@@ -21,7 +21,9 @@ import {
 } from '../../store/dual-scope-db.js';
 import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
 import { closeBrainDb } from '../../store/memory-sqlite.js';
+import { closeAllDatabases, getDb } from '../../store/sqlite.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { sessions } from '../../store/tasks-schema.js';
 import { memoryDecisionStore, memoryFetch, memoryFind, memoryObserve } from '../engine-compat.js';
 import { observeBrain } from '../retrieval/observe.js';
 
@@ -211,6 +213,156 @@ describe('main brain (global store) memory (T13720)', () => {
       agent: 'confidence-control-agent',
       sourceConfidence: control.expectedConfidence,
       verified: true,
+    });
+  });
+
+  describe('global capture provenance roundtrip (T15136)', () => {
+    describe.each(['project', 'global'] as const)('%s scope', (scope) => {
+      it.each([
+        true,
+        false,
+      ])('preserves supplied metadata %s after native reopen', async (supplied) => {
+        const sourceSessionId = 'S-provenance-source';
+        await (await getDb(project))
+          .insert(sessions)
+          .values({ id: sourceSessionId, name: 'Synthetic source session', status: 'ended' })
+          .run();
+        const db =
+          scope === 'global'
+            ? await globalDb()
+            : getDualScopeNativeDb(await openDualScopeDb('project', project));
+        expect(db.prepare('PRAGMA database_list').all()).toContainEqual(
+          expect.objectContaining({
+            name: 'main',
+            file:
+              scope === 'global' ? join(dir, 'home', 'cleo.db') : join(project, '.cleo', 'cleo.db'),
+          }),
+        );
+        const source = {
+          id: 'O-provenance-source',
+          type: 'discovery' as const,
+          title: 'Original source identity',
+          narrative: 'A distinct synthetic source observation retains its original identity.',
+          contentHash: 'source-fixture-hash',
+          sourceType: 'manual' as const,
+          agent: 'original-source-agent',
+          sourceConfidence: 'owner' as const,
+          verified: true,
+          qualityScore: 0.8,
+          createdAt: '2026-01-01 00:00:00',
+        };
+        if (scope === 'global') await addGlobalObservation(source);
+        else await (await getBrainAccessor(project)).addObservation(source);
+        const sourceBefore = db
+          .prepare('SELECT * FROM brain_observations WHERE id = ?')
+          .get(source.id);
+        const metadata = {
+          project: 'synthetic-source-project',
+          sourceSessionId,
+          agent: 'capture-agent',
+          attachmentRefs: ['a'.repeat(64), 'b'.repeat(64)],
+          origin: 'test',
+          provenanceChain: [source.id],
+        };
+        const observed = await memoryObserve(
+          {
+            text: 'Preserve the supplied source session and attachment references as provenance data without inferring authority or rewriting the original observation.',
+            title: 'Keep capture provenance separate from authority',
+            type: 'lesson',
+            sourceType: 'manual',
+            scope,
+            ...(supplied ? metadata : {}),
+          },
+          project,
+        );
+        expect(observed.success).toBe(true);
+        expect(observed.data).toMatchObject(scope === 'global' ? { scope } : {});
+        const { id } = observed.data as ObserveBrainResult;
+        const before = db.prepare('SELECT * FROM brain_observations WHERE id = ?').get(id);
+        expect(before).toMatchObject({
+          project: supplied ? metadata.project : null,
+          source_session_id: supplied ? sourceSessionId : null,
+          source_type: 'manual',
+          agent: supplied ? metadata.agent : null,
+          attachments_json: supplied ? JSON.stringify(metadata.attachmentRefs) : null,
+          origin: supplied ? metadata.origin : null,
+          provenance_chain: supplied ? JSON.stringify(metadata.provenanceChain) : null,
+          source_confidence: 'agent',
+          verified: 0,
+        });
+        expect(before?.uid).toBeTruthy();
+
+        await closeAllDatabases();
+        _resetDualScopeDbCache();
+        expect(db.isOpen).toBe(false);
+        const reopened =
+          scope === 'global'
+            ? await globalDb()
+            : getDualScopeNativeDb(await openDualScopeDb('project', project));
+        expect(reopened === db).toBe(false);
+        expect(reopened.prepare('SELECT * FROM brain_observations WHERE id = ?').get(id)).toEqual(
+          before,
+        );
+        expect(
+          reopened.prepare('SELECT * FROM brain_observations WHERE id = ?').get(source.id),
+        ).toEqual(sourceBefore);
+        expect(await memoryFetch({ ids: [id] }, project)).toMatchObject({
+          success: true,
+          data: {
+            notFound: [],
+            results: [
+              {
+                id,
+                ...(scope === 'global' ? { scope } : {}),
+                data: {
+                  project: supplied ? metadata.project : null,
+                  sourceSessionId: supplied ? sourceSessionId : null,
+                  agent: supplied ? metadata.agent : null,
+                  attachmentsJson: supplied ? JSON.stringify(metadata.attachmentRefs) : null,
+                  origin: supplied ? metadata.origin : null,
+                  provenanceChain: supplied ? JSON.stringify(metadata.provenanceChain) : null,
+                  sourceConfidence: 'agent',
+                  verified: false,
+                },
+              },
+            ],
+          },
+        });
+      });
+    });
+
+    it('keeps supplied provenance when a lesson implicitly routes global', async () => {
+      const observed = await memoryObserve(
+        {
+          text: 'Lessons without an explicit scope keep their supplied source identity in the main brain.',
+          title: 'Preserve provenance on the default lesson route',
+          type: 'lesson',
+          sourceSessionId: 'S-foreign-source',
+          sourceType: 'session-debrief',
+          attachmentRefs: ['c'.repeat(64)],
+          origin: 'session-debrief',
+          provenanceChain: ['O-foreign-source'],
+        },
+        project,
+      );
+      expect(observed.success).toBe(true);
+      expect(observed.data).toMatchObject({ scope: 'global' });
+      const { id } = observed.data as ObserveBrainResult;
+      await closeAllDatabases();
+      _resetDualScopeDbCache();
+      expect(
+        (await globalDb()).prepare('SELECT * FROM brain_observations WHERE id = ?').get(id),
+      ).toMatchObject({
+        source_session_id: 'S-foreign-source',
+        source_type: 'session-debrief',
+        attachments_json: JSON.stringify(['c'.repeat(64)]),
+        origin: 'session-debrief',
+        provenance_chain: JSON.stringify(['O-foreign-source']),
+        project: null,
+        agent: null,
+        source_confidence: 'agent',
+        verified: 0,
+      });
     });
   });
 

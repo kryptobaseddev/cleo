@@ -1714,7 +1714,11 @@ export async function getBrainAccessor(cwd?: string): Promise<BrainDataAccessor>
 // ============================================================================
 
 /** The columns a main-brain observation is written with. */
-export interface GlobalObservationInsert {
+export interface GlobalObservationInsert
+  extends Pick<
+    NewBrainObservationRow,
+    'project' | 'sourceSessionId' | 'attachmentsJson' | 'origin' | 'provenanceChain'
+  > {
   id: string;
   type: string;
   title: string;
@@ -1791,17 +1795,23 @@ export async function addGlobalObservation(row: GlobalObservationInsert): Promis
     if (existing) return String(existing.id);
     db.prepare(
       `INSERT INTO main.brain_observations
-         (id, type, title, narrative, content_hash, source_type, agent,
+         (id, type, title, narrative, content_hash, project, source_session_id, source_type, agent,
+          attachments_json, origin, provenance_chain,
           source_confidence, verified, quality_score, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       row.id,
       row.type,
       row.title,
       row.narrative,
       row.contentHash,
+      row.project ?? null,
+      row.sourceSessionId ?? null,
       row.sourceType,
       row.agent,
+      row.attachmentsJson ?? null,
+      row.origin ?? null,
+      row.provenanceChain ?? null,
       row.sourceConfidence,
       row.verified ? 1 : 0,
       row.qualityScore,
