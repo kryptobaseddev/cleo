@@ -37,6 +37,7 @@ import {
   VIEWER_DEFAULT_END_PORT,
   VIEWER_DEFAULT_HOST,
   VIEWER_DEFAULT_PORT,
+  waitForViewerStop,
 } from '../docs-viewer-subsystem.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -149,6 +150,10 @@ const serveCommand = defineCommand({
       }
       throw err;
     }
+
+    // T15156: the viewer serves from this process; return only once stopped,
+    // so the CLI teardown and its exit backstop never cut the server short.
+    await waitForViewerStop();
   },
 });
 
@@ -240,6 +245,9 @@ const openCommand = defineCommand({
         message: `opened ${url}`,
       },
     );
+
+    // T15156: when this call started the viewer, it serves from this process.
+    await waitForViewerStop();
   },
 });
 

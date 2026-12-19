@@ -42,7 +42,7 @@ import {
   viewerPidFilePath,
   writeViewerPidFile,
 } from '../viewer/pidfile.js';
-import { startViewer } from '../viewer/server.js';
+import { startViewer, type ViewerServerHandle } from '../viewer/server.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -128,6 +128,44 @@ export async function getViewerStatus(): Promise<{
     host: record.host,
     url: `http://${record.host}:${record.port}`,
   };
+}
+
+/** The viewer server bound in THIS process, if any (T15156). */
+let inProcessServer: ViewerServerHandle | undefined;
+
+/**
+ * Hold the process open while the viewer bound in this process serves, until a
+ * stop signal arrives (T15156).
+ *
+ * The viewer runs in the CLI process itself, and the CLI tears down and arms
+ * its 3 s exit backstop as soon as a command handler returns. A server command
+ * that returned after binding was therefore killed about 3 s later. Awaiting
+ * this from the handler is the explicit long-running mode: the handler returns
+ * only after SIGTERM (`cleo docs viewer stop`) or SIGINT has closed the
+ * server and removed the pidfile, so teardown and the backstop run after the
+ * server has stopped, as for every short command.
+ *
+ * @returns resolves at once when no viewer was bound in this process (an
+ *   existing instance was reused); otherwise once the server has closed.
+ */
+export async function waitForViewerStop(): Promise<void> {
+  const handle = inProcessServer;
+  if (handle === undefined) return;
+  await new Promise<void>((resolve) => {
+    const onSignal = (): void => {
+      handle.server.closeAllConnections();
+      handle.server.close();
+    };
+    process.once('SIGTERM', onSignal);
+    process.once('SIGINT', onSignal);
+    handle.server.once('close', () => {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+      resolve();
+    });
+  });
+  inProcessServer = undefined;
+  await removeViewerPidFile();
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +272,8 @@ export function createDocsViewerSubsystem(
         host,
         autoIncrement,
       });
+
+      inProcessServer = handle;
 
       // Write the pidfile so stop / open / status can find us.
       await writeViewerPidFile({
