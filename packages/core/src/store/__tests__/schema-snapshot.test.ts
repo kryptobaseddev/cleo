@@ -56,6 +56,25 @@ describe('withSchemaSnapshot (T15076)', () => {
     expect(Object.hasOwn(db, 'exec')).toBe(false);
   });
 
+  it('keeps a wrapper installed on the handle during the scope (T15126)', () => {
+    const { db } = store();
+    const before = db.prepare;
+    const seen: string[] = [];
+    let armed: DatabaseSync['prepare'] | undefined;
+    withSchemaSnapshot(db, () => {
+      // As armRowUidTriggers does when the open pass arms the uid triggers.
+      armed = ((sql: string) => {
+        seen.push(sql);
+        return DatabaseSync.prototype.prepare.call(db, sql);
+      }) as DatabaseSync['prepare'];
+      db.prepare = armed;
+    });
+    expect(db.prepare).toBe(armed);
+    expect(db.prepare).not.toBe(before);
+    db.prepare('SELECT 1').get();
+    expect(seen).toEqual(['SELECT 1']);
+  });
+
   it('re-reads after DDL run through exec, but not after TEMP DDL', () => {
     const { db, prepared } = store();
     withSchemaSnapshot(db, () => {

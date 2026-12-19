@@ -1198,6 +1198,12 @@ function readAliases(db: DatabaseSync): Record<string, string> {
 const trackTrigger = (table: string, op: string): string =>
   `t12535_track_${table}_${op.toLowerCase()}`;
 
+/** The complete owned change-trigger definition. */
+const docsTrackingSql = (table: string, op: string): string =>
+  `CREATE TRIGGER IF NOT EXISTS main.${trackTrigger(table, op)} AFTER ${op} ON ${table} BEGIN ` +
+  `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('${DOCS_CHANGE_SEQ_KEY}', '0'); ` +
+  `UPDATE tasks_schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${DOCS_CHANGE_SEQ_KEY}'; END`;
+
 /**
  * AFTER triggers on the bare docs tables that bump {@link DOCS_CHANGE_SEQ_KEY}.
  * They fire for every writer, the older build included, so an open detects an
@@ -1206,11 +1212,7 @@ const trackTrigger = (table: string, op: string): string =>
 function ensureDocsTracking(db: DatabaseSync): void {
   for (const table of DOCS_BARE) {
     for (const op of SHADOW_WRITE_OPS) {
-      db.exec(
-        `CREATE TRIGGER IF NOT EXISTS main.${trackTrigger(table, op)} AFTER ${op} ON ${table} BEGIN ` +
-          `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('${DOCS_CHANGE_SEQ_KEY}', '0'); ` +
-          `UPDATE tasks_schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${DOCS_CHANGE_SEQ_KEY}'; END`,
-      );
+      db.exec(docsTrackingSql(table, op));
     }
   }
 }
@@ -1347,10 +1349,7 @@ function ensureFreeze(db: DatabaseSync, spec: FreezeSpec): void {
       // A trigger with another text (an older message or version) is replaced.
       if (freezeSql(db, name) !== undefined && !freezeUpToDate(db, spec, table, op))
         db.exec(`DROP TRIGGER main.${name}`);
-      db.exec(
-        `CREATE TRIGGER IF NOT EXISTS main.${name} BEFORE ${op} ON ${table} ` +
-          `BEGIN ${freezeBody(db, spec)} END`,
-      );
+      db.exec(freezeTriggerSql(db, spec, table, op));
     }
   }
 }
@@ -1369,8 +1368,22 @@ const DOCS_FREEZE: FreezeSpec = {
 };
 
 /** The freeze trigger's body (it carries the message). */
-const freezeBody = (db: DatabaseSync, spec: FreezeSpec): string =>
-  `SELECT RAISE(ABORT, '${spec.message(frozenVersion(db, spec.byKey)).replace(/'/g, "''")}');`;
+const freezeBody = (
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  version: string | null = frozenVersion(db, spec.byKey),
+): string => `SELECT RAISE(ABORT, '${spec.message(version).replace(/'/g, "''")}');`;
+
+/** The complete owned freeze-trigger definition, with an explicit snapshot version when supplied. */
+const freezeTriggerSql = (
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  table: string,
+  op: string,
+  version: string | null = frozenVersion(db, spec.byKey),
+): string =>
+  `CREATE TRIGGER IF NOT EXISTS main.${freezeTrigger(table, op)} BEFORE ${op} ON ${table} ` +
+  `BEGIN ${freezeBody(db, spec, version)} END`;
 
 /** Whether every freeze trigger of `spec` exists with its current text. */
 function freezeIntact(db: DatabaseSync, spec: FreezeSpec): boolean {
@@ -1383,17 +1396,87 @@ function freezeSql(db: DatabaseSync, name: string): string | undefined {
 }
 
 /** Whether a freeze trigger exists with the current table, event and message. */
-function freezeUpToDate(db: DatabaseSync, spec: FreezeSpec, table: string, op: string): boolean {
-  const sql = freezeSql(db, freezeTrigger(table, op));
-  return sql?.includes(`BEFORE ${op} ON ${table} `) === true && sql.includes(freezeBody(db, spec));
+function freezeUpToDate(
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  table: string,
+  op: string,
+  version: string | null = frozenVersion(db, spec.byKey),
+): boolean {
+  return ownedTriggerMatches(
+    db,
+    table,
+    freezeTrigger(table, op),
+    freezeTriggerSql(db, spec, table, op, version),
+  );
+}
+
+/** Exact stored SQL pins the owned table, event and body; SQLite strips creation-only qualifiers. */
+function ownedTriggerMatches(db: DatabaseSync, table: string, name: string, sql: string): boolean {
+  return (
+    schemaObjectExists(db, 'table', table) &&
+    freezeSql(db, name) === sql.replace('CREATE TRIGGER IF NOT EXISTS main.', 'CREATE TRIGGER ')
+  );
 }
 
 /** Whether every freeze and change trigger is in place. */
 function docsGuardsIntact(db: DatabaseSync): boolean {
+  return (
+    freezeIntact(db, DOCS_FREEZE) &&
+    DOCS_BARE.every((table) =>
+      SHADOW_WRITE_OPS.every((op) =>
+        ownedTriggerMatches(db, table, trackTrigger(table, op), docsTrackingSql(table, op)),
+      ),
+    )
+  );
+}
+
+/**
+ * Frozen docs compatibility history whose owned freeze and tracking guards
+ * are intact. A staged restore retains these rows with their file metadata;
+ * they are not machine-local runtime state. This function only reads.
+ *
+ * @param db - The staged project snapshot.
+ * Recognition uses the snapshot's recorded version, or canonical unversioned
+ * SQL, independently of the receiver's runtime guard-upgrade policy.
+ *
+ * @returns Immutable bare docs tables, or none for genuinely unfrozen history.
+ * @throws {CleoError} When existing freeze evidence has incomplete or noncanonical owned guards.
+ * @task T15115
+ */
+export function frozenDocsTables(db: DatabaseSync): readonly string[] {
   const names = docsGuardTriggers();
-  const present = names.filter((name) => schemaObjectExists(db, 'trigger', name)).length;
-  if (present !== names.length) return false;
-  return freezeIntact(db, DOCS_FREEZE);
+  const guarded = names.some((name) => schemaObjectExists(db, 'trigger', name));
+  if (!guarded && !DOCS_BARE.some((table) => hasMainTable(db, table))) return [];
+  const hasMeta = hasMainTable(db, 'tasks_schema_meta');
+  const recorded = hasMeta ? readKv(db, 'tasks_schema_meta', DOCS_FROZEN_BY_KEY) : undefined;
+  const collapsed = hasMeta
+    ? readKv(db, 'tasks_schema_meta', `${TWIN_COLLAPSE_MARKER_PREFIX}attachments`)
+    : undefined;
+  if (!guarded && recorded === undefined && collapsed === undefined) return [];
+  const version = typeof recorded === 'string' ? recorded.replace(/[^0-9A-Za-z.+-]/g, '') : null;
+  const intact =
+    hasMeta &&
+    DOCS_BARE.every(
+      (table) =>
+        hasMainTable(db, table) &&
+        SHADOW_WRITE_OPS.every(
+          (op) =>
+            freezeUpToDate(db, DOCS_FREEZE, table, op, version) &&
+            ownedTriggerMatches(db, table, trackTrigger(table, op), docsTrackingSql(table, op)),
+        ),
+    );
+  if (!intact) {
+    // @sync-invariant none:input-shape staged snapshot guards must be canonical before any cleanup
+    throw new CleoError(
+      ExitCode.FILE_ERROR,
+      'Cannot restore a snapshot with ambiguous frozen docs guards; machine-state carry refused before cleanup.',
+      {
+        fix: 'Use a snapshot with intact canonical freeze and tracking guards; do not disable them.',
+      },
+    );
+  }
+  return DOCS_BARE;
 }
 
 /** Install the freeze and change triggers (idempotent). */

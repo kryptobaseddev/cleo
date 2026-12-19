@@ -24,6 +24,7 @@
 
 import { copyFileSync, existsSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { releaseCanonicalCleoDirLookup } from '@cleocode/paths';
 import { eq } from 'drizzle-orm';
 // T11280: `drizzle` is loaded LAZILY (see ./drizzle-node-sqlite.ts) rather than
 // via a top-level value import. drizzle-orm/node-sqlite/driver.js statically
@@ -1139,4 +1140,6 @@ export async function closeAllDatabases(): Promise<void> {
   // `cleo.db` handle no domain closer owns. This is the ONLY caller that may
   // tear down the whole runtime.
   resetCleoRuntime();
+  // T15093: the registry lookup's read-only global `cleo.db` handle too.
+  releaseCanonicalCleoDirLookup();
 }

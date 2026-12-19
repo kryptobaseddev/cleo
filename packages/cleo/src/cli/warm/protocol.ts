@@ -54,13 +54,6 @@ export function isWarmDaemonProcess(): boolean {
   return Reflect.get(globalThis, WARM_DAEMON_FLAG) === true;
 }
 
-/** File name of the daemon's socket inside the run directory. */
-export const WARM_SOCKET_NAME = 'warm.sock';
-/** File name of the 0600 per-user token inside the run directory. */
-export const WARM_TOKEN_NAME = 'warm.token';
-/** Run directory (mode 0700) under the CLEO home. */
-export const WARM_RUN_DIR = 'run';
-
 /**
  * One request from the thin client: everything the CLI would read from its
  * own process if it ran directly, so the command sees the caller's identity,

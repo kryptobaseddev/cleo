@@ -57,7 +57,11 @@ commit is found too, and GitHub's `commits/<sha>/pulls` must show a merged pull
 request for it. A changeset with no such commit, or whose commit shows no merged
 pull request, refuses the cut with `E_RELEASE_UNMERGED_CHANGESET` naming its
 path; an empty sha never reaches `gh` (`changesetAddCommit`,
-`packages/core/src/release/cut.ts`).
+`packages/core/src/release/cut.ts`). The cut reads each new changeset as it is at
+the selected commit (`git show <sha>:<path>`) into a directory from CLEO's
+scratch API (`allocateScratch`, owner `release/cut`), parses it there and
+releases the directory when done, so a crashed cut leaves nothing the scratch
+sweep cannot remove (T15068).
 
 ### Stable `open` smoke gate (T14250)
 
