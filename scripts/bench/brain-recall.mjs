@@ -76,6 +76,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { canSignalGroup } from '../ci-flaky-quarantine.mjs';
 import { buildSandbox, percentile, resolveCli, sandboxEnv } from './hot-commands.mjs';
 
 /**
@@ -419,6 +420,7 @@ function cleoKilled(sandbox, bin, args, killAfterMs) {
     });
     let killed = false;
     const timer = setTimeout(() => {
+      if (!canSignalGroup(child.pid)) return;
       try {
         process.kill(-child.pid, 'SIGKILL');
         killed = true;
