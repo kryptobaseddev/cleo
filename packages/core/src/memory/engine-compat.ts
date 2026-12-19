@@ -1000,7 +1000,7 @@ export async function memoryFetch(
 /**
  * Save an observation to brain.db.
  *
- * @param params - Observation data including text, title, and optional tags
+ * @param params - Observation data including optional source-session, attachment and derivation provenance
  * @param projectRoot - Optional project root path; defaults to resolved root
  * @returns EngineResult with the stored observation ID
  *
@@ -1025,9 +1025,13 @@ export async function memoryObserve(
     agent?: string;
     /**
      * T799: SHA-256 refs of attachments to link to this observation.
-     * Passed through to `observeBrain` and stored in `attachments_json`.
+     * Stored in `attachments_json` in either scope.
      */
     attachmentRefs?: string[];
+    /** Producer pipeline tag; unknown when not supplied. */
+    origin?: ObserveBrainParams['origin'];
+    /** Source observation IDs this capture was derived from. */
+    provenanceChain?: ObserveBrainParams['provenanceChain'];
     /** T12494: opt in to a System One type choice when `type` is absent (interactive observe only). */
     askTypeDecision?: boolean;
     /** T13720: `global` writes the main brain (global store); default `project`. */
@@ -1060,6 +1064,8 @@ export async function memoryObserve(
       sourceType: params.sourceType as ObserveBrainParams['sourceType'],
       agent: params.agent,
       attachmentRefs: params.attachmentRefs,
+      origin: params.origin,
+      provenanceChain: params.provenanceChain,
       ...(params.askTypeDecision ? { askTypeDecision: true } : {}),
     };
 

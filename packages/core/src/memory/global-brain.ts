@@ -16,7 +16,12 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
-import type { BrainCompactHit, FetchedBrainEntry, ObserveBrainResult } from '@cleocode/contracts';
+import type {
+  BrainCompactHit,
+  FetchedBrainEntry,
+  ObserveBrainParams,
+  ObserveBrainResult,
+} from '@cleocode/contracts';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
 import { classifyObservationTypeByKeywords } from './observation-type-decision.js';
 import { computeObservationQuality } from './quality-scoring.js';
@@ -34,7 +39,8 @@ async function globalNativeDb(): Promise<DatabaseSync> {
  * Capture method does not establish authority: new observations use agent
  * confidence and remain unverified.
  *
- * @param params - Observation text plus optional title, type, agent and source type.
+ * @param params - Observation text and optional capture provenance; supplied source-session,
+ *   project, attachment refs and derivation metadata are preserved without establishing authority.
  * @returns The new observation's id, type and creation time, tagged `scope: 'global'`; when the
  *   same text is already in the main brain, that entry's id with `stored: false` (T13949).
  * @example
@@ -42,13 +48,19 @@ async function globalNativeDb(): Promise<DatabaseSync> {
  * const { id } = await observeGlobalBrain({ text: 'pnpm 11 reads only pnpm_config_*' });
  * ```
  */
-export async function observeGlobalBrain(params: {
-  text: string;
-  title?: string;
-  type?: string;
-  agent?: string;
-  sourceType?: string;
-}): Promise<ObserveBrainResult & { scope: 'global' }> {
+export async function observeGlobalBrain(
+  params: Pick<
+    ObserveBrainParams,
+    | 'text'
+    | 'title'
+    | 'project'
+    | 'sourceSessionId'
+    | 'agent'
+    | 'attachmentRefs'
+    | 'origin'
+    | 'provenanceChain'
+  > & { type?: string; sourceType?: string },
+): Promise<ObserveBrainResult & { scope: 'global' }> {
   const text = params.text.trim();
   // @sync-invariant none:input-shape empty observation text is rejected before any write
   if (!text) throw new Error('Observation text is required');
@@ -66,8 +78,13 @@ export async function observeGlobalBrain(params: {
     title,
     narrative: text,
     contentHash: createHash('sha256').update(text.toLowerCase()).digest('hex').slice(0, 16),
+    project: params.project ?? null,
+    sourceSessionId: params.sourceSessionId ?? null,
     sourceType,
     agent: params.agent ?? null,
+    attachmentsJson: params.attachmentRefs?.length ? JSON.stringify(params.attachmentRefs) : null,
+    origin: params.origin ?? null,
+    provenanceChain: params.provenanceChain?.length ? JSON.stringify(params.provenanceChain) : null,
     sourceConfidence,
     verified: false,
     qualityScore: computeObservationQuality({
