@@ -1230,6 +1230,12 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/note.js')).noteCommand as CommandDef,
   },
   {
+    name: 'office',
+    description: 'Show who owns what: offices at every scope (read-only)',
+    dispatches: [],
+    load: async () => (await import('../commands/office.js')).officeCommand as CommandDef,
+  },
+  {
     name: 'ops',
     description:
       'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
