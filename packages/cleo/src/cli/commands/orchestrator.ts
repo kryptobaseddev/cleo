@@ -12,6 +12,7 @@
  * @task T15166
  */
 
+import { asCleoErrorLike } from '../cleo-error-like.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -58,10 +59,7 @@ const registerSubcommand = defineCommand({
     ...outputArgs,
   },
   async run({ args }) {
-    const [{ registerOrchestrator }, { CleoError }] = await Promise.all([
-      import('@cleocode/core/system/orchestrator.js'),
-      import('@cleocode/core/errors.js'),
-    ]);
+    const { registerOrchestrator } = await import('@cleocode/core/system/orchestrator.js');
     try {
       const result = await registerOrchestrator({
         trigger: 'manual',
@@ -75,12 +73,10 @@ const registerSubcommand = defineCommand({
       });
       if (result.outcome === 'invalid') process.exitCode = 1;
     } catch (err) {
-      if (err instanceof CleoError) {
-        cliError(err.message, err.code, { name: 'CleoError', fix: err.fix });
-        process.exitCode = err.code;
-        return;
-      }
-      throw err;
+      const typed = asCleoErrorLike(err);
+      if (!typed) throw err;
+      cliError(typed.message, typed.code, { name: 'CleoError', fix: typed.fix });
+      process.exitCode = typed.code;
     }
   },
 });

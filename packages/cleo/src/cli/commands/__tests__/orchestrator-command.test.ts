@@ -73,4 +73,11 @@ describe('cleo orchestrator (T15166)', () => {
     expect(after.device.hostname.length).toBeGreaterThan(0);
     expect(mockCliOutput.mock.calls[3]?.[1]).toMatchObject({ operation: 'orchestrator.status' });
   });
+
+  it('register refuses a bad name with the validation exit code', async () => {
+    await invoke('register', { name: 'Bad Name' });
+    expect(mockCliOutput).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(6);
+    process.exitCode = 0;
+  });
 });
