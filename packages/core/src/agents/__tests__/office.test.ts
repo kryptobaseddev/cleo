@@ -17,6 +17,7 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
+import { getDbSyncConstructor } from '../../store/sqlite-native.js';
 import {
   claimOffice,
   declineOffice,
@@ -26,6 +27,7 @@ import {
   listOffices,
   type OfficeStoreHandle,
   offerOffice,
+  offerSuccession,
   orderSuccessionOffers,
   parseOfficeScope,
   recordOfficeDuty,
@@ -45,10 +47,12 @@ const PROJECT: OfficeScope = { kind: 'project', projectId: 'axiom-app', ref: '' 
 let testDir: string;
 let native: DatabaseSync;
 let db: OfficeStoreHandle;
+let dbPath: string;
 
 beforeEach(async () => {
   testDir = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-office-T15167-')));
-  const handle = await openDualScopeDbAtPath('global', join(testDir, 'cleo-home', 'cleo.db'));
+  dbPath = join(testDir, 'cleo-home', 'cleo.db');
+  const handle = await openDualScopeDbAtPath('global', dbPath);
   native = getDualScopeNativeDb(handle);
   db = drizzle({ client: native });
 });
@@ -166,16 +170,23 @@ describe('designation', () => {
     expect(renewed.offer).toBeNull();
   });
 
-  it('designating someone else keeps the current holder until the new designee claims', () => {
-    seatLead();
+  it('designating someone else is pending: the holder keeps its own designation until the designee claims', () => {
+    seatLead(30 * DAY);
     const next = designateOffice(db, {
       scope: PROJECT,
       designee: 'axiom-deputy',
       designatedBy: 'owner',
-      expiresAt: null,
+      expiresAt: iso(200 * DAY),
       now: at(HOUR),
     });
-    expect(next).toMatchObject({ state: 'held', holder: 'axiom-lead', epoch: 1 });
+    expect(next).toMatchObject({
+      state: 'held',
+      holder: 'axiom-lead',
+      designee: 'axiom-lead',
+      expiresAt: iso(30 * DAY),
+      epoch: 1,
+      pendingDesignation: { designee: 'axiom-deputy', expiresAt: iso(200 * DAY) },
+    });
     expect(next.offer).toMatchObject({ agent: 'axiom-deputy', epoch: 2 });
     const moved = claimOffice(db, {
       scope: PROJECT,
@@ -183,7 +194,87 @@ describe('designation', () => {
       epoch: 2,
       now: at(HOUR + 1000),
     });
-    expect(moved).toMatchObject({ holder: 'axiom-deputy', epoch: 2 });
+    expect(moved).toMatchObject({
+      holder: 'axiom-deputy',
+      designee: 'axiom-deputy',
+      expiresAt: iso(200 * DAY),
+      priorDesignee: 'axiom-lead',
+      pendingDesignation: null,
+      epoch: 2,
+    });
+  });
+
+  it('review #1: a lapsed holder stays lapsed under its own expiry while a new designee is pending, and keeps it when the designee is silent', () => {
+    seatLead(30 * DAY);
+    sweepOfficeDesignations(db, at(31 * DAY)); // lapse recorded, owner prompted
+    designateOffice(db, {
+      scope: PROJECT,
+      designee: 'axiom-new',
+      designatedBy: 'owner',
+      expiresAt: iso(400 * DAY),
+      offerTtlMs: HOUR,
+      now: at(31 * DAY + 1000),
+    });
+    const pending = showOffice(db, PROJECT, { now: at(31 * DAY + 2000) }).office;
+    expect(pending).toMatchObject({
+      state: 'lapsed',
+      holder: 'axiom-lead',
+      designee: 'axiom-lead',
+      expiresAt: iso(30 * DAY),
+      pendingDesignation: { designee: 'axiom-new' },
+    });
+    expect(expireSilentOffers(db, at(31 * DAY + 2 * HOUR))).toEqual([
+      { officeId: 'project:axiom-app:', agent: 'axiom-new' },
+    ]);
+    const after = showOffice(db, PROJECT, { now: at(31 * DAY + 2 * HOUR) }).office;
+    expect(after).toMatchObject({
+      state: 'lapsed',
+      holder: 'axiom-lead',
+      designee: 'axiom-lead',
+      expiresAt: iso(30 * DAY),
+      pendingDesignation: null,
+    });
+    // The lapse was already recorded once; nothing re-targets reminders to the silent designee.
+    expect(sweepOfficeDesignations(db, at(32 * DAY))).toEqual([]);
+  });
+
+  it("review #1: reminders follow the holder's designation, not a pending one", () => {
+    seatLead(30 * DAY);
+    designateOffice(db, {
+      scope: PROJECT,
+      designee: 'axiom-new',
+      designatedBy: 'owner',
+      expiresAt: iso(400 * DAY),
+      offerTtlMs: 30 * DAY,
+      now: at(DAY),
+    });
+    sweepOfficeDesignations(db, at(23 * DAY + HOUR));
+    const remind = showOffice(db, PROJECT, { now: at(24 * DAY) }).events.find(
+      (e) => e.kind === 'remind',
+    );
+    expect(remind?.agent).toBe('axiom-lead');
+  });
+
+  it('review #2: a designation refused for an open offer writes nothing', () => {
+    designateOffice(db, {
+      scope: PROJECT,
+      designee: 'a',
+      designatedBy: 'owner',
+      expiresAt: null,
+      now: T0,
+    });
+    const before = showOffice(db, PROJECT, { now: at(1000) });
+    expect(() =>
+      designateOffice(db, {
+        scope: PROJECT,
+        designee: 'b',
+        designatedBy: 'owner',
+        expiresAt: iso(DAY),
+        now: at(1000),
+      }),
+    ).toThrow(/already offered to a/);
+    const after = showOffice(db, PROJECT, { now: at(1000) });
+    expect(after).toEqual(before);
   });
 });
 
@@ -195,6 +286,9 @@ describe('claim', () => {
     const order = orderSuccessionOffers(['axiom-cleanup', 'axiom-lead'], 'axiom-lead');
     expect(order).toEqual(['axiom-lead', 'axiom-cleanup']);
 
+    expect(() =>
+      offerOffice(db, { scope: PROJECT, agent: 'axiom-cleanup', actor: 'cleo', now: at(31 * DAY) }),
+    ).toThrow(/prior designee axiom-lead first/);
     offerOffice(db, { scope: PROJECT, agent: order[0] ?? '', actor: 'cleo', now: at(31 * DAY) });
     expect(() =>
       claimOffice(db, {
@@ -208,6 +302,87 @@ describe('claim', () => {
       state: 'offered',
       holder: null,
     });
+  });
+
+  it('review #4: succession offers the prior designee first, then the next candidate after it declines', () => {
+    seatLead();
+    releaseOffice(db, { scope: PROJECT, agent: 'axiom-lead', now: at(HOUR) });
+    const first = offerSuccession(db, {
+      scope: PROJECT,
+      candidates: ['axiom-cleanup', 'axiom-lead'],
+      actor: 'cleo',
+      now: at(HOUR + 1),
+    });
+    expect(first.offeredTo).toBe('axiom-lead');
+    declineOffice(db, { scope: PROJECT, agent: 'axiom-lead', now: at(HOUR + 2) });
+    const second = offerSuccession(db, {
+      scope: PROJECT,
+      candidates: ['axiom-cleanup', 'axiom-lead'],
+      actor: 'cleo',
+      ttlMs: HOUR,
+      now: at(HOUR + 3),
+    });
+    expect(second.offeredTo).toBe('axiom-cleanup');
+    expect(second.office).toMatchObject({ state: 'offered', holder: null });
+    // axiom-cleanup stays silent: no candidate is left, nobody is appointed.
+    const third = offerSuccession(db, {
+      scope: PROJECT,
+      candidates: ['axiom-cleanup', 'axiom-lead'],
+      actor: 'cleo',
+      now: at(3 * HOUR),
+    });
+    expect(third.offeredTo).toBeNull();
+    expect(third.office).toMatchObject({ state: 'caretaker', holder: null });
+  });
+
+  it('review #3: two claimants on two connections — exactly one holds the office', () => {
+    designateOffice(db, {
+      scope: PROJECT,
+      designee: 'axiom-lead',
+      designatedBy: 'owner',
+      expiresAt: null,
+      now: T0,
+    });
+    const Sync = getDbSyncConstructor();
+    const other = new Sync(dbPath);
+    other.exec('PRAGMA busy_timeout = 5000');
+    const db2: OfficeStoreHandle = drizzle({ client: other });
+    try {
+      const results = [
+        () => claimOffice(db, { scope: PROJECT, agent: 'axiom-lead', epoch: 1, now: at(1000) }),
+        () => claimOffice(db2, { scope: PROJECT, agent: 'axiom-lead', epoch: 1, now: at(1001) }),
+        () => claimOffice(db2, { scope: PROJECT, agent: 'intruder', epoch: 1, now: at(1002) }),
+      ].map((claim) => {
+        try {
+          claim();
+          return 'won';
+        } catch {
+          return 'refused';
+        }
+      });
+      expect(results).toEqual(['won', 'refused', 'refused']);
+    } finally {
+      other.close();
+    }
+    const shown = showOffice(db, PROJECT, { now: at(2000) });
+    expect(shown.office).toMatchObject({ holder: 'axiom-lead', epoch: 1 });
+    expect(shown.events.filter((e) => e.kind === 'claim')).toHaveLength(1);
+  });
+
+  it('review #3: a claim after another process re-offered the office is refused and writes nothing', () => {
+    designateOffice(db, {
+      scope: PROJECT,
+      designee: 'a',
+      designatedBy: 'owner',
+      expiresAt: null,
+      now: T0,
+    });
+    // Another process re-offers the office between this claimant's read and its write.
+    native.prepare("UPDATE office SET offer_agent = 'b' WHERE id = 'project:axiom-app:'").run();
+    expect(() => claimOffice(db, { scope: PROJECT, agent: 'a', epoch: 1, now: at(1000) })).toThrow(
+      /No open offer/,
+    );
+    expect(showOffice(db, PROJECT, { now: at(1000) }).office.holder).toBeNull();
   });
 
   it('silence declines: an unanswered offer lapses to the caretaker and a late claim is refused', () => {
@@ -230,7 +405,7 @@ describe('claim', () => {
     const decline = showOffice(db, PROJECT, { now: at(2 * HOUR) }).events.find(
       (e) => e.kind === 'decline',
     );
-    expect(JSON.parse(decline?.detail ?? '{}')).toEqual({ reason: 'silence' });
+    expect(JSON.parse(decline?.detail ?? '{}')).toEqual({ reason: 'silence', pendingDesignationDropped: true });
   });
 
   it('an explicit decline clears the offer; a claim at a stale epoch is refused', () => {
@@ -346,9 +521,36 @@ describe('list and show (AC4)', () => {
     ]);
     expect(listOffices(db, { kind: 'epic' }, at(1000)).total).toBe(1);
     expect(showOffice(db, { kind: 'orchestrator', projectId: '', ref: '' }).office).toMatchObject({
-      state: 'caretaker',
+      state: 'unassigned',
       exists: false,
     });
+  });
+
+  it('review #5: known scopes without an office are listed as unassigned, with gaps reported', () => {
+    seatLead();
+    const known = {
+      scopes: [
+        { kind: 'orchestrator' as const, projectId: '', ref: '' },
+        PROJECT,
+        { kind: 'saga' as const, projectId: 'axiom-app', ref: 'T1' },
+        { kind: 'epic' as const, projectId: 'other', ref: 'T2' },
+      ],
+      gaps: ['nexus project registry: unreadable'],
+    };
+    const all = listOffices(db, {}, at(1000), known);
+    expect(all.offices.map((o) => [o.id, o.state, o.holder])).toEqual([
+      ['epic:other:T2', 'unassigned', null],
+      ['orchestrator::', 'unassigned', null],
+      ['project:axiom-app:', 'held', 'axiom-lead'],
+      ['saga:axiom-app:T1', 'unassigned', null],
+    ]);
+    expect(all).toMatchObject({
+      total: 4,
+      unassigned: 3,
+      gaps: ['nexus project registry: unreadable'],
+    });
+    expect(listOffices(db, { projectId: 'axiom-app' }, at(1000), known).total).toBe(2);
+    expect(listOffices(db, { kind: 'saga' }, at(1000), known).total).toBe(1);
   });
 
   it('parses every scope address', () => {

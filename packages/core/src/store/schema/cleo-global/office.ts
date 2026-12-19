@@ -52,6 +52,16 @@ export const office = sqliteTable(
     reminded48hAt: text('reminded_48h_at'),
     /** ISO time the lapse was recorded (owner prompted) for this designation. */
     lapsedAt: text('lapsed_at'),
+    /** Agent a pending designation names; it becomes current only when that agent claims. */
+    pendingDesignee: text('pending_designee'),
+    /** Who granted the pending designation. */
+    pendingDesignatedBy: text('pending_designated_by'),
+    /** ISO time of the pending designation. */
+    pendingDesignatedAt: text('pending_designated_at'),
+    /** ISO expiry of the pending designation; null for none. */
+    pendingExpiresAt: text('pending_expires_at'),
+    /** The designee a promoted designation replaced. */
+    priorDesignee: text('prior_designee'),
     /** Agent the open offer names. */
     offerAgent: text('offer_agent'),
     /** Epoch the open offer must be claimed at. */

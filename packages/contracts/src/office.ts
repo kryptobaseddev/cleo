@@ -55,6 +55,8 @@ export interface OfficeScope {
 /**
  * Who holds an office right now.
  *
+ * - `unassigned`: no office record exists for the scope yet (never
+ *   designated); Cleo is its caretaker.
  * - `held`: a holder claimed it and its designation is current.
  * - `lapsed`: the designation expired; the holder is retained and the owner
  *   is prompted. Never a vacancy.
@@ -62,7 +64,7 @@ export interface OfficeScope {
  * - `caretaker`: no holder and no open offer; Cleo holds it as caretaker,
  *   reads and triages its mail and offers it (owner ruling 2026-12-19).
  */
-export type OfficeState = 'held' | 'lapsed' | 'offered' | 'caretaker';
+export type OfficeState = 'unassigned' | 'held' | 'lapsed' | 'offered' | 'caretaker';
 
 /** Where an office's seat is fenced (D054: the Nexus lease plugs in later). */
 export type OfficeSeatBackend = 'local' | 'nexus-lease';
@@ -111,6 +113,22 @@ export interface OfficeOffer {
   expiresAt: string;
 }
 
+/**
+ * A designation granted to an agent other than the holder. It sits beside
+ * the holder's current designation and becomes current only when its designee
+ * claims the office at the offered epoch.
+ */
+export interface OfficePendingDesignation {
+  /** Agent the pending designation names. */
+  designee: string;
+  /** Who granted it. */
+  designatedBy: string | null;
+  /** ISO time of the grant. */
+  designatedAt: string | null;
+  /** ISO expiry; null for none. */
+  expiresAt: string | null;
+}
+
 /** Duty fields of an office record. */
 export interface OfficeDuty {
   /** Threshold in milliseconds for the oldest unacknowledged item. */
@@ -141,7 +159,7 @@ export interface OfficeRecord {
   holder: string | null;
   /** ISO time of the holder's claim. */
   claimedAt: string | null;
-  /** Agent the current designation names. */
+  /** Agent the current designation names (the holder's own designation until a pending one is claimed). */
   designee: string | null;
   /** Who granted the designation (owner, or a lead within its own scope). */
   designatedBy: string | null;
@@ -151,6 +169,10 @@ export interface OfficeRecord {
   expiresAt: string | null;
   /** Renewal reminders already sent for this designation. */
   remindersSent: OfficeReminder[];
+  /** A designation of another agent awaiting its claim; the holder keeps its own until then. */
+  pendingDesignation: OfficePendingDesignation | null;
+  /** The designee replaced when a pending designation was claimed. */
+  priorDesignee: string | null;
   /** The open offer, if any. */
   offer: OfficeOffer | null;
   /** ISO time the office last lost its holder; null while held. */
@@ -205,8 +227,12 @@ export interface OfficeShowResult {
 
 /** `cleo office list` result. */
 export interface OfficeListResult {
-  /** Every office matching the filter. */
+  /** Every office matching the filter, plus every known scope without one (`unassigned`). */
   offices: OfficeRecord[];
   /** Count returned. */
   total: number;
+  /** How many of them are `unassigned`. */
+  unassigned: number;
+  /** Scope sources that could not be read; a scope missing from `offices` is then unknown, not absent. */
+  gaps: string[];
 }

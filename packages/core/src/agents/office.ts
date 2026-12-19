@@ -45,7 +45,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { OFFICE_SCOPE_KINDS } from '@cleocode/contracts/office.js';
-import { and, desc, eq, isNotNull, lt, type SQL } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, isNotNull, isNull, lte, type SQL } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { office, officeEvent } from '../store/schema/cleo-global/office.js';
@@ -69,7 +69,10 @@ export const OFFICE_REMINDER_LEAD_MS: Readonly<Record<OfficeReminder, number>> =
 export const OFFICE_CARETAKER = 'cleo';
 
 /** Global-store handle subset the office functions need. */
-export type OfficeStoreHandle = Pick<NodeSQLiteDatabase, 'select' | 'insert' | 'update'>;
+export type OfficeStoreHandle = Pick<
+  NodeSQLiteDatabase,
+  'select' | 'insert' | 'update' | 'transaction'
+>;
 
 /** One `office` row. */
 type OfficeRow = typeof office.$inferSelect;
@@ -171,17 +174,18 @@ function offerOpen(row: OfficeRow, now: Date): boolean {
 }
 
 /**
- * Derive an office's state. No row means the caretaker holds it.
+ * Derive an office's state.
  *
- * A held office whose designation expired is `lapsed` and keeps its holder;
- * an offer past its expiry no longer counts (silence declines).
+ * No row means the scope was never designated: `unassigned` (Cleo is its
+ * caretaker). A held office whose designation expired is `lapsed` and keeps
+ * its holder; an offer past its expiry no longer counts (silence declines).
  *
  * @param row - The office row, or undefined when none exists.
  * @param now - Evaluation time.
  * @returns The state.
  */
 export function officeStateOf(row: OfficeRow | undefined, now: Date): OfficeState {
-  if (!row) return 'caretaker';
+  if (!row) return 'unassigned';
   if (row.holder) return isLapsed(row, now) ? 'lapsed' : 'held';
   return offerOpen(row, now) ? 'offered' : 'caretaker';
 }
@@ -291,6 +295,15 @@ export function toOfficeRecord(
     designatedAt: row?.designatedAt ?? null,
     expiresAt: row?.expiresAt ?? null,
     remindersSent: reminders,
+    pendingDesignation: row?.pendingDesignee
+      ? {
+          designee: row.pendingDesignee,
+          designatedBy: row.pendingDesignatedBy,
+          designatedAt: row.pendingDesignatedAt,
+          expiresAt: row.pendingExpiresAt,
+        }
+      : null,
+    priorDesignee: row?.priorDesignee ?? null,
     offer:
       open && row?.offerAgent && row.offerEpoch !== null && row.offeredAt && row.offerExpiresAt
         ? {
@@ -321,11 +334,19 @@ function scopeOf(row: OfficeRow): OfficeScope {
 // Store operations
 // ============================================================================
 
-function readRow(db: OfficeStoreHandle, id: string): OfficeRow | undefined {
+/** A transaction (or handle) the internal steps write through. */
+type OfficeTx = Pick<NodeSQLiteDatabase, 'select' | 'insert' | 'update'>;
+
+/** Run `fn` in one `BEGIN IMMEDIATE` transaction, so read-check-write is atomic across processes. */
+function inTx<T>(db: OfficeStoreHandle, fn: (tx: OfficeTx) => T): T {
+  return db.transaction((tx) => fn(tx), { behavior: 'immediate' });
+}
+
+function readRow(db: OfficeTx, id: string): OfficeRow | undefined {
   return db.select().from(office).where(eq(office.id, id)).get();
 }
 
-function requireRow(db: OfficeStoreHandle, scope: OfficeScope): OfficeRow {
+function requireRow(db: OfficeTx, scope: OfficeScope): OfficeRow {
   const row = readRow(db, officeId(scope));
   if (!row) {
     throw new CleoError(ExitCode.NOT_FOUND, `No office at ${officeId(scope)}.`, {
@@ -335,8 +356,16 @@ function requireRow(db: OfficeStoreHandle, scope: OfficeScope): OfficeRow {
   return row;
 }
 
+function raced(row: OfficeRow): CleoError {
+  return new CleoError(
+    ExitCode.CONCURRENT_MODIFICATION,
+    `${row.id} changed under this write (epoch ${row.epoch}); nothing was written.`,
+    { fix: `cleo office show ${row.scopeKind} — re-read the office and retry` },
+  );
+}
+
 function appendEvent(
-  db: OfficeStoreHandle,
+  db: OfficeTx,
   ev: {
     officeId: string;
     kind: OfficeEventKind;
@@ -360,6 +389,126 @@ function appendEvent(
     .run();
 }
 
+/** Fields that clear an offer. */
+const NO_OFFER = { offerAgent: null, offerEpoch: null, offeredAt: null, offerExpiresAt: null };
+
+/** Fields that clear a pending designation. */
+const NO_PENDING = {
+  pendingDesignee: null,
+  pendingDesignatedBy: null,
+  pendingDesignatedAt: null,
+  pendingExpiresAt: null,
+};
+
+/**
+ * Close one offer with a `decline` event. A declined (or silent) pending
+ * designee's designation is dropped with it; the holder is untouched.
+ * Compare-and-swap on the offer it read.
+ */
+function closeOffer(db: OfficeTx, row: OfficeRow, reason: 'declined' | 'silence', now: Date): void {
+  const agent = row.offerAgent;
+  if (!agent || row.offerEpoch === null) return;
+  const dropsPending = row.pendingDesignee === agent;
+  const changes = db
+    .update(office)
+    .set({ ...NO_OFFER, ...(dropsPending ? NO_PENDING : {}), updatedAt: now.toISOString() })
+    .where(
+      and(
+        eq(office.id, row.id),
+        eq(office.offerAgent, agent),
+        eq(office.offerEpoch, row.offerEpoch),
+      ),
+    )
+    .run().changes;
+  if (changes !== 1) throw raced(row);
+  appendEvent(db, {
+    officeId: row.id,
+    kind: 'decline',
+    epoch: row.offerEpoch,
+    agent,
+    actor: reason === 'silence' ? 'system' : agent,
+    detail: dropsPending ? { reason, pendingDesignationDropped: true } : { reason },
+    at: now,
+  });
+}
+
+/** Silence declines: close this row's offer if it expired, then return the fresh row. */
+function settleExpiredOffer(db: OfficeTx, row: OfficeRow, now: Date): OfficeRow {
+  if (row.offerAgent === null || offerOpen(row, now)) return row;
+  closeOffer(db, row, 'silence', now);
+  return requireRow(db, scopeOf(row));
+}
+
+/** Whether `agent` declined (explicitly or by silence) since `since`. */
+function declinedSince(db: OfficeTx, id: string, agent: string, since: string): boolean {
+  return (
+    db
+      .select({ id: officeEvent.id })
+      .from(officeEvent)
+      .where(
+        and(
+          eq(officeEvent.officeId, id),
+          eq(officeEvent.kind, 'decline'),
+          eq(officeEvent.agent, agent),
+          gte(officeEvent.at, since),
+        ),
+      )
+      .get() !== undefined
+  );
+}
+
+/** Write an offer at `epoch + 1`, compare-and-swap on the row it read. */
+function writeOffer(
+  db: OfficeTx,
+  row: OfficeRow,
+  agent: string,
+  actor: string,
+  ttlMs: number | undefined,
+  now: Date,
+): void {
+  if (row.holder === agent) {
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `${agent} already holds ${row.id}.`, {
+      fix: `cleo office show ${row.scopeKind}`,
+    });
+  }
+  if (offerOpen(row, now) && row.offerAgent !== agent) {
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${row.id} is already offered to ${row.offerAgent} until ${row.offerExpiresAt}.`,
+      { fix: 'Wait for a claim, a decline, or the offer to lapse (silence declines).' },
+    );
+  }
+  const epoch = row.epoch + 1;
+  const expiresAt = new Date(now.getTime() + (ttlMs ?? DEFAULT_OFFICE_OFFER_TTL_MS)).toISOString();
+  const changes = db
+    .update(office)
+    .set({
+      offerAgent: agent,
+      offerEpoch: epoch,
+      offeredAt: now.toISOString(),
+      offerExpiresAt: expiresAt,
+      updatedAt: now.toISOString(),
+    })
+    .where(
+      and(
+        eq(office.id, row.id),
+        eq(office.epoch, row.epoch),
+        row.offerAgent === null ? isNull(office.offerAgent) : eq(office.offerAgent, row.offerAgent),
+      ),
+    )
+    .run().changes;
+  if (changes !== 1) throw raced(row);
+  appendEvent(db, {
+    officeId: row.id,
+    kind: 'offer',
+    epoch,
+    agent,
+    actor,
+    detail: { expiresAt },
+    at: now,
+  });
+}
+
 /** Input to {@link designateOffice}. */
 export interface DesignateOfficeInput {
   /** The office scope. */
@@ -379,77 +528,108 @@ export interface DesignateOfficeInput {
 }
 
 /**
- * Grant a designation.
+ * Grant a designation, in one transaction.
  *
- * Re-designating the current holder renews it in place (new expiry, reminders
- * reset, same epoch). Designating anyone else records the designation and
- * opens an offer at the next epoch; the current holder keeps the office until
- * the designee claims, so a designation never creates a vacancy and never
- * appoints.
+ * Re-designating the current holder renews its designation in place (new
+ * expiry, reminders and lapse reset, same epoch). Designating anyone else
+ * records a **pending** designation beside the current one and offers the
+ * office at the next epoch: the holder keeps its own designation, expiry,
+ * lapse state and reminders until the new designee claims, and only that
+ * claim makes the pending designation current (recording the prior
+ * designee). A designation never creates a vacancy and never appoints.
  *
  * @param db - Global store handle.
  * @param input - Designation input.
  * @returns The office record after the grant.
+ * @throws {CleoError} When another agent's offer is still open (nothing is written).
  */
 export function designateOffice(db: OfficeStoreHandle, input: DesignateOfficeInput): OfficeRecord {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
   const id = officeId(input.scope);
-  let row = readRow(db, id);
-  if (!row) {
-    db.insert(office)
-      .values({
-        id,
-        scopeKind: input.scope.kind,
-        projectId: input.scope.projectId,
-        scopeRef: input.scope.ref,
-        vacantSince: nowIso,
-        createdAt: nowIso,
+  return inTx(db, (tx) => {
+    if (!readRow(tx, id)) {
+      tx.insert(office)
+        .values({
+          id,
+          scopeKind: input.scope.kind,
+          projectId: input.scope.projectId,
+          scopeRef: input.scope.ref,
+          vacantSince: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .run();
+    }
+    const row = settleExpiredOffer(tx, requireRow(tx, input.scope), now);
+    const threshold = input.dutyThresholdMs ?? row.dutyThresholdMs;
+    if (row.holder === input.designee) {
+      const changes = tx
+        .update(office)
+        .set({
+          designee: input.designee,
+          designatedBy: input.designatedBy,
+          designatedAt: nowIso,
+          expiresAt: input.expiresAt,
+          reminded7dAt: null,
+          reminded48hAt: null,
+          lapsedAt: null,
+          dutyThresholdMs: threshold,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(office.id, id), eq(office.epoch, row.epoch), eq(office.holder, input.designee)),
+        )
+        .run().changes;
+      if (changes !== 1) throw raced(row);
+      appendEvent(tx, {
+        officeId: id,
+        kind: 'renew',
+        epoch: row.epoch,
+        agent: input.designee,
+        actor: input.designatedBy,
+        detail: { expiresAt: input.expiresAt },
+        at: now,
+      });
+      return toOfficeRecord(readRow(tx, id), input.scope, now);
+    }
+    // Check before writing anything: a refused offer must leave no half-applied designation.
+    if (offerOpen(row, now) && row.offerAgent !== input.designee) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${row.id} is already offered to ${row.offerAgent} until ${row.offerExpiresAt}.`,
+        { fix: 'Wait for a claim, a decline, or the offer to lapse (silence declines).' },
+      );
+    }
+    tx.update(office)
+      .set({
+        pendingDesignee: input.designee,
+        pendingDesignatedBy: input.designatedBy,
+        pendingDesignatedAt: nowIso,
+        pendingExpiresAt: input.expiresAt,
+        dutyThresholdMs: threshold,
         updatedAt: nowIso,
       })
+      .where(eq(office.id, id))
       .run();
-    row = requireRow(db, input.scope);
-  }
-  const designation = {
-    designee: input.designee,
-    designatedBy: input.designatedBy,
-    designatedAt: nowIso,
-    expiresAt: input.expiresAt,
-    reminded7dAt: null,
-    reminded48hAt: null,
-    lapsedAt: null,
-    dutyThresholdMs: input.dutyThresholdMs ?? row.dutyThresholdMs,
-    updatedAt: nowIso,
-  };
-  if (row.holder === input.designee) {
-    db.update(office).set(designation).where(eq(office.id, id)).run();
-    appendEvent(db, {
+    appendEvent(tx, {
       officeId: id,
-      kind: 'renew',
+      kind: 'designate',
       epoch: row.epoch,
       agent: input.designee,
       actor: input.designatedBy,
-      detail: { expiresAt: input.expiresAt },
+      detail: { expiresAt: input.expiresAt, currentDesignee: row.designee, holder: row.holder },
       at: now,
     });
-    return toOfficeRecord(readRow(db, id), input.scope, now);
-  }
-  db.update(office).set(designation).where(eq(office.id, id)).run();
-  appendEvent(db, {
-    officeId: id,
-    kind: 'designate',
-    epoch: row.epoch,
-    agent: input.designee,
-    actor: input.designatedBy,
-    detail: { expiresAt: input.expiresAt },
-    at: now,
-  });
-  return offerOffice(db, {
-    scope: input.scope,
-    agent: input.designee,
-    actor: input.designatedBy,
-    ttlMs: input.offerTtlMs,
-    now,
+    writeOffer(
+      tx,
+      requireRow(tx, input.scope),
+      input.designee,
+      input.designatedBy,
+      input.offerTtlMs,
+      now,
+    );
+    return toOfficeRecord(readRow(tx, id), input.scope, now);
   });
 }
 
@@ -468,136 +648,168 @@ export interface OfferOfficeInput {
 }
 
 /**
- * Offer an office to one agent at the next epoch. An offer never assigns: the
- * agent holds the office only after {@link claimOffice}.
+ * Offer a vacant office to one agent at the next epoch (succession). An offer
+ * never assigns: the agent holds the office only after {@link claimOffice}.
+ *
+ * The prior designee is offered first: while the office has no holder, an
+ * offer to anyone else is refused until the prior designee has declined
+ * (explicitly or by silence) since the office fell vacant.
  *
  * @param db - Global store handle.
  * @param input - Offer input.
  * @returns The office record with the open offer.
- * @throws {CleoError} When the agent already holds the office or another
- *   agent's offer is still open.
+ * @throws {CleoError} When the agent already holds the office, another
+ *   agent's offer is still open, or the prior designee was not offered first.
  */
 export function offerOffice(db: OfficeStoreHandle, input: OfferOfficeInput): OfficeRecord {
   const now = input.now ?? new Date();
-  const row = requireRow(db, input.scope);
-  if (row.holder === input.agent) {
-    throw new CleoError(ExitCode.VALIDATION_ERROR, `${input.agent} already holds ${row.id}.`, {
-      fix: `cleo office show ${input.scope.kind}`,
-    });
-  }
-  if (offerOpen(row, now) && row.offerAgent !== input.agent) {
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `${row.id} is already offered to ${row.offerAgent} until ${row.offerExpiresAt}.`,
-      { fix: 'Wait for a claim, a decline, or the offer to lapse (silence declines).' },
-    );
-  }
-  const epoch = row.epoch + 1;
-  const expiresAt = new Date(
-    now.getTime() + (input.ttlMs ?? DEFAULT_OFFICE_OFFER_TTL_MS),
-  ).toISOString();
-  db.update(office)
-    .set({
-      offerAgent: input.agent,
-      offerEpoch: epoch,
-      offeredAt: now.toISOString(),
-      offerExpiresAt: expiresAt,
-      updatedAt: now.toISOString(),
-    })
-    .where(eq(office.id, row.id))
-    .run();
-  appendEvent(db, {
-    officeId: row.id,
-    kind: 'offer',
-    epoch,
-    agent: input.agent,
-    actor: input.actor,
-    detail: { expiresAt },
-    at: now,
+  return inTx(db, (tx) => {
+    const row = settleExpiredOffer(tx, requireRow(tx, input.scope), now);
+    const prior = row.designee;
+    if (
+      row.holder === null &&
+      prior !== null &&
+      prior !== input.agent &&
+      !declinedSince(tx, row.id, prior, row.vacantSince ?? '')
+    ) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${row.id} must be offered to its prior designee ${prior} first.`,
+        { fix: 'Offer it to the prior designee; offer others after it declines or stays silent.' },
+      );
+    }
+    writeOffer(tx, row, input.agent, input.actor, input.ttlMs, now);
+    return toOfficeRecord(readRow(tx, row.id), input.scope, now);
   });
-  return toOfficeRecord(readRow(db, row.id), input.scope, now);
+}
+
+/**
+ * Make the next succession offer: candidates are ordered with the prior
+ * designee first ({@link orderSuccessionOffers}), agents that already declined
+ * since the office fell vacant are skipped, and the first remaining one is
+ * offered the office. Responsiveness evidence orders `candidates`; it never
+ * appoints.
+ *
+ * @param db - Global store handle.
+ * @param input - Scope, candidates (best first), actor, offer TTL and time.
+ * @returns The office record, and the agent offered (null when every candidate declined).
+ */
+export function offerSuccession(
+  db: OfficeStoreHandle,
+  input: {
+    scope: OfficeScope;
+    candidates: readonly string[];
+    actor: string;
+    ttlMs?: number;
+    now?: Date;
+  },
+): { office: OfficeRecord; offeredTo: string | null } {
+  const now = input.now ?? new Date();
+  return inTx(db, (tx) => {
+    const row = settleExpiredOffer(tx, requireRow(tx, input.scope), now);
+    if (offerOpen(row, now)) {
+      return { office: toOfficeRecord(row, input.scope, now), offeredTo: row.offerAgent };
+    }
+    const since = row.vacantSince ?? '';
+    const next = orderSuccessionOffers(input.candidates, row.designee).find(
+      (agent) => agent !== row.holder && !declinedSince(tx, row.id, agent, since),
+    );
+    if (next) writeOffer(tx, row, next, input.actor, input.ttlMs, now);
+    return {
+      office: toOfficeRecord(readRow(tx, row.id), input.scope, now),
+      offeredTo: next ?? null,
+    };
+  });
 }
 
 /**
  * Explicitly accept an open offer at its epoch. This is the only way an
- * office gains a holder.
+ * office gains a holder. The write is a compare-and-swap on the epoch and the
+ * offer it read, so of two concurrent claimants at most one succeeds. A claim
+ * by the pending designee makes its designation current and records the
+ * prior designee.
  *
  * @param db - Global store handle.
  * @param input - The scope, the claiming agent and the offered epoch.
  * @returns The office record, held by the agent at the new epoch.
- * @throws {CleoError} When no open offer names this agent at this epoch.
+ * @throws {CleoError} When no open offer names this agent at this epoch, or
+ *   the office changed under the claim.
  */
 export function claimOffice(
   db: OfficeStoreHandle,
   input: { scope: OfficeScope; agent: string; epoch: number; now?: Date },
 ): OfficeRecord {
   const now = input.now ?? new Date();
-  const row = requireRow(db, input.scope);
-  if (!offerOpen(row, now) || row.offerAgent !== input.agent || row.offerEpoch !== input.epoch) {
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `No open offer of ${row.id} to ${input.agent} at epoch ${input.epoch}.`,
-      {
-        fix: `cleo office show ${input.scope.kind} — an office is held only by claiming an open offer`,
-      },
-    );
-  }
-  db.update(office)
-    .set({
-      holder: input.agent,
-      claimedAt: now.toISOString(),
+  const nowIso = now.toISOString();
+  return inTx(db, (tx) => {
+    const row = requireRow(tx, input.scope);
+    if (!offerOpen(row, now) || row.offerAgent !== input.agent || row.offerEpoch !== input.epoch) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `No open offer of ${row.id} to ${input.agent} at epoch ${input.epoch}.`,
+        {
+          fix: `cleo office show ${input.scope.kind} — an office is held only by claiming an open offer`,
+        },
+      );
+    }
+    const promotes = row.pendingDesignee === input.agent;
+    const priorDesignee =
+      promotes && row.designee !== null && row.designee !== input.agent
+        ? row.designee
+        : row.priorDesignee;
+    const changes = tx
+      .update(office)
+      .set({
+        holder: input.agent,
+        claimedAt: nowIso,
+        epoch: input.epoch,
+        ...NO_OFFER,
+        vacantSince: null,
+        ...(promotes
+          ? {
+              designee: row.pendingDesignee,
+              designatedBy: row.pendingDesignatedBy,
+              designatedAt: row.pendingDesignatedAt,
+              expiresAt: row.pendingExpiresAt,
+              reminded7dAt: null,
+              reminded48hAt: null,
+              lapsedAt: null,
+              priorDesignee,
+              ...NO_PENDING,
+            }
+          : {}),
+        updatedAt: nowIso,
+      })
+      .where(
+        and(
+          eq(office.id, row.id),
+          eq(office.epoch, row.epoch),
+          eq(office.offerAgent, input.agent),
+          eq(office.offerEpoch, input.epoch),
+          gt(office.offerExpiresAt, nowIso),
+        ),
+      )
+      .run().changes;
+    if (changes !== 1) throw raced(row);
+    appendEvent(tx, {
+      officeId: row.id,
+      kind: 'claim',
       epoch: input.epoch,
-      offerAgent: null,
-      offerEpoch: null,
-      offeredAt: null,
-      offerExpiresAt: null,
-      vacantSince: null,
-      updatedAt: now.toISOString(),
-    })
-    .where(eq(office.id, row.id))
-    .run();
-  appendEvent(db, {
-    officeId: row.id,
-    kind: 'claim',
-    epoch: input.epoch,
-    agent: input.agent,
-    actor: input.agent,
-    detail: row.holder ? { previousHolder: row.holder } : null,
-    at: now,
-  });
-  return toOfficeRecord(readRow(db, row.id), input.scope, now);
-}
-
-function clearOffer(
-  db: OfficeStoreHandle,
-  row: OfficeRow,
-  agent: string,
-  reason: string,
-  now: Date,
-): void {
-  db.update(office)
-    .set({
-      offerAgent: null,
-      offerEpoch: null,
-      offeredAt: null,
-      offerExpiresAt: null,
-      updatedAt: now.toISOString(),
-    })
-    .where(eq(office.id, row.id))
-    .run();
-  appendEvent(db, {
-    officeId: row.id,
-    kind: 'decline',
-    epoch: row.offerEpoch ?? row.epoch,
-    agent,
-    actor: reason === 'silence' ? 'system' : agent,
-    detail: { reason },
-    at: now,
+      agent: input.agent,
+      actor: input.agent,
+      detail: {
+        previousHolder: row.holder,
+        ...(promotes ? { designationPromoted: true, priorDesignee } : {}),
+      },
+      at: now,
+    });
+    return toOfficeRecord(readRow(tx, row.id), input.scope, now);
   });
 }
 
 /**
- * Decline an open offer explicitly.
+ * Decline an open offer explicitly. A pending designee's decline drops its
+ * pending designation; the holder keeps the office.
  *
  * @param db - Global store handle.
  * @param input - The scope and the declining agent.
@@ -609,18 +821,20 @@ export function declineOffice(
   input: { scope: OfficeScope; agent: string; now?: Date },
 ): OfficeRecord {
   const now = input.now ?? new Date();
-  const row = requireRow(db, input.scope);
-  if (!offerOpen(row, now) || row.offerAgent !== input.agent) {
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `No open offer of ${row.id} to ${input.agent}.`,
-      {
-        fix: `cleo office show ${input.scope.kind}`,
-      },
-    );
-  }
-  clearOffer(db, row, input.agent, 'declined', now);
-  return toOfficeRecord(readRow(db, row.id), input.scope, now);
+  return inTx(db, (tx) => {
+    const row = requireRow(tx, input.scope);
+    if (!offerOpen(row, now) || row.offerAgent !== input.agent) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `No open offer of ${row.id} to ${input.agent}.`,
+        {
+          fix: `cleo office show ${input.scope.kind}`,
+        },
+      );
+    }
+    closeOffer(tx, row, 'declined', now);
+    return toOfficeRecord(readRow(tx, row.id), input.scope, now);
+  });
 }
 
 /**
@@ -636,22 +850,25 @@ export function expireSilentOffers(
   db: OfficeStoreHandle,
   now: Date = new Date(),
 ): Array<{ officeId: string; agent: string }> {
-  const rows = db
-    .select()
-    .from(office)
-    .where(and(isNotNull(office.offerAgent), lt(office.offerExpiresAt, now.toISOString())))
-    .all();
-  const declined: Array<{ officeId: string; agent: string }> = [];
-  for (const row of rows) {
-    if (!row.offerAgent) continue;
-    clearOffer(db, row, row.offerAgent, 'silence', now);
-    declined.push({ officeId: row.id, agent: row.offerAgent });
-  }
-  return declined;
+  return inTx(db, (tx) => {
+    const rows = tx
+      .select()
+      .from(office)
+      .where(and(isNotNull(office.offerAgent), lte(office.offerExpiresAt, now.toISOString())))
+      .all();
+    const declined: Array<{ officeId: string; agent: string }> = [];
+    for (const row of rows) {
+      if (!row.offerAgent) continue;
+      closeOffer(tx, row, 'silence', now);
+      declined.push({ officeId: row.id, agent: row.offerAgent });
+    }
+    return declined;
+  });
 }
 
 /**
- * Release an office (check-out). The office falls to the caretaker.
+ * Release an office (check-out). The office falls to the caretaker; its
+ * designation is kept, so its designee is the prior designee offered first.
  *
  * @param db - Global store handle.
  * @param input - The scope and the releasing holder.
@@ -663,30 +880,36 @@ export function releaseOffice(
   input: { scope: OfficeScope; agent: string; now?: Date },
 ): OfficeRecord {
   const now = input.now ?? new Date();
-  const row = requireRow(db, input.scope);
-  if (row.holder !== input.agent) {
-    throw new CleoError(ExitCode.VALIDATION_ERROR, `${input.agent} does not hold ${row.id}.`, {
-      fix: `cleo office show ${input.scope.kind}`,
+  return inTx(db, (tx) => {
+    const row = requireRow(tx, input.scope);
+    if (row.holder !== input.agent) {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, `${input.agent} does not hold ${row.id}.`, {
+        fix: `cleo office show ${input.scope.kind}`,
+      });
+    }
+    const changes = tx
+      .update(office)
+      .set({
+        holder: null,
+        claimedAt: null,
+        vacantSince: now.toISOString(),
+        updatedAt: now.toISOString(),
+      })
+      .where(
+        and(eq(office.id, row.id), eq(office.epoch, row.epoch), eq(office.holder, input.agent)),
+      )
+      .run().changes;
+    if (changes !== 1) throw raced(row);
+    appendEvent(tx, {
+      officeId: row.id,
+      kind: 'release',
+      epoch: row.epoch,
+      agent: input.agent,
+      actor: input.agent,
+      at: now,
     });
-  }
-  db.update(office)
-    .set({
-      holder: null,
-      claimedAt: null,
-      vacantSince: now.toISOString(),
-      updatedAt: now.toISOString(),
-    })
-    .where(eq(office.id, row.id))
-    .run();
-  appendEvent(db, {
-    officeId: row.id,
-    kind: 'release',
-    epoch: row.epoch,
-    agent: input.agent,
-    actor: input.agent,
-    at: now,
+    return toOfficeRecord(readRow(tx, row.id), input.scope, now);
   });
-  return toOfficeRecord(readRow(db, row.id), input.scope, now);
 }
 
 /** One action {@link sweepOfficeDesignations} took. */
@@ -702,8 +925,9 @@ export interface OfficeSweepAction {
 }
 
 /**
- * Send due renewal reminders and record lapses, each at most once per
- * designation. A lapse never clears the holder.
+ * Send due renewal reminders and record lapses of the CURRENT designation,
+ * each at most once per designation. A pending designation never moves them.
+ * A lapse never clears the holder.
  *
  * @param db - Global store handle.
  * @param now - Evaluation time.
@@ -714,48 +938,50 @@ export function sweepOfficeDesignations(
   now: Date = new Date(),
 ): OfficeSweepAction[] {
   const nowIso = now.toISOString();
-  const actions: OfficeSweepAction[] = [];
-  for (const row of db.select().from(office).where(isNotNull(office.expiresAt)).all()) {
-    if (isLapsed(row, now)) {
-      if (row.lapsedAt) continue;
-      db.update(office)
-        .set({ lapsedAt: nowIso, updatedAt: nowIso })
+  return inTx(db, (tx) => {
+    const actions: OfficeSweepAction[] = [];
+    for (const row of tx.select().from(office).where(isNotNull(office.expiresAt)).all()) {
+      if (isLapsed(row, now)) {
+        if (row.lapsedAt) continue;
+        tx.update(office)
+          .set({ lapsedAt: nowIso, updatedAt: nowIso })
+          .where(eq(office.id, row.id))
+          .run();
+        appendEvent(tx, {
+          officeId: row.id,
+          kind: 'lapse',
+          epoch: row.epoch,
+          agent: row.holder,
+          actor: 'system',
+          detail: {
+            expiresAt: row.expiresAt,
+            holderRetained: row.holder !== null,
+            ownerPrompted: true,
+          },
+          at: now,
+        });
+        actions.push({ officeId: row.id, kind: 'lapse', holder: row.holder });
+        continue;
+      }
+      const reminder = dueOfficeReminder(row, now);
+      if (!reminder) continue;
+      tx.update(office)
+        .set(reminder === '48h' ? { reminded48hAt: nowIso } : { reminded7dAt: nowIso })
         .where(eq(office.id, row.id))
         .run();
-      appendEvent(db, {
+      appendEvent(tx, {
         officeId: row.id,
-        kind: 'lapse',
+        kind: 'remind',
         epoch: row.epoch,
-        agent: row.holder,
+        agent: row.designee,
         actor: 'system',
-        detail: {
-          expiresAt: row.expiresAt,
-          holderRetained: row.holder !== null,
-          ownerPrompted: true,
-        },
+        detail: { reminder, expiresAt: row.expiresAt },
         at: now,
       });
-      actions.push({ officeId: row.id, kind: 'lapse', holder: row.holder });
-      continue;
+      actions.push({ officeId: row.id, kind: 'remind', reminder });
     }
-    const reminder = dueOfficeReminder(row, now);
-    if (!reminder) continue;
-    db.update(office)
-      .set(reminder === '48h' ? { reminded48hAt: nowIso } : { reminded7dAt: nowIso })
-      .where(eq(office.id, row.id))
-      .run();
-    appendEvent(db, {
-      officeId: row.id,
-      kind: 'remind',
-      epoch: row.epoch,
-      agent: row.designee,
-      actor: 'system',
-      detail: { reminder, expiresAt: row.expiresAt },
-      at: now,
-    });
-    actions.push({ officeId: row.id, kind: 'remind', reminder });
-  }
-  return actions;
+    return actions;
+  });
 }
 
 /**
@@ -770,28 +996,30 @@ export function recordOfficeDuty(
   input: { scope: OfficeScope; sample: OfficeDutySample; now?: Date },
 ): OfficeDutyVerdict {
   const now = input.now ?? new Date();
-  const row = requireRow(db, input.scope);
-  const verdict = evaluateOfficeDuty(input.sample, row.dutyBacklog, row.dutyThresholdMs, now);
-  db.update(office)
-    .set({
-      dutyVerdict: verdict,
-      dutyOldestUnackedAt: input.sample.oldestUnackedAt,
-      dutyBacklog: input.sample.backlog,
-      dutySampledAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    })
-    .where(eq(office.id, row.id))
-    .run();
-  appendEvent(db, {
-    officeId: row.id,
-    kind: 'duty',
-    epoch: row.epoch,
-    agent: row.holder,
-    actor: 'system',
-    detail: { verdict, ...input.sample },
-    at: now,
+  return inTx(db, (tx) => {
+    const row = requireRow(tx, input.scope);
+    const verdict = evaluateOfficeDuty(input.sample, row.dutyBacklog, row.dutyThresholdMs, now);
+    tx.update(office)
+      .set({
+        dutyVerdict: verdict,
+        dutyOldestUnackedAt: input.sample.oldestUnackedAt,
+        dutyBacklog: input.sample.backlog,
+        dutySampledAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      })
+      .where(eq(office.id, row.id))
+      .run();
+    appendEvent(tx, {
+      officeId: row.id,
+      kind: 'duty',
+      epoch: row.epoch,
+      agent: row.holder,
+      actor: 'system',
+      detail: { verdict, ...input.sample },
+      at: now,
+    });
+    return verdict;
   });
-  return verdict;
 }
 
 // ============================================================================
@@ -800,7 +1028,7 @@ export function recordOfficeDuty(
 
 /**
  * One office with its history, newest first. A scope with no row is reported
- * as held by the caretaker (`exists: false`).
+ * as `unassigned` (`exists: false`).
  *
  * @param db - Global store handle.
  * @param scope - The office scope.
@@ -825,30 +1053,111 @@ export function showOffice(
   return { office: toOfficeRecord(readRow(db, id), scope, now), events };
 }
 
+/** Filter for {@link listOffices}. */
+export interface OfficeListFilter {
+  /** Only this scope kind. */
+  kind?: OfficeScopeKind;
+  /** Only this project's offices. */
+  projectId?: string;
+}
+
+function matches(scope: OfficeScope, filter: OfficeListFilter): boolean {
+  return (
+    (!filter.kind || scope.kind === filter.kind) &&
+    (filter.projectId === undefined || scope.projectId === filter.projectId)
+  );
+}
+
 /**
- * Every office, optionally filtered by scope kind and project.
+ * Who owns what: every office row, plus every known scope that has no office
+ * yet, reported as `unassigned` (`exists: false`).
  *
  * @param db - Global store handle.
  * @param filter - Optional `kind` and `projectId`.
  * @param now - Evaluation time.
- * @returns The offices, ordered by id.
+ * @param known - Known scopes ({@link listKnownOfficeScopes}) and the sources it could not read.
+ * @returns The offices ordered by id, and the coverage gaps.
  */
 export function listOffices(
   db: OfficeStoreHandle,
-  filter: { kind?: OfficeScopeKind; projectId?: string } = {},
+  filter: OfficeListFilter = {},
   now: Date = new Date(),
+  known: KnownOfficeScopes = { scopes: [], gaps: [] },
 ): OfficeListResult {
   const where: SQL[] = [];
   if (filter.kind) where.push(eq(office.scopeKind, filter.kind));
   if (filter.projectId !== undefined) where.push(eq(office.projectId, filter.projectId));
-  const offices = db
+  const byId = new Map<string, OfficeRecord>();
+  for (const row of db
     .select()
     .from(office)
     .where(where.length ? and(...where) : undefined)
-    .orderBy(office.id)
-    .all()
-    .map((row) => toOfficeRecord(row, scopeOf(row), now));
-  return { offices, total: offices.length };
+    .all()) {
+    byId.set(row.id, toOfficeRecord(row, scopeOf(row), now));
+  }
+  for (const scope of known.scopes) {
+    const id = officeId(scope);
+    if (!byId.has(id) && matches(scope, filter))
+      byId.set(id, toOfficeRecord(undefined, scope, now));
+  }
+  const offices = [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return {
+    offices,
+    total: offices.length,
+    unassigned: offices.filter((o) => o.state === 'unassigned').length,
+    gaps: known.gaps,
+  };
+}
+
+/** Known scopes and the sources that could not be read. */
+export interface KnownOfficeScopes {
+  /** Scopes that can hold an office. */
+  scopes: OfficeScope[];
+  /** Sources that failed, so an absent scope is unknown rather than none. */
+  gaps: string[];
+}
+
+/** Task statuses whose saga or epic no longer needs an owner. */
+const CLOSED_STATUSES = new Set(['done', 'cancelled', 'archived']);
+
+/**
+ * Every scope that can hold an office right now: the orchestrator, every
+ * project in the Nexus registry, and the open sagas and epics of the current
+ * project. A source that cannot be read is named in `gaps`.
+ *
+ * @param projectRoot - Current project root, or null outside a project.
+ * @param projectId - Current project id, or null.
+ * @returns The known scopes and coverage gaps.
+ */
+export async function listKnownOfficeScopes(
+  projectRoot: string | null,
+  projectId: string | null,
+): Promise<KnownOfficeScopes> {
+  const scopes: OfficeScope[] = [{ kind: 'orchestrator', projectId: '', ref: '' }];
+  const gaps: string[] = [];
+  try {
+    const { nexusList } = await import('../nexus/registry.js');
+    for (const p of await nexusList()) {
+      if (p.projectId) scopes.push({ kind: 'project', projectId: p.projectId, ref: '' });
+    }
+  } catch (err) {
+    gaps.push(`nexus project registry: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (projectRoot && projectId) {
+    scopes.push({ kind: 'project', projectId, ref: '' });
+    try {
+      const { listTasks } = await import('../tasks/list.js');
+      for (const type of ['saga', 'epic'] as const) {
+        const { tasks } = await listTasks({ type, limit: 0, excludeArchived: true }, projectRoot);
+        for (const t of tasks) {
+          if (!CLOSED_STATUSES.has(t.status)) scopes.push({ kind: type, projectId, ref: t.id });
+        }
+      }
+    } catch (err) {
+      gaps.push(`project sagas and epics: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { scopes, gaps };
 }
 
 /**

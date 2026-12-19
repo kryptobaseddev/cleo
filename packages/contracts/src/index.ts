@@ -1419,6 +1419,7 @@ export type {
   OfficeEventKind,
   OfficeListResult,
   OfficeOffer,
+  OfficePendingDesignation,
   OfficeRecord,
   OfficeReminder,
   OfficeScope,

@@ -6,7 +6,11 @@
  *
  * Scopes: `orchestrator`, `project`, `project:<id>`, `saga:<T#>`,
  * `epic:<T#>`, `task:<T#>`, `reviewer-seat:<seat>`, `deputy:<seat>`.
- * Read-only. An office no agent holds is shown as held by the caretaker.
+ * Read-only. `list` reports every office row plus every known scope without
+ * one (the orchestrator, every Nexus-registered project, and the current
+ * project's open sagas and epics) as `unassigned`; `gaps` names any scope
+ * source it could not read. An office with no holder and no open offer is held
+ * by the caretaker.
  *
  * @task T15167
  * @epic T15150
@@ -27,12 +31,20 @@ const listCommand = defineCommand({
   },
   async run({ args }) {
     const office = await import('@cleocode/core/agents/office.js');
+    const { resolveProjectRoot } = await import('@cleocode/core/store/file-utils');
     const kind = args.kind ? office.parseOfficeScopeKind(String(args.kind)) : undefined;
+    const root = resolveProjectRoot();
+    const known = await office.listKnownOfficeScopes(
+      root,
+      await office.currentOfficeProjectId(root),
+    );
     const db = await office.openOfficeStore();
-    const result = office.listOffices(db, {
-      kind,
-      projectId: args.project as string | undefined,
-    });
+    const result = office.listOffices(
+      db,
+      { kind, projectId: args.project as string | undefined },
+      new Date(),
+      known,
+    );
     cliOutput(result, { command: 'office list', operation: 'office.list' });
   },
 });

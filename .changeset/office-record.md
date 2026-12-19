@@ -19,5 +19,15 @@ task, reviewer seat, deputy and the orchestrator. It lives in the global
 - Duty: judged from the oldest unacknowledged office item against a
   threshold (default 1 h), never from heartbeat. Idle with a growing backlog
   fails.
-- An office no agent holds is shown as held by Cleo as caretaker.
-- `cleo office list` and `cleo office show <scope>` report who owns what.
+- Designating a new agent is a pending designation beside the holder's own:
+  the holder keeps its expiry, lapse state and reminders until the designee
+  claims, and the replaced designee is recorded as the prior designee.
+- Every write runs in one immediate transaction with compare-and-swap on the
+  epoch and the offer, so of two concurrent claimants at most one holds.
+- Succession (`offerSuccession`, `offerOffice`) offers the prior designee
+  first and refuses anyone else until it declines or stays silent.
+- An office with no holder and no open offer is held by Cleo as caretaker.
+- `cleo office list` reports every office plus every known scope without one
+  (orchestrator, Nexus-registered projects, the current project's open sagas
+  and epics) as `unassigned`, and names unreadable sources in `gaps`;
+  `cleo office show <scope>` shows one office and its history.
