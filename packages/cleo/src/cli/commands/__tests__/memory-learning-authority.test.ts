@@ -6,6 +6,7 @@ import { basename, isAbsolute, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
 import * as embedding from '@cleocode/core/memory/brain-embedding';
+import * as similarity from '@cleocode/core/memory/brain-similarity';
 import * as backfill from '@cleocode/core/memory/embedding-backfill';
 import * as admission from '@cleocode/core/memory/extraction-gate';
 import * as graph from '@cleocode/core/memory/graph-auto-populate';
@@ -38,7 +39,7 @@ function rawLearning(id: string) {
   return db.prepare('SELECT * FROM main.brain_learnings WHERE id = ?').get(id);
 }
 
-async function reopen(id: string) {
+async function reopenStore() {
   await awaitBackgroundOps();
   const previous = db;
   await closeAllDatabases();
@@ -57,6 +58,10 @@ async function reopen(id: string) {
     expect.objectContaining({ name: 'main', file: join(directory, 'home', 'cleo.db') }),
   );
   expect(global.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+}
+
+async function reopen(id: string) {
+  await reopenStore();
   const row = await (await getBrainAccessor(project)).getLearning(id);
   if (!row) throw new Error('Committed learning missing after physical reopen');
   expect(rawLearning(id)).toMatchObject({ uid: expect.any(String), birth_fp: expect.any(String) });
@@ -238,6 +243,51 @@ describe('capture source authority', () => {
 });
 
 describe('native learning CLI', () => {
+  it('does not persist a default manual confidence 0.2 learning despite a similar candidate', async () => {
+    await scoped(async () => {
+      vi.mocked(embedding.isEmbeddingAvailable).mockReturnValue(true);
+      const comparison = vi.spyOn(similarity, 'searchSimilar').mockResolvedValue([
+        {
+          id: 'L-related',
+          distance: 0.1,
+          type: 'learning',
+          title: 'Related',
+          text: 'Related claim',
+        },
+      ]);
+      const writes: string[] = [];
+      const stdout = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          writes.push(String(chunk));
+          return true;
+        });
+      const insight = 'Low confidence cannot be bypassed by a manual capture comparison';
+      try {
+        await runCommand(memoryCommand, {
+          rawArgs: ['store', '--type', 'learning', '--content', insight, '--confidence', '0.2'],
+        });
+      } finally {
+        stdout.mockRestore();
+      }
+      const envelope = JSON.parse(writes.join('')) as LafsEnvelope<BrainLearningRow>;
+      expect(envelope.success).toBe(true);
+      if (!envelope.success) throw new Error(envelope.error.message);
+      await reopenStore();
+      expect(db.prepare('SELECT * FROM main.brain_learnings').all()).toEqual([]);
+      expect(envelope.data).toMatchObject({
+        id: '',
+        insight,
+        source: 'manual',
+        confidence: 0.2,
+        sourceConfidence: 'agent',
+        memoryTier: 'short',
+        verified: false,
+      });
+      expect(comparison).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([
     [undefined, 'manual', 'agent', 'semantic'],
     ['manual', 'manual', 'agent', 'semantic'],

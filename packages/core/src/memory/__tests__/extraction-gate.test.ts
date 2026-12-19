@@ -31,6 +31,29 @@ const candidate: MemoryCandidate = {
   tier: 'short',
   sourceConfidence: 'agent',
 };
+const comparisons = [
+  {
+    label: 'potential duplicate',
+    distance: 0.1,
+    previous: 'Related claim',
+    current: text,
+    reason: 'potential-duplicate',
+  },
+  {
+    label: 'potential contradiction',
+    distance: 0.2,
+    previous: 'Always require complete evidence before deployment',
+    current: 'Never require complete evidence before deployment',
+    reason: 'potential-contradiction',
+  },
+  {
+    label: 'similar but distinct',
+    distance: 0.2,
+    previous: 'Always require complete evidence before deployment',
+    current: 'Always require complete evidence before deployment with cursor coverage',
+    reason: 'similar-but-distinct',
+  },
+] as const;
 
 function scoped<T>(run: () => Promise<T>) {
   return worktreeScope.run(captureProjectScope(project, undefined), run);
@@ -84,6 +107,102 @@ afterEach(async () => {
 });
 
 describe('memory admission labels', () => {
+  it.each(comparisons)('keeps manual confidence 0.2 pending despite $label', async (comparison) => {
+    vi.mocked(similarity.searchSimilar).mockResolvedValue([
+      {
+        id: 'L-related',
+        distance: comparison.distance,
+        type: 'learning',
+        title: 'Related',
+        text: comparison.previous,
+      },
+    ]);
+    const result = await scoped(() =>
+      verifyCandidate(project, {
+        ...candidate,
+        text: comparison.current,
+        confidence: 0.2,
+      }),
+    );
+    expect(result, `${comparison.label}: ${result.reason}`).toMatchObject({
+      action: 'pending',
+      id: null,
+      reason: expect.stringContaining('below minimum'),
+    });
+    expect(similarity.searchSimilar).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'owner',
+    'task-outcome',
+  ] as const)('keeps low confidence pending with trusted:false and %s comparison context', async (sourceConfidence) => {
+    const result = await scoped(() =>
+      verifyCandidate(project, {
+        ...candidate,
+        confidence: 0.2,
+        trusted: false,
+        sourceConfidence,
+      }),
+    );
+    expect(result).toMatchObject({ action: 'pending', id: null });
+    expect(similarity.searchSimilar).not.toHaveBeenCalled();
+  });
+
+  it.each(comparisons)('keeps confidence 0.4 eligible for $label review', async (comparison) => {
+    vi.mocked(similarity.searchSimilar).mockResolvedValue([
+      {
+        id: 'L-related',
+        distance: comparison.distance,
+        type: 'learning',
+        title: 'Related',
+        text: comparison.previous,
+      },
+    ]);
+    const result = await scoped(() =>
+      verifyCandidate(project, {
+        ...candidate,
+        text: comparison.current,
+        confidence: 0.4,
+      }),
+    );
+    expect(result).toMatchObject({
+      action: 'stored',
+      id: null,
+      reason: expect.stringContaining(comparison.reason),
+    });
+    expect(similarity.searchSimilar).toHaveBeenCalledWith(comparison.current, project, 5);
+  });
+
+  it('keeps noise and exact-hash citation ordering ahead of low confidence', async () => {
+    await scoped(async () => {
+      expect(
+        await verifyCandidate(project, {
+          ...candidate,
+          title: 'Task start: low-confidence noise',
+          confidence: 0.2,
+        }),
+      ).toEqual({ action: 'rejected', id: null, reason: 'noise-prefix' });
+      const accessor = await getBrainAccessor(project);
+      await accessor.addLearning({
+        id: 'L-confidence-order',
+        insight: text,
+        source: 'historical',
+        confidence: 0.8,
+        citationCount: 5,
+        contentHash: createHash('sha256').update(text.toLowerCase()).digest('hex').slice(0, 16),
+      });
+      expect(await verifyCandidate(project, { ...candidate, confidence: 0.2 })).toMatchObject({
+        action: 'merged',
+        id: 'L-confidence-order',
+      });
+      expect(await accessor.getLearning('L-confidence-order')).toMatchObject({
+        confidence: 0.8,
+        citationCount: 6,
+      });
+      expect(similarity.searchSimilar).not.toHaveBeenCalled();
+    });
+  });
+
   it('does not skip comparison for the manual capture label', async () => {
     const result = await scoped(() => verifyCandidate(project, candidate));
     expect(result).toMatchObject({ action: 'stored', candidateIds: ['L-related'] });

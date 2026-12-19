@@ -3,8 +3,8 @@
  *
  * Wraps all memory writes with three ordered checks:
  *   A. Content-hash deduplication (always runs — fast, no embedding needed)
+ *   C. Confidence threshold enforcement (before similarity outcomes)
  *   B. Similarity candidate discovery (runs when embedding is available; skipped for trusted sources)
- *   C. Confidence threshold enforcement (always runs)
  *
  * Explicit comparison trust bypasses Check B but still runs A and C.
  * Capture source labels alone never grant trust or stored owner verification.
@@ -334,8 +334,8 @@ export async function checkHashDedup(
  * Checks (in order):
  *   A0. Title-prefix blocklist (T993) — rejects known-noise titles before any DB work
  *   A. Content-hash deduplication (required; unavailable reads reject verification)
+ *   C. Confidence threshold >= 0.40 (before similarity outcomes)
  *   B. Similarity and contradiction candidates (skipped for trusted sources)
- *   C. Confidence threshold >= 0.40 (always)
  *
  * The gate NEVER stores the entry itself — it only decides whether the caller
  * should store, merge into an existing entry, queue as pending, or reject.
@@ -400,6 +400,17 @@ export async function verifyCandidate(
       }
 
       // -----------------------------------------------------------------------
+      // Check C: Confidence threshold, before any similarity result can admit a new entry.
+      // -----------------------------------------------------------------------
+      if (candidate.confidence < MINIMUM_CONFIDENCE) {
+        return {
+          action: 'pending',
+          id: null,
+          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
+        };
+      }
+
+      // -----------------------------------------------------------------------
       // Check B: Cosine similarity + contradiction (skip for trusted sources)
       // -----------------------------------------------------------------------
       const trusted = isTrustedSource(candidate);
@@ -448,17 +459,6 @@ export async function verifyCandidate(
           scope.execution?.assertActive();
           // Embedding/similarity check failed — degrade to hash-only (already passed above)
         }
-      }
-
-      // -----------------------------------------------------------------------
-      // Check C: Confidence threshold
-      // -----------------------------------------------------------------------
-      if (candidate.confidence < MINIMUM_CONFIDENCE) {
-        return {
-          action: 'pending',
-          id: null,
-          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
-        };
       }
 
       // All checks passed — caller may store only within the original lifetime.
