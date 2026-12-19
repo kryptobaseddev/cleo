@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +18,7 @@ import {
   getCleoTemplatesTildePath,
   legacyProjectId,
   readDeclaredProjectIdentity,
+  releaseCanonicalCleoDirLookup,
   resolveCanonicalCleoDir,
   resolveLegacyCleoDir,
   resolveProjectByCwd,
@@ -524,6 +526,7 @@ describe('cleo-paths', () => {
     });
 
     afterEach(() => {
+      releaseCanonicalCleoDirLookup();
       if (originalCleoHomeForNexus === undefined) {
         delete process.env['CLEO_HOME'];
       } else {
@@ -573,6 +576,107 @@ describe('cleo-paths', () => {
 
     it('resolves .cleo dir via old UUID alias (AC4)', () => {
       expect(resolveCanonicalCleoDir('old-uuid-format')).toBe('/home/user/another-project/.cleo');
+    });
+  });
+
+  // ── resolveCanonicalCleoDir keeps its handle (T15093) ───────────────
+  describe('resolveCanonicalCleoDir() kept handle (T15093)', () => {
+    let home: string;
+    let dbPath: string;
+
+    /** Create the registry in a fresh global cleo.db at `dbPath`. */
+    function seed(rows: ReadonlyArray<readonly [string, string]>): void {
+      const db = new DatabaseSync(dbPath);
+      db.exec(
+        'CREATE TABLE nexus_project_registry (project_id TEXT PRIMARY KEY, project_path TEXT NOT NULL)',
+      );
+      const insert = db.prepare(
+        'INSERT INTO nexus_project_registry (project_id, project_path) VALUES (?, ?)',
+      );
+      for (const [id, path] of rows) insert.run(id, path);
+      db.close();
+    }
+
+    /** Run one SQL write against the registry from ANOTHER process. */
+    function writeFromAnotherProcess(sql: string, ...params: string[]): void {
+      execFileSync(
+        process.execPath,
+        [
+          '--disable-warning=ExperimentalWarning',
+          '-e',
+          "const { DatabaseSync } = require('node:sqlite');" +
+            'const [path, sql, ...params] = process.argv.slice(1);' +
+            'const db = new DatabaseSync(path); db.prepare(sql).run(...params); db.close();',
+          dbPath,
+          sql,
+          ...params,
+        ],
+        { stdio: 'pipe' },
+      );
+    }
+
+    beforeEach(() => {
+      releaseCanonicalCleoDirLookup();
+      home = mkdtempSync(join(tmpdir(), 'cleo-registry-'));
+      dbPath = join(home, 'cleo.db');
+      seed([['p1', '/projects/one']]);
+      process.env['CLEO_HOME'] = home;
+      _resetCleoPlatformPathsCache();
+    });
+
+    afterEach(() => {
+      releaseCanonicalCleoDirLookup();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    it('opens the global store once across repeated lookups (AC2)', () => {
+      const sqlite = createRequire(import.meta.url)('node:sqlite') as {
+        DatabaseSync: typeof DatabaseSync;
+      };
+      const Real = sqlite.DatabaseSync;
+      let opened = 0;
+      sqlite.DatabaseSync = class extends Real {
+        constructor(...args: ConstructorParameters<typeof DatabaseSync>) {
+          super(...args);
+          opened++;
+        }
+      };
+      try {
+        for (let i = 0; i < 20; i++) {
+          expect(resolveCanonicalCleoDir('p1')).toBe('/projects/one/.cleo');
+          expect(resolveCanonicalCleoDir('unknown')).toBeNull();
+        }
+      } finally {
+        sqlite.DatabaseSync = Real;
+      }
+      expect(opened).toBe(1);
+    });
+
+    it('sees a registry change written by another process on the next lookup (AC4)', () => {
+      expect(resolveCanonicalCleoDir('p1')).toBe('/projects/one/.cleo');
+      expect(resolveCanonicalCleoDir('p2')).toBeNull();
+
+      writeFromAnotherProcess(
+        'UPDATE nexus_project_registry SET project_path = ? WHERE project_id = ?',
+        '/projects/moved',
+        'p1',
+      );
+      writeFromAnotherProcess(
+        'INSERT INTO nexus_project_registry (project_id, project_path) VALUES (?, ?)',
+        'p2',
+        '/projects/two',
+      );
+
+      expect(resolveCanonicalCleoDir('p1')).toBe('/projects/moved/.cleo');
+      expect(resolveCanonicalCleoDir('p2')).toBe('/projects/two/.cleo');
+    });
+
+    it('reopens when the store file is replaced or removed', () => {
+      expect(resolveCanonicalCleoDir('p1')).toBe('/projects/one/.cleo');
+      rmSync(dbPath);
+      expect(resolveCanonicalCleoDir('p1')).toBeNull();
+      seed([['p1', '/projects/restored']]);
+      expect(resolveCanonicalCleoDir('p1')).toBe('/projects/restored/.cleo');
     });
   });
 });

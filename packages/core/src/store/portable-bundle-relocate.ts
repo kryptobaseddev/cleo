@@ -20,9 +20,10 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import type { DatabaseSync as _DatabaseSyncType, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { PortablePathFinding, PortableRelocationReport } from '@cleocode/contracts';
 import { isAbsolutePath } from '@cleocode/paths';
+import { frozenDocsTables } from './twin-collapse.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 
 const _require = createRequire(import.meta.url);
@@ -251,8 +252,55 @@ function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** Rows one {@link forEachRowidPage} page holds. */
+const ROWID_PAGE_ROWS = 128;
+
+/** Key a {@link forEachRowidPage} row carries its rowid under. */
+export const ROWID_PAGE_KEY = '__cleo_rowid';
+
+/**
+ * Read a rowid table in bounded keyset pages, in rowid order (T15132). Only
+ * the given result columns are read, and each page is read in full before `onPage`
+ * runs, so the callback may update the rows it was handed (by rowid) with no
+ * cursor open on the table. Rowids are bigints, so negative and 64-bit rowids
+ * page exactly.
+ *
+ * @param db - Open database.
+ * @param table - A rowid table (never `WITHOUT ROWID`).
+ * @param columns - Result columns: quoted column names or aliased SQL expressions.
+ * @param filter - SQL condition a row must meet, or `null` for every row.
+ * @param params - Values for the placeholders of `filter`.
+ * @param onPage - Called with each non-empty page; the rowid is under {@link ROWID_PAGE_KEY}.
+ * @task T15132
+ */
+export function forEachRowidPage(
+  db: DatabaseSync,
+  table: string,
+  columns: readonly string[],
+  filter: string | null,
+  params: readonly SQLInputValue[],
+  onPage: (rows: ReadonlyArray<Record<string, SQLOutputValue>>) => void,
+): void {
+  const select = `SELECT ${[`rowid AS ${quoteIdent(ROWID_PAGE_KEY)}`, ...columns].join(', ')} FROM ${quoteIdent(table)}`;
+  const order = ` ORDER BY rowid LIMIT ${ROWID_PAGE_ROWS}`;
+  const first = db.prepare(`${select}${filter === null ? '' : ` WHERE (${filter})`}${order}`);
+  const next = db.prepare(
+    `${select} WHERE rowid > ?${filter === null ? '' : ` AND (${filter})`}${order}`,
+  );
+  first.setReadBigInts(true);
+  next.setReadBigInts(true);
+  let page = first.all(...params);
+  while (page.length > 0) {
+    const last = page[page.length - 1]?.[ROWID_PAGE_KEY] ?? null;
+    onPage(page);
+    if (page.length < ROWID_PAGE_ROWS) return;
+    page = next.all(last, ...params);
+  }
+}
+
 /**
  * Relocate one SQLite database from `from` to `to`.
+ * Canonically frozen legacy docs are reported without modifying their rows or guards.
  *
  * @param dbPath - Staged database (modified in place).
  * @param dbLabel - Label used in finding locations (e.g. `cleo.db`).
@@ -280,6 +328,8 @@ export function relocateDatabase(
   const db = new DatabaseSync(dbPath);
   installSchemaWriteGuard(db); // T12687
   try {
+    // T15145: validate frozen history before any writes, then only report its paths.
+    const frozenHistory = new Set(frozenDocsTables(db));
     const tables = db
       .prepare(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -297,17 +347,18 @@ export function relocateDatabase(
       ).map((c) => c.name);
       for (const column of columns) {
         const location = `${dbLabel}:${table.name}.${column}`;
-        const kind = relocatableColumn(table.name, column, withoutRowid);
+        const kind = frozenHistory.has(table.name)
+          ? null
+          : relocatableColumn(table.name, column, withoutRowid);
         const pathColumn = kind === 'path';
         const jsonColumn = kind === 'json';
         const col = quoteIdent(column);
-        const rows = db
-          .prepare(
-            `SELECT ${withoutRowid ? 'NULL' : 'rowid'} AS rid, ${col} AS v FROM ${quoteIdent(table.name)} WHERE typeof(${col}) = 'text' AND (instr(${col}, ?) > 0${pathColumn ? ` OR ${col} LIKE '/%'` : ''}${jsonColumn ? ` OR instr(${col}, '"/') > 0` : ''})`,
-          )
-          .all(from) as Array<{ rid: number | bigint | null; v: string }>;
-        for (const row of rows) {
-          const mentionsRoot = row.v.includes(from);
+        const filter = `typeof(${col}) = 'text' AND (instr(${col}, ?) > 0${pathColumn ? ` OR ${col} LIKE '/%'` : ''}${jsonColumn ? ` OR instr(${col}, '"/') > 0` : ''})`;
+        // A column never rewritten is only reported: its rows all mention the old
+        // root (the filter), so only the report's example is read (T15132).
+        const value = kind === null ? `substr(${col}, 1, ${EXAMPLE_LIMIT})` : col;
+        const visit = (row: { rid: SQLOutputValue; v: string }): void => {
+          const mentionsRoot = kind === null || row.v.includes(from);
           if (pathColumn && isAbsolutePath(row.v)) {
             if (isUnderRoot(row.v, from)) {
               const next = relocatePath(row.v, from, to);
@@ -320,7 +371,7 @@ export function relocateDatabase(
             } else {
               leftOutside.add(location, row.v);
             }
-            continue;
+            return;
           }
           if (jsonColumn && /^[[{]/.test(row.v)) {
             let parsed: unknown;
@@ -345,11 +396,25 @@ export function relocateDatabase(
                 );
                 rewritten.add(location, row.v);
                 if (next.includes(from)) leftUnder.add(location, next);
-                continue;
+                return;
               }
             }
           }
           if (mentionsRoot) leftUnder.add(location, row.v);
+        };
+        // Bounded reads (T15132): a WITHOUT ROWID table is never rewritten, so it
+        // streams; a rowid table is read in complete keyset pages before any update.
+        if (withoutRowid) {
+          const select = db.prepare(
+            `SELECT ${value} AS v FROM ${quoteIdent(table.name)} WHERE ${filter}`,
+          );
+          for (const row of select.iterate(from)) visit({ rid: null, v: String(row['v']) });
+        } else {
+          forEachRowidPage(db, table.name, [`${value} AS v`], filter, [from], (page) => {
+            for (const row of page) {
+              visit({ rid: row[ROWID_PAGE_KEY] ?? null, v: String(row['v']) });
+            }
+          });
         }
       }
     }
