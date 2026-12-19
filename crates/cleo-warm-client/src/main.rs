@@ -29,7 +29,7 @@ use std::process::ExitCode;
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
 const PROTOCOL_VERSION: u32 = 2;
 /// Must equal WARM_COMMANDS in protocol.ts.
-const WARM_COMMANDS: [&str; 2] = ["show", "current"];
+const WARM_COMMANDS: [&str; 4] = ["show", "find", "next", "current"];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
 

@@ -33,10 +33,10 @@ export const WARM_FRAME_REFUSE = 4;
 /**
  * Verbs the prototype serves warm. Read-only commands only: a request the
  * client abandons (timeout) may still run once in the daemon, which must be
- * harmless. `find` and `next` stay on the direct path until their own work
- * fits the warm budget (T15095).
+ * harmless. `find` and `next` read task rows the daemon keeps between
+ * requests until the store changes (T15095).
  */
-export const WARM_COMMANDS: readonly string[] = ['show', 'current'];
+export const WARM_COMMANDS: readonly string[] = ['show', 'find', 'next', 'current'];
 
 /**
  * Set on `globalThis` (to `true`) by `bin/warm-daemon.js` before it loads the

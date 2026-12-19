@@ -3,7 +3,7 @@
  *
  * Started by `bin/warm-daemon.js`, which sets a global flag so `../index.js`
  * runs no command at load and then calls its `startWarmDaemon()`. Serves
- * `show` and `current` requests from thin clients over
+ * `show`, `find`, `next` and `current` requests from thin clients over
  * `<cleoHome>/run/warm.sock`, authenticated by the 0600 token beside it:
  *
  *   node --max-old-space-size=1536 --disable-warning=ExperimentalWarning \
@@ -21,6 +21,7 @@
 import { existsSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { disableTaskRowCache, enableTaskRowCache } from '@cleocode/core/store/task-row-cache.js';
 import {
   readWarmState,
   releaseStartLock,
@@ -103,6 +104,8 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
       // Status only; serving never depends on it.
     }
   };
+  // T15095: keep parsed task rows between requests, dropped on any store write.
+  enableTaskRowCache();
   const handle = await startWarmServer({
     socketPath,
     tokenPath: paths.token,
@@ -122,6 +125,7 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
         // the teardown waits for.
         setTimeout(() => process.exit(0), 5000).unref();
         try {
+          disableTaskRowCache();
           const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
           await shutdownCliRuntime();
         } finally {
