@@ -1,0 +1,289 @@
+/** Capture labels are provenance, not owner authority (T15149). */
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, relative } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { LafsEnvelope } from '@cleocode/contracts/lafs';
+import * as embedding from '@cleocode/core/memory/brain-embedding';
+import * as backfill from '@cleocode/core/memory/embedding-backfill';
+import * as admission from '@cleocode/core/memory/extraction-gate';
+import * as graph from '@cleocode/core/memory/graph-auto-populate';
+import { storeLearning } from '@cleocode/core/memory/learnings';
+import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
+import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
+import {
+  _resetDualScopeDbCache,
+  getDualScopeNativeDb,
+  openDualScopeDb,
+} from '@cleocode/core/store/dual-scope-db';
+import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
+import { getBrainDb, getBrainNativeDb } from '@cleocode/core/store/memory-sqlite';
+import type { BrainLearningRow } from '@cleocode/core/store/schema/memory-schema';
+import { closeAllDatabases } from '@cleocode/core/store/sqlite';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { memoryCommand } from '../memory.js';
+
+let directory: string;
+let project: string;
+let db: DatabaseSync;
+
+function scoped<T>(run: () => Promise<T>) {
+  return worktreeScope.run(captureProjectScope(project, undefined), run);
+}
+
+function rawLearning(id: string) {
+  return db.prepare('SELECT * FROM main.brain_learnings WHERE id = ?').get(id);
+}
+
+async function reopen(id: string) {
+  await awaitBackgroundOps();
+  const previous = db;
+  await closeAllDatabases();
+  _resetDualScopeDbCache();
+  expect(previous.isOpen).toBe(false);
+  await getBrainDb(project);
+  const native = getBrainNativeDb(project);
+  if (!native) throw new Error('Synthetic learning store did not reopen');
+  expect(native === previous).toBe(false);
+  db = native;
+  expect(db.prepare('PRAGMA database_list').all()).toContainEqual(
+    expect.objectContaining({ name: 'main', file: join(project, '.cleo', 'cleo.db') }),
+  );
+  const global = getDualScopeNativeDb(await openDualScopeDb('global'));
+  expect(global.prepare('PRAGMA database_list').all()).toContainEqual(
+    expect.objectContaining({ name: 'main', file: join(directory, 'home', 'cleo.db') }),
+  );
+  expect(global.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+  const row = await (await getBrainAccessor(project)).getLearning(id);
+  if (!row) throw new Error('Committed learning missing after physical reopen');
+  expect(rawLearning(id)).toMatchObject({ uid: expect.any(String), birth_fp: expect.any(String) });
+  return row;
+}
+
+async function seedHistorical() {
+  const insight = 'Keep explicit historical owner authority while recording duplicate citations';
+  await (await getBrainAccessor(project)).addLearning({
+    id: 'L-historical',
+    insight,
+    source: 'historical-owner-directive',
+    confidence: 0.61,
+    actionable: true,
+    application: 'Historical source remains attributable',
+    applicableTypesJson: '["implementation"]',
+    sourceConfidence: 'owner',
+    memoryTier: 'medium',
+    memoryType: 'semantic',
+    verified: true,
+    citationCount: 7,
+    createdAt: '2024-01-02 03:04:05',
+    updatedAt: '2024-01-03 03:04:05',
+    tierPromotedAt: '2024-01-03 03:04:05',
+    tierPromotionReason: 'Historical explicit verification',
+    contentHash: createHash('sha256').update(insight.toLowerCase()).digest('hex').slice(0, 16),
+  });
+  return { insight, before: rawLearning('L-historical') };
+}
+
+beforeEach(async () => {
+  const sandbox = process.env.CLEO_TEST_ALLOWED_DB_ROOTS;
+  if (!sandbox) throw new Error('Learning fixtures require the standard Vitest sandbox');
+  expect(basename(sandbox)).toMatch(/^cleo-vitest-fork-/);
+  expect(existsSync(join(sandbox, '.cleo-test-sandbox'))).toBe(true);
+  expect(process.env.CLEO_TEST_ALLOW_PROJECT_DB).toBeUndefined();
+  expect(process.env.CLEO_SESSION_ID).toBeUndefined();
+  directory = mkdtempSync(join(tmpdir(), 'cleo-learning-authority-'));
+  const nested = relative(sandbox, directory);
+  expect(isAbsolute(nested)).toBe(false);
+  expect(nested).not.toMatch(/^\.\.(?:[/\\]|$)/);
+  project = join(directory, 'project');
+  mkdirSync(join(project, '.cleo'), { recursive: true });
+  mkdirSync(join(directory, 'home'));
+  writeFileSync(join(project, '.cleo', 'project-id'), 'a1722720-1e62-43dc-87a3-b103490afdaf\n');
+  vi.stubEnv('CLEO_HOME', join(directory, 'home'));
+  vi.stubEnv('CLEO_ROOT', project);
+  vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+  // Only optional provider/graph work is replaced; CLI, admission and SQLite stay real.
+  vi.spyOn(embedding, 'isEmbeddingAvailable').mockReturnValue(false);
+  vi.spyOn(backfill, 'scheduleEmbedding').mockImplementation(() => {});
+  vi.spyOn(graph, 'upsertGraphNode').mockResolvedValue();
+  resetCliDispatcher();
+  await getBrainDb(project);
+  const native = getBrainNativeDb(project);
+  if (!native) throw new Error('Synthetic learning store did not open');
+  db = native;
+  const global = getDualScopeNativeDb(await openDualScopeDb('global'));
+  for (const [handle, path] of [
+    [db, join(project, '.cleo', 'cleo.db')],
+    [global, join(directory, 'home', 'cleo.db')],
+  ] as const) {
+    expect(handle.prepare('PRAGMA database_list').all()).toContainEqual(
+      expect.objectContaining({ name: 'main', file: path }),
+    );
+  }
+});
+
+afterEach(async () => {
+  await awaitBackgroundOps();
+  await closeAllDatabases();
+  _resetDualScopeDbCache();
+  resetCliDispatcher();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  if (directory) rmSync(directory, { recursive: true, force: true });
+});
+
+describe('capture source authority', () => {
+  it.each([
+    ['manual', false],
+    ['owner', false],
+    ['manual:owner-notes', false],
+    ['manual', true],
+    ['owner', true],
+  ] as const)('persists %s with _skipGate=%s as unverified agent capture', async (source, _skipGate) => {
+    await scoped(async () => {
+      const gate = vi.spyOn(admission, 'verifyCandidate');
+      const insight = 'Preserve sourced lessons independently of the capture label';
+      const saved = await storeLearning(project, {
+        insight,
+        source,
+        confidence: 0.73,
+        actionable: true,
+        application: 'Keep provenance separate from authority',
+        applicableTypes: ['implementation'],
+        _skipGate,
+      });
+      expect(await reopen(saved.id)).toMatchObject({
+        insight,
+        source,
+        confidence: 0.73,
+        actionable: true,
+        application: 'Keep provenance separate from authority',
+        applicableTypesJson: '["implementation"]',
+        sourceConfidence: 'agent',
+        memoryTier: 'short',
+        memoryType: 'semantic',
+        verified: false,
+      });
+      if (_skipGate) expect(gate).not.toHaveBeenCalled();
+      else {
+        expect(gate).toHaveBeenCalledWith(
+          project,
+          expect.objectContaining({ sourceConfidence: 'agent', tier: 'short', trusted: false }),
+        );
+      }
+    });
+  });
+
+  it('keeps transcript-derived learning speculative across physical reopen', async () => {
+    await scoped(async () => {
+      const saved = await storeLearning(project, {
+        insight: 'A transcript capture retains its speculative provenance',
+        source: 'transcript:ses_fixture',
+        confidence: 0.67,
+      });
+      expect(await reopen(saved.id)).toMatchObject({
+        source: 'transcript:ses_fixture',
+        confidence: 0.67,
+        sourceConfidence: 'speculative',
+        memoryType: 'episodic',
+        memoryTier: 'short',
+        verified: false,
+      });
+    });
+  });
+
+  it('retains historical fields and increments the real exact-hash citation', async () => {
+    await scoped(async () => {
+      const { insight, before } = await seedHistorical();
+      const duplicate = await storeLearning(project, {
+        insight: `  ${insight.toUpperCase()}  `,
+        source: 'manual',
+        confidence: 0.94,
+      });
+      expect(duplicate.id).toBe('L-historical');
+      await reopen(duplicate.id);
+      expect(rawLearning(duplicate.id)).toEqual({ ...before, citation_count: 8 });
+      expect(db.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([
+        { id: 'L-historical' },
+      ]);
+    });
+  });
+
+  it('retains historical authority while _skipGate updates only max confidence and timestamp', async () => {
+    await scoped(async () => {
+      const { insight, before } = await seedHistorical();
+      for (const confidence of [0.92, 0.5]) {
+        const duplicate = await storeLearning(project, {
+          insight: insight.toUpperCase(),
+          source: 'owner',
+          confidence,
+          actionable: false,
+          _skipGate: true,
+        });
+        expect(duplicate.id).toBe('L-historical');
+        expect(duplicate.confidence).toBe(0.92);
+      }
+      const row = await reopen('L-historical');
+      expect(row.updatedAt).not.toBe(before?.updated_at);
+      expect(rawLearning(row.id)).toEqual({
+        ...before,
+        confidence: 0.92,
+        updated_at: row.updatedAt,
+      });
+    });
+  });
+});
+
+describe('native learning CLI', () => {
+  it.each([
+    [undefined, 'manual', 'agent', 'semantic'],
+    ['manual', 'manual', 'agent', 'semantic'],
+    ['owner', 'owner', 'agent', 'semantic'],
+    ['transcript:ses_cli', 'transcript:ses_cli', 'speculative', 'episodic'],
+  ] as const)('stores source %s through the real parser and dispatch pipeline', async (source, expectedSource, sourceConfidence, memoryType) => {
+    await scoped(async () => {
+      const writes: string[] = [];
+      const stdout = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          writes.push(String(chunk));
+          return true;
+        });
+      const insight = 'The CLI capture mode cannot establish owner verification';
+      try {
+        await runCommand(memoryCommand, {
+          rawArgs: [
+            'store',
+            '--type',
+            'learning',
+            '--content',
+            insight,
+            '--confidence',
+            '0.76',
+            ...(source === undefined ? [] : ['--source', source]),
+          ],
+        });
+      } finally {
+        stdout.mockRestore();
+      }
+      const envelope = JSON.parse(writes.join('')) as LafsEnvelope<BrainLearningRow>;
+      expect(envelope.success).toBe(true);
+      if (!envelope.success) throw new Error(envelope.error.message);
+      const rows = db.prepare('SELECT id FROM main.brain_learnings').all();
+      expect(rows).toHaveLength(1);
+      expect(envelope.data.id).toBe(rows[0]?.id);
+      expect(await reopen(envelope.data.id)).toMatchObject({
+        insight,
+        source: expectedSource,
+        confidence: 0.76,
+        sourceConfidence,
+        memoryType,
+        memoryTier: 'short',
+        verified: false,
+      });
+    });
+  });
+});

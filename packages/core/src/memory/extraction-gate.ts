@@ -6,7 +6,8 @@
  *   B. Similarity candidate discovery (runs when embedding is available; skipped for trusted sources)
  *   C. Confidence threshold enforcement (always runs)
  *
- * Trusted sources (manual, owner) bypass Check B but still run A and C.
+ * Explicit comparison trust bypasses Check B but still runs A and C.
+ * Capture source labels alone never grant trust or stored owner verification.
  *
  * Design goals:
  * - Failed required checks reject storage rather than authorize unverified writes
@@ -60,12 +61,14 @@ export interface MemoryCandidate {
   sourceSessionId?: string;
   /**
    * Source reliability level for the memory entry.
-   * Manual/owner sources skip similarity check (trusted bypass).
+   * Owner/task-outcome confidence retains the comparison bypass unless trusted is false.
+   * This does not establish stored owner verification.
    */
   sourceConfidence?: BrainSourceConfidence;
   /**
-   * When true, skip Checks A-B (similarity/contradiction) — only Check C applies.
-   * Automatically set for 'manual' source and 'owner'/'task-outcome' sourceConfidence.
+   * When true, skip Check B (similarity/contradiction); A0, A and C still apply.
+   * When false, run normal comparison even for owner/task-outcome sourceConfidence.
+   * The capture source label does not set this flag.
    */
   trusted?: boolean;
   /**
@@ -291,12 +294,11 @@ async function hashDedupCheck(
  * Determine whether the candidate is from a trusted source that bypasses
  * the similarity/contradiction checks (Checks B).
  *
- * Trusted: explicit candidate.trusted flag, source='manual', or
- * sourceConfidence='owner' or 'task-outcome'.
+ * Explicit false wins over the supported owner/task-outcome comparison bypass.
  */
 function isTrustedSource(candidate: MemoryCandidate): boolean {
+  if (candidate.trusted === false) return false;
   if (candidate.trusted === true) return true;
-  if (candidate.source === 'manual') return true;
   if (candidate.sourceConfidence === 'owner' || candidate.sourceConfidence === 'task-outcome') {
     return true;
   }
