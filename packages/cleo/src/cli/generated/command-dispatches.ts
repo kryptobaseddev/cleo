@@ -24,7 +24,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'adapter',
     description: 'Provider adapter management: list, show, detect, health, activate, dispose',
-    dispatches: ['tools.adapter.activate','tools.adapter.detect','tools.adapter.dispose','tools.adapter.health','tools.adapter.list','tools.adapter.show'],
+    dispatches: [
+      'tools.adapter.activate',
+      'tools.adapter.detect',
+      'tools.adapter.dispose',
+      'tools.adapter.health',
+      'tools.adapter.list',
+      'tools.adapter.show',
+    ],
     load: async () => (await import('../commands/adapter.js')).adapterCommand as CommandDef,
   },
   {
@@ -35,27 +42,44 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'add',
-    description: 'Create a new task (requires active session)\nFor 2+ tasks at once: cleo add-batch --file tasks.json (single transaction, atomic rollback)',
+    description:
+      'Create a new task (requires active session)\nFor 2+ tasks at once: cleo add-batch --file tasks.json (single transaction, atomic rollback)',
     dispatches: ['tasks.add'],
     load: async () => (await import('../commands/add.js')).addCommand as CommandDef,
   },
   {
     name: 'admin',
     description: 'System administration and diagnostics',
-    dispatches: ['admin.cleanup','admin.context.inject','admin.health','admin.install.global','admin.job','admin.job.cancel','admin.paths','admin.runtime','admin.scaffold-hub','admin.smoke','admin.smoke.provider','admin.stats','admin.version'],
+    dispatches: [
+      'admin.cleanup',
+      'admin.context.inject',
+      'admin.health',
+      'admin.install.global',
+      'admin.job',
+      'admin.job.cancel',
+      'admin.paths',
+      'admin.runtime',
+      'admin.scaffold-hub',
+      'admin.smoke',
+      'admin.smoke.provider',
+      'admin.stats',
+      'admin.version',
+    ],
     load: async () => (await import('../commands/admin.js')).adminCommand as CommandDef,
   },
   {
     name: 'adr',
     description: 'Manage and validate Architecture Decision Records in docs/adr/',
-    dispatches: ['admin.adr.find','admin.adr.show','admin.adr.sync'],
+    dispatches: ['admin.adr.find', 'admin.adr.show', 'admin.adr.sync'],
     load: async () => (await import('../commands/adr.js')).adrCommand as CommandDef,
   },
   {
     name: 'agent-outputs',
-    description: 'Agent output document management — find/search via DocsAccessor (find subcommand)',
+    description:
+      'Agent output document management — find/search via DocsAccessor (find subcommand)',
     dispatches: [],
-    load: async () => (await import('../commands/agent-outputs.js')).agentOutputsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/agent-outputs.js')).agentOutputsCommand as CommandDef,
   },
   {
     name: 'agent',
@@ -65,7 +89,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'agents',
-    description: 'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
+    description:
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
     dispatches: [],
     load: async () => (await import('../commands/agents.js')).agentsCommand as CommandDef,
   },
@@ -79,7 +104,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'archive-stats',
     description: 'Generate analytics and insights from archived tasks',
     dispatches: ['check.archive.stats'],
-    load: async () => (await import('../commands/archive-stats.js')).archiveStatsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/archive-stats.js')).archiveStatsCommand as CommandDef,
   },
   {
     name: 'archive',
@@ -89,14 +115,15 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'ask',
-    description: 'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
+    description:
+      'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
     dispatches: [],
     load: async () => (await import('../commands/ask.js')).askCommand as CommandDef,
   },
   {
     name: 'attention',
     description: 'Tier-2 scope-keyed working memory — quick decaying jots (alias: jot)',
-    dispatches: ['attention.add','attention.show'],
+    dispatches: ['attention.add', 'attention.show'],
     load: async () => (await import('../commands/attention.js')).attentionCommand as CommandDef,
   },
   {
@@ -107,13 +134,15 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'auth',
-    description: 'Unified credential surface: auth login (front-door provider login, alias of cleo login), auth list, auth remove, auth consent. (cleo llm list is the LLM-scoped sister command.)',
+    description:
+      'Unified credential surface: auth login (front-door provider login, alias of cleo login), auth list, auth remove, auth consent. (cleo llm list is the LLM-scoped sister command.)',
     dispatches: [],
     load: async () => (await import('../commands/auth.js')).authCommand as CommandDef,
   },
   {
     name: 'backfill',
-    description: 'Retroactively add acceptance criteria and verification metadata to existing tasks',
+    description:
+      'Retroactively add acceptance criteria and verification metadata to existing tasks',
     dispatches: [],
     load: async () => (await import('../commands/backfill.js')).backfillCommand as CommandDef,
   },
@@ -121,13 +150,16 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'inspect',
     description: 'Inspect a bundle manifest or an exact observation in a read-only SQLite snapshot',
     dispatches: [],
-    load: async () => (await import('../commands/backup-inspect.js')).backupInspectSubCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/backup-inspect.js')).backupInspectSubCommand as CommandDef,
   },
   {
     name: 'recover',
-    description: 'Recover a malformed CLEO database from snapshot — accepts any role from DB_INVENTORY (T10318)',
+    description:
+      'Recover a malformed CLEO database from snapshot — accepts any role from DB_INVENTORY (T10318)',
     dispatches: [],
-    load: async () => (await import('../commands/backup-recover.js')).backupRecoverSubCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/backup-recover.js')).backupRecoverSubCommand as CommandDef,
   },
   {
     name: 'backup',
@@ -149,7 +181,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'briefing',
-    description: 'Session resume context: last handoff, current task, next tasks, bugs, blockers, epics, and memory. Use at session start to restore context.',
+    description:
+      'Session resume context: last handoff, current task, next tasks, bugs, blockers, epics, and memory. Use at session start to restore context.',
     dispatches: ['session.briefing.show'],
     load: async () => (await import('../commands/briefing.js')).briefingCommand as CommandDef,
   },
@@ -180,7 +213,15 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'check',
     description: 'Validation and compliance checks',
-    dispatches: ['check.canon','check.canon.docs','check.coherence','check.output','check.protocol','check.schema','check.task'],
+    dispatches: [
+      'check.canon',
+      'check.canon.docs',
+      'check.coherence',
+      'check.output',
+      'check.protocol',
+      'check.schema',
+      'check.task',
+    ],
     load: async () => (await import('../commands/check.js')).checkCommand as CommandDef,
   },
   {
@@ -191,25 +232,29 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'claim',
-    description: 'Take, renew (--renew) or override (--take-over expired, --force-claim live) your session\'s leased claim on a task',
-    dispatches: ['tasks.claim','tasks.claim.show'],
+    description:
+      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+    dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {
     name: 'unclaim',
-    description: 'Release your session\'s claim lease on a task (--force-claim: another session\'s; --unowned: every claim whose agent is offline)',
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
     dispatches: ['tasks.unclaim'],
     load: async () => (await import('../commands/claim.js')).unclaimCommand as CommandDef,
   },
   {
     name: 'classify',
-    description: 'Classify a task: readiness verdict (proceed|grill) + persona routing (agent, confidence)',
+    description:
+      'Classify a task: readiness verdict (proceed|grill) + persona routing (agent, confidence)',
     dispatches: [],
     load: async () => (await import('../commands/classify.js')).classifyCommand as CommandDef,
   },
   {
     name: 'cloud',
-    description: 'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine; fleet: the AgentMBX fleet view of every device and agent.',
+    description:
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine; fleet: the AgentMBX fleet view of every device and agent.',
     dispatches: [],
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
@@ -234,32 +279,36 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'compliance',
     description: 'Monitor and report compliance metrics for orchestrator and agent outputs',
-    dispatches: ['check.compliance.record','check.compliance.summary','check.compliance.sync'],
+    dispatches: ['check.compliance.record', 'check.compliance.summary', 'check.compliance.sync'],
     load: async () => (await import('../commands/compliance.js')).complianceCommand as CommandDef,
   },
   {
     name: 'config',
-    description: 'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
-    dispatches: ['admin.config.presets','admin.config.set-preset'],
+    description:
+      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+    dispatches: ['admin.config.presets', 'admin.config.set-preset'],
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },
   {
     name: 'consensus',
-    description: 'Validate consensus protocol compliance (alias for `cleo check protocol consensus`)',
+    description:
+      'Validate consensus protocol compliance (alias for `cleo check protocol consensus`)',
     dispatches: ['check.protocol'],
     load: async () => (await import('../commands/consensus.js')).consensusCommand as CommandDef,
   },
   {
     name: 'context',
     description: 'Monitor context window usage for agent safeguard system',
-    dispatches: ['admin.context','admin.context.pull'],
+    dispatches: ['admin.context', 'admin.context.pull'],
     load: async () => (await import('../commands/context.js')).contextCommand as CommandDef,
   },
   {
     name: 'contribution',
-    description: 'Validate contribution protocol compliance (alias for `cleo check protocol contribution`)',
+    description:
+      'Validate contribution protocol compliance (alias for `cleo check protocol contribution`)',
     dispatches: ['check.protocol'],
-    load: async () => (await import('../commands/contribution.js')).contributionCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/contribution.js')).contributionCommand as CommandDef,
   },
   {
     name: 'curator',
@@ -281,31 +330,36 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'dash',
-    description: 'Project health dashboard: status summary, phase progress, recent activity, high priority tasks. Use for overall project status.',
+    description:
+      'Project health dashboard: status summary, phase progress, recent activity, high priority tasks. Use for overall project status.',
     dispatches: ['admin.dash'],
     load: async () => (await import('../commands/dash.js')).dashCommand as CommandDef,
   },
   {
     name: 'decide',
-    description: 'System One integration (typed decisions): decide config (named provider profile + API key; wizard on a terminal), decide use (switch the active profile), decide profiles (list them), decide status (reachability probe), decide ask (one debug question), decide sites (the registered decision sites), decide bench (accuracy benchmark). Unconfigured means heuristics answer.',
+    description:
+      'System One integration (typed decisions): decide config (named provider profile + API key; wizard on a terminal), decide use (switch the active profile), decide profiles (list them), decide status (reachability probe), decide ask (one debug question), decide sites (the registered decision sites), decide bench (accuracy benchmark). Unconfigured means heuristics answer.',
     dispatches: [],
     load: async () => (await import('../commands/decide.js')).decideCommand as CommandDef,
   },
   {
     name: 'decompose',
-    description: 'Move a task\'s text acceptance criteria onto a new child so it can hold subtasks',
+    description: "Move a task's text acceptance criteria onto a new child so it can hold subtasks",
     dispatches: ['tasks.decompose'],
     load: async () => (await import('../commands/decompose.js')).decomposeCommand as CommandDef,
   },
   {
     name: 'decomposition',
-    description: 'Validate decomposition protocol compliance (alias for `cleo check protocol decomposition`)',
+    description:
+      'Validate decomposition protocol compliance (alias for `cleo check protocol decomposition`)',
     dispatches: ['check.protocol'],
-    load: async () => (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
   },
   {
     name: 'dedupe',
-    description: 'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
+    description:
+      'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
     dispatches: [],
     load: async () => (await import('../commands/dedupe.js')).dedupeCommand as CommandDef,
   },
@@ -318,7 +372,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'deps',
     description: 'Dependency visualization and analysis',
-    dispatches: ['orchestrate.waves','tasks.depends','tasks.deps.tree','tasks.deps.validate'],
+    dispatches: ['orchestrate.waves', 'tasks.depends', 'tasks.deps.tree', 'tasks.deps.validate'],
     load: async () => (await import('../commands/deps.js')).depsCommand as CommandDef,
   },
   {
@@ -331,7 +385,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'detect-drift',
     description: 'Detect documentation drift against TypeScript source of truth',
     dispatches: [],
-    load: async () => (await import('../commands/detect-drift.js')).detectDriftCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/detect-drift.js')).detectDriftCommand as CommandDef,
   },
   {
     name: 'detect',
@@ -341,265 +396,379 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'diagnostics',
-    description: 'Autonomous self-improvement telemetry — opt-in command analytics that feed BRAIN observations',
-    dispatches: ['diagnostics.analyze','diagnostics.disable','diagnostics.enable','diagnostics.export','diagnostics.status'],
+    description:
+      'Autonomous self-improvement telemetry — opt-in command analytics that feed BRAIN observations',
+    dispatches: [
+      'diagnostics.analyze',
+      'diagnostics.disable',
+      'diagnostics.enable',
+      'diagnostics.export',
+      'diagnostics.status',
+    ],
     load: async () => (await import('../commands/diagnostics.js')).diagnosticsCommand as CommandDef,
   },
   {
     name: 'llm-output',
-    description: 'Unified LLM output: task export (rich Markdown with frontmatter + body + attachments + memory refs) ',
+    description:
+      'Unified LLM output: task export (rich Markdown with frontmatter + body + attachments + memory refs) ',
     dispatches: ['docs.llm-output'],
     load: async () => (await import('../commands/docs.js'))._llmOutputCommand as CommandDef,
   },
   {
     name: 'docs',
     description: 'Canonical six-verb docs path: add, update, fetch, list, remove, publish. ',
-    dispatches: ['docs.add','docs.audit','docs.fetch','docs.find','docs.list','docs.llm-output','docs.merge','docs.migrate','docs.modernize','docs.publish','docs.rank','docs.remove','docs.rot','docs.search','docs.stats','docs.status','docs.supersede','docs.sync','docs.triage','docs.update','docs.versions'],
+    dispatches: [
+      'docs.add',
+      'docs.audit',
+      'docs.fetch',
+      'docs.find',
+      'docs.list',
+      'docs.llm-output',
+      'docs.merge',
+      'docs.migrate',
+      'docs.modernize',
+      'docs.publish',
+      'docs.rank',
+      'docs.remove',
+      'docs.rot',
+      'docs.search',
+      'docs.stats',
+      'docs.status',
+      'docs.supersede',
+      'docs.sync',
+      'docs.triage',
+      'docs.update',
+      'docs.versions',
+    ],
     load: async () => (await import('../commands/docs.js')).docsCommand as CommandDef,
   },
   {
     name: 'ac-bindings',
     description: 'Report evidence bindings whose acceptance criterion no longer exists (dangling ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-ac-bindings.js')).doctorAcBindingsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-ac-bindings.js')).doctorAcBindingsCommand as CommandDef,
   },
   {
     name: 'acceptance-drift',
-    description: 'Report tasks whose acceptance criteria disagree between the JSON column and the typed rows ',
+    description:
+      'Report tasks whose acceptance criteria disagree between the JSON column and the typed rows ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-acceptance-drift.js')).doctorAcceptanceDriftCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-acceptance-drift.js'))
+        .doctorAcceptanceDriftCommand as CommandDef,
   },
   {
     name: 'agentmbx',
-    description: 'Report the host\'s AgentMBX install against CLEO\'s tested range, with agentmbx doctor --json embedded as reported (read-only).',
+    description:
+      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
     dispatches: [],
-    load: async () => (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
   },
   {
     name: 'bindings',
-    description: 'Check every branch, worktree and open PR against the task it is bound to: unbound, renamed, ',
+    description:
+      'Check every branch, worktree and open PR against the task it is bound to: unbound, renamed, ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-bindings.js')).doctorBindingsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-bindings.js')).doctorBindingsCommand as CommandDef,
   },
   {
     name: 'credentials',
-    description: 'Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project\'s identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.',
+    description:
+      "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
     dispatches: [],
-    load: async () => (await import('../commands/doctor-credentials.js')).doctorCredentialsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-credentials.js')).doctorCredentialsCommand as CommandDef,
   },
   {
     name: 'db-substrate',
     description: 'Walk every DB in the inventory + report integrity, row counts, orphan dirs. ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-db-substrate.js')).doctorDbSubstrateCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-db-substrate.js')).doctorDbSubstrateCommand as CommandDef,
   },
   {
     name: 'dep-cycles',
-    description: 'Report task dependency cycles already stored (edges written before the T12886 cycle ',
+    description:
+      'Report task dependency cycles already stored (edges written before the T12886 cycle ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-dep-cycles.js')).doctorDepCyclesCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-dep-cycles.js')).doctorDepCyclesCommand as CommandDef,
   },
   {
     name: 'exodus-residue',
-    description: 'Detect legacy exodus source DBs still present after a cutover (stranded residue that ',
+    description:
+      'Detect legacy exodus source DBs still present after a cutover (stranded residue that ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-exodus-residue.js')).doctorExodusResidueCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-exodus-residue.js'))
+        .doctorExodusResidueCommand as CommandDef,
   },
   {
     name: 'exodus-health',
-    description: 'Read-only exodus health report: per-scope migration state, legacy DB sizes, completion ',
+    description:
+      'Read-only exodus health report: per-scope migration state, legacy DB sizes, completion ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-exodus.js')).doctorExodusCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-exodus.js')).doctorExodusCommand as CommandDef,
   },
   {
     name: 'fk-check',
     description: 'Verify foreign-key integrity of the consolidated project + global cleo.db ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-fk-check.js')).doctorFkCheckCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-fk-check.js')).doctorFkCheckCommand as CommandDef,
   },
   {
     name: 'gate-text',
-    description: 'List tasks whose stored text acceptance criteria are typed gate JSON (stored before ',
+    description:
+      'List tasks whose stored text acceptance criteria are typed gate JSON (stored before ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-gate-text.js')).doctorGateTextCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-gate-text.js')).doctorGateTextCommand as CommandDef,
   },
   {
     name: 'global-delivery',
-    description: 'Check that ~/.cleo, the global hub reference and every harness CLEO skill install ',
+    description:
+      'Check that ~/.cleo, the global hub reference and every harness CLEO skill install ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-global-delivery.js')).doctorGlobalDeliveryCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-global-delivery.js'))
+        .doctorGlobalDeliveryCommand as CommandDef,
   },
   {
     name: 'goal-runtime',
-    description: 'Report the CLEO Goal runtime (cleo-goal): installed, version, status schema. --check-updates also asks npm for the latest version.',
+    description:
+      'Report the CLEO Goal runtime (cleo-goal): installed, version, status schema. --check-updates also asks npm for the latest version.',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-goal-runtime.js')).doctorGoalRuntimeCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-goal-runtime.js')).doctorGoalRuntimeCommand as CommandDef,
   },
   {
     name: 'heavy-command-hook',
-    description: 'Report, per agent harness in use, whether the heavy-command hook (routes agent-run tests and ',
+    description:
+      'Report, per agent harness in use, whether the heavy-command hook (routes agent-run tests and ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-heavy-command-hook.js')).doctorHeavyCommandHookCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-heavy-command-hook.js'))
+        .doctorHeavyCommandHookCommand as CommandDef,
   },
   {
     name: 'hooks',
-    description: 'Inspect hook attribution, activation, drift and provider trust; --fix repairs eligible managed entries',
+    description:
+      'Inspect hook attribution, activation, drift and provider trust; --fix repairs eligible managed entries',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-hooks.js')).doctorHooksCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-hooks.js')).doctorHooksCommand as CommandDef,
   },
   {
     name: 'legacy-backups',
-    description: 'Enumerate legacy *-pre-cleo.db.bak / brain.db.PRE-DUP-FIX-* / pre-untrack / rotation-overflow ',
+    description:
+      'Enumerate legacy *-pre-cleo.db.bak / brain.db.PRE-DUP-FIX-* / pre-untrack / rotation-overflow ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-legacy-backups.js')).doctorLegacyBackupsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-legacy-backups.js'))
+        .doctorLegacyBackupsCommand as CommandDef,
   },
   {
     name: 'legacy-reaper',
-    description: 'Detect the legacy cleo-mcp-reaper user timer that kills processes by generic `MainThread` ',
+    description:
+      'Detect the legacy cleo-mcp-reaper user timer that kills processes by generic `MainThread` ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-legacy-reaper.js')).doctorLegacyReaperCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-legacy-reaper.js')).doctorLegacyReaperCommand as CommandDef,
   },
   {
     name: 'malformed-ids',
-    description: 'Report task rows whose id is not a valid task identifier — rows that `cleo list` returns ',
+    description:
+      'Report task rows whose id is not a valid task identifier — rows that `cleo list` returns ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-malformed-ids.js')).doctorMalformedIdsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-malformed-ids.js')).doctorMalformedIdsCommand as CommandDef,
   },
   {
     name: 'manifest-rows',
-    description: 'List manifest rows whose metadata violates the stored field contract, and (read-only) rows with an invalid id, linked task id or file reference. --repair shows the plan (writes nothing); --repair --apply moves each bad field under _malformed (nothing lost) with a receipt; --rollback <receipt> undoes it.',
+    description:
+      'List manifest rows whose metadata violates the stored field contract, and (read-only) rows with an invalid id, linked task id or file reference. --repair shows the plan (writes nothing); --repair --apply moves each bad field under _malformed (nothing lost) with a receipt; --rollback <receipt> undoes it.',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-manifest-rows.js')).doctorManifestRowsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-manifest-rows.js')).doctorManifestRowsCommand as CommandDef,
   },
   {
     name: 'memory-guard',
-    description: 'Audit the machine-wide memory guard that bounds test runs an agent starts OUTSIDE cleo ',
+    description:
+      'Audit the machine-wide memory guard that bounds test runs an agent starts OUTSIDE cleo ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-memory-guard.js')).doctorMemoryGuardCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-memory-guard.js')).doctorMemoryGuardCommand as CommandDef,
   },
   {
     name: 'migrations',
-    description: 'Report the migration journal of the project and global stores: row count, head, applied ',
+    description:
+      'Report the migration journal of the project and global stores: row count, head, applied ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-migrations.js')).doctorMigrationsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-migrations.js')).doctorMigrationsCommand as CommandDef,
   },
   {
     name: 'nexus-residency',
-    description: 'Report nexus tables resident in the wrong store — graph tables orphaned in the global ',
+    description:
+      'Report nexus tables resident in the wrong store — graph tables orphaned in the global ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-nexus-residency.js')).doctorNexusResidencyCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-nexus-residency.js'))
+        .doctorNexusResidencyCommand as CommandDef,
   },
   {
     name: 'project-identity',
-    description: 'Check .cleo/project.json, its legacy .cleo/project-id mirror and the project-info.json cache ',
+    description:
+      'Check .cleo/project.json, its legacy .cleo/project-id mirror and the project-info.json cache ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-project-identity.js')).doctorProjectIdentityCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-project-identity.js'))
+        .doctorProjectIdentityCommand as CommandDef,
   },
   {
     name: 'projects',
-    description: 'Machine-wide registry integrity: rebind moved projects by id, flag split identities, ',
+    description:
+      'Machine-wide registry integrity: rebind moved projects by id, flag split identities, ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-projects-registry.js')).doctorRegistryCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-projects-registry.js')).doctorRegistryCommand as CommandDef,
   },
   {
     name: 'doctor-projects',
     description: 'Probe every registered project (nexus.db) for DB + config health',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-projects.js')).doctorProjectsCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-projects.js')).doctorProjectsCommand as CommandDef,
   },
   {
     name: 'release-readiness',
-    description: 'Pre-flight release readiness check — lint matrix + changelog + changeset + npm OIDC + tag-trigger sanity (T10458)',
+    description:
+      'Pre-flight release readiness check — lint matrix + changelog + changeset + npm OIDC + tag-trigger sanity (T10458)',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-release-readiness.js')).doctorReleaseReadinessCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-release-readiness.js'))
+        .doctorReleaseReadinessCommand as CommandDef,
   },
   {
     name: 'repair-store',
     description: 'Losslessly repair a damaged cleo.db, preserving originals and a recovery receipt',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-repair-store.js')).doctorRepairStoreCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-repair-store.js')).doctorRepairStoreCommand as CommandDef,
   },
   {
     name: 'repair',
     description: 'Detect malformed CLEO databases (PRAGMA quick_check) and restore each from its ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-repair.js')).doctorRepairCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-repair.js')).doctorRepairCommand as CommandDef,
   },
   {
     name: 'row-identity',
-    description: 'Plan the from-scratch row-identity refill of a store whose identity predates the current ',
+    description:
+      'Plan the from-scratch row-identity refill of a store whose identity predates the current ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-row-identity.js')).doctorRowIdentityCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-row-identity.js')).doctorRowIdentityCommand as CommandDef,
   },
   {
     name: 'skill-fixtures',
-    description: 'Find caamp test fixtures left in the real skills root (UUID-named and known fixture ',
+    description:
+      'Find caamp test fixtures left in the real skills root (UUID-named and known fixture ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-skill-fixtures.js')).doctorSkillFixturesCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-skill-fixtures.js'))
+        .doctorSkillFixturesCommand as CommandDef,
   },
   {
     name: 'split-brain',
-    description: 'Import rows that exist only in a diverged copy of a store (--source) into another (--target) ',
+    description:
+      'Import rows that exist only in a diverged copy of a store (--source) into another (--target) ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
   },
   {
     name: 'superseded-store',
-    description: 'Report pre-dual-scope store files (.cleo/tasks.db, .cleo/brain.db) still on disk under ',
+    description:
+      'Report pre-dual-scope store files (.cleo/tasks.db, .cleo/brain.db) still on disk under ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-superseded-store.js')).doctorSupersededStoreCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-superseded-store.js'))
+        .doctorSupersededStoreCommand as CommandDef,
   },
   {
     name: 'sync-journal',
-    description: 'Plan the repair diff of the project (or --scope global) store\'s suspect tables (rows written uncaptured). ',
+    description:
+      "Plan the repair diff of the project (or --scope global) store's suspect tables (rows written uncaptured). ",
     dispatches: [],
-    load: async () => (await import('../commands/doctor-sync-journal.js')).doctorSyncJournalCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-sync-journal.js')).doctorSyncJournalCommand as CommandDef,
   },
   {
     name: 'sync-triggers',
-    description: 'Check the project (or --scope global) store\'s triggers: the suspension table, owned guard triggers, capture ',
+    description:
+      "Check the project (or --scope global) store's triggers: the suspension table, owned guard triggers, capture ",
     dispatches: [],
-    load: async () => (await import('../commands/doctor-sync-triggers.js')).doctorSyncTriggersCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-sync-triggers.js')).doctorSyncTriggersCommand as CommandDef,
   },
   {
     name: 'system',
-    description: 'Assess machine + project health (memory/swap, MCP fan-out, heavy jobs outside cleo run, ',
+    description:
+      'Assess machine + project health (memory/swap, MCP fan-out, heavy jobs outside cleo run, ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-system.js')).doctorSystemCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-system.js')).doctorSystemCommand as CommandDef,
   },
   {
     name: 'tool-locks',
-    description: 'Inspect the machine-wide admission ledger: which heavy runs hold the memory budget or ',
+    description:
+      'Inspect the machine-wide admission ledger: which heavy runs hold the memory budget or ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-tool-locks.js')).doctorToolLocksCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-tool-locks.js')).doctorToolLocksCommand as CommandDef,
   },
   {
     name: 'twin-collapse',
-    description: 'Report the twin collapses (bare schema_meta / sticky_tags kept in step with their prefixed ',
+    description:
+      'Report the twin collapses (bare schema_meta / sticky_tags kept in step with their prefixed ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-twin-collapse.js')).doctorTwinCollapseCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-twin-collapse.js')).doctorTwinCollapseCommand as CommandDef,
   },
   {
     name: 'type-matrix',
-    description: 'Repair parent/child pairs that break the type matrix (dry run; --apply, --rollback <receipt>)',
+    description:
+      'Repair parent/child pairs that break the type matrix (dry run; --apply, --rollback <receipt>)',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
     name: 'worktree-stores',
-    description: 'List store files (.cleo/*.db, *.bak) stranded inside the project worktrees and report ',
+    description:
+      'List store files (.cleo/*.db, *.bak) stranded inside the project worktrees and report ',
     dispatches: [],
-    load: async () => (await import('../commands/doctor-worktree-stores.js')).doctorWorktreeStoresCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/doctor-worktree-stores.js'))
+        .doctorWorktreeStoresCommand as CommandDef,
   },
   {
     name: 'doctor',
     description: 'Run system diagnostics and health checks',
-    dispatches: ['admin.health','admin.hooks.matrix','admin.smoke','check.coherence'],
+    dispatches: ['admin.health', 'admin.hooks.matrix', 'admin.smoke', 'check.coherence'],
     load: async () => (await import('../commands/doctor.js')).doctorCommand as CommandDef,
   },
   {
     name: 'done',
-    description: 'Record every required gate from derived evidence (change set, tools, typed gates, AC links) in one write, then complete. --plan: read-only plan; writes nothing',
+    description:
+      'Record every required gate from derived evidence (change set, tools, typed gates, AC links) in one write, then complete. --plan: read-only plan; writes nothing',
     dispatches: ['tasks.complete'],
     load: async () => (await import('../commands/done.js')).doneCommand as CommandDef,
   },
@@ -629,7 +798,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'exodus',
-    description: '[TRANSITIONAL] Migrate legacy multi-DB fleet to consolidated dual-scope cleo.db (SG-DB-SUBSTRATE-V2)',
+    description:
+      '[TRANSITIONAL] Migrate legacy multi-DB fleet to consolidated dual-scope cleo.db (SG-DB-SUBSTRATE-V2)',
     dispatches: [],
     load: async () => (await import('../commands/exodus.js')).exodusCommand as CommandDef,
   },
@@ -637,7 +807,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'export-tasks',
     description: 'Export tasks to portable .cleo-export.json package for cross-project transfer',
     dispatches: ['admin.export'],
-    load: async () => (await import('../commands/export-tasks.js')).exportTasksCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/export-tasks.js')).exportTasksCommand as CommandDef,
   },
   {
     name: 'export',
@@ -659,7 +830,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'focus',
-    description: 'Single-envelope orientation for a task, epic, or saga — replaces 8 separate calls with one',
+    description:
+      'Single-envelope orientation for a task, epic, or saga — replaces 8 separate calls with one',
     dispatches: ['focus.show'],
     load: async () => (await import('../commands/focus.js')).focusCommand as CommandDef,
   },
@@ -667,7 +839,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'openapi',
     description: 'Emit the OpenAPI 3.1 spec projected from the OPERATIONS registry',
     dispatches: [],
-    load: async () => (await import('../commands/gateway.js')).gatewayOpenapiSubCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/gateway.js')).gatewayOpenapiSubCommand as CommandDef,
   },
   {
     name: 'gateway',
@@ -677,43 +850,77 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'gc',
-    description: 'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
     dispatches: [],
     load: async () => (await import('../commands/gc.js')).gcCommand as CommandDef,
   },
   {
     name: 'go',
-    description: 'SG-AUTOPILOT: pick the next ready wave, draft its goal/v1 contract and hand it to the goal runtime (CLEO Goal), or say how to install it',
+    description:
+      'SG-AUTOPILOT: pick the next ready wave, draft its goal/v1 contract and hand it to the goal runtime (CLEO Goal), or say how to install it',
     dispatches: [],
     load: async () => (await import('../commands/go.js')).goCommand as CommandDef,
   },
   {
     name: 'goal',
-    description: 'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+    description:
+      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
     name: 'grade',
     description: 'Grade agent behavior for a session (requires --grade flag on session start)',
-    dispatches: ['check.grade','check.grade.list'],
+    dispatches: ['check.grade', 'check.grade.list'],
     load: async () => (await import('../commands/grade.js')).gradeCommand as CommandDef,
   },
   {
     name: 'graph',
     description: 'Project-scoped code intelligence: symbol graph, impact analysis, clusters, flows',
-    dispatches: ['nexus.augment','nexus.brain-anchors','nexus.clusters','nexus.cold-symbols','nexus.context','nexus.deps','nexus.diff','nexus.discover','nexus.flows','nexus.full-context','nexus.graph','nexus.hot-nodes','nexus.hot-paths','nexus.impact','nexus.impact-full','nexus.init','nexus.orphans.list','nexus.query-cte','nexus.reconcile','nexus.resolve','nexus.route-map','nexus.search','nexus.search-code','nexus.shape-check','nexus.status','nexus.sync','nexus.task-footprint','nexus.why','nexus.wiki'],
+    dispatches: [
+      'nexus.augment',
+      'nexus.brain-anchors',
+      'nexus.clusters',
+      'nexus.cold-symbols',
+      'nexus.context',
+      'nexus.deps',
+      'nexus.diff',
+      'nexus.discover',
+      'nexus.flows',
+      'nexus.full-context',
+      'nexus.graph',
+      'nexus.hot-nodes',
+      'nexus.hot-paths',
+      'nexus.impact',
+      'nexus.impact-full',
+      'nexus.init',
+      'nexus.orphans.list',
+      'nexus.query-cte',
+      'nexus.reconcile',
+      'nexus.resolve',
+      'nexus.route-map',
+      'nexus.search',
+      'nexus.search-code',
+      'nexus.shape-check',
+      'nexus.status',
+      'nexus.sync',
+      'nexus.task-footprint',
+      'nexus.why',
+      'nexus.wiki',
+    ],
     load: async () => (await import('../commands/graph.js')).graphCommand as CommandDef,
   },
   {
     name: 'history',
     description: 'Completion timeline and productivity analytics',
-    dispatches: ['admin.log','tasks.history','tasks.ranking.revert'],
+    dispatches: ['admin.log', 'tasks.history', 'tasks.ranking.revert'],
     load: async () => (await import('../commands/history.js')).historyCommand as CommandDef,
   },
   {
     name: 'hook',
-    description: 'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+    description:
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
     dispatches: [],
     load: async () => (await import('../commands/hook.js')).hookCommand as CommandDef,
   },
@@ -727,7 +934,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'import-tasks',
     description: 'Import tasks from .cleo-export.json package with ID remapping',
     dispatches: ['admin.import'],
-    load: async () => (await import('../commands/import-tasks.js')).importTasksCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/import-tasks.js')).importTasksCommand as CommandDef,
   },
   {
     name: 'import',
@@ -749,15 +957,24 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'install-global',
-    description: 'Run the global bootstrap manually (install templates, ~/.cleo symlink, agents, skills). Same as npm postinstall.',
+    description:
+      'Run the global bootstrap manually (install templates, ~/.cleo symlink, agents, skills). Same as npm postinstall.',
     dispatches: [],
-    load: async () => (await import('../commands/install-global.js')).installGlobalCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/install-global.js')).installGlobalCommand as CommandDef,
   },
   {
     name: 'intelligence',
     description: 'Predictive intelligence and quality analysis',
-    dispatches: ['intelligence.confidence','intelligence.learn-errors','intelligence.match','intelligence.predict','intelligence.suggest'],
-    load: async () => (await import('../commands/intelligence.js')).intelligenceCommand as CommandDef,
+    dispatches: [
+      'intelligence.confidence',
+      'intelligence.learn-errors',
+      'intelligence.match',
+      'intelligence.predict',
+      'intelligence.suggest',
+    ],
+    load: async () =>
+      (await import('../commands/intelligence.js')).intelligenceCommand as CommandDef,
   },
   {
     name: 'issue',
@@ -774,19 +991,30 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'labels',
     description: 'List all labels (no args), or show tasks for a label (cleo labels <name>)',
-    dispatches: ['tasks.label.list','tasks.list'],
+    dispatches: ['tasks.label.list', 'tasks.list'],
     load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
   },
   {
     name: 'lean',
-    description: 'ct-lean (smallest complete change) levels and tools: cleo lean level [off|lite|full|ultra] [--session|--global] · cleo lean debt [--file-tasks --parent <epic>] · cleo lean gain',
+    description:
+      'ct-lean (smallest complete change) levels and tools: cleo lean level [off|lite|full|ultra] [--session|--global] · cleo lean debt [--file-tasks --parent <epic>] · cleo lean gain',
     dispatches: [],
     load: async () => (await import('../commands/lean.js')).leanCommand as CommandDef,
   },
   {
     name: 'lifecycle',
     description: 'RCASD-IVTR+C lifecycle pipeline management',
-    dispatches: ['pipeline.stage.gate.fail','pipeline.stage.gate.pass','pipeline.stage.guidance','pipeline.stage.history','pipeline.stage.record','pipeline.stage.reset','pipeline.stage.skip','pipeline.stage.status','pipeline.stage.validate'],
+    dispatches: [
+      'pipeline.stage.gate.fail',
+      'pipeline.stage.gate.pass',
+      'pipeline.stage.guidance',
+      'pipeline.stage.history',
+      'pipeline.stage.record',
+      'pipeline.stage.reset',
+      'pipeline.stage.skip',
+      'pipeline.stage.status',
+      'pipeline.stage.validate',
+    ],
     load: async () => (await import('../commands/lifecycle.js')).lifecycleCommand as CommandDef,
   },
   {
@@ -797,7 +1025,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'cost',
-    description: 'Compute cumulative USD cost for an LLM session from recorded token_usage entries. ',
+    description:
+      'Compute cumulative USD cost for an LLM session from recorded token_usage entries. ',
     dispatches: [],
     load: async () => (await import('../commands/llm-cost.js')).costCommand as CommandDef,
   },
@@ -821,26 +1050,36 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'login',
-    description: 'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also links AgentMBX to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
+    description:
+      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also links AgentMBX to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
     dispatches: [],
     load: async () => (await import('../commands/login.js')).loginCommand as CommandDef,
   },
   {
     name: 'logout',
-    description: 'Sign out. cleo logout [nexus] signs this machine out of Cleo Nexus (the device keeps its id for the next login; --revoke burns it), confirmed by the server; cleo logout <provider> [label] removes an LLM credential exactly like cleo auth remove (the label may be omitted when the provider has one credential).',
+    description:
+      'Sign out. cleo logout [nexus] signs this machine out of Cleo Nexus (the device keeps its id for the next login; --revoke burns it), confirmed by the server; cleo logout <provider> [label] removes an LLM credential exactly like cleo auth remove (the label may be omitted when the provider has one credential).',
     dispatches: [],
     load: async () => (await import('../commands/logout.js')).logoutCommand as CommandDef,
   },
   {
     name: 'maintain',
-    description: 'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+    description:
+      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
     dispatches: [],
     load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
   },
   {
     name: 'manifest',
     description: 'Manifest operations (pipeline_manifest table)',
-    dispatches: ['pipeline.manifest.append','pipeline.manifest.archive','pipeline.manifest.find','pipeline.manifest.list','pipeline.manifest.show','pipeline.manifest.stats'],
+    dispatches: [
+      'pipeline.manifest.append',
+      'pipeline.manifest.archive',
+      'pipeline.manifest.find',
+      'pipeline.manifest.list',
+      'pipeline.manifest.show',
+      'pipeline.manifest.stats',
+    ],
     load: async () => (await import('../commands/manifest.js')).manifestCommand as CommandDef,
   },
   {
@@ -851,13 +1090,48 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'memory',
-    description: 'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
-    dispatches: ['memory.code.auto-link','memory.code.for-memory','memory.code.links','memory.code.memories-for-code','memory.decision.find','memory.decision.store','memory.digest','memory.doctor','memory.fetch','memory.find','memory.graph.add','memory.graph.context','memory.graph.neighbors','memory.graph.related','memory.graph.remove','memory.graph.show','memory.graph.stats','memory.graph.trace','memory.learning.find','memory.learning.store','memory.link','memory.llm-status','memory.observe','memory.pattern.find','memory.pattern.store','memory.pending-verify','memory.reason.similar','memory.reason.why','memory.search.hybrid','memory.timeline','memory.verify','memory.watch'],
+    description:
+      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
+    dispatches: [
+      'memory.code.auto-link',
+      'memory.code.for-memory',
+      'memory.code.links',
+      'memory.code.memories-for-code',
+      'memory.decision.find',
+      'memory.decision.store',
+      'memory.digest',
+      'memory.doctor',
+      'memory.fetch',
+      'memory.find',
+      'memory.graph.add',
+      'memory.graph.context',
+      'memory.graph.neighbors',
+      'memory.graph.related',
+      'memory.graph.remove',
+      'memory.graph.show',
+      'memory.graph.stats',
+      'memory.graph.trace',
+      'memory.learning.find',
+      'memory.learning.store',
+      'memory.link',
+      'memory.llm-status',
+      'memory.observe',
+      'memory.pattern.find',
+      'memory.pattern.store',
+      'memory.pending-verify',
+      'memory.reason.similar',
+      'memory.reason.why',
+      'memory.search.hybrid',
+      'memory.timeline',
+      'memory.verify',
+      'memory.watch',
+    ],
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
   },
   {
     name: 'merge-close',
-    description: 'Re-judge one PR\'s cleo/merge-close status now, in the foreground: posts it on an open PR\'s head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed',
+    description:
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
     dispatches: [],
     load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
   },
@@ -869,15 +1143,18 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'agents-v2',
-    description: 'Register existing .cant agent files into signaldock.db (idempotent, conflict-safe)',
+    description:
+      'Register existing .cant agent files into signaldock.db (idempotent, conflict-safe)',
     dispatches: [],
-    load: async () => (await import('../commands/migrate-agents-v2.js')).migrateAgentsV2Command as CommandDef,
+    load: async () =>
+      (await import('../commands/migrate-agents-v2.js')).migrateAgentsV2Command as CommandDef,
   },
   {
     name: 'migrate',
     description: 'Data migration utilities',
     dispatches: ['admin.migrate'],
-    load: async () => (await import('../commands/migrate-claude-mem.js')).migrateClaudeMemCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/migrate-claude-mem.js')).migrateClaudeMemCommand as CommandDef,
   },
   {
     name: 'next',
@@ -888,61 +1165,161 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'nexus',
     description: 'Cross-project NEXUS operations',
-    dispatches: ['nexus.augment','nexus.blockers.show','nexus.brain-anchors','nexus.clusters','nexus.cold-symbols','nexus.context','nexus.contracts-link-tasks','nexus.contracts-show','nexus.contracts-sync','nexus.deps','nexus.diff','nexus.discover','nexus.flows','nexus.full-context','nexus.graph','nexus.hot-nodes','nexus.hot-paths','nexus.impact-full','nexus.init','nexus.list','nexus.orphans.list','nexus.path.show','nexus.permission.set','nexus.projects.clean','nexus.projects.fleet','nexus.projects.list','nexus.projects.register','nexus.projects.remove','nexus.projects.scan','nexus.projects.status','nexus.query-cte','nexus.reconcile','nexus.refresh-bridge','nexus.register','nexus.resolve','nexus.route-map','nexus.search','nexus.shape-check','nexus.share.snapshot.export','nexus.share.snapshot.import','nexus.share.status','nexus.show','nexus.sigil.list','nexus.sigil.sync','nexus.status','nexus.sync','nexus.task-footprint','nexus.task-symbols','nexus.top-entries','nexus.transfer','nexus.transfer.preview','nexus.unregister','nexus.why'],
+    dispatches: [
+      'nexus.augment',
+      'nexus.blockers.show',
+      'nexus.brain-anchors',
+      'nexus.clusters',
+      'nexus.cold-symbols',
+      'nexus.context',
+      'nexus.contracts-link-tasks',
+      'nexus.contracts-show',
+      'nexus.contracts-sync',
+      'nexus.deps',
+      'nexus.diff',
+      'nexus.discover',
+      'nexus.flows',
+      'nexus.full-context',
+      'nexus.graph',
+      'nexus.hot-nodes',
+      'nexus.hot-paths',
+      'nexus.impact-full',
+      'nexus.init',
+      'nexus.list',
+      'nexus.orphans.list',
+      'nexus.path.show',
+      'nexus.permission.set',
+      'nexus.projects.clean',
+      'nexus.projects.fleet',
+      'nexus.projects.list',
+      'nexus.projects.register',
+      'nexus.projects.remove',
+      'nexus.projects.scan',
+      'nexus.projects.status',
+      'nexus.query-cte',
+      'nexus.reconcile',
+      'nexus.refresh-bridge',
+      'nexus.register',
+      'nexus.resolve',
+      'nexus.route-map',
+      'nexus.search',
+      'nexus.shape-check',
+      'nexus.share.snapshot.export',
+      'nexus.share.snapshot.import',
+      'nexus.share.status',
+      'nexus.show',
+      'nexus.sigil.list',
+      'nexus.sigil.sync',
+      'nexus.status',
+      'nexus.sync',
+      'nexus.task-footprint',
+      'nexus.task-symbols',
+      'nexus.top-entries',
+      'nexus.transfer',
+      'nexus.transfer.preview',
+      'nexus.unregister',
+      'nexus.why',
+    ],
     load: async () => (await import('../commands/nexus.js')).nexusCommand as CommandDef,
   },
   {
     name: 'note',
-    description: 'Append a note to a task: cleo note <taskId> "<text>". Alias of cleo update <taskId> --note "<text>"; read notes with cleo show <taskId> --full or cleo focus <taskId>.',
+    description:
+      'Append a note to a task: cleo note <taskId> "<text>". Alias of cleo update <taskId> --note "<text>"; read notes with cleo show <taskId> --full or cleo focus <taskId>.',
     dispatches: ['tasks.update'],
     load: async () => (await import('../commands/note.js')).noteCommand as CommandDef,
   },
   {
     name: 'ops',
-    description: 'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
-    dispatches: ['admin.help','admin.tool-tree'],
+    description:
+      'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
+    dispatches: ['admin.help', 'admin.tool-tree'],
     load: async () => (await import('../commands/ops.js')).opsCommand as CommandDef,
   },
   {
     name: 'orchestrate',
     description: 'Multi-agent orchestration commands',
-    dispatches: ['orchestrate.analyze','orchestrate.approve','orchestrate.bootstrap','orchestrate.classify','orchestrate.context','orchestrate.fanout','orchestrate.fanout.status','orchestrate.handoff','orchestrate.next','orchestrate.parallel','orchestrate.pending','orchestrate.plan','orchestrate.ready','orchestrate.reject','orchestrate.report','orchestrate.spawn','orchestrate.spawn.execute','orchestrate.start','orchestrate.status','orchestrate.unblock.opportunities','orchestrate.validate','orchestrate.waves','orchestrate.worktree.complete','orchestrate.worktree.prune'],
+    dispatches: [
+      'orchestrate.analyze',
+      'orchestrate.approve',
+      'orchestrate.bootstrap',
+      'orchestrate.classify',
+      'orchestrate.context',
+      'orchestrate.fanout',
+      'orchestrate.fanout.status',
+      'orchestrate.handoff',
+      'orchestrate.next',
+      'orchestrate.parallel',
+      'orchestrate.pending',
+      'orchestrate.plan',
+      'orchestrate.ready',
+      'orchestrate.reject',
+      'orchestrate.report',
+      'orchestrate.spawn',
+      'orchestrate.spawn.execute',
+      'orchestrate.start',
+      'orchestrate.status',
+      'orchestrate.unblock.opportunities',
+      'orchestrate.validate',
+      'orchestrate.waves',
+      'orchestrate.worktree.complete',
+      'orchestrate.worktree.prune',
+    ],
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
   },
   {
     name: 'orchestrator',
-    description: 'The system-tier Cleo orchestrator above every project: status (any directory) and register.',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory) and register.',
     dispatches: [],
-    load: async () => (await import('../commands/orchestrator.js')).orchestratorCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/orchestrator.js')).orchestratorCommand as CommandDef,
   },
   {
     name: 'otel',
-    description: 'Lightweight token metrics from .cleo/metrics/TOKEN_USAGE.jsonl (session-level, spawn-level events)',
+    description:
+      'Lightweight token metrics from .cleo/metrics/TOKEN_USAGE.jsonl (session-level, spawn-level events)',
     dispatches: [],
     load: async () => (await import('../commands/otel.js')).otelCommand as CommandDef,
   },
   {
     name: 'phase',
     description: 'Project-level phase lifecycle management',
-    dispatches: ['pipeline.phase.advance','pipeline.phase.delete','pipeline.phase.list','pipeline.phase.rename','pipeline.phase.set','pipeline.phase.show'],
+    dispatches: [
+      'pipeline.phase.advance',
+      'pipeline.phase.delete',
+      'pipeline.phase.list',
+      'pipeline.phase.rename',
+      'pipeline.phase.set',
+      'pipeline.phase.show',
+    ],
     load: async () => (await import('../commands/phase.js')).phaseCommand as CommandDef,
   },
   {
     name: 'pivot',
-    description: 'Record an audited context switch from one task to another (replaces silent reframes)',
+    description:
+      'Record an audited context switch from one task to another (replaces silent reframes)',
     dispatches: ['orchestrate.pivot'],
     load: async () => (await import('../commands/pivot.js')).pivotCommand as CommandDef,
   },
   {
     name: 'plan',
-    description: 'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
+    description:
+      'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
     dispatches: ['tasks.plan'],
     load: async () => (await import('../commands/plan.js')).planCommand as CommandDef,
   },
   {
     name: 'playbook',
     description: 'Playbook runtime operations (run, status, resume, list, create, validate)',
-    dispatches: ['playbook.create','playbook.list','playbook.resume','playbook.run','playbook.status','playbook.validate'],
+    dispatches: [
+      'playbook.create',
+      'playbook.list',
+      'playbook.resume',
+      'playbook.run',
+      'playbook.status',
+      'playbook.validate',
+    ],
     load: async () => (await import('../commands/playbook.js')).playbookCommand as CommandDef,
   },
   {
@@ -960,19 +1337,26 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'provenance',
     description: 'Provenance-graph maintenance: backfill, verify, repair',
-    dispatches: ['provenance.backfill','provenance.verify'],
+    dispatches: ['provenance.backfill', 'provenance.verify'],
     load: async () => (await import('../commands/provenance.js')).provenanceCommand as CommandDef,
   },
   {
     name: 'provider',
     description: 'CAAMP provider registry: list, detect, supports, hooks, inject',
-    dispatches: ['tools.provider.detect','tools.provider.hooks','tools.provider.inject','tools.provider.inject.status','tools.provider.list','tools.provider.supports'],
+    dispatches: [
+      'tools.provider.detect',
+      'tools.provider.hooks',
+      'tools.provider.inject',
+      'tools.provider.inject.status',
+      'tools.provider.list',
+      'tools.provider.supports',
+    ],
     load: async () => (await import('../commands/provider.js')).providerCommand as CommandDef,
   },
   {
     name: 'reason',
     description: 'Reasoning and intelligence operations (impact, timeline)',
-    dispatches: ['tasks.depends','tasks.history','tasks.impact'],
+    dispatches: ['tasks.depends', 'tasks.history', 'tasks.impact'],
     load: async () => (await import('../commands/reason.js')).reasonCommand as CommandDef,
   },
   {
@@ -985,18 +1369,39 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     name: 'refresh-memory',
     description: 'Regenerate .cleo/memory-bridge.md from brain.db',
     dispatches: [],
-    load: async () => (await import('../commands/refresh-memory.js')).refreshMemoryCommand as CommandDef,
+    load: async () =>
+      (await import('../commands/refresh-memory.js')).refreshMemoryCommand as CommandDef,
   },
   {
     name: 'relates',
     description: 'Semantic relationship discovery and management between tasks',
-    dispatches: ['tasks.relates','tasks.relates.add','tasks.relates.add-batch','tasks.relates.remove'],
+    dispatches: [
+      'tasks.relates',
+      'tasks.relates.add',
+      'tasks.relates.add-batch',
+      'tasks.relates.remove',
+    ],
     load: async () => (await import('../commands/relates.js')).relatesCommand as CommandDef,
   },
   {
     name: 'release',
-    description: 'Release lifecycle management — 4-verb pipeline: plan → open → reconcile / rollback. ',
-    dispatches: ['pipeline.release.cancel','pipeline.release.channel.show','pipeline.release.list','pipeline.release.pr-status','pipeline.release.rollback','pipeline.release.rollback.full','pipeline.release.show','release.cut','release.open','release.plan','release.validate-changelog','release.verify-tag','release.write-changelog'],
+    description:
+      'Release lifecycle management — 4-verb pipeline: plan → open → reconcile / rollback. ',
+    dispatches: [
+      'pipeline.release.cancel',
+      'pipeline.release.channel.show',
+      'pipeline.release.list',
+      'pipeline.release.pr-status',
+      'pipeline.release.rollback',
+      'pipeline.release.rollback.full',
+      'pipeline.release.show',
+      'release.cut',
+      'release.open',
+      'release.plan',
+      'release.validate-changelog',
+      'release.verify-tag',
+      'release.write-changelog',
+    ],
     load: async () => (await import('../commands/release.js')).releaseCommand as CommandDef,
   },
   {
@@ -1031,25 +1436,36 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'req',
-    description: 'Manage REQ-ID-addressable acceptance gates on tasks (in-task gates only). For cross-task dependency edges, use `cleo update <id> --add-depends <ids>` or `cleo update <id> --add-relates <id>:blocks` (gh-394).',
-    dispatches: ['tasks.req.add','tasks.req.list','tasks.req.move','tasks.req.replace'],
+    description:
+      'Manage REQ-ID-addressable acceptance gates on tasks (in-task gates only). For cross-task dependency edges, use `cleo update <id> --add-depends <ids>` or `cleo update <id> --add-relates <id>:blocks` (gh-394).',
+    dispatches: ['tasks.req.add', 'tasks.req.list', 'tasks.req.move', 'tasks.req.replace'],
     load: async () => (await import('../commands/req.js')).reqCommand as CommandDef,
   },
   {
     name: 'research',
     description: 'Research commands and manifest operations',
-    dispatches: ['pipeline.manifest.append','pipeline.manifest.archive','pipeline.manifest.find','pipeline.manifest.list','pipeline.manifest.show','pipeline.manifest.stats','pipeline.manifest.update'],
+    dispatches: [
+      'pipeline.manifest.append',
+      'pipeline.manifest.archive',
+      'pipeline.manifest.find',
+      'pipeline.manifest.list',
+      'pipeline.manifest.show',
+      'pipeline.manifest.stats',
+      'pipeline.manifest.update',
+    ],
     load: async () => (await import('../commands/research.js')).researchCommand as CommandDef,
   },
   {
     name: 'restore',
-    description: 'Restore from backup or restore tasks from terminal states (archived, cancelled, completed)',
-    dispatches: ['admin.backup','tasks.restore'],
+    description:
+      'Restore from backup or restore tasks from terminal states (archived, cancelled, completed)',
+    dispatches: ['admin.backup', 'tasks.restore'],
     load: async () => (await import('../commands/restore.js')).restoreCommand as CommandDef,
   },
   {
     name: 'resume',
-    description: 'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+    description:
+      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1061,19 +1477,22 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'review',
-    description: 'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+    description:
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {
     name: 'roadmap',
-    description: 'Generate project roadmap from task provenance — epics grouped by status with progress',
+    description:
+      'Generate project roadmap from task provenance — epics grouped by status with progress',
     dispatches: ['admin.roadmap'],
     load: async () => (await import('../commands/roadmap.js')).roadmapCommand as CommandDef,
   },
   {
     name: 'run',
-    description: 'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+    description:
+      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
     dispatches: [],
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
@@ -1086,7 +1505,16 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'saga',
     description: 'Saga management — above-Epic grouping tier (ADR-073)',
-    dispatches: ['tasks.saga.add','tasks.saga.create','tasks.saga.detach','tasks.saga.list','tasks.saga.members','tasks.saga.reconcile','tasks.saga.repair','tasks.saga.rollup'],
+    dispatches: [
+      'tasks.saga.add',
+      'tasks.saga.create',
+      'tasks.saga.detach',
+      'tasks.saga.list',
+      'tasks.saga.members',
+      'tasks.saga.reconcile',
+      'tasks.saga.repair',
+      'tasks.saga.rollup',
+    ],
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
   },
   {
@@ -1103,7 +1531,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'selfimprove',
-    description: 'Self-improvement loop — replay a canned dogfood scenario, diff vs golden, and surface ',
+    description:
+      'Self-improvement loop — replay a canned dogfood scenario, diff vs golden, and surface ',
     dispatches: ['selfimprove.run'],
     load: async () => (await import('../commands/selfimprove.js')).selfimproveCommand as CommandDef,
   },
@@ -1128,18 +1557,37 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'session',
     description: 'Manage work sessions',
-    dispatches: ['session.adopt','session.context.drift','session.decision.log','session.end','session.find','session.gc','session.handoff.show','session.lint','session.list','session.record.assumption','session.record.decision','session.resume','session.show','session.start','session.status','session.suspend'],
+    dispatches: [
+      'session.adopt',
+      'session.context.drift',
+      'session.decision.log',
+      'session.end',
+      'session.find',
+      'session.gc',
+      'session.handoff.show',
+      'session.lint',
+      'session.list',
+      'session.record.assumption',
+      'session.record.decision',
+      'session.resume',
+      'session.show',
+      'session.start',
+      'session.status',
+      'session.suspend',
+    ],
     load: async () => (await import('../commands/session.js')).sessionCommand as CommandDef,
   },
   {
     name: 'setup',
-    description: 'Interactive setup wizard — runs every section in canonical order (llm → system-one → models-roles → identity → sentient → project-conventions → harness → brain → integrations → telemetry → verification); system-one is optional. Use --section <name> for a single section, --non-interactive with section-specific flags to configure without prompts, --config-json for fully scripted setup, or --reset to reconfigure already-set sections.',
+    description:
+      'Interactive setup wizard — runs every section in canonical order (llm → system-one → models-roles → identity → sentient → project-conventions → harness → brain → integrations → telemetry → verification); system-one is optional. Use --section <name> for a single section, --non-interactive with section-specific flags to configure without prompts, --config-json for fully scripted setup, or --reset to reconfigure already-set sections.',
     dispatches: [],
     load: async () => (await import('../commands/setup.js')).setupCommand as CommandDef,
   },
   {
     name: 'show',
-    description: 'Show task details by ID. Accepts SEVERAL ids — `cleo show T1 T2 T3` returns them in one envelope and pays CLI startup once instead of per task (gh#1207). MVI-projected (id + title + status + key metadata) by default; pass --verbose / --full to receive the complete record with description, acceptance, verification, evidence, etc. (T9922)',
+    description:
+      'Show task details by ID. Accepts SEVERAL ids — `cleo show T1 T2 T3` returns them in one envelope and pays CLI startup once instead of per task (gh#1207). MVI-projected (id + title + status + key metadata) by default; pass --verbose / --full to receive the complete record with description, acceptance, verification, evidence, etc. (T9922)',
     dispatches: ['tasks.show'],
     load: async () => (await import('../commands/show.js')).showCommand as CommandDef,
   },
@@ -1152,25 +1600,45 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'skills',
     description: 'Skill management: list, search, validate, info, install',
-    dispatches: ['tools.skill.catalog','tools.skill.dependencies','tools.skill.dispatch','tools.skill.doctor.diagnose','tools.skill.federated.find','tools.skill.find','tools.skill.import.hermes','tools.skill.install','tools.skill.list','tools.skill.migrate','tools.skill.precedence','tools.skill.prune.telemetry','tools.skill.refresh','tools.skill.show','tools.skill.spawn.providers','tools.skill.stats','tools.skill.uninstall','tools.skill.verify'],
+    dispatches: [
+      'tools.skill.catalog',
+      'tools.skill.dependencies',
+      'tools.skill.dispatch',
+      'tools.skill.doctor.diagnose',
+      'tools.skill.federated.find',
+      'tools.skill.find',
+      'tools.skill.import.hermes',
+      'tools.skill.install',
+      'tools.skill.list',
+      'tools.skill.migrate',
+      'tools.skill.precedence',
+      'tools.skill.prune.telemetry',
+      'tools.skill.refresh',
+      'tools.skill.show',
+      'tools.skill.spawn.providers',
+      'tools.skill.stats',
+      'tools.skill.uninstall',
+      'tools.skill.verify',
+    ],
     load: async () => (await import('../commands/skills.js')).skillsCommand as CommandDef,
   },
   {
     name: 'snapshot',
     description: 'Export/import task state snapshots for multi-contributor sharing',
-    dispatches: ['admin.export','admin.import'],
+    dispatches: ['admin.export', 'admin.import'],
     load: async () => (await import('../commands/snapshot.js')).snapshotCommand as CommandDef,
   },
   {
     name: 'start',
-    description: 'Start working on a task (sets it as the current task and takes your session\'s claim lease)',
+    description:
+      "Start working on a task (sets it as the current task and takes your session's claim lease)",
     dispatches: ['tasks.start'],
     load: async () => (await import('../commands/start.js')).startCommand as CommandDef,
   },
   {
     name: 'stats',
     description: 'Project statistics (counts, completion rates, velocity)',
-    dispatches: ['admin.stats','check.workflow.compliance'],
+    dispatches: ['admin.stats', 'check.workflow.compliance'],
     load: async () => (await import('../commands/stats.js')).statsCommand as CommandDef,
   },
   {
@@ -1182,7 +1650,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'sticky',
     description: 'Manage sticky notes - quick project-wide ephemeral captures',
-    dispatches: ['sticky.add','sticky.archive','sticky.convert','sticky.list','sticky.purge','sticky.show'],
+    dispatches: [
+      'sticky.add',
+      'sticky.archive',
+      'sticky.convert',
+      'sticky.list',
+      'sticky.purge',
+      'sticky.show',
+    ],
     load: async () => (await import('../commands/sticky.js')).stickyCommand as CommandDef,
   },
   {
@@ -1194,13 +1669,21 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'sync',
     description: 'External task synchronisation management',
-    dispatches: ['tasks.sync.links','tasks.sync.links.remove','tasks.sync.reconcile'],
+    dispatches: ['tasks.sync.links', 'tasks.sync.links.remove', 'tasks.sync.reconcile'],
     load: async () => (await import('../commands/sync.js')).syncCommand as CommandDef,
   },
   {
     name: 'tasks',
     description: 'Task query namespace: show, find, next, current, plan, analyze, slice, changeset',
-    dispatches: ['tasks.analyze','tasks.current','tasks.find','tasks.next','tasks.plan','tasks.show','tasks.slice'],
+    dispatches: [
+      'tasks.analyze',
+      'tasks.current',
+      'tasks.find',
+      'tasks.next',
+      'tasks.plan',
+      'tasks.show',
+      'tasks.slice',
+    ],
     load: async () => (await import('../commands/tasks.js')).tasksCommand as CommandDef,
   },
   {
@@ -1211,19 +1694,21 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'templates',
-    description: 'TemplateManifest SSoT registry surface (list, show, install, upgrade, diff, validate)',
+    description:
+      'TemplateManifest SSoT registry surface (list, show, install, upgrade, diff, validate)',
     dispatches: [],
     load: async () => (await import('../commands/templates.js')).templatesCommand as CommandDef,
   },
   {
     name: 'testing',
     description: 'Validate testing protocol compliance',
-    dispatches: ['check.manifest','check.protocol','check.test','check.test.run'],
+    dispatches: ['check.manifest', 'check.protocol', 'check.test', 'check.test.run'],
     load: async () => (await import('../commands/testing.js')).testingCommand as CommandDef,
   },
   {
     name: 'token',
-    description: 'Provider-aware token telemetry from tasks.db (historical, per-operation tracking)',
+    description:
+      'Provider-aware token telemetry from tasks.db (historical, per-operation tracking)',
     dispatches: ['admin.token'],
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
   },
@@ -1235,19 +1720,22 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'tui',
-    description: 'Launch the Pi-powered terminal cockpit (keyboard-first Kanban over the daemon /v1 gateway)',
+    description:
+      'Launch the Pi-powered terminal cockpit (keyboard-first Kanban over the daemon /v1 gateway)',
     dispatches: [],
     load: async () => (await import('../commands/tui.js')).tuiCommand as CommandDef,
   },
   {
     name: 'update',
-    description: 'Update a task. Safe under concurrent invocation — retries on SQLITE_BUSY up to 4 attempts (gh#391).',
-    dispatches: ['tasks.show','tasks.update'],
+    description:
+      'Update a task. Safe under concurrent invocation — retries on SQLITE_BUSY up to 4 attempts (gh#391).',
+    dispatches: ['tasks.show', 'tasks.update'],
     load: async () => (await import('../commands/update.js')).updateCommand as CommandDef,
   },
   {
     name: 'upgrade',
-    description: 'Unified project maintenance (storage migration, schema repair, structural fixes, doc refresh)',
+    description:
+      'Unified project maintenance (storage migration, schema repair, structural fixes, doc refresh)',
     dispatches: [],
     load: async () => (await import('../commands/upgrade.js')).upgradeCommand as CommandDef,
   },
@@ -1272,7 +1760,16 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'worktree',
     description: 'Inspect and manage CLEO-attached git worktrees. ',
-    dispatches: ['worktree.adopt','worktree.destroy','worktree.forceUnlock','worktree.list','worktree.preserveReports','worktree.prune','worktree.publish','worktree.sweepMerged'],
+    dispatches: [
+      'worktree.adopt',
+      'worktree.destroy',
+      'worktree.forceUnlock',
+      'worktree.list',
+      'worktree.preserveReports',
+      'worktree.prune',
+      'worktree.publish',
+      'worktree.sweepMerged',
+    ],
     load: async () => (await import('../commands/worktree.js')).worktreeCommand as CommandDef,
   },
 ] as const;
