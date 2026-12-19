@@ -1549,39 +1549,6 @@ export class MemoryHandler implements DomainHandler {
 
     try {
       switch (operation) {
-        case 'usage.report': {
-          const memoryId = paramString(params, 'memoryId');
-          const taskId = paramString(params, 'taskId');
-          const used = paramBool(params, 'used');
-          if (
-            !memoryId ||
-            !taskId ||
-            used === undefined ||
-            Object.keys(params ?? {}).some((key) => !['memoryId', 'taskId', 'used'].includes(key))
-          ) {
-            return errorResult(
-              'mutate',
-              'memory',
-              operation,
-              // @sync-invariant none:input-shape explicit reports require only these three typed scalars
-              'E_INVALID_INPUT',
-              'memoryId, taskId and an explicit boolean used are required; other report fields are not supported.',
-              startTime,
-            );
-          }
-          const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-          return wrapResult(
-            {
-              success: true,
-              data: await reportMemoryUsage(projectRoot, { memoryId, taskId, used }),
-            },
-            'mutate',
-            'memory',
-            operation,
-            startTime,
-          );
-        }
-
         case 'observe': {
           const text = paramStringRequired(params, 'text');
           if (!text) {
@@ -2282,7 +2249,6 @@ export class MemoryHandler implements DomainHandler {
       ],
       mutate: [
         'observe',
-        'usage.report',
         'decision.store',
         'pattern.store',
         'learning.store',
