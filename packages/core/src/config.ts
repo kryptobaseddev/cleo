@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
+import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
 import { CleoError } from './errors.js';
 // Import from the dependency-free leaf (NOT ./llm/role-resolver.js) so this
@@ -327,6 +328,13 @@ export async function loadConfig(cwd?: string): Promise<CleoConfig> {
  *   callers that need provenance should follow that thread.
  */
 export async function getConfigValue<T>(path: string, cwd?: string): Promise<ResolvedValue<T>> {
+  const reserved = await reservedResumeAnchorsRegistry(path);
+  if (reserved) {
+    // @sync-invariant none:input-shape the cascade has no source for a manifest-only key
+    throw reserved.projectResumeAnchorsRefusal(
+      `${path} has no cascade source; read it with --scope project.`,
+    );
+  }
   path = resolveLegacyConfigKey(path);
   // Check environment variables first
   for (const [envKey, configPath] of Object.entries(ENV_MAP)) {
@@ -373,6 +381,10 @@ export async function getConfigValue<T>(path: string, cwd?: string): Promise<Res
  * @task T4789
  */
 export async function getRawConfigValue(key: string, cwd?: string): Promise<unknown> {
+  const reserved = await reservedResumeAnchorsRegistry(key);
+  if (reserved) {
+    return reserved.getConfigValue(key, { scope: 'project', projectRoot: cwd ?? '' });
+  }
   const configPath = getConfigPath(cwd);
   const config = await readJson<Record<string, unknown>>(configPath);
   if (!config) return undefined;
@@ -415,6 +427,98 @@ export function parseConfigValue(value: unknown): unknown {
   }
 }
 
+/** The config registry module, loaded only for the reserved namespace. */
+type ConfigRegistry = typeof import('./config/registry.js');
+
+/**
+ * Load the registry when a key addresses the reserved resume-anchor
+ * namespace (T15144). The cheap `project` segment test keeps the registry and
+ * its schemas off every ordinary config read; the registry owns the predicate.
+ */
+async function reservedResumeAnchorsRegistry(key: string): Promise<ConfigRegistry | null> {
+  if (key.trim().split('.')[0] !== 'project') return null;
+  const registry = await import('./config/registry.js');
+  return registry.isProjectResumeAnchorsKey(key) ? registry : null;
+}
+
+/** Minimal shape check; the identity-bound writer validates the full declaration. */
+function isAnchorsShape(value: unknown): value is ProjectResumeAnchors {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'schemaVersion' in value &&
+    'projectId' in value &&
+    'rootTaskIds' in value &&
+    'source' in value
+  );
+}
+
+/**
+ * Parse the strict `{ expectedProjectId, anchors }` request: JSON text or an
+ * object, exactly those two keys, anchors a declaration or explicit null.
+ */
+function parseResumeAnchorsRequest(
+  registry: ConfigRegistry,
+  value: unknown,
+): { expectedProjectId: string; anchors: ProjectResumeAnchors | null } {
+  let request: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      request = JSON.parse(value) as unknown;
+    } catch {
+      // @sync-invariant none:input-shape unparseable request text is refused before any read or write
+      throw registry.projectResumeAnchorsRefusal('The resume-anchor request is not valid JSON.');
+    }
+  }
+  if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+    // @sync-invariant none:input-shape a non-object request is refused before any read or write
+    throw registry.projectResumeAnchorsRefusal('The resume-anchor request must be a JSON object.');
+  }
+  const keys = Object.keys(request).sort();
+  const expectedProjectId = 'expectedProjectId' in request ? request.expectedProjectId : undefined;
+  const anchors = 'anchors' in request ? request.anchors : undefined;
+  if (
+    keys.join(',') !== 'anchors,expectedProjectId' ||
+    typeof expectedProjectId !== 'string' ||
+    (anchors !== null && !isAnchorsShape(anchors))
+  ) {
+    // @sync-invariant none:input-shape partial, extra or unsupported fields never clear implicitly
+    throw registry.projectResumeAnchorsRefusal(
+      'The request needs exactly expectedProjectId and anchors (a declaration, or null to clear).',
+    );
+  }
+  return { expectedProjectId, anchors };
+}
+
+/**
+ * Replace or explicitly clear project resume anchors in `.cleo/project.json`
+ * through the identity-bound manifest writer (T15144). Only the exact key, the
+ * project scope and an explicit root are accepted; no runtime config file is
+ * read or written. The value returned is the writer's committed readback.
+ */
+async function setProjectResumeAnchors(
+  registry: ConfigRegistry,
+  key: string,
+  value: unknown,
+  cwd: string | undefined,
+  opts: { global?: boolean } | undefined,
+): Promise<{ key: string; value: unknown; scope: 'project' }> {
+  if (key.trim() !== registry.PROJECT_RESUME_ANCHORS_KEY || opts?.global || cwd === undefined) {
+    // @sync-invariant none:input-shape nested, global or rootless forms are refused before any write
+    throw registry.projectResumeAnchorsRefusal(
+      `${key} is written only as ${registry.PROJECT_RESUME_ANCHORS_KEY} with --scope project and an explicit project root.`,
+    );
+  }
+  const request = parseResumeAnchorsRequest(registry, value);
+  const { writeProjectResumeAnchors } = await import('./project-info.js');
+  return {
+    key: registry.PROJECT_RESUME_ANCHORS_KEY,
+    scope: 'project',
+    value: writeProjectResumeAnchors(cwd, request.expectedProjectId, request.anchors),
+  };
+}
+
 /**
  * Set a config value in the project or global config file (dot-notation supported).
  * Creates intermediate objects as needed. Parses string values into
@@ -428,6 +532,8 @@ export async function setConfigValue(
   cwd?: string,
   opts?: { global?: boolean },
 ): Promise<{ key: string; value: unknown; scope: 'project' | 'global' }> {
+  const reserved = await reservedResumeAnchorsRegistry(key);
+  if (reserved) return setProjectResumeAnchors(reserved, key, value, cwd, opts);
   // T13787: the override cap is owner-only and sealed outside config.json.
   if (key === 'evidence.overrideCapPerSession') {
     const [{ refuseOverrideCapWrite }, { getProjectRoot }] = await Promise.all([
