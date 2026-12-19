@@ -7,11 +7,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
 import { estimateTokens } from '@cleocode/lafs';
+import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
@@ -44,7 +46,16 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
   };
 });
 
+import { writeProjectResumeAnchors } from '../../project-info.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
+import {
+  appendConduitAttachmentVersion,
+  ensureConduitDoc,
+  upsertConduitDocHead,
+} from '../../store/conduit-doc-history.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
@@ -59,11 +70,60 @@ import {
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
 
+/** Persist a real pinned document and its native identity/head in the fixture project. */
+async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
+  const bytes = Buffer.from(content);
+  const metadata = await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+    'task',
+    'T9000',
+    'resume-anchor-fixture',
+    projectRoot,
+    { slug: 'project-work-index', type: 'reference' },
+  );
+  if (metadata.attachment.kind !== 'blob') throw new Error('Expected a native blob fixture');
+  const { uid } = await ensureConduitDoc(projectRoot, {
+    slug: 'project-work-index',
+    authorAgentId: 'resume-anchor-fixture',
+    content: bytes,
+  });
+  const version = await appendConduitAttachmentVersion(projectRoot, {
+    attachmentUid: uid,
+    parentVersionUid: null,
+    authorAgentId: 'resume-anchor-fixture',
+    storageKey: metadata.attachment.storageKey,
+    contentHash: metadata.sha256,
+    originalSize: bytes.length,
+    compressedSize: bytes.length,
+    tokens: 8,
+  });
+  await upsertConduitDocHead(projectRoot, {
+    attachmentUid: uid,
+    headVersionUid: version.uid,
+    headHlc: '0000000000001-000000-fixture',
+  });
+  return { kind: 'document' as const, slug: 'project-work-index', sha256: metadata.sha256 };
+}
+
+/** The explicit project declaration, independent of sessions, persona or board selection. */
+function anchors(overrides: Partial<ProjectResumeAnchors> = {}): ProjectResumeAnchors {
+  return {
+    schemaVersion: 1,
+    projectId: ANCHOR_PROJECT,
+    rootTaskIds: ['T9000'],
+    source: { kind: 'task', id: 'T9007' },
+    continuation: { kind: 'task', id: 'T9001' },
+    ...overrides,
+  };
+}
+
 /** Open filler tasks past the briefing cap. */
 const FILLER = OPEN_SCOPE_TASK_CAP + 100;
 const AT = '2026-01-01T00:00:00.000Z';
 const FUTURE = '2099-01-01T00:00:00.000Z';
 const PAST = '2026-01-02T00:00:00.000Z';
+const ANCHOR_PROJECT = 'resume-anchor-project-a';
 
 let root: string;
 
@@ -195,6 +255,14 @@ beforeEach(async () => {
       verification: { enabled: false },
     }),
   );
+  await writeFile(
+    join(root, '.cleo', 'project.json'),
+    formatProjectManifest({ schemaVersion: 1, id: ANCHOR_PROJECT, name: 'Resume fixture' }),
+  );
+  await writeFile(
+    join(root, '.cleo', 'project-info.json'),
+    JSON.stringify({ projectId: ANCHOR_PROJECT }),
+  );
   await seed();
 });
 
@@ -204,6 +272,325 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+describe('project anchors beyond recent sessions', () => {
+  beforeEach(() => {
+    const sandbox = process.env.CLEO_TEST_ALLOWED_DB_ROOTS;
+    if (!sandbox) throw new Error('Anchor fixtures require the standard Vitest sandbox');
+    const inside = relative(sandbox, root);
+    expect(inside).not.toMatch(/^\.\.(?:[\\/]|$)/);
+    expect(isAbsolute(inside)).toBe(false);
+    expect(process.env.CLEO_TEST_ENV_SANITIZED).toBe('1');
+    expect(resolveDualScopeDbPath('project', root)).toBe(join(root, '.cleo', 'cleo.db'));
+    expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
+  });
+
+  it('reads an old portable declaration after 55 newer workers and physical reopen without a seed', async () => {
+    const index = await anchorDocument();
+    const receipt = writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index }));
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 55; i++)
+      await accessor.upsertSingleSession({
+        ...session(`ses_new_worker_${i}`, 'ended'),
+        endedAt: `2026-02-${String(1 + Math.floor(i / 24)).padStart(2, '0')}T${String(i % 24).padStart(2, '0')}:00:00.000Z`,
+        handoffJson: JSON.stringify({
+          lastTask: `T${20000 + i}`,
+          note: 'Historical worker says a different workstream is the whole project.',
+        }),
+      });
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    const summary = await computeResumeSummary(root);
+    const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+    expect(board.tasks.items.map((row) => row.id)).not.toContain('T9000');
+    expect(board.projectHandoff).toMatchObject({ sessionsRead: 50, truncated: true });
+    expect(summary.projectAnchors).toMatchObject({
+      status: 'valid',
+      projectId: ANCHOR_PROJECT,
+      expectedProjectId: ANCHOR_PROJECT,
+      file: join(root, '.cleo', 'project.json'),
+      sha256: receipt.sha256,
+      authority: 'unassessed',
+      roots: [
+        {
+          reference: { kind: 'task', id: 'T9000' },
+          status: 'resolved',
+          task: { id: 'T9000', title: 'Board epic', status: 'blocked' },
+        },
+      ],
+      index: {
+        reference: index,
+        status: 'resolved',
+        document: { sha256: index.sha256, contentVerified: false },
+      },
+      continuation: {
+        reference: { kind: 'task', id: 'T9001' },
+        status: 'resolved',
+        task: { claim: { sessionId: 'ses_live', live: true }, liveness: 'unknown' },
+      },
+      source: {
+        reference: { kind: 'task', id: 'T9007' },
+        task: {
+          lastEvidence: {
+            gate: 'implemented',
+            atoms: ['commit:aaaaaaa'],
+            capturedAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(summary.projectAnchors.index?.document?.docUid).toBeTruthy();
+    expect(summary.projectAnchors.index?.document?.headVersionUid).toBeTruthy();
+    expect(board.summary.projectAnchors).toEqual(summary.projectAnchors);
+    expect(
+      createHash('sha256')
+        .update(await readFile(receipt.file))
+        .digest('hex'),
+    ).toBe(receipt.sha256);
+  });
+
+  it('keeps current task, PR head/stale verdicts and unknown actor liveness above conflicting history', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleSession({
+      ...session('ses_old_anchor', 'ended'),
+      handoffJson: JSON.stringify({
+        lastTask: 'T9007',
+        note: 'T9007 is complete; old PR approved and worker alive.',
+      }),
+    });
+    await linkTaskPr(
+      root,
+      { taskId: 'T9007', prNumber: 77 },
+      {
+        readPr: async () => ({ headSha: 'b'.repeat(40), state: 'OPEN', ciState: 'pending' }),
+      },
+      { CLEO_AGENT_ID: 'fixture' },
+    );
+    await accessor.appendLog({
+      action: 'review.verdict',
+      taskId: 'T9007',
+      actor: 'fixture-reviewer',
+      timestamp: AT,
+      details: {
+        id: 'fixture-old-verdict',
+        taskId: 'T9007',
+        ac: 'AC1',
+        prNumber: 77,
+        headSha: 'a'.repeat(40),
+        verdict: 'met',
+        reason: 'Historical fixture only',
+        reviewer: { sessionId: 'ses_fixture_review', agentId: 'fixture-reviewer' },
+        createdAt: AT,
+      },
+    });
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9007', 'T9002'] }));
+    const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+    expect(board.summary.projectAnchors.roots[0]).toMatchObject({
+      status: 'resolved',
+      task: {
+        status: 'proposed',
+        liveness: 'unknown',
+        claim: null,
+        linkedPrs: [
+          {
+            headSha: 'b'.repeat(40),
+            ciState: 'pending',
+            staleVerdictCount: 1,
+            verdicts: [{ stale: true }],
+          },
+        ],
+      },
+    });
+    expect(board.summary.projectAnchors.roots[1]).toMatchObject({
+      task: {
+        stateClass: 'paused',
+        claim: { sessionId: 'ses_gone', live: false },
+        liveness: 'unknown',
+      },
+    });
+    expect(board.summary.totals.all).toBe((await computeResumeSummary(root)).totals.all);
+    expect(board.tasks.coverage).toMatchObject({ limit: 1, returned: 1, truncated: true });
+    expect(board.tasks.coverage.nextCursor).toBeTruthy();
+  });
+
+  it('resolves duplicate task IDs and document slugs only inside the explicit project', async () => {
+    const other = await mkdtemp(join(tmpdir(), 'cleo-anchor-other-'));
+    try {
+      await mkdir(join(other, '.cleo'), { recursive: true });
+      await writeFile(
+        join(other, '.cleo', 'project.json'),
+        formatProjectManifest({
+          schemaVersion: 1,
+          id: 'resume-anchor-project-b',
+          name: 'Other fixture',
+        }),
+      );
+      await (await getTaskAccessor(other)).upsertSingleTask(
+        task('T9000', { title: 'Foreign root' }),
+      );
+      await anchorDocument(other, '# Foreign index\n');
+      await (await getBrainAccessor(other)).addDecision({
+        id: 'D8124',
+        type: 'process',
+        decision: 'Foreign rule',
+        rationale: 'Foreign fixture',
+        confidence: 'high',
+        outcome: 'success',
+        sourceConfidence: 'owner',
+        verified: true,
+      });
+      await (await getBrainAccessor(root)).addDecision({
+        id: 'D8124',
+        type: 'process',
+        decision: 'Local proposal',
+        rationale: 'Local fixture',
+        confidence: 'low',
+        outcome: 'pending',
+        sourceConfidence: 'agent',
+        verified: false,
+      });
+      const index = await anchorDocument();
+      writeProjectResumeAnchors(
+        root,
+        ANCHOR_PROJECT,
+        anchors({ index, source: { kind: 'decision', id: 'D8124' } }),
+      );
+      vi.stubEnv('CLEO_ROOT', other);
+      const result = (await computeResumeSummary(root)).projectAnchors;
+      expect(result).toMatchObject({
+        projectId: ANCHOR_PROJECT,
+        roots: [{ task: { title: 'Board epic' } }],
+        index: { status: 'resolved', document: { sha256: index.sha256 } },
+        source: {
+          status: 'resolved',
+          decision: { outcome: 'pending', sourceConfidence: 'agent', verified: false },
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain('Foreign root');
+    } finally {
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      await closeAllDatabases();
+      await rm(other, { recursive: true, force: true });
+    }
+  });
+
+  it('discloses an absent declaration with the exact readable manifest hash', async () => {
+    const raw = await readFile(join(root, '.cleo', 'project.json'));
+    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+      status: 'absent',
+      projectId: ANCHOR_PROJECT,
+      sha256: createHash('sha256').update(raw).digest('hex'),
+      roots: [],
+      authority: 'unassessed',
+    });
+  });
+
+  it('discloses a missing manifest without selecting recent handoffs as anchors', async () => {
+    await rm(join(root, '.cleo', 'project.json'));
+    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+      status: 'absent',
+      sha256: null,
+      roots: [],
+    });
+  });
+
+  it.each([
+    ['malformed', { ...anchors(), rootTaskIds: ['../../foreign'] }],
+    ['unsupported', { ...anchors(), schemaVersion: 2 }],
+    ['foreign', { ...anchors(), projectId: 'resume-anchor-project-b' }],
+  ])('preserves the distinct %s declaration diagnostic and exact source bytes', async (status, declaration) => {
+    const raw = formatProjectManifest({
+      schemaVersion: 1,
+      id: ANCHOR_PROJECT,
+      name: 'Resume fixture',
+      resumeAnchors: declaration,
+    });
+    await writeFile(join(root, '.cleo', 'project.json'), raw);
+    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+      status,
+      roots: [],
+      sha256: createHash('sha256').update(raw).digest('hex'),
+      authority: 'unassessed',
+    });
+  });
+
+  it('reports unavailable manifest reads without hiding the whole board', async () => {
+    await rm(join(root, '.cleo', 'project.json'));
+    await mkdir(join(root, '.cleo', 'project.json'));
+    const summary = await computeResumeSummary(root);
+    expect(summary.projectAnchors).toMatchObject({
+      status: 'unavailable',
+      sha256: null,
+      roots: [],
+    });
+    expect(summary.projectAnchors.reason).toBeTruthy();
+    expect(summary.totals.all).toBeGreaterThan(FILLER);
+  });
+
+  it('names missing task, index and decision references without borrowing another source', async () => {
+    writeProjectResumeAnchors(
+      root,
+      ANCHOR_PROJECT,
+      anchors({
+        rootTaskIds: ['T99999'],
+        index: { kind: 'document', slug: 'missing-index', sha256: '0'.repeat(64) },
+        source: { kind: 'decision', id: 'D99999' },
+      }),
+    );
+    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+      status: 'valid',
+      roots: [{ status: 'missing' }],
+      index: { status: 'missing' },
+      source: { status: 'missing' },
+      authority: 'unassessed',
+    });
+  });
+
+  it('distinguishes a document hash mismatch and retains actual UID/head/hash provenance', async () => {
+    const index = await anchorDocument();
+    writeProjectResumeAnchors(
+      root,
+      ANCHOR_PROJECT,
+      anchors({ index: { ...index, sha256: '0'.repeat(64) } }),
+    );
+    const result = (await computeResumeSummary(root)).projectAnchors.index;
+    expect(result).toMatchObject({
+      reference: { ...index, sha256: '0'.repeat(64) },
+      status: 'mismatched',
+      document: { sha256: index.sha256, contentVerified: false },
+    });
+    expect(result?.document?.docUid).toBeTruthy();
+    expect(result?.document?.headVersionUid).toBeTruthy();
+  });
+
+  it('retains an actual decision source confidence and verification without granting authority', async () => {
+    await (await getBrainAccessor(root)).addDecision({
+      id: 'D8123',
+      type: 'process',
+      decision: 'Owner titled source is an agent proposal',
+      rationale: 'Synthetic provenance control',
+      confidence: 'medium',
+      outcome: 'pending',
+      sourceConfidence: 'agent',
+      verified: false,
+    });
+    writeProjectResumeAnchors(
+      root,
+      ANCHOR_PROJECT,
+      anchors({ source: { kind: 'decision', id: 'D8123' } }),
+    );
+    const result = (await computeResumeSummary(root)).projectAnchors;
+    expect(result).toMatchObject({
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      source: {
+        status: 'resolved',
+        decision: { id: 'D8123', sourceConfidence: 'agent', verified: false, outcome: 'pending' },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('Owner titled source');
+  });
 });
 
 it('pages Git refs and five anomalies within the cold resume budget (T14994)', async () => {

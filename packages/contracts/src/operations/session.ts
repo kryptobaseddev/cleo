@@ -10,6 +10,7 @@
  * @task T975 — typed-dispatch migration (Wave D · T962)
  */
 
+import type { ResumeSummary } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -492,6 +493,8 @@ export interface SessionBriefingCurrentTask {
  * @task T1616 — docs context pillar
  */
 export interface SessionBriefingShowResult {
+  /** Shared pre-budget project board summary, including portable anchor/source diagnostics. */
+  resume?: ResumeSummary;
   /** Last ended session info, or null when no previous session exists. */
   lastSession: SessionBriefingLastSession | null;
   /** Currently active task, or null when no task is focused. */
