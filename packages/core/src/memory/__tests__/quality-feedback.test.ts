@@ -10,7 +10,6 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { typedAll, typedGet } from '../../store/typed-query.js';
@@ -178,6 +177,7 @@ describe('Memory Quality Feedback', () => {
       expect(usageCount(db)).toBe(3);
     });
 
+    // Check public numeric classes independently of the enum used by the writer.
     it.each([
       'T100',
       'T123:AC1',
@@ -191,21 +191,21 @@ describe('Memory Quality Feedback', () => {
       const { reportMemoryUsage } = await import('../quality-feedback.js');
       await expect(
         reportMemoryUsage(tempDir, { memoryId, taskId: 'T100', used: true }),
-      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
       expect(usageCount(db)).toBe(0);
     });
 
     it.each([
-      ['T999', ExitCode.NOT_FOUND],
-      ['T100.1', ExitCode.VALIDATION],
-      ['T100:AC1', ExitCode.VALIDATION],
-      ['', ExitCode.VALIDATION],
-      ['T100 ', ExitCode.VALIDATION],
+      ['T999', 4],
+      ['T100.1', 6],
+      ['T100:AC1', 6],
+      ['', 6],
+      ['T100 ', 6],
     ] as const)('refuses missing or malformed task %s without a usage write', async (taskId, code) => {
       const { reportMemoryUsage } = await import('../quality-feedback.js');
       await expect(
         reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId, used: true }),
-      ).rejects.toMatchObject({ code });
+      ).rejects.toMatchObject({ name: 'CleoError', code });
       expect(usageCount(db)).toBe(0);
     });
 
@@ -218,7 +218,7 @@ describe('Memory Quality Feedback', () => {
           // @ts-expect-error - exercise the untyped provider boundary.
           used: 'true',
         }),
-      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
       await expect(
         reportMemoryUsage(tempDir, {
           memoryId: 'O-explicit',
@@ -227,10 +227,11 @@ describe('Memory Quality Feedback', () => {
           // @ts-expect-error - an explicit report cannot supply a successful outcome.
           outcome: 'success',
         }),
-      ).rejects.toMatchObject({ code: ExitCode.VALIDATION });
+      ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
       // @ts-expect-error - null is malformed external input.
       await expect(reportMemoryUsage(tempDir, null)).rejects.toMatchObject({
-        code: ExitCode.VALIDATION,
+        name: 'CleoError',
+        code: 6,
       });
       expect(usageCount(db)).toBe(0);
     });
@@ -253,7 +254,8 @@ describe('Memory Quality Feedback', () => {
           { memoryId: 'O-foreign', taskId: 'T200', used: true },
         ])
           await expect(reportMemoryUsage(tempDir, report)).rejects.toMatchObject({
-            code: ExitCode.NOT_FOUND,
+            name: 'CleoError',
+            code: 4,
           });
         expect(usageCount(db)).toBe(0);
         expect(usageCount(other)).toBe(0);
@@ -288,7 +290,11 @@ describe('Memory Quality Feedback', () => {
       try {
         await expect(
           reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true }),
-        ).rejects.toThrow('own its commit');
+        ).rejects.toMatchObject({
+          name: 'CleoError',
+          code: 6,
+          message: expect.stringContaining('own its commit'),
+        });
         expect(usageCount(db)).toBe(0);
       } finally {
         db.exec('ROLLBACK');
@@ -297,7 +303,11 @@ describe('Memory Quality Feedback', () => {
       await rm(join(cleoDir, 'project.json'), { force: true });
       await expect(
         reportMemoryUsage(tempDir, { memoryId: 'O-explicit', taskId: 'T100', used: true }),
-      ).rejects.toThrow('project identity');
+      ).rejects.toMatchObject({
+        name: 'CleoError',
+        code: 6,
+        message: expect.stringContaining('project identity'),
+      });
       expect(usageCount(db)).toBe(0);
     });
 

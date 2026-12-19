@@ -162,7 +162,7 @@ function isTaskShapedMemoryId(entryId: string): boolean {
 /** Keep explicit-report refusals actionable without upgrading a caller's authority. */
 function invalidUsageReport(message: string): CleoError {
   // @sync-invariant none:local-only explicit reporting preconditions concern this local invocation
-  return new CleoError(ExitCode.VALIDATION, message, {
+  return new CleoError(ExitCode.VALIDATION_ERROR, message, {
     fix: 'Use a project with a valid identity, an existing local memory/task and a boolean used flag.',
   });
 }
