@@ -99,9 +99,9 @@ type _AssertSearchParamsPinned = AssertEquals1<
 // ─── Search: SearchBrainCompactResult shape pin ─────────────────────
 
 type _SearchBrainCompactResultShape = {
-  unavailableScopes?: Array<'project' | 'global'>;
   results: BrainCompactHit[];
   total: number;
+  unavailableScopes?: Array<'project' | 'global'>;
   tokensEstimated: number;
   taskDocs?: Array<{ taskId: string; docs: string[] }>;
   truncated?: MemoryFindTruncation;
