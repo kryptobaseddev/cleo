@@ -1562,6 +1562,7 @@ export class MemoryHandler implements DomainHandler {
               'mutate',
               'memory',
               operation,
+              // @sync-invariant none:input-shape malformed reports are refused before calling the writer
               'E_INVALID_INPUT',
               'Expected memoryId, taskId, boolean used and optional project or global scope.',
               startTime,
