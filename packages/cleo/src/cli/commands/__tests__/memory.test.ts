@@ -267,6 +267,33 @@ describe('explicit memory-use front door (T15117)', () => {
     });
   });
 
+  it.each([
+    ['pattern', '--pattern-type', 'workflow'],
+    ['learning', '--min-confidence', '0.9'],
+    ['learning', '--actionable'],
+  ])('rejects partial search instead of dropping %s filter %s', async (...args: string[]) => {
+    await expect(
+      runMemory(['find', 'fixture', '--include-partial', '--type', ...args]),
+    ).rejects.toThrow(/--include-partial cannot be combined/);
+  });
+
+  it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
+    const query = 'fixture nonexistentword';
+    const base = ['find', query, '--type', 'observation', '--compact'];
+    const strict = JSON.parse(await runMemory(base));
+    expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
+    const expanded = JSON.parse(await runMemory([...base, '--include-partial']));
+    expect(expanded.data.results).toMatchObject([{ id: 'O-local', partial: true }]);
+    const handler = new MemoryHandler();
+    const adapter = await handler.query('find', {
+      query,
+      tables: ['observations'],
+      compact: true,
+      includePartial: true,
+    });
+    expect(adapter.data).toEqual(expanded.data);
+  });
+
   it('global source-bound explicit use via the public API and memory adapter', async () => {
     const { reportMemoryUsage } = await import('@cleocode/core/memory');
     const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');

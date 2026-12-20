@@ -46,6 +46,7 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
  *
  * @param projectRoot - Project root directory
  * @param params - Search parameters
+ * @param telemetry - Defer logging when a caller will rank these hits with other sources.
  * @returns Compact search results with token estimate
  * @remarks Explicit project ownership and the inherited operation lifetime are
  * captured before asynchronous reads. The optional retrieval-log write is
@@ -73,9 +74,22 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
 export async function searchBrainCompact(
   projectRoot: string,
   params: SearchBrainCompactParams,
+  telemetry: 'immediate' | 'defer' = 'immediate',
 ): Promise<SearchBrainCompactResult> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
-  return worktreeScope.run(scope, () => searchBrainCompactScoped(scope.worktreeRoot, params));
+  return worktreeScope.run(scope, async () => {
+    const result = await searchBrainCompactScoped(scope.worktreeRoot, params);
+    if (telemetry === 'immediate' && params.mode !== 'recency' && result.results.length) {
+      await scheduleRetrievalTelemetry(
+        scope.worktreeRoot,
+        params.query,
+        result.results.map((hit) => hit.id),
+        result.results.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
+        result.results.length * 50,
+      );
+    }
+    return result;
+  });
 }
 
 async function searchBrainCompactScoped(
@@ -101,6 +115,7 @@ async function searchBrainCompactScoped(
   });
   const { getBrainAccessor } = await import('../../store/memory-accessor.js');
   const accessor = await getBrainAccessor(projectRoot);
+  const partial = historical.partialTypes?.includes('decision') === true;
   for (const match of historical.decisions) {
     let decision = await accessor.getDecision(match.id);
     const seen = new Set<string>();
@@ -129,6 +144,8 @@ async function searchBrainCompactScoped(
       (hit) => hit.id === decision.id && hit.type === 'decision',
     );
     if (existing) {
+      if (partial && !existing.partial) continue;
+      if (!partial) delete existing.partial;
       existing.matchedHistoricalIds = [...(existing.matchedHistoricalIds ?? []), match.id];
     } else {
       result.results.unshift({
@@ -136,11 +153,13 @@ async function searchBrainCompactScoped(
         type: 'decision',
         title: decision.decision.slice(0, 80),
         date,
+        ...(partial ? { partial: true as const } : {}),
         matchedHistoricalIds: [match.id],
         _next: memoryFindHitNext(decision.id),
       });
     }
   }
+  if (partial) result.results.sort((a, b) => Number(!!a.partial) - Number(!!b.partial));
   result.results = result.results.slice(0, params.limit ?? 10);
   result.total = result.results.length;
   result.tokensEstimated = result.total * 50;
@@ -302,6 +321,7 @@ async function searchBrainCompactCurrent(
         const relevance = rrfRange > 0 ? (r.score - minRrf) / rrfRange : r.score;
         return {
           id: r.id,
+          ...(r.partial ? { partial: true as const } : {}),
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
           date: toIsoUtc(r.date ?? ''),
@@ -331,17 +351,6 @@ async function searchBrainCompactCurrent(
       hit._next = memoryFindHitNext(hit.id);
     }
 
-    if (results.length > 0) {
-      const returnedIds = results.map((r) => r.id);
-      await scheduleRetrievalTelemetry(
-        projectRoot,
-        query,
-        returnedIds,
-        'find-rrf',
-        results.length * 50,
-      );
-    }
-
     return { results, total: results.length, tokensEstimated: results.length * 50 };
   }
 
@@ -368,6 +377,7 @@ async function searchBrainCompactCurrent(
   // One list across tables, ranked by BM25 order, recency and source (T13948).
   let results: BrainCompactHit[] = rankFtsAcrossTables(searchResult).map((hit) => ({
     id: hit.id,
+    ...(searchResult.partialTypes?.some((t) => t === hit.type) ? { partial: true as const } : {}),
     type: hit.type as BrainCompactHit['type'],
     title: hit.title.slice(0, 80),
     date: toIsoUtc(hit.date),
@@ -378,17 +388,12 @@ async function searchBrainCompactCurrent(
   if (dateStart) results = results.filter((r) => r.date >= dateStart);
   if (dateEnd) results = results.filter((r) => r.date <= dateEnd);
 
+  if (searchResult.partialTypes) results.sort((a, b) => Number(!!a.partial) - Number(!!b.partial));
   results = results.slice(0, effectiveLimit);
 
   // Enrich each hit with _next progressive disclosure directives
   for (const hit of results) {
     hit._next = memoryFindHitNext(hit.id);
-  }
-
-  // Retrieval logging (non-blocking); the returned rows are never written.
-  if (results.length > 0) {
-    const returnedIds = results.map((r) => r.id);
-    await scheduleRetrievalTelemetry(projectRoot, query, returnedIds, 'find', results.length * 50);
   }
 
   return {

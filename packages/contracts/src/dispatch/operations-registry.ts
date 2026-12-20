@@ -1405,6 +1405,14 @@ export const OPERATIONS: OperationDef[] = [
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
       {
+        name: 'includePartial',
+        type: 'boolean',
+        required: false,
+        description:
+          'Include project full-text fallback matches after stronger matches, marked partial',
+        cli: { flag: '--include-partial' },
+      },
+      {
         name: 'compact',
         type: 'boolean',
         required: false,

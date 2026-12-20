@@ -40,6 +40,8 @@ export type MemoryScope = 'project' | 'global';
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BrainCompactHit {
+  /** Only a disjunctive project full-text match, without independent graph or vector support. */
+  partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
   matchedHistoricalIds?: string[];
   /** Entry identifier (e.g. `D-arch-001`, `P-feat-042`). */
@@ -162,6 +164,13 @@ export interface SearchBrainCompactParams {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface SearchBrainCompactResult {
+  /** Eligible partial candidates observed in the bounded pool, before final ranking. */
+  partialMatches?: {
+    atLeast: number;
+    included: boolean;
+    flag: '--include-partial';
+    parameter: 'includePartial';
+  };
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

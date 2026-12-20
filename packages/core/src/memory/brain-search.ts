@@ -27,6 +27,8 @@ import { rankFtsAcrossTables } from './recall-ranking.js';
 
 /** Search result grouped by backing memory table. */
 export interface BrainMemorySearchResult {
+  /** Project tables that returned matches only on the disjunctive retry. */
+  partialTypes?: Array<'observation' | 'learning' | 'pattern' | 'decision'>;
   decisions: BrainDecisionRow[];
   patterns: BrainPatternRow[];
   learnings: BrainLearningRow[];
@@ -495,6 +497,7 @@ function searchWithFts5(
   // precision); the OR form is used only when AND matches nothing, preserving
   // the recall the disjunctive builder was introduced for (T553).
   const fts5Queries = buildFts5Queries(query);
+  const partialTypes: NonNullable<BrainMemorySearchResult['partialTypes']> = [];
 
   if (tables.includes('decisions')) {
     const { clause, params } = buildPeerClause('d', peerId, includeGlobal);
@@ -514,6 +517,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('decision'),
       );
       result.decisions = rows;
     } catch {
@@ -548,6 +552,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('pattern'),
       );
       result.patterns = rows;
     } catch {
@@ -580,6 +585,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('learning'),
       );
       result.learnings = rows;
     } catch {
@@ -613,6 +619,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainObservationRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('observation'),
       );
       result.observations = rows;
     } catch {
@@ -627,6 +634,7 @@ function searchWithFts5(
     }
   }
 
+  if (partialTypes.length) result.partialTypes = partialTypes;
   return result;
 }
 
@@ -924,6 +932,7 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
  *
  * @param run - executes one MATCH expression and returns its rows.
  * @param queries - the pair from {@link buildFts5Queries}.
+ * @param onPartial - Called only if a disjunctive retry returned rows.
  * @returns conjunctive rows when non-empty, else disjunctive rows.
  *
  * @task T12073
@@ -931,10 +940,13 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
 export function matchConjunctiveFirst<T>(
   run: (matchExpr: string) => T[],
   queries: Fts5QueryPair,
+  onPartial?: () => void,
 ): T[] {
   const conjunctive = run(queries.and);
   if (conjunctive.length > 0 || queries.termCount < 2) return conjunctive;
-  return run(queries.or);
+  const partial = run(queries.or);
+  if (partial.length) onPartial?.();
+  return partial;
 }
 
 /**
@@ -1078,6 +1090,8 @@ export function reciprocalRankFusion(
 
 /** Result from hybridSearch combining multiple search signals. */
 export interface HybridResult {
+  /** The only supporting source is a disjunctive FTS retry. */
+  partial?: true;
   id: string;
   /** RRF-fused score: sum of 1/(rank+60) across all source lists. */
   score: number;
@@ -1322,6 +1336,13 @@ export async function hybridSearch(
 
   // --- 5. Fuse with RRF; keep only rows recall may show ---
   const fused = reciprocalRankFusion(rrfSources, rrfK);
+  // Keep the graph seeds and every independently supported hit. A lexical
+  // fallback must never crowd those out before the caller can filter it.
+  const partial = (hit: RrfResult) =>
+    hit.sources.length === 1 &&
+    hit.sources[0] === 'fts' &&
+    ftsResults.partialTypes?.some((t) => t === hit.type) === true;
+  if (ftsResults.partialTypes) fused.sort((a, b) => Number(partial(a)) - Number(partial(b)));
 
   const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1345,6 +1366,7 @@ export async function hybridSearch(
     }
     results.push({
       id: hit.id,
+      ...(partial(hit) ? { partial: true as const } : {}),
       score: hit.rrfScore,
       type: hit.type,
       title: hit.title,

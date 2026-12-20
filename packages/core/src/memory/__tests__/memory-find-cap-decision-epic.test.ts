@@ -124,6 +124,93 @@ describe('memory find caps a broad term (T14930)', () => {
   });
 });
 
+describe('partial project matches (T15269)', () => {
+  beforeEach(async () => {
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const accessor = await getBrainAccessor(env.tempDir);
+    for (const n of [1, 2, 3]) {
+      await accessor.addObservation({
+        id: 'O-probe' + n,
+        type: 'discovery',
+        title: 'Satellite ' + n,
+        narrative: 'Docking procedures',
+        sourceType: 'agent',
+        agent: n === 1 ? 'east' : 'west',
+      });
+    }
+  });
+
+  it('keeps body and prefix matches, filters before disclosing partials and allows explicit history', async () => {
+    const find = async (options: Partial<Parameters<typeof memoryFind>[0]>) => {
+      const r = await memoryFind(
+        { query: 'satellite nonexistentword', tables: ['observations'], ...options },
+        env.tempDir,
+      );
+      expect(r.success).toBe(true);
+      return r.data as SearchBrainCompactResult;
+    };
+    expect((await find({ query: 'dock proced' })).results).toHaveLength(3);
+    expect((await find({ query: 'satellite' })).results).toHaveLength(3);
+    expect(await find({ agent: 'nobody' })).not.toHaveProperty('partialMatches');
+    expect(await find({ dateEnd: '1990-01-01' })).not.toHaveProperty('partialMatches');
+    expect(await find({ agent: 'east' })).toMatchObject({
+      results: [],
+      total: 0,
+      partialMatches: { atLeast: 1, included: false },
+    });
+    const history = await find({ includeHistory: true, includePartial: true, limit: 0 });
+    expect(history.results).toHaveLength(3);
+    expect(history.results.every((hit) => hit.partial)).toBe(true);
+  });
+
+  it.each([
+    true,
+    false,
+  ])('ranks a full owner body before partial titles, compact=%s', async (compact) => {
+    const query = 'satellite vestibule';
+    const owner = await memoryObserve(
+      { title: 'Operations', text: 'The satellite vestibule is sealed.', scope: 'global' },
+      env.tempDir,
+    );
+    expect(owner.success).toBe(true);
+    for (const includePartial of [false, true]) {
+      const r = await memoryFind({ query, compact, includePartial, limit: 2 }, env.tempDir);
+      expect(r.success).toBe(true);
+      const data = r.data as SearchBrainCompactResult;
+      expect(data.results[0]).toMatchObject({ scope: 'global', title: 'Operations' });
+      expect(data.results).toHaveLength(includePartial ? 2 : 1);
+      expect(data.partialMatches).toMatchObject({
+        atLeast: 3,
+        included: includePartial,
+        flag: '--include-partial',
+        parameter: 'includePartial',
+      });
+      if (includePartial)
+        expect(data.results[1]).toMatchObject({ partial: true, type: 'observation' });
+      else expect(data.truncated).toBeUndefined();
+    }
+  });
+
+  it('records only emitted project ids after the final cap', async () => {
+    const { settleBackgroundOps } = await import('../../store/background-ops.js');
+    const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    const query = 'satellite missingword';
+    const strict = await memoryFind({ query, limit: 1 }, env.tempDir);
+    expect(strict.data).toMatchObject({ results: [], total: 0, tokensEstimated: 0 });
+    const wide = await memoryFind(
+      { query, includePartial: true, compact: true, limit: 1 },
+      env.tempDir,
+    );
+    const emitted = (wide.data as SearchBrainCompactResult).results;
+    expect(emitted).toHaveLength(1);
+    expect(await settleBackgroundOps(5000)).toBe(0);
+    const rows = getBrainNativeDb(env.tempDir)
+      ?.prepare('SELECT entry_ids FROM main.brain_retrieval_log WHERE query = ?')
+      .all(query);
+    expect(rows).toEqual([{ entry_ids: JSON.stringify([emitted[0]?.id]) }]);
+  });
+});
+
 describe('memory decision-find --epic (T14930)', () => {
   beforeEach(async () => {
     const createdAt = new Date().toISOString();

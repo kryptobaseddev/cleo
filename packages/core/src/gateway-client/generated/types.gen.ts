@@ -2248,6 +2248,10 @@ export type QueryMemoryFindData = {
          */
         lessons?: boolean;
         /**
+         * Include project full-text fallback matches after stronger matches, marked partial
+         */
+        includePartial?: boolean;
+        /**
          * Return each hit as id, type, title, date and its fetch command only
          */
         compact?: boolean;

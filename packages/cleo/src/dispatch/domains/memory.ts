@@ -165,6 +165,7 @@ export class MemoryHandler implements DomainHandler {
                 dateEnd: paramString(params, 'dateEnd'),
                 agent: paramString(params, 'agent'),
                 lessons: paramBool(params, 'lessons'),
+                includePartial: paramBool(params, 'includePartial'),
                 compact: paramBool(params, 'compact'),
               },
               projectRoot,
