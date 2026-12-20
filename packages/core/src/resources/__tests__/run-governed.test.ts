@@ -1498,6 +1498,15 @@ describe('runGoverned', () => {
     expect(h.released).toBe(1);
     expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
   });
+
+  it('a spawn failure on bounded --class light releases the grant without ceilingExceeded', async () => {
+    const h = harness({ spawnThrows: true });
+    const r = await runGoverned(base(h, { cls: 'light', argv: ['stylua', '--check', '.'] }));
+    expect(r).toMatchObject({ kind: 'exited', exitCode: null, spawnError: 'ENOENT: no such file' });
+    if (r.kind === 'exited') expect(r.ceilingExceeded).toBeUndefined();
+    expect(h.released).toBe(1);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
 });
 
 describe('inside a test runner nothing starts without an injected spawn (T13236)', () => {

@@ -1011,12 +1011,15 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   writeRunJob(job, d.jobsDir);
 
   let exited = false;
-  // Declared before the spawn: a spawn failure reports it too (null).
+  // Declared before the spawn: a spawn failure reports them via exitedResult().
   let runnerSignal: RunnerSignal | null = null;
   let pausedAtMs: number | null = null;
   let capResumedAtMs: number | null = null;
   let pausedTotalMs = 0;
   let pauses = 0;
+  const treeCeilingBytes =
+    opts.treeCeilingBytes ?? (opts.cls === 'light' ? LIGHT_TREE_CEILING_BYTES : undefined);
+  let ceilingExceededBytes: number | null = null;
 
   // T14169: a detached child gets /dev/null, not the runner's terminal, on stdin.
   if (leadsGroup && (d.stdinIsTty ?? (() => isatty(0)))()) {
@@ -1197,8 +1200,6 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   // T15243 + D11296 Q9: active tree phys_footprint watchdog for bounded
   // `--class light` (1.5 GiB default ceiling). Sends SIGTERM on excess, then
   // SIGKILL after LIGHT_CEILING_KILL_GRACE_MS. Unknown (`null`) never kills.
-  const treeCeilingBytes =
-    opts.treeCeilingBytes ?? (opts.cls === 'light' ? LIGHT_TREE_CEILING_BYTES : undefined);
   const footprintSampleMs = Math.min(
     opts.pollMs ?? LIGHT_FOOTPRINT_SAMPLE_MS,
     LIGHT_FOOTPRINT_SAMPLE_MS,
@@ -1206,7 +1207,6 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   const readTreeFootprint = d.treeFootprint ?? processTreeFootprint;
   let footprintSampledAtMs = Number.NEGATIVE_INFINITY;
   let ceilingExceededAtMs: number | null = null;
-  let ceilingExceededBytes: number | null = null;
   const checkTreeCeiling = (now: number): void => {
     if (treeCeilingBytes === undefined || childPid === undefined || exited) return;
     if (ceilingExceededAtMs !== null) {
