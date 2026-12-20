@@ -150,18 +150,19 @@ async function sessionHandoffShowOp(params: SessionHandoffShowParams) {
 
 /** Query only. CLI resume separately opts into reconciling orphaned sessions. */
 async function sessionBoardOp(
-  params: Pick<ResumeBoardOptions, 'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'>,
+  params: Pick<ResumeBoardOptions, 'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'> & {
+    jobs?: boolean;
+  },
 ) {
-  const { computeFittedResumeBoard, RESUME_STATE_ORDER, RESUME_MAX_LIMIT } = await import(
-    '@cleocode/core/sessions/resume-board.js'
-  );
+  const { computeFittedResumeBoard, readResumeJobs, RESUME_STATE_ORDER, RESUME_MAX_LIMIT } =
+    await import('@cleocode/core/sessions/resume-board.js');
   const invalid = (message: string) => ({
     success: false as const,
     // @sync-invariant none:input-shape Reject unsupported query parameters before reading the board.
     error: { code: 'E_VALIDATION', message },
   });
   const extra = Object.keys(params).find(
-    (key) => !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx'].includes(key),
+    (key) => !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx', 'jobs'].includes(key),
   );
   if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
   const { state, limit, cursor, gitCursor, prs, mbx } = params;
@@ -169,10 +170,21 @@ async function sessionBoardOp(
     return invalid(`state must be one of ${RESUME_STATE_ORDER.join(', ')}`);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > RESUME_MAX_LIMIT))
     return invalid(`limit must be an integer from 1 to ${RESUME_MAX_LIMIT}`);
-  if ([prs, mbx].some((v) => v !== undefined && typeof v !== 'boolean'))
-    return invalid('prs and mbx must be booleans');
+  if ([prs, mbx, params.jobs].some((v) => v !== undefined && typeof v !== 'boolean'))
+    return invalid('prs, mbx and jobs must be booleans');
   if ([cursor, gitCursor].some((v) => v !== undefined && (typeof v !== 'string' || !v.trim())))
     return invalid('cursor and gitCursor must be nonempty strings');
+  if (params.jobs) {
+    const result = await readResumeJobs(getProjectRoot(), {
+      state,
+      limit,
+      cursor,
+      gitCursor,
+      prs,
+      mbx,
+    });
+    return 'error' in result ? invalid(result.error) : { success: true as const, data: result };
+  }
   try {
     const { board, ...budget } = await computeFittedResumeBoard(getProjectRoot(), {
       state,
@@ -410,7 +422,10 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     wrapCoreResult(await coreOps['handoff.show'](params), 'handoff.show', null),
 
   board: async (params: SessionOps['board'][0]) =>
-    wrapCoreResult(await coreOps.board(params), 'board'),
+    wrapCoreResult<Extract<SessionOps['board'][1], { success: true }>['data']>(
+      await coreOps.board(params),
+      'board',
+    ),
 
   'briefing.show': async (params: SessionOps['briefing.show'][0]) =>
     wrapCoreResult(await coreOps['briefing.show'](params), 'briefing.show'),

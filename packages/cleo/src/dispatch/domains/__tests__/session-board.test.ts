@@ -45,6 +45,24 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it('serves job details from the local store without a board read', async () => {
+    const jobs = await import('@cleocode/core/sessions/resume-board.js');
+    const page = {
+      backgroundJobs: [],
+      stale: 0,
+      coverage: { total: 0, returned: 0, limit: 5, truncated: false, nextCursor: null },
+    };
+    const inspect = vi.spyOn(jobs, 'readResumeJobs').mockResolvedValueOnce(page);
+    try {
+      const result = await handler.query('board', { jobs: true, limit: 5 });
+      expect(result).toMatchObject({ success: true, data: page });
+      expect(inspect).toHaveBeenCalledWith('/local-project', expect.objectContaining({ limit: 5 }));
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      inspect.mockRestore();
+    }
+  });
+
   it('keeps task and git pagination independent and forwards source controls', async () => {
     const params = {
       limit: 10,
@@ -59,6 +77,16 @@ describe('session.board is a read-only project query (T15277)', () => {
   });
 
   it.each([
+    { jobs: 'true' },
+    { jobs: true, state: 'ready' },
+    { jobs: true, gitCursor: 'git' },
+    { jobs: true, prs: true },
+    { jobs: true, mbx: true },
+    { jobs: true, limit: 51 },
+    { jobs: true, cursor: 'invalid' },
+    { jobs: true, cursor: Buffer.from('[0,1,2,"task","T17"]').toString('base64url') },
+    { jobs: true, cursor: Buffer.from('["jobs",""]').toString('base64url') },
+    { jobs: true, cursor: Buffer.from('["jobs","x"]').toString('base64url') + '!!' },
     { state: 'unknown' },
     { limit: 0 },
     { limit: 501 },

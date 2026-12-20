@@ -67,6 +67,7 @@ import {
   RESUME_SECTION_LIMIT,
   RESUME_TOKEN_CEILING,
   readMergeQueue,
+  readResumeJobs,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
 
@@ -272,6 +273,102 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+it('counts stale jobs separately and pages every problem without taking ownership (T15279)', async () => {
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const insert = db.prepare(`INSERT INTO background_jobs
+    (id, operation, status, started_at, heartbeat_at, owner_id, lease_expires_at, claimed_by,
+      project_id, proposal_json, proposal_hash, idempotency_key)
+    VALUES (?, 'docs.projection', ?, 1000, 1000, ?, ?, 'writer', ?, ?, ?, ?)`);
+  const proposal = JSON.stringify({ taskId: 'T9001', secret: 'not for resume' });
+  const hash = createHash('sha256').update(proposal).digest('hex');
+  function add(id: string, status: string, owner: string | null, lease: number | null) {
+    insert.run(id, status, owner, lease, ANCHOR_PROJECT, proposal, hash, id);
+  }
+  for (let i = 0; i < 58; i++) add('expired-' + i, 'running', 'gone', 2000);
+  add('live', 'running', 'live', Date.now() + 600000);
+  add('pending', 'pending', null, null);
+  add('legacy', 'running', null, 2000);
+  add('incomplete', 'running', 'gone', null);
+  add('orphaned', 'orphaned', 'gone', 2000);
+  for (const status of ['complete', 'failed', 'cancelled']) add(status, status, 'gone', 2000);
+  const rows = () => db.prepare('SELECT * FROM background_jobs ORDER BY id').all();
+  const before = rows();
+  const board = await computeResumeBoard(root, { prs: false, mbx: false, limit: 1 });
+  expect(board.sections.backgroundJobs).toMatchObject({
+    total: 62,
+    stale: 58,
+    staleOperation: 'docs.projection',
+    returned: 4,
+    truncated: true,
+    full: 'cleo resume --jobs',
+    mcp: 'cleo_session_board {"jobs":true}',
+  });
+  expect(board.backgroundJobs.map((j) => j.id)).toEqual([
+    'incomplete',
+    'legacy',
+    'orphaned',
+    'pending',
+  ]);
+  expect(board.backgroundJobs.map((j) => j.ownership)).toEqual([
+    'legacy-unknown',
+    'legacy-unknown',
+    'terminal',
+    'unclaimed',
+  ]);
+  const found: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await readResumeJobs(root, { limit: 11, cursor });
+    if ('error' in result) throw new Error(result.error);
+    const { backgroundJobs, coverage, stale } = result;
+    expect(stale).toBe(58);
+    expect(coverage).toMatchObject({
+      total: 62,
+      limit: 11,
+      returned: backgroundJobs.length,
+      truncated: !!coverage.nextCursor,
+    });
+    expect(backgroundJobs.length).toBeLessThanOrEqual(11);
+    expect(JSON.stringify(result)).not.toContain('not for resume');
+    for (const job of backgroundJobs) {
+      found.push(job.id);
+      expect(job).toMatchObject({
+        taskId: 'T9001',
+        operation: 'docs.projection',
+        claimedBy: 'writer',
+        startedAt: new Date(1000).toISOString(),
+      });
+      if (job.id.startsWith('expired-'))
+        expect(job).toMatchObject({
+          status: 'stale',
+          storedStatus: 'running',
+          ownership: 'expired',
+        });
+    }
+    cursor = coverage.nextCursor ?? undefined;
+    expect(found.length).toBeLessThanOrEqual(62);
+  } while (cursor);
+  expect(found).toEqual(
+    [
+      ...Array.from({ length: 58 }, (_, i) => 'expired-' + i),
+      'legacy',
+      'pending',
+      'incomplete',
+      'orphaned',
+    ].sort(),
+  );
+  expect(rows()).toEqual(before);
+  for (let i = 0; i < 12; i++) add('queued-' + i, 'pending', null, null);
+  const capped = await computeResumeBoard(root, { prs: false, mbx: false, limit: 1 });
+  expect(capped.backgroundJobs).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(capped.sections.backgroundJobs).toMatchObject({
+    returned: RESUME_SECTION_LIMIT,
+    total: 74,
+    stale: 58,
+  });
 });
 
 describe('project anchors beyond recent sessions', () => {

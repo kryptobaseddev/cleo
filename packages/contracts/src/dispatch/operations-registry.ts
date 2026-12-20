@@ -1131,13 +1131,21 @@ export const OPERATIONS: OperationDef[] = [
         name: 'limit',
         type: 'number',
         required: false,
-        description: 'Task and Git page size, 1 to 500, default 50',
+        description: 'Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50',
       },
       {
         name: 'cursor',
         type: 'string',
         required: false,
-        description: 'Continue tasks with tasks.coverage.nextCursor',
+        description:
+          'Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor',
+      },
+      {
+        name: 'jobs',
+        type: 'boolean',
+        required: false,
+        description:
+          'Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.',
       },
       {
         name: 'gitCursor',

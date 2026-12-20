@@ -432,8 +432,10 @@ export interface ResumeBackgroundJob {
   id: string;
   /** Operation (`doctor.knowledge`, ...). */
   operation: string;
-  /** Lifecycle status. */
+  /** Effective status. An expired lease displays as stale. */
   status: string;
+  /** Original lifecycle status when different from the effective status. */
+  storedStatus?: string;
   /** Ownership at read time (`expired`, `unclaimed`, `legacy-unknown`). */
   ownership: string;
   /** Actor that last claimed it. */
@@ -805,7 +807,7 @@ export interface ResumeBoard {
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
-  /** Background jobs to restart. */
+  /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**
    * Registered session jobs (loops, watchers, builders) whose process is gone,
@@ -834,7 +836,17 @@ export interface ResumeBoard {
   /** The project handoff aggregated across sessions (T14958); workstreams capped. */
   projectHandoff: ProjectHandoff;
   /** Sections cut to a few rows: each one's total and the command that lists it all (T14994). */
-  sections: Record<'epics' | 'respawn' | 'unowned' | 'projectHandoff', ResumeSectionCap>;
+  sections: Record<'epics' | 'respawn' | 'unowned' | 'projectHandoff', ResumeSectionCap> & {
+    /** Present for nonempty reads. The detail page also includes all expired jobs. */
+    backgroundJobs?: ResumeSectionCap & {
+      /** Jobs with expired ownership, excluded from the preview. */
+      stale: number;
+      /** Shared operation when every expired job has the same operation. */
+      staleOperation?: string;
+      /** Local read-only MCP equivalent of the full CLI view. */
+      mcp: string;
+    };
+  };
   /** Sources that could not be read; the rest of the board still stands. */
   warnings: string[];
 }

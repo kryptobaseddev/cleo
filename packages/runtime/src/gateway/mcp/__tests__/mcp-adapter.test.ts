@@ -147,6 +147,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual([
       'cursor',
       'gitCursor',
+      'jobs',
       'limit',
       'mbx',
       'prs',
@@ -295,12 +296,13 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
   it('routes selector-free board reads and both cursors through a query (T15277)', async () => {
     const { handler, calls } = fakeHandler();
     const params = { cursor: 'task', gitCursor: 'git', limit: 4, prs: false, mbx: false };
-    for (const args of [{}, params]) {
+    const queries = [{}, params, { jobs: true, limit: 5, cursor: 'jobs-page' }];
+    for (const args of queries) {
       const result = await callTool(handler, 'cleo_session_board', args);
       expect(result.isError).toBeFalsy();
     }
     expect(calls).toEqual(
-      [{}, params].map((params) =>
+      queries.map((params) =>
         expect.objectContaining({
           source: 'mcp',
           gateway: 'query',
