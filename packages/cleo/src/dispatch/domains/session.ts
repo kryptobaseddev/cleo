@@ -3,7 +3,7 @@
  *
  * Handles session lifecycle operations: status, list, show, start, end,
  * resume, suspend, gc, record.decision, decision.log,
- * context.drift, record.assumption, handoff.show, briefing.show, find.
+ * context.drift, record.assumption, handoff.show, briefing.show, board, find.
  *
  * All operations delegate to native engine functions from session-engine.
  * Param extraction is type-safe via OpsFromCore inference (T1444 — T1435
@@ -30,6 +30,7 @@ import type {
 } from '@cleocode/contracts';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import type { ResumeBoardOptions } from '@cleocode/core/sessions/resume-board.js';
 import {
   defineTypedHandler,
   lafsError,
@@ -147,6 +148,60 @@ async function sessionHandoffShowOp(params: SessionHandoffShowParams) {
   return sessionHandoff(getProjectRoot(), scopeFilter);
 }
 
+/** Query only. CLI resume separately opts into reconciling orphaned sessions. */
+async function sessionBoardOp(
+  params: Pick<ResumeBoardOptions, 'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'>,
+) {
+  const { computeFittedResumeBoard, RESUME_STATE_ORDER, RESUME_MAX_LIMIT } = await import(
+    '@cleocode/core/sessions/resume-board.js'
+  );
+  const invalid = (message: string) => ({
+    success: false as const,
+    // @sync-invariant none:input-shape Reject unsupported query parameters before reading the board.
+    error: { code: 'E_VALIDATION', message },
+  });
+  const extra = Object.keys(params).find(
+    (key) => !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx'].includes(key),
+  );
+  if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
+  const { state, limit, cursor, gitCursor, prs, mbx } = params;
+  if (state !== undefined && !RESUME_STATE_ORDER.includes(state))
+    return invalid(`state must be one of ${RESUME_STATE_ORDER.join(', ')}`);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > RESUME_MAX_LIMIT))
+    return invalid(`limit must be an integer from 1 to ${RESUME_MAX_LIMIT}`);
+  if ([prs, mbx].some((v) => v !== undefined && typeof v !== 'boolean'))
+    return invalid('prs and mbx must be booleans');
+  if ([cursor, gitCursor].some((v) => v !== undefined && (typeof v !== 'string' || !v.trim())))
+    return invalid('cursor and gitCursor must be nonempty strings');
+  try {
+    const { board, ...budget } = await computeFittedResumeBoard(getProjectRoot(), {
+      state,
+      limit,
+      cursor,
+      gitCursor,
+      prs,
+      mbx,
+      reconcile: false,
+    });
+    if (!budget.withinBudget) {
+      return {
+        success: false as const,
+        error: {
+          // @sync-invariant none:local-only The read-only board exceeds the local response budget.
+          code: 'E_MVI_BUDGET_EXCEEDED',
+          message: 'Even one task exceeds the board budget',
+          fix: 'Try limit 1 with prs and mbx set to false.',
+        },
+      };
+    }
+    return { success: true as const, data: { ...board, _budgetEnforcement: budget } };
+  } catch (error) {
+    if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))
+      return invalid(error.message);
+    throw error;
+  }
+}
+
 async function sessionBriefingShowOp(params: NonNullable<Parameters<typeof sessionBriefing>[1]>) {
   return sessionBriefing(getProjectRoot(), params);
 }
@@ -260,6 +315,7 @@ const coreOps = {
   'decision.log': sessionDecisionLogOp,
   'context.drift': sessionContextDriftOp,
   'handoff.show': sessionHandoffShowOp,
+  board: sessionBoardOp,
   'briefing.show': sessionBriefingShowOp,
   start: sessionStartOp,
   end: sessionEndOp,
@@ -352,6 +408,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
   'handoff.show': async (params: SessionOps['handoff.show'][0]) =>
     wrapCoreResult(await coreOps['handoff.show'](params), 'handoff.show', null),
+
+  board: async (params: SessionOps['board'][0]) =>
+    wrapCoreResult(await coreOps.board(params), 'board'),
 
   'briefing.show': async (params: SessionOps['briefing.show'][0]) =>
     wrapCoreResult(await coreOps['briefing.show'](params), 'briefing.show'),
@@ -623,6 +682,7 @@ const QUERY_OPS = new Set<string>([
   'context.drift',
   'handoff.show',
   'briefing.show',
+  'board',
   'lint',
 ]);
 
@@ -745,6 +805,7 @@ export class SessionHandler implements DomainHandler {
         'context.drift',
         'handoff.show',
         'briefing.show',
+        'board',
       ],
       mutate: ['start', 'end', 'resume', 'suspend', 'gc', 'record.decision', 'record.assumption'],
     };
