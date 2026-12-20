@@ -28,6 +28,7 @@ import type {
 } from '@cleocode/contracts';
 import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
+import type { MbxRunResult } from '../orchestrate/agentmbx.js';
 import { atomicWrite } from '../store/atomic.js';
 
 /** One short-lived, private PR snapshot per project. Mailbox access must be checked live. */
@@ -433,6 +434,22 @@ function decodeTaskSearch(
   return entries;
 }
 
+/** Do not expose raw mailbox errors, which can include private details. */
+function mailboxFailure(result: MbxRunResult): string {
+  if (result.missing) return 'agentmbx unavailable';
+  if (result.exitCode === null) return 'agentmbx search timed out';
+  if (
+    result.exitCode === 1 &&
+    /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr)
+  )
+    return 'no current mailbox lease. Run agentmbx identity list and resume in the provider session holding the lease';
+  if (result.exitCode === 5)
+    return 'AgentMBX store busy. Retry cleo resume after contention clears';
+  if (result.exitCode === 6)
+    return 'owner grant missing or insufficient. Use the provider session holding the mailbox lease for search';
+  return `agentmbx search exited ${result.exitCode}`;
+}
+
 /** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
 async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
   const unavailable = (why: string) => ({
@@ -445,38 +462,30 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
     const run = runnerOf();
     const root = resolve(projectRoot);
     const result = await run(['search', '--tasks', tasks.join(','), '--project', root, '--json']);
-    if (result.missing) return unavailable('agentmbx unavailable');
-    if (result.exitCode === null) return unavailable('agentmbx search timed out');
-    if (result.exitCode !== 0) {
-      if (result.exitCode === 6) return unavailable('check the current mailbox lease');
-      if (result.exitCode === 2 && /unknown (?:option|argument).*--tasks/i.test(result.stderr)) {
-        // Legacy searches are lease-checked but cannot attest to project scope.
-        // Probe one first so an unbound mailbox never starts nine more processes.
-        if (!tasks.every((id) => /^T[0-9]{1,10}$/.test(id)))
-          return unavailable('invalid task ID for legacy search');
-        const search = (id: string) => run(['search', id, '--project', root, '--json']);
-        const first = await search(tasks[0]!);
-        if (first.exitCode !== 0)
-          return unavailable(
-            'check the current mailbox lease and upgrade AgentMBX for mbx.task-search/v1',
-          );
-        const byTask = new Map<string, ResumeIntentEntry>();
-        const replies = [first, ...(await Promise.all(tasks.slice(1).map(search)))];
-        if (replies.some((reply) => reply.exitCode === 6))
-          return unavailable('check the current mailbox lease');
-        for (const [i, reply] of replies.entries()) {
-          if (reply.exitCode !== 0) continue;
-          const entry = mbxIntentFromSearch(reply.stdout);
-          if (entry) byTask.set(tasks[i]!, entry);
-        }
-        return {
-          byTask,
-          warning:
-            'mbx threads: legacy search may be incomplete and cannot verify project scope. Upgrade AgentMBX for mbx.task-search/v1',
-        };
+    if (result.exitCode === 2 && /unknown (?:option|argument).*--tasks/i.test(result.stderr)) {
+      // Legacy searches are lease-checked but cannot attest to project scope.
+      // Probe one first so an unbound mailbox never starts nine more processes.
+      if (!tasks.every((id) => /^T[0-9]{1,10}$/.test(id)))
+        return unavailable('invalid task ID for legacy search');
+      const search = (id: string) => run(['search', id, '--project', root, '--json']);
+      const first = await search(tasks[0]!);
+      if (first.exitCode !== 0) return unavailable(mailboxFailure(first));
+      const byTask = new Map<string, ResumeIntentEntry>();
+      const replies = [first, ...(await Promise.all(tasks.slice(1).map(search)))];
+      const denied = replies.find((reply) => reply.exitCode === 1 || reply.exitCode === 6);
+      if (denied) return unavailable(mailboxFailure(denied));
+      for (const [i, reply] of replies.entries()) {
+        if (reply.exitCode !== 0) continue;
+        const entry = mbxIntentFromSearch(reply.stdout);
+        if (entry) byTask.set(tasks[i]!, entry);
       }
-      return unavailable(`agentmbx search exited ${result.exitCode}`);
+      return {
+        byTask,
+        warning:
+          'mbx threads: legacy search may be incomplete and cannot verify project scope. Upgrade AgentMBX for mbx.task-search/v1',
+      };
     }
+    if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
     const byTask = decodeTaskSearch(result.stdout, tasks);
     return byTask
       ? { byTask, warning: null }

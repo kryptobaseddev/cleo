@@ -1,0 +1,90 @@
+{
+  "schema": "mbx.task-search/v1",
+  "results": [
+    {
+      "task": "T100",
+      "message": {
+        "id": "01MA8000000000000000000001",
+        "ts": "2026-12-20T04:49:52.486Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 1"
+      }
+    },
+    {
+      "task": "T101",
+      "message": {
+        "id": "01MA8000000000000000000002",
+        "ts": "2026-12-19T21:39:50.080Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 2"
+      }
+    },
+    {
+      "task": "T102",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T103",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T104",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T105",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T106",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T107",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T108",
+      "message": {
+        "id": "01MA8000000000000000000003",
+        "ts": "2026-12-19T04:42:12.042Z",
+        "from": "peer@host",
+        "subject": "Review follow-up 3"
+      }
+    },
+    {
+      "task": "T109",
+      "message": null
+    }
+  ]
+}
