@@ -1433,7 +1433,18 @@ async function readResumeBoardSnapshot(
   const inventoryRead = guarded(
     warnings,
     'worktrees',
-    () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter, checkouts, refsPending),
+    () =>
+      readResumeGit(
+        projectRoot,
+        db,
+        now,
+        warnings,
+        limit,
+        gitAfter,
+        checkouts,
+        refsPending,
+        prioritizeRecovery,
+      ),
     null,
   );
   // Overlap all local SQLite board queries with the already-running external reads.
@@ -1771,7 +1782,7 @@ async function readResumeBoardSnapshot(
       ),
     };
   }
-  return { board, rows: page.rows, more: page.more };
+  return { board, rows: page.rows, more: page.more, assess: inventory?.assess };
 }
 
 /**
@@ -1796,15 +1807,18 @@ export async function computeFittedResumeBoard(
     options.limit === undefined &&
     !options.cursor &&
     !options.gitCursor;
-  const { board, rows, more } = await readResumeBoardSnapshot(
+  const { board, rows, more, assess } = await readResumeBoardSnapshot(
     projectRoot,
     options,
     budget,
     prioritizeRecovery,
   );
-  const { resizeResumeGitPage } = await import('./resume-git.js');
+  const { resizeResumeGitPage, attachResumePrs, unassessedResumeGit } = await import(
+    './resume-git.js'
+  );
   let limit = board.tasks.coverage.limit;
-  let result = await fitResumeBoard(board, budget);
+  let page = board;
+  let result = await fitResumeBoard(page, budget);
   // A smaller page is useful on a cold start even when truncation technically
   // succeeded. Keep explicit page requests and never repeat source reads.
   const incomplete = (page: ResumeBudgetFit) =>
@@ -1815,11 +1829,11 @@ export async function computeFittedResumeBoard(
         !page.board.projectHandoff ||
         !page.board.spawnCommands ||
         !page.board.respawn));
-  while (incomplete(result) && limit > 1) {
-    limit = Math.max(1, Math.floor(limit / 2));
-    const retained = rows.slice(0, limit);
-    result = await fitResumeBoard(
-      {
+  async function shrinkToFit() {
+    while (incomplete(result) && limit > 1) {
+      limit = Math.max(1, Math.floor(limit / 2));
+      const retained = rows.slice(0, limit);
+      page = {
         ...board,
         tasks: {
           items: board.tasks.items.slice(0, limit),
@@ -1830,10 +1844,20 @@ export async function computeFittedResumeBoard(
             limit,
           ),
         },
-        git: resizeResumeGitPage(board.git, limit),
-      },
-      budget,
-    );
+        git: resizeResumeGitPage(page.git, limit),
+      };
+      result = await fitResumeBoard(page, budget);
+    }
+  }
+  await shrinkToFit();
+  if (assess && result.board.git) {
+    // Dirty checkouts, anomalies and diagnostics can change the encoded size.
+    // Refit the assessed prefix in memory, never repeating any status probe.
+    const git = await guarded(board.warnings, 'worktrees', () => assess(limit), null);
+    if (git) attachResumePrs(git, board.mergeQueue);
+    page.git = git ?? unassessedResumeGit(limit, board.warnings.at(-1) ?? 'worktrees');
+    result = await fitResumeBoard(page, budget);
+    await shrinkToFit();
   }
   // Pre-budget preview counts cannot claim that a withheld row was served.
   if (result.board.sections && result.board._withheld) {
