@@ -108,7 +108,9 @@ async function exitAfterOutput(code: number, stderr: boolean, line: string): Pro
   // seconds and scale the overall deadline at 96 KiB/s for large reports.
   const maxMs = Math.max(10_000, Math.ceil((bytes.length * 1000) / (96 * 1024)));
   const deadline = setTimeout(() => process.exit(code), maxMs);
-  const idle = setTimeout(() => process.exit(code), 2000);
+  // Linux may wait for multiple socket buffers to drain before completing
+  // another write. A reader at 56 KiB/s can make progress for over 2 s in that gap.
+  const idle = setTimeout(() => process.exit(code), 4000);
   try {
     const chunkSize = 4096;
     for (let offset = 0; offset < bytes.length && stream.writable; offset += chunkSize) {

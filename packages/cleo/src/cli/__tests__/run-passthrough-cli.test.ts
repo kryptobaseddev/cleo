@@ -200,12 +200,12 @@ describe('cleo run --passthrough (compiled CLI)', () => {
       for await (const chunk of slow.stdout) {
         firstByte ||= Date.now();
         chunks.push(chunk);
-        await delay(Math.min(700, Math.ceil(chunk.length / 200)));
+        await delay(Math.min(820, Math.ceil(chunk.length / 160)));
       }
       const { code, at } = await exited;
       expect(code).toBe(75);
       expect(firstByte).toBeGreaterThan(0);
-      expect(at - firstByte).toBeGreaterThan(2000);
+      expect(at - firstByte).toBeGreaterThan(4000);
       const report = Buffer.concat(chunks).toString('utf8');
       expect(report.endsWith('\n')).toBe(true);
       expect(JSON.parse(report).error.code).toBe('E_RESOURCE_DEFERRED');
@@ -263,7 +263,8 @@ describe('cleo run --passthrough (compiled CLI)', () => {
       stuck.stderr.destroy();
       expect(code).toBe(75);
       expect(firstByte).toBeGreaterThan(0);
-      expect(Date.now() - firstByte).toBeGreaterThan(1500);
+      expect(Date.now() - firstByte).toBeGreaterThan(3500);
+      expect(Date.now() - firstByte).toBeLessThan(8000);
       expect(output).toHaveLength(0);
     });
   });
