@@ -312,6 +312,21 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Expand relation/doc lists while preserving compact MVI counts',
       },
+      {
+        name: 'recentNotes',
+        type: 'number',
+        required: false,
+        description:
+          'Return 1 to 20 recent notes in task.notePage, oldest first. Notes can be superseded.',
+        cli: { flag: 'recent-notes' },
+      },
+      {
+        name: 'beforeNote',
+        type: 'number',
+        required: false,
+        description: 'With recentNotes, pass notePage.nextBeforeNote to read the preceding page.',
+        cli: { flag: 'before-note' },
+      },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },

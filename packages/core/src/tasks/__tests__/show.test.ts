@@ -5,9 +5,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { applyProjectionPlan } from '../../dispatch/mvi-projection.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
-import { showTask, taskShow } from '../show.js';
+import { showTask, taskShow, taskShowOperation } from '../show.js';
 
 describe('showTask', () => {
   let env: TestDbEnv;
@@ -38,6 +39,70 @@ describe('showTask', () => {
     expect(result.id).toBe('T001');
     expect(result.title).toBe('Test task');
     expect(result.description).toBe('Detailed info');
+  });
+
+  describe('recent notes (T15325)', () => {
+    const taskId = 'T001';
+
+    it('keeps full evidence while projecting just the requested page', async () => {
+      const notes = ['initial rejection', 'large '.repeat(2000), 'correction', 'verified'];
+      await seedTasks(accessor, [{ id: taskId, notes }]);
+      const plain = await taskShowOperation(env.tempDir, { taskId });
+      expect(plain).toMatchObject({ success: true, data: { task: { notes } } });
+      if (!plain.success) throw new Error(plain.error.message);
+      expect(plain.data.task).not.toHaveProperty('notePage');
+
+      const result = await taskShowOperation(env.tempDir, { taskId, recentNotes: 2 });
+      if (!result.success) throw new Error(result.error.message);
+      expect(result.data.task.notes).toEqual(notes);
+      const page = result.data.task.notePage;
+      expect(page).toEqual({ items: notes.slice(2), total: 4, nextBeforeNote: 2 });
+      const projected = applyProjectionPlan(result.data, 'tasks.show', 'mvi');
+      expect(projected).toMatchObject({
+        task: { notePage: page, _withheld: { notes: expect.any(Number) } },
+      });
+      expect(projected).not.toHaveProperty('task.notes');
+
+      await seedTasks(accessor, [{ id: taskId, notes: [...notes, 'new observation'] }]);
+      const older = await taskShowOperation(env.tempDir, {
+        taskId,
+        history: true,
+        recentNotes: 2,
+        beforeNote: page?.nextBeforeNote ?? undefined,
+      });
+      expect(older).toMatchObject({
+        success: true,
+        data: {
+          task: { notePage: { items: notes.slice(0, 2), total: 5, nextBeforeNote: null } },
+        },
+      });
+    });
+
+    it('discloses empty and single-note histories without inventing a continuation', async () => {
+      for (const items of [[], ['single']]) {
+        await seedTasks(accessor, [{ id: taskId, notes: items }]);
+        const result = await taskShowOperation(env.tempDir, { taskId, recentNotes: 20 });
+        expect(result).toMatchObject({
+          success: true,
+          data: { task: { notePage: { items, total: items.length, nextBeforeNote: null } } },
+        });
+      }
+    });
+
+    it('refuses invalid page sizes, unpaired positions and stale bounds', async () => {
+      await seedTasks(accessor, [{ id: taskId, notes: ['one'] }]);
+      for (const params of [
+        { recentNotes: 0 },
+        { recentNotes: 1.5 },
+        { recentNotes: 21 },
+        { beforeNote: 1 },
+        { recentNotes: 1, beforeNote: -1 },
+        { recentNotes: 1, beforeNote: 2 },
+      ]) {
+        const result = await taskShowOperation(env.tempDir, { taskId, ...params });
+        expect(result).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+      }
+    });
   });
 
   it('throws if task not found', async () => {

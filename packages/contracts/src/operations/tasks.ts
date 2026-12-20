@@ -250,6 +250,10 @@ export interface TasksShowParams {
   history?: boolean;
   /** When true, include expanded relation/doc ID lists alongside compact counts. */
   relations?: boolean;
+  /** Return this many complete task notes in storage order, starting at the tail. */
+  recentNotes?: number;
+  /** Exclusive zero-based end from the previous page. Stable across appends. */
+  beforeNote?: number;
 }
 
 /**

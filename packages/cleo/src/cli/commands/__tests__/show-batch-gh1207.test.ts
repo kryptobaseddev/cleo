@@ -26,10 +26,6 @@ vi.mock('../../../dispatch/adapters/cli.js', () => ({
 vi.mock('../../renderers/index.js', () => ({
   cliOutput: (...a: unknown[]) => cliOutputMock(...a),
 }));
-vi.mock('../../lib/registry-args.js', () => ({
-  getOperationParams: () => [],
-  paramsToCittyArgs: () => ({}),
-}));
 
 const { showCommand } = await import('../show.js');
 
@@ -133,6 +129,30 @@ describe('gh#1207 — flags are threaded to every id, not just the first', () =>
       // T14311: --ivtr-history was removed with the IVTR loop.
       expect(params).not.toHaveProperty('ivtrHistory');
     }
+  });
+
+  it('forwards a note page through single and batch reads without changing ids', async () => {
+    const flags = { 'recent-notes': '2', 'before-note': '5' };
+    await run({ taskId: 'T1', ...flags });
+    expect(dispatchFromCliMock.mock.calls[0][3]).toMatchObject({
+      taskId: 'T1',
+      recentNotes: 2,
+      beforeNote: 5,
+    });
+
+    const notePage = { items: ['first', 'second'], total: 7, nextBeforeNote: 3 };
+    dispatchRawMock.mockImplementation((_g, _d, _o, p: { taskId: string }) =>
+      Promise.resolve({ success: true, data: { task: { id: p.taskId, notePage } } }),
+    );
+    await run({ taskId: 'T1', _: ['T2'], ...flags });
+    expect(dispatchRawMock.mock.calls.map((call) => call[3])).toMatchObject([
+      { taskId: 'T1', recentNotes: 2, beforeNote: 5 },
+      { taskId: 'T2', recentNotes: 2, beforeNote: 5 },
+    ]);
+    expect(cliOutputMock.mock.calls[0][0].tasks).toEqual([
+      { id: 'T1', notePage },
+      { id: 'T2', notePage },
+    ]);
   });
 
   it('ignores flag-shaped and empty positionals', async () => {

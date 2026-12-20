@@ -81,6 +81,12 @@ export interface TaskRecord extends RecordProjectionDisclosure {
   /** Canonical text criteria and typed gates, preserved in full record projections. */
   acceptance?: AcceptanceItem[];
   notes?: string[];
+  /** Explicit tasks.show projection. The original notes remain available in full. */
+  notePage?: {
+    items: string[];
+    total: number;
+    nextBeforeNote: number | null;
+  };
   labels?: string[];
   size?: string | null;
   epicLifecycle?: string | null;
