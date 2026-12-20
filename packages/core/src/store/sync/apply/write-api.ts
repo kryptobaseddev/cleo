@@ -302,14 +302,14 @@ export interface ApplyWriteApi {
  *
  * @param db - The store, inside the frame's transaction.
  * @param scope - The store's scope.
- * @param frame - The apply frame id, or null when capture is off.
+ * @param frame - The current capture frame id or its reader, or null when capture is off.
  * @param assertActive - Throws once the frame has ended.
  * @returns The API.
  */
 export function createApplyWriteApi(
   db: DatabaseSync,
   scope: TableScope,
-  frame: string | null,
+  frame: string | null | (() => string | null),
   assertActive: () => void,
 ): ApplyWriteApi {
   const prepare = (sql: string, readBigInts = false): StatementSync =>
@@ -450,9 +450,10 @@ export function createApplyWriteApi(
   // or replay, §3.5 Rule 4) nothing is captured, so nothing is recorded, and
   // the incoming op's own intents stay the ones its captures are matched to.
   const record = (intents: ApplyIntent[]): void => {
-    if (frame === null || intents.length === 0) return;
+    const id = typeof frame === 'function' ? frame() : frame;
+    if (id === null || intents.length === 0) return;
     if (isTriggerClassSuspended(db, 'capture')) return;
-    recordApplyIntents(db, frame, intents);
+    recordApplyIntents(db, id, intents);
   };
   const intentFor = (
     def: CaptureTableDef,

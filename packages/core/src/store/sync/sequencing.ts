@@ -360,9 +360,13 @@ export function isJournalVia(via: string): boolean {
  * Every sealed local transaction not yet sequenced, in local commit order.
  *
  * @param db - The store.
+ * @param parsed - Per-apply cache keyed by the complete body, so a rewritten op always misses.
  * @returns The transactions with their sealed ops.
  */
-export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
+export function unsequencedLocalTxns(
+  db: DatabaseSync,
+  parsed?: Map<string, LedgerOp>,
+): UnsequencedTxn[] {
   const txns = db
     .prepare(
       `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
@@ -402,9 +406,14 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
       journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
       actor,
       actorOp: actorOpOf(t.actor),
-      ops: (ops.all(t.txn) as Array<{ body: string }>).map((o) =>
-        ledger().LedgerOp.parse(JSON.parse(o.body)),
-      ),
+      ops: (ops.all(t.txn) as Array<{ body: string }>).map(({ body }) => {
+        const cached = parsed?.get(body);
+        if (cached) return cached;
+        const op = ledger().LedgerOp.parse(JSON.parse(body));
+        // Keep small edits across pages without pinning large document bodies.
+        if (parsed && parsed.size < 16_384 && body.length <= 2048) parsed.set(body, op);
+        return op;
+      }),
     };
   });
 }

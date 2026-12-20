@@ -36,7 +36,15 @@ export const WARM_FRAME_REFUSE = 4;
  * harmless. `find` and `next` read task rows the daemon keeps between
  * requests until the store changes (T15095).
  */
-export const WARM_COMMANDS: readonly string[] = ['show', 'find', 'next', 'current'];
+export const WARM_COMMANDS: readonly string[] = [
+  'show',
+  'find',
+  'next',
+  'current',
+  'list',
+  '--version',
+  '--help',
+];
 
 /**
  * Set on `globalThis` (to `true`) by `bin/warm-daemon.js` before it loads the

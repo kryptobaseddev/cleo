@@ -196,8 +196,9 @@ describe('bin/cleo.js re-exec (T14856)', () => {
     dir = mkdtempSync(join(tmpdir(), 'cleo-t14856-shim-'));
     mkdirSync(join(dir, 'bin'));
     mkdirSync(join(dir, 'dist', 'cli'), { recursive: true });
-    copyFileSync(join(BIN_DIR, 'cleo.js'), join(dir, 'bin', 'cleo.js'));
-    copyFileSync(join(BIN_DIR, 'heap-cap.js'), join(dir, 'bin', 'heap-cap.js'));
+    for (const f of ['cleo.js', 'heap-cap.js', 'warm-commands.js']) {
+      copyFileSync(join(BIN_DIR, f), join(dir, 'bin', f));
+    }
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
     writeFileSync(join(dir, 'dist', 'cli', 'index.js'), cliSource);
     return join(dir, 'bin', 'cleo.js');
@@ -213,6 +214,20 @@ describe('bin/cleo.js re-exec (T14856)', () => {
       timeout: 30_000,
     });
   }
+
+  it.each([
+    ['hook', 'stop'],
+    ['add', 'task'],
+    ['show', '--help'],
+  ])('skips the warm client for %s %s', (verb, arg) => {
+    const shim = shimWithCli('');
+    writeFileSync(join(dirname(shim), 'warm-client.js'), 'process.exit(99);');
+    const run = spawnSync(process.execPath, [shim, verb, arg], {
+      env: { ...process.env, CLEO_WARM: '1' },
+      timeout: 30_000,
+    });
+    expect(run.status).toBe(0);
+  });
 
   it('re-execs the CLI with the adaptive cap', () => {
     const shim = shimWithCli('process.stdout.write(JSON.stringify(process.execArgv));\n');

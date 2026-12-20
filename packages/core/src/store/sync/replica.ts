@@ -15,7 +15,8 @@
  * The open pass rebinds when:
  * - `file-identity`: the inode differs, or both birthtimes are known and
  *   differ (a copy, `VACUUM INTO` output, a restore to a new file);
- * - `foreign-device`: the store was bound on another device;
+ * - `foreign-device`: the store was bound on another device. A different
+ *   CLEO home alone cannot establish that on an ordinary open (T15236);
  * - `nonce-mismatch`: this device registered the replica id with another
  *   nonce;
  * - `rollback`: for some stream the store's persisted `replicaSeq` is below
@@ -540,15 +541,19 @@ function register(
  * With `mode: 'off'`, or with every `sync.*` flag off on the store, it reads
  * nothing beyond the flags and writes nothing. Otherwise, under
  * `BEGIN IMMEDIATE`: it binds an unbound store, rebinds a copy, a rolled-back
- * or a foreign store, and heals the clock. Then it brings the device registry
- * up to date (re-registering a store the registry lost, recording a rename).
+ * or a foreign store, and heals the clock. A device id inferred from CLEO_HOME
+ * alone cannot take over an unchanged file: the bind returns `off` without
+ * registering that replica here. An explicit link or caller-supplied device
+ * still runs the foreign-device check. Successful binds refresh the registry
+ * (re-registering a store the registry lost, recording a rename).
  *
  * Called by every canonical `live` chokepoint open (`openDualScopeDbAtPath`, T13336).
  */
 export function syncOpenPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
   if (opts.mode === 'off' || storeOutsideTestIsolation(opts.dbPath)) return { status: 'off' };
   if (!anySyncFlagOn(db)) return { status: 'disabled' };
-  return bindPass(db, opts);
+  const explicitDevice = opts.deviceId !== undefined || opts.registry !== undefined;
+  return bindPass(db, opts, explicitDevice);
 }
 
 /**
@@ -632,7 +637,11 @@ function assertBindable(dbPath: string): void {
 }
 
 /** The bind half of {@link syncOpenPass}: everything after the flag check. */
-function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
+function bindPass(
+  db: DatabaseSync,
+  opts: SyncOpenOptions,
+  allowDeviceOnlyRebind = true,
+): SyncOpenResult {
   assertBindable(opts.dbPath);
   const now = opts.now?.() ?? new Date();
   const { deviceId, registry } = resolveContext(opts);
@@ -652,6 +661,9 @@ function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
     const entry = Object.hasOwn(known, row.replicaId) ? known[row.replicaId] : undefined;
     const persisted = storeHwm(db, row.replicaId);
     const reasons = rebindReasons(row, identity, deviceId, entry, persisted);
+    // A worker with its own CLEO_HOME can open the very same file (T15236).
+    if (!allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device')
+      return null;
     if (reasons.length === 0) {
       healClock(db, row.replicaId);
       return { row, previous: undefined, reasons, retires: false };
@@ -695,6 +707,7 @@ function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
     return { row: current, previous: row, reasons, retires };
   });
 
+  if (outcome === null) return { status: 'off' };
   let registryWritten = false;
   if (outcome.previous && Object.hasOwn(known, outcome.previous.replicaId)) {
     const prev = known[outcome.previous.replicaId] as ReplicaRegistryEntry;

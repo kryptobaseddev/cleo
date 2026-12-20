@@ -3,13 +3,13 @@
  *
  * Started by `bin/warm-daemon.js`, which sets a global flag so `../index.js`
  * runs no command at load and then calls its `startWarmDaemon()`. Serves
- * `show`, `find`, `next` and `current` requests from thin clients over
+ * read-only requests from thin clients over
  * `<cleoHome>/run/warm.sock`, authenticated by the 0600 token beside it:
  *
  *   node --max-old-space-size=1536 --disable-warning=ExperimentalWarning \
  *     <pkg>/bin/warm-daemon.js
  *
- * `bin/cleo.js` uses it only when `CLEO_WARM=1`. It exits on SIGTERM or
+ * `bin/cleo.js` uses it unless `CLEO_WARM=0`. It exits on SIGTERM or
  * SIGINT, after `CLEO_WARM_IDLE_MS` without a request (default 10 minutes),
  * when its resident set passes `CLEO_WARM_MAX_RSS_MB` (default 1024), when a
  * request runs past `CLEO_WARM_REQUEST_MS` (default 30 s), or when the
@@ -85,7 +85,7 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
   const paths = warmRunPaths();
   const socketPath = paths.socket;
   // T15091: the start lock's nonce, handed over by the spawner; released once
-  // this daemon listens or fails to, never another start's lock.
+  // this daemon listens. Failed automatic starts retain the lock for backoff.
   const nonce = process.env[WARM_START_NONCE_ENV];
   delete process.env[WARM_START_NONCE_ENV];
   const startedAt = new Date().toISOString();
@@ -133,9 +133,8 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
         }
       })();
     },
-  }).finally(() => {
-    if (nonce) releaseStartLock(paths.lock, nonce);
   });
+  if (nonce) releaseStartLock(paths.lock, nonce);
   record(0);
   // `on`, never `once`: an exit hook a command loads (the signal-exit
   // pattern) re-raises the signal when it finds itself the only listener left,

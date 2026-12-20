@@ -19,12 +19,61 @@ import { setFieldContext } from '../../field-context.js';
 import { setFormatContext } from '../../format-context.js';
 import { setOutputMode } from '../../output-context.js';
 import { cliOutput } from '../../renderers/index.js';
-import { renderSummary } from '../../renderers/output-mode.js';
+import { renderOutputMode, renderSummary } from '../../renderers/output-mode.js';
 import { setSummaryMode } from '../../summary-context.js';
 
 // ---------------------------------------------------------------------------
 // renderSummary — direct
 // ---------------------------------------------------------------------------
+
+describe('focus identity', () => {
+  const identity = { id: 'T4194', type: 'task', status: 'pending', title: 'Order edits' };
+  const focus = { identity, scope: { taskId: identity.id } };
+  const blocker = { id: 'T4192', title: 'Conversion', reason: 'dependency' };
+
+  it('labels the blocker separately from the requested task', () => {
+    expect(renderSummary({ ...focus, blockers: [blocker] }).text).toBe(
+      'T4194 [pending] Order edits [blocked by T4192]',
+    );
+  });
+
+  it('bounds long blocker lists and omits rows without IDs', () => {
+    const blockers = [{}, ...['T1', 'T2', 'T3', 'T4'].map((id) => ({ id }))];
+    expect(renderSummary({ ...focus, blockers }).text).toBe(
+      'T4194 [pending] Order edits [blocked by T1, T2, T3 +1]',
+    );
+  });
+
+  it.each([
+    { blockers: [] },
+    { blockers: [blocker] },
+    { blockers: [blocker, { id: 'T2' }], readyWave: [{ id: 'T3' }] },
+    { brainContext: [{ id: 'O1' }] },
+  ])('projects only the requested task with auxiliary data %j', (extra) => {
+    const data = { ...focus, ...extra };
+    expect(renderOutputMode('id', data).text).toBe('T4194');
+    expect(renderOutputMode('count', data).text).toBe('1');
+    const table = renderOutputMode('table', data).text;
+    expect(table).toContain('T4194');
+    expect(table).not.toMatch(/T4192|T2|T3|O1/);
+  });
+
+  it('keeps a minimal focus and a saga with members identifiable', () => {
+    expect(renderSummary(focus).text).toBe('T4194 [pending] Order edits');
+    const saga = {
+      identity: { ...identity, id: 'SG-1', type: 'saga' },
+      scope: { sagaId: 'SG-1' },
+      members: [{ epicId: 'T2' }],
+    };
+    expect(renderOutputMode('id', saga).text).toBe('SG-1');
+  });
+
+  it('keeps an unrelated collection with identity metadata intact', () => {
+    const data = { identity, items: [{ id: 'U1', title: 'User' }] };
+    expect(renderOutputMode('id', data).text).toBe('U1');
+    expect(renderSummary(data).text).toBe('U1 [] User');
+  });
+});
 
 describe('renderSummary — single record', () => {
   it('renders a single-task envelope ({task: {id, status, title}})', () => {

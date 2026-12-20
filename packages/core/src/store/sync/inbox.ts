@@ -202,13 +202,76 @@ function parseStaged(r: InboxRow): LedgerTxn | string {
  * @returns The transactions, parts joined.
  */
 export function stagedTxns(db: DatabaseSync, stream: string, limit = 0): StagedTxn[] {
-  const rows = db
+  const out: StagedTxn[] = [];
+  for (const window of stagedWindows(db, stream)) {
+    for (const st of window.read()) {
+      out.push(st);
+      if (limit > 0 && out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * Snapshot the open keys, not their bodies. Each read ends its SQLite statement
+ * before apply takes the write lock. Pending rows stay behind the next range.
+ * When looking for secrets, skip the pass if no candidate table occurs.
+ */
+export function stagedWindows(db: DatabaseSync, stream: string, tables?: ReadonlySet<string>) {
+  const open = `stream = ? AND status IN (${OPEN_INBOX_STATUSES.map(() => '?').join(', ')})`;
+  // stageTxns stores JSON.stringify output. Escaped names in older JSON
+  // must still go through the full parser. False positives only cost a read.
+  const candidates = [...(tables ?? [])].map((table) => JSON.stringify(table));
+  const matches = candidates.map(() => 'instr(txn_json, ?)').join(' OR ') || '1';
+  const keys = db
     .prepare(
-      `SELECT stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, status
-       FROM _sync_inbox WHERE stream = ? AND status IN (${OPEN_INBOX_STATUSES.map(() => '?').join(', ')})
-       ORDER BY seq, txn_idx`,
+      `SELECT seq, txn_idx, octet_length(txn_json) AS bytes,
+            CASE WHEN instr(txn_json, '"part"') OR instr(txn_json, '\\u')
+                 THEN CASE WHEN json_valid(txn_json) THEN json_type(txn_json, '$.part') END END AS part,
+            (${matches} OR instr(txn_json, '\\u')) AS candidate
+     FROM _sync_inbox WHERE ${open} ORDER BY seq, txn_idx`,
     )
-    .all(stream, ...OPEN_INBOX_STATUSES) as InboxRow[];
+    .all(...candidates, stream, ...OPEN_INBOX_STATUSES);
+  if (!keys.some((key) => key.candidate)) return [];
+  const range = db.prepare(
+    `SELECT stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, status
+     FROM _sync_inbox WHERE ${open} AND (seq, txn_idx) BETWEEN (?, ?) AND (?, ?) ORDER BY seq, txn_idx`,
+  );
+  // Noncontiguous parts and unreadable siblings must be decided together.
+  const split = keys.some((k) => k.part !== null);
+  const windows = [];
+  for (let start = 0; start < keys.length; ) {
+    let end = start;
+    let bytes = 0;
+    do {
+      bytes += Number(keys[end]?.bytes);
+      end++;
+    } while (end < keys.length && (split || (end - start < 256 && bytes < 2_000_000)));
+    const first = keys[start];
+    const last = keys[end - 1];
+    if (first && last)
+      windows.push({
+        remaining: keys.length - end,
+        read: () =>
+          parseRows(
+            db,
+            stream,
+            range.all(
+              stream,
+              ...OPEN_INBOX_STATUSES,
+              first.seq,
+              first.txn_idx,
+              last.seq,
+              last.txn_idx,
+            ) as InboxRow[],
+          ),
+      });
+    start = end;
+  }
+  return windows;
+}
+
+function parseRows(db: DatabaseSync, stream: string, rows: InboxRow[]): StagedTxn[] {
   const parsed: Array<{ row: InboxRow; txn: LedgerTxn }> = [];
   const nowIso = new Date().toISOString();
   for (const r of rows) {
@@ -251,7 +314,6 @@ export function stagedTxns(db: DatabaseSync, stream: string, limit = 0): StagedT
   }
   const out: StagedTxn[] = [];
   for (const p of parsed) {
-    if (limit > 0 && out.length >= limit) break;
     const base = {
       key: keyOf(p.row),
       replicaId: p.row.replica_id,

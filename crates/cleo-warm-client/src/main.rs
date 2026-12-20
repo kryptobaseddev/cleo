@@ -29,7 +29,15 @@ use std::process::ExitCode;
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
 const PROTOCOL_VERSION: u32 = 2;
 /// Must equal WARM_COMMANDS in protocol.ts.
-const WARM_COMMANDS: [&str; 4] = ["show", "find", "next", "current"];
+const WARM_COMMANDS: [&str; 7] = [
+    "show",
+    "find",
+    "next",
+    "current",
+    "list",
+    "--version",
+    "--help",
+];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
 
@@ -58,7 +66,9 @@ fn warm(args: &[String], started_ms: u128) -> Option<u8> {
     use std::time::Duration;
 
     let verb = args.first()?;
-    if !WARM_COMMANDS.contains(&verb.as_str()) || args.iter().any(|a| a == "--help" || a == "-h") {
+    if !WARM_COMMANDS.contains(&verb.as_str())
+        || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
+    {
         return None;
     }
     let run_dir = cleo_home()?.join("run");

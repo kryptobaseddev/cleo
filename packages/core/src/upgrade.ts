@@ -740,6 +740,42 @@ export async function runUpgrade(
     }
   }
 
+  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
+  // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
+  // a thrown error is a skipped step with its reason and fix.
+  try {
+    const { registerOrchestrator } = await import('./system/orchestrator.js');
+    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
+    if (reg.outcome === 'invalid') {
+      actions.push({
+        action: 'orchestrator_registration',
+        status: 'skipped',
+        details: `orchestrator record ${reg.path} left unchanged`,
+        reason: `orchestrator record ${reg.path}: ${reg.reason}`,
+        fix: `mv ${JSON.stringify(reg.path)} ${JSON.stringify(`${reg.path}.invalid`)} && cleo orchestrator register`,
+      });
+    } else {
+      actions.push({
+        action: 'orchestrator_registration',
+        status:
+          reg.outcome === 'created'
+            ? 'applied'
+            : reg.outcome === 'would-create'
+              ? 'preview'
+              : 'skipped',
+        details: `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
+      });
+    }
+  } catch (err) {
+    actions.push({
+      action: 'orchestrator_registration',
+      status: 'skipped',
+      details: 'orchestrator registration did not run',
+      reason: `orchestrator registration failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo orchestrator register',
+    });
+  }
+
   // ── Step 4: Gitignore integrity repair ───────────────────────────
   try {
     const projectRoot = getProjectRoot(options.cwd);
