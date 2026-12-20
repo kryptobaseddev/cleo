@@ -404,12 +404,67 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
 }
 
 /**
+ * Fill a bounded handoff from newest-first rows. Keep concrete work ahead of
+ * anonymous snapshots of the same suggestions and blockers. Preserve time
+ * order among the selected rows and never fold distinct tasks or authors' notes.
+ *
+ * @param rows - The newest handoff per workstream, newest first.
+ * @param limit - Maximum rows to retain.
+ * @param view - The full section fills spare slots with original snapshots.
+ * @returns Original, unmodified rows in chronological order, newest first.
+ * @internal
+ */
+export function selectHandoffWorkstreams(
+  rows: ProjectHandoffWorkstream[],
+  limit: number,
+  view: 'full' | 'resume',
+): ProjectHandoffWorkstream[] {
+  if (view === 'full' && rows.length <= limit) return rows;
+  const work: ProjectHandoffWorkstream[] = [];
+  const snapshots: ProjectHandoffWorkstream[] = [];
+  for (const row of rows) {
+    if (
+      row.key.startsWith('session:') &&
+      !row.note?.trim() &&
+      !row.nextAction?.trim() &&
+      !row.tasksCompleted.length
+    ) {
+      snapshots.push(row);
+    } else {
+      work.push(row);
+    }
+  }
+  const selected = new Set(work.slice(0, limit));
+  if (selected.size < limit && snapshots.length) {
+    // Order matters: [T1, T2] and [T2, T1] suggest different starting points.
+    const signature = (row: ProjectHandoffWorkstream) =>
+      JSON.stringify([row.nextSuggested, row.openBlockers]);
+    const seen = new Set(work.map(signature));
+    for (const row of snapshots) {
+      const key = signature(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      selected.add(row);
+      if (selected.size === limit) break;
+    }
+    if (view === 'full') {
+      for (const row of snapshots) {
+        if (selected.size === limit) break;
+        selected.add(row);
+      }
+    }
+  }
+  return rows.filter((row) => selected.has(row));
+}
+
+/**
  * The project handoff aggregated across sessions (T14958).
  *
  * Reads the newest {@link PROJECT_HANDOFF_SESSION_WINDOW} ended sessions that
  * carry a handoff, in one bounded keyset page, and keeps the newest handoff
  * of each workstream. Ending a worker replaces only its own workstream's
- * entry, so the main project map and every other workstream stay visible.
+ * entry. At the workstream cap, scoped work, notes, next actions and completions
+ * take precedence over repeated unscoped snapshots. The retained rows stay newest first.
  * No session id, agent name or scope is needed to read it.
  *
  * @param projectRoot - Project root.
@@ -460,14 +515,21 @@ export async function getProjectHandoff(projectRoot: string): Promise<ProjectHan
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
-      note: handoff.note ?? null,
-      nextAction: handoff.nextAction ?? null,
+      note: typeof handoff.note === 'string' ? handoff.note : null,
+      nextAction:
+        typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
+          ? handoff.nextAction
+          : (normalizeContinuation(handoff.continuation)?.nextActions[0] ?? null),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],
     });
   }
-  const workstreams = [...byKey.values()].slice(0, PROJECT_HANDOFF_MAX_WORKSTREAMS);
+  const workstreams = selectHandoffWorkstreams(
+    [...byKey.values()],
+    PROJECT_HANDOFF_MAX_WORKSTREAMS,
+    'full',
+  );
   const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
     ...new Set(workstreams.flatMap(pick)),
   ];

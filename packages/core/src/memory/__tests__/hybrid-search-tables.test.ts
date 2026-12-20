@@ -108,6 +108,19 @@ async function seed(): Promise<void> {
 }
 
 describe('table-filtered recall fills its limit (T13978)', () => {
+  it('keeps independent vector and graph evidence when lexical recall is partial (T15269)', async () => {
+    await seed();
+    const { hybridSearch } = await import('../brain-search.js');
+    const hits = await hybridSearch('worktree unrelated missingword', root, { limit: 13 });
+    expect(hits.filter((r) => r.type === 'decision' && r.partial)).toHaveLength(3);
+    const obs = hits.filter((r) => r.type === 'observation');
+    expect(obs).toHaveLength(10);
+    expect(
+      obs.every((r) => r.sources.includes('vec') && r.sources.includes('fts') && !r.partial),
+    ).toBe(true);
+    expect(obs.some((r) => r.sources.includes('graph'))).toBe(true);
+  });
+
   it('hybridSearch drops other tables from every source before the limit', async () => {
     await seed();
     const { hybridSearch } = await import('../brain-search.js');

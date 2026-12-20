@@ -66,6 +66,8 @@ import {
   storePattern,
 } from './patterns.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
+import { applyPartialMatchPolicy } from './retrieval/search.js';
+import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
 
 // ============================================================================
 // Internal helpers
@@ -691,7 +693,10 @@ export function rankAndCapFindHits(
   };
   const ranked = hits
     .map((hit, index) => ({ hit, index, score: score(hit) }))
-    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .sort(
+      (a, b) =>
+        Number(!!a.hit.partial) - Number(!!b.hit.partial) || b.score - a.score || a.index - b.index,
+    )
     .map((r) => r.hit);
   if (ranked.length <= limit) return { results: ranked };
   return {
@@ -712,8 +717,9 @@ export function rankAndCapFindHits(
  * @returns The same hits, compacted.
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
-  return hits.map(({ id, type, title, date, _next, scope }) => ({
+  return hits.map(({ id, type, title, date, _next, scope, partial }) => ({
     ...(scope === 'global' ? { scope } : {}),
+    ...(partial ? { partial } : {}),
     id,
     type,
     title,
@@ -801,6 +807,8 @@ export async function memoryFind(
     dateEnd?: string;
     /** T418: filter results to observations produced by a specific agent. */
     agent?: string;
+    /** Opt into partial project FTS matches after fully supported hits. */
+    includePartial?: boolean;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
     /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
@@ -853,15 +861,21 @@ export async function memoryFind(
     const pool = limit + 1;
     const result: SearchBrainCompactResult = docsOnly
       ? { results: [], total: 0, tokensEstimated: 0 }
-      : await searchBrainCompact(root, {
-          query: params.query,
-          limit: pool,
-          tables: brainTables,
-          dateStart: params.dateStart,
-          dateEnd: params.dateEnd,
-          agent: params.agent,
-          includeHistory: params.includeHistory,
-        });
+      : await searchBrainCompact(
+          root,
+          {
+            query: params.query,
+            limit: pool,
+            tables: brainTables,
+            dateStart: params.dateStart,
+            dateEnd: params.dateEnd,
+            agent: params.agent,
+            // Pool document and BRAIN candidates before counting partial hits.
+            includePartial: withDocs || params.includePartial,
+            includeHistory: params.includeHistory,
+          },
+          'defer',
+        );
     if (withDocs) {
       // T14197: docs are best-effort on a read; a docs store that cannot be
       // read or indexed leaves the BRAIN hits standing alone.
@@ -871,6 +885,7 @@ export async function memoryFind(
       result.results = rankDocHitsWithBrain(result.results, docs);
       result.total += docs.length;
       result.tokensEstimated += docs.length * 50;
+      applyPartialMatchPolicy(result, params.includePartial);
     }
     // T13720: main-brain hits follow the project's, under their own limit, so a
     // busy project never hides them. Agent provenance and date windows are
@@ -910,6 +925,19 @@ export async function memoryFind(
     if (capped.truncated) {
       result.truncated = capped.truncated;
       result.total = capped.truncated.matched;
+    }
+    // Record only the local memory IDs that survived the cross-source limit.
+    const projectHits = result.results.filter(
+      (hit) => hit.scope !== 'global' && hit.type !== 'doc',
+    );
+    if (projectHits.length) {
+      await scheduleRetrievalTelemetry(
+        root,
+        params.query,
+        projectHits.map((hit) => hit.id),
+        projectHits.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
+        projectHits.length * 50,
+      );
     }
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
