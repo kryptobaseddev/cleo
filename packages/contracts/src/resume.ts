@@ -732,7 +732,10 @@ export interface ResumeProjectAnchors {
   roots: ResumeProjectAnchorResolution[];
   /** Explicit index, continuation and source; absent declarations invent none. */
   index?: ResumeProjectAnchorResolution;
-  continuation?: ResumeProjectAnchorResolution;
+  continuation?: ResumeProjectAnchorResolution & {
+    /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
+    latestNote?: ResumeIntentEntry;
+  };
   source?: ResumeProjectAnchorResolution;
 }
 

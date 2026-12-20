@@ -589,6 +589,64 @@ describe('project anchors beyond recent sessions', () => {
     expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
   });
 
+  it('recovers the declared task note outside the page without a session end (T15339)', async () => {
+    // A shared reference must expose the note once, only in the continuation.
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9001'] }));
+    const db = getNativeTasksDb(root);
+    if (!db) throw new Error('no store');
+    const write = db.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?');
+    write.run(JSON.stringify(['unrelated source note']), 'T9007');
+    const history = Array.from({ length: 70 }, () => 'old work '.repeat(90));
+    const stamp = '2026-12-20 23:15:10 UTC: ';
+    write.run(JSON.stringify([...history, stamp + 'Recheck PR #42 after CI.']), 'T9001');
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+
+    const summary = await computeResumeSummary(root);
+    const { board } = await computeFittedResumeBoard(root, {
+      limit: 1,
+      state: 'ready',
+      prs: false,
+      mbx: false,
+    });
+    expect(board.tasks.items.map((item) => item.id)).not.toContain('T9001');
+    expect(board.summary?.projectAnchors).toEqual(summary.projectAnchors);
+    expect(summary.projectAnchors).toMatchObject({
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      continuation: {
+        reference: { id: 'T9001' },
+        latestNote: {
+          source: 'note',
+          at: '2026-12-20T23:15:10.000Z',
+          text: 'Recheck PR #42 after CI.',
+          ref: 'T9001',
+        },
+      },
+    });
+    const payload = JSON.stringify(summary);
+    expect(payload.match(/Recheck PR #42/g)).toHaveLength(1);
+    expect(payload).not.toMatch(/old work|unrelated source note/);
+  });
+
+  it('keeps anchors usable on empty, malformed and changing note histories (T15339)', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors());
+    const db = getNativeTasksDb(root);
+    if (!db) throw new Error('no store');
+    const write = db.prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id = 'T9001'");
+    for (const raw of ['[]', 'invalid', '[null,"  "]']) {
+      write.run(raw);
+      const { continuation } = (await computeResumeSummary(root)).projectAnchors;
+      expect(continuation?.status).toBe('resolved');
+      expect(continuation?.latestNote).toBeUndefined();
+    }
+    write.run(JSON.stringify(['before', 'continued '.repeat(1000), '  ']));
+    const { continuation } = (await computeResumeSummary(root)).projectAnchors;
+    expect(continuation?.latestNote?.text).toHaveLength(240);
+    expect(continuation?.latestNote?.text).toMatch(/^continued .*…$/);
+    expect(continuation?.latestNote?.at).toBeNull();
+  });
+
   it('reads an old portable declaration after 55 newer workers and physical reopen without a seed', async () => {
     const index = await anchorDocument();
     const receipt = writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index }));
