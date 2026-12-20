@@ -325,19 +325,12 @@ const proposeListSub = defineCommand({
     const limit = args.limit ? Number.parseInt(args.limit as string, 10) : 50;
 
     try {
-      const { Cleo } = await import('@cleocode/core/sdk');
-      const cleo = await Cleo.init(projectRoot);
-      const result = await (
-        cleo as unknown as {
-          dispatch: (d: string, g: string, o: string, p: unknown) => Promise<unknown>;
-        }
-      ).dispatch?.('sentient', 'query', 'propose.list', { limit });
-
-      const data = (result as { data?: unknown })?.data ?? result;
-      emitSuccess(data, jsonMode, JSON.stringify(data, null, 2));
+      const { sentientProposeList } = await import('@cleocode/core/sentient/ops.js');
+      const data = await sentientProposeList(projectRoot, { limit });
+      emitSuccess(data, jsonMode, `Tier-2 proposals: ${data.total}`, 'sentient.propose.list');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      emitFailure('E_SENTIENT_PROPOSE_LIST', message, jsonMode);
+      emitFailure('E_SENTIENT_PROPOSE_LIST', message, jsonMode, 'sentient.propose.list');
     }
   },
 });
@@ -679,7 +672,8 @@ const proposeSub = defineCommand({
     enable: proposeEnableSub,
     disable: proposeDisableSub,
   },
-  async run({ args }) {
+  async run({ args, cmd, rawArgs }) {
+    if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
     const projectRoot = resolveProjectRoot(args.project as string | undefined);
     const jsonMode = args.json === true;
     try {
