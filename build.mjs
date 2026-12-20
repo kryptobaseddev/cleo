@@ -64,6 +64,8 @@ const SUBPATH_DIRS = [
   'sagas',
   'sessions',
   'setup',
+  // T15313 (D11298) — CLEO Launchpad onboarding engine exposed via @cleocode/core/onboarding.
+  'onboarding',
   'status',
   'nexus',
   'lifecycle',
