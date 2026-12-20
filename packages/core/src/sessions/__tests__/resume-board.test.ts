@@ -12,7 +12,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import type { ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import type { BlobAttachment, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
 import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,6 +48,7 @@ vi.mock('../../store/data-accessor.js', async (importOriginal) => {
   };
 });
 
+import type { MbxRunner } from '../../orchestrate/agentmbx.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import {
@@ -76,9 +77,15 @@ import { resizeResumeGitPage } from '../resume-git.js';
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
   const bytes = Buffer.from(content);
+  const blob: Omit<BlobAttachment, 'sha256'> = {
+    kind: 'blob',
+    storageKey: '',
+    mime: 'text/markdown',
+    size: bytes.length,
+  };
   const metadata = await createAttachmentStore().put(
     bytes,
-    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+    blob,
     'task',
     'T9000',
     'resume-anchor-fixture',
@@ -101,6 +108,7 @@ async function anchorDocument(projectRoot = root, content = '# Project index\nCu
     compressedSize: bytes.length,
     tokens: 8,
   });
+  if (!version.uid) throw new Error('Expected a version ID for the project index');
   await upsertConduitDocHead(projectRoot, {
     attachmentUid: uid,
     headVersionUid: version.uid,
@@ -371,6 +379,71 @@ it('counts stale jobs separately and pages every problem without taking ownershi
     total: 74,
     stale: 58,
   });
+});
+
+it('recovers useful continuity beyond blank sessions from the same bounded handoff page (T15302)', async () => {
+  const accessor = await getTaskAccessor(root);
+  const endedAt = '2026-02-01T00:00:00.000Z';
+  for (let i = 0; i < 52; i++) {
+    const id = `ses_window_${String(i).padStart(2, '0')}`;
+    await accessor.upsertSingleSession({
+      ...session(id, 'ended'),
+      endedAt,
+      handoffJson:
+        i === 44
+          ? '{'
+          : JSON.stringify(
+              i === 43
+                ? { continuation: { prHeads: ['#29@abc1234'] } }
+                : i < 43
+                  ? { note: `work ${i}` }
+                  : { note: '  ', continuation: { refs: [' '] } },
+            ),
+      ...(i === 44 || i === 45
+        ? {
+            debriefJson: JSON.stringify({
+              handoff: { note: `fallback ${i}`, continuation: { nextActions: [`resume ${i}`] } },
+            }),
+          }
+        : {}),
+    });
+  }
+  reads.length = 0;
+  const board = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(board.continuity.map((c) => [c.id, c.note])).toEqual([
+    ['ses_window_45', 'fallback 45'],
+    ['ses_window_44', 'fallback 44'],
+    ['ses_window_43', null],
+    ['ses_window_42', 'work 42'],
+    ['ses_window_41', 'work 41'],
+  ]);
+  expect(board.continuity[0]?.continuation?.nextActions).toEqual(['resume 45']);
+  expect(board.continuity[2]?.continuation?.prHeads).toEqual(['#29@abc1234']);
+  expect(board.projectHandoff).toMatchObject({ sessionsRead: 50, truncated: true });
+  expect(board.projectHandoff.workstreams.some((w) => w.note === 'work 42')).toBe(true);
+  expect(
+    reads
+      .filter(
+        (r) =>
+          r.method === 'loadSessions' &&
+          r.arg &&
+          typeof r.arg === 'object' &&
+          'newestEnded' in r.arg,
+      )
+      .map((r) => r.rows),
+  ).toEqual([50, 1]);
+});
+
+it('keeps just the most recent end marker if no session left a note or continuation (T15302)', async () => {
+  const accessor = await getTaskAccessor(root);
+  for (const id of ['ses_gone', 'ses_other']) {
+    await accessor.upsertSingleSession({
+      ...session(id, 'ended'),
+      handoffJson: JSON.stringify({ note: '  ' }),
+    });
+  }
+  const board = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(board.continuity).toMatchObject([{ id: 'ses_other', note: null, continuation: null }]);
 });
 
 describe('project anchors beyond recent sessions', () => {
@@ -1702,7 +1775,7 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
   );
 
   const searched: string[] = [];
-  const legacyRun: mbx.MbxRunner = async (args) => {
+  const legacyRun: MbxRunner = async (args) => {
     if (args.includes('--tasks')) {
       return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
     }
