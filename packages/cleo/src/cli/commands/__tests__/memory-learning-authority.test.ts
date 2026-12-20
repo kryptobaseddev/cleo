@@ -8,9 +8,11 @@ import type { LafsEnvelope } from '@cleocode/contracts/lafs';
 import * as embedding from '@cleocode/core/memory/brain-embedding';
 import * as similarity from '@cleocode/core/memory/brain-similarity';
 import * as backfill from '@cleocode/core/memory/embedding-backfill';
+import { memoryLearningStore, memoryPatternStore } from '@cleocode/core/memory/engine-compat';
 import * as admission from '@cleocode/core/memory/extraction-gate';
 import * as graph from '@cleocode/core/memory/graph-auto-populate';
 import { storeLearning } from '@cleocode/core/memory/learnings';
+import { storePattern } from '@cleocode/core/memory/patterns';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import {
@@ -25,6 +27,7 @@ import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import * as exits from '../../lib/settle-then-exit.js';
 import { memoryCommand } from '../memory.js';
 
 let directory: string;
@@ -243,7 +246,80 @@ describe('capture source authority', () => {
 });
 
 describe('native learning CLI', () => {
-  it('does not persist a default manual confidence 0.2 learning despite a similar candidate', async () => {
+  it('T15308 rejects a noise pattern without making a placeholder entry', async () => {
+    await scoped(async () => {
+      const result = await memoryPatternStore(
+        {
+          type: 'workflow',
+          pattern: 'Check the shared queue on resume.',
+          context: 'Task start: check the queue',
+        },
+        project,
+      );
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_PATTERN_STORE',
+          details: { stored: false, gateAction: 'rejected', gateReason: 'noise-prefix' },
+        },
+      });
+      await reopenStore();
+      expect(await (await getBrainAccessor(project)).findPatterns()).toEqual([]);
+    });
+  });
+
+  it('T15308 marks only new rows as stored and retains real citation targets after reopen', async () => {
+    await scoped(async () => {
+      const saveLearning = () =>
+        storeLearning(project, {
+          insight: 'A read-only project resume should leave claims untouched.',
+          source: 'manual',
+          confidence: 0.85,
+        });
+      const savePattern = () =>
+        storePattern(project, {
+          type: 'workflow',
+          pattern: 'Compare the project index to the current work queue.',
+          context: 'On returning after a restart',
+        });
+      const l = await saveLearning();
+      const p = await savePattern();
+      expect(l).toMatchObject({ stored: true, id: expect.stringMatching(/^L-/) });
+      expect(p).toMatchObject({ stored: true, id: expect.stringMatching(/^P-/) });
+      await reopenStore();
+      expect(await saveLearning()).toMatchObject({ stored: false, gateAction: 'merged', id: l.id });
+      expect(await savePattern()).toMatchObject({ stored: false, gateAction: 'merged', id: p.id });
+      await reopenStore();
+      const accessor = await getBrainAccessor(project);
+      expect(await accessor.findLearnings()).toMatchObject([
+        { id: l.id, citationCount: 1, verified: false, source: 'manual' },
+      ]);
+      expect(await accessor.findPatterns()).toMatchObject([
+        { id: p.id, citationCount: 1, verified: false },
+      ]);
+    });
+  });
+
+  it('T15308 does not invent a row if the cited merge target is unavailable', async () => {
+    await scoped(async () => {
+      vi.spyOn(admission, 'verifyCandidate').mockResolvedValueOnce({
+        action: 'merged',
+        id: 'L-missing',
+        reason: 'fixture',
+      });
+      const result = await memoryLearningStore(
+        { insight: 'Existing citation', source: 'manual', confidence: 0.8 },
+        project,
+      );
+      expect(result).toMatchObject({
+        success: false,
+        error: { details: { id: 'L-missing', stored: false, gateAction: 'merged' } },
+      });
+      expect(result).not.toHaveProperty('data');
+    });
+  });
+
+  it('T15308 does not persist a default manual confidence 0.2 learning despite a similar candidate', async () => {
     await scoped(async () => {
       vi.mocked(embedding.isEmbeddingAvailable).mockReturnValue(true);
       const comparison = vi.spyOn(similarity, 'searchSimilar').mockResolvedValue([
@@ -262,28 +338,36 @@ describe('native learning CLI', () => {
           writes.push(String(chunk));
           return true;
         });
+      const exit = vi.spyOn(exits, 'settleThenExit').mockImplementation(async () => {
+        throw new Error('stop after refusal');
+      });
       const insight = 'Low confidence cannot be bypassed by a manual capture comparison';
       try {
-        await runCommand(memoryCommand, {
-          rawArgs: ['store', '--type', 'learning', '--content', insight, '--confidence', '0.2'],
-        });
+        await expect(
+          runCommand(memoryCommand, {
+            rawArgs: ['store', '--type', 'learning', '--content', insight, '--confidence', '0.2'],
+          }),
+        ).rejects.toThrow('stop after refusal');
       } finally {
         stdout.mockRestore();
       }
+      expect(exit).toHaveBeenCalledWith(expect.any(Number));
+      expect(exit.mock.calls[0][0]).toBeGreaterThan(0);
       const envelope = JSON.parse(writes.join('')) as LafsEnvelope<BrainLearningRow>;
-      expect(envelope.success).toBe(true);
-      if (!envelope.success) throw new Error(envelope.error.message);
+      expect(envelope).toMatchObject({
+        success: false,
+        error: {
+          codeName: 'E_LEARNING_STORE',
+          details: {
+            stored: false,
+            gateAction: 'pending',
+            gateReason: expect.stringContaining('below minimum'),
+          },
+        },
+      });
+      expect(envelope).not.toHaveProperty('data');
       await reopenStore();
       expect(db.prepare('SELECT * FROM main.brain_learnings').all()).toEqual([]);
-      expect(envelope.data).toMatchObject({
-        id: '',
-        insight,
-        source: 'manual',
-        confidence: 0.2,
-        sourceConfidence: 'agent',
-        memoryTier: 'short',
-        verified: false,
-      });
       expect(comparison).not.toHaveBeenCalled();
     });
   });
