@@ -11,7 +11,16 @@
  * @task T15091
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +30,7 @@ import {
   WARM_LOCK_STALE_MS as CLIENT_LOCK_STALE_MS,
   tryWarmCli,
 } from '../../../../bin/warm-client.js';
+import { warmGuard } from '../../../../bin/warm-lock.js';
 import {
   acquireStartLock,
   pidAlive,
@@ -110,8 +120,76 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(CLIENT_HEAP_MB).toBe(WARM_DAEMON_HEAP_MB);
   });
 
+  it.each([
+    { CI: '1' },
+    { VITEST: 'true' },
+    { NODE_ENV: 'test' },
+    { NODE_TEST_CONTEXT: 'child-v8' },
+    { JEST_WORKER_ID: '1' },
+    { CLEO_WARM: '0' },
+    { CLEO_WARM_AUTOSTART: '0' },
+  ])('does not autostart under %o', async (env) => {
+    expect(await autostartWarmDaemon(home, { env, entry })).toBe(false);
+    expect(existsSync(paths.lock)).toBe(false);
+  });
+
+  it('backs off after a boot crash and retries when the window expires', async () => {
+    const env = { CI: '1', CLEO_WARM: '1' };
+    writeFileSync(entry, 'process.exit(1)');
+    expect(await autostartWarmDaemon(home, { env, entry })).toBe(true);
+    const { pid } = JSON.parse(readFileSync(paths.lock, 'utf8'));
+    expect(await until(() => !pidAlive(pid))).toBe(true);
+    expect(await tryWarmCli(['current'], { cleoHome: home, env, daemonEntry: entry })).toBeNull();
+    expect(JSON.parse(readFileSync(paths.lock, 'utf8')).pid).toBe(pid);
+    utimesSync(paths.lock, 0, 0);
+    writeFileSync(entry, FAKE_DAEMON);
+    expect(await autostartWarmDaemon(home, { env, entry })).toBe(true);
+    expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+  });
+
+  it('keeps the winning socket and token when two servers race a stale socket', async () => {
+    const first = await spawnWarmDaemon({ paths, entry, waitMs: 5000 });
+    if (!first.started) throw new Error('fake daemon did not start');
+    process.kill(first.pid, 'SIGKILL');
+    expect(await until(() => !pidAlive(first.pid))).toBe(true);
+    expect(existsSync(paths.socket)).toBe(true);
+    const results = await Promise.allSettled([serve(), serve()]);
+    const winners = results.filter((r) => r.status === 'fulfilled');
+    expect(winners).toHaveLength(1);
+    handle = winners[0].value;
+    expect(
+      await tryWarmCli(['current'], {
+        cleoHome: home,
+        version: '1.0.0',
+        env: {},
+        stdout: { write: () => true },
+      }),
+    ).toBe(0);
+  });
+
+  it('excludes both spawners during stale replacement and recovers a dead guard', async () => {
+    mkdirSync(paths.runDir);
+    writeFileSync(paths.lock, 'stale');
+    utimesSync(paths.lock, 0, 0);
+    mkdirSync(paths.lock + '.guard');
+    writeFileSync(join(paths.lock + '.guard', '4194305-dead'), '');
+    const release = warmGuard(paths.lock);
+    if (!release) throw new Error('dead guard prevented takeover');
+    try {
+      expect(acquireStartLock(paths.lock, 'manual')).toBe(false);
+      expect(await autostartWarmDaemon(home, { env: {}, entry })).toBe(false);
+      expect(readFileSync(paths.lock, 'utf8')).toBe('stale');
+    } finally {
+      release();
+    }
+    expect(acquireStartLock(paths.lock, 'winner')).toBe(true);
+  });
+
   it('autostarts one daemon on a miss while the call itself falls back', async () => {
     const env = { PATH: process.env['PATH'] ?? '' };
+    mkdirSync(paths.runDir);
+    writeFileSync(paths.lock, 'stale');
+    utimesSync(paths.lock, 0, 0);
     const [first, second] = await Promise.all([
       autostartWarmDaemon(home, { env, entry }),
       autostartWarmDaemon(home, { env, entry }),

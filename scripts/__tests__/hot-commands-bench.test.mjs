@@ -98,6 +98,8 @@ describe('hot-commands bench isolation', () => {
     }
     expect(Object.keys(env).filter((k) => k.startsWith('CLAUDE_'))).toEqual([]);
     expect(env.CLEO_SESSION_ID).toBeUndefined();
+    expect(env.CLEO_WARM).toBe('0');
+    expect(env.CLEO_WARM_AUTOSTART).toBe('0');
   });
 });
 

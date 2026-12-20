@@ -55,7 +55,7 @@
  *
  * --warm (T15090) measures the warm daemon prototype instead of the traced
  * phases: it starts `<cli>/bin/warm-daemon.js` on the sandbox, then
- * for show, find, next and current times the direct path, the Node client
+ * for the supported read commands times the direct path, the Node client
  * (`bin/cleo.js` with CLEO_WARM=1) and, with --warm-client, the native client
  * (crates/cleo-warm-client). It checks each warm result against the direct
  * one (exit code, stderr, and stdout with the envelope fields that differ
@@ -97,6 +97,8 @@ const REPO_ROOT = resolve(import.meta.dirname, '../..');
  */
 export const HOT_COMMANDS = [
   { name: 'version', args: ['--version'] },
+  { name: 'help', args: ['--help'] },
+  { name: 'list', args: ['list', '--limit', '5'] },
   { name: 'show', args: ['show', '{task}'] },
   { name: 'find', args: ['find', 'benchmark'] },
   { name: 'next', args: ['next'] },
@@ -345,6 +347,8 @@ export function sandboxEnv(sandbox) {
     HOME: home,
     USERPROFILE: home,
     CLEO_HOME: join(home, '.cleo'),
+    CLEO_WARM: '0',
+    CLEO_WARM_AUTOSTART: '0',
     TMPDIR: join(root, 'tmp'),
     GIT_CEILING_DIRECTORIES: root,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -653,7 +657,7 @@ export function splitPhases(t, wallMs) {
 }
 
 /** Commands the warm daemon prototype serves (WARM_COMMANDS in packages/cleo/src/cli/warm/protocol.ts). */
-const WARM_COMMANDS = ['show', 'find', 'next', 'current'];
+const WARM_COMMANDS = ['show', 'find', 'next', 'current', 'list', '--version', '--help'];
 
 /** Failing warm commands whose envelope, stderr and exit code must match the direct path. */
 const WARM_ERROR_CASES = [
@@ -800,14 +804,16 @@ function runWarm(o) {
     ],
     { cwd: o.sandbox.root, env: o.env, stdio: ['ignore', 'ignore', openSync(daemonLog, 'w')] },
   );
-  const deadline = Date.now() + 60_000;
-  while (!readFileSync(daemonLog, 'utf8').includes('"ready"')) {
-    if (daemon.exitCode !== null || Date.now() > deadline)
-      throw new Error('warm daemon did not start: ' + readFileSync(daemonLog, 'utf8').slice(-600));
-    spawnSync('sleep', ['0.1']);
-  }
   const results = [];
   try {
+    const deadline = Date.now() + 60_000;
+    while (!readFileSync(daemonLog, 'utf8').includes('"ready"')) {
+      if (daemon.exitCode !== null || Date.now() > deadline)
+        throw new Error(
+          'warm daemon did not start: ' + readFileSync(daemonLog, 'utf8').slice(-600),
+        );
+      spawnSync('sleep', ['0.1']);
+    }
     for (const cmd of o.commands.filter((c) => WARM_COMMANDS.includes(c.args[0]))) {
       process.stderr.write('  warm ' + cmd.name + ': cleo ' + cmd.args.join(' ') + '\n');
       const d1 = capture([node, bin, ...cmd.args], opts);

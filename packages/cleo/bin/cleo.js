@@ -127,11 +127,10 @@ function heapCapApplied() {
   return carriesCap((process.env.NODE_OPTIONS ?? '').split(/\s+/));
 }
 
-// T15090 prototype: with CLEO_WARM=1, show/find/next/current go to the warm
-// daemon (bin/warm-daemon.js) and skip Node's CLI startup and store
-// open. No daemon, a refusal or a stale daemon returns null: the direct path.
-const warmExitCode =
-  process.env.CLEO_WARM === '1' ? await (await import('./warm-client.js')).tryWarmCli(args) : null;
+// Unsupported commands, a miss or a refusal take the direct path.
+const warmClient =
+  process.env.CLEO_WARM === '0' ? null : await import('./warm-client.js').catch(() => null);
+const warmExitCode = warmClient ? await warmClient.tryWarmCli(args) : null;
 
 if (warmExitCode !== null) {
   process.exitCode = warmExitCode;

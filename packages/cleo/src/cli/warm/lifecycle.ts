@@ -10,7 +10,7 @@
  *   start run at a time. A lock whose pid is gone, or older than
  *   {@link WARM_LOCK_STALE_MS}, is stale. The lock carries a nonce the spawner
  *   hands the daemon (`CLEO_WARM_START_NONCE`); the daemon removes the lock
- *   once it listens, or fails to.
+ *   once it listens. A failed boot backs off until the lock expires.
  * - The daemon records its pid, version, served count and resident set in
  *   `<cleoHome>/run/warm.json` (0600) at start and after every request.
  * - Supervision: both spawners start `bin/warm-daemon.js --supervise`, the
@@ -43,6 +43,7 @@ import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCleoHome } from '@cleocode/paths';
+import { warmGuard } from '../../../bin/warm-lock.js';
 
 // Kept here, not in protocol.ts: the CLI entry imports protocol.ts, and a
 // module this one shares with it would change the entry's chunks (gate 39).
@@ -176,18 +177,22 @@ export function pidAlive(pid: number): boolean {
 }
 
 /**
- * Whether a live daemon answers on the socket path.
+ * Whether a live daemon answers on the socket path. Only a missing or refused
+ * socket is safe to replace. Other probe failures propagate.
  *
  * @param socketPath - Socket to probe.
  */
 export function socketIsLive(socketPath: string): Promise<boolean> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const probe = createConnection(socketPath);
     probe.once('connect', () => {
       probe.destroy();
       resolve(true);
     });
-    probe.once('error', () => resolve(false));
+    probe.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') resolve(false);
+      else reject(error);
+    });
   });
 }
 
@@ -242,20 +247,23 @@ function startLockIsStale(lockPath: string, now: number): boolean {
  * @returns Whether this caller now holds the lock.
  */
 export function acquireStartLock(lockPath: string, nonce: string, now = Date.now()): boolean {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce }), {
-        flag: 'wx',
-        mode: 0o600,
-      });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) return false;
+  const release = warmGuard(lockPath);
+  if (!release) return false;
+  try {
+    if (existsSync(lockPath)) {
       if (!startLockIsStale(lockPath, now)) return false;
       rmSync(lockPath, { force: true });
     }
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, nonce }), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    release();
   }
-  return false;
 }
 
 /**
@@ -266,7 +274,13 @@ export function acquireStartLock(lockPath: string, nonce: string, now = Date.now
  * @param nonce - The nonce the lock was taken with.
  */
 export function releaseStartLock(lockPath: string, nonce: string): void {
-  if (readStartLock(lockPath)?.nonce === nonce) rmSync(lockPath, { force: true });
+  const release = warmGuard(lockPath);
+  if (!release) return;
+  try {
+    if (readStartLock(lockPath)?.nonce === nonce) rmSync(lockPath, { force: true });
+  } finally {
+    release();
+  }
 }
 
 /**
@@ -400,7 +414,15 @@ export async function spawnWarmDaemon(opts: SpawnWarmDaemonOptions = {}): Promis
   closeSync(log);
   child.unref();
   const pid = child.pid ?? 0;
-  writeFileSync(paths.lock, JSON.stringify({ pid, nonce }), { mode: 0o600 });
+  const release = warmGuard(paths.lock);
+  if (release) {
+    try {
+      if (readStartLock(paths.lock)?.nonce === nonce)
+        writeFileSync(paths.lock, JSON.stringify({ pid, nonce }), { mode: 0o600 });
+    } finally {
+      release();
+    }
+  }
   return waitUntilLive(paths, pid, nonce, opts.waitMs ?? 20_000);
 }
 
@@ -449,6 +471,6 @@ export async function stopWarmDaemon(
   while (Date.now() < deadline && pidAlive(pid)) await new Promise((r) => setTimeout(r, 100));
   if (!pidAlive(pid)) return { stopped: true, pid, reason: 'terminated' };
   process.kill(pid, 'SIGKILL');
-  for (const file of [paths.socket, paths.token, paths.state]) rmSync(file, { force: true });
+  // Leave stale files for the next guarded bind. A successor may already own the socket.
   return { stopped: true, pid, reason: 'killed' };
 }

@@ -36,6 +36,7 @@ import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } fro
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { warmGuard } from '../../../bin/warm-lock.js';
 import { socketIsLive } from './lifecycle.js';
 import {
   checkWarmRequestShape,
@@ -266,15 +267,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   const runDir = dirname(opts.socketPath);
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   chmodSync(runDir, 0o700);
-  if (await socketIsLive(opts.socketPath)) {
-    throw new Error(`a warm daemon already listens on ${opts.socketPath}`);
-  }
-  rmSync(opts.socketPath, { force: true });
   const token = randomBytes(32).toString('hex');
-  const tmpToken = `${opts.tokenPath}.${process.pid}.tmp`;
-  writeFileSync(tmpToken, token, { mode: 0o600 });
-  renameSync(tmpToken, opts.tokenPath);
-
   virtualiseProcess();
   const idleMs = opts.idleMs ?? 10 * 60_000;
   const maxRssMb = opts.maxRssMb ?? 1024;
@@ -437,21 +430,36 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
     if (closing) return closing;
     if (idleTimer) clearTimeout(idleTimer);
     closing = new Promise<void>((resolve) => {
-      server.close(() => resolve());
       rmSync(opts.tokenPath, { force: true });
-      rmSync(opts.socketPath, { force: true });
+      // Node unlinks its Unix socket on close. A second unlink can hit a successor.
+      server.close(() => resolve());
     }).then(() => opts.onClose?.(reason));
     return closing;
   }
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(opts.socketPath, () => {
-      server.off('error', reject);
-      resolve();
+  const release = warmGuard(opts.socketPath);
+  if (!release)
+    throw new Error(`a warm daemon already listens or is starting on ${opts.socketPath}`);
+  try {
+    if (await socketIsLive(opts.socketPath)) {
+      throw new Error(`a warm daemon already listens on ${opts.socketPath}`);
+    }
+    rmSync(opts.socketPath, { force: true });
+    const tmpToken = `${opts.tokenPath}.${process.pid}.tmp`;
+    writeFileSync(tmpToken, token, { mode: 0o600 });
+    renameSync(tmpToken, opts.tokenPath);
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(opts.socketPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  });
-  chmodSync(opts.socketPath, 0o600);
+    chmodSync(opts.socketPath, 0o600);
+  } finally {
+    release();
+  }
   resetIdle();
   return { close, served: () => served };
 }

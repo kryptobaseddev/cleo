@@ -262,6 +262,11 @@ describe('warm CLI daemon (T15090)', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it.each(['list', '--help', '--version'])('serves %s through the warm client', async (verb) => {
+    expect(await client([verb]).code).toBe(0);
+    expect(seen[0].argv).toEqual([verb]);
+  });
+
   it('falls back on version skew', async () => {
     expect(await client(['show', 'T1'], { version: '0.0.1' }).code).toBeNull();
     expect(seen).toHaveLength(0);
