@@ -1,0 +1,55 @@
+/**
+ * CLEO Launchpad onboarding engine (`@cleocode/core/onboarding`, D11298, T15313).
+ *
+ * Single core-owned, resumable onboarding state machine, atomic locked run
+ * store, read-only DETECT probes, unified PLAN builder, and fail-closed
+ * step executor shared across CLI (`cleo launchpad`), AI-guided JSON flows,
+ * and Studio (`/launchpad`).
+ *
+ * @module core/onboarding
+ * @task T15313
+ * @epic T15310
+ */
+
+export {
+  compareSemverVersions,
+  type OnboardingDetectOptions,
+  probeUpdateCacheReadOnly,
+  resolveReleaseChannel,
+  runOnboardingDetect,
+} from './detect.js';
+export {
+  type AccountDeviceAdapterOutcome,
+  type AuditUpgradeResultOptions,
+  auditUpgradeResultForOnboarding,
+  type CliUpdateAdapterOutcome,
+  type CreateOnboardingExecutorOptions,
+  createOnboardingExecutor,
+  type OnboardingExecutor,
+  type OnboardingExecutorAdapters,
+  type TrialCheckoutAdapterOutcome,
+  type UpgradeAuditOutcome,
+} from './executor.js';
+export { type BuildOnboardingPlanOptions, buildOnboardingPlan } from './plan.js';
+export {
+  createOnboardingRunStore,
+  getOnboardingDir,
+  getOnboardingIndexPath,
+  getOnboardingRunPath,
+  ONBOARDING_DIR_NAME,
+  ONBOARDING_INDEX_FILE,
+  ONBOARDING_LOCK_FILE,
+  ONBOARDING_RUNS_SUBDIR,
+  type OnboardingRunStore,
+  type OnboardingRunStoreOptions,
+} from './run-store.js';
+export {
+  assertNoSecretsInRunRecord,
+  type CreateOnboardingRunInput,
+  createInitialRunRecord,
+  findSecretInPayload,
+  type OnboardingTransitionErrorCode,
+  type OnboardingTransitionResult,
+  resolveVisualStage,
+  transitionOnboardingRun,
+} from './state-machine.js';

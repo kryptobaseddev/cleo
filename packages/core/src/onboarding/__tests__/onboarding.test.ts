@@ -1,0 +1,1225 @@
+/**
+ * Unit tests for CLEO Launchpad onboarding state machine, atomic run store,
+ * strictly read-only DETECT, unified PLAN, fail-closed executor, and golden
+ * event traces (T15313, D11298).
+ *
+ * @task T15313
+ * @epic T15310
+ */
+
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import type { DetectionResult } from '@cleocode/caamp';
+import {
+  ONBOARDING_VISUAL_STAGES,
+  type OnboardingBackupReceipt,
+  type OnboardingDetectReport,
+  type OnboardingMigrationReceipt,
+  type OnboardingRunRecord,
+} from '@cleocode/contracts/onboarding.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { UpgradeResult } from '../../upgrade.js';
+import { compareSemverVersions, probeUpdateCacheReadOnly, runOnboardingDetect } from '../detect.js';
+import {
+  auditUpgradeResultForOnboarding,
+  createOnboardingExecutor,
+  type OnboardingExecutorAdapters,
+} from '../executor.js';
+import { buildOnboardingPlan } from '../plan.js';
+import { createOnboardingRunStore, getOnboardingRunPath } from '../run-store.js';
+import {
+  assertNoSecretsInRunRecord,
+  createInitialRunRecord,
+  findSecretInPayload,
+  transitionOnboardingRun,
+} from '../state-machine.js';
+
+const _require = createRequire(import.meta.url);
+type DatabaseSync = _DatabaseSyncType;
+const { DatabaseSync } = _require('node:sqlite') as {
+  DatabaseSync: new (...args: ConstructorParameters<typeof _DatabaseSyncType>) => DatabaseSync;
+};
+
+/** Deterministic ISO clock advancing 1 second per tick. */
+function makeClock(startIso = '2026-12-20T19:00:00.000Z'): () => string {
+  let ms = Date.parse(startIso);
+  return () => {
+    const out = new Date(ms).toISOString();
+    ms += 1000;
+    return out;
+  };
+}
+
+/** Snapshot every file/dir path + size + mtimeMs under `root` to prove zero mutations. */
+function snapshotTree(
+  root: string,
+): Map<string, { isDir: boolean; size: number; mtimeMs: number }> {
+  const result = new Map<string, { isDir: boolean; size: number; mtimeMs: number }>();
+  if (!existsSync(root)) return result;
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const rel = full.slice(root.length);
+      const st = statSync(full);
+      result.set(rel, { isDir: entry.isDirectory(), size: st.size, mtimeMs: st.mtimeMs });
+      if (entry.isDirectory()) walk(full);
+    }
+  };
+  walk(root);
+  return result;
+}
+
+/** Compact golden trace projection: `[fromState, eventType, toState]`. */
+function traceTuples(record: OnboardingRunRecord): Array<[string, string, string]> {
+  return record.events.map((e) => [e.fromState, e.eventType, e.toState]);
+}
+
+/** Build a synthetic fresh DETECT report. */
+function makeFreshDetectReport(
+  overrides: Partial<OnboardingDetectReport> = {},
+): OnboardingDetectReport {
+  return {
+    detectedAt: '2026-12-20T19:00:01.000Z',
+    platform: 'darwin',
+    nodeVersion: 'v24.16.0',
+    installKind: 'fresh',
+    update: {
+      installedVersion: '2026.12.13',
+      targetVersion: null,
+      channel: 'latest',
+      updateAvailable: false,
+      hotfixAvailable: false,
+      hotfixVersion: null,
+      checkedAt: null,
+      source: 'unavailable',
+    },
+    providers: [
+      {
+        id: 'claude-code',
+        name: 'Claude Code',
+        installed: true,
+        instructionFile: 'CLAUDE.md',
+        supportsSkills: true,
+        supportsAgents: true,
+        supportsHooks: true,
+        supportsMcp: true,
+      },
+    ],
+    projects: [
+      {
+        projectId: 'uninit-abcdef123456',
+        displayName: 'fresh-app',
+        localPath: '/tmp/fresh-app',
+        initialized: false,
+        hasConsolidatedDb: false,
+        hasLegacyStores: false,
+        hasLegacyJson: false,
+        pendingMigrations: 0,
+        identityState: 'uninitialized',
+      },
+    ],
+    globalDeliveryHealthy: false,
+    globalDeliveryRemedy: 'cleo doctor global-delivery --repair',
+    globalPendingMigrations: 0,
+    exodusNeeded: false,
+    supersededStoresCount: 0,
+    legacyHomeDetected: false,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+/** Build a synthetic legacy existing DETECT report. */
+function makeLegacyDetectReport(
+  overrides: Partial<OnboardingDetectReport> = {},
+): OnboardingDetectReport {
+  return {
+    detectedAt: '2026-12-20T19:00:01.000Z',
+    platform: 'darwin',
+    nodeVersion: 'v24.16.0',
+    installKind: 'existing',
+    update: {
+      installedVersion: '2026.12.10',
+      targetVersion: '2026.12.13',
+      channel: 'latest',
+      updateAvailable: true,
+      hotfixAvailable: false,
+      hotfixVersion: null,
+      checkedAt: '2026-12-20T18:00:00.000Z',
+      source: 'cache',
+    },
+    providers: [
+      {
+        id: 'claude-code',
+        name: 'Claude Code',
+        installed: true,
+        instructionFile: 'CLAUDE.md',
+        supportsSkills: true,
+        supportsAgents: true,
+        supportsHooks: true,
+        supportsMcp: true,
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        installed: true,
+        instructionFile: 'AGENTS.md',
+        supportsSkills: true,
+        supportsAgents: false,
+        supportsHooks: true,
+        supportsMcp: true,
+      },
+    ],
+    projects: [
+      {
+        projectId: 'proj_opaque_01',
+        displayName: 'legacy-app',
+        localPath: '/tmp/legacy-app',
+        initialized: true,
+        hasConsolidatedDb: true,
+        hasLegacyStores: true,
+        hasLegacyJson: true,
+        pendingMigrations: 3,
+        identityState: 'healthy',
+      },
+    ],
+    globalDeliveryHealthy: false,
+    globalDeliveryRemedy: 'cleo doctor global-delivery --repair',
+    globalPendingMigrations: 2,
+    exodusNeeded: true,
+    supersededStoresCount: 1,
+    legacyHomeDetected: true,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+/** Build a synthetic clean migration receipt. */
+function makeReceipt(
+  partial: Partial<OnboardingMigrationReceipt> = {},
+): OnboardingMigrationReceipt {
+  return {
+    receiptId: 'rcpt_test_001',
+    scope: 'project',
+    projectId: 'proj_opaque_01',
+    kind: 'schema_migration',
+    action: 'migrate.schema',
+    status: 'applied',
+    appliedCount: 3,
+    details: 'Applied 3 schema migrations',
+    remedy: null,
+    recordedAt: '2026-12-20T19:00:10.000Z',
+    ...partial,
+  };
+}
+
+/** Build a synthetic backup receipt. */
+function makeBackupReceipt(
+  partial: Partial<OnboardingBackupReceipt> = {},
+): OnboardingBackupReceipt {
+  return {
+    backupId: 'bkp_test_001',
+    createdAt: '2026-12-20T19:00:05.000Z',
+    scope: 'machine',
+    bundlePath: '/tmp/bkp_test_001.cleo-backup.tar.gz',
+    encrypted: true,
+    manifestHash: 'sha256:0123456789abcdef',
+    verified: false,
+    verifiedAt: null,
+    captureErrorCount: 0,
+    restoreHint: 'cleo backup import "/tmp/bkp_test_001.cleo-backup.tar.gz"',
+    freeDiskBytes: 10_000_000_000,
+    requiredDiskBytes: 2_000_000,
+    ...partial,
+  };
+}
+
+/** Read raw persisted JSON text for a run and assert zero secrets on disk. */
+function assertRawRunFileHasNoSecrets(cleoHome: string, runId: string): void {
+  const filePath = getOnboardingRunPath(runId, cleoHome);
+  const raw = readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw) as OnboardingRunRecord;
+  expect(findSecretInPayload(parsed)).toBeNull();
+  expect(() => assertNoSecretsInRunRecord(parsed)).not.toThrow();
+  expect(raw).not.toMatch(
+    /sk-ant-|sk_live_|sk_test_|whsec_|ghp_|Bearer\s+|PRIVATE KEY|eyJ[A-Za-z0-9_-]+\.eyJ/,
+  );
+}
+
+describe('CLEO Launchpad onboarding engine (T15313)', () => {
+  let sandboxDir: string;
+  let cleoHome: string;
+  let stateDir: string;
+  let homeDir: string;
+
+  beforeEach(() => {
+    sandboxDir = mkdtempSync(join(tmpdir(), 'cleo-launchpad-t15313-'));
+    cleoHome = join(sandboxDir, 'cleo-home');
+    stateDir = join(sandboxDir, 'state');
+    homeDir = join(sandboxDir, 'user-home');
+    mkdirSync(cleoHome, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(sandboxDir, { recursive: true, force: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // AC1: Atomic locked local run store + secret guard + persistence
+  // -------------------------------------------------------------------------
+  describe('AC1: atomic locked run-record store & secret guard', () => {
+    it('stays strictly read-only when loading absent state and atomically persists all required fields', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const before = snapshotTree(cleoHome);
+
+      expect(await store.loadCurrentRun()).toBeNull();
+      expect(await store.loadRun('onb_missing_001')).toBeNull();
+      expect(await store.listRunIds()).toEqual([]);
+      const initialIndex = await store.loadIndex();
+      expect(initialIndex.preference).toBe('ask');
+      expect(initialIndex.currentRunId).toBeNull();
+      // No files or lockfiles created by read-only queries.
+      expect(snapshotTree(cleoHome)).toEqual(before);
+
+      // Persist a run and verify atomic save + readback.
+      const run = createInitialRunRecord({
+        runId: 'onb_persist_001',
+        installedVersion: '2026.12.13',
+        platform: 'darwin',
+        now: '2026-12-20T19:00:00.000Z',
+      });
+      const saved = await store.saveRun(run);
+      expect(saved.runId).toBe('onb_persist_001');
+      expect(await store.listRunIds()).toEqual(['onb_persist_001']);
+      expect((await store.loadCurrentRun())?.runId).toBe('onb_persist_001');
+      expect(Object.keys(saved.stages)).toEqual([...ONBOARDING_VISUAL_STAGES]);
+
+      // Rejects path-traversal runIds.
+      await expect(store.loadRun('../escape')).rejects.toThrow(/Invalid onboarding runId/);
+
+      // Persists offer preference independently.
+      const pref = await store.savePreference('declined', '2026-12-20T19:05:00.000Z');
+      expect(pref.preference).toBe('declined');
+      expect((await store.loadIndex()).preference).toBe('declined');
+    });
+
+    it('rejects any secret key or credential pattern in transitions and run-store persistence', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const run = createInitialRunRecord({
+        runId: 'onb_secret_guard',
+        installedVersion: '2026.12.13',
+        now: '2026-12-20T19:00:00.000Z',
+      });
+
+      // Secret token in event payload is rejected by the pure state machine.
+      const detected = transitionOnboardingRun(
+        run,
+        { type: 'BEGIN_DETECT' },
+        '2026-12-20T19:00:01.000Z',
+      );
+      expect(detected.ok).toBe(true);
+      if (!detected.ok) return;
+
+      const leakedPause = transitionOnboardingRun(
+        detected.record,
+        { type: 'PAUSE', reason: 'token sk-ant-api03-1234567890abcdefghijklmnop leaked' },
+        '2026-12-20T19:00:02.000Z',
+      );
+      expect(leakedPause.ok).toBe(false);
+      if (!leakedPause.ok) {
+        expect(leakedPause.code).toBe('E_SECRET_DETECTED');
+      }
+
+      // Direct secret injection into run record is blocked before disk write.
+      const taintedRecord: OnboardingRunRecord = {
+        ...run,
+        pauseReason: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123456',
+      };
+      await expect(store.saveRun(taintedRecord)).rejects.toThrow(/secret guard/i);
+      expect(existsSync(getOnboardingRunPath('onb_secret_guard', cleoHome))).toBe(false);
+
+      // Forbidden secret key names are detected recursively.
+      expect(findSecretInPayload({ nested: { apiKey: 'plain-value' } })).toMatch(/apiKey/);
+      expect(findSecretInPayload({ nested: { stripeSecret: 'anything' } })).toMatch(/stripeSecret/);
+      expect(findSecretInPayload({ token: 'whsec_1234567890abcdef' })).toMatch(/Stripe webhook/);
+      expect(findSecretInPayload({ token: 'sk_live_1234567890abcdef' })).toMatch(/secret key/);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // AC2: Strictly read-only DETECT stage
+  // -------------------------------------------------------------------------
+  describe('AC2: strictly read-only DETECT stage', () => {
+    const fakeProviders = (): DetectionResult[] => [
+      {
+        provider: {
+          id: 'claude-code',
+          toolName: 'Claude Code',
+          vendor: 'Anthropic',
+          agentFlag: 'claude',
+          aliases: [],
+          pathGlobal: join(homeDir, '.claude'),
+          pathProject: '.claude',
+          instructFile: 'CLAUDE.md',
+          instructionReferences: [],
+          pathSkills: join(homeDir, '.claude', 'skills'),
+          pathProjectSkills: '.claude/skills',
+          detection: { methods: ['directory'], directories: [join(homeDir, '.claude')] },
+          priority: 'primary',
+          status: 'active',
+          agentSkillsCompatible: true,
+          agentDefinitions: {
+            projectDir: '.claude/agents',
+            format: 'claude-code',
+          },
+          capabilities: {
+            mcp: {
+              configKey: 'mcpServers',
+              configFormat: 'json',
+              configPathGlobal: '',
+              configPathProject: null,
+              supportedTransports: ['stdio'],
+              supportsHeaders: false,
+            },
+            harness: null,
+            skills: { precedence: 'vendor-only', agentsGlobalPath: null, agentsProjectPath: null },
+            hooks: {
+              supported: ['PreToolUse'],
+              hookConfigPath: null,
+              hookConfigPathProject: '.claude/settings.local.json',
+              hookFormat: 'json',
+              nativeEventCatalog: 'canonical',
+              canInjectSystemPrompt: false,
+              canBlockTools: true,
+            },
+            spawn: {
+              supportsSubagents: true,
+              supportsProgrammaticSpawn: true,
+              supportsInterAgentComms: false,
+              supportsParallelSpawn: true,
+              spawnMechanism: 'native',
+              spawnCommand: null,
+            },
+          },
+        },
+        installed: true,
+        methods: ['directory'],
+        projectDetected: false,
+      },
+    ];
+
+    it('aggregates fresh install metadata, update cache, and CAAMP providers with zero filesystem mutations', async () => {
+      const projectRoot = join(sandboxDir, 'fresh-project');
+      mkdirSync(projectRoot, { recursive: true });
+      writeFileSync(
+        join(stateDir, 'update-check.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          checkedAt: '2026-12-20T18:00:00.000Z',
+          ok: true,
+          distTags: { latest: '2026.12.15', beta: '2026.12.16-beta.1' },
+          hotfix: '2026.12.14',
+        }),
+      );
+
+      const before = snapshotTree(sandboxDir);
+      const report = await runOnboardingDetect({
+        cleoHome,
+        stateDir,
+        homeDir,
+        projectRoot,
+        installedVersion: '2026.12.13',
+        detectProviders: fakeProviders,
+        now: '2026-12-20T19:00:01.000Z',
+      });
+      const after = snapshotTree(sandboxDir);
+
+      // Zero files created, modified, or deleted anywhere in sandbox.
+      expect(after).toEqual(before);
+
+      expect(report.installKind).toBe('fresh');
+      expect(report.update.installedVersion).toBe('2026.12.13');
+      expect(report.update.targetVersion).toBe('2026.12.15');
+      expect(report.update.updateAvailable).toBe(true);
+      expect(report.update.hotfixAvailable).toBe(true);
+      expect(report.update.hotfixVersion).toBe('2026.12.14');
+      expect(report.providers).toHaveLength(1);
+      expect(report.providers[0]).toMatchObject({
+        id: 'claude-code',
+        installed: true,
+        instructionFile: 'CLAUDE.md',
+        supportsSkills: true,
+        supportsAgents: true,
+        supportsHooks: true,
+        supportsMcp: true,
+      });
+      expect(report.projects).toHaveLength(1);
+      expect(report.projects[0]?.projectId).toMatch(/^uninit-[a-f0-9]{12}$/);
+      expect(report.projects[0]?.initialized).toBe(false);
+    });
+
+    it('reads existing WAL SQLite stores immutably without creating sidecars or running migrations', async () => {
+      const projectRoot = join(sandboxDir, 'existing-project');
+      const projectCleo = join(projectRoot, '.cleo');
+      mkdirSync(projectCleo, { recursive: true });
+      writeFileSync(
+        join(projectCleo, 'project.json'),
+        JSON.stringify({ schemaVersion: 1, id: 'proj_real_opaque_42', name: 'Existing App' }),
+      );
+      writeFileSync(join(projectCleo, 'todo.json'), JSON.stringify({ tasks: [{ id: 'T1' }] }));
+
+      // Create an existing global cleo.db (WAL mode) with nexus_project_registry and an empty journal.
+      const globalDbPath = join(cleoHome, 'cleo.db');
+      const gdb = new DatabaseSync(globalDbPath);
+      gdb.exec('PRAGMA journal_mode = WAL;');
+      gdb.exec(
+        'CREATE TABLE nexus_project_registry (project_id TEXT PRIMARY KEY, project_name TEXT, project_path TEXT);',
+      );
+      gdb
+        .prepare(
+          'INSERT INTO nexus_project_registry (project_id, project_name, project_path) VALUES (?, ?, ?)',
+        )
+        .run('proj_real_opaque_42', 'Existing App', projectRoot);
+      gdb.close();
+
+      // Remove any -wal/-shm sidecars so we prove DETECT does NOT recreate them!
+      rmSync(`${globalDbPath}-wal`, { force: true });
+      rmSync(`${globalDbPath}-shm`, { force: true });
+
+      // Create an existing project cleo.db with no __drizzle_migrations table + a superseded tasks.db.
+      const projDbPath = join(projectCleo, 'cleo.db');
+      const pdb = new DatabaseSync(projDbPath);
+      pdb.exec('CREATE TABLE sample (id INTEGER PRIMARY KEY);');
+      pdb.close();
+      writeFileSync(join(projectCleo, 'tasks.db'), 'legacy-placeholder');
+
+      const before = snapshotTree(sandboxDir);
+      const report = await runOnboardingDetect({
+        cleoHome,
+        stateDir,
+        homeDir,
+        projectRoot,
+        installedVersion: '2026.12.13',
+        detectProviders: fakeProviders,
+        now: '2026-12-20T19:00:01.000Z',
+      });
+      const after = snapshotTree(sandboxDir);
+
+      // Strictly zero mutations: no -wal/-shm sidecars, no migrations applied, no files written!
+      expect(after).toEqual(before);
+      expect(existsSync(`${globalDbPath}-wal`)).toBe(false);
+      expect(existsSync(`${globalDbPath}-shm`)).toBe(false);
+
+      expect(report.installKind).toBe('existing');
+      expect(report.globalPendingMigrations).toBeGreaterThan(0);
+      expect(report.supersededStoresCount).toBe(1);
+      expect(report.projects).toHaveLength(1);
+      expect(report.projects[0]).toMatchObject({
+        projectId: 'proj_real_opaque_42',
+        displayName: 'Existing App',
+        initialized: true,
+        hasConsolidatedDb: true,
+        hasLegacyStores: true,
+        hasLegacyJson: true,
+      });
+      expect(report.projects[0]?.pendingMigrations).toBeGreaterThan(0);
+    });
+
+    it('uses semver precedence so an older cached dist-tag is never reported as an upgrade', () => {
+      expect(compareSemverVersions('2026.12.13', '2026.12.14')).toBe(-1);
+      expect(compareSemverVersions('2026.12.13', '2026.12.13')).toBe(0);
+      expect(compareSemverVersions('2026.12.13', '2026.12.10')).toBe(1);
+      expect(compareSemverVersions('2026.12.14-beta.1', '2026.12.14')).toBe(-1);
+
+      writeFileSync(
+        join(stateDir, 'update-check.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          checkedAt: '2026-12-20T18:00:00.000Z',
+          ok: true,
+          distTags: { latest: '2026.12.10' },
+        }),
+      );
+      const probe = probeUpdateCacheReadOnly('2026.12.13', stateDir);
+      expect(probe.targetVersion).toBe('2026.12.10');
+      expect(probe.updateAvailable).toBe(false);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // AC3: Unified PLAN skeleton + fail-closed upgrade audit & executor
+  // -------------------------------------------------------------------------
+  describe('AC3: identical fresh/existing PLAN skeleton & fail-closed upgrade audit', () => {
+    it('generates the exact same ordered stage/state/action backbone for fresh and existing installs', () => {
+      const freshPlan = buildOnboardingPlan(makeFreshDetectReport(), {
+        planId: 'plan_fresh',
+        now: '2026-12-20T19:00:02.000Z',
+      });
+      const existingPlan = buildOnboardingPlan(makeLegacyDetectReport(), {
+        planId: 'plan_existing',
+        now: '2026-12-20T19:00:02.000Z',
+      });
+
+      // Exact same step skeleton (stage, state, action) in identical order.
+      const skeleton = (steps: typeof freshPlan.steps) =>
+        steps.map((s) => [s.stage, s.state, s.action]);
+      expect(skeleton(freshPlan.steps)).toEqual(skeleton(existingPlan.steps));
+
+      // Fresh install marks backup, update, exodus, legacy JSON, and schema migration as noop.
+      const freshByAction = new Map(freshPlan.steps.map((s) => [s.action, s.disposition]));
+      expect(freshByAction.get('backup.create')).toBe('noop');
+      expect(freshByAction.get('backup.verify')).toBe('noop');
+      expect(freshByAction.get('cli.self_update')).toBe('noop');
+      expect(freshByAction.get('migrate.exodus')).toBe('noop');
+      expect(freshByAction.get('migrate.legacy_json')).toBe('noop');
+      expect(freshByAction.get('migrate.schema')).toBe('noop');
+      expect(freshByAction.get('organize.workspace')).toBe('required');
+
+      // Existing legacy install marks backup, update, exodus, legacy JSON, and schema migration as required.
+      const existingByAction = new Map(existingPlan.steps.map((s) => [s.action, s.disposition]));
+      expect(existingByAction.get('backup.create')).toBe('required');
+      expect(existingByAction.get('backup.verify')).toBe('required');
+      expect(existingByAction.get('cli.self_update')).toBe('required');
+      expect(existingByAction.get('migrate.exodus')).toBe('required');
+      expect(existingByAction.get('migrate.legacy_json')).toBe('required');
+      expect(existingByAction.get('migrate.schema')).toBe('required');
+    });
+
+    it('enters RECOVERY_REQUIRED when any required upgrade action is not applied or skipped', async () => {
+      const brokenUpgrade: UpgradeResult = {
+        success: false,
+        upToDate: false,
+        dryRun: false,
+        actions: [
+          { action: 'config_file', status: 'applied', details: 'Created config.json' },
+          {
+            action: 'ensure_sqlite_db',
+            status: 'error',
+            details: 'SQLite database ensure failed: disk full',
+            fix: 'cleo doctor migrations',
+          },
+        ],
+        applied: 1,
+        errors: [],
+        fileChanges: [],
+      };
+
+      const audit = auditUpgradeResultForOnboarding(brokenUpgrade, {
+        scope: 'project',
+        projectId: 'proj_opaque_01',
+        requiredActions: ['config_file', 'ensure_sqlite_db', 'nexus_registration'],
+        now: '2026-12-20T19:00:10.000Z',
+      });
+      expect(audit.ok).toBe(false);
+      expect(audit.failureError?.code).toBe('E_UPGRADE_ACTION_FAILED');
+      expect(
+        audit.receipts.some((r) => r.action === 'ensure_sqlite_db' && r.status === 'failed'),
+      ).toBe(true);
+      expect(
+        audit.receipts.some((r) => r.action === 'nexus_registration' && r.status === 'failed'),
+      ).toBe(true);
+
+      // Drive the executor through MIGRATE with this failing audit and assert RECOVERY_REQUIRED.
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () =>
+            makeLegacyDetectReport({
+              update: {
+                ...makeLegacyDetectReport().update,
+                updateAvailable: false,
+                targetVersion: null,
+              },
+            }),
+          createBackup: async () => makeBackupReceipt(),
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          migrate: async () => audit.receipts,
+        },
+      });
+
+      const run = await executor.startRun({
+        runId: 'onb_fail_upgrade',
+        installedVersion: '2026.12.13',
+      });
+      await executor.executeDetect(run.runId);
+      await executor.dispatch(run.runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(run.runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(run.runId);
+      await executor.dispatch(run.runId, { type: 'CONFIRM_PLAN' });
+
+      const stopped = await executor.runUntilInteractive(run.runId);
+      expect(stopped.state).toBe('RECOVERY_REQUIRED');
+      expect(stopped.resumeState).toBe('MIGRATE');
+      expect(stopped.lastError?.code).toBe('E_MIGRATION_ACTION_FAILED');
+      expect(stopped.stages.update_migrate.status).toBe('failed');
+      assertRawRunFileHasNoSecrets(cleoHome, run.runId);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // AC4: Golden event traces for all required scenarios + zero secrets
+  // -------------------------------------------------------------------------
+  describe('AC4: golden event traces across all onboarding scenarios', () => {
+    it('golden trace 1: fresh local-only (identical trace across launchpad and ai_guided avenues)', async () => {
+      const runFreshScenario = async (
+        runId: string,
+        avenue: 'launchpad' | 'ai_guided',
+      ): Promise<OnboardingRunRecord> => {
+        const store = createOnboardingRunStore({ cleoHome });
+        const adapters: OnboardingExecutorAdapters = {
+          detect: async () => makeFreshDetectReport(),
+          createBackup: async () =>
+            makeBackupReceipt({
+              backupId: 'bkp_fresh_001',
+              scope: 'fresh_baseline',
+              bundlePath: null,
+              encrypted: false,
+              manifestHash: null,
+              restoreHint: 'Fresh install baseline',
+            }),
+          verifyRecovery: async () => ({ verified: true, manifestHash: null }),
+          migrate: async () => [
+            makeReceipt({
+              receiptId: 'rcpt_fresh_noop',
+              scope: 'global',
+              projectId: null,
+              kind: 'noop',
+              action: 'migrate.fresh_noop',
+              status: 'skipped',
+              appliedCount: 0,
+              details: 'Fresh install no-op',
+            }),
+          ],
+          organize: async () => [
+            makeReceipt({
+              receiptId: 'rcpt_org_001',
+              scope: 'global',
+              projectId: null,
+              kind: 'organize',
+              action: 'organize.workspace',
+              status: 'applied',
+              appliedCount: 1,
+              details: 'Initialized global delivery and project scaffold',
+            }),
+          ],
+          verifyLocal: async () => ({
+            healthy: true,
+            details: 'Local SQLite and providers verified',
+          }),
+        };
+
+        const executor = createOnboardingExecutor({
+          store,
+          cleoHome,
+          now: makeClock(),
+          adapters,
+        });
+
+        await executor.startRun({ runId, installedVersion: '2026.12.13' });
+        await executor.executeDetect(runId);
+        await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+        await executor.dispatch(runId, {
+          type: 'SELECT_AVENUE',
+          avenue,
+          providerId: avenue === 'ai_guided' ? 'claude-code' : null,
+        });
+        await executor.executePlan(runId);
+        await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+        const atSync = await executor.runUntilInteractive(runId);
+        expect(atSync.state).toBe('SYNC_CHOICE');
+
+        await executor.dispatch(runId, { type: 'CHOOSE_SYNC', mode: 'local_only' });
+        const atIntro = await executor.runUntilInteractive(runId);
+        expect(atIntro.state).toBe('INTRO');
+
+        const finished = await executor.dispatch(runId, { type: 'INTRO_COMPLETED' });
+        expect(finished.ok).toBe(true);
+        assertRawRunFileHasNoSecrets(cleoHome, runId);
+        return finished.record;
+      };
+
+      const launchpadRun = await runFreshScenario('onb_fresh_launchpad', 'launchpad');
+      const aiRun = await runFreshScenario('onb_fresh_ai', 'ai_guided');
+
+      const expectedGoldenTrace: Array<[string, string, string]> = [
+        ['START', 'BEGIN_DETECT', 'DETECT'],
+        ['DETECT', 'DETECT_COMPLETED', 'OFFER_ONBOARDING'],
+        ['OFFER_ONBOARDING', 'ACCEPT_ONBOARDING', 'CHOOSE_AVENUE'],
+        ['CHOOSE_AVENUE', 'SELECT_AVENUE', 'PLAN'],
+        ['PLAN', 'PLAN_READY', 'CONFIRM_PLAN'],
+        ['CONFIRM_PLAN', 'CONFIRM_PLAN', 'BACKUP'],
+        ['BACKUP', 'BACKUP_COMPLETED', 'VERIFY_RECOVERY'],
+        ['VERIFY_RECOVERY', 'VERIFY_RECOVERY_PASSED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_SKIPPED', 'MIGRATE'],
+        ['MIGRATE', 'MIGRATE_COMPLETED', 'ORGANIZE'],
+        ['ORGANIZE', 'ORGANIZE_COMPLETED', 'VERIFY_LOCAL'],
+        ['VERIFY_LOCAL', 'VERIFY_LOCAL_PASSED', 'SYNC_CHOICE'],
+        ['SYNC_CHOICE', 'CHOOSE_SYNC', 'LOCAL_READY'],
+        ['LOCAL_READY', 'LOCAL_READY_CONFIRMED', 'INTRO'],
+        ['INTRO', 'INTRO_COMPLETED', 'COMPLETE'],
+      ];
+
+      expect(traceTuples(launchpadRun)).toEqual(expectedGoldenTrace);
+      // Cross-avenue parity: Launchpad and AI-guided produce the exact same state/event trace!
+      expect(traceTuples(aiRun)).toEqual(expectedGoldenTrace);
+      expect(launchpadRun.preference).toBe('completed');
+      expect(launchpadRun.entitlement.status).toBe('not_required');
+      expect(launchpadRun.stages.account_trial.status).toBe('skipped');
+      expect(launchpadRun.stages.verify_sync.status).toBe('skipped');
+      expect(launchpadRun.stages.intro.status).toBe('done');
+    });
+
+    it('golden trace 2: legacy upgrade with CLI update, migrations, trial checkout, and sync verification', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () => makeLegacyDetectReport(),
+          createBackup: async () => makeBackupReceipt(),
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          updateCli: async () => ({ kind: 'completed', newVersion: '2026.12.13' }),
+          migrate: async () => [
+            makeReceipt({
+              kind: 'exodus',
+              action: 'migrate.exodus',
+              details: 'Consolidated 3 legacy DBs',
+            }),
+            makeReceipt({
+              kind: 'schema_migration',
+              action: 'migrate.schema',
+              details: 'Applied 5 migrations',
+            }),
+          ],
+          organize: async () => [
+            makeReceipt({
+              kind: 'organize',
+              action: 'organize.global_delivery',
+              scope: 'global',
+              projectId: null,
+            }),
+          ],
+          verifyLocal: async () => ({
+            healthy: true,
+            details: 'All legacy stores consolidated and healthy',
+          }),
+          accountDevice: async () => ({
+            organizationId: 'org_opaque_99',
+            handoffSessionId: 'handoff_opaque_01',
+            requiresTrialCheckout: true,
+          }),
+          trialCheckout: async () => ({
+            kind: 'completed',
+            entitlement: {
+              status: 'trial_active',
+              organizationId: 'org_opaque_99',
+              planTier: 'pro_trial',
+              trialEndsAt: '2027-01-03T19:00:00.000Z',
+              verifiedAt: '2026-12-20T19:00:20.000Z',
+              handoffSessionId: 'handoff_opaque_01',
+            },
+          }),
+          linkRestoreOrUpload: async () => ({
+            details: 'Linked proj_opaque_01 and completed initial encrypted push',
+          }),
+          syncVerify: async () => ({
+            verified: true,
+            verifiedAt: '2026-12-20T19:00:25.000Z',
+            remoteHead: 'head_seq_001',
+            conflictCount: 0,
+            recoveryKeyReady: true,
+            details: 'Remote head synced with 0 conflicts and recovery key confirmed',
+          }),
+        },
+      });
+
+      const runId = 'onb_legacy_cloud_01';
+      await executor.startRun({ runId, installedVersion: '2026.12.10' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId, { updateCli: true });
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN', updateCli: true });
+
+      const atSync = await executor.runUntilInteractive(runId);
+      expect(atSync.state).toBe('SYNC_CHOICE');
+      expect(atSync.installedVersion).toBe('2026.12.13');
+      expect(atSync.backupReceipt?.verified).toBe(true);
+      expect(atSync.migrationReceipts).toHaveLength(3);
+
+      await executor.dispatch(runId, {
+        type: 'CHOOSE_SYNC',
+        mode: 'cloud_sync',
+        uploadConsent: true,
+        restoreConsent: false,
+      });
+      const atIntro = await executor.runUntilInteractive(runId);
+      expect(atIntro.state).toBe('INTRO');
+      expect(atIntro.entitlement.status).toBe('trial_active');
+      expect(atIntro.syncVerification?.verified).toBe(true);
+
+      const done = await executor.dispatch(runId, { type: 'INTRO_COMPLETED' });
+      expect(done.ok).toBe(true);
+      if (!done.ok) return;
+
+      expect(traceTuples(done.record)).toEqual([
+        ['START', 'BEGIN_DETECT', 'DETECT'],
+        ['DETECT', 'DETECT_COMPLETED', 'OFFER_ONBOARDING'],
+        ['OFFER_ONBOARDING', 'ACCEPT_ONBOARDING', 'CHOOSE_AVENUE'],
+        ['CHOOSE_AVENUE', 'SELECT_AVENUE', 'PLAN'],
+        ['PLAN', 'PLAN_READY', 'CONFIRM_PLAN'],
+        ['CONFIRM_PLAN', 'CONFIRM_PLAN', 'BACKUP'],
+        ['BACKUP', 'BACKUP_COMPLETED', 'VERIFY_RECOVERY'],
+        ['VERIFY_RECOVERY', 'VERIFY_RECOVERY_PASSED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_STARTED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_COMPLETED', 'MIGRATE'],
+        ['MIGRATE', 'MIGRATE_COMPLETED', 'ORGANIZE'],
+        ['ORGANIZE', 'ORGANIZE_COMPLETED', 'VERIFY_LOCAL'],
+        ['VERIFY_LOCAL', 'VERIFY_LOCAL_PASSED', 'SYNC_CHOICE'],
+        ['SYNC_CHOICE', 'CHOOSE_SYNC', 'ACCOUNT_DEVICE'],
+        ['ACCOUNT_DEVICE', 'ACCOUNT_DEVICE_LINKED', 'TRIAL_CHECKOUT'],
+        ['TRIAL_CHECKOUT', 'TRIAL_CHECKOUT_COMPLETED', 'LINK_RESTORE_OR_UPLOAD'],
+        ['LINK_RESTORE_OR_UPLOAD', 'LINK_RESTORE_OR_UPLOAD_COMPLETED', 'SYNC_VERIFY'],
+        ['SYNC_VERIFY', 'SYNC_VERIFY_PASSED', 'INTRO'],
+        ['INTRO', 'INTRO_COMPLETED', 'COMPLETE'],
+      ]);
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+
+    it('golden trace 3: failed backup blocks mutations and enters RECOVERY_REQUIRED until fixed', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      let backupAttempt = 0;
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () =>
+            makeLegacyDetectReport({
+              update: {
+                ...makeLegacyDetectReport().update,
+                updateAvailable: false,
+                targetVersion: null,
+              },
+            }),
+          createBackup: async () => {
+            backupAttempt += 1;
+            if (backupAttempt === 1) {
+              return makeBackupReceipt({ captureErrorCount: 2 });
+            }
+            return makeBackupReceipt({ backupId: 'bkp_retry_ok', captureErrorCount: 0 });
+          },
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          migrate: async () => [makeReceipt()],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+          verifyLocal: async () => ({ healthy: true, details: 'OK' }),
+        },
+      });
+
+      const runId = 'onb_failed_backup_01';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId);
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+
+      const failed = await executor.runUntilInteractive(runId);
+      expect(failed.state).toBe('RECOVERY_REQUIRED');
+      expect(failed.mutationCommitted).toBe(false);
+      expect(failed.lastError?.code).toBe('E_BACKUP_CAPTURE_ERRORS');
+      expect(failed.stages.backup.status).toBe('failed');
+
+      // Retry from RECOVERY_REQUIRED succeeds cleanly and advances to SYNC_CHOICE.
+      await executor.dispatch(runId, { type: 'RETRY_FROM_RECOVERY' });
+      const recovered = await executor.runUntilInteractive(runId);
+      expect(recovered.state).toBe('SYNC_CHOICE');
+      expect(recovered.backupReceipt?.backupId).toBe('bkp_retry_ok');
+      expect(recovered.backupReceipt?.verified).toBe(true);
+
+      expect(traceTuples(recovered).slice(5, 11)).toEqual([
+        ['CONFIRM_PLAN', 'CONFIRM_PLAN', 'BACKUP'],
+        ['BACKUP', 'BACKUP_COMPLETED', 'RECOVERY_REQUIRED'],
+        ['RECOVERY_REQUIRED', 'RETRY_FROM_RECOVERY', 'BACKUP'],
+        ['BACKUP', 'BACKUP_COMPLETED', 'VERIFY_RECOVERY'],
+        ['VERIFY_RECOVERY', 'VERIFY_RECOVERY_PASSED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_SKIPPED', 'MIGRATE'],
+      ]);
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+
+    it('golden trace 4: interrupted CLI update persists PAUSED, reloads across process restart, and resumes', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const clock = makeClock();
+      const firstProcessExecutor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: clock,
+        adapters: {
+          detect: async () => makeLegacyDetectReport(),
+          createBackup: async () => makeBackupReceipt(),
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          updateCli: async () => ({
+            kind: 'paused_for_restart',
+            targetVersion: '2026.12.13',
+            reason: 'Installed 2026.12.13; restarting under new CLI binary',
+          }),
+        },
+      });
+
+      const runId = 'onb_interrupted_update';
+      await firstProcessExecutor.startRun({ runId, installedVersion: '2026.12.10' });
+      await firstProcessExecutor.executeDetect(runId);
+      await firstProcessExecutor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await firstProcessExecutor.dispatch(runId, {
+        type: 'SELECT_AVENUE',
+        avenue: 'ai_guided',
+        providerId: 'codex',
+      });
+      await firstProcessExecutor.executePlan(runId, { updateCli: true });
+      await firstProcessExecutor.dispatch(runId, { type: 'CONFIRM_PLAN', updateCli: true });
+
+      const paused = await firstProcessExecutor.runUntilInteractive(runId);
+      expect(paused.state).toBe('PAUSED');
+      expect(paused.resumeState).toBe('UPDATE_CLI');
+      expect(paused.mutationCommitted).toBe(true);
+
+      // Simulate new CLI process opening the same store under <cleoHome>.
+      const secondStore = createOnboardingRunStore({ cleoHome });
+      const reloaded = await secondStore.loadCurrentRun();
+      expect(reloaded?.runId).toBe(runId);
+      expect(reloaded?.state).toBe('PAUSED');
+
+      const secondProcessExecutor = createOnboardingExecutor({
+        store: secondStore,
+        cleoHome,
+        now: clock,
+        adapters: {
+          migrate: async () => [makeReceipt()],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+          verifyLocal: async () => ({ healthy: true, details: 'Post-update local state verified' }),
+        },
+      });
+
+      await secondProcessExecutor.dispatch(runId, { type: 'RESUME' });
+      await secondProcessExecutor.dispatch(runId, {
+        type: 'UPDATE_CLI_COMPLETED',
+        newVersion: '2026.12.13',
+      });
+      const atSync = await secondProcessExecutor.runUntilInteractive(runId);
+      expect(atSync.state).toBe('SYNC_CHOICE');
+      expect(atSync.installedVersion).toBe('2026.12.13');
+
+      expect(traceTuples(atSync).slice(7)).toEqual([
+        ['VERIFY_RECOVERY', 'VERIFY_RECOVERY_PASSED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_STARTED', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'PAUSE', 'PAUSED'],
+        ['PAUSED', 'RESUME', 'UPDATE_CLI'],
+        ['UPDATE_CLI', 'UPDATE_CLI_COMPLETED', 'MIGRATE'],
+        ['MIGRATE', 'MIGRATE_COMPLETED', 'ORGANIZE'],
+        ['ORGANIZE', 'ORGANIZE_COMPLETED', 'VERIFY_LOCAL'],
+        ['VERIFY_LOCAL', 'VERIFY_LOCAL_PASSED', 'SYNC_CHOICE'],
+      ]);
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+
+    it('golden trace 5: declined trial returns safely to SYNC_CHOICE and completes Local only with local state intact', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () => makeFreshDetectReport(),
+          createBackup: async () =>
+            makeBackupReceipt({
+              scope: 'fresh_baseline',
+              bundlePath: null,
+              encrypted: false,
+              manifestHash: null,
+            }),
+          verifyRecovery: async () => ({ verified: true, manifestHash: null }),
+          migrate: async () => [],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+          verifyLocal: async () => ({ healthy: true, details: 'Local ready' }),
+          accountDevice: async () => ({
+            organizationId: 'org_opaque_55',
+            handoffSessionId: 'handoff_55',
+            requiresTrialCheckout: true,
+          }),
+          trialCheckout: async () => ({
+            kind: 'declined',
+            reason: 'User closed checkout without starting trial',
+          }),
+        },
+      });
+
+      const runId = 'onb_declined_trial';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId);
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+      await executor.runUntilInteractive(runId);
+
+      // User initially chooses cloud_sync, links device, then declines trial checkout.
+      await executor.dispatch(runId, {
+        type: 'CHOOSE_SYNC',
+        mode: 'cloud_sync',
+        uploadConsent: true,
+      });
+      const backAtSyncChoice = await executor.runUntilInteractive(runId);
+      expect(backAtSyncChoice.state).toBe('SYNC_CHOICE');
+      expect(backAtSyncChoice.entitlement.status).toBe('declined');
+      expect(backAtSyncChoice.syncChoice.mode).toBe('undecided');
+      expect(backAtSyncChoice.migrationReceipts).toHaveLength(1);
+
+      // User switches to local_only and finishes cleanly.
+      await executor.dispatch(runId, { type: 'CHOOSE_SYNC', mode: 'local_only' });
+      await executor.runUntilInteractive(runId);
+      const completed = await executor.dispatch(runId, { type: 'INTRO_COMPLETED' });
+      expect(completed.ok).toBe(true);
+      if (!completed.ok) return;
+
+      expect(traceTuples(completed.record).slice(12)).toEqual([
+        ['SYNC_CHOICE', 'CHOOSE_SYNC', 'ACCOUNT_DEVICE'],
+        ['ACCOUNT_DEVICE', 'ACCOUNT_DEVICE_LINKED', 'TRIAL_CHECKOUT'],
+        ['TRIAL_CHECKOUT', 'TRIAL_CHECKOUT_DECLINED', 'SYNC_CHOICE'],
+        ['SYNC_CHOICE', 'CHOOSE_SYNC', 'LOCAL_READY'],
+        ['LOCAL_READY', 'LOCAL_READY_CONFIRMED', 'INTRO'],
+        ['INTRO', 'INTRO_COMPLETED', 'COMPLETE'],
+      ]);
+      expect(completed.record.entitlement.status).toBe('declined');
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+
+    it('golden trace 6: cancel before mutation yields CANCELLED; cancel after mutation yields PAUSED_SAFE without claiming rollback', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const clock = makeClock();
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: clock,
+        adapters: {
+          detect: async () =>
+            makeLegacyDetectReport({
+              update: {
+                ...makeLegacyDetectReport().update,
+                updateAvailable: false,
+                targetVersion: null,
+              },
+            }),
+          createBackup: async () => makeBackupReceipt(),
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          migrate: async () => [makeReceipt({ status: 'applied', appliedCount: 2 })],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+          verifyLocal: async () => ({ healthy: true, details: 'OK' }),
+        },
+      });
+
+      // 6a: Cancel before any mutation (at CONFIRM_PLAN) -> CANCELLED (terminal).
+      const beforeMutRunId = 'onb_cancel_before_mut';
+      await executor.startRun({ runId: beforeMutRunId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(beforeMutRunId);
+      await executor.dispatch(beforeMutRunId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(beforeMutRunId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(beforeMutRunId);
+      const cancelledBefore = await executor.dispatch(beforeMutRunId, {
+        type: 'CANCEL',
+        reason: 'User cancelled at plan review',
+      });
+      expect(cancelledBefore.ok).toBe(true);
+      if (!cancelledBefore.ok) return;
+      expect(cancelledBefore.record.state).toBe('CANCELLED');
+      expect(cancelledBefore.record.mutationCommitted).toBe(false);
+      expect(traceTuples(cancelledBefore.record)).toEqual([
+        ['START', 'BEGIN_DETECT', 'DETECT'],
+        ['DETECT', 'DETECT_COMPLETED', 'OFFER_ONBOARDING'],
+        ['OFFER_ONBOARDING', 'ACCEPT_ONBOARDING', 'CHOOSE_AVENUE'],
+        ['CHOOSE_AVENUE', 'SELECT_AVENUE', 'PLAN'],
+        ['PLAN', 'PLAN_READY', 'CONFIRM_PLAN'],
+        ['CONFIRM_PLAN', 'CANCEL', 'CANCELLED'],
+      ]);
+      // Terminal CANCELLED refuses further events.
+      const refused = await executor.dispatch(beforeMutRunId, { type: 'RESUME' });
+      expect(refused.ok).toBe(false);
+      assertRawRunFileHasNoSecrets(cleoHome, beforeMutRunId);
+
+      // 6b: Cancel after mutations ran (at SYNC_CHOICE) -> PAUSED_SAFE (preserves resumeState, never claims rollback).
+      const afterMutRunId = 'onb_cancel_after_mut';
+      await executor.startRun({ runId: afterMutRunId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(afterMutRunId);
+      await executor.dispatch(afterMutRunId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(afterMutRunId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(afterMutRunId);
+      await executor.dispatch(afterMutRunId, { type: 'CONFIRM_PLAN' });
+      await executor.runUntilInteractive(afterMutRunId);
+
+      const pausedSafe = await executor.dispatch(afterMutRunId, {
+        type: 'CANCEL',
+        reason: 'User exited during sync choice',
+      });
+      expect(pausedSafe.ok).toBe(true);
+      if (!pausedSafe.ok) return;
+      expect(pausedSafe.record.state).toBe('PAUSED_SAFE');
+      expect(pausedSafe.record.mutationCommitted).toBe(true);
+      expect(pausedSafe.record.resumeState).toBe('SYNC_CHOICE');
+      expect(pausedSafe.record.stages.sync_choice.status).toBe('warning');
+      expect(pausedSafe.record.stages.sync_choice.remedy).toContain('cleo backup import');
+
+      // PAUSED_SAFE can still RESUME back to SYNC_CHOICE.
+      const resumed = await executor.dispatch(afterMutRunId, { type: 'RESUME' });
+      expect(resumed.ok).toBe(true);
+      if (!resumed.ok) return;
+      expect(resumed.record.state).toBe('SYNC_CHOICE');
+      expect(traceTuples(resumed.record).slice(-2)).toEqual([
+        ['SYNC_CHOICE', 'CANCEL', 'PAUSED_SAFE'],
+        ['PAUSED_SAFE', 'RESUME', 'SYNC_CHOICE'],
+      ]);
+      assertRawRunFileHasNoSecrets(cleoHome, afterMutRunId);
+    });
+
+    it('persists declined offer preference when user declines at OFFER_ONBOARDING', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: { detect: async () => makeFreshDetectReport() },
+      });
+
+      const runId = 'onb_declined_offer';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      const declined = await executor.dispatch(runId, {
+        type: 'DECLINE_ONBOARDING',
+        reason: 'User chose not to onboard now',
+      });
+      expect(declined.ok).toBe(true);
+      if (!declined.ok) return;
+      expect(declined.record.state).toBe('LOCAL_UNCHANGED');
+      expect(declined.record.preference).toBe('declined');
+      expect((await store.loadIndex()).preference).toBe('declined');
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+  });
+});
