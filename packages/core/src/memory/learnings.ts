@@ -93,6 +93,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
         gateResult.action === 'merged' && gateResult.id
           ? await (await getBrainAccessor(projectRoot)).getLearning(gateResult.id)
           : null;
+      // @sync-invariant none:local-only report the existing gate outcome to this caller, without changing the accepted rows
       if (!existing) throw typedStoreError('learning', gateResult);
       return {
         ...existing,
@@ -122,12 +123,14 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     });
 
     const updated = await accessor.getLearning(duplicate.id);
-    if (!updated)
+    if (!updated) {
+      // @sync-invariant none:local-only read-back failed after the merge, so this call cannot return the updated row
       throw typedStoreError('learning', {
         action: 'merged',
         id: duplicate.id,
         reason: 'normalized-duplicate',
       });
+    }
 
     // Refresh graph node for the updated learning (best-effort, T537).
     upsertGraphNode(
