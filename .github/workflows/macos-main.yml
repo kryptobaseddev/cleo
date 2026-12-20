@@ -58,6 +58,7 @@ on:
       - 'scripts/lint-row-identity-coverage.mjs'
       - 'scripts/lint-sync-write-invariants.mjs'
       - 'scripts/migrate-nested-nexus.mjs'
+      - 'scripts/check-cli-startup-graph.mjs'
       - 'scripts/release-run.mjs'
       - 'scripts/row-identity-real-store-gate-b.mjs'
       - 'scripts/sweep-manual-doc-writes.mjs'
