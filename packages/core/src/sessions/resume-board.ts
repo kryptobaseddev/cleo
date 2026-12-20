@@ -1319,7 +1319,7 @@ async function readResumeBoardSnapshot(
         warnings,
         'session recovery',
         async () => {
-          const [{ reconcileOnResume }, { DEADLINE_EXCEEDED, withDeadline }] = await Promise.all([
+          const [{ reconcileOnResume }, { withDeadline }] = await Promise.all([
             import('./orphan-recovery.js'),
             import('../git/bounded-git.js'),
           ]);
@@ -1337,7 +1337,7 @@ async function readResumeBoardSnapshot(
             }),
             reconcileDeadline,
           );
-          if (result === DEADLINE_EXCEEDED) {
+          if (typeof result === 'symbol') {
             // @sync-invariant none:local-only bounded recovery timeout degrades with a warning
             throw new Error('deadline exceeded');
           }
