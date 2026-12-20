@@ -79,6 +79,7 @@ export async function searchBrainCompact(
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const result = await searchBrainCompactScoped(scope.worktreeRoot, params);
+    applyPartialMatchPolicy(result, params.includePartial);
     if (telemetry === 'immediate' && params.mode !== 'recency' && result.results.length) {
       await scheduleRetrievalTelemetry(
         scope.worktreeRoot,
@@ -90,6 +91,26 @@ export async function searchBrainCompact(
     }
     return result;
   });
+}
+
+/** Count eligible fallback hits after source filtering, before retrieval telemetry. */
+export function applyPartialMatchPolicy(
+  result: SearchBrainCompactResult,
+  includePartial = false,
+): void {
+  const count = result.results.filter((hit) => hit.partial).length;
+  if (!count) return;
+  result.partialMatches = {
+    atLeast: count,
+    included: includePartial === true,
+    flag: '--include-partial',
+    parameter: 'includePartial',
+  };
+  if (includePartial !== true) {
+    result.results = result.results.filter((hit) => !hit.partial);
+    result.total = result.results.length;
+    result.tokensEstimated = result.total * 50;
+  }
 }
 
 async function searchBrainCompactScoped(

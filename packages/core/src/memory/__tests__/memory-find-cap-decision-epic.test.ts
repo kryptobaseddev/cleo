@@ -140,6 +140,35 @@ describe('partial project matches (T15269)', () => {
     }
   });
 
+  it('applies the same partial opt-in before returning hits from the facade, SDK and compact reader', async () => {
+    const { Cleo } = await import('../../cleo.js');
+    const { searchBrain } = await import('../../brain-tools/brain-search.js');
+    const { searchBrainCompact } = await import('../retrieval/search.js');
+    const api = Cleo.forProject(env.tempDir).memory;
+    for (const includePartial of [undefined, true]) {
+      const params = {
+        query: 'satellite nonexistentword',
+        tables: ['observations' as const],
+        ...(includePartial ? { includePartial } : {}),
+      };
+      const compact = await searchBrainCompact(env.tempDir, params);
+      const sdk = await searchBrain.invoke({ projectRoot: env.tempDir, params });
+      const facade = await api.find(params);
+      const cli = await memoryFind(params, env.tempDir);
+      expect(cli.success).toBe(true);
+      expect(compact).toMatchObject({
+        total: includePartial ? 3 : 0,
+        tokensEstimated: includePartial ? 150 : 0,
+        partialMatches: { atLeast: 3, included: !!includePartial, parameter: 'includePartial' },
+      });
+      expect(compact.results).toHaveLength(includePartial ? 3 : 0);
+      for (const result of [sdk.result, facade, cli.data] as SearchBrainCompactResult[]) {
+        expect(result.partialMatches).toEqual(compact.partialMatches);
+        expect(result.results.map((r) => r.id)).toEqual(compact.results.map((r) => r.id));
+      }
+    }
+  });
+
   it('keeps body and prefix matches, filters before disclosing partials and allows explicit history', async () => {
     const find = async (options: Partial<Parameters<typeof memoryFind>[0]>) => {
       const r = await memoryFind(

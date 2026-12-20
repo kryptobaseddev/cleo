@@ -64,6 +64,7 @@ import {
   storePattern,
 } from './patterns.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
+import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
 
 // ============================================================================
@@ -859,6 +860,8 @@ export async function memoryFind(
             dateStart: params.dateStart,
             dateEnd: params.dateEnd,
             agent: params.agent,
+            // Pool document and BRAIN candidates before counting partial hits.
+            includePartial: withDocs || params.includePartial,
             includeHistory: params.includeHistory,
           },
           'defer',
@@ -872,21 +875,7 @@ export async function memoryFind(
       result.results = rankDocHitsWithBrain(result.results, docs);
       result.total += docs.length;
       result.tokensEstimated += docs.length * 50;
-    }
-    // A table can fall back to OR even when a different store has a full hit.
-    // Count only eligible candidates after provenance and date filtering.
-    const partialCount = result.results.filter((hit) => hit.partial).length;
-    if (partialCount) {
-      result.partialMatches = {
-        atLeast: partialCount,
-        included: params.includePartial === true,
-        flag: '--include-partial',
-        parameter: 'includePartial',
-      };
-      if (!params.includePartial) {
-        result.results = result.results.filter((hit) => !hit.partial);
-        result.total = result.results.length;
-      }
+      applyPartialMatchPolicy(result, params.includePartial);
     }
     // T13720: main-brain hits follow the project's, under their own limit, so a
     // busy project never hides them. Agent provenance and date windows are

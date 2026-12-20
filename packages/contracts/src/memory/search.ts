@@ -96,6 +96,8 @@ export interface BrainCompactHit {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface SearchBrainCompactParams {
+  /** Include partial lexical matches and label them in the result. */
+  includePartial?: boolean;
   /** Explicitly include superseded and invalidated records for historical retrieval. */
   includeHistory?: boolean;
   /** Free-text query (FTS5 + optional vector recall). */
