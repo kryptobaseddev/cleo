@@ -42,6 +42,7 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { createOperationExecutionContext } from '../../store/background-ops.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
@@ -249,7 +250,9 @@ describe('merge-tree typed-gate cache (T14596)', () => {
       ).rejects.toMatchObject({
         message:
           'Typed requirement MIGRATE-1 input inventory predates test-file capture; re-run verification to migrate the stored pass',
-        fix: `cd '${root}' && cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        fix: createTaskCommandContext(root, root).cleo(
+          `cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        ),
       });
     } finally {
       execution.close();
@@ -595,7 +598,7 @@ describe('merge-tree typed-gate cache (T14596)', () => {
     ) {
       expect(sweep.closed).toEqual([]);
       // The command's shell behaviour is proven in merged-gate-checkout-deps.test.ts.
-      const command = mergedGateVerifyCommand(id, root, merge, 'MERGE-1');
+      const command = mergedGateVerifyCommand(id, root, root, merge, 'MERGE-1');
       expect(waitingOn(sweep).split(' Run `').at(-1)).toBe(`${command}\`.`);
       if (source === 'legacy-schema')
         expect(waitingOn(sweep)).toContain('re-run verification to migrate');
@@ -2238,6 +2241,9 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
       `cleo verify ${id} --gate testsPassed --evidence tool:test-affected`,
     );
     expect(result.refused[0]?.reason).toContain(`cleo complete ${id}`);
+    expect(result.refused[0]?.reason).toContain(
+      `cd ${root} && CLEO_PROJECT_ROOT=${root} CLEO_EVIDENCE_GIT_ROOT=${root}`,
+    );
     expect(result.refused[0]?.reason).not.toMatch(/--plan/);
     expect([result.waiting, result.reran]).toEqual([0, 0]);
     expect(calls.reruns).toEqual([]);

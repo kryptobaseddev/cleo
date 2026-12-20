@@ -51,6 +51,7 @@ import { acTextHash } from '../ac-identity.js';
 import { acItemToText } from '../ac-table.js';
 import { addTask } from '../add.js';
 import type { ChangeSetDeps } from '../change-set.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { satisfyGatesFromMergedCi } from '../complete-ci.js';
 import {
   type DeriveTaskEvidenceOptions,
@@ -78,6 +79,10 @@ useRealToolRunner();
 
 function git(dir: string, args: string[]): string {
   return execFileSync('git', args, { cwd: dir, encoding: 'utf-8' }).trim();
+}
+
+function plannedCleo(executionRoot: string, ...commands: string[]): string {
+  return createTaskCommandContext(root, executionRoot).cleo(...commands);
 }
 
 const deps: ChangeSetDeps = {
@@ -227,7 +232,7 @@ describe('AC mapping is conservative', () => {
     expect(plan.needsSatisfies).toEqual(['AC2']);
     expect(plan.ready).toBe(false);
     expect(plan.blockers.map((b) => b.code)).toEqual(['ac-mapping-needed']);
-    expect(plan.next?.command).toBe(`cleo done ${id} --plan --satisfies AC2`);
+    expect(plan.next?.command).toBe(plannedCleo(root, `cleo done ${id} --plan --satisfies AC2`));
   });
 
   it('an AC naming a file outside the diff stays unmapped', async () => {
@@ -269,10 +274,19 @@ describe('AC mapping is conservative', () => {
     expect(plan.blockers).toEqual([]);
     expect(plan.ready).toBe(true);
     expect(plan.commands).toEqual([
-      `cleo verify ${id} --gate implemented --evidence 'commit:${head};files:src/a.ts;satisfies:${id}#AC1;satisfies:${id}#AC2'`,
-      `cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC2'`,
-      `cleo verify ${id} --gate qaPassed --evidence 'tool:lint;tool:typecheck;satisfies:${id}#AC2'`,
-      `cleo complete ${id}`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate implemented --evidence 'commit:${head};files:src/a.ts;satisfies:${id}#AC1;satisfies:${id}#AC2'`,
+      ),
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC2'`,
+      ),
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate qaPassed --evidence 'tool:lint;tool:typecheck;satisfies:${id}#AC2'`,
+      ),
+      plannedCleo(root, `cleo complete ${id}`),
     ]);
   });
 
@@ -356,7 +370,7 @@ describe('a checkout detached at the change-set commit measures the cited tree (
     expect(plan.changeSet.source).toBe('branch');
     const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
     expect(refusal?.next?.command).toBe(
-      `git -C ${root} switch task/${id} && cd ${root} && cleo done ${id}${flags}`,
+      `git -C ${root} switch task/${id} && ${plannedCleo(root, `cleo done ${id}${flags}`)}`,
     );
     expect(plan.ready).toBe(false);
   });
@@ -384,7 +398,7 @@ describe('a checkout detached at the change-set commit measures the cited tree (
     expect(plan.changeSet.source).toBe('commit');
     const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
     expect(refusal?.next?.command).toBe(
-      `git -C ${root} switch --detach origin/main && cd ${root} && cleo done ${id} --commit ${sha}${flags}`,
+      `git -C ${root} switch --detach origin/main && ${plannedCleo(root, `cleo done ${id} --commit ${sha}${flags}`)}`,
     );
     expect(plan.ready).toBe(false);
   });
@@ -947,7 +961,9 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
         const plan = await deriveTaskEvidence(id, { ...options, cwd });
         expect(plan.blockers.map((b) => b.code)).toEqual(['checkout-required']);
         expect(plan.next?.command).toContain(`switch --detach ${merge}`);
-        expect(plan.next?.command).toContain(`cd ${stale} && cleo done ${id}`);
+        expect(plan.next?.command).toContain(
+          plannedCleo(stale, `cleo done ${id} --pr 42 --run-typed --satisfies all`),
+        );
         expect(plan.next?.command).toContain('--pr 42 --run-typed --satisfies all');
       }
       const discovered = await deriveTaskEvidence(id, {
@@ -1044,7 +1060,11 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     expect(plan.changeSet.prNumber).toBe(42);
     const blocker = plan.blockers.find((b) => b.code === 'typed-gate-not-run');
     expect(blocker?.next.command).toBe(
-      `cleo verify ${id} --run && cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'} --satisfies AC1,AC2`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --run`,
+        `cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'} --satisfies AC1,AC2`,
+      ),
     );
   });
 
@@ -1067,7 +1087,7 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     expect(plan.changeSet.source).toBe('pr');
     const refusal = plan.blockers.find((b) => b.code === 'checkout-required');
     expect(refusal?.next?.command).toBe(
-      `git -C ${root} switch --detach ${merge} && cleo done ${id} --pr 42${flags}`,
+      `git -C ${root} switch --detach ${merge} && ${plannedCleo(root, `cleo done ${id} --pr 42${flags}`)}`,
     );
   });
 
@@ -1099,7 +1119,7 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
       expect(plan.changeSet.rootSource).toBe('task-worktree');
       const refusal = plan.blockers.find((b) => b.code === 'run-from-worktree');
       expect(refusal?.next?.command).toBe(
-        `cd '${wt}' && cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'}${flags}`,
+        plannedCleo(wt, `cleo done ${id}${prNumber === undefined ? '' : ' --pr 42'}${flags}`),
       );
     } finally {
       git(root, ['worktree', 'remove', '--force', wt]);
@@ -1148,7 +1168,7 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
       prNumber: 42,
       deps: prDeps,
     });
-    expect(plan.commands.at(-1)).toBe(`cleo done ${id} --pr 42`);
+    expect(plan.commands.at(-1)).toBe(plannedCleo(root, `cleo done ${id} --pr 42`));
     expect(plan.commands.some((c) => c.includes('cleo complete'))).toBe(false);
   });
 
@@ -1163,6 +1183,75 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     });
     expect(plan.toolRuns.map((r) => r.tool)).toEqual(['test', 'lint', 'typecheck']);
     expect(plan.gates.find((g) => g.gate === 'testsPassed')?.evidence).toMatch(/^tool:test;/);
+  });
+});
+
+describe('an external task worktree keeps its store and execution roots (T15244)', () => {
+  it('plans successfully in the raw worktree and binds commands issued from the hub', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const code = `${root}-external code'`;
+    const origin = `${code}-origin.git`;
+    const worktree = `${code} worktree'`;
+    mkdirSync(join(code, 'src'), { recursive: true });
+    git(code, ['init', '-q', '-b', 'main']);
+    git(code, ['config', 'user.name', 'Test']);
+    git(code, ['config', 'user.email', 'test@example.com']);
+    writeFileSync(join(code, 'src', 'a.ts'), 'export const a = 1;\n');
+    git(code, ['add', '.']);
+    git(code, ['commit', '-q', '-m', 'init']);
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+    git(code, ['remote', 'add', 'origin', origin]);
+    git(code, ['push', '-q', '-u', 'origin', 'main']);
+    git(code, ['remote', 'set-head', 'origin', 'main']);
+    git(code, ['worktree', 'add', '-q', '-b', `task/${id}`, worktree]);
+    writeFileSync(join(worktree, 'src', 'a.ts'), 'export const a = 2;\n');
+    git(worktree, ['commit', '-q', '-am', `${id}: change a`]);
+    const externalDeps: ChangeSetDeps = {
+      ...deps,
+      env: { CLEO_EVIDENCE_GIT_ROOT: code },
+    };
+    vi.stubEnv('CLEO_EVIDENCE_GIT_ROOT', code);
+    try {
+      for (const tool of ['test', 'lint', 'typecheck']) {
+        const resolved = resolveToolCommand(tool, root);
+        if (!resolved.ok) throw new Error(resolved.reason);
+        await runToolCached(resolved.command, root, {
+          executionRoot: worktree,
+          skipGlobalSemaphore: true,
+        });
+      }
+
+      const fromHub = await deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: root,
+        satisfies: 'all',
+        deps: externalDeps,
+      });
+      expect(fromHub.changeSet).toMatchObject({
+        executionRoot: worktree,
+        rootSource: 'task-worktree',
+      });
+      expect(fromHub.next?.command).toBe(plannedCleo(worktree, `cleo done ${id} --satisfies all`));
+
+      const fromWorktree = await deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: worktree,
+        satisfies: 'all',
+        deps: externalDeps,
+      });
+      expect(fromWorktree.ready, JSON.stringify(fromWorktree.blockers)).toBe(true);
+      expect(fromWorktree.changeSet.executionRoot).toBe(worktree);
+      expect(fromWorktree.commands.length).toBeGreaterThan(0);
+      for (const command of fromWorktree.commands) {
+        expect(command).toContain(`CLEO_PROJECT_ROOT=${root}`);
+        expect(command).toContain(`CLEO_EVIDENCE_GIT_ROOT='${worktree.replace(/'/g, `'\\''`)}'`);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      git(code, ['worktree', 'remove', '--force', worktree]);
+      rmSync(code, { recursive: true, force: true });
+      rmSync(origin, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1384,7 +1473,10 @@ describe('a standalone single-package project plans a targeted test-run (T13403)
     const blocker = plan.blockers.find((b) => b.code === 'test-run-needed');
     expect(blocker?.message).toMatch(/src\/a\.test\.ts.*test-run:/);
     expect(blocker?.next.command).toBe(
-      `cleo verify ${id} --gate testsPassed --evidence 'test-run:<vitest-json-report>'`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate testsPassed --evidence 'test-run:<vitest-json-report>'`,
+      ),
     );
     // T13427: qaPassed is separate. With no recorded lint/typecheck result for
     // this tree, a single-package project gets a qa-run-needed blocker naming
@@ -1394,7 +1486,10 @@ describe('a standalone single-package project plans a targeted test-run (T13403)
     const qa = plan.blockers.find((b) => b.code === 'qa-run-needed');
     expect(qa?.message).toMatch(/lint or typecheck.*changed roots \(src\)/);
     expect(qa?.next.command).toBe(
-      `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<lint-receipt.json>;qa-run:<typecheck-receipt.json>'`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<lint-receipt.json>;qa-run:<typecheck-receipt.json>'`,
+      ),
     );
   });
 
@@ -1469,7 +1564,10 @@ describe('a standalone single-package project plans a targeted test-run (T13403)
     expect(plan.gates.find((g) => g.gate === 'testsPassed')?.evidence).toMatch(/^tool:test/);
     expect(plan.blockers.find((b) => b.code === 'test-run-needed')).toBeUndefined();
     expect(plan.blockers.find((b) => b.code === 'qa-run-needed')?.next.command).toBe(
-      `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<lint-receipt.json>'`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<lint-receipt.json>'`,
+      ),
     );
   });
 
@@ -1490,7 +1588,10 @@ describe('a standalone single-package project plans a targeted test-run (T13403)
       { tool: 'lint', cache: 'fresh-pass' },
     ]);
     expect(plan.blockers.find((b) => b.code === 'qa-run-needed')?.next.command).toBe(
-      `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<typecheck-receipt.json>'`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate qaPassed --evidence 'qa-run:<typecheck-receipt.json>'`,
+      ),
     );
   });
 
@@ -2275,8 +2376,10 @@ describe('research and no-change-set tasks', () => {
     const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
     expect(plan.changeSet.source).toBe('none');
     expect(plan.blockers[0]?.code).toBe('no-change-set');
-    expect(plan.next?.command).toBe(`git switch -c task/${id}`);
-    expect(plan.commands.some((c) => c.startsWith('cleo complete'))).toBe(false);
+    expect(plan.next?.command).toBe(
+      createTaskCommandContext(root, root).tool(`git switch -c task/${id}`),
+    );
+    expect(plan.commands.some((c) => c.includes('cleo complete'))).toBe(false);
     expect(plan.ready).toBe(false);
     // T14065: the documentation route names declaring its documents.
     expect(plan.blockers[0]?.next.why).toContain(`cleo update ${id} --files <doc paths>`);
@@ -2335,8 +2438,10 @@ describe('T14180: a no-code task with attached records and linked decisions', ()
     );
     expect(none?.message).toContain('is classed as code');
     expect(none?.message).not.toContain('attach its record');
-    expect(none?.next.command).toBe(`cleo update ${id} --add-labels profile:ops`);
-    expect(plan.commands.some((c) => c.startsWith('cleo complete'))).toBe(false);
+    expect(none?.next.command).toBe(
+      plannedCleo(root, `cleo update ${id} --add-labels profile:ops`),
+    );
+    expect(plan.commands.some((c) => c.includes('cleo complete'))).toBe(false);
   });
 
   it('with profile:ops the same records plan implemented, and no no-change-set blocker', async () => {
@@ -2448,7 +2553,7 @@ describe('a task with no change set gets no targets from the working tree (T1391
     expect(none?.message).toMatch(
       /is a research task with no attached document or linked decision/,
     );
-    expect(none?.next.command).toMatch(new RegExp(`^cleo docs add ${id} <file> --type research`));
+    expect(none?.next.command).toContain(`cleo docs add ${id} <file> --type research`);
     expect(plan.next?.command).not.toMatch(/git switch/);
   });
 
@@ -2504,7 +2609,7 @@ describe('a task with no change set gets no targets from the working tree (T1391
     expect(plan.changeSet.source).toBe('docs');
     expect(plan.gates.map((g) => g.gate)).toEqual(['implemented']);
     expect(plan.gates[0]?.evidence).toContain(`files:.cleo/blobs/blobs/${sha}`);
-    expect(plan.commands.at(-1)).toBe(`cleo complete ${id}`);
+    expect(plan.commands.at(-1)).toBe(plannedCleo(root, `cleo complete ${id}`));
   });
 });
 
@@ -2632,7 +2737,9 @@ describe('a stored typed pass bound to an older definition is not a pass (T13463
     const stale = await withStoredPass(current, (b) => ({ ...b, taskId: 'T999999' }));
     expect(stale.ready).toBe(false);
     const blocker = stale.blockers.find((b) => b.code === 'typed-gate-not-run');
-    expect(blocker?.next.command).toMatch(/cleo verify T\d+ --run && cleo done T\d+/);
+    expect(blocker?.next.command).toMatch(
+      /cleo verify T\d+ --run && CLEO_PROJECT_ROOT=.* CLEO_EVIDENCE_GIT_ROOT=.* cleo done T\d+/,
+    );
   });
 
   it('T13655: with --run-typed the not-run typed gate runs in cleo done, so it does not block', async () => {
@@ -2814,7 +2921,7 @@ describe('done --plan readiness matches cleo complete (T14036, T14037)', () => {
     const blocker = plan.blockers.find((b) => b.code === 'gate-not-derivable');
     expect(blocker?.gate, JSON.stringify(plan.blockers)).toBe('testsPassed');
     expect(blocker?.next?.command).toBe(
-      `cleo verify ${id} --gate testsPassed --evidence '<atoms>'`,
+      plannedCleo(root, `cleo verify ${id} --gate testsPassed --evidence '<atoms>'`),
     );
     expect(plan.ready).toBe(false);
   });
@@ -2844,7 +2951,7 @@ describe('done --plan readiness matches cleo complete (T14036, T14037)', () => {
     });
     const blocker = plan.blockers.find((b) => b.code === 'dependency-unresolved');
     expect(blocker?.message).toContain(`depends on ${dep} (pending)`);
-    expect(blocker?.next?.command).toBe(`cleo complete ${dep}`);
+    expect(blocker?.next?.command).toBe(plannedCleo(root, `cleo complete ${dep}`));
     expect(plan.ready).toBe(false);
   });
 
@@ -3033,7 +3140,7 @@ describe('closure waivers clear exactly their own blocker (T14812)', () => {
     });
     expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
     expect(after.waivers).toEqual([waiver]);
-    expect(after.commands.at(-1)).toBe(`cleo complete ${id}`);
+    expect(after.commands.at(-1)).toBe(plannedCleo(root, `cleo complete ${id}`));
   });
 
   it('a waiver on one gate leaves the other blockers standing', async () => {

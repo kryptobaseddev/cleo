@@ -59,6 +59,8 @@ interface PrintedRun {
   dirty: string;
   tree: string;
   checkout: string;
+  store: string;
+  evidence: string;
   status: number | null;
   stderr: string;
 }
@@ -82,7 +84,7 @@ function stubCleo(pkgDir: string, dep: string, verifyTail: string): NodeJS.Proce
       `resolves=$(cd ${pkgDir} && node -e "try{require.resolve('${dep}');process.stdout.write('yes')}catch{process.stdout.write('no')}")`,
       'dirty=$(git status --porcelain --untracked-files=no)',
       'tree=$(git rev-parse HEAD^{tree})',
-      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" > ${JSON.stringify(report())}`,
+      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s","store":"%s","evidence":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" "$CLEO_PROJECT_ROOT" "$CLEO_EVIDENCE_GIT_ROOT" > ${JSON.stringify(report())}`,
       // T15068: keep the checkout's scratch record, which the cleanup removes.
       `cp "$PWD.json" ${JSON.stringify(join(base, 'record.json'))} 2>/dev/null || true`,
       verifyTail,
@@ -116,7 +118,7 @@ function runPrinted(
   dep: string,
   verifyTail = 'exit 0',
 ): PrintedRun {
-  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, root, merge)], {
     env: stubCleo(pkgDir, dep, verifyTail),
     encoding: 'utf-8',
   });
@@ -137,7 +139,7 @@ function runPrintedSignalled(
   const env = stubCleo('.', 'none', 'sleep 30');
   const child = spawn(
     'bash',
-    ['-c', `${mergedGateVerifyCommand('T1', root, merge)}; echo "status=$?" >&2`],
+    ['-c', `${mergedGateVerifyCommand('T1', root, root, merge)}; echo "status=$?" >&2`],
     { env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let stderr = '';
@@ -217,6 +219,8 @@ describe('mergedGateVerifyCommand dependency layout (T14625)', () => {
       resolves: 'yes',
       dirty: '',
       tree: git(root, ['rev-parse', `${merge}^{tree}`]),
+      store: root,
+      evidence: root,
     });
   }, 60_000);
 
@@ -261,7 +265,7 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
 
   it('records the running shell and its start time as the checkout owner (T15068)', async () => {
     const { root, merge } = plainRepo();
-    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, root, merge)], {
       env: stubCleo('.', 'none', 'exit 0'),
       stdio: 'ignore',
     });
