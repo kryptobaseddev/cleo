@@ -356,6 +356,21 @@ importers:
         specifier: ^4.1.4
         version: 4.1.4(@opentelemetry/api@1.9.0)(@types/node@25.5.0)(@vitest/coverage-v8@4.1.4)(vite@8.0.8(@types/node@25.5.0)(esbuild@0.28.0)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.8.3))
     optionalDependencies:
+      '@cleocode/warm-darwin-arm64':
+        specifier: workspace:*
+        version: link:../warm-darwin-arm64
+      '@cleocode/warm-darwin-x64':
+        specifier: workspace:*
+        version: link:../warm-darwin-x64
+      '@cleocode/warm-linux-arm64':
+        specifier: workspace:*
+        version: link:../warm-linux-arm64
+      '@cleocode/warm-linux-x64':
+        specifier: workspace:*
+        version: link:../warm-linux-x64
+      '@cleocode/warm-win32-x64':
+        specifier: workspace:*
+        version: link:../warm-win32-x64
       tree-sitter:
         specifier: 0.25.1
         version: 0.25.1
@@ -926,6 +941,16 @@ importers:
       vitest:
         specifier: ^4.1.4
         version: 4.1.4(@opentelemetry/api@1.9.0)(@types/node@24.12.0)(@vitest/coverage-v8@4.1.4)(vite@8.0.8(@types/node@24.12.0)(esbuild@0.28.0)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.8.3))
+
+  packages/warm-darwin-arm64: {}
+
+  packages/warm-darwin-x64: {}
+
+  packages/warm-linux-arm64: {}
+
+  packages/warm-linux-x64: {}
+
+  packages/warm-win32-x64: {}
 
   packages/worktree:
     dependencies:
