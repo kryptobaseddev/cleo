@@ -23,21 +23,22 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
   existsSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, join } from 'node:path';
 import type {
   EngineResult,
@@ -67,6 +68,7 @@ import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
 import { type PidProbe, systemPidProbe } from '../resources/slot-holder.js';
+import { withLockSync } from '../store/lock.js';
 import { createTaskCommandContext } from './command-context.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
@@ -839,11 +841,31 @@ export function acquireMergeSweepLock(
 }
 
 /**
+ * A PID only identifies a local process. On Linux, distinguish shared store
+ * mounts across boots and PID namespaces even if the hostname is identical.
+ * Missing namespace evidence disables early recovery.
+ */
+function sweepPidScope(): string | null {
+  try {
+    const host = hostname();
+    if (!host) return null;
+    const scope = [process.platform, host];
+    if (process.platform === 'linux') {
+      const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      const namespace = readlinkSync('/proc/self/ns/pid');
+      if (!boot || !/^pid:\[\d+\]$/.test(namespace)) return null;
+      scope.push(boot, namespace);
+    }
+    return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Take an `O_EXCL` lock file held for a whole run, its mtime refreshed every
- * 30 s while the run lasts (the lock behind {@link acquireMergeSweepLock};
- * the worktree census uses it too, T14275). A lock whose heartbeat is older
- * than `staleMs` is moved aside by `rename` (only one caller's rename
- * succeeds) and taken. Null when another run holds it.
+ * 30 s while the run lasts. Sweep locks can also prove an exited local
+ * holder. Unscoped locks (including the worktree census) use heartbeat age.
  *
  * @param lock - The lock file path.
  * @param staleMs - Heartbeat age after which the lock is stale.
@@ -857,24 +879,36 @@ export function acquireHeartbeatLock(
   now: () => number = Date.now,
   probe?: PidProbe['liveness'],
 ): (() => void) | null {
+  const scope = probe ? sweepPidScope() : null;
   let judged: string | null = null;
   try {
     judged = readFileSync(lock, 'utf-8');
-    // O_EXCL creates an empty file before the writer publishes pid:time:nonce.
-    // Never treat a partial token or an inconclusive probe as proof of exit.
-    const pid = Number(/^([1-9]\d*):\d+:\d+(?:\.\d+)?(?:e-\d+)?$/.exec(judged)?.[1]);
-    if (probe && pid <= 0x7fffffff) {
-      if (probe(pid) !== 'gone') return null;
-    } else if (now() - statSync(lock).mtimeMs < staleMs) return null;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
-  if (judged !== null && !stealStaleLock(lock, judged)) return null;
-  const token = `${process.pid}:${Date.now()}:${Math.random()}`;
+  if (judged !== null) {
+    try {
+      // A partial write, a legacy token or a different PID namespace cannot
+      // establish a local exit. Keep the original heartbeat grace for them.
+      const holder = /^([1-9]\d*):\d+:\d+(?:\.\d+)?(?:e-\d+)?:v1:([a-f0-9]{64})$/.exec(judged);
+      const pid = Number(holder?.[1]);
+      const stale =
+        probe && holder && holder[2] === scope
+          ? () => pid > 1 && pid <= 0x7fffffff && probe(pid) === 'gone'
+          : () => now() - statSync(lock).mtimeMs >= staleMs;
+      if (!stale() || !stealStaleLock(lock, judged, stale)) return null;
+    } catch {
+      return null;
+    }
+  }
+  const token = `${process.pid}:${Date.now()}:${Math.random()}` + (scope ? ':v1:' + scope : '');
   try {
     const fd = openSync(lock, 'wx');
-    writeFileSync(fd, token);
-    closeSync(fd);
+    try {
+      writeFileSync(fd, token);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -917,49 +951,35 @@ export function lockHolds(lock: string, token: string): boolean {
 }
 
 /**
- * Move aside the stale lock whose token was `judged`, and only that one: rename
- * it to a unique name and read the token there. Another stealer may have
- * replaced the stale lock with a fresh one between the read and the rename; if
- * the renamed file is not the judged one, put it back (`link` refuses to
- * clobber a lock created meanwhile) and give up.
+ * Serialize stale takeovers and recheck the judged token before removing
+ * anything. Renaming first can temporarily expose an empty path after a
+ * different contender has already replaced the stale holder.
  *
  * @param lock - The lock path.
  * @param judged - The token read from the lock judged stale.
+ * @param stillStale - Recheck the heartbeat or PID while holding the takeover guard.
  * @returns True when the judged lock was removed.
  * @internal Exported for tests.
  */
-export function stealStaleLock(lock: string, judged: string): boolean {
-  const aside = `${lock}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+export function stealStaleLock(
+  lock: string,
+  judged: string,
+  stillStale: () => boolean = () => true,
+): boolean {
   try {
-    renameSync(lock, aside);
+    return withLockSync(
+      lock + '.takeover',
+      () => {
+        if (!lockHolds(lock, judged) || !stillStale()) return false;
+        unlinkSync(lock);
+        return true;
+      },
+      { waitMs: 0 },
+    );
   } catch {
+    // A competing takeover, a lost lock or a filesystem error is not a win.
     return false;
   }
-  let got: string | null = null;
-  try {
-    got = readFileSync(aside, 'utf-8');
-  } catch {
-    // Unreadable: treat as not the judged lock.
-  }
-  if (got !== judged) {
-    try {
-      linkSync(aside, lock);
-    } catch {
-      // A newer lock already stands; it is the live one.
-    }
-    try {
-      unlinkSync(aside);
-    } catch {
-      // Nothing left to clean.
-    }
-    return false;
-  }
-  try {
-    unlinkSync(aside);
-  } catch {
-    // Already gone.
-  }
-  return true;
 }
 
 /**
