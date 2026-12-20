@@ -404,6 +404,8 @@ export interface MemoryAPI {
   observe(params: { text: string; title?: string; type?: BrainObservationType }): Promise<unknown>;
   /** Find brain entries by query. */
   find(params: {
+    /** Include partial lexical matches and label them in the result. */
+    includePartial?: boolean;
     query: string;
     limit?: number;
     tables?: Array<'decisions' | 'patterns' | 'learnings' | 'observations'>;

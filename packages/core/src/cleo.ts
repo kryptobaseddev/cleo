@@ -318,7 +318,13 @@ export class Cleo {
     const root = this.projectRoot;
     return {
       observe: (p) => observeBrain(root, { text: p.text, title: p.title, type: p.type }),
-      find: (p) => searchBrainCompact(root, { query: p.query, limit: p.limit, tables: p.tables }),
+      find: (p) =>
+        searchBrainCompact(root, {
+          query: p.query,
+          limit: p.limit,
+          tables: p.tables,
+          includePartial: p.includePartial,
+        }),
       fetch: (p) => fetchBrainEntries(root, { ids: p.ids }),
       timeline: (p) =>
         timelineBrain(root, {

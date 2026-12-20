@@ -690,6 +690,243 @@ describe('project anchors beyond recent sessions', () => {
   });
 });
 
+describe('project anchors survive recovery', () => {
+  it('reopens a v2 import in an absent target after 55 workers, without seeding the target', async () => {
+    const { exportPortableBundle } = await import('../../store/portable-bundle.js');
+    const { importPortableBundle, detectBundleFormat } = await import(
+      '../../store/portable-bundle-import.js'
+    );
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    const { computeBriefing } = await import('../briefing.js');
+    const index = await anchorDocument();
+    const receipt = writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index }));
+    const raw = await readFile(receipt.file);
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 55; i++)
+      await accessor.upsertSingleSession({
+        ...session('ses_portable_worker_' + i, 'ended'),
+        endedAt: new Date(Date.parse(AT) + 1000 * (i + 1)).toISOString(),
+        handoffJson: JSON.stringify({
+          lastTask: 'T' + (20000 + i),
+          note: 'Historical worker context',
+        }),
+      });
+    const original = (await computeResumeSummary(root)).projectAnchors;
+    await closeAllDatabases();
+    const bundlePath = join(root, 'out', 'recovery.cleobundle.tar.gz');
+    await exportPortableBundle({
+      scope: 'project',
+      projectRoot: root,
+      outputPath: bundlePath,
+      label: 'recovery',
+      cleoHome: join(root, 'source-home'),
+      configHome: join(root, 'source-config'),
+    });
+    expect(await detectBundleFormat(bundlePath)).toBe('v2');
+    const target = join(root, 'moved');
+    const file = join(target, '.cleo', 'project.json');
+    const { stat } = await import('node:fs/promises');
+    await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+    const imported = await importPortableBundle({
+      bundlePath,
+      cwd: root,
+      target,
+      cleoHome: join(root, 'destination-home'),
+      configHome: join(root, 'destination-config'),
+    });
+    expect(imported.lossless).toBe(true);
+    await closeAllDatabases();
+    expect(await readFile(file)).toEqual(raw);
+    const board = await computeFittedResumeBoard(target, { prs: false, mbx: false });
+    expect(board.board.summary?.projectAnchors).toEqual({ ...original, projectRoot: target, file });
+    expect(board.board.summary?.projectAnchors.index?.status).toBe('resolved');
+    expect(board.board.projectHandoff?.sessionsRead).toBe(50);
+    await closeAllDatabases();
+    expect((await computeBriefing(target, {})).resume?.projectAnchors).toEqual({
+      ...original,
+      projectRoot: target,
+      file,
+    });
+    expect(await readFile(file)).toEqual(raw);
+  });
+});
+
+describe('project anchors retain resume budget', () => {
+  it('retains a usable first page with independent continuation when 50 tasks would hide the handoff', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index: await anchorDocument() }));
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 55; i++)
+      await accessor.upsertSingleTask(
+        task('T' + (50000 + i), {
+          position: -100 + i,
+          title: 'task ' + i + ' ' + 'x'.repeat(1350),
+          status: 'blocked',
+        }),
+      );
+    await accessor.upsertSingleSession({
+      ...session('ses_last_summary', 'ended'),
+      endedAt: '2026-12-18T00:00:00Z',
+      handoffJson: JSON.stringify({ lastTask: 'T50000', note: 'Keep the project board visible' }),
+    });
+    const opts = { readMergeQueue: async () => queue, mbx: false };
+    const all = await computeResumeBoard(root, opts);
+    const fit = await computeFittedResumeBoard(root, opts);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.estimatedTokens).toBeLessThanOrEqual(RESUME_TOKEN_CEILING);
+    expect(fit.board.summary).toEqual(all.summary);
+    expect(fit.board.mergeQueue).toEqual(all.mergeQueue);
+    expect(fit.board.mergeQueue?.prs).toMatchObject(queue.prs);
+    expect(fit.board.projectHandoff?.workstreams).toEqual(all.projectHandoff.workstreams);
+    expect(fit.board.spawnCommands).toEqual(all.spawnCommands);
+    const first = fit.board.tasks;
+    if (!first?.coverage.nextCursor) throw new Error('missing task cursor');
+    expect(first.items.length).toBeGreaterThan(0);
+    expect(first.items.length).toBeLessThan(50);
+    expect(first.items).toEqual(all.tasks.items.slice(0, first.items.length));
+    expect(first.coverage).toMatchObject({
+      total: all.tasks.coverage.total,
+      returned: first.items.length,
+    });
+    const next = await computeResumeBoard(root, {
+      ...opts,
+      cursor: first.coverage.nextCursor,
+      limit: 1,
+    });
+    expect(next.tasks.items[0]?.id).toBe(all.tasks.items[first.items.length]?.id);
+    // An oversized first page can defer expensive merge checks. It must
+    // distinguish a live PR list from a verified merge decision.
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args],
+        {
+          cwd: root,
+          input: '',
+        },
+      );
+    git('init', '-b', 'task/T9001');
+    git('commit', '--allow-empty', '--no-gpg-sign', '-m', 'base');
+    const listed = {
+      available: false,
+      prs: queue.prs.map((pr) => ({
+        ...pr,
+        headRef: 'task/T9001',
+        closes: ['T9002'],
+        review: null,
+        action: 'retry',
+        reason: 'unchecked',
+      })),
+    };
+    const finish = vi.fn(async (needed: boolean) => (needed ? queue : listed));
+    const live = {
+      ...opts,
+      readMergeQueue: async () => ({ queue: listed, bodies: new Map(), finish }),
+    };
+    const preview = await computeFittedResumeBoard(root, live);
+    expect(finish).toHaveBeenCalledExactlyOnceWith(false);
+    expect(preview.board.mergeQueue).toMatchObject({
+      ...listed,
+      reason: expect.stringContaining('cleo resume --limit 1'),
+    });
+    expect(preview.board.warnings).toContainEqual(
+      expect.stringContaining('merge queue: PR list only'),
+    );
+    expect(
+      preview.board.git?.branches.find((row) => row.ref === 'refs/heads/task/T9001')?.prs,
+    ).toContainEqual(
+      expect.objectContaining({ number: 42, headSha: 'b'.repeat(40), review: null }),
+    );
+    expect(preview.board.git?.anomalies).toContainEqual({
+      kind: 'closes-mismatch',
+      pr: 42,
+      taskId: 'T9001',
+      closes: ['T9002'],
+    });
+    const checked = await computeFittedResumeBoard(root, { ...live, limit: 1 });
+    expect(finish).toHaveBeenLastCalledWith(true);
+    expect(checked.board.mergeQueue?.available).toBe(true);
+    const explicit = { ...opts, limit: 1 };
+    const small = await computeResumeBoard(root, explicit);
+    expect(small.sections.projectHandoff.returned).toBeGreaterThan(0);
+    const dense = await computeFittedResumeBoard(root, explicit, estimateTokens(small) - 120);
+    expect(dense.withinBudget).toBe(true);
+    expect(dense.board._withheld?.['projectHandoff']).toBeGreaterThan(0);
+    expect(dense.board.sections?.projectHandoff).toEqual({
+      ...small.sections.projectHandoff,
+      returned: 0,
+      truncated: true,
+    });
+  });
+  it('reserves declaration, window, linked review and liveness uncertainty ahead of huge history and diagnostics', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index: await anchorDocument() }));
+    const board = await computeResumeBoard(root, {
+      limit: 2,
+      mbx: false,
+      readMergeQueue: async () => queue,
+    });
+    const anchor = board.summary.projectAnchors.roots[0]?.task;
+    if (!anchor) throw new Error('missing root');
+    anchor.linkedPrs = [
+      {
+        taskId: anchor.id,
+        prNumber: 42,
+        state: 'OPEN',
+        headSha: 'b'.repeat(40),
+        ciState: 'pending',
+        refreshedAt: AT,
+        staleVerdictCount: 1,
+        verdicts: [
+          {
+            id: 'v',
+            ac: 'AC1',
+            verdict: 'met',
+            reviewer: { sessionId: 's', agentId: null },
+            headSha: 'a'.repeat(40),
+            stale: true,
+            createdAt: AT,
+          },
+        ],
+      },
+    ];
+    anchor.title = 'source '.repeat(25000);
+    board.warnings = ['diagnostic '.repeat(20000)];
+    board.projectHandoff.openBlockers = ['history '.repeat(20000)];
+    const fit = await fitResumeBoard(board);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.estimatedTokens).toBeLessThanOrEqual(RESUME_TOKEN_CEILING);
+    expect(fit.board.tasks).toEqual(board.tasks);
+    expect(fit.board.summary?.projectAnchors).toMatchObject({
+      sha256: board.summary.projectAnchors.sha256,
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [
+        { reference: { id: 'T9000' }, task: { liveness: 'unknown', linkedPrs: anchor.linkedPrs } },
+      ],
+      index: board.summary.projectAnchors.index,
+      continuation: board.summary.projectAnchors.continuation,
+    });
+    expect(fit.board.summary?.open).toEqual(board.summary.open);
+    expect(fit.board.warnings?.join(' ')).toContain('diagnostic');
+    expect(JSON.stringify(fit.board)).toContain('cleo briefing inject --section resume');
+    expect(fit.truncated).toBe(true);
+    expect(board.warnings[0]?.length).toBeGreaterThan(100000);
+  });
+  it('never substitutes recent history for an invalid project source', async () => {
+    await writeFile(join(root, '.cleo', 'project.json'), '{');
+    const board = await computeResumeBoard(root, { limit: 1, mbx: false, prs: false });
+    board.warnings = ['no source '.repeat(10000)];
+    const fit = await fitResumeBoard(board);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.board.summary?.projectAnchors).toMatchObject({
+      status: 'malformed',
+      authority: 'unassessed',
+      roots: [],
+    });
+    expect(fit.board.summary?.totals).toEqual(board.summary.totals);
+    expect(fit.board.tasks?.coverage).toEqual(board.tasks.coverage);
+  });
+});
+
 it('pages Git refs and five anomalies within the cold resume budget (T14994)', async () => {
   const git = (...args: string[]) =>
     execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
@@ -948,7 +1185,7 @@ it('fits a default board on a store as large as cleocode, capping sections with 
     projectHandoff: expect.objectContaining({
       returned: RESUME_SECTION_LIMIT,
       truncated: true,
-      full: 'cleo briefing',
+      full: 'cleo briefing inject --section projectHandoff --full',
     }),
   });
   expect(board.sections.unowned.total).toBeGreaterThanOrEqual(64);
