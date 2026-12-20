@@ -13,17 +13,21 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { autoCloudSync } from '../../cloud/auto-sync.js';
+import { readNexusLocalReplicaId } from '../../cloud/nexus-cloud-status.js';
 import { runSyncRepair } from '../../doctor/sync-repair.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
 import { createBackup } from '../../system/backup.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
+  openDualScopeDb,
   openDualScopeDbAtPath,
   resolveStoreSyncMode,
 } from '../dual-scope-db.js';
 import { repairStoresFromDoctor } from '../repair-store.js';
 import { captureBracketHooks, dropCaptureTriggers, setCaptureEnabled } from '../sync/capture.js';
+import { setSyncFlag } from '../sync/flags.js';
 import {
   activeReplica,
   ensureGlobalReplica,
@@ -31,7 +35,9 @@ import {
   listReplicas,
   rebindAfterVaultRestore,
   rebindReplica,
+  reconcileDue,
 } from '../sync/replica.js';
+import { readDeviceRegistry } from '../sync/replica-registry.js';
 import { classifyStoreTriggers } from '../sync/trigger-classes.js';
 import { storeOutsideTestIsolation, TEST_SANDBOX_MARKER } from '../worktree-build-guard.js';
 
@@ -105,6 +111,47 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     const { replicaId } = await boundCaptureStore();
     _resetDualScopeDbCache();
     expect(activeReplica(await open(dbPath), 'project')?.replicaId).toBe(replicaId);
+  });
+
+  it('keeps the same file and its pending writes across worktree opens from another CLEO home (T15236)', async () => {
+    const { db, replicaId } = await boundCaptureStore();
+    setSyncFlag(db, 'sync.push', true);
+    db.exec(
+      "INSERT INTO tasks_tasks (id, title, type, status) VALUES ('T1', 'pending', 'task', 'pending')",
+    );
+    const project = join(dir, 'project');
+    const worker = join(dir, 'worker');
+    mkdirSync(join(worker, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(worker, '.git'),
+      `gitdir: ${join(project, '.git', 'worktrees', 'worker')}\n`,
+    );
+    writeFileSync(join(project, '.cleo', 'project-info.json'), '{"projectId":"abc123def456"}');
+    _resetDualScopeDbCache();
+    _resetDeviceIdCacheForTests();
+    vi.stubEnv('CLEO_HOME', join(dir, 'worker-home'));
+    vi.stubEnv('CLEO_AUTO_SYNC_INTERVAL_MIN', '');
+
+    expect((await readNexusLocalReplicaId(worker)).replicaId).toBe(replicaId);
+    const outcome = await autoCloudSync(worker, 'command', {
+      env: {},
+      admit: async () => ({ release: async () => {} }),
+      sync: async (root) => openDualScopeDb('project', root),
+    });
+    expect(outcome).toBe('synced');
+    expect((await readNexusLocalReplicaId(project)).replicaId).toBe(replicaId);
+    expect((await createBackup(project)).backupId).toBeTruthy();
+    expect(readDeviceRegistry()?.get(replicaId)).toBeUndefined();
+
+    _resetDualScopeDbCache();
+    _resetDeviceIdCacheForTests();
+    vi.stubEnv('CLEO_HOME', home);
+    const after = await open(dbPath);
+    expect(listReplicas(after)).toEqual([expect.objectContaining({ replicaId, retiredAt: null })]);
+    expect(reconcileDue(after)).toBeNull();
+    expect(
+      after.prepare("SELECT state FROM _sync_capture WHERE tbl = 'tasks_tasks'").all(),
+    ).toEqual([{ state: 'live' }]);
   });
 
   it('rebinds a copy that lands at another canonical path', async () => {

@@ -1023,6 +1023,7 @@ async function migrateScopeSchema(
   if (anySyncFlagOn(nativeDb)) {
     const { retireDue, syncOpenPass } = await import('./sync/replica.js');
     const bound = syncOpenPass(nativeDb, { dbPath: sync.dbPath, scope, mode: 'live' });
+    if (bound.status === 'off') return;
     if (bound.status === 'rebound') {
       log.warn(
         {
