@@ -383,7 +383,7 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
           status: 'active',
           agentSkillsCompatible: true,
           agentDefinitions: {
-            projectDir: '.claude/agents',
+            pathProject: '.claude/agents',
             format: 'claude-code',
           },
           capabilities: {

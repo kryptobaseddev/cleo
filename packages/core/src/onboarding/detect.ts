@@ -494,7 +494,7 @@ export async function runOnboardingDetect(
     });
     globalDeliveryHealthy = delivery.healthy;
     globalDeliveryRemedy = delivery.remedy;
-    legacyHomeDetected = delivery.link.state === 'legacy-dir';
+    legacyHomeDetected = delivery.link.state === 'directory';
   } catch (err) {
     warnings.push(
       `Global delivery audit warning: ${err instanceof Error ? err.message : String(err)}`,

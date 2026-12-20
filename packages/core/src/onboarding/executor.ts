@@ -94,14 +94,16 @@ export function auditUpgradeResultForOnboarding(
   let failureError: OnboardingErrorRecord | null = null;
 
   for (const action of result.actions) {
-    const isAcceptable = action.status === 'applied' || action.status === 'skipped';
+    const receiptStatus: 'applied' | 'skipped' | 'failed' =
+      action.status === 'applied' ? 'applied' : action.status === 'skipped' ? 'skipped' : 'failed';
+    const isAcceptable = receiptStatus !== 'failed';
     const receipt: OnboardingMigrationReceipt = {
       receiptId: `rcpt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
       scope: options.scope,
       projectId: options.projectId,
       kind: 'upgrade_action',
       action: action.action,
-      status: isAcceptable ? action.status : 'failed',
+      status: receiptStatus,
       appliedCount: action.status === 'applied' ? 1 : 0,
       details: action.details,
       remedy: isAcceptable
@@ -349,6 +351,7 @@ async function defaultCreateBackup(
   const freeDiskBytes = measureFreeDiskBytes(backupDir);
   const exported = await exportPortableBundle({
     scope: 'machine',
+    label: `onboarding-${record.runId}`,
     outputPath,
     cleoHome,
   });
@@ -482,7 +485,7 @@ async function defaultOrganize(
 ): Promise<readonly OnboardingMigrationReceipt[]> {
   const receipts: OnboardingMigrationReceipt[] = [];
   if (record.detect && !record.detect.globalDeliveryHealthy) {
-    const deliveryReceipt = await repairGlobalDelivery({ canonicalTarget: cleoHome });
+    const { receipt: deliveryReceipt } = await repairGlobalDelivery({ canonicalTarget: cleoHome });
     const failed = deliveryReceipt.phase === 'failed';
     receipts.push({
       receiptId: deliveryReceipt.receiptId,
