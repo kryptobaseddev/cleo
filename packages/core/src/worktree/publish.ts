@@ -118,6 +118,12 @@ export interface PublishTaskBranchResult {
   pr: { number: number | null; url: string; created: boolean } | null;
   /** Non-fatal notes (dirty files, PR skipped, dry run). */
   warnings: string[];
+  /** A successful publish whose task still lacks verified authorship for review. */
+  authorWarning?: {
+    code: 'W_AUTHOR_UNPROVEN';
+    reason: 'no-source' | 'task-missing' | 'lookup-failed';
+    fix: string;
+  };
   /** Whether nothing was written. */
   dryRun: boolean;
 }
@@ -562,19 +568,33 @@ export async function publishTaskBranchOp(
 ): Promise<EngineResult<PublishTaskBranchResult>> {
   try {
     const result = await publishTaskBranch(opts);
-    // T14814 AC5: a PR opened by CLEO records the delivering session as the
-    // task's author when the task has none, so review verdicts are not refused.
+    // T15266: publishing already succeeded. Surface missing review provenance
+    // without weakening the rules for recording a task author (T14887).
     if (!result.dryRun && result.pr !== null && result.taskId) {
+      let reason: NonNullable<PublishTaskBranchResult['authorWarning']>['reason'] | undefined;
       try {
         const { ensureTaskAuthor } = await import('../tasks/auto-author.js');
         const { getProjectRoot } = await import('../paths.js');
-        await ensureTaskAuthor(getProjectRoot(opts.worktreePath), {
+        const author = await ensureTaskAuthor(getProjectRoot(opts.worktreePath), {
           taskId: result.taskId,
           trigger: 'publish',
           ...(result.pr.number !== null ? { prNumber: result.pr.number } : {}),
         });
+        if (!author.recorded && author.reason !== 'has-author') {
+          reason = author.reason ?? 'no-source';
+        }
       } catch {
-        // Best effort: publishing already succeeded.
+        reason = 'lookup-failed';
+      }
+      if (reason) {
+        const fix =
+          (reason === 'task-missing'
+            ? 'Check the project and restore the missing task first. '
+            : '') +
+          `Only the delivering session should run cleo claim ${result.taskId} before independent review.`;
+        // @sync-invariant none:local-only Post-publish warning only. No rejected or replicated write.
+        result.authorWarning = { code: 'W_AUTHOR_UNPROVEN', reason, fix };
+        result.warnings.push(`Could not verify the author of ${result.taskId}. ${fix}`);
       }
     }
     return engineSuccess(result);

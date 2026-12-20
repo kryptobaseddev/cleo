@@ -2,7 +2,8 @@
  * worktree publish: push the task branch and open its draft PR (T14775,
  * Axiom lost-work CF-1 + EscapePlan push recipe 2026-12-10).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ensureTaskAuthor } from '../../tasks/auto-author.js';
 import {
   criterionText,
   defaultPrBody,
@@ -15,6 +16,8 @@ import {
   publishTaskBranchOp,
   redactSecrets,
 } from '../publish.js';
+
+vi.mock('../../tasks/auto-author.js', () => ({ ensureTaskAuthor: vi.fn() }));
 
 interface Call {
   tool: 'git' | 'gh';
@@ -335,5 +338,81 @@ describe('loadTaskCriteria reads string and gate criteria (T14775 AC2, review of
     expect(await loadTaskCriteria('T1', async () => null)).toEqual([]);
     expect(criterionText(42)).toBe('');
     expect(criterionText(null)).toBe('');
+  });
+});
+
+describe('publishTaskBranchOp author provenance (T15266)', () => {
+  const author = vi.mocked(ensureTaskAuthor);
+  const existing = '[{"number":7,"url":"https://github.com/o/r/pull/7"}]';
+  const opts = { worktreePath: '/wt', criteria: ['publish'] };
+
+  it('keeps the new PR and existing warnings when the author cannot be proven', async () => {
+    author.mockResolvedValueOnce({ taskId: 'T100', recorded: false, reason: 'no-source' });
+    const { deps } = fake({ prs: ['[]', existing], untracked: 'notes.txt' });
+    const result = await publishTaskBranchOp({ ...opts, deps });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        pushed: true,
+        pr: { created: true, number: 7 },
+        authorWarning: {
+          code: 'W_AUTHOR_UNPROVEN',
+          reason: 'no-source',
+          fix: expect.stringContaining('Only the delivering session should run cleo claim T100'),
+        },
+        warnings: [
+          expect.stringContaining('notes.txt'),
+          expect.stringContaining('cleo claim T100'),
+        ],
+      },
+    });
+    expect(author).toHaveBeenCalledWith(expect.any(String), {
+      taskId: 'T100',
+      trigger: 'publish',
+      prNumber: 7,
+    });
+  });
+
+  it.each([
+    'task-missing',
+    'lookup-failed',
+  ] as const)('keeps an existing PR and safely reports %s', async (reason) => {
+    if (reason === 'task-missing') {
+      author.mockResolvedValueOnce({ taskId: 'T100', recorded: false, reason });
+    } else {
+      author.mockRejectedValueOnce(new Error('private exception details'));
+    }
+    const { deps } = fake({ prs: [existing] });
+    const result = await publishTaskBranchOp({ ...opts, deps });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        pr: { created: false },
+        authorWarning: { reason, fix: expect.stringContaining('cleo claim T100') },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private exception details');
+  });
+
+  it.each([
+    true,
+    false,
+  ])('stays quiet for a proven author (newly recorded: %s)', async (recorded) => {
+    author.mockResolvedValueOnce(
+      recorded ? { taskId: 'T100', recorded } : { taskId: 'T100', recorded, reason: 'has-author' },
+    );
+    const { deps } = fake({ prs: [existing] });
+    const result = await publishTaskBranchOp({ ...opts, deps });
+    expect(result).toMatchObject({ success: true, data: { warnings: [] } });
+    expect(result).not.toHaveProperty('data.authorWarning');
+  });
+
+  it.each([{ dryRun: true }, { noPr: true }])('skips attribution for %o', async (flags) => {
+    author.mockClear();
+    const { deps } = fake({ prs: [existing] });
+    const result = await publishTaskBranchOp({ ...opts, deps, ...flags });
+    expect(result.success).toBe(true);
+    expect(result).not.toHaveProperty('data.authorWarning');
+    expect(author).not.toHaveBeenCalled();
   });
 });
