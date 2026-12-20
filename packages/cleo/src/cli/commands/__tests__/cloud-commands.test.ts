@@ -452,6 +452,13 @@ describe('retired replica labels (T13109)', () => {
         profile: 'device',
         projectId: 'p-1',
         replicaId: 'r-3',
+        replicaBinding: {
+          boundDeviceId: 'local-owner',
+          boundHome: '/old home',
+          currentDeviceId: 'worker',
+          currentHome: '/worker',
+          matches: false,
+        },
         retiredReplicas: retired,
         linkPath: null,
         credentialsPath: '/tmp/nexus-device.json',
@@ -460,6 +467,9 @@ describe('retired replica labels (T13109)', () => {
       warnings: [],
     });
     expect(line).toContain('retired here: r-2 retired → r-3; r-1 retired → r-2');
+    expect(line).toContain(
+      'Replica r-3 bound to local device local-owner in /old home (home mismatch)',
+    );
   });
 
   it('status lists the devices holding the project with this machine and presence (T13290)', () => {
