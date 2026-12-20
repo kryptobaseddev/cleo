@@ -698,6 +698,24 @@ export function rankAndCapFindHits(
         Number(!!a.hit.partial) - Number(!!b.hit.partial) || b.score - a.score || a.index - b.index,
     )
     .map((r) => r.hit);
+  // T15296: a long run of project documents can bury a current owner rule
+  // matching every query word in its body. Break only a multiword, zero-title
+  // tie. Keep the best document and all preceding project memory in place.
+  // Rank before slicing so larger limits preserve the same leading results.
+  const owner = ranked.findIndex((hit) => hit.scope === 'global');
+  const hit = ranked[owner];
+  if (words.length > 1 && hit && !hit.partial && score(hit) === 0) {
+    let firstDoc = owner;
+    while (firstDoc > 0) {
+      const prev = ranked[firstDoc - 1];
+      if (!prev || prev.type !== 'doc' || score(prev) !== 0) break;
+      firstDoc--;
+    }
+    if (owner > firstDoc + 1) {
+      ranked.splice(owner, 1);
+      ranked.splice(firstDoc + 1, 0, hit);
+    }
+  }
   if (ranked.length <= limit) return { results: ranked };
   return {
     results: ranked.slice(0, limit),
