@@ -1780,7 +1780,13 @@ async function readResumeBoardSnapshot(
       ),
     };
   }
-  return { board, rows: page.rows, more: page.more, assess: inventory?.assess };
+  return {
+    board,
+    rows: page.rows,
+    more: page.more,
+    assess: inventory?.assess,
+    refreshWarnings: inventory?.refreshWarnings,
+  };
 }
 
 /**
@@ -1805,7 +1811,7 @@ export async function computeFittedResumeBoard(
     options.limit === undefined &&
     !options.cursor &&
     !options.gitCursor;
-  const { board, rows, more, assess } = await readResumeBoardSnapshot(
+  const { board, rows, more, assess, refreshWarnings } = await readResumeBoardSnapshot(
     projectRoot,
     options,
     budget,
@@ -1844,6 +1850,7 @@ export async function computeFittedResumeBoard(
         },
         git: resizeResumeGitPage(page.git, limit),
       };
+      refreshWarnings?.(page.git);
       result = await fitResumeBoard(page, budget);
     }
   }

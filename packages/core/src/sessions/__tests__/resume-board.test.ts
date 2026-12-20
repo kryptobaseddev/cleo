@@ -1771,6 +1771,68 @@ it('probes just the fitted checkout page and returns the same records as an expl
   expect(probes.sort()).toEqual(paths.slice(25, 50));
 });
 
+for (const [failure, warning] of [
+  ['omitted', null],
+  ['visible', 'status (1 checkout)'],
+  ['inventory', 'for-each-ref'],
+  ['history', 'rev-list'],
+  ['shared', 'rev-list'],
+] as const) {
+  it(`scopes ${failure} Git failures to the final page after late shrink (T15294, T15295)`, async () => {
+    const bounded = await import('../../git/bounded-git.js');
+    // A path appears once in the preview and again in its dirty-worktree
+    // anomaly. Make only the second copy push the board over the normal cap.
+    const paths = Array.from({ length: 58 }, (_, i) =>
+      join(root, 'nested-directory/'.repeat(56), 'tree-' + String(i).padStart(2, '0')),
+    );
+    const base = 'a'.repeat(40);
+    const trees = paths
+      .map(
+        (path, i) =>
+          `worktree ${path}\nHEAD ${i === 49 || (i === 2 && failure === 'shared') ? 'b'.repeat(40) : base}\nbranch refs/heads/task/T${66000 + i}\n\n`,
+      )
+      .join('');
+    const probes: string[] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb, flag], { cwd }) => {
+      if (verb === 'status') probes.push(cwd);
+      const timedOut =
+        (verb === 'status' && (cwd === paths[49] || (failure === 'visible' && cwd === paths[1]))) ||
+        (verb === 'for-each-ref' && failure === 'inventory') ||
+        (verb === 'rev-list' && (flag === '--left-right' || failure === 'history'));
+      const stdout =
+        verb === 'worktree'
+          ? trees
+          : verb === 'for-each-ref'
+            ? 'refs/remotes/origin/main ' + base
+            : verb === 'status'
+              ? '? note.txt\0'
+              : '';
+      return {
+        code: timedOut ? null : 0,
+        stdout,
+        stderr: '',
+        timedOut,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+    const options = { prs: false, mbx: false, state: 'active' as const };
+    const { board, withinBudget } = await computeFittedResumeBoard(root, options);
+    expect(withinBudget).toBe(true);
+    expect(probes.sort()).toEqual(paths.slice(0, 50)); // a late fit, with no second probe pass
+    expect(board.tasks?.coverage.limit).toBe(25);
+    expect(board.git?.coverage.returned).toBe(25);
+    expect(board.git?.coverage.nextCursor).toBeTruthy();
+    const expected = await computeResumeBoard(root, { ...options, limit: 25 });
+    expect(board.warnings?.filter((w) => w.startsWith('git probes unavailable:'))).toEqual(
+      warning ? [`git probes unavailable: ${warning}`] : [],
+    );
+    expect(board.warnings).toEqual(expected.warnings);
+    expect(board.git).toEqual(expected.git);
+    expect(board.tasks).toEqual(expected.tasks);
+  });
+}
+
 it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const { readResumeGit } = await import('../resume-git.js');
