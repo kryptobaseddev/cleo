@@ -730,12 +730,6 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/dynamic.js')).dynamicCommand as CommandDef,
   },
   {
-    exportName: 'orchestratorCommand',
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-    load: async () => (await import('../commands/event.js')).orchestratorCommand as CommandDef,
-  },
-  {
     exportName: 'eventCommand',
     name: 'event',
     description: 'CLEO Observability event bus: append lifecycle events and tail agent logs',
@@ -1058,6 +1052,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'orchestrate',
     description: 'Multi-agent orchestration commands',
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
+  },
+  {
+    exportName: 'systemOrchestratorCommand',
+    name: 'orchestrator',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
+    load: async () =>
+      (await import('../commands/orchestrator.js')).systemOrchestratorCommand as CommandDef,
   },
   {
     exportName: 'otelCommand',

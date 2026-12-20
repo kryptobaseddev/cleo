@@ -60,6 +60,7 @@ revision, while current code and CLI help remain the implementation authority.
 
 - [Brain package](../spec/cleo-brain-package.md) — the five-substrate package and query contract.
 - [NEXUS architecture](../spec/cleo-nexus-architecture.md) — cross-project identity, registration and discovery design.
+- [Cleo orchestrator](../spec/cleo-orchestrator.md) — the one owner-named orchestrator above every project: its system-tier record, install and upgrade registration, and device-wide status.
 - [Dispatch adapter](../spec/cleo-dispatch-adapter.md) — the typed boundary between registry parameters and domain handlers.
 - [Runtime logging](../spec/cleo-logging-contract.md) — diagnostics, audit ownership and retention rules.
 - [Database architecture](../spec/database-architecture.md) — stores, JSON-column storage classes (TEXT, JSONB, junction) and the JSONB read rules.

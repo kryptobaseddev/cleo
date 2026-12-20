@@ -779,12 +779,6 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/dynamic.js')).dynamicCommand as CommandDef,
   },
   {
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-    dispatches: [],
-    load: async () => (await import('../commands/event.js')).orchestratorCommand as CommandDef,
-  },
-  {
     name: 'event',
     description: 'CLEO Observability event bus: append lifecycle events and tail agent logs',
     dispatches: [],
@@ -1272,6 +1266,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'orchestrate.worktree.prune',
     ],
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
+  },
+  {
+    name: 'orchestrator',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/orchestrator.js')).systemOrchestratorCommand as CommandDef,
   },
   {
     name: 'otel',
