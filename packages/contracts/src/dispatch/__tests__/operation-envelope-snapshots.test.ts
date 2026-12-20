@@ -241,6 +241,22 @@ describe('operation envelope registry snapshots (T10615)', () => {
               "required": false,
               "type": "boolean",
             },
+            {
+              "cli": {
+                "flag": "recent-notes",
+              },
+              "name": "recentNotes",
+              "required": false,
+              "type": "number",
+            },
+            {
+              "cli": {
+                "flag": "before-note",
+              },
+              "name": "beforeNote",
+              "required": false,
+              "type": "number",
+            },
           ],
           "requiredParams": [
             "taskId",
