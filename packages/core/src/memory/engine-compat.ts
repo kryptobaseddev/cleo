@@ -895,16 +895,17 @@ export async function memoryFind(
       result.truncated = capped.truncated;
       result.total = capped.truncated.matched;
     }
-    // T14110: surface each decision's and task's CURRENT docs, never superseded
-    // ones. Loaded only when there is something to enrich (startup graph, gate 39).
-    if (/\bT\d{2,}\b/.test(params.query) || result.results.some((h) => h.type === 'decision')) {
+    // Compact hits retain ranked docs but never carry attachments. Resolving
+    // discarded attachments also emits a warning for every legacy document.
+    if (params.compact) {
+      result.results = compactFindHits(result.results);
+    } else if (
+      /\bT\d{2,}\b/.test(params.query) ||
+      result.results.some((h) => h.type === 'decision')
+    ) {
+      // T14110: surface only current documents for decisions and named tasks.
       const { attachCurrentDocs } = await import('../docs/lineage.js');
       await attachCurrentDocs(root, params.query, result);
-    }
-    if (params.compact) {
-      // T15046: --compact keeps what picks a hit and the command that opens it.
-      result.results = compactFindHits(result.results);
-      delete result.taskDocs;
     }
     return { success: true, data: result };
   } catch (error) {
