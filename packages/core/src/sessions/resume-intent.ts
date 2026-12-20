@@ -34,7 +34,7 @@ export const INTENT_TEXT_MAX = 240;
 /** Decisions kept per task. */
 const DECISIONS_PER_TASK = 5;
 
-/** Tasks the mbx reader searches per board page (one agentmbx call each). */
+/** Tasks the mbx reader searches per board page (one leased call per page). */
 export const MBX_TASKS_MAX = 10;
 
 /** One line, collapsed and cut to {@link INTENT_TEXT_MAX}. */
@@ -275,93 +275,124 @@ export async function readTaskDecisions(
   return out;
 }
 
-/** One message object as `agentmbx search --json` may print it. */
-type MbxHit = Record<string, unknown>;
-
-/** The first string field among `keys`. */
-function field(hit: MbxHit, keys: readonly string[]): string | null {
-  for (const key of keys) {
-    const value = hit[key];
-    if (typeof value === 'string' && value !== '') return value;
-  }
-  return null;
-}
-
-/**
- * The newest message an `agentmbx search --json` result holds, as an intent entry.
- *
- * @param stdout - The command's stdout.
- * @returns The entry, or null when the output holds no message.
- */
-export function mbxIntentFromSearch(stdout: string): ResumeIntentEntry | null {
-  let parsed: unknown = null;
+/** Decode the leased task page as one unit. A missing row is not an explicit no-match. */
+function decodeTaskSearch(
+  stdout: string,
+  tasks: readonly string[],
+): Map<string, ResumeIntentEntry> | null {
+  let payload: unknown;
   try {
-    parsed = JSON.parse(stdout);
+    payload = JSON.parse(stdout);
   } catch {
     return null;
   }
-  const container = parsed as { messages?: unknown; results?: unknown } | null;
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(container?.messages)
-      ? container.messages
-      : Array.isArray(container?.results)
-        ? container.results
-        : [];
-  const hits = list
-    .filter((h): h is MbxHit => typeof h === 'object' && h !== null)
-    .map((h) => ({
-      id: field(h, ['id', 'message_id', 'messageId']),
-      at: isoOf(field(h, ['created_at', 'createdAt', 'sent_at', 'sentAt', 'ts', 'timestamp'])),
-      from: field(h, ['from', 'sender']),
-      subject: field(h, ['subject', 'snippet', 'title']),
-    }))
-    .filter((h) => h.subject !== null)
-    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
-  const top = hits[0];
-  if (!top?.subject) return null;
-  return {
-    source: 'mbx',
-    at: top.at,
-    text: line(top.from ? `${top.from}: ${top.subject}` : top.subject),
-    ref: top.id,
-  };
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    !('schema' in payload) ||
+    payload.schema !== 'mbx.task-search/v1' ||
+    !('results' in payload) ||
+    !Array.isArray(payload.results) ||
+    payload.results.length !== tasks.length
+  )
+    return null;
+  const entries = new Map<string, ResumeIntentEntry>();
+  for (const [index, task] of tasks.entries()) {
+    const row: unknown = payload.results[index];
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      !('task' in row) ||
+      row.task !== task ||
+      !('message' in row)
+    )
+      return null;
+    const hit = row.message;
+    if (hit === null) continue;
+    if (
+      !hit ||
+      typeof hit !== 'object' ||
+      !('id' in hit) ||
+      typeof hit.id !== 'string' ||
+      !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(hit.id) ||
+      !('ts' in hit) ||
+      typeof hit.ts !== 'string' ||
+      !('subject' in hit) ||
+      typeof hit.subject !== 'string' ||
+      !hit.subject.trim() ||
+      !('from' in hit) ||
+      typeof hit.from !== 'string' ||
+      !hit.from.trim()
+    )
+      return null;
+    const at = isoOf(hit.ts);
+    if (!at) return null;
+    entries.set(task, {
+      source: 'mbx',
+      at,
+      text: line(`${hit.from}: ${hit.subject}`),
+      ref: hit.id,
+    });
+  }
+  return entries;
+}
+
+/** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
+async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
+  const unavailable = (why: string) => ({
+    byTask: new Map<string, ResumeIntentEntry>(),
+    warning: `mbx threads: not read (${why})`,
+  });
+  try {
+    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const result = await runnerOf()(
+      ['search', '--tasks', tasks.join(','), '--project', projectRoot, '--json'],
+      { timeoutMs: 2000 },
+    );
+    if (result.missing) return unavailable('agentmbx unavailable');
+    if (result.exitCode === null) return unavailable('agentmbx search timed out');
+    if (result.exitCode !== 0) {
+      if (result.exitCode === 6) return unavailable('check the current mailbox lease');
+      if (/unknown (?:option|argument).*--tasks/i.test(result.stderr))
+        return unavailable('upgrade AgentMBX for mbx.task-search/v1');
+      return unavailable(`agentmbx search exited ${result.exitCode}`);
+    }
+    const byTask = decodeTaskSearch(result.stdout, tasks);
+    return byTask
+      ? { byTask, warning: null }
+      : unavailable('invalid mbx.task-search/v1 response, check AgentMBX version');
+  } catch {
+    return unavailable('agentmbx search unavailable');
+  }
 }
 
 /** Reads the newest mbx message citing a task; injected in tests. */
 export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | null>;
 
 /**
- * Read the newest AgentMBX message citing each task, through the caller's own
- * mailbox (`agentmbx search <id> --json`). Mailbox reads need the caller's
- * lease: the first failure stops the reads and is returned as a warning, so a
- * caller with no mailbox pays one call, not one per task.
+ * Read newest visible project mail once for the in-flight tasks on this page.
+ * The injected per-task reader remains available for custom integrations.
  *
- * @param ids - In-flight task ids, at most {@link MBX_TASKS_MAX} are read.
- * @param reader - Replaces the agentmbx call (tests).
- * @returns The entries by task, and a warning when mbx could not be read.
+ * @param ids - In-flight task ids in page order.
+ * @param reader - Optional per-task reader.
+ * @param projectRoot - Root of the board being resumed.
+ * @returns Visible entries keyed by task and a warning for an unavailable source.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
+  projectRoot?: string,
 ): Promise<{ byTask: Map<string, ResumeIntentEntry>; warning: string | null }> {
   const byTask = new Map<string, ResumeIntentEntry>();
-  const read: MbxIntentReader =
-    reader ??
-    (async (taskId) => {
-      const { runnerOf } = await import('../orchestrate/agentmbx.js');
-      const result = await runnerOf()(['search', taskId, '--json']);
-      if (result.missing) return null; // no agentmbx here: nothing to read
-      if (result.exitCode !== 0)
-        // @sync-invariant none:local-only a failed read of the caller's mailbox writes nothing
-        throw new Error(
-          (result.stderr || result.stdout).split('\n')[0]?.trim() || 'agentmbx search failed',
-        );
-      return mbxIntentFromSearch(result.stdout);
-    });
-  for (const id of ids.slice(0, MBX_TASKS_MAX)) {
+  const tasks = [...new Set(ids)].slice(0, MBX_TASKS_MAX);
+  if (!tasks.length) return { byTask, warning: null };
+  if (!reader)
+    return projectRoot
+      ? searchTaskMail(tasks, projectRoot)
+      : { byTask, warning: 'mbx threads: project root unavailable' };
+  for (const id of tasks) {
     try {
-      const entry = await read(id);
+      const entry = await reader(id);
       if (entry) byTask.set(id, entry);
     } catch (error) {
       return {
