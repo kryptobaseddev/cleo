@@ -15,6 +15,7 @@ import {
   memoryDecisionStore,
   memoryFind,
   memoryObserve,
+  rankAndCapFindHits,
 } from '../engine-compat.js';
 
 let env: TestDbEnv;
@@ -298,6 +299,95 @@ describe('partial project matches (T15269)', () => {
       .all(query);
     expect(rows).toEqual([{ entry_ids: JSON.stringify([emitted[0]?.id]) }]);
   });
+});
+
+it.each([
+  false,
+  true,
+])('keeps a full owner body reachable among document ties, compact=%s (T15296)', async (compact) => {
+  const { createAttachmentStore } = await import('../../store/attachment-store.js');
+  const store = createAttachmentStore();
+  const query = 'worker mailbox';
+  for (let i = 0; i < 12; i++) {
+    const bytes = Buffer.from(`The worker mailbox received message ${i}.`);
+    await store.put(
+      bytes,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+      'task',
+      'T101',
+      'test',
+      env.tempDir,
+      { slug: `record-${i}`, type: 'plan' },
+    );
+  }
+  const save = await memoryObserve(
+    {
+      title: 'Check the session',
+      text: 'Check the worker mailbox lease at startup.',
+      scope: 'global',
+      type: 'lesson',
+    },
+    env.tempDir,
+  );
+  expect(save.success).toBe(true);
+  const find = async (limit: number) => {
+    const result = await memoryFind(
+      { query, limit, compact, tables: ['observations', 'docs'] },
+      env.tempDir,
+    );
+    expect(result.success).toBe(true);
+    return result.data as SearchBrainCompactResult;
+  };
+  const page = await find(5);
+  expect(page.results[0]?.type).toBe('doc');
+  expect(page.results[1]).toMatchObject({
+    scope: 'global',
+    type: 'observation',
+    title: 'Check the session',
+  });
+  expect(page.results.every((hit) => !hit.partial)).toBe(true);
+  expect(page.tokensEstimated).toBe(250);
+  expect(page.truncated?.shown).toBe(5);
+  const all = await find(0);
+  expect(all.results).toHaveLength(13);
+  expect(page.results.map((h) => h.id)).toEqual(all.results.slice(0, 5).map((h) => h.id));
+  expect((await find(1)).results[0]?.id).toBe(page.results[0]?.id);
+  const docs = await memoryFind({ query, compact, tables: ['docs'], limit: 5 }, env.tempDir);
+  expect((docs.data as SearchBrainCompactResult).results.every((h) => h.type === 'doc')).toBe(true);
+});
+
+it('keeps project evidence, direct titles and the best document ahead of an owner body tie (T15296)', () => {
+  const doc = (id: string): BrainCompactHit => ({
+    id,
+    type: 'doc',
+    title: 'Record',
+    date: '2026-01-01',
+  });
+  const owner: BrainCompactHit = { ...doc('owner'), scope: 'global', type: 'observation' };
+  const entries: BrainCompactHit[] = [
+    doc('a'),
+    doc('b'),
+    { ...doc('local'), type: 'decision' },
+    doc('c'),
+    doc('d'),
+    owner,
+    { ...doc('exact'), title: 'worker mailbox' },
+    { ...doc('partial'), title: 'worker mailbox', partial: true },
+  ];
+  const ids = (items: BrainCompactHit[], query = 'worker mailbox') =>
+    rankAndCapFindHits(items, query, 10).results.map((h) => h.id);
+  expect(ids(entries)).toEqual(['exact', 'a', 'b', 'local', 'c', 'owner', 'd', 'partial']);
+  expect(ids(entries, 'worker')).toEqual([
+    'exact',
+    'a',
+    'b',
+    'local',
+    'c',
+    'd',
+    'owner',
+    'partial',
+  ]);
+  expect(ids([doc('x'), doc('y'), { ...owner, partial: true }])).toEqual(['x', 'y', 'owner']);
 });
 
 describe('memory decision-find --epic (T14930)', () => {
