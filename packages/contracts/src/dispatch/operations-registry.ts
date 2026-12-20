@@ -1194,6 +1194,57 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'board',
+    description:
+      'Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'state',
+        type: 'string',
+        required: false,
+        enum: ['active', 'paused', 'waiting-on-owner', 'blocked', 'ready', 'proposed'],
+        description: 'Filter the task page by board state',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Task and Git page size, 1 to 500, default 50',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description: 'Continue tasks with tasks.coverage.nextCursor',
+      },
+      {
+        name: 'gitCursor',
+        type: 'string',
+        required: false,
+        description: 'Continue Git rows separately with git.coverage.nextCursor',
+      },
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Read the live GitHub merge queue by default. Set false to skip.',
+      },
+      {
+        name: 'mbx',
+        type: 'boolean',
+        required: false,
+        description: 'Read project mailbox task context by default. Set false to skip.',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'briefing.show',
     description: 'session.briefing.show - Composite session-start context (query)',
     tier: 0,

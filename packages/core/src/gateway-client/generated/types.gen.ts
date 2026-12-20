@@ -1799,6 +1799,59 @@ export type QuerySessionHandoffShowResponses = {
 
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
+export type QuerySessionBoardData = {
+    body?: {
+        /**
+         * Filter the task page by board state
+         */
+        state?: 'active' | 'paused' | 'waiting-on-owner' | 'blocked' | 'ready' | 'proposed';
+        /**
+         * Task and Git page size, 1 to 500, default 50
+         */
+        limit?: number;
+        /**
+         * Continue tasks with tasks.coverage.nextCursor
+         */
+        cursor?: string;
+        /**
+         * Continue Git rows separately with git.coverage.nextCursor
+         */
+        gitCursor?: string;
+        /**
+         * Read the live GitHub merge queue by default. Set false to skip.
+         */
+        prs?: boolean;
+        /**
+         * Read project mailbox task context by default. Set false to skip.
+         */
+        mbx?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/board';
+};
+
+export type QuerySessionBoardResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionBoardResponse = QuerySessionBoardResponses[keyof QuerySessionBoardResponses];
+
 export type QuerySessionBriefingShowData = {
     body?: {
         /**

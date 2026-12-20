@@ -413,6 +413,7 @@ import {
   queryServiceAuthUrl,
   queryServiceList,
   queryServiceStatus,
+  querySessionBoard,
   querySessionBriefingShow,
   querySessionContextDrift,
   querySessionDecisionLog,
@@ -877,6 +878,7 @@ export const GENERATED_NAMESPACES = {
   },
   session: {
     adopt: mutateSessionAdopt,
+    board: querySessionBoard,
     briefingShow: querySessionBriefingShow,
     contextDrift: querySessionContextDrift,
     decisionLog: querySessionDecisionLog,
