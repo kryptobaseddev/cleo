@@ -1749,10 +1749,6 @@ async function readResumeBoardSnapshot(
       warnings.push(`merge queue: ${board.mergeQueue.reason}`);
     }
   }
-  if (board.mergeQueue.possiblyTruncated)
-    warnings.push(
-      `merge queue: listing reached ${board.mergeQueue.prs.length} open PRs. More may exist. Check GitHub before planning merge order.`,
-    );
   if (
     options.prs !== false &&
     !board.mergeQueue.available &&
@@ -1764,6 +1760,12 @@ async function readResumeBoardSnapshot(
         : board.mergeQueue.listing === 'unavailable'
           ? 'merge queue: open PRs unavailable. Check GitHub before assuming the queue is empty.'
           : `merge queue: ${board.mergeQueue.reason ?? 'GitHub unavailable'}`,
+    );
+  // T15290: a full page and unavailable checks are independent. Append this
+  // only after checking whether the reader already reported a failure.
+  if (board.mergeQueue.possiblyTruncated)
+    warnings.push(
+      `merge queue: listing reached ${board.mergeQueue.prs.length} open PRs. More may exist. Check GitHub before planning merge order.`,
     );
   if (board.mergeQueue.available && board.mergeQueue.prs.some((pr) => pr.action === 'retry'))
     warnings.push('merge queue: some PR checks unavailable');

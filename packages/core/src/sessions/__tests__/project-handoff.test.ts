@@ -217,6 +217,32 @@ describe('project handoff aggregated across sessions (T14958)', () => {
     expect(JSON.stringify(preview).length).toBeLessThan(JSON.stringify(full).length / 4);
   });
 
+  it('keeps both task orders and only the newest identical snapshot below the cap (T15292)', async () => {
+    const accessor = await getTaskAccessor(root);
+    const steps = [
+      ['T1', 'T2'],
+      ['T1', 'T2'],
+      ['T2', 'T1'],
+    ];
+    for (const [i, nextSuggested] of steps.entries()) {
+      await accessor.upsertSingleSession(
+        ended(`ses_order${i}`, new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString(), {
+          note: '',
+          lastTask: null,
+          nextSuggested,
+        }),
+      );
+    }
+    const board = await computeResumeBoard(root, { prs: false, mbx: false });
+    const ordered = board.projectHandoff.workstreams.filter((w) =>
+      w.sessionId.startsWith('ses_order'),
+    );
+    expect(ordered.map((w) => [w.sessionId, w.nextSuggested])).toEqual([
+      ['ses_order2', ['T2', 'T1']],
+      ['ses_order1', ['T1', 'T2']],
+    ]);
+  });
+
   it('keeps distinct evidence and the latest representative for each ordered snapshot (T15276)', async () => {
     const accessor = await getTaskAccessor(root);
     const rows: Array<Partial<Parameters<typeof ended>[2]>> = [

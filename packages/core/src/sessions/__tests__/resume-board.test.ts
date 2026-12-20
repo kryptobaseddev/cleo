@@ -1923,13 +1923,22 @@ describe('independent PR navigation (T15278)', () => {
   };
 
   async function snapshot(
-    mode: 'live' | 'actions' | 'both' | 'list' | 'empty' | 'disabled' | 'capped' | 'concurrent',
+    mode:
+      | 'live'
+      | 'actions'
+      | 'both'
+      | 'list'
+      | 'empty'
+      | 'disabled'
+      | 'capped'
+      | 'capped-outage'
+      | 'concurrent',
   ) {
     const calls = join(root, 'gh-calls');
     const rows =
       mode === 'empty'
         ? []
-        : mode === 'capped'
+        : mode === 'capped' || mode === 'capped-outage'
           ? Array.from({ length: 100 }, (_, i) => ({ ...fixture, number: i + 1 }))
           : [fixture];
     await writeFile(calls, '');
@@ -1953,7 +1962,7 @@ case "$1 $2" in
     }
     echo main ;;
   'pr list') ${mode === 'both' || mode === 'list' ? 'echo "listing failed" >&2; exit 1' : `printf '%s' '${JSON.stringify(rows)}'`} ;;
-  'api '*actions/runs*) ${mode === 'actions' || mode === 'both' ? 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1' : 'exit 0'} ;;
+  'api '*actions/runs*) ${mode === 'actions' || mode === 'capped-outage' || mode === 'both' ? 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1' : 'exit 0'} ;;
   *) exit 1 ;;
 esac
 `,
@@ -2001,6 +2010,83 @@ esac
     expect(queue.order).toBeUndefined();
     expect(warnings).toEqual([expect.stringContaining('More may exist')]);
   });
+  it('reports both a capped listing and a checks outage exactly once (T15290)', async () => {
+    const { queue, warnings } = await snapshot('capped-outage');
+    expect(queue).toMatchObject({ available: false, listing: 'live', possiblyTruncated: true });
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toHaveLength(2);
+    expect(warnings).toContainEqual(expect.stringContaining('More may exist'));
+    expect(warnings).toContainEqual(expect.stringContaining('checks unavailable'));
+  });
+
+  it('retries incomplete checks and reuses the parent listing and completed queue (T15291)', async () => {
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const calls = join(root, 'gh-calls');
+    await writeFile(
+      join(root, 'gh'),
+      `#!/bin/sh
+echo "$1 $2" >> "${calls}"
+[ "$1 $2" = "pr list" ] || exit 1
+printf '%s' '${JSON.stringify([fixture])}'
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+
+    // Vitest only transforms the parent's TS imports. Keep the real fork and
+    // IPC protocol, substituting a deterministic evaluator for the child.
+    const worker = join(root, 'checks.cjs');
+    await writeFile(
+      worker,
+      `
+process.once('message', ({open}) => {
+  const pr = open[0];
+  if (open.length !== 1 || pr.number !== 42 || !pr.body.includes('T9001')) process.exit(1);
+  const available = process.argv[2] === 'complete';
+  const queue = { available, listing: 'live', prs: [{
+    number: pr.number, headSha: pr.headSha, headRef: pr.headRef, tasks: ['T9001','T9002'], closes: ['T9001'],
+    review: null, action: available ? 'skip' : 'retry', reason: available ? 'draft' : 'outage'
+  }] };
+  process.send({snapshot:{queue}}, () => process.exit(0));
+});
+process.send({ready:true});
+`,
+    );
+    const child = await import('node:child_process');
+    let evaluations = 0;
+    const fork = vi.fn(
+      (_entry: URL, args: string[], options: import('node:child_process').ForkOptions) => {
+        expect(args).toEqual([root]);
+        return child.fork(worker, [++evaluations === 1 ? 'partial' : 'complete'], options);
+      },
+    );
+    vi.doMock('node:child_process', () => ({ ...child, fork }));
+    try {
+      const read = async () =>
+        (await computeResumeBoard(root, { mbx: false, reconcile: false })).mergeQueue;
+      const partial = await read();
+      expect(partial).toMatchObject({
+        listing: 'live',
+        available: false,
+        prs: [{ ...navigation, reason: 'outage' }],
+      });
+      expect(partial.order).toBeUndefined();
+      const complete = await read();
+      expect(complete).toMatchObject({
+        listing: 'cached',
+        available: true,
+        prs: [{ ...navigation, reason: 'draft' }],
+      });
+      expect(await read()).toEqual(complete);
+      expect(fork).toHaveBeenCalledTimes(2);
+      expect((await readFile(calls, 'utf8')).trim()).toBe('pr list');
+    } finally {
+      vi.doUnmock('node:child_process');
+    }
+  });
+
   it('retains live navigation without authority after an Actions outage', async () => {
     const { queue, warnings } = await snapshot('actions');
     expect(queue).toMatchObject({
