@@ -294,7 +294,10 @@ export async function autoCloudSync(
     }
     try {
       if (!due()) return 'throttled';
-      // T15192: a CLI writer at work goes first; the next trigger syncs.
+      // T15192: a CLI writer at work goes first; the next trigger syncs. A writer is
+      // seen only by its live writer lease (`_writer_leases`), which every write
+      // through the store's accessors and bulk lanes holds; one without a lease (raw
+      // SQL on the file) is not seen here, and gets in between apply frames instead.
       const stores = [join(resolveCleoDir(projectRoot), 'cleo.db'), join(cleoHome, 'cleo.db')];
       for (const db of stores) {
         if (opts.writerActive ? opts.writerActive(db) : await storeWriterActive(db)) {

@@ -9,6 +9,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUTO_SYNC_INTERVAL_MS,
@@ -243,6 +244,25 @@ describe('autoCloudSync (T13468)', () => {
     expect(sync).not.toHaveBeenCalled();
     // Nothing attempted: the next trigger is not throttled by this one.
     expect(readAutoSyncState(home).lastAttemptAt).toBeUndefined();
+  });
+
+  it('the default writer check reads the live writer leases: a fresh foreign lease defers, a lapsed one does not (T15192)', async () => {
+    const db = new DatabaseSync(join(home, 'cleo.db'));
+    db.exec(
+      'CREATE TABLE _writer_leases (scope TEXT, lane TEXT, holder_pid INTEGER, heartbeat_at INTEGER, ttl_ms INTEGER, active INTEGER)',
+    );
+    db.prepare("INSERT INTO _writer_leases VALUES ('global', 'tasks', ?, ?, 30000, 1)").run(
+      process.pid + 1,
+      Date.now(),
+    );
+    const { opts, sync } = seams();
+    expect(await autoCloudSync(project, 'session-end', opts)).toBe('deferred');
+    expect(sync).not.toHaveBeenCalled();
+    // Its holder stopped heartbeating past the TTL: no writer.
+    db.prepare('UPDATE _writer_leases SET heartbeat_at = ?').run(Date.now() - 60_000);
+    db.close();
+    expect(await autoCloudSync(project, 'session-end', opts)).toBe('synced');
+    expect(sync).toHaveBeenCalledTimes(1);
   });
 
   it('a manual cloud sync holding the machine lock makes the automatic one busy, never a warning (T15192)', async () => {

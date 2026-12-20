@@ -175,6 +175,11 @@ export interface ApplyStagedOptions {
    */
   readonly budgetMs?: number;
   /**
+   * Leaves the write lock free for `ms` between two frames (T15192); defaults
+   * to blocking this thread. A test seam.
+   */
+  readonly writerTurn?: (ms: number) => void;
+  /**
    * Secret values the receiver unsealed and re-encrypted under its own machine
    * key BEFORE the frame (§2.7, H1; T13467), keyed by {@link openedSecretKey}.
    * An op whose sealed secret has no entry here stays pending.
@@ -1708,7 +1713,7 @@ export const REBASE_PAGE_OPS = 2_000;
 /** A page stops taking transactions after this long (§3.5 Rule 3). */
 export const REBASE_PAGE_MS = 50;
 
-/** A page frame that held the write lock this long gives other writers a turn (T15192). */
+/** Frames that held the write lock this long in all since the last writer turn give other writers one (T15192). */
 export const WRITER_TURN_AFTER_MS = 100;
 
 /**
@@ -2038,6 +2043,9 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   const heldTxns = new Set<string>();
   const deadline = opts.budgetMs === undefined ? Number.POSITIVE_INFINITY : now() + opts.budgetMs;
   let deferred = 0;
+  // Write-lock time since other writers last had a turn: short frames back to back starve them too.
+  let heldSinceTurn = 0;
+  const writerTurn = opts.writerTurn ?? sleepSync;
   const runPasses = (): void => {
     for (let progress = true; progress && passes < maxPasses && deferred === 0; ) {
       progress = false;
@@ -2145,10 +2153,12 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           return taken;
         });
         at += done;
-        // T15192: a long frame starved writers waiting in busy_timeout, since the
-        // next frame took the lock back at once. Leave it free for their turn.
-        if (now() - pageStart >= WRITER_TURN_AFTER_MS && at < staged.length) {
-          sleepSync(WRITER_TURN_MS);
+        // T15192: back-to-back frames starved writers waiting in busy_timeout, since
+        // the next frame took the lock back at once. Leave it free for their turn.
+        heldSinceTurn += now() - pageStart;
+        if (heldSinceTurn >= WRITER_TURN_AFTER_MS && at < staged.length) {
+          writerTurn(WRITER_TURN_MS);
+          heldSinceTurn = 0;
         }
       }
     }

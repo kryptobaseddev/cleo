@@ -35,7 +35,7 @@ import { setSyncFlag } from '../../flags.js';
 import { type InboxSegment, inboxCounts, stagedTxns, stageTxns } from '../../inbox.js';
 import { readRowMeta } from '../../row-meta.js';
 import { sealPending } from '../../sealer.js';
-import { applyStagedTxns } from '../applier.js';
+import { applyStagedTxns, WRITER_TURN_MS } from '../applier.js';
 import { syncSetChildKeys } from '../fk.js';
 import { ON_REMOTE_PARENT_DELETE } from '../parent-delete.js';
 
@@ -205,6 +205,39 @@ describe('a bounded apply (T15192)', () => {
     expect(statuses(db)).toEqual(['1.0:applied', '1.1:staged', '1.2:staged']);
     expect(apply(db)).toMatchObject({ applied: 2, deferred: 0 });
     expect(task(db, 'b3')?.title).toBe('title b3');
+  });
+
+  it('gives writers a turn once frames held the lock 100 ms in all, short frames included', async () => {
+    const run = async (tick: number) => {
+      const db = await store();
+      const ids = Array.from({ length: 12 }, (_, i) => `w${i + 1}`);
+      stage(
+        db,
+        segment(
+          R1,
+          ids.map((id, i) => txn(`R1:${i + 1}`, [insert(id, h(i + 1))])),
+        ),
+      );
+      const turns: number[] = [];
+      let t = T0 + 60_000;
+      const r = applyStagedTxns(db, {
+        scope: 'project',
+        stream: STREAM,
+        replica: LOCAL,
+        now: () => (t += tick),
+        seal: () => seal(db),
+        pageOps: 1,
+        writerTurn: (ms) => turns.push(ms),
+      });
+      expect(r).toMatchObject({ applied: 12, deferred: 0 });
+      return turns;
+    };
+    // No time passes: no frame holds the lock, so no turn.
+    expect(await run(0)).toEqual([]);
+    // Each frame is far below 100 ms, but together they pass it: writers get turns.
+    const turns = await run(5);
+    expect(turns.length).toBeGreaterThan(0);
+    expect(turns.every((ms) => ms === WRITER_TURN_MS)).toBe(true);
   });
 });
 

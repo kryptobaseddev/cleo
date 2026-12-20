@@ -104,7 +104,7 @@ export interface PullStreamOptions {
   readonly seal: ApplyStagedOptions['seal'];
   /** Applier options passed through (pages, budget). */
   readonly apply?: Partial<
-    Pick<ApplyStagedOptions, 'pageOps' | 'pageMs' | 'undoBudgetBytes' | 'budgetMs'>
+    Pick<ApplyStagedOptions, 'pageOps' | 'pageMs' | 'undoBudgetBytes' | 'budgetMs' | 'writerTurn'>
   >;
   /**
    * Opens the staged sealed secrets (§2.7, T13467): unseals each and
@@ -630,8 +630,9 @@ export async function pullStream(
     ...(secrets ? { secrets } : {}),
   });
   // D5: the rebind the undo budget scheduled runs only once the stream's
-  // head is reached and nothing was refused (T13278).
-  const atHead = refused === null && cursor.after >= head;
+  // head is reached and nothing was refused (T13278), and every staged
+  // transaction up to it applied: a rebind drops the undo they rebase on (T15192).
+  const atHead = refused === null && cursor.after >= head && apply.deferred === 0;
   const rebind =
     o.rebind !== undefined && atHead
       ? rebindAtHead(db, { ...o.rebind, scope: o.scope, stream: o.stream, cursor })

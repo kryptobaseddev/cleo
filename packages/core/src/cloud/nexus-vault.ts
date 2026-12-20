@@ -1646,7 +1646,9 @@ async function pushJournalCheckpoint(
   warnings: CloudWarning[],
 ): Promise<CloudPushResult> {
   for (let attempt = 0; ; attempt++) {
-    const synced0 = await syncOneStream({ conn, key }, opts, scope);
+    // Applied to the end, unbudgeted: the snapshot is taken at the pull position,
+    // so a transaction staged short of it but deferred would be missing from it (T15192).
+    const synced0 = await syncOneStream({ conn, key }, opts, scope, null);
     if (synced0.status !== 'synced') {
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -1971,7 +1973,8 @@ async function pushNexusVaultImpl(
   // With sync.push on (and released), the snapshot checkpoints the journal (T12999); off, it stays refused.
   const pushReleased = !UNRELEASED_FLAGS.has('sync.push') || opts.allowUnreleased === true;
   if (cut !== undefined && pushReleased && (await journalPushOn(t))) {
-    return pushJournalCheckpoint(conn, key, opts, scope, warnings);
+    // The checkpoint syncs the stream first: one sync per machine (T15192).
+    return withCloudSyncLock(() => pushJournalCheckpoint(conn, key, opts, scope, warnings));
   }
   if (cut !== undefined) {
     throw streamUpgradedError(
@@ -3154,7 +3157,10 @@ export async function confirmableRetirements(
   }
 }
 
-async function pullWithSession(opened: StreamSession): Promise<PullStreamReport> {
+async function pullWithSession(
+  opened: StreamSession,
+  applyBudgetMs: number | null = CLOUD_SYNC_APPLY_BUDGET_MS,
+): Promise<PullStreamReport> {
   const session = await withCompletedRebind(opened);
   const { conn, key, t } = session;
   const replicaId = t.replicaId;
@@ -3264,7 +3270,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
     // T15192: a bounded apply; the rest stays staged for the next sync.
-    apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
+    apply: applyBudgetMs === null ? {} : { budgetMs: applyBudgetMs },
   });
   // Its server half at once, so this run's next push announces the retire.
   if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
@@ -3376,6 +3382,7 @@ async function syncOneStream(
   shared: { readonly conn: NexusVaultConnection; readonly key: NexusAccountKey },
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean },
   scope: CloudVaultScope,
+  applyBudgetMs: number | null = CLOUD_SYNC_APPLY_BUDGET_MS,
 ): Promise<CloudSyncStreamResult> {
   let session: StreamSession;
   try {
@@ -3405,7 +3412,7 @@ async function syncOneStream(
   }
   let pull: PullStreamReport;
   try {
-    pull = await pullWithSession(session);
+    pull = await pullWithSession(session, applyBudgetMs);
     // A pull that rebound at head (T13278): push again as the successor, so
     // the retire and the reconcile leave in this run.
     if (pull.rebind !== null) {
@@ -4814,14 +4821,7 @@ export function pullSyncStream(opts: NexusVaultCommandOptions = {}): Promise<Pul
 export function cloudSync(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
-  return mapped(async () => {
-    const release = await acquireCloudSyncLock();
-    try {
-      return await cloudSyncImpl(opts);
-    } finally {
-      await release().catch(() => undefined);
-    }
-  });
+  return mapped(() => withCloudSyncLock(() => cloudSyncImpl(opts)));
 }
 
 /** How long one stream's apply may run in a `cloud sync` before the rest waits for the next (T15192). */
@@ -4831,13 +4831,25 @@ export const CLOUD_SYNC_APPLY_BUDGET_MS = 30_000;
 const CLOUD_SYNC_LOCK_STALE_MS = 5 * 60_000;
 
 /**
- * Take this machine's single-flight lock for `cloud sync` (T15192): a manual
- * sync, the command piggyback, session end and the sentient tick never run
- * two syncs at once, each one competing with CLI writers for the store.
+ * Run `fn` under this machine's single-flight lock for syncing the change
+ * journal (T15192): a manual `cloud sync`, a journal `cloud push`, the command
+ * piggyback, session end and the sentient tick never run two syncs at once,
+ * each one competing with CLI writers for the store.
  *
- * @returns Releases the lock.
- * @throws {NexusAccountError} `E_NEXUS_VAULT_STORE_BUSY` while another sync holds it.
+ * @param fn - The sync.
+ * @returns What `fn` returns.
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_STORE_BUSY` while another sync holds the lock;
+ *   any other failure to take it is thrown as it is.
  */
+async function withCloudSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const release = await acquireCloudSyncLock();
+  try {
+    return await fn();
+  } finally {
+    await release().catch(() => undefined);
+  }
+}
+
 async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
   const lockFile = path.join(getCleoHome(), 'cloud-sync.lock');
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
@@ -4847,10 +4859,14 @@ async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
     return await acquireLock(lockFile, {
       retries: 0,
       stale: CLOUD_SYNC_LOCK_STALE_MS,
-      // A lost lock only loses single-flight; never crash the sync over it.
+      // A lock lost mid-sync (its refresh starved past `stale`) only loses
+      // single-flight; never crash the sync over it.
       onCompromised: () => undefined,
     });
-  } catch {
+  } catch (err) {
+    // Only a lock another process holds is busy; an unwritable CLEO home is not.
+    const cause = err instanceof Error ? err.cause : undefined;
+    if (!(cause instanceof Error && 'code' in cause && cause.code === 'ELOCKED')) throw err;
     // @sync-invariant none:local-only a refusal before any read or write: another sync holds the machine's sync lock
     throw vaultError(
       'E_NEXUS_VAULT_STORE_BUSY',

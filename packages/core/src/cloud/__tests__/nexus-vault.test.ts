@@ -63,6 +63,7 @@ import {
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
 import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
+import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
@@ -6455,6 +6456,24 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
+  });
+
+  it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
+    const { m } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const lockFile = path.join(m.home, 'cloud-sync.lock');
+    fs.writeFileSync(lockFile, '', { flag: 'a' });
+    const release = await acquireLock(lockFile, { retries: 0 });
+    try {
+      const busy = await failure(
+        on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(busy.code).toBe('E_NEXUS_VAULT_STORE_BUSY');
+    } finally {
+      await release();
+    }
+    const r = await on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams).toHaveLength(1);
   });
 
   it('C-1: an interrupted sync resumes on the next run with nothing sent or applied twice', async () => {
