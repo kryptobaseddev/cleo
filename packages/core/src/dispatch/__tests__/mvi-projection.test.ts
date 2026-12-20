@@ -9,6 +9,7 @@ import { TokenEstimator } from '@cleocode/lafs';
 import { describe, expect, it } from 'vitest';
 import {
   applyProjectionPlan,
+  capEnvelopeData,
   PROJECTION_PLANS,
   projectMVI,
   projectMvi,
@@ -16,6 +17,133 @@ import {
   resolveProjectionMode,
   WITHHELD_KEY,
 } from '../mvi-projection.js';
+
+it('reserves project evidence before unrelated diagnostics in the byte cap (T15163)', () => {
+  const anchorInput = {
+    projectAnchors: {
+      status: 'valid',
+      projectRoot: '/project',
+      file: '/project/.cleo/project.json',
+      expectedProjectId: 'p',
+      projectId: 'p',
+      sha256: 'f'.repeat(64),
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [
+        {
+          reference: { kind: 'task', id: 'T10' },
+          status: 'resolved',
+          task: {
+            id: 'T10',
+            liveness: 'unknown',
+            title: '根'.repeat(17000),
+            linkedPrs: [
+              {
+                prNumber: 5,
+                headSha: 'head',
+                refreshedAt: 'now',
+                staleVerdictCount: 1,
+                verdicts: [{ stale: true }],
+              },
+            ],
+          },
+        },
+      ],
+      index: {
+        status: 'mismatched',
+        reference: { kind: 'document', slug: 'project-index', sha256: 'a'.repeat(64) },
+        document: { slug: 'project-index', sha256: 'b'.repeat(64), contentVerified: false },
+      },
+      continuation: { reference: { kind: 'task', id: 'T11' }, status: 'missing', reason: 'gone' },
+      source: {
+        reference: { kind: 'decision', id: 'D12' },
+        status: 'unavailable',
+        reason: '?'.repeat(12000),
+      },
+    },
+    totals: { all: 8000 },
+    open: { active: 33 },
+    next: 'cleo resume',
+  };
+  const payload = {
+    warnings: ['diagnostic'.repeat(3000)],
+    resume: anchorInput,
+    knowledgeCoverage: { text: 'other'.repeat(3000) },
+  };
+  const result = capEnvelopeData(payload, { fullView: 'cleo briefing --full' });
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.bytes).toBe(Buffer.byteLength(JSON.stringify(result.data)));
+  expect(result.data).toMatchObject({
+    resume: {
+      totals: anchorInput.totals,
+      open: anchorInput.open,
+      projectAnchors: {
+        sha256: anchorInput.projectAnchors.sha256,
+        index: anchorInput.projectAnchors.index,
+        continuation: anchorInput.projectAnchors.continuation,
+        roots: [
+          {
+            reference: { id: 'T10' },
+            task: {
+              liveness: 'unknown',
+              linkedPrs: anchorInput.projectAnchors.roots[0]?.task.linkedPrs,
+            },
+          },
+        ],
+        source: { reference: { id: 'D12' }, status: 'unavailable' },
+        authority: 'unassessed',
+      },
+    },
+    _capped: { trimmed: expect.arrayContaining(['/resume']) },
+  });
+  expect(anchorInput.projectAnchors.roots[0]?.task.title).toHaveLength(17000);
+});
+
+it('retains entry points alongside a bounded review history when unrelated fields cannot shrink', () => {
+  const verdicts = Array.from({ length: 1000 }, (_, index) => ({
+    id: String(index),
+    stale: index === 999,
+  }));
+  const pr = {
+    prNumber: 1,
+    headSha: 'a'.repeat(40),
+    staleVerdictCount: 1,
+    refreshedAt: '2026-12-20',
+    verdicts,
+  };
+  const summary = {
+    totals: { all: 501 },
+    open: { active: 5 },
+    projectAnchors: {
+      status: 'valid',
+      authority: 'unassessed',
+      roots: [{ reference: { id: 'T1' }, task: { liveness: 'unknown', linkedPrs: [pr] } }],
+    },
+  };
+  const input = {
+    resume: summary,
+    ...Object.fromEntries(Array.from({ length: 3000 }, (_, i) => ['tiny' + i, i])),
+  };
+  const result = capEnvelopeData(input, { fullView: 'cleo briefing --full' });
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject({
+    resume: {
+      totals: summary.totals,
+      projectAnchors: {
+        roots: [
+          {
+            task: {
+              liveness: 'unknown',
+              linkedPrs: [{ ...pr, verdicts: [verdicts[999], verdicts[0]] }],
+            },
+          },
+        ],
+      },
+    },
+    _capped: { trimmed: ['/'] },
+  });
+  expect(pr.verdicts).toHaveLength(1000);
+});
 
 const FULL_TASK = {
   id: 'T9922',

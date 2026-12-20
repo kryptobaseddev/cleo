@@ -1318,7 +1318,17 @@ export async function computeFittedResumeBoard(
   const { resizeResumeGitPage } = await import('./resume-git.js');
   let limit = board.tasks.coverage.limit;
   let result = await fitResumeBoard(board, budget);
-  while (!result.withinBudget && limit > 1) {
+  // A smaller page is useful on a cold start even when truncation technically
+  // succeeded. Keep explicit page requests and never repeat source reads.
+  const incomplete = (page: ResumeBudgetFit) =>
+    !page.withinBudget ||
+    (options.limit === undefined &&
+      (!page.board.git ||
+        !page.board.mergeQueue ||
+        !page.board.projectHandoff ||
+        !page.board.spawnCommands ||
+        !page.board.respawn));
+  while (incomplete(result) && limit > 1) {
     limit = Math.max(1, Math.floor(limit / 2));
     const retained = rows.slice(0, limit);
     result = await fitResumeBoard(
@@ -1337,6 +1347,15 @@ export async function computeFittedResumeBoard(
       },
       budget,
     );
+  }
+  // Pre-budget preview counts cannot claim that a withheld row was served.
+  if (result.board.sections && result.board._withheld) {
+    for (const [key, section] of Object.entries(result.board.sections)) {
+      if (Object.hasOwn(result.board._withheld, key) && !Object.hasOwn(result.board, key)) {
+        section.returned = 0;
+        section.truncated = section.total > 0;
+      }
+    }
   }
   return result;
 }
@@ -1362,7 +1381,31 @@ export async function fitResumeBoard(
   budget: number = RESUME_TOKEN_CEILING,
 ): Promise<ResumeBudgetFit> {
   const { applyBudgetEnforcement } = await import('@cleocode/lafs/budgetEnforcement');
-  const { MVI_TRUTH_FIELDS } = await import('../dispatch/mvi-projection.js');
+  const { MVI_TRUTH_FIELDS, capEnvelopeData } = await import('../dispatch/mvi-projection.js');
+  // Preserve the declared entry point and totals even when diagnostics alone
+  // are bigger than the board. This policy belongs to resume, not every op.
+  const fullView = 'cleo briefing inject --section resume';
+  const cut = capEnvelopeData(
+    { resume: board.summary },
+    { fullView, capBytes: Math.max(8192, budget) },
+  );
+  const summary =
+    cut.capped && cut.data && typeof cut.data === 'object' && 'resume' in cut.data
+      ? { ...(cut.data.resume as ResumeSummary), next: fullView }
+      : board.summary;
+  const warnBytes = Buffer.byteLength(JSON.stringify(board.warnings));
+  const warnings =
+    warnBytes > Math.max(4096, budget)
+      ? [
+          ...board.warnings.slice(0, 5).map((w) => (w.length > 300 ? w.slice(0, 300) + '…' : w)),
+          `Diagnostics shortened (${board.warnings.length} warnings). Inspect the affected sources before acting.`,
+        ]
+      : board.warnings;
+  const withheld: Record<string, number> = {};
+  if (summary !== board.summary)
+    withheld['summary'] = Buffer.byteLength(JSON.stringify(board.summary));
+  if (warnings !== board.warnings) withheld['warnings'] = warnBytes;
+  const trimmed = Object.keys(withheld);
   const result = applyBudgetEnforcement(
     {
       $schema: 'https://lafs.dev/schemas/v1/envelope.schema.json',
@@ -1378,16 +1421,23 @@ export async function fitResumeBoard(
         contextVersion: 1,
       },
       success: true,
-      result: { ...board },
+      result: {
+        ...board,
+        summary,
+        warnings,
+        ...(trimmed.length
+          ? { _withheld: withheld, _truncated: true, _truncatedFields: trimmed }
+          : {}),
+      },
     },
     budget,
-    { truncateOnExceed: true, requiredFields: MVI_TRUTH_FIELDS },
+    { truncateOnExceed: true, requiredFields: [...MVI_TRUTH_FIELDS, 'summary', 'sections'] },
   );
   return {
     board: (result.envelope.result ?? board) as ResumeBudgetFit['board'],
     budget,
     estimatedTokens: result.estimatedTokens,
     withinBudget: result.withinBudget,
-    truncated: result.truncated,
+    truncated: result.truncated || trimmed.length > 0,
   };
 }

@@ -26,39 +26,13 @@ const BIG_LIST = Array.from({ length: 200 }, (_, i) => ({
   body: 'y'.repeat(400),
 }));
 
-vi.mock('../../lib/engine.js', () => ({
-  // tasks.show calls `taskShowOperation` (PM-Core V2 rename); keep `taskShow`
-  // too so any caller referencing the legacy name still resolves.
+vi.mock('@cleocode/core/tasks/show', () => ({
   taskShowOperation: vi.fn(() => ({ success: true, data: { id: 'T001', title: 'Test' } })),
-  taskShow: vi.fn(() => ({ success: true, data: { id: 'T001', title: 'Test' } })),
-  taskList: vi.fn(() => ({
-    success: true,
-    data: { tasks: BIG_LIST },
-    page: { mode: 'offset', limit: 200, offset: 0, hasMore: false, total: 200 },
-  })),
-  taskFind: vi.fn(() => ({ success: true, data: { results: BIG_LIST } })),
-  taskExists: vi.fn(() => ({ success: true, data: { exists: true, taskId: 'T001' } })),
-  taskCreate: vi.fn(() => ({ success: true, data: { id: 'T001', title: 'New' } })),
-  taskUpdate: vi.fn(() => ({ success: true, data: { id: 'T001' } })),
-  taskComplete: vi.fn(() => ({ success: true, data: { id: 'T001' } })),
-  taskDelete: vi.fn(() => ({ success: true, data: { deleted: true } })),
-  taskArchive: vi.fn(() => ({ success: true, data: { archived: 0 } })),
-  taskNext: vi.fn(() => ({ success: true, data: { suggestions: [] } })),
-  taskBlockers: vi.fn(() => ({ success: true, data: { blockedTasks: [] } })),
-  taskTree: vi.fn(() => ({ success: true, data: { tree: [] } })),
-  taskRelates: vi.fn(() => ({ success: true, data: { relations: [] } })),
-  taskRelatesAdd: vi.fn(() => ({ success: true, data: {} })),
-  taskAnalyze: vi.fn(() => ({ success: true, data: {} })),
-  taskRestore: vi.fn(() => ({ success: true, data: {} })),
-  taskReorder: vi.fn(() => ({ success: true, data: {} })),
-  taskReparent: vi.fn(() => ({ success: true, data: {} })),
-  taskPromote: vi.fn(() => ({ success: true, data: {} })),
-  taskReopen: vi.fn(() => ({ success: true, data: {} })),
-  taskComplexityEstimate: vi.fn(() => ({ success: true, data: {} })),
-  taskDepends: vi.fn(() => ({ success: true, data: {} })),
-  taskCurrentGet: vi.fn(() => ({ success: true, data: {} })),
-  taskStart: vi.fn(() => ({ success: true, data: {} })),
-  taskStop: vi.fn(() => ({ success: true, data: {} })),
+}));
+const listPage = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/core/tasks/list', () => ({ taskList: listPage }));
+vi.mock('@cleocode/core/tasks/find', () => ({
+  taskFind: () => ({ success: true, data: { results: BIG_LIST } }),
 }));
 
 vi.mock('../../../../../core/src/paths.js', async () => {
@@ -71,9 +45,103 @@ vi.mock('../../../../../core/src/paths.js', async () => {
 import { dispatchRaw, resetCliDispatcher } from '../../adapters/cli.js';
 import { BUDGET_EXCEEDED_CODE } from '../../lib/budget.js';
 
+it('keeps a cold project entry point through both real caps, including fetch metadata (T15163)', async () => {
+  const { createBudgetEnforcement } = await import('../budget-enforcement.js');
+  const anchorInput = {
+    projectAnchors: {
+      status: 'valid',
+      projectRoot: '/project',
+      file: '/project/.cleo/project.json',
+      expectedProjectId: 'p',
+      projectId: 'p',
+      sha256: 'f'.repeat(64),
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [
+        {
+          reference: { kind: 'task', id: 'T10' },
+          status: 'resolved',
+          task: {
+            id: 'T10',
+            liveness: 'unknown',
+            title: '根'.repeat(17000),
+            linkedPrs: [
+              {
+                prNumber: 5,
+                headSha: 'head',
+                refreshedAt: 'now',
+                staleVerdictCount: 1,
+                verdicts: [{ stale: true }],
+              },
+            ],
+          },
+        },
+      ],
+      index: {
+        status: 'mismatched',
+        reference: { kind: 'document', slug: 'project-index', sha256: 'a'.repeat(64) },
+        document: { slug: 'project-index', sha256: 'b'.repeat(64), contentVerified: false },
+      },
+      continuation: { reference: { kind: 'task', id: 'T11' }, status: 'missing', reason: 'gone' },
+      source: {
+        reference: { kind: 'decision', id: 'D12' },
+        status: 'unavailable',
+        reason: '?'.repeat(12000),
+      },
+    },
+    totals: { all: 8000 },
+    open: { active: 33 },
+    next: 'cleo resume',
+  };
+  const spec = {
+    gateway: 'query' as const,
+    domain: 'session' as const,
+    operation: 'briefing.show',
+    source: 'cli' as const,
+    requestId: 'budget-test',
+  };
+  const note = 'history'.repeat(20000);
+  const result = await createBudgetEnforcement()(
+    { ...spec, params: { scope: 'global' } },
+    async () => ({
+      success: true,
+      meta: { ...spec, timestamp: new Date().toISOString(), duration_ms: 0 },
+      data: {
+        lastSession: { note },
+        warnings: [note],
+        resume: anchorInput,
+        knowledgeCoverage: { note },
+        projectHandoff: { note },
+        memoryContext: { note },
+      },
+    }),
+  );
+  expect(result.success).toBe(true);
+  expect(result.data).toMatchObject({
+    resume: {
+      open: { active: 33 },
+      totals: { all: 8000 },
+      projectAnchors: {
+        roots: [{ reference: { id: 'T10' }, task: { liveness: 'unknown' } }],
+        index: anchorInput.projectAnchors.index,
+        continuation: anchorInput.projectAnchors.continuation,
+        authority: 'unassessed',
+      },
+    },
+    _withheldFetch: { resume: 'cleo briefing inject --section resume --scope global' },
+  });
+  expect(result.meta['_budgetEnforcement']).toMatchObject({
+    budget: 4000,
+    withinBudget: true,
+    truncated: true,
+  });
+  expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThanOrEqual(8192);
+});
+
 describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    listPage.mockReturnValue({ success: true, data: { tasks: BIG_LIST } });
     resetCliDispatcher();
   });
 
@@ -81,7 +149,22 @@ describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () =
     resetCliDispatcher();
   });
 
+  it('rejects an oversized protected task page without separating counts from rows', async () => {
+    const response = await dispatchRaw('query', 'tasks', 'list', {
+      _budget: 50,
+      _budgetMode: 'truncate',
+      _projection: 'full',
+    });
+    expect(response.success).toBe(false);
+    expect(response.error).toMatchObject({
+      code: BUDGET_EXCEEDED_CODE,
+      details: { budget: 50, withinBudget: false },
+    });
+  });
+
   it('truncate mode: an over-budget envelope is shrunk below the budget', async () => {
+    // T14994 protects tasks. A successful cut can omit only the optional detail.
+    listPage.mockReturnValueOnce({ success: true, data: { tasks: [], history: BIG_LIST } });
     const response = await dispatchRaw('query', 'tasks', 'list', {
       // Per-request override forces the chokepoint to engage with a tiny budget.
       _budget: 50,
@@ -92,7 +175,7 @@ describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () =
     });
 
     // The dispatcher still reports success — truncation is a graceful degrade.
-    expect(response.success).toBe(true);
+    expect(response.success, JSON.stringify(response.error)).toBe(true);
     const be = (response.meta as Record<string, unknown>)['_budgetEnforcement'] as Record<
       string,
       unknown
@@ -100,9 +183,9 @@ describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () =
     expect(be).toBeDefined();
     expect(be['budget']).toBe(50);
     expect(be['mode']).toBe('truncate');
-    // Either the payload was truncated, or the engine fell back to an error
-    // envelope (both are valid "did not silently pass through" outcomes).
-    expect(be['truncated'] === true || be['withinBudget'] === false).toBe(true);
+    expect(be['truncated']).toBe(true);
+    expect(be['withinBudget']).toBe(true);
+    expect(response.data).toMatchObject({ tasks: [], _truncatedFields: ['history'] });
   });
 
   it('error mode: an over-budget envelope becomes E_MVI_BUDGET_EXCEEDED', async () => {
@@ -122,7 +205,7 @@ describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () =
 
   it('zero regression: an under-budget envelope passes through unchanged', async () => {
     const response = await dispatchRaw('query', 'tasks', 'show', { taskId: 'T001' });
-    expect(response.success).toBe(true);
+    expect(response.success, JSON.stringify(response.error)).toBe(true);
     expect(response.data).toEqual({ id: 'T001', title: 'Test' });
     // tasks.show has no budget policy and no override, so no enforcement meta.
     const be = (response.meta as Record<string, unknown>)['_budgetEnforcement'];
@@ -135,7 +218,7 @@ describe('budget-enforcement chokepoint is LIVE in real dispatch (T11350)', () =
       _budgetMode: 'truncate',
       _projection: 'full',
     });
-    expect(response.success).toBe(true);
+    expect(response.success, JSON.stringify(response.error)).toBe(true);
     const be = (response.meta as Record<string, unknown>)['_budgetEnforcement'] as Record<
       string,
       unknown
