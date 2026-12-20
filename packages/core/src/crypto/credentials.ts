@@ -509,23 +509,6 @@ export interface GlobalKeyMaterial {
 }
 
 /**
- * Synchronous read-only {@link loadGlobalKeyMaterial}: never creates key
- * material. Returns `null` when `<cleoHome>/machine-key` or
- * `<cleoHome>/global-salt` is absent.
- *
- * @param cleoHome - CLEO home to read key material from; defaults to `getCleoHome()`.
- * @returns The home's key material, or `null` when either file is missing.
- * @throws {Error} When a key file exists with unsafe permissions or wrong length.
- * @task T15264
- */
-export function readGlobalKeyMaterialSync(cleoHome?: string): GlobalKeyMaterial | null {
-  const home = cleoHome ?? getCleoHome();
-  const machineKey = readOrCreateMachineKey(home, false);
-  const globalSalt = readGlobalSaltAt(home);
-  return machineKey === null || globalSalt === null ? null : { machineKey, globalSalt };
-}
-
-/**
  * Load the global KDF inputs of a CLEO home.
  *
  * With `create: false` nothing is ever written: a missing `machine-key` or
@@ -542,7 +525,11 @@ export async function loadGlobalKeyMaterial(
   options: CredentialKeyOptions & { readonly create: boolean },
 ): Promise<GlobalKeyMaterial | null> {
   const home = options.cleoHome ?? getCleoHome();
-  if (!options.create) return readGlobalKeyMaterialSync(home);
+  if (!options.create) {
+    const machineKey = readOrCreateMachineKey(home, false);
+    const globalSalt = readGlobalSaltAt(home);
+    return machineKey === null || globalSalt === null ? null : { machineKey, globalSalt };
+  }
   const machineKey = readOrCreateMachineKey(home, true);
   if (machineKey === null) throw new Error('machine key could not be created');
   return { machineKey, globalSalt: loadGlobalSaltAt(home) };

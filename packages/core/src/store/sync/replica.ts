@@ -41,7 +41,7 @@
  * @module store/sync/replica
  */
 
-import { randomBytes } from 'node:crypto';
+import { createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -54,12 +54,6 @@ import {
   resolveSyncReplicaRegistryPath,
 } from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
-import {
-  deriveGlobalKeyFromMaterial,
-  type GlobalKeyMaterial,
-  openWithGlobalKey,
-  readGlobalKeyMaterialSync,
-} from '../../crypto/credentials.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
 import { healClock, loadClock, storeClock, withImmediateTransaction } from './clock-store.js';
@@ -465,11 +459,47 @@ function linkedDevicesForReplica(
   return out;
 }
 
+function readSecretKeyFile(filePath: string): Buffer | null {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size !== 32) return null;
+    if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) return null;
+    const bytes = readFileSync(filePath);
+    return bytes.length === 32 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function readHomeHmacKey(realHome: string): Buffer | null {
+  const machineKey = readSecretKeyFile(join(realHome, 'machine-key'));
+  const globalSalt = readSecretKeyFile(join(realHome, 'global-salt'));
+  return machineKey && globalSalt ? Buffer.concat([machineKey, globalSalt]) : null;
+}
+
+function openSealedLeaf(ciphertext: string, key: Buffer, associatedData: string): boolean {
+  const packed = Buffer.from(ciphertext, 'base64');
+  // Global ciphertext framing (crypto/credentials.ts): version(1)=0x01 || iv(12) || ct || tag(16).
+  if (packed.length < 29 || packed[0] !== 0x01) return false;
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, packed.subarray(1, 13), {
+      authTagLength: 16,
+    });
+    decipher.setAAD(Buffer.from(associatedData, 'utf8'));
+    decipher.setAuthTag(packed.subarray(packed.length - 16));
+    decipher.update(packed.subarray(13, packed.length - 16));
+    decipher.final();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function entryOpensWithMaterial(
   origin: string,
   userId: string,
   entry: Record<string, unknown>,
-  material: GlobalKeyMaterial,
+  hmacKey: Buffer,
 ): boolean {
   const leaves: Array<[string, string]> = [];
   const add = (val: unknown, fieldPath: string): void => {
@@ -496,11 +526,10 @@ function entryOpensWithMaterial(
     }
   }
   if (leaves.length === 0) return false;
-  const key = deriveGlobalKeyFromMaterial(
-    material,
-    `nexus-device:${JSON.stringify([origin, userId])}`,
-  );
-  return leaves.every(([cipher, fieldPath]) => openWithGlobalKey(cipher, key, fieldPath) !== null);
+  const key = createHmac('sha256', hmacKey)
+    .update(`nexus-device:${JSON.stringify([origin, userId])}`)
+    .digest();
+  return leaves.every(([cipher, fieldPath]) => openSealedLeaf(cipher, key, fieldPath));
 }
 
 function homeOwnsNexusDevice(
@@ -510,16 +539,15 @@ function homeOwnsNexusDevice(
   const devicePath = join(realHome, 'nexus-device.json');
   if (storeOutsideTestIsolation(devicePath)) return false;
   let parsed: unknown;
-  let material: GlobalKeyMaterial | null;
   try {
     if (!lstatSync(devicePath).isFile()) return false;
     parsed = JSON.parse(readFileSync(devicePath, 'utf8'));
-    material = readGlobalKeyMaterialSync(realHome);
   } catch {
     return false;
   }
+  const hmacKey = readHomeHmacKey(realHome);
   if (
-    material === null ||
+    hmacKey === null ||
     !isPlainRecord(parsed) ||
     parsed.version !== 1 ||
     !isPlainRecord(parsed.devices)
@@ -533,7 +561,7 @@ function homeOwnsNexusDevice(
       if (
         isPlainRecord(entry) &&
         entry.deviceId === nexusDeviceId &&
-        entryOpensWithMaterial(origin, userId, entry, material)
+        entryOpensWithMaterial(origin, userId, entry, hmacKey)
       ) {
         return true;
       }
