@@ -840,23 +840,45 @@ export function acquireMergeSweepLock(
   );
 }
 
+// A boot UUID cannot change within this process. Avoid a sysctl on every
+// retry while a verdict waits for a sweep.
+let cachedSweepPidScope: string | undefined;
+
 /**
- * A PID only identifies a local process. On Linux, distinguish shared store
- * mounts across boots and PID namespaces even if the hostname is identical.
- * Missing namespace evidence disables early recovery.
+ * A hostname alone does not identify a machine. Require the kernel's boot
+ * UUID and, on Linux, its PID namespace before probing a shared store's PID.
+ * Unavailable or unrecognized identities retain the usual heartbeat grace.
  */
 function sweepPidScope(): string | null {
+  if (cachedSweepPidScope) return cachedSweepPidScope;
   try {
     const host = hostname();
     if (!host) return null;
+    let boot: string;
     const scope = [process.platform, host];
     if (process.platform === 'linux') {
-      const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
       const namespace = readlinkSync('/proc/self/ns/pid');
-      if (!boot || !/^pid:\[\d+\]$/.test(namespace)) return null;
+      if (!/^pid:\[\d+\]$/.test(namespace)) return null;
       scope.push(boot, namespace);
+    } else if (process.platform === 'darwin') {
+      boot = execFileSync(
+        '/usr/sbin/sysctl',
+        ['-n', 'kern.bootsessionuuid'],
+        boundedExecOptions({
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+          maxBuffer: 1024,
+        }),
+      ).trim();
+      scope.push(boot);
+    } else {
+      return null;
     }
-    return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(boot)) return null;
+    cachedSweepPidScope = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+    return cachedSweepPidScope;
   } catch {
     return null;
   }
