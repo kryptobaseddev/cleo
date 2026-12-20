@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'vitest';
+import { compareScenarios, percentile, summarize } from '../bench/agentmbx-transport.mjs';
+
+describe('AgentMBX baseline statistics', () => {
+  it('interpolates percentiles without reordering the recorded samples', () => {
+    expect(percentile([10, 20], 0.5)).toBe(15);
+    expect(summarize([30, 10, 20])).toMatchObject({
+      count: 3,
+      p50Ms: 20,
+      p95Ms: 29,
+      p99Ms: 29.8,
+      meanMs: 20,
+      messagesPerSecond: 50,
+      samplesMs: [30, 10, 20],
+    });
+  });
+
+  it('refuses empty, negative, and non-finite samples', () => {
+    expect(() => summarize([])).toThrow('at least one');
+    expect(() => summarize([-1])).toThrow('non-negative');
+    expect(() => summarize([Number.POSITIVE_INFINITY])).toThrow('non-negative finite');
+  });
+});
+
+const report = (p95 = 100) => ({
+  schema: 'cleo.agentmbx-baseline/v1',
+  valid: true,
+  configuration: { runs: 2, payloadBytes: 1024, backlog: 1000, history: 10000 },
+  environment: {
+    node: 'v24',
+    platform: 'test',
+    arch: 'test',
+    cpu: 'fixture',
+    totalMemoryBytes: 100,
+  },
+  scenarios: {
+    direct: { latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 } },
+  },
+});
+
+describe('AgentMBX baseline comparison', () => {
+  it('reports p95 and p50 changes for an identical workload', () => {
+    const candidate = report(1);
+    candidate.scenarios.direct.latency.p50Ms = 0.25;
+    expect(compareScenarios(report(100), candidate)).toEqual({
+      direct: {
+        baselineP95Ms: 100,
+        candidateP95Ms: 1,
+        p95Speedup: 100,
+        baselineP50Ms: 50,
+        candidateP50Ms: 0.25,
+      },
+    });
+  });
+
+  it('refuses invalid, missing, zero-latency, or different-workload comparisons', () => {
+    expect(() => compareScenarios({ ...report(), valid: false }, report())).toThrow('both reports');
+    expect(() => compareScenarios(report(), { ...report(), scenarios: {} })).toThrow('missing');
+    expect(() => compareScenarios(report(), report(0))).toThrow('non-positive');
+    const different = report();
+    different.configuration.runs = 3;
+    expect(() => compareScenarios(report(), different)).toThrow('workloads differ');
+    const otherHardware = report();
+    otherHardware.environment.cpu = 'other';
+    expect(() => compareScenarios(report(), otherHardware)).toThrow('hardware/runtime differ');
+  });
+});
