@@ -1583,8 +1583,8 @@ async function readResumeBoardSnapshot(
     return { byTask, warnings: mbxWarnings };
   })();
 
-  const [inventory, queueRead, jobPreview, continuity, commits, decisions, mbx] =
-    await Promise.all([
+  const [inventory, queueRead, jobPreview, continuity, commits, decisions, mbx] = await Promise.all(
+    [
       inventoryRead,
       queuePending,
       backgroundJobsRead,
@@ -1592,7 +1592,8 @@ async function readResumeBoardSnapshot(
       commitsRead,
       decisionsRead,
       mbxRead,
-    ]);
+    ],
+  );
   for (const warning of mbx.warnings) warnings.push(warning);
   const mergeQueue = queueRead.queue;
   const git =
