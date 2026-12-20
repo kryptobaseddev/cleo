@@ -60,6 +60,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
+import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -120,9 +121,7 @@ export interface ResumeBoardOptions {
   /** Probes and clock for the reconcile (tests). */
   reconcileOptions?: OrphanProbeOptions;
   /** Replaces the GitHub merge-queue read (tests); may carry PR bodies by number (T14997). */
-  readMergeQueue?: (
-    projectRoot: string,
-  ) => Promise<ResumeMergeQueue | { queue: ResumeMergeQueue; bodies: Map<number, string> }>;
+  readMergeQueue?: (projectRoot: string) => Promise<ResumeMergeQueue | QueueSnapshot>;
   /** Read AgentMBX threads for task intent (default true; T14997). */
   mbx?: boolean;
   /** Replaces the AgentMBX search (tests; T14997). */
@@ -781,8 +780,22 @@ export async function readMergeQueue(
   return (await readMergeQueueWithBodies(projectRoot, options)).queue;
 }
 
+interface CachedPrs {
+  open: TrainPr[];
+  queue?: ResumeMergeQueue;
+}
+
+interface QueueSnapshot {
+  /** Read review, CI and migration detail only for a page which can display it. */
+  finish?: (needed: boolean) => Promise<ResumeMergeQueue>;
+  queue: ResumeMergeQueue;
+  bodies: Map<number, string>;
+}
+
 /** Options for {@link readMergeQueue}. */
 interface MergeQueueReadOptions {
+  /** Keep PR intent even if the subsequent review or CI reads time out. */
+  onListed?: (snapshot: QueueSnapshot) => Promise<boolean>;
   /** Replaces the `gh` reads of each PR's migrations (tests, T14998). */
   migrationSource?: (cwd: string) => Promise<MigrationSource>;
 }
@@ -791,45 +804,95 @@ interface MergeQueueReadOptions {
 async function readMergeQueueWithBodies(
   projectRoot: string,
   options: MergeQueueReadOptions = {},
-): Promise<{ queue: ResumeMergeQueue; bodies: Map<number, string> }> {
+): Promise<QueueSnapshot> {
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
-  const sources = new Map<
-    number,
-    Pick<ResumeMergeQueue['prs'][number], 'tasks' | 'closes' | 'headRef'>
-  >();
-  const bodies = new Map<number, string>();
+  const { resumeSourceCache } = await import('./resume-intent.js');
+  const env = process.env;
+  const cache =
+    options.onListed &&
+    resumeSourceCache(projectRoot, 'prs', [
+      process.cwd(), // CWD-OK: GitHub resolves the repository from the invoking worktree.
+      env.CLEO_EVIDENCE_GIT_ROOT,
+      env.GH_HOST,
+      env.GH_REPO,
+      env.GH_CONFIG_DIR,
+      env.GH_TOKEN,
+      env.GITHUB_TOKEN,
+      env.GH_ENTERPRISE_TOKEN,
+      env.GITHUB_ENTERPRISE_TOKEN,
+    ]);
+  const cached = await cache?.read((data): CachedPrs | undefined => {
+    const entry: CachedPrs = JSON.parse(data);
+    return Array.isArray(entry.open) &&
+      entry.open.every(
+        (pr) =>
+          typeof pr?.body === 'string' &&
+          typeof pr.number === 'number' &&
+          typeof pr.headSha === 'string' &&
+          Array.isArray(pr.labels),
+      )
+      ? entry
+      : undefined;
+  });
+  let open: TrainPr[];
+  try {
+    open = cached?.open ?? (await deps.github.openPrs());
+  } catch (error) {
+    return {
+      queue: {
+        available: false,
+        reason: (error instanceof Error ? error.message : String(error)).slice(0, 240),
+        prs: [],
+      },
+      bodies: new Map(),
+    };
+  }
+  if (!cached) await cache?.write(JSON.stringify({ open }));
+  const bodies = new Map(open.map((pr) => [pr.number, pr.body]));
+  const listed = open
+    .sort((a, b) => a.number - b.number)
+    .map((pr) => {
+      const { directives } = parseMergeDirectives(pr.body);
+      return {
+        number: pr.number,
+        headSha: pr.headSha,
+        ...(pr.headRef ? { headRef: pr.headRef } : {}),
+        tasks: directives.map((d) => d.taskId),
+        closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
+        review: null,
+        action: 'retry',
+        reason: 'merge checks unavailable',
+      };
+    });
+  const partial = { queue: { available: false, prs: listed }, bodies };
+  if (
+    cached?.queue?.available &&
+    Array.isArray(cached.queue.prs) &&
+    cached.queue.prs.every((p) => Array.isArray(p.tasks) && bodies.has(p.number))
+  )
+    return { queue: cached.queue, bodies };
+  if (options.onListed && !(await options.onListed(partial))) return partial;
+  let branch: Promise<string> | undefined;
   const github = {
     ...deps.github,
-    async openPrs() {
-      const prs = await deps.github.openPrs();
-      for (const pr of prs) {
-        bodies.set(pr.number, pr.body);
-        const { directives } = parseMergeDirectives(pr.body);
-        sources.set(pr.number, {
-          ...(pr.headRef ? { headRef: pr.headRef } : {}),
-          tasks: directives.map((d) => d.taskId),
-          closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
-        });
-      }
-      return prs;
-    },
+    defaultBranch: () => (branch ??= deps.github.defaultBranch()),
+    openPrs: async () => open,
   };
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
     return {
-      queue: { available: false, reason: result.skippedReason ?? result.stopped, prs: [] },
+      queue: { ...partial.queue, reason: result.skippedReason ?? result.stopped },
       bodies,
     };
-  const prs = result.decisions.map((decision) => ({
-    number: decision.prNumber,
-    headSha: decision.headSha,
-    review: decision.review ?? null,
-    action: decision.action,
-    reason: decision.reason,
-    ...(sources.get(decision.prNumber) ?? { tasks: [] }),
-  }));
+  const decisions = new Map(result.decisions.map((d) => [d.prNumber, d]));
+  const prs = listed.map((pr) => {
+    const decision = decisions.get(pr.number);
+    return decision
+      ? { ...pr, review: decision.review ?? null, action: decision.action, reason: decision.reason }
+      : pr;
+  });
   // T14998: the migrations each PR adds, read from its diff, for the derived merge order.
   const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
   let migrations: PrMigrationReadout = {
@@ -842,7 +905,7 @@ async function readMergeQueueWithBodies(
   try {
     migrations = await readPrMigrations(
       prs,
-      await deps.github.defaultBranch(),
+      await github.defaultBranch(),
       await (options.migrationSource ?? ghMigrationSource)(projectRoot),
     );
   } catch (error) {
@@ -865,7 +928,111 @@ async function readMergeQueueWithBodies(
     ...(migrations.tips.length > 0 ? { migrationTips: migrations.tips } : {}),
     ...(migrationsUnread ? { migrationsUnread } : {}),
   };
+  if (
+    !queue.migrationsUnread &&
+    !queue.prs.some((pr) => pr.action === 'retry' || pr.migrationsUnread)
+  )
+    await cache?.write(JSON.stringify({ open, queue }));
   return { queue, bodies };
+}
+
+// Review and closure checks can themselves run synchronous git and gh. Keep the
+// read-only train in its own process group, including those nested calls.
+if (import.meta.main && process.send && process.argv[2]) {
+  const send = process.send.bind(process);
+  readMergeQueueWithBodies(process.argv[2], {
+    onListed: (listed) =>
+      new Promise((resolve) => {
+        // Bound the wait even if the board fails after the list arrives.
+        const timer = setTimeout(() => process.exit(1), 15_000);
+        process.once('message', (needed) => {
+          clearTimeout(timer);
+          resolve(needed === true);
+        });
+        process.once('disconnect', () => process.exit(1));
+        send({ listed });
+      }),
+  }).then(
+    (snapshot) => send({ snapshot }, () => process.exit(0)),
+    (error) =>
+      send({ error: error instanceof Error ? error.message : String(error) }, () =>
+        process.exit(1),
+      ),
+  );
+}
+
+interface QueueMessage {
+  listed?: QueueSnapshot;
+  snapshot?: QueueSnapshot;
+  error?: string;
+}
+
+async function readQueueSource(
+  root: string,
+  reader: ResumeBoardOptions['readMergeQueue'],
+): Promise<QueueSnapshot> {
+  const { withDeadline, DEADLINE_EXCEEDED, killTree } = await import('../git/bounded-git.js');
+  if (reader) {
+    const result = await withDeadline(reader(root), Date.now() + 2000);
+    if (result === DEADLINE_EXCEEDED) {
+      // @sync-invariant none:local-only optional source expired
+      throw new Error('GitHub deadline exceeded');
+    }
+    return 'queue' in result ? result : { queue: result, bodies: new Map() };
+  }
+  const { fork } = await import('node:child_process');
+  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
+  const child = fork(new URL(import.meta.url), [root], {
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    serialization: 'advanced',
+    env: { ...process.env, CLEO_GH_TIMEOUT_MS: String(Math.min(2000, ghQueryTimeoutMs())) },
+  });
+  const next = async (timeout: number) => {
+    const pending = new Promise<QueueMessage>((resolve, reject) => {
+      child.once('message', resolve);
+      child.once('error', reject);
+      child.once('exit', () => reject(new Error('GitHub reader stopped')));
+    });
+    const result = await withDeadline(pending, Date.now() + timeout);
+    if (result === DEADLINE_EXCEEDED) {
+      killTree(child, false);
+      // @sync-invariant none:local-only optional source expired
+      throw new Error('GitHub deadline exceeded');
+    }
+    if (result.error) {
+      // @sync-invariant none:local-only optional source failed
+      throw new Error(result.error);
+    }
+    return result;
+  };
+  const { listed, snapshot } = await next(3000);
+  if (snapshot) return snapshot;
+  if (!listed) {
+    // @sync-invariant none:local-only no readable snapshot
+    throw new Error('Missing GitHub PR list');
+  }
+  // If a store read fails, this idle reader must not hold the CLI open.
+  child.unref();
+  child.channel?.unref();
+  return {
+    ...listed,
+    async finish(needed) {
+      if (!needed) {
+        if (child.connected) child.disconnect();
+        return listed.queue;
+      }
+      if (!child.connected) {
+        // @sync-invariant none:local-only the listing survives an interrupted review
+        throw new Error('GitHub reader stopped');
+      }
+      child.ref();
+      child.channel?.ref();
+      const response = next(15_000);
+      child.send(true);
+      return (await response).snapshot?.queue ?? listed.queue;
+    },
+  };
 }
 
 /** Non-terminal background jobs no live executor holds. */
@@ -990,10 +1157,40 @@ export async function computeResumeBoard(
 }
 
 /** Read one consistent board and retain the task keys needed to resize its page. */
-async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoardOptions) {
+async function readResumeBoardSnapshot(
+  projectRoot: string,
+  options: ResumeBoardOptions,
+  budget?: number,
+) {
   const warnings: string[] = [];
   const accessor = await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
+  const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
+  if (
+    options.gitCursor &&
+    (!/^(?:0.+|1refs\/(?:heads|remotes)\/.+)$/s.test(gitAfter) ||
+      Buffer.from(gitAfter).toString('base64url') !== options.gitCursor)
+  ) {
+    // @sync-invariant none:input-shape invalid Git page cursors never mutate the store
+    throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
+  }
+  const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
+  const queuePending =
+    options.prs !== false
+      ? guarded<QueueSnapshot>(
+          warnings,
+          'merge queue',
+          () => readQueueSource(projectRoot, options.readMergeQueue),
+          {
+            queue: { available: false, reason: 'GitHub could not be read', prs: [] },
+            bodies: new Map(),
+          },
+        )
+      : Promise.resolve<QueueSnapshot>({
+          queue: { available: false, reason: 'not read (--no-prs)', prs: [] },
+          bodies: new Map(),
+        });
   // T14996: close orphans and settle dangling claims first, so the board reads the result.
   const recovery = options.reconcile
     ? await guarded<ResumeRecovery | undefined>(
@@ -1007,17 +1204,6 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
       )
     : undefined;
   const now = claimClockNow();
-  const after = options.cursor ? decodeCursor(options.cursor) : undefined;
-  const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
-  if (
-    options.gitCursor &&
-    (!/^(?:0.+|1refs\/(?:heads|remotes)\/.+)$/s.test(gitAfter) ||
-      Buffer.from(gitAfter).toString('base64url') !== options.gitCursor)
-  ) {
-    // @sync-invariant none:input-shape invalid Git page cursors never mutate the store
-    throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
-  }
-  const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
   const summary = await summarize(projectRoot, db, now);
   const page = readPage(db, now, {
     ...(options.state ? { state: options.state } : {}),
@@ -1027,50 +1213,38 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
   });
   const ids = page.rows.map((row) => row.id);
 
-  const owner = await guarded<ResumeOwnerItem[]>(
+  const { readResumeGit, readResumeCheckouts, attachResumePrs, unassessedResumeGit } = await import(
+    './resume-git.js'
+  );
+  const { buildIntent, readHeadCommit, readMbxIntents, readTaskDecisions, waitOf, MBX_TASKS_MAX } =
+    await import('./resume-intent.js');
+  const { runWithConcurrency } = await import('../lib/concurrency.js');
+  const checkouts = readResumeCheckouts(projectRoot);
+  const inventoryRead = guarded(
     warnings,
-    'owner questions',
-    async () => {
-      const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
-      return listOpenOwnerQuestions(projectRoot);
-    },
-    [],
+    'worktrees',
+    () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter, checkouts),
+    null,
   );
-  const decisionOf = new Map(
-    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
-  );
-  const { readResumeGit, attachResumePrs, unassessedResumeGit } = await import('./resume-git.js');
-  const [inventory, queueRead, backgroundJobs, continuity, linked] = await Promise.all([
-    guarded(
-      warnings,
-      'worktrees',
-      () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter),
-      null,
-    ),
-    options.prs !== false
-      ? guarded<{ queue: ResumeMergeQueue; bodies: Map<number, string> }>(
+  const hasWork = (row: PageRow) =>
+    (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
+  const readMailbox = (inFlight: string[]) =>
+    options.mbx === false
+      ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
+      : guarded(
           warnings,
-          'merge queue',
-          async () => {
-            if (!options.readMergeQueue) return readMergeQueueWithBodies(projectRoot);
-            const read = await options.readMergeQueue(projectRoot);
-            return 'queue' in read ? read : { queue: read, bodies: new Map<number, string>() };
-          },
-          {
-            queue: { available: false, reason: 'GitHub could not be read', prs: [] },
-            bodies: new Map(),
-          },
-        )
-      : Promise.resolve({
-          queue: {
-            available: false,
-            reason: 'not read (--no-prs)',
-            prs: [],
-          } satisfies ResumeMergeQueue,
-          bodies: new Map<number, string>(),
-        }),
-    guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
-    guarded(warnings, 'sessions', () => readContinuity(accessor), []),
+          'mbx threads',
+          () => readMbxIntents(inFlight, options.readMbxIntent, projectRoot),
+          { byTask: new Map<string, ResumeIntentEntry>(), warning: null },
+        );
+  // Only a ready/proposed row can need the checkout list to qualify for search.
+  const first = page.rows.slice(0, MBX_TASKS_MAX);
+  const earlyMailbox = first.every(hasWork) ? readMailbox(ids) : undefined;
+  const [branches, linked] = await Promise.all([
+    checkouts.then(
+      ({ byTask }) => byTask,
+      () => new Map<string, ResumeBranch>(),
+    ),
     // T14922: each page task's linked PRs (head, CI, verdicts with stale flags).
     guarded<LinkedPr[]>(
       warnings,
@@ -1083,23 +1257,45 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
       [],
     ),
   ]);
-  const mergeQueue = queueRead.queue;
-  const git =
-    inventory?.git ??
-    unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
-  const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
-  attachResumePrs(git, mergeQueue);
-  // T14998: the merge order, derived from the PRs' migrations and their tasks' depends edges.
-  const { deriveMergeOrder } = await import('./resume-merge-order.js');
-  const queue: ResumeMergeQueue = mergeQueue.available
-    ? {
-        ...mergeQueue,
-        order: deriveMergeOrder(
-          mergeQueue,
-          pageBlockers(db, [...new Set(mergeQueue.prs.flatMap((pr) => pr.tasks))]),
-        ),
-      }
-    : mergeQueue;
+  const inFlight = page.rows
+    .filter(
+      (row) => hasWork(row) || branches.has(row.id) || linked.some((pr) => pr.taskId === row.id),
+    )
+    .map((row) => row.id);
+  const intentReads = Promise.all([
+    guarded(
+      warnings,
+      'branch commits',
+      async () => {
+        const out = new Map<string, HeadCommit>();
+        const deadline = Date.now() + 2000;
+        await runWithConcurrency(inFlight, 6, async (id) => {
+          const branch = branches.get(id);
+          if (!branch) return;
+          const commit = await readHeadCommit(branch, deadline);
+          if (commit) out.set(id, commit);
+          else if (!warnings.includes('git log unavailable for some task branches'))
+            warnings.push('git log unavailable for some task branches');
+        });
+        return out;
+      },
+      new Map<string, HeadCommit>(),
+    ),
+    guarded(warnings, 'decisions', () => readTaskDecisions(projectRoot, ids), new Map()),
+    earlyMailbox ?? readMailbox(inFlight),
+  ]);
+  const owner = await guarded<ResumeOwnerItem[]>(
+    warnings,
+    'owner questions',
+    async () => {
+      const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
+      return listOpenOwnerQuestions(projectRoot);
+    },
+    [],
+  );
+  const decisionOf = new Map(
+    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
+  );
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
@@ -1131,41 +1327,19 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     },
     [],
   );
-  // T14997: intent from normal work for every in-flight task on the page (loaded
-  // here, not at module load, so briefing's startup graph stays in budget: gate 39).
-  const { buildIntent, readHeadCommit, readMbxIntents, readTaskDecisions, waitOf } = await import(
-    './resume-intent.js'
-  );
-  const inFlight = page.rows
-    .filter(
-      (row) =>
-        (row.state !== 'ready' && row.state !== 'proposed') ||
-        row.waiting_on !== null ||
-        branches.has(row.id) ||
-        linked.some((pr) => pr.taskId === row.id),
-    )
-    .map((row) => row.id);
-  const [commits, decisions, mbx] = await Promise.all([
-    guarded(
-      warnings,
-      'branch commits',
-      async () => {
-        const out = new Map<string, HeadCommit>();
-        for (const id of inFlight) {
-          const branch = branches.get(id);
-          const commit = branch ? await readHeadCommit(branch) : null;
-          if (commit) out.set(id, commit);
-        }
-        return out;
-      },
-      new Map<string, HeadCommit>(),
-    ),
-    guarded(warnings, 'decisions', () => readTaskDecisions(projectRoot, ids), new Map()),
-    options.mbx === false
-      ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
-      : readMbxIntents(inFlight, options.readMbxIntent),
-  ]);
+  const [inventory, queueRead, backgroundJobs, continuity, [commits, decisions, mbx]] =
+    await Promise.all([
+      inventoryRead,
+      queuePending,
+      guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
+      guarded(warnings, 'sessions', () => readContinuity(accessor), []),
+      intentReads,
+    ]);
   if (mbx.warning) warnings.push(mbx.warning);
+  const mergeQueue = queueRead.queue;
+  const git =
+    inventory?.git ??
+    unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
   const prBodiesOf = (taskId: string): Array<{ number: number; body: string; at: string | null }> =>
     mergeQueue.prs
       .filter(
@@ -1277,7 +1451,7 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
     epics: epicRollups,
     git,
-    mergeQueue: queue,
+    mergeQueue,
     ownerInput: owner,
     backgroundJobs,
     stoppedJobs,
@@ -1296,6 +1470,36 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     },
     warnings,
   };
+  if (queueRead.finish) {
+    // Only the open PR list contributes to task intent. If even the unjoined Git
+    // page and queue are withheld, detailed review, CI and migration reads cannot appear.
+    const preview = budget === undefined ? undefined : await fitResumeBoard(board, budget);
+    const needed = !preview?.withinBudget || !!preview.board.git || !!preview.board.mergeQueue;
+    const finish = queueRead.finish;
+    board.mergeQueue = await guarded(warnings, 'merge queue', () => finish(needed), mergeQueue);
+    if (!needed) return { board, rows: page.rows, more: page.more };
+  }
+  if (
+    options.prs !== false &&
+    !board.mergeQueue.available &&
+    !warnings.some((w) => w.startsWith('merge queue:'))
+  )
+    warnings.push(`merge queue: ${board.mergeQueue.reason ?? 'GitHub unavailable'}`);
+  if (board.mergeQueue.available && board.mergeQueue.prs.some((pr) => pr.action === 'retry'))
+    warnings.push('merge queue: some PR checks unavailable');
+  if (board.mergeQueue.migrationsUnread || board.mergeQueue.prs.some((pr) => pr.migrationsUnread))
+    warnings.push('merge queue: GitHub migration data unavailable');
+  attachResumePrs(git, board.mergeQueue);
+  if (board.mergeQueue.available) {
+    const { deriveMergeOrder } = await import('./resume-merge-order.js');
+    board.mergeQueue = {
+      ...board.mergeQueue,
+      order: deriveMergeOrder(
+        board.mergeQueue,
+        pageBlockers(db, [...new Set(board.mergeQueue.prs.flatMap((pr) => pr.tasks))]),
+      ),
+    };
+  }
   return { board, rows: page.rows, more: page.more };
 }
 
@@ -1314,7 +1518,7 @@ export async function computeFittedResumeBoard(
   options: ResumeBoardOptions = {},
   budget: number = RESUME_TOKEN_CEILING,
 ): Promise<ResumeBudgetFit> {
-  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options);
+  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options, budget);
   const { resizeResumeGitPage } = await import('./resume-git.js');
   let limit = board.tasks.coverage.limit;
   let result = await fitResumeBoard(board, budget);

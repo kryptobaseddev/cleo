@@ -860,6 +860,36 @@ it('fits a default board on a store as large as cleocode, capping sections with 
   expect(board.respawn).toHaveLength(RESUME_SECTION_LIMIT);
   expect(board.unowned.items).toHaveLength(RESUME_SECTION_LIMIT);
   expect(board.projectHandoff.workstreams).toHaveLength(RESUME_SECTION_LIMIT);
+
+  // The PR summary still belongs on the task when there is no room for the queue.
+  const listed = { available: false, prs: [{ ...queue.prs[0]!, tasks: ['T41000'] }] };
+  const finish = vi.fn(async (needed: boolean) =>
+    needed ? { ...listed, available: true } : listed,
+  );
+  const options = {
+    mbx: false,
+    readMergeQueue: async () => ({
+      queue: listed,
+      bodies: new Map([[42, 'Keep the fix.']]),
+      finish,
+    }),
+  };
+  const { sections, summary, tasks } = board;
+  const small = await computeFittedResumeBoard(
+    root,
+    options,
+    estimateTokens({ sections, summary, tasks }) + 1000,
+  );
+  expect(finish).toHaveBeenCalledWith(false);
+  expect(small.board.mergeQueue).toBeUndefined();
+  expect(small.board.git).toBeUndefined();
+  expect(small.board.tasks?.items.find((row) => row.id === 'T41000')?.intent?.latest?.text).toBe(
+    'Keep the fix.',
+  );
+  const full = await computeFittedResumeBoard(root, options);
+  expect(finish).toHaveBeenLastCalledWith(true);
+  expect(full.board.mergeQueue?.available).toBe(true);
+  expect(full.board.tasks).toEqual(small.board.tasks);
 });
 
 it('fits one snapshot without repeating MBX, Git, PR or decision reads (T15001)', async () => {
@@ -962,6 +992,55 @@ it('fits one snapshot without repeating MBX, Git, PR or decision reads (T15001)'
   expect(new Set(traversed).size).toBe(page.coverage.total);
 });
 
+it('starts the mailbox before Git refs and GitHub settle and preserves the page on a source outage', async () => {
+  execFileSync('git', ['init', '-b', 'main'], { cwd: root });
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  const bounded = await import('../../git/bounded-git.js');
+  const run = bounded.runBoundedGit;
+  const refs = Promise.withResolvers<void>();
+  const queueRead = Promise.withResolvers<ResumeMergeQueue>();
+  const mailbox = Promise.withResolvers<void>();
+  const started = new Set<string>();
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args, options) => {
+    if (args[0] === 'for-each-ref') {
+      started.add('git');
+      await refs.promise;
+    }
+    return run(args, options);
+  });
+  const pending = computeFittedResumeBoard(root, {
+    readMergeQueue: async () => {
+      started.add('gh');
+      return queueRead.promise;
+    },
+    readMbxIntent: async () => {
+      started.add('mbx');
+      mailbox.resolve();
+      throw new Error('no lease');
+    },
+  });
+  await mailbox.promise;
+  expect([...started].sort()).toEqual(['gh', 'git', 'mbx']);
+  refs.resolve();
+  queueRead.resolve({ available: false, reason: 'gh missing', prs: [] });
+  const { board } = await pending;
+  expect(board.tasks).toEqual(baseline.tasks);
+  expect(board.warnings).toContain('merge queue: gh missing');
+  expect(board.warnings).toContain('mbx threads: not read (no lease)');
+});
+
+it('bounds a stalled queue without suppressing the other intent sources', async () => {
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  const board = await computeResumeBoard(root, {
+    readMergeQueue: async () => new Promise<never>(() => {}),
+    readMbxIntent: async (id) => ({ source: 'mbx', text: id, ref: null, at: AT }),
+  });
+  expect(board.tasks.coverage).toEqual(baseline.tasks.coverage);
+  expect(board.tasks.items.map((t) => t.id)).toEqual(baseline.tasks.items.map((t) => t.id));
+  expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
+  expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
+});
+
 it('reports a Git read that failed completely as unassessed (T14994)', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const spy = vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
@@ -1023,7 +1102,18 @@ printf '%s' '${json}'
       };
     });
   try {
-    const result = await readMergeQueue(root);
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const listed = await readMergeQueue(root, { onListed: async () => false });
+    expect(listed.prs).toHaveLength(2);
+    expect(spy).not.toHaveBeenCalled();
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexit 1\n');
+    const result = await readMergeQueue(root, { onListed: async () => true });
+    expect(spy).toHaveBeenCalledTimes(1);
+    const at = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(at + 30_001);
+    expect((await readMergeQueue(root, { onListed: async () => false })).prs).toHaveLength(0);
     expect(result.prs[0]).toMatchObject({
       headRef: 'task/T9002',
       tasks: ['T9001', 'T9002'],

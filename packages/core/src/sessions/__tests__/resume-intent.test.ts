@@ -118,7 +118,7 @@ describe('intent sources (T14997)', () => {
     expect(waitOf('pr', null, AT, PAST)?.due).toBe(true);
   });
 
-  it('reads the newest mbx message and stops at the first failure', async () => {
+  it('keeps successful mailbox reads on either side of a failed search', async () => {
     expect(
       mbxIntentFromSearch(
         JSON.stringify([
@@ -133,10 +133,29 @@ describe('intent sources (T14997)', () => {
       if (id === 'T2') throw new Error('no current identity lease');
       return { source: 'mbx', at: AT, text: id, ref: null };
     });
-    expect(calls).toEqual(['T1', 'T2']);
-    expect([...read.byTask.keys()]).toEqual(['T1']);
+    expect(calls).toEqual(['T1', 'T2', 'T3']);
+    expect([...read.byTask.keys()]).toEqual(['T1', 'T3']);
     expect(read.warning).toBe('mbx threads: not read (no current identity lease)');
   });
+});
+
+it('starts ten searches together and stops waiting for only the stalled one', async () => {
+  vi.useFakeTimers();
+  try {
+    const ids = Array.from({ length: 11 }, (_, i) => `T${i}`);
+    const reader = vi.fn(async (id: string) => {
+      if (id === 'T1') return new Promise<never>(() => {});
+      return { source: 'mbx' as const, at: AT, text: id, ref: null };
+    });
+    const pending = readMbxIntents(ids, reader);
+    expect(reader.mock.calls.flat()).toEqual(ids.slice(0, 10));
+    await vi.advanceTimersByTimeAsync(2000);
+    const result = await pending;
+    expect(result.warning).toContain('deadline exceeded');
+    expect([...result.byTask.keys()]).toEqual(ids.slice(0, 10).filter((id) => id !== 'T1'));
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 let root: string;
@@ -180,6 +199,43 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+it('reuses mailbox intent only for the same bound identity, project and page', async () => {
+  const mbx = await import('../../orchestrate/agentmbx.js');
+  const paths = await import('@cleocode/paths');
+  const platform = paths.getCleoPlatformPaths();
+  const location = vi
+    .spyOn(paths, 'getCleoPlatformPaths')
+    .mockReturnValue({ ...platform, cache: root });
+  let name = 'alice';
+  const search = vi.fn();
+  const runner = vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args) => {
+    if (args[0] === 'search') search();
+    const stdout = JSON.stringify(
+      args[0] === 'status'
+        ? { identity: { name, state: name ? 'bound' : 'unbound' } }
+        : [{ subject: name }],
+    );
+    return { stdout, stderr: '', exitCode: 0, missing: false };
+  });
+  try {
+    const read = async (id = 'T1', project = root) =>
+      (await readMbxIntents([id], undefined, project)).byTask.get(id)?.text;
+    expect(await read()).toBe('alice');
+    expect(await read()).toBe('alice');
+    expect(search).toHaveBeenCalledTimes(1);
+    name = 'bob';
+    expect(await read()).toBe('bob');
+    await read('T2');
+    await read('T2', join(root, 'other'));
+    expect(search).toHaveBeenCalledTimes(4);
+    name = '';
+    expect(await read('T2')).toBeUndefined();
+  } finally {
+    runner.mockRestore();
+    location.mockRestore();
+  }
 });
 
 describe('a fresh session resumes an in-flight PR train with no handoff (T14997)', () => {

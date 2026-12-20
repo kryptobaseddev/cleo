@@ -13,8 +13,9 @@
  * @task T14997
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type {
   LinkedPr,
   ResumeBranch,
@@ -25,8 +26,48 @@ import type {
   ResumeWait,
   TaskWaitingOn,
 } from '@cleocode/contracts';
+import { getCleoPlatformPaths } from '@cleocode/paths';
+import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
+import { atomicWrite } from '../store/atomic.js';
 
-const execFileAsync = promisify(execFile);
+/** One short-lived, private snapshot per project and source. Never cache the task page. */
+export function resumeSourceCache(
+  projectRoot: string,
+  source: 'prs' | 'mbx',
+  scope: readonly (string | undefined)[],
+) {
+  const digest = (keys: readonly (string | undefined)[]) =>
+    createHash('sha256').update(JSON.stringify(keys)).digest('hex');
+  const file = join(
+    getCleoPlatformPaths().cache,
+    'resume',
+    digest([projectRoot, source]) + '.json',
+  );
+  const key = digest(scope);
+  let capturedAt: number | undefined;
+  return {
+    async read<T>(decode: (data: string) => T): Promise<T | undefined> {
+      try {
+        const { at, value, identity } = JSON.parse(await readFile(file, 'utf8'));
+        const age = Date.now() - at;
+        if (identity === key && age >= 0 && age < 30_000 && typeof value === 'string') {
+          const decoded = decode(value);
+          if (decoded !== undefined) capturedAt = at;
+          return decoded;
+        }
+      } catch {
+        // A missing or damaged cache is a live read.
+      }
+      return undefined;
+    },
+    async write(value: string) {
+      capturedAt ??= Date.now();
+      await atomicWrite(file, JSON.stringify({ at: capturedAt, identity: key, value }), {
+        mode: 0o600,
+      }).catch(() => undefined);
+    },
+  };
+}
 
 /** Longest intent line kept. */
 export const INTENT_TEXT_MAX = 240;
@@ -112,20 +153,23 @@ export interface HeadCommit {
  * Read the head commit of a task's worktree branch.
  *
  * @param branch - The task's worktree branch.
+ * @param deadline - Absolute deadline shared by the page's commit probes.
  * @returns The commit, or null when git cannot read it.
  */
-export async function readHeadCommit(branch: ResumeBranch): Promise<HeadCommit | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', branch.worktreePath, 'log', '-1', '--format=%h%x1f%cI%x1f%s', branch.head || 'HEAD'],
-      { timeout: 3_000 },
-    );
-    const [sha, at, subject] = stdout.trim().split('\x1f');
-    return sha && subject ? { sha, at: isoOf(at), subject } : null;
-  } catch {
-    return null;
-  }
+export async function readHeadCommit(
+  branch: ResumeBranch,
+  deadline = Date.now() + 2000,
+): Promise<HeadCommit | null> {
+  const result = await runBoundedGit(
+    ['log', '-1', '--format=%h%x1f%cI%x1f%s', branch.head || 'HEAD'],
+    {
+      cwd: branch.worktreePath,
+      deadline,
+    },
+  );
+  if (result.code !== 0 || result.overflowed || result.timedOut) return null;
+  const [sha, at, subject] = result.stdout.trim().split('\x1f');
+  return sha && subject ? { sha, at: isoOf(at), subject } : null;
 }
 
 /** Everything the intent of one task is built from. */
@@ -332,43 +376,84 @@ export function mbxIntentFromSearch(stdout: string): ResumeIntentEntry | null {
 export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | null>;
 
 /**
- * Read the newest AgentMBX message citing each task, through the caller's own
- * mailbox (`agentmbx search <id> --json`). Mailbox reads need the caller's
- * lease: the first failure stops the reads and is returned as a warning, so a
- * caller with no mailbox pays one call, not one per task.
- *
- * @param ids - In-flight task ids, at most {@link MBX_TASKS_MAX} are read.
- * @param reader - Replaces the agentmbx call (tests).
- * @returns The entries by task, and a warning when mbx could not be read.
+ * Read at most ten in-flight tasks concurrently. Verify the mailbox lease before
+ * serving a cached subject, even when the same terminal requests the same page.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
+  projectRoot?: string,
 ): Promise<{ byTask: Map<string, ResumeIntentEntry>; warning: string | null }> {
   const byTask = new Map<string, ResumeIntentEntry>();
-  const read: MbxIntentReader =
-    reader ??
-    (async (taskId) => {
-      const { runnerOf } = await import('../orchestrate/agentmbx.js');
-      const result = await runnerOf()(['search', taskId, '--json']);
-      if (result.missing) return null; // no agentmbx here: nothing to read
+  const tasks = ids.slice(0, MBX_TASKS_MAX);
+  if (tasks.length === 0) return { byTask, warning: null };
+  const deadline = Date.now() + 2000;
+  let cache: ReturnType<typeof resumeSourceCache> | undefined;
+  let read = reader;
+  if (!read) {
+    const { runnerOf, resolveAgentMbxBin, parseIdentity } = await import(
+      '../orchestrate/agentmbx.js'
+    );
+    const run = runnerOf();
+    const status = await withDeadline(
+      run(['status', '--json', '--schema', 'mbx.status/v1'], { timeoutMs: 750 }),
+      deadline,
+    );
+    if (status === DEADLINE_EXCEEDED)
+      return { byTask, warning: 'mbx threads: status deadline exceeded' };
+    if (status.missing) return { byTask, warning: 'mbx threads: agentmbx unavailable' };
+    // Older clients can search without a machine-readable status.
+    const identity = status.exitCode === 0 ? parseIdentity(status.stdout) : null;
+    if (identity?.state === 'unbound')
+      return { byTask, warning: 'mbx threads: no current identity lease' };
+    if (projectRoot && identity?.state === 'bound' && identity.name) {
+      cache = resumeSourceCache(projectRoot, 'mbx', [
+        resolveAgentMbxBin(),
+        process.env.MBX_HOME,
+        identity.name,
+        ...tasks,
+      ]);
+      const cached = await cache.read(
+        (data) => new Map<string, ResumeIntentEntry>(JSON.parse(data)),
+      );
+      if (
+        cached &&
+        [...cached].every(
+          ([id, entry]) =>
+            tasks.includes(id) &&
+            entry?.source === 'mbx' &&
+            typeof entry.text === 'string' &&
+            (entry.at === null || typeof entry.at === 'string'),
+        )
+      )
+        return { byTask: cached, warning: null };
+    }
+    read = async (taskId) => {
+      const result = await run(['search', taskId, '--json'], {
+        timeoutMs: Math.max(1, deadline - Date.now()),
+      });
       if (result.exitCode !== 0)
         // @sync-invariant none:local-only a failed read of the caller's mailbox writes nothing
         throw new Error(
-          (result.stderr || result.stdout).split('\n')[0]?.trim() || 'agentmbx search failed',
+          result.missing
+            ? 'agentmbx unavailable'
+            : (result.stderr || result.stdout).split('\n')[0]?.trim().slice(0, 240) ||
+                'agentmbx search failed',
         );
       return mbxIntentFromSearch(result.stdout);
-    });
-  for (const id of ids.slice(0, MBX_TASKS_MAX)) {
-    try {
-      const entry = await read(id);
-      if (entry) byTask.set(id, entry);
-    } catch (error) {
-      return {
-        byTask,
-        warning: `mbx threads: not read (${error instanceof Error ? error.message : String(error)})`,
-      };
-    }
+    };
   }
-  return { byTask, warning: null };
+  const search = read;
+  const results = await Promise.allSettled(
+    tasks.map(async (id) => withDeadline(search(id), deadline)),
+  );
+  let warning: string | null = null;
+  for (const [i, result] of results.entries()) {
+    if (result.status === 'rejected' || result.value === DEADLINE_EXCEEDED) {
+      const error = result.status === 'rejected' ? result.reason : 'deadline exceeded';
+      warning ??= `mbx threads: not read (${error instanceof Error ? error.message : String(error)})`;
+    } else if (result.value) byTask.set(tasks[i]!, result.value);
+  }
+  if (cache && !warning) await cache.write(JSON.stringify([...byTask]));
+  return { byTask, warning };
 }

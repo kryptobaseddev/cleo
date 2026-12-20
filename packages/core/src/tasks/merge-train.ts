@@ -42,9 +42,10 @@
  * @task T14371
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import type { MergeSweepResult, ReviewJudgement } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import { normalizeReviewerName, resolveNamedReviewers, reviewerKey } from './review-request.js';
@@ -886,21 +887,22 @@ export async function runMergeTrain(
   return result;
 }
 
-/** Run `gh` in `cwd`; any failure is a {@link MergeTrainApiError}. */
-async function gh(args: string[], cwd: string): Promise<string> {
+const execFileAsync = promisify(execFile);
+
+/** Run `gh` without blocking other probes. Failures retain the train's retry semantics. */
+export async function runMergeTrainGh(args: string[], cwd: string): Promise<string> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
-    return execFileSync(
+    const { stdout } = await execFileAsync(
       'gh',
       args,
       boundedExecOptions({
         cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe'],
         maxBuffer: 64 * 1024 * 1024,
         timeout: ghQueryTimeoutMs(),
       }),
     );
+    return stdout;
   } catch (err) {
     const stderr = (err as { stderr?: unknown }).stderr;
     const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
@@ -925,6 +927,7 @@ function jsonLines(out: string): Array<Record<string, unknown>> {
  * @returns The client.
  */
 export function ghMergeTrainGitHub(cwd: string): MergeTrainGitHub {
+  const gh = runMergeTrainGh;
   const repo = 'repos/{owner}/{repo}';
   return {
     async defaultBranch() {
