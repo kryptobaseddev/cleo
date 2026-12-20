@@ -7,7 +7,7 @@
  * @task T14997
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LinkedPr, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
@@ -142,6 +142,7 @@ describe('project task search on resume (T15267)', () => {
   const ok = (stdout: string) => ({ missing: false, exitCode: 0, stdout, stderr: '' });
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('uses one scoped call, pairs only matching tasks and rechecks every lease', async () => {
@@ -161,7 +162,11 @@ describe('project task search on resume (T15267)', () => {
           ),
         ),
       )
-      .mockResolvedValueOnce({ ...ok(''), exitCode: 6, stderr: 'identity lease expired' });
+      .mockResolvedValueOnce({
+        ...ok(''),
+        exitCode: 1,
+        stderr: 'agentmbx: no current identity lease belongs to this caller.',
+      });
     vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
     const read = () => readMbxIntents(tasks, undefined, root);
     const first = await read();
@@ -187,6 +192,70 @@ describe('project task search on resume (T15267)', () => {
     expect(refused.warning).toMatch(/lease/);
     expect(run).toHaveBeenCalledTimes(3);
   });
+
+  it.each([
+    [
+      1,
+      'agentmbx: no current identity lease belongs to this caller.',
+      /lease.*agentmbx identity list/i,
+    ],
+    [5, '{"error":{"code":"STORE_BUSY","retryable":true}}', /busy.*retry/i],
+    [6, 'OWNER_GRANT_SCOPE', /owner grant.*provider session/i],
+    [1, 'unrelated failure', /exited 1/i],
+  ] as const)('gives actionable recovery on exit %s without echoing stderr', async (exitCode, stderr, fix) => {
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+      ...ok(''),
+      exitCode,
+      stderr: stderr + ' private-detail',
+    }));
+    const result = await readMbxIntents(['T100'], undefined, root);
+    expect(result.byTask.size).toBe(0);
+    expect(result.warning).toMatch(fix);
+    expect(result.warning).not.toContain('private-detail');
+  });
+
+  // Captured from AgentMBX #499 on 2026-12-20. Remap task IDs and redact
+  // message IDs, subjects and senders, retaining timestamps, repeats and nulls.
+  it.skipIf(process.platform === 'win32')(
+    'replays a ten-task capture through the real runner and rejects damaged pages',
+    async () => {
+      const capture = await readFile(
+        new URL('./fixtures/task-search-v1.json', import.meta.url),
+        'utf8',
+      );
+      const tasks = Array.from({ length: 10 }, (_, i) => 'T' + (100 + i));
+      const bin = join(root, 'agentmbx-fixture');
+      await writeFile(
+        bin,
+        `#!/usr/bin/env node
+const expected=['search','--tasks',${JSON.stringify(tasks.join(','))},'--project',${JSON.stringify(root)},'--json'];
+if(JSON.stringify(process.argv.slice(2))!==JSON.stringify(expected)) process.exit(2);
+process.stdout.write(process.env.MBX_TEST_PAGE);
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+      vi.stubEnv('MBX_TEST_PAGE', capture);
+      const read = () => readMbxIntents(tasks, undefined, root);
+      const page = await read();
+      expect(page.warning).toBeNull();
+      expect([...page.byTask.keys()]).toEqual(tasks.slice(0, 9));
+      expect(page.byTask.get('T100')).toMatchObject({
+        ref: '01MA8000000000000000000001',
+        text: 'peer@host: Review follow-up 1',
+      });
+      for (const broken of [
+        capture.slice(0, -3),
+        JSON.stringify({ schema: JSON.parse(capture).schema }),
+      ]) {
+        vi.stubEnv('MBX_TEST_PAGE', broken);
+        const rejected = await read();
+        expect(rejected.byTask.size).toBe(0);
+        expect(rejected.warning).toMatch(/invalid mbx.task-search/);
+      }
+    },
+  );
 
   it('distinguishes no mentions from incomplete, malformed and legacy replies', async () => {
     const hit = { task: 'T123', message };

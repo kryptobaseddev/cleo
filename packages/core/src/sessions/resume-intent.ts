@@ -357,7 +357,21 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
     if (result.missing) return unavailable('agentmbx unavailable');
     if (result.exitCode === null) return unavailable('agentmbx search timed out');
     if (result.exitCode !== 0) {
-      if (result.exitCode === 6) return unavailable('check the current mailbox lease');
+      // Exit 1 also covers unrelated failures. Match the lease diagnostic
+      // specifically and never include arbitrary mailbox stderr in a board.
+      if (
+        result.exitCode === 1 &&
+        /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr)
+      )
+        return unavailable(
+          'no current mailbox lease. Run agentmbx identity list and resume in the provider session holding the lease',
+        );
+      if (result.exitCode === 5)
+        return unavailable('AgentMBX store busy. Retry cleo resume after contention clears');
+      if (result.exitCode === 6)
+        return unavailable(
+          'owner grant missing or insufficient. Use the provider session holding the mailbox lease for search',
+        );
       if (/unknown (?:option|argument).*--tasks/i.test(result.stderr))
         return unavailable('upgrade AgentMBX for mbx.task-search/v1');
       return unavailable(`agentmbx search exited ${result.exitCode}`);
