@@ -39,6 +39,10 @@ describe('exact command discovery', () => {
     ]) {
       await expect(buildToolTree({ command })).rejects.toBeInstanceOf(ToolTreeFilterError);
     }
+    await expect(buildToolTree({ command: '  ' })).rejects.toMatchObject({
+      message: 'Supply a command or omit --command.',
+      suggestion: undefined,
+    });
     await expect(buildToolTree({ command: 'review verdct' })).rejects.toThrow('review verdict');
     for (const filters of [{ mcpOnly: true }, { domain: 'memory' }]) {
       await expect(buildToolTree({ command: 'memory find', ...filters })).rejects.toMatchObject({

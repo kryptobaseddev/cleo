@@ -399,7 +399,15 @@ export async function buildToolTree(options: ToolTreeOptions = {}): Promise<Tool
   const [root, ...path] = options.command?.trim().split(/\s+/) ?? [];
   if (root !== undefined) {
     const names = COMMAND_MANIFEST.map((e) => e.name).sort();
-    if (!root || !names.includes(root)) throw unknownFilter('command', root, names);
+    if (!root) {
+      throw new ToolTreeFilterError(
+        'command',
+        root,
+        undefined,
+        'Supply a command or omit --command.',
+      );
+    }
+    if (!names.includes(root)) throw unknownFilter('command', root, names);
     if (path.length && (options.mcpOnly || options.domain)) {
       throw new ToolTreeFilterError(
         'command',
