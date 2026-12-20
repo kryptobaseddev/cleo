@@ -59,6 +59,7 @@ type AssertEquals1<T extends 1> = T;
 // ─── Search: BrainCompactHit shape pin ──────────────────────────────
 
 type _BrainCompactHitShape = {
+  partial?: true;
   matchedHistoricalIds?: string[];
   id: string;
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
@@ -99,6 +100,12 @@ type _AssertSearchParamsPinned = AssertEquals1<
 // ─── Search: SearchBrainCompactResult shape pin ─────────────────────
 
 type _SearchBrainCompactResultShape = {
+  partialMatches?: {
+    atLeast: number;
+    included: boolean;
+    flag: '--include-partial';
+    parameter: 'includePartial';
+  };
   results: BrainCompactHit[];
   total: number;
   tokensEstimated: number;
