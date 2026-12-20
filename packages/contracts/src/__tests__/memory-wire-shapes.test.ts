@@ -79,6 +79,7 @@ type _AssertBrainCompactHitPinned = AssertEquals1<Equals<BrainCompactHit, _Brain
 // ─── Search: SearchBrainCompactParams shape pin ─────────────────────
 
 type _SearchBrainCompactParamsShape = {
+  includePartial?: boolean;
   includeHistory?: boolean;
   query: string;
   limit?: number;
