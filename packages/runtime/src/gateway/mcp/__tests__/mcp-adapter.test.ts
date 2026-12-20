@@ -294,6 +294,24 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     return { handler, calls };
   }
 
+  it('advertises and forwards task note selection through the same query', async () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_show');
+    expect(tool?.inputSchema.properties).toMatchObject({
+      recentNotes: { type: 'number' },
+      beforeNote: { type: 'number' },
+    });
+    const { handler, calls } = fakeHandler();
+    const params = { taskId: 'T1', recentNotes: 3, beforeNote: 7 };
+    const result = await callTool(handler, 'cleo_tasks_show', params);
+    expect(result.isError).toBeFalsy();
+    expect(calls[0]).toMatchObject({
+      gateway: 'query',
+      domain: 'tasks',
+      operation: 'show',
+      params,
+    });
+  });
+
   it('routes selector-free board reads and both cursors through a query (T15277)', async () => {
     const { handler, calls } = fakeHandler();
     const params = { cursor: 'task', gitCursor: 'git', limit: 4, prs: false, mbx: false };

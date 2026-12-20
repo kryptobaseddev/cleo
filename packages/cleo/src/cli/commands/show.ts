@@ -7,7 +7,11 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
-import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
+import {
+  getOperationParams,
+  paramsToCittyArgs,
+  registryParamsToDispatchPayload,
+} from '../lib/registry-args.js';
 import { cliOutput } from '../renderers/index.js';
 
 /**
@@ -51,10 +55,10 @@ export const showCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const shared = {
-      history: args['history'] === true,
-      relations: args['relations'] === true,
-    };
+    const shared = registryParamsToDispatchPayload(
+      getOperationParams('query', 'tasks', 'show'),
+      args,
+    );
 
     // gh#1207: batch lookup. CLI startup is a FIXED ~1.3s floor paid before any
     // command work — measured, and dominated by module loading rather than the
@@ -70,7 +74,7 @@ export const showCommand = defineCommand({
         'query',
         'tasks',
         'show',
-        { taskId: args['taskId'] as string, ...shared },
+        { ...shared, taskId: args['taskId'] as string },
         { command: 'show' },
       );
       return;
@@ -79,7 +83,7 @@ export const showCommand = defineCommand({
     const tasks: unknown[] = [];
     const notFound: Array<{ taskId: string; reason: string }> = [];
     for (const taskId of ids) {
-      const res = await dispatchRaw('query', 'tasks', 'show', { taskId, ...shared });
+      const res = await dispatchRaw('query', 'tasks', 'show', { ...shared, taskId });
       if (res.success) {
         tasks.push(unwrapShowRecord(res.data));
       } else {
