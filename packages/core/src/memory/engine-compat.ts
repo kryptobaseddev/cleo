@@ -661,7 +661,7 @@ export function memoryFindLimit(limit: number | undefined): number | undefined {
  *
  * The project brain, the docs store, the main brain and lessons each return up
  * to `limit` hits, so a broad term came back several limits long, in source
- * order. Hits are ranked by how many query words their title holds (a stable
+ * order. Titles with the complete phrase win, followed by word coverage (a stable
  * sort, so each source's own relevance order breaks ties, and a main-brain hit
  * that names the query still outranks a project hit that does not), then cut
  * to `limit` with a notice saying how to see the rest.
@@ -680,8 +680,10 @@ export function rankAndCapFindHits(
   const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u))].filter(
     (w) => w.length > 1,
   );
+  const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const score = (hit: BrainCompactHit): number => {
     const title = hit.title.toLowerCase();
+    if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };
   const ranked = hits
@@ -707,7 +709,8 @@ export function rankAndCapFindHits(
  * @returns The same hits, compacted.
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
-  return hits.map(({ id, type, title, date, _next }) => ({
+  return hits.map(({ id, type, title, date, _next, scope }) => ({
+    ...(scope === 'global' ? { scope } : {}),
     id,
     type,
     title,

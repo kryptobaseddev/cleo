@@ -146,45 +146,71 @@ export async function storeGlobalDecision(params: {
 }
 
 /**
- * Search the main brain's current observations and decisions by substring.
+ * Search current owner observations and decisions for all literal query terms.
+ * Terms may span the title and body. Prefer title phrases and then complete
+ * title matches before applying the source limit, so recent body-only noise
+ * cannot displace a matching rule before the project and owner hits are merged.
  *
- * shortcut: LIKE match, no FTS or ranking; add the global store to the hybrid
- * search when the main brain grows past a few thousand rows.
- *
- * @param query - Text to match against titles and bodies.
+ * @param query - Whitespace-separated terms, including literal LIKE wildcards.
  * @param opts - Result limit, table filter and whether to include retired entries.
- * @returns Compact hits, newest first, each tagged `scope: 'global'`.
+ * @returns Compact hits tagged `scope: 'global'`, newest first within each rank.
+ * @task T15268
  */
 export async function findGlobalBrain(
   query: string,
   opts: { limit?: number; tables?: readonly string[]; includeHistory?: boolean } = {},
 ): Promise<BrainCompactHit[]> {
-  const db = await globalNativeDb();
-  const like = `%${query.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const want = (t: string) => !opts.tables || opts.tables.includes(t);
-  const current = (extra: string) => (opts.includeHistory ? '' : ` AND invalid_at IS NULL${extra}`);
-  const hits: BrainCompactHit[] = [];
+  const want = (table: string) => !opts.tables || opts.tables.includes(table);
+  const sources: string[] = [];
   if (want('observations')) {
-    const rows = db
-      .prepare(
-        `SELECT id, title, created_at FROM main.brain_observations
-         WHERE (title LIKE ? ESCAPE '\\' OR narrative LIKE ? ESCAPE '\\')${current('')}`,
-      )
-      .all(like, like) as Array<{ id: string; title: string; created_at: string }>;
-    for (const r of rows) hits.push(hit(r.id, 'observation', r.title, r.created_at));
+    sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at
+      FROM main.brain_observations ${opts.includeHistory ? '' : 'WHERE invalid_at IS NULL'}`);
   }
   if (want('decisions')) {
-    const rows = db
-      .prepare(
-        `SELECT id, decision, created_at FROM main.brain_decisions
-         WHERE (decision LIKE ? ESCAPE '\\' OR rationale LIKE ? ESCAPE '\\')${current(
-           " AND superseded_by IS NULL AND confirmation_state != 'superseded'",
-         )}`,
-      )
-      .all(like, like) as Array<{ id: string; decision: string; created_at: string }>;
-    for (const r of rows) hits.push(hit(r.id, 'decision', r.decision, r.created_at));
+    sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at
+      FROM main.brain_decisions ${
+        opts.includeHistory
+          ? ''
+          : "WHERE invalid_at IS NULL AND superseded_by IS NULL AND confirmation_state != 'superseded'"
+      }`);
   }
-  return hits.sort((a, b) => b.date.localeCompare(a.date)).slice(0, opts.limit ?? 10);
+  if (!sources.length) return [];
+
+  const literal = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  // Screen on the longest term first. Bind the rest as one array rather than
+  // growing SQL expression depth and the parameter count with the prompt.
+  const words = query.trim().split(/\s+/);
+  const [first, ...rest] = [...new Set(words)].sort((a, b) => b.length - a.length);
+  const db = await globalNativeDb();
+  const rows = db
+    .prepare(`
+    WITH entries AS (${sources.join(' UNION ALL ')}),
+         terms AS (SELECT value AS pattern FROM json_each($rest))
+    SELECT kind, id, title, created_at FROM entries
+    WHERE (title LIKE $first ESCAPE '\\' OR body LIKE $first ESCAPE '\\')
+      AND NOT EXISTS (
+        SELECT 1 FROM terms WHERE coalesce(title, '') NOT LIKE pattern ESCAPE '\\'
+          AND coalesce(body, '') NOT LIKE pattern ESCAPE '\\'
+      )
+    ORDER BY (title LIKE $phrase ESCAPE '\\') DESC,
+      (title LIKE $first ESCAPE '\\' AND NOT EXISTS (
+        SELECT 1 FROM terms WHERE title NOT LIKE pattern ESCAPE '\\'
+      )) DESC, created_at DESC, id DESC
+    LIMIT $limit`)
+    .all({
+      $first: literal(first ?? ''),
+      $rest: JSON.stringify(rest.map(literal)),
+      $phrase: literal(words.join(' ')),
+      $limit: opts.limit ?? 10,
+    });
+  return rows.map((row) =>
+    hit(
+      String(row.id),
+      row.kind === 'decision' ? 'decision' : 'observation',
+      String(row.title ?? ''),
+      String(row.created_at),
+    ),
+  );
 }
 
 /**
