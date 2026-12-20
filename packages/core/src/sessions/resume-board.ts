@@ -1267,6 +1267,7 @@ async function readResumeBoardSnapshot(
   projectRoot: string,
   options: ResumeBoardOptions,
   budget?: number,
+  prioritizeRecovery = false,
 ) {
   const warnings: string[] = [];
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
@@ -1713,13 +1714,23 @@ async function readResumeBoardSnapshot(
     warnings,
   };
   if (queueRead.finish) {
-    // Only the open PR list contributes to task intent. If even the unjoined Git
-    // page and queue are withheld, detailed review, CI and migration reads cannot appear.
+    // If a large default page needs resizing, keep the already listed PR heads
+    // without waiting for a second pass over CI, reviews and migrations.
     const preview = budget === undefined ? undefined : await fitResumeBoard(board, budget);
-    const needed = !preview?.withinBudget || !!preview.board.git || !!preview.board.mergeQueue;
+    const needed =
+      !preview ||
+      (prioritizeRecovery
+        ? preview.withinBudget && !!preview.board.mergeQueue && !!preview.board.projectHandoff
+        : !preview.withinBudget || !!preview.board.git || !!preview.board.mergeQueue);
     const finish = queueRead.finish;
     board.mergeQueue = await guarded(warnings, 'merge queue', () => finish(needed), mergeQueue);
-    if (!needed) return { board, rows: page.rows, more: page.more };
+    if (!needed && prioritizeRecovery && !board.mergeQueue.available && !board.mergeQueue.reason) {
+      board.mergeQueue = {
+        ...board.mergeQueue,
+        reason: 'PR list only. Run cleo resume --limit 1 for review and CI checks.',
+      };
+      warnings.push(`merge queue: ${board.mergeQueue.reason}`);
+    }
   }
   if (board.mergeQueue.possiblyTruncated)
     warnings.push(
@@ -1762,19 +1773,41 @@ async function readResumeBoardSnapshot(
  *
  * @param projectRoot - Project whose board is being resumed.
  * @param options - Task and Git page selection and optional source readers.
- * @param budget - Token ceiling, defaulting to the normal resume ceiling.
+ * @param tokenBudget - Explicit ceiling for task-first fitting. Default resumes prioritize recovery.
  * @returns The fitted board, or a failed fit when one row still exceeds the ceiling.
  */
 export async function computeFittedResumeBoard(
   projectRoot: string,
   options: ResumeBoardOptions = {},
-  budget: number = RESUME_TOKEN_CEILING,
+  tokenBudget?: number,
 ): Promise<ResumeBudgetFit> {
-  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options, budget);
+  const budget = tokenBudget ?? RESUME_TOKEN_CEILING;
+  // A caller specifying a page or budget is asking for task coverage first.
+  const prioritizeRecovery =
+    tokenBudget === undefined &&
+    options.limit === undefined &&
+    !options.cursor &&
+    !options.gitCursor;
+  const { board, rows, more } = await readResumeBoardSnapshot(
+    projectRoot,
+    options,
+    budget,
+    prioritizeRecovery,
+  );
   const { resizeResumeGitPage } = await import('./resume-git.js');
   let limit = board.tasks.coverage.limit;
   let result = await fitResumeBoard(board, budget);
-  while (!result.withinBudget && limit > 1) {
+  // A smaller page is useful on a cold start even when truncation technically
+  // succeeded. Keep explicit page requests and never repeat source reads.
+  const incomplete = (page: ResumeBudgetFit) =>
+    !page.withinBudget ||
+    (prioritizeRecovery &&
+      (!page.board.git ||
+        !page.board.mergeQueue ||
+        !page.board.projectHandoff ||
+        !page.board.spawnCommands ||
+        !page.board.respawn));
+  while (incomplete(result) && limit > 1) {
     limit = Math.max(1, Math.floor(limit / 2));
     const retained = rows.slice(0, limit);
     result = await fitResumeBoard(
@@ -1793,6 +1826,15 @@ export async function computeFittedResumeBoard(
       },
       budget,
     );
+  }
+  // Pre-budget preview counts cannot claim that a withheld row was served.
+  if (result.board.sections && result.board._withheld) {
+    for (const [key, section] of Object.entries(result.board.sections)) {
+      if (Object.hasOwn(result.board._withheld, key) && !Object.hasOwn(result.board, key)) {
+        section.returned = 0;
+        section.truncated = section.total > 0;
+      }
+    }
   }
   return result;
 }
@@ -1818,7 +1860,31 @@ export async function fitResumeBoard(
   budget: number = RESUME_TOKEN_CEILING,
 ): Promise<ResumeBudgetFit> {
   const { applyBudgetEnforcement } = await import('@cleocode/lafs/budgetEnforcement');
-  const { MVI_TRUTH_FIELDS } = await import('../dispatch/mvi-projection.js');
+  const { MVI_TRUTH_FIELDS, capEnvelopeData } = await import('../dispatch/mvi-projection.js');
+  // Preserve the declared entry point and totals even when diagnostics alone
+  // are bigger than the board. This policy belongs to resume, not every op.
+  const fullView = 'cleo briefing inject --section resume';
+  const cut = capEnvelopeData(
+    { resume: board.summary },
+    { fullView, capBytes: Math.max(8192, budget) },
+  );
+  const summary =
+    cut.capped && cut.data && typeof cut.data === 'object' && 'resume' in cut.data
+      ? { ...(cut.data.resume as ResumeSummary), next: fullView }
+      : board.summary;
+  const warnBytes = Buffer.byteLength(JSON.stringify(board.warnings));
+  const warnings =
+    warnBytes > Math.max(4096, budget)
+      ? [
+          ...board.warnings.slice(0, 5).map((w) => (w.length > 300 ? w.slice(0, 300) + '…' : w)),
+          `Diagnostics shortened (${board.warnings.length} warnings). Inspect the affected sources before acting.`,
+        ]
+      : board.warnings;
+  const withheld: Record<string, number> = {};
+  if (summary !== board.summary)
+    withheld['summary'] = Buffer.byteLength(JSON.stringify(board.summary));
+  if (warnings !== board.warnings) withheld['warnings'] = warnBytes;
+  const trimmed = Object.keys(withheld);
   const result = applyBudgetEnforcement(
     {
       $schema: 'https://lafs.dev/schemas/v1/envelope.schema.json',
@@ -1834,7 +1900,14 @@ export async function fitResumeBoard(
         contextVersion: 1,
       },
       success: true,
-      result: { ...board },
+      result: {
+        ...board,
+        summary,
+        warnings,
+        ...(trimmed.length
+          ? { _withheld: withheld, _truncated: true, _truncatedFields: trimmed }
+          : {}),
+      },
     },
     budget,
     // Resize the task page before dropping epic rows advertised by sections.epics.
@@ -1848,6 +1921,6 @@ export async function fitResumeBoard(
     budget,
     estimatedTokens: result.estimatedTokens,
     withinBudget: result.withinBudget,
-    truncated: result.truncated,
+    truncated: result.truncated || trimmed.length > 0,
   };
 }

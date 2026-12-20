@@ -25,7 +25,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
+import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
 import { BUDGET_EXCEEDED_CODE, type EnforceBudgetOptions, enforceBudget } from '../lib/budget.js';
@@ -159,6 +159,50 @@ async function noteWithheldRecovery(
 }
 
 /**
+ * A task projection cannot recover a whole summary already dropped by token
+ * truncation. Fit a project briefing first, including the bytes of its actual
+ * fetch commands, then verify the result against the original token ceiling.
+ */
+async function fitProjectBriefing(
+  req: DispatchRequest,
+  response: DispatchResponse,
+  policy: BudgetPolicy,
+  fullView: string,
+) {
+  const original = response.data;
+  if (!original || typeof original !== 'object' || !('resume' in original)) return;
+  const resume = original.resume;
+  if (!resume || typeof resume !== 'object' || !('projectAnchors' in resume)) return;
+  for (
+    let capBytes = ENVELOPE_DATA_BYTE_CAP;
+    capBytes >= 1024;
+    capBytes = Math.floor(capBytes * 0.8)
+  ) {
+    const cut = capEnvelopeData(original, { fullView, capBytes });
+    // A bare cap disclosure cannot serve as a project briefing.
+    if (!cut.data || typeof cut.data !== 'object' || !('resume' in cut.data)) continue;
+    const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
+    await noteWithheldRecovery(req, candidate);
+    if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)
+      continue;
+    const check = enforceBudget(
+      { meta: candidate.meta, data: candidate.data, success: true },
+      { budget: policy.budget, mode: 'error' },
+    );
+    if (check.exceeded) continue;
+    candidate.meta['_budgetEnforcement'] = {
+      budget: policy.budget,
+      estimatedTokens: check.enforcement.estimatedTokens,
+      withinBudget: true,
+      mode: policy.mode,
+      truncated: cut.capped,
+    };
+    return candidate;
+  }
+  return undefined;
+}
+
+/**
  * Create the MVI budget-enforcement middleware.
  *
  * @returns A `Middleware` that enforces {@link BUDGET_POLICIES} (plus the
@@ -219,6 +263,23 @@ export function createBudgetEnforcement(): Middleware {
     if (!policy) {
       applyByteCap(req, response, fullViewOverride);
       return response;
+    }
+
+    if (
+      req.domain === 'session' &&
+      req.operation === 'briefing.show' &&
+      req.gateway === 'query' &&
+      isByteCapped(req) &&
+      policy.mode === 'truncate' &&
+      policy.budget === BUDGET_POLICIES['session.briefing.show']?.budget
+    ) {
+      const briefing = await fitProjectBriefing(
+        req,
+        response,
+        policy,
+        fullViewOverride ?? 'cleo briefing --full',
+      );
+      if (briefing) return briefing;
     }
 
     const options: EnforceBudgetOptions = {

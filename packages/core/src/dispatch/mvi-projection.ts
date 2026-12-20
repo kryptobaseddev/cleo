@@ -785,6 +785,76 @@ function shorten(c: Candidate): void {
   }
 }
 
+/** Keep identity and freshness atomic. Trim prose before dropping a reference or shortening a hash. */
+function reserveResume(
+  root: Record<string, unknown>,
+  cap: number,
+): { paths: string[]; trimmed?: string } {
+  const nested = isRecord(root['resume']);
+  const summary = nested ? root['resume'] : root;
+  if (
+    !isRecord(summary) ||
+    !isRecord(summary['projectAnchors']) ||
+    !isRecord(summary['totals']) ||
+    !isRecord(summary['open'])
+  )
+    return { paths: [] };
+  const anchors = summary['projectAnchors'];
+  // Reserve the entry point and its ancestors, leaving ready and waiting
+  // previews eligible for reduction even when nested inside a briefing.
+  const prefix = nested ? '/resume' : '';
+  const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // Leave room for the cut marker and native section commands.
+  const allowance = cap - 1024;
+  if (jsonBytes(summary) <= allowance) return { paths };
+  const before = jsonBytes(anchors);
+  const shortenText = (record: Record<string, unknown>, key: string) => {
+    const text = record[key];
+    if (typeof text === 'string' && text.length > 100) record[key] = text.slice(0, 96) + '…';
+  };
+  shortenText(anchors, 'reason');
+  const roots = Array.isArray(anchors['roots']) ? anchors['roots'] : [];
+  for (const resolution of [
+    ...roots,
+    anchors['index'],
+    anchors['source'],
+    anchors['continuation'],
+  ]) {
+    if (!isRecord(resolution)) continue;
+    shortenText(resolution, 'reason');
+    const task = resolution['task'];
+    if (!isRecord(task)) continue;
+    shortenText(task, 'title');
+    const evidence = task['lastEvidence'];
+    if (
+      isRecord(evidence) &&
+      Array.isArray(evidence['atoms']) &&
+      jsonBytes(evidence['atoms']) > 512
+    ) {
+      // Keep gate, time and author even when the recorded atoms are too large.
+      evidence['atoms'] = evidence['atoms']
+        .filter((atom) => typeof atom === 'string' && atom.length <= 160)
+        .slice(0, 3);
+    }
+    // A long review history must not crowd out the current head, observation
+    // time, stale count or the other anchors. Preserve one example per state.
+    if (Array.isArray(task['linkedPrs']))
+      for (const pr of task['linkedPrs']) {
+        if (!isRecord(pr) || !Array.isArray(pr['verdicts']) || jsonBytes(pr['verdicts']) <= 1024)
+          continue;
+        const verdicts = pr['verdicts'];
+        pr['verdicts'] = [true, false].flatMap((stale) => {
+          const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
+          return isRecord(verdict) ? [verdict] : [];
+        });
+      }
+  }
+  return {
+    paths,
+    ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
+  };
+}
+
 /**
  * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
  *
@@ -816,19 +886,22 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   const root: Record<string, unknown> = isRecord(data)
     ? (structuredClone(data) as Record<string, unknown>)
     : { value: structuredClone(data) };
-  const trimmed: string[] = [];
-  const trimmedPaths = new Set<string>();
+  const reserve = reserveResume(root, capBytes);
+  const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  const trimmedPaths = new Set<string>(trimmed);
   const marker: EnvelopeCapMarker = {
     capBytes,
     originalBytes,
     trimmed,
-    trimmedCount: 0,
+    trimmedCount: trimmed.length,
     fullView: options.fullView,
   };
   const stamped = (): Record<string, unknown> => ({ ...root, _truncated: true, _capped: marker });
   const unprotectedBytes = (): number =>
     Object.keys(root)
-      .filter((k) => !MVI_TRUTH_FIELDS.includes(k))
+      .filter(
+        (k) => !MVI_TRUTH_FIELDS.includes(k) && !reserve.paths.some((p) => p.split('/')[1] === k),
+      )
       .reduce((sum, k) => sum + jsonBytes(root[k]), 0);
 
   // Each pass halves one value, so the loop is bounded by the payload's size.
@@ -839,8 +912,16 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     collect(root, '', false, null, '', candidates);
     // Unprotected fields go first only while cutting them alone can fit the
     // payload; otherwise the largest contributor is cut, wherever it sits.
-    const unprotected = candidates.filter((c) => !c.protectedField);
-    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : candidates;
+    const eligible = reserve.paths.length
+      ? candidates.filter(
+          (c) =>
+            !reserve.paths.some(
+              (p) => c.path === p || c.path.startsWith(p + '/') || p.startsWith(c.path + '/'),
+            ),
+        )
+      : candidates;
+    const unprotected = eligible.filter((c) => !c.protectedField);
+    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : eligible;
     if (pool.length === 0) break;
     const largest = pool.reduce((a, b) => (b.size > a.size ? b : a));
     shorten(largest);
@@ -853,8 +934,24 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
 
   let result = stamped();
   if (jsonBytes(result) > capBytes) {
-    // Not even the shortened fields fit: return the disclosure alone.
-    result = { _truncated: true, _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 } };
+    // Keep the entry point even if thousands of tiny siblings cannot shrink.
+    const disclosure = {
+      _truncated: true,
+      _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 },
+    };
+    const essential: Record<string, unknown> = {};
+    for (const path of reserve.paths) {
+      const [, key, child] = path.split('/');
+      if (!key) continue;
+      const source = root[key];
+      if (child && isRecord(source)) {
+        essential[key] ??= {};
+        const nested = essential[key] as Record<string, unknown>;
+        nested[child] = source[child];
+      } else essential[key] = source;
+    }
+    const minimal = { ...essential, ...disclosure };
+    result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }
