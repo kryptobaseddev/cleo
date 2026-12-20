@@ -48,6 +48,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { MergeSweepResult, ReviewJudgement } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import { runWithConcurrency } from '../lib/concurrency.js';
 import type { MigrationSource, PrFile } from '../sessions/resume-merge-order.js';
 import { normalizeReviewerName, resolveNamedReviewers, reviewerKey } from './review-request.js';
 
@@ -864,12 +865,8 @@ export async function runMergeTrain(
     const prs = [...(await d.github.openPrs())].sort((a, b) => a.number - b.number);
     result.ran = true;
     const ctx = { deps: d, branch, required, mainRed: judged.main.state === 'red', state, execute };
-    for (const pr of prs) {
-      if (!lock.holds()) {
-        result.stopped = `lost the merge-train lock before PR #${pr.number}; stopped`;
-        break;
-      }
-      const decision = await judgePr(root, pr, ctx).catch(
+    const check = (pr: TrainPr) =>
+      judgePr(root, pr, ctx).catch(
         (err: Error): MergeTrainDecision => ({
           prNumber: pr.number,
           headSha: pr.headSha,
@@ -877,7 +874,19 @@ export async function runMergeTrain(
           reason: `GitHub or store error, judged again next run: ${err.message}`,
         }),
       );
-      result.decisions.push(decision);
+    // Dry runs only read the train state. Bound GitHub reads and return in PR
+    // order even when a later head finishes first. Execution can change the
+    // next decision (e.g. Merge-After), so recheck the lock between merges.
+    if (!execute) {
+      result.decisions = await runWithConcurrency(prs, 3, check);
+    } else {
+      for (const pr of prs) {
+        if (!lock.holds()) {
+          result.stopped = `lost the merge-train lock before PR #${pr.number}; stopped`;
+          break;
+        }
+        result.decisions.push(await check(pr));
+      }
     }
   } catch (err) {
     if (err instanceof MergeTrainApiError)
