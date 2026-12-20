@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.20.0
+version: 3.21.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.20.0
+  version: 3.21.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-16
+  lastReviewed: 2026-12-19
   stability: stable
 ---
 
@@ -419,6 +419,12 @@ A reviewer that is not the author records a verdict per AC on the PR head
 (`cleo review packet <pr> --task T1456`, then `cleo review verdict`). Merge on
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
+
+For mailbox context, `cleo resume` reads up to ten in-flight task IDs in one
+project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
+warning means coverage is incomplete. Check the installed AgentMBX version and
+the active identity before concluding that no mail exists. Read the referenced
+message before acting on its subject.
 
 `cleo resume` matches open PRs to local branches by same-repository head ref.
 Check the PR head SHA before using its review verdict. Local commits may still

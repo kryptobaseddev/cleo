@@ -1163,7 +1163,7 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     guarded(warnings, 'decisions', () => readTaskDecisions(projectRoot, ids), new Map()),
     options.mbx === false
       ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
-      : readMbxIntents(inFlight, options.readMbxIntent),
+      : readMbxIntents(inFlight, options.readMbxIntent, projectRoot),
   ]);
   if (mbx.warning) warnings.push(mbx.warning);
   const prBodiesOf = (taskId: string): Array<{ number: number; body: string; at: string | null }> =>
