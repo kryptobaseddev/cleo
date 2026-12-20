@@ -89,22 +89,77 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliError, cliOutput } from '../renderers/index.js';
+import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
   const idx = rawArgs.indexOf('--');
   return idx === -1 ? [] : rawArgs.slice(idx + 1);
 }
 
-function invalid(message: string, fix: string, stderr: boolean): never {
+/**
+ * Node completes a write only once the entire chunk is flushed. Split large
+ * envelopes at byte boundaries so a progressing reader renews the idle timer.
+ * A hard exit still bounds a pipe that nobody is reading (T15326).
+ */
+async function exitAfterOutput(code: number, stderr: boolean, line: string): Promise<never> {
+  const bytes = Buffer.from(line);
+  const stream = stderr ? process.stderr : process.stdout;
+  // A trickle can keep completing individual writes. Allow at least ten
+  // seconds and scale the overall deadline at 96 KiB/s for large reports.
+  const maxMs = Math.max(10_000, Math.ceil((bytes.length * 1000) / (96 * 1024)));
+  const deadline = setTimeout(() => process.exit(code), maxMs);
+  // Linux may wait for multiple socket buffers to drain before completing
+  // another write. A reader at 56 KiB/s can make progress for over 2 s in that gap.
+  const idle = setTimeout(() => process.exit(code), 4000);
+  try {
+    const chunkSize = 4096;
+    for (let offset = 0; offset < bytes.length && stream.writable; offset += chunkSize) {
+      stream.write(bytes.subarray(offset, offset + chunkSize));
+      // Even a write below the high-water mark can still be pending.
+      if (stream.writableLength) {
+        await new Promise<void>((resolve) => {
+          stream.write('', () => resolve());
+        });
+      }
+      idle.refresh();
+    }
+    // Human errors, silent-mode errors and preceding notices write directly.
+    if (process.stderr.writable && process.stderr.writableLength) {
+      await new Promise<void>((resolve) => {
+        process.stderr.write('', () => resolve()); // json-stream-hygiene-allowed: zero-byte flush
+      });
+    }
+  } finally {
+    clearTimeout(idle);
+    clearTimeout(deadline);
+  }
+  process.exit(code);
+}
+
+function runError(
+  status: number,
+  stderr: boolean,
+  message: string,
+  code: number | string,
+  details: CliErrorDetails,
+): Promise<never> {
+  let line = '';
   cliError(
     message,
-    'E_VALIDATION',
-    { name: 'E_VALIDATION', fix },
+    code,
+    details,
     { operation: 'resources.run' },
-    { stderr },
+    {
+      writeJson(json) {
+        line = json;
+      },
+    },
   );
-  process.exit(6);
+  return exitAfterOutput(status, stderr, line);
+}
+
+function invalid(message: string, fix: string, stderr: boolean): Promise<never> {
+  return runError(6, stderr, message, 'E_VALIDATION', { name: 'E_VALIDATION', fix });
 }
 
 /** Map a child outcome to the runner's exit code. */
@@ -128,7 +183,7 @@ function exitFailed(
   code: number,
   passthrough: boolean,
   resources: HeavyToolResourcePlan | null,
-): never {
+): Promise<never> {
   const { kind: _kind, ...rest } = result;
   const data = resources === null ? rest : { ...rest, resources };
   const message =
@@ -136,17 +191,13 @@ function exitFailed(
       ? `could not start command: ${result.spawnError}`
       : `command ${result.signal !== null ? `killed by ${result.signal}` : `exited with ${result.exitCode}`}`;
   if (passthrough && result.spawnError === null) {
-    process.stderr.write(`[cleo run] ${RUN_COMMAND_FAILED_CODE}: ${message}\n`); // json-stream-hygiene-allowed: --passthrough failure line; stdout belongs to the child
-  } else {
-    cliError(
-      message,
-      RUN_COMMAND_FAILED_CODE,
-      { name: RUN_COMMAND_FAILED_CODE, details: data },
-      { operation: 'resources.run' },
-      { stderr: passthrough },
-    );
+    const line = `[cleo run] ${RUN_COMMAND_FAILED_CODE}: ${message}\n`;
+    return exitAfterOutput(code, true, line);
   }
-  process.exit(code);
+  return runError(code, passthrough, message, RUN_COMMAND_FAILED_CODE, {
+    name: RUN_COMMAND_FAILED_CODE,
+    details: data,
+  });
 }
 
 /** cleo run — admit a heavy command through the machine-wide governor. */
@@ -226,7 +277,7 @@ export const runCommand = defineCommand({
     const passthrough = args.passthrough === true;
     const argv = commandAfterDashes(rawArgs ?? []);
     if (argv.length === 0) {
-      invalid(
+      return invalid(
         'cleo run needs a command after --',
         'cleo run --class test -- npx vitest run path/to/file.test.ts',
         passthrough,
@@ -259,7 +310,7 @@ export const runCommand = defineCommand({
     // turbo/nx, the single machine-wide full-build slot) forever. An explicit
     // --class asserts a bounded job and skips the check (R7-2).
     if (args.class === undefined && isWatchCommand(argv)) {
-      invalid(
+      return invalid(
         `cleo run refuses watch/dev/serve commands, which never exit and would hold a resource slot forever: ${argv.join(' ')}`,
         'Start a server or watcher supervised: cleo run --class server -- <cmd>. If it is a bounded job, say so with --class (cleo run --class test -- <cmd>)',
         passthrough,
@@ -270,7 +321,7 @@ export const runCommand = defineCommand({
     // package `test` script that runs vitest, is the whole suite. Twice an
     // empty generated file list did exactly that by accident.
     if (args['whole-suite'] !== true && isWholeSuiteTestRun(argv, process.cwd())) {
-      invalid(
+      return invalid(
         `cleo run refuses a test run that names no test file, directory, --project or -t filter: it would run the whole suite (${argv.join(' ')}). An empty generated file list is the usual cause`,
         'Name what to run: cleo run -- pnpm exec vitest run path/to/a.test.ts (check a generated list is not empty), or pass test files to the script (pnpm test path/to/a.test.ts). For a deliberate whole-suite run: cleo run --whole-suite -- <cmd>',
         passthrough,
@@ -279,11 +330,16 @@ export const runCommand = defineCommand({
 
     let timeoutMs = 1_800_000;
     if (args.timeout !== undefined) {
-      if (!args.wait)
-        invalid('--timeout requires --wait', 'cleo run --wait --timeout 600 -- <cmd>', passthrough);
+      if (!args.wait) {
+        return invalid(
+          '--timeout requires --wait',
+          'cleo run --wait --timeout 600 -- <cmd>',
+          passthrough,
+        );
+      }
       const seconds = Number(args.timeout);
       if (!Number.isFinite(seconds) || seconds <= 0) {
-        invalid(
+        return invalid(
           `--timeout must be a positive number of seconds (got '${args.timeout}')`,
           '--timeout 600',
           passthrough,
@@ -296,7 +352,7 @@ export const runCommand = defineCommand({
     try {
       cls = resolveRunClass(args.class as string | undefined, argv, process.cwd());
     } catch (err) {
-      invalid(
+      return invalid(
         err instanceof Error ? err.message : String(err),
         'cleo run --class test -- <cmd>',
         passthrough,
@@ -329,14 +385,11 @@ export const runCommand = defineCommand({
       const report = workspaceResolutionForTestRun(process.cwd(), argv);
       const err = report === null ? null : workspaceResolutionError(report);
       if (err !== null) {
-        cliError(
-          err.message,
-          err.codeName,
-          { name: err.codeName, fix: err.fix, details: err.details },
-          { operation: 'resources.run' },
-          { stderr: passthrough },
-        );
-        process.exit(err.code);
+        return runError(err.code, passthrough, err.message, err.codeName, {
+          name: err.codeName,
+          fix: err.fix,
+          details: err.details,
+        });
       }
       // Warnings go to stderr (notice), never into --passthrough's stdout.
       for (const warning of report === null
@@ -430,27 +483,25 @@ export const runCommand = defineCommand({
       // which writes to stdout: under --passthrough that is the child's
       // byte stream (#1777 R8-2).
       if (err instanceof GovernedRunInTestRunnerError) {
-        cliError(
-          err.message,
-          err.codeName,
-          { name: err.codeName, fix: err.fix, details: err.details },
-          { operation: 'resources.run' },
-          { stderr: passthrough },
-        );
-        process.exit(err.code);
+        return runError(err.code, passthrough, err.message, err.codeName, {
+          name: err.codeName,
+          fix: err.fix,
+          details: err.details,
+        });
       }
-      cliError(
+      return runError(
+        1,
+        passthrough,
         `cleo run failed: ${err instanceof Error ? err.message : String(err)}`,
         1,
         { name: 'E_GENERAL' },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      process.exit(1);
     }
 
     if (result.kind === 'deferred') {
-      cliError(
+      return runError(
+        RUN_DEFERRED_EXIT_CODE,
+        passthrough,
         `not started: ${result.reason}`,
         RESOURCE_DEFERRED_CODE,
         {
@@ -459,40 +510,35 @@ export const runCommand = defineCommand({
           fix: result.fix,
           alternatives: result.alternatives,
         },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      process.exit(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'external-pressure') {
       // T14282: the pressure is another program's; name it, never an off switch.
       const { kind: _external, fix, ...details } = result;
-      cliError(
+      return runError(
+        RUN_DEFERRED_EXIT_CODE,
+        passthrough,
         `not started: ${fix}`,
         RESOURCE_EXTERNAL_PRESSURE_CODE,
         { name: RESOURCE_EXTERNAL_PRESSURE_CODE, details, fix },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      process.exit(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'interrupted') {
       // T13681: a signal while queued is reported, never a silent exit.
       const { kind: _interrupted, ...details } = result;
-      cliError(
+      return runError(
+        128 + (constants.signals[result.signal] ?? 0),
+        passthrough,
         `interrupted by ${result.signal} while waiting in the queue: nothing started`,
         RUN_INTERRUPTED_CODE,
         { name: RUN_INTERRUPTED_CODE, details },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      process.exit(128 + (constants.signals[result.signal] ?? 0));
     }
 
     const code = runExitCode(result);
-    if (code !== 0) exitFailed(result, code, passthrough, resources);
+    if (code !== 0) return exitFailed(result, code, passthrough, resources);
     if (passthrough) {
       // T13681: a run that said "admitted after" ends with one line too, so a
       // finished queued run never looks like a no-op; the two always come as a

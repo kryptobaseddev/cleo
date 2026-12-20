@@ -866,6 +866,8 @@ export interface CliErrorDetails {
 
 /** Options for {@link cliError}. */
 export interface CliErrorOptions {
+  /** Take the complete JSON line for a caller that must await pipe writes before exiting. */
+  readonly writeJson?: (line: string) => void;
   /**
    * Write the JSON error envelope to stderr instead of stdout. Only for a
    * command whose stdout belongs to a child process: `cleo run --passthrough`,
@@ -1001,6 +1003,10 @@ export function cliError(
     meta: errorMeta,
   };
 
+  if (options?.writeJson) {
+    options.writeJson(JSON.stringify(envelope) + '\n');
+    return;
+  }
   if (options?.stderr === true) {
     process.stderr.write(`${JSON.stringify(envelope)}\n`);
     return;
