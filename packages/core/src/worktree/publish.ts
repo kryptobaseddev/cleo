@@ -592,6 +592,7 @@ export async function publishTaskBranchOp(
             ? 'Check the project and restore the missing task first. '
             : '') +
           `Only the delivering session should run cleo claim ${result.taskId} before independent review.`;
+        // @sync-invariant none:local-only Post-publish warning only. No rejected or replicated write.
         result.authorWarning = { code: 'W_AUTHOR_UNPROVEN', reason, fix };
         result.warnings.push(`Could not verify the author of ${result.taskId}. ${fix}`);
       }
