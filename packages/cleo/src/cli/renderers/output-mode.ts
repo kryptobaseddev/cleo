@@ -102,6 +102,28 @@ function pickCollectionEntry(rec: Record<string, unknown>): CollectionEntry | un
     if (Array.isArray(value)) return { key, rows: value };
   }
 
+  // focus.show always carries identity and scope, even at the lowest budget.
+  // Its blockers, members and ready wave describe the one requested record.
+  const identity = rec['identity'];
+  const scope = rec['scope'];
+  if (
+    scope &&
+    typeof scope === 'object' &&
+    !Array.isArray(scope) &&
+    identity &&
+    typeof identity === 'object' &&
+    'id' in identity &&
+    typeof identity.id === 'string' &&
+    'title' in identity &&
+    typeof identity.title === 'string' &&
+    'type' in identity &&
+    typeof identity.type === 'string' &&
+    'status' in identity &&
+    typeof identity.status === 'string'
+  ) {
+    return { key: 'identity', rows: [identity] };
+  }
+
   const candidates = Object.entries(rec).filter(
     ([, value]) =>
       Array.isArray(value) &&
@@ -491,7 +513,16 @@ export function renderSummary(data: unknown): OutputModeResult {
   // 1. List shapes — {tasks}, {items}, {results}, {sagas}, {worktrees}, ...
   const entry = pickCollectionEntry(rec);
   if (entry) {
-    return renderSummaryList(entry.rows, identityFieldFor(entry.key));
+    const summary = renderSummaryList(entry.rows, identityFieldFor(entry.key));
+    const blockers = rec['blockers'];
+    if (entry.key === 'identity' && !Array.isArray(rec['identity']) && Array.isArray(blockers)) {
+      const ids = blockers.map((row) => identityOf(row, 'blockers')).filter(Boolean);
+      if (ids.length) {
+        const more = ids.length > 3 ? ` +${ids.length - 3}` : '';
+        return { text: `${summary.text} [blocked by ${ids.slice(0, 3).join(', ')}${more}]` };
+      }
+    }
+    return summary;
   }
 
   // 2. Single nested task ({task: {id, status, title}}) — e.g. `cleo show`.
