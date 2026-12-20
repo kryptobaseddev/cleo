@@ -24,6 +24,7 @@ export {
   auditUpgradeResultForOnboarding,
   type CliUpdateAdapterOutcome,
   type CreateOnboardingExecutorOptions,
+  countBackupCaptureErrors,
   createOnboardingExecutor,
   type OnboardingExecutor,
   type OnboardingExecutorAdapters,

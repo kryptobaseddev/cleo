@@ -19,6 +19,7 @@ import { parseArgs } from 'citty';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockRunUpgrade = vi.fn();
+const mockCheckStorageMigration = vi.fn();
 const mockSpawn = vi.fn();
 const npmCalls: string[][] = [];
 const cleoHome = mkdtempSync(join(tmpdir(), 'self-update-child-'));
@@ -26,6 +27,7 @@ const cleoHome = mkdtempSync(join(tmpdir(), 'self-update-child-'));
 vi.mock('@cleocode/core/internal', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/internal')>()),
   runUpgrade: (...a: unknown[]) => mockRunUpgrade(...a),
+  checkStorageMigration: (...a: unknown[]) => mockCheckStorageMigration(...a),
   getCleoHome: () => cleoHome,
   getRuntimeDiagnostics: async () => ({
     channel: 'stable',
@@ -59,6 +61,7 @@ vi.mock('../../renderers/index.js', async (importOriginal) => ({
   humanWarn: vi.fn(),
 }));
 
+import { cliOutput, humanWarn } from '../../renderers/index.js';
 import { selfUpdateCommand } from '../self-update.js';
 
 async function run(argv: string[]): Promise<void> {
@@ -71,7 +74,27 @@ async function run(argv: string[]): Promise<void> {
 
 beforeEach(() => {
   mockRunUpgrade.mockReset();
+  mockCheckStorageMigration.mockReset();
+  mockCheckStorageMigration.mockReturnValue({
+    migrationNeeded: false,
+    currentEngine: 'sqlite',
+    summary: 'SQLite storage active',
+    fix: null,
+    details: {
+      todoJsonExists: false,
+      todoJsonTaskCount: 0,
+      archiveJsonExists: false,
+      archiveJsonTaskCount: 0,
+      sessionsJsonExists: false,
+      sessionsJsonCount: 0,
+      tasksDbExists: true,
+      tasksDbSize: 4096,
+      configEngine: 'sqlite',
+    },
+  });
   mockSpawn.mockReset();
+  vi.mocked(cliOutput).mockReset();
+  vi.mocked(humanWarn).mockReset();
   npmCalls.length = 0;
   mockSpawn.mockImplementation(() => {
     const child = new EventEmitter();
@@ -102,5 +125,48 @@ describe('cleo self-update after installing a new version (T13489)', () => {
     const [, argv] = mockSpawn.mock.calls[0] as [string, string[]];
     expect(argv).toContain('--no-auto-upgrade');
     expect(mockRunUpgrade).not.toHaveBeenCalled();
+  });
+
+  it('surfaces upgrade action errors during --post-update even when applied === 0 and errors[] is empty (T15313)', async () => {
+    mockRunUpgrade.mockResolvedValue({
+      success: false,
+      upToDate: true,
+      dryRun: false,
+      applied: 0,
+      errors: [],
+      actions: [
+        {
+          action: 'ensure_sqlite_db',
+          status: 'error',
+          details: 'SQLite database ensure failed: disk full',
+          fix: 'cleo doctor migrations',
+        },
+      ],
+      fileChanges: [],
+    });
+
+    await run(['--post-update', '--no-check-projects', '--json']);
+
+    expect(mockRunUpgrade).toHaveBeenCalledTimes(1);
+    expect(cliOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        postUpdate: true,
+        upgrade: expect.objectContaining({
+          success: false,
+          applied: 0,
+          actions: expect.arrayContaining([
+            expect.objectContaining({
+              action: 'ensure_sqlite_db',
+              status: 'error',
+            }),
+          ]),
+        }),
+      }),
+      expect.objectContaining({
+        command: 'self-update',
+        message: 'Post-update maintenance had errors.',
+      }),
+    );
+    expect(humanWarn).toHaveBeenCalled();
   });
 });

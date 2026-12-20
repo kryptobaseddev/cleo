@@ -32,10 +32,15 @@ import type {
   OnboardingProviderProbe,
   OnboardingUpdateProbe,
 } from '@cleocode/contracts/onboarding.js';
-import { getCleoStateDir } from '@cleocode/paths';
+import {
+  getCleoStateDir,
+  readPortableProjectId,
+  readProjectIdFile,
+  readProjectManifest,
+} from '@cleocode/paths';
 import { GLOBAL_LINEAGES, PROJECT_LINEAGES } from '../doctor/migrations.js';
-import { inspectProjectIdentity } from '../doctor/project-identity.js';
 import { getCleoHome } from '../paths.js';
+import { readValidProjectTombstone } from '../project-tombstone.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { openCleoDbImmutable } from '../store/open-cleo-db.js';
@@ -380,9 +385,128 @@ function deriveOpaqueUninitProjectId(projectRoot: string): string {
   return `uninit-${hash}`;
 }
 
+/** Read-only project identity summary produced without mutating SQLite or spawning git. */
+interface ReadOnlyProjectIdentity {
+  readonly state: string;
+  readonly trackedId: string | null;
+  readonly localId: string | null;
+  readonly declaredName: string | null;
+}
+
+/** Read `.cleo/project-info.json` strictly read-only. */
+function readProjectInfoIdReadOnly(
+  projectRoot: string,
+): { id: string | null } | 'unparseable' | undefined {
+  const infoPath = join(projectRoot, '.cleo', 'project-info.json');
+  if (!existsSync(infoPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(infoPath, 'utf8')) as Record<string, unknown>;
+    const raw = parsed['projectId'];
+    return { id: typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null };
+  } catch {
+    return 'unparseable';
+  }
+}
+
+/**
+ * Check whether `projectRoot` is marked as relocated (`missing` in
+ * `nexus_project_locations`) in `globalDbPath` using strictly immutable
+ * SQLite (`openCleoDbImmutable` — creates zero `-wal`/`-shm` sidecars).
+ */
+function isRelocatedInGlobalStoreImmutable(
+  globalDbPath: string,
+  projectId: string,
+  projectRoot: string,
+): boolean {
+  if (!existsSync(globalDbPath)) return false;
+  let snap: ReturnType<typeof openCleoDbImmutable>;
+  try {
+    snap = openCleoDbImmutable(globalDbPath);
+  } catch {
+    return false;
+  }
+  try {
+    const hasTable =
+      snap.db
+        .prepare(
+          "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'nexus_project_locations'",
+        )
+        .get() !== undefined;
+    if (!hasTable) return false;
+    const rows = snap.db
+      .prepare('SELECT path, state FROM main.nexus_project_locations WHERE project_id = ?')
+      .all(projectId);
+    return rows.some((row) => row['path'] === projectRoot && row['state'] === 'missing');
+  } catch {
+    return false;
+  } finally {
+    snap.close();
+  }
+}
+
+/**
+ * Inspect project identity strictly read-only without calling non-immutable
+ * SQLite opens (`relocated-store-guard`) or touching host `getCleoHome()`.
+ */
+function inspectProjectIdentityReadOnly(
+  projectRoot: string,
+  globalDbPath: string,
+): ReadOnlyProjectIdentity {
+  const manifest = readProjectManifest(projectRoot);
+  const legacy = readProjectIdFile(projectRoot);
+  const tracked = readPortableProjectId(projectRoot);
+  const info = readProjectInfoIdReadOnly(projectRoot);
+
+  const trackedId = tracked.status === 'valid' ? tracked.projectId : null;
+  const manifestId = manifest.status === 'valid' ? manifest.manifest.id : null;
+  const legacyId = legacy.status === 'valid' ? legacy.projectId : null;
+  const localId = info && info !== 'unparseable' ? info.id : null;
+  const declaredName = manifest.status === 'valid' ? manifest.manifest.name : null;
+
+  if (tracked.status === 'invalid') {
+    return { state: 'invalid', trackedId, localId, declaredName };
+  }
+  if (manifestId && legacy.status !== 'absent' && legacyId !== manifestId) {
+    return { state: 'mirror-conflict', trackedId, localId, declaredName };
+  }
+  if (info === undefined) {
+    const tombstone = readValidProjectTombstone(projectRoot);
+    if (
+      tombstone !== null ||
+      (trackedId !== null &&
+        isRelocatedInGlobalStoreImmutable(globalDbPath, trackedId, projectRoot))
+    ) {
+      return { state: 'not-adopted', trackedId, localId, declaredName };
+    }
+    return {
+      state: trackedId ? 'not-adopted' : 'uninitialized',
+      trackedId,
+      localId,
+      declaredName,
+    };
+  }
+  if (!localId) {
+    return { state: 'info-invalid', trackedId, localId, declaredName };
+  }
+  if (!trackedId) {
+    return { state: 'missing', trackedId, localId, declaredName };
+  }
+  if (trackedId !== localId) {
+    return { state: 'conflict', trackedId, localId, declaredName };
+  }
+  if (!manifestId) {
+    return { state: 'legacy', trackedId, localId, declaredName };
+  }
+  if (!legacyId) {
+    return { state: 'mirror-missing', trackedId, localId, declaredName };
+  }
+  return { state: 'healthy', trackedId, localId, declaredName };
+}
+
 /** Inspect a single project directory strictly read-only. */
 function inspectProjectReadOnly(
   projectRoot: string,
+  globalDbPath: string,
   knownId: string | null,
   knownName: string | null,
   warnings: string[],
@@ -403,7 +527,7 @@ function inspectProjectReadOnly(
   let declaredName = knownName;
   if (initialized) {
     try {
-      const identity = inspectProjectIdentity(projectRoot);
+      const identity = inspectProjectIdentityReadOnly(projectRoot, globalDbPath);
       identityState = identity.state;
       resolvedId = identity.trackedId ?? identity.localId ?? resolvedId;
       declaredName = identity.declaredName ?? declaredName;
@@ -528,6 +652,7 @@ export async function runOnboardingDetect(
     seenPaths.add(reg.projectPath);
     const inspected = inspectProjectReadOnly(
       reg.projectPath,
+      globalDbPath,
       reg.projectId,
       reg.displayName,
       warnings,
@@ -538,7 +663,13 @@ export async function runOnboardingDetect(
 
   if (options.projectRoot && !seenPaths.has(options.projectRoot)) {
     seenPaths.add(options.projectRoot);
-    const inspected = inspectProjectReadOnly(options.projectRoot, null, null, warnings);
+    const inspected = inspectProjectReadOnly(
+      options.projectRoot,
+      globalDbPath,
+      null,
+      null,
+      warnings,
+    );
     projects.push(inspected.ref);
     supersededStoresCount += inspected.supersededCount;
   }

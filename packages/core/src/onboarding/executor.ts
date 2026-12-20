@@ -30,8 +30,10 @@ import type {
   OnboardingRunRecord,
   OnboardingSyncVerificationReceipt,
 } from '@cleocode/contracts/onboarding.js';
+import type { PortableExportResult } from '@cleocode/contracts/portable-bundle.js';
 import { getCleoHome } from '../paths.js';
 import { extractManifestFromTar, verifyManifestHash } from '../store/backup-inspect.js';
+import { openDualScopeDbAtPath, resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { exportPortableBundle } from '../store/portable-bundle.js';
 import { repairGlobalDelivery } from '../system/global-delivery.js';
 import { runUpgrade, type UpgradeResult } from '../upgrade.js';
@@ -41,6 +43,7 @@ import type { OnboardingRunStore } from './run-store.js';
 import {
   type CreateOnboardingRunInput,
   createInitialRunRecord,
+  findSecretInPayload,
   type OnboardingTransitionResult,
   resolveVisualStage,
   transitionOnboardingRun,
@@ -321,6 +324,23 @@ function measureFreeDiskBytes(targetDir: string): number | null {
   }
 }
 
+/**
+ * Count real capture errors reported by a portable bundle export.
+ *
+ * Benign skips (`temp-path`, `duplicate-path`, `is-global-home`) do not block
+ * onboarding; missing paths (`path-missing`), absent live stores
+ * (`no-live-store`), or zero exported sections fail closed.
+ *
+ * @param exported - Result returned by {@link exportPortableBundle}.
+ * @returns Non-negative capture error count (must be `0` to proceed).
+ */
+export function countBackupCaptureErrors(exported: PortableExportResult): number {
+  const skipped = exported.machine?.skippedByReason;
+  const missingOrUnreadable = (skipped?.['path-missing'] ?? 0) + (skipped?.['no-live-store'] ?? 0);
+  const emptySections = exported.sections.length === 0 ? 1 : 0;
+  return missingOrUnreadable + emptySections;
+}
+
 /** Default backup adapter reusing `exportPortableBundle` for existing installs. */
 async function defaultCreateBackup(
   record: OnboardingRunRecord,
@@ -366,7 +386,7 @@ async function defaultCreateBackup(
     manifestHash: `sha256:${bundleDigest}`,
     verified: false,
     verifiedAt: null,
-    captureErrorCount: 0,
+    captureErrorCount: countBackupCaptureErrors(exported),
     restoreHint: `cleo backup import "${exported.bundlePath}"`,
     freeDiskBytes,
     requiredDiskBytes: exported.size,
@@ -431,9 +451,13 @@ async function defaultVerifyRecovery(record: OnboardingRunRecord): Promise<{
   return { verified: true, manifestHash: receipt.manifestHash ?? actualDigest };
 }
 
-/** Default migration adapter orchestrating `runUpgrade` fail-closed per detected project. */
+/**
+ * Default migration adapter migrating global scope first (even when 0 projects
+ * are registered), then orchestrating `runUpgrade` fail-closed per detected project.
+ */
 async function defaultMigrate(
   record: OnboardingRunRecord,
+  cleoHome: string,
   now: string,
 ): Promise<readonly OnboardingMigrationReceipt[]> {
   if (record.detect?.installKind === 'fresh') {
@@ -454,6 +478,47 @@ async function defaultMigrate(
   }
 
   const receipts: OnboardingMigrationReceipt[] = [];
+  const globalPending = record.detect?.globalPendingMigrations ?? 0;
+  const globalDbPath = resolveDualScopeDbPath('global', undefined, cleoHome);
+  try {
+    const globalHandle = await openDualScopeDbAtPath('global', globalDbPath, undefined, {
+      dedicated: true,
+    });
+    try {
+      receipts.push({
+        receiptId: `rcpt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        scope: 'global',
+        projectId: null,
+        kind: 'schema_migration',
+        action: 'migrate.global_store',
+        status: globalPending > 0 ? 'applied' : 'skipped',
+        appliedCount: globalPending,
+        details:
+          globalPending > 0
+            ? `Applied ${globalPending} pending global store migration(s)`
+            : 'Global store schema already up to date',
+        remedy: null,
+        recordedAt: now,
+      });
+    } finally {
+      await globalHandle.close();
+    }
+  } catch (err) {
+    receipts.push({
+      receiptId: `rcpt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      scope: 'global',
+      projectId: null,
+      kind: 'schema_migration',
+      action: 'migrate.global_store',
+      status: 'failed',
+      appliedCount: 0,
+      details: `Global store migration failed: ${err instanceof Error ? err.message : String(err)}`,
+      remedy: 'Run `cleo doctor migrations` and restore from backup if needed',
+      recordedAt: now,
+    });
+    return receipts;
+  }
+
   const projects = record.detect?.projects ?? [];
   for (const project of projects) {
     if (!project.localPath || !project.initialized) continue;
@@ -541,6 +606,13 @@ async function defaultVerifyLocal(
       remedy: 'Run `cleo doctor migrations` and retry `cleo launchpad resume`',
     };
   }
+  if (freshReport.warnings.length > 0) {
+    return {
+      healthy: false,
+      details: `Local verification detected ${freshReport.warnings.length} diagnostic warning(s): ${freshReport.warnings.join('; ')}`,
+      remedy: 'Resolve the reported diagnostic warnings and retry `cleo launchpad resume`',
+    };
+  }
   return {
     healthy: true,
     details: `Verified local CLEO (${freshReport.projects.length} project(s), global migrations=0)`,
@@ -574,11 +646,18 @@ export function createOnboardingExecutor(
     runId: string,
     event: OnboardingEvent,
   ): Promise<OnboardingTransitionResult> {
-    const current = await requireRun(runId);
-    const result = transitionOnboardingRun(current, event, clock());
-    if (!result.ok) return result;
-    const saved = await store.saveRun(result.record);
-    return { ok: true, record: saved, trace: result.trace };
+    const outcomeBox: { value: OnboardingTransitionResult | null } = { value: null };
+    const saved = await store.updateRun(runId, (current) => {
+      const res = transitionOnboardingRun(current, event, clock());
+      outcomeBox.value = res;
+      return res.ok ? res.record : current;
+    });
+    if (outcomeBox.value === null) {
+      throw new Error(`Onboarding run '${runId}' transition did not execute`);
+    }
+    const finalOutcome = outcomeBox.value;
+    if (!finalOutcome.ok) return finalOutcome;
+    return { ok: true, record: saved, trace: finalOutcome.trace };
   }
 
   async function failIntoRecovery(
@@ -587,22 +666,50 @@ export function createOnboardingExecutor(
     message: string,
     remedy: string,
   ): Promise<OnboardingRunRecord> {
-    const current = await requireRun(runId);
-    const ts = clock();
-    const error: OnboardingErrorRecord = {
-      code,
-      state: current.state,
-      stage: resolveVisualStage(current.state, current.resumeState),
-      message,
-      remedy,
-      recoverable: true,
-      occurredAt: ts,
-    };
-    const res = await dispatch(runId, { type: 'FAIL', error });
-    if (!res.ok) {
-      throw new Error(`Failed to enter RECOVERY_REQUIRED (${res.code}): ${res.message}`);
+    const safeMessage =
+      findSecretInPayload(message) !== null
+        ? 'Operation failed with redacted sensitive error detail'
+        : message;
+    const safeRemedy =
+      findSecretInPayload(remedy) !== null
+        ? 'Check credentials and retry with `cleo launchpad resume`'
+        : remedy;
+    const outcomeBox: { value: OnboardingTransitionResult | null } = { value: null };
+    const saved = await store.updateRun(runId, (current) => {
+      const ts = clock();
+      const error: OnboardingErrorRecord = {
+        code,
+        state: current.state,
+        stage: resolveVisualStage(current.state, current.resumeState),
+        message: safeMessage,
+        remedy: safeRemedy,
+        recoverable: true,
+        occurredAt: ts,
+      };
+      const res = transitionOnboardingRun(current, { type: 'FAIL', error }, ts);
+      outcomeBox.value = res;
+      return res.ok ? res.record : current;
+    });
+    if (outcomeBox.value === null) {
+      throw new Error(`Failed to enter RECOVERY_REQUIRED for '${runId}': no transition outcome`);
     }
-    return res.record;
+    const finalOutcome = outcomeBox.value;
+    if (!finalOutcome.ok) {
+      throw new Error(
+        `Failed to enter RECOVERY_REQUIRED (${finalOutcome.code}): ${finalOutcome.message}`,
+      );
+    }
+    return saved;
+  }
+
+  async function dispatchOrRecover(
+    runId: string,
+    event: OnboardingEvent,
+    remedy: string,
+  ): Promise<OnboardingRunRecord> {
+    const res = await dispatch(runId, event);
+    if (res.ok) return res.record;
+    return failIntoRecovery(runId, res.code, res.message, remedy);
   }
 
   async function executeDetect(
@@ -685,16 +792,11 @@ export function createOnboardingExecutor(
           const receipt = adapters.createBackup
             ? await adapters.createBackup(current)
             : await defaultCreateBackup(current, cleoHome, ts);
-          const res = await dispatch(runId, { type: 'BACKUP_COMPLETED', receipt });
-          if (!res.ok) {
-            return failIntoRecovery(
-              runId,
-              'E_BACKUP_REJECTED',
-              res.message,
-              'Resolve backup issues and retry `cleo launchpad resume`',
-            );
-          }
-          return res.record;
+          return dispatchOrRecover(
+            runId,
+            { type: 'BACKUP_COMPLETED', receipt },
+            'Resolve backup issues and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -718,20 +820,15 @@ export function createOnboardingExecutor(
               'Re-run backup before allowing any migration (`cleo launchpad resume`)',
             );
           }
-          const res = await dispatch(runId, {
-            type: 'VERIFY_RECOVERY_PASSED',
-            verifiedAt: clock(),
-            manifestHash: check.manifestHash,
-          });
-          if (!res.ok) {
-            return failIntoRecovery(
-              runId,
-              'E_VERIFY_RECOVERY_FAILED',
-              res.message,
-              'Re-run backup before allowing any migration (`cleo launchpad resume`)',
-            );
-          }
-          return res.record;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'VERIFY_RECOVERY_PASSED',
+              verifiedAt: clock(),
+              manifestHash: check.manifestHash,
+            },
+            'Re-run backup before allowing any migration (`cleo launchpad resume`)',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -745,19 +842,14 @@ export function createOnboardingExecutor(
       case 'UPDATE_CLI': {
         const shouldUpdate = Boolean(current.plan?.willUpdateCli && current.targetVersion);
         if (!shouldUpdate) {
-          const res = await dispatch(runId, {
-            type: 'UPDATE_CLI_SKIPPED',
-            reason: 'CLI already at target version or update not selected',
-          });
-          if (!res.ok) {
-            return failIntoRecovery(
-              runId,
-              'E_UPDATE_CLI_SKIP_FAILED',
-              res.message,
-              'Verify recovery backup first and retry `cleo launchpad resume`',
-            );
-          }
-          return res.record;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'UPDATE_CLI_SKIPPED',
+              reason: 'CLI already at target version or update not selected',
+            },
+            'Verify recovery backup first and retry `cleo launchpad resume`',
+          );
         }
 
         const targetVersion =
@@ -766,43 +858,55 @@ export function createOnboardingExecutor(
         if (!started.ok) {
           return failIntoRecovery(
             runId,
-            'E_UPDATE_CLI_BLOCKED',
+            started.code,
             started.message,
             'Complete verified recovery backup before updating CLI',
           );
         }
 
         if (!adapters.updateCli) {
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: `Awaiting CLI self-update to ${targetVersion} and restart`,
-            awaitKind: 'cli_restart',
-          });
-          return paused.ok ? paused.record : started.record;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: `Awaiting CLI self-update to ${targetVersion} and restart`,
+              awaitKind: 'cli_restart',
+            },
+            'Resume update with `cleo launchpad resume` after CLI restart',
+          );
         }
 
         try {
           const outcome = await adapters.updateCli(started.record);
           if (outcome.kind === 'completed') {
-            const done = await dispatch(runId, {
-              type: 'UPDATE_CLI_COMPLETED',
-              newVersion: outcome.newVersion,
-            });
-            return done.ok ? done.record : started.record;
+            return dispatchOrRecover(
+              runId,
+              {
+                type: 'UPDATE_CLI_COMPLETED',
+                newVersion: outcome.newVersion,
+              },
+              'Re-run `cleo self-update` or resume with `cleo launchpad resume`',
+            );
           }
           if (outcome.kind === 'paused_for_restart') {
-            const paused = await dispatch(runId, {
-              type: 'PAUSE',
-              reason: outcome.reason,
-              awaitKind: 'cli_restart',
-            });
-            return paused.ok ? paused.record : started.record;
+            return dispatchOrRecover(
+              runId,
+              {
+                type: 'PAUSE',
+                reason: outcome.reason,
+                awaitKind: 'cli_restart',
+              },
+              'Restart CLI and resume with `cleo launchpad resume`',
+            );
           }
-          const skipped = await dispatch(runId, {
-            type: 'UPDATE_CLI_SKIPPED',
-            reason: outcome.reason,
-          });
-          return skipped.ok ? skipped.record : started.record;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'UPDATE_CLI_SKIPPED',
+              reason: outcome.reason,
+            },
+            'Verify recovery backup and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -817,17 +921,12 @@ export function createOnboardingExecutor(
         try {
           const receipts = adapters.migrate
             ? await adapters.migrate(current)
-            : await defaultMigrate(current, ts);
-          const res = await dispatch(runId, { type: 'MIGRATE_COMPLETED', receipts });
-          if (!res.ok) {
-            return failIntoRecovery(
-              runId,
-              'E_MIGRATE_REJECTED',
-              res.message,
-              'Inspect migration receipts and retry `cleo launchpad resume`',
-            );
-          }
-          return res.record;
+            : await defaultMigrate(current, cleoHome, ts);
+          return dispatchOrRecover(
+            runId,
+            { type: 'MIGRATE_COMPLETED', receipts },
+            'Inspect migration receipts and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -843,16 +942,11 @@ export function createOnboardingExecutor(
           const receipts = adapters.organize
             ? await adapters.organize(current)
             : await defaultOrganize(current, cleoHome, ts);
-          const res = await dispatch(runId, { type: 'ORGANIZE_COMPLETED', receipts });
-          if (!res.ok) {
-            return failIntoRecovery(
-              runId,
-              'E_ORGANIZE_REJECTED',
-              res.message,
-              'Inspect organize receipts and retry `cleo launchpad resume`',
-            );
-          }
-          return res.record;
+          return dispatchOrRecover(
+            runId,
+            { type: 'ORGANIZE_COMPLETED', receipts },
+            'Inspect organize receipts and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -876,11 +970,14 @@ export function createOnboardingExecutor(
               verification.remedy ?? 'Run `cleo doctor` and retry `cleo launchpad resume`',
             );
           }
-          const res = await dispatch(runId, {
-            type: 'VERIFY_LOCAL_PASSED',
-            details: verification.details,
-          });
-          return res.ok ? res.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'VERIFY_LOCAL_PASSED',
+              details: verification.details,
+            },
+            'Inspect local verification output and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -892,28 +989,37 @@ export function createOnboardingExecutor(
       }
 
       case 'LOCAL_READY': {
-        const res = await dispatch(runId, { type: 'LOCAL_READY_CONFIRMED' });
-        return res.ok ? res.record : current;
+        return dispatchOrRecover(
+          runId,
+          { type: 'LOCAL_READY_CONFIRMED' },
+          'Retry confirming local readiness with `cleo launchpad resume`',
+        );
       }
 
       case 'ACCOUNT_DEVICE': {
         if (!adapters.accountDevice) {
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: 'Awaiting Cleo Nexus device sign-in in browser',
-            awaitKind: 'browser',
-          });
-          return paused.ok ? paused.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: 'Awaiting Cleo Nexus device sign-in in browser',
+              awaitKind: 'browser',
+            },
+            'Complete browser device sign-in and run `cleo launchpad resume`',
+          );
         }
         try {
           const outcome = await adapters.accountDevice(current);
-          const res = await dispatch(runId, {
-            type: 'ACCOUNT_DEVICE_LINKED',
-            organizationId: outcome.organizationId ?? null,
-            handoffSessionId: outcome.handoffSessionId ?? null,
-            requiresTrialCheckout: outcome.requiresTrialCheckout,
-          });
-          return res.ok ? res.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'ACCOUNT_DEVICE_LINKED',
+              organizationId: outcome.organizationId ?? null,
+              handoffSessionId: outcome.handoffSessionId ?? null,
+              requiresTrialCheckout: outcome.requiresTrialCheckout,
+            },
+            'Ensure device enrolment payload is secret-free and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -926,35 +1032,47 @@ export function createOnboardingExecutor(
 
       case 'TRIAL_CHECKOUT': {
         if (!adapters.trialCheckout) {
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: 'Awaiting Cleo Nexus trial checkout completion in browser',
-            awaitKind: 'browser',
-          });
-          return paused.ok ? paused.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: 'Awaiting Cleo Nexus trial checkout completion in browser',
+              awaitKind: 'browser',
+            },
+            'Complete checkout in browser or decline trial to remain Local only',
+          );
         }
         try {
           const outcome = await adapters.trialCheckout(current);
           if (outcome.kind === 'completed') {
-            const res = await dispatch(runId, {
-              type: 'TRIAL_CHECKOUT_COMPLETED',
-              entitlement: outcome.entitlement,
-            });
-            return res.ok ? res.record : current;
+            return dispatchOrRecover(
+              runId,
+              {
+                type: 'TRIAL_CHECKOUT_COMPLETED',
+                entitlement: outcome.entitlement,
+              },
+              'Verify entitlement status is secret-free and retry `cleo launchpad resume`',
+            );
           }
           if (outcome.kind === 'declined') {
-            const res = await dispatch(runId, {
-              type: 'TRIAL_CHECKOUT_DECLINED',
-              reason: outcome.reason,
-            });
-            return res.ok ? res.record : current;
+            return dispatchOrRecover(
+              runId,
+              {
+                type: 'TRIAL_CHECKOUT_DECLINED',
+                reason: outcome.reason,
+              },
+              'Return to SYNC_CHOICE and select Local only or retry cloud sync',
+            );
           }
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: outcome.reason,
-            awaitKind: 'browser',
-          });
-          return paused.ok ? paused.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: outcome.reason,
+              awaitKind: 'browser',
+            },
+            'Complete checkout in browser and run `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -967,20 +1085,26 @@ export function createOnboardingExecutor(
 
       case 'LINK_RESTORE_OR_UPLOAD': {
         if (!adapters.linkRestoreOrUpload) {
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: 'Awaiting explicit project link / initial sync confirmation',
-            awaitKind: 'user',
-          });
-          return paused.ok ? paused.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: 'Awaiting explicit project link / initial sync confirmation',
+              awaitKind: 'user',
+            },
+            'Confirm project link or initial sync choice and run `cleo launchpad resume`',
+          );
         }
         try {
           const outcome = await adapters.linkRestoreOrUpload(current);
-          const res = await dispatch(runId, {
-            type: 'LINK_RESTORE_OR_UPLOAD_COMPLETED',
-            details: outcome.details,
-          });
-          return res.ok ? res.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'LINK_RESTORE_OR_UPLOAD_COMPLETED',
+              details: outcome.details,
+            },
+            'Inspect cloud link details and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,
@@ -993,17 +1117,23 @@ export function createOnboardingExecutor(
 
       case 'SYNC_VERIFY': {
         if (!adapters.syncVerify) {
-          const paused = await dispatch(runId, {
-            type: 'PAUSE',
-            reason: 'Awaiting cloud sync verification',
-            awaitKind: 'user',
-          });
-          return paused.ok ? paused.record : current;
+          return dispatchOrRecover(
+            runId,
+            {
+              type: 'PAUSE',
+              reason: 'Awaiting cloud sync verification',
+              awaitKind: 'user',
+            },
+            'Run `cleo cloud verify` and resume with `cleo launchpad resume`',
+          );
         }
         try {
           const receipt = await adapters.syncVerify(current);
-          const res = await dispatch(runId, { type: 'SYNC_VERIFY_PASSED', receipt });
-          return res.ok ? res.record : current;
+          return dispatchOrRecover(
+            runId,
+            { type: 'SYNC_VERIFY_PASSED', receipt },
+            'Run `cleo cloud verify` and retry `cleo launchpad resume`',
+          );
         } catch (err) {
           return failIntoRecovery(
             runId,

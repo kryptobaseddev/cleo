@@ -320,6 +320,9 @@ export function createOnboardingRunStore(
           );
         }
         const updated = updater(current);
+        if (updated === current) {
+          return current;
+        }
         return writeValidatedRunUnlocked(updated);
       });
     },

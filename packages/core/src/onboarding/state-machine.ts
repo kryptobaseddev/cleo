@@ -252,6 +252,15 @@ export function createInitialRunRecord(input: CreateOnboardingRunInput): Onboard
   };
 }
 
+/** States that require a verified recovery backup artifact before entry or mutation. */
+const STATES_REQUIRING_VERIFIED_RECOVERY: ReadonlySet<OnboardingState> = new Set([
+  'UPDATE_CLI',
+  'MIGRATE',
+  'ORGANIZE',
+  'VERIFY_LOCAL',
+  'LINK_RESTORE_OR_UPLOAD',
+]);
+
 /** States that may safely be retried from `RECOVERY_REQUIRED`. */
 const SAFE_RECOVERY_RETRY_STATES: ReadonlySet<OnboardingState> = new Set([
   'DETECT',
@@ -268,6 +277,11 @@ const SAFE_RECOVERY_RETRY_STATES: ReadonlySet<OnboardingState> = new Set([
   'LINK_RESTORE_OR_UPLOAD',
   'SYNC_VERIFY',
 ]);
+
+/** Verify that a verified, capture-error-free recovery receipt exists before mutating. */
+function hasVerifiedRecovery(record: OnboardingRunRecord): boolean {
+  return record.backupReceipt?.verified === true && record.backupReceipt.captureErrorCount === 0;
+}
 
 /** Build a rejected transition result without mutating `record`. */
 function reject(
@@ -335,13 +349,19 @@ function enterRecovery(
     },
     now,
   );
+  const preservedResumeState: OnboardingState | null =
+    record.state === 'RECOVERY_REQUIRED' ||
+    record.state === 'PAUSED' ||
+    record.state === 'PAUSED_SAFE'
+      ? record.resumeState
+      : record.state;
   return commit(
     record,
     {
       ...record,
       ...extraPatch,
       state: 'RECOVERY_REQUIRED',
-      resumeState: record.state === 'RECOVERY_REQUIRED' ? record.resumeState : record.state,
+      resumeState: preservedResumeState,
       lastError: error,
       pauseReason: null,
       stages,
@@ -442,6 +462,13 @@ export function transitionOnboardingRun(
         );
       }
       const target = record.resumeState;
+      if (STATES_REQUIRING_VERIFIED_RECOVERY.has(target) && !hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          `Cannot RESUME into mutating state ${target}: verified recovery backup is required`,
+        );
+      }
       const stage = resolveVisualStage(target);
       const stages = patchStage(
         record.stages,
@@ -487,6 +514,13 @@ export function transitionOnboardingRun(
           record,
           'E_INVALID_TRANSITION',
           `Cannot retry recovery into unsafe or missing state ${String(target)}`,
+        );
+      }
+      if (STATES_REQUIRING_VERIFIED_RECOVERY.has(target) && !hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          `Cannot RETRY_FROM_RECOVERY into ${target}: verified recovery backup is required`,
         );
       }
       const stage = resolveVisualStage(target);
@@ -914,7 +948,7 @@ export function transitionOnboardingRun(
           `UPDATE_CLI_STARTED requires UPDATE_CLI, got ${record.state}`,
         );
       }
-      if (!record.backupReceipt?.verified) {
+      if (!hasVerifiedRecovery(record)) {
         return reject(
           record,
           'E_RECOVERY_GATE_UNMET',
@@ -954,6 +988,13 @@ export function transitionOnboardingRun(
           `UPDATE_CLI_COMPLETED requires UPDATE_CLI, got ${record.state}`,
         );
       }
+      if (!hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          'UPDATE_CLI_COMPLETED blocked: verified recovery backup is required before MIGRATE',
+        );
+      }
       const stages = patchStage(
         record.stages,
         'update_migrate',
@@ -988,7 +1029,7 @@ export function transitionOnboardingRun(
           `UPDATE_CLI_SKIPPED requires UPDATE_CLI, got ${record.state}`,
         );
       }
-      if (!record.backupReceipt?.verified) {
+      if (!hasVerifiedRecovery(record)) {
         return reject(
           record,
           'E_RECOVERY_GATE_UNMET',
@@ -1024,6 +1065,13 @@ export function transitionOnboardingRun(
           record,
           'E_INVALID_TRANSITION',
           `MIGRATE_COMPLETED requires MIGRATE, got ${record.state}`,
+        );
+      }
+      if (!hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          'MIGRATE_COMPLETED blocked: verified recovery backup is required before mutating stores',
         );
       }
       const combinedReceipts = [...record.migrationReceipts, ...event.receipts];
@@ -1099,6 +1147,13 @@ export function transitionOnboardingRun(
           record,
           'E_INVALID_TRANSITION',
           `ORGANIZE_COMPLETED requires ORGANIZE, got ${record.state}`,
+        );
+      }
+      if (!hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          'ORGANIZE_COMPLETED blocked: verified recovery backup is required before organizing workspace',
         );
       }
       const combinedReceipts = [...record.migrationReceipts, ...event.receipts];
@@ -1421,6 +1476,13 @@ export function transitionOnboardingRun(
           record,
           'E_INVALID_TRANSITION',
           `LINK_RESTORE_OR_UPLOAD_COMPLETED requires LINK_RESTORE_OR_UPLOAD, got ${record.state}`,
+        );
+      }
+      if (!hasVerifiedRecovery(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          'LINK_RESTORE_OR_UPLOAD_COMPLETED blocked: verified recovery backup is required before cloud sync mutations',
         );
       }
       let stages = patchStage(

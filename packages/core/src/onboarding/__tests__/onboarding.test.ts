@@ -7,6 +7,7 @@
  * @epic T15310
  */
 
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -29,11 +30,13 @@ import {
   type OnboardingMigrationReceipt,
   type OnboardingRunRecord,
 } from '@cleocode/contracts/onboarding.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { PortableExportResult } from '@cleocode/contracts/portable-bundle.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UpgradeResult } from '../../upgrade.js';
 import { compareSemverVersions, probeUpdateCacheReadOnly, runOnboardingDetect } from '../detect.js';
 import {
   auditUpgradeResultForOnboarding,
+  countBackupCaptureErrors,
   createOnboardingExecutor,
   type OnboardingExecutorAdapters,
 } from '../executor.js';
@@ -62,18 +65,24 @@ function makeClock(startIso = '2026-12-20T19:00:00.000Z'): () => string {
   };
 }
 
-/** Snapshot every file/dir path + size + mtimeMs under `root` to prove zero mutations. */
+/** Snapshot every file/dir path + size + mtimeMs + sha256 under `root` to prove zero mutations. */
 function snapshotTree(
   root: string,
-): Map<string, { isDir: boolean; size: number; mtimeMs: number }> {
-  const result = new Map<string, { isDir: boolean; size: number; mtimeMs: number }>();
+): Map<string, { isDir: boolean; size: number; mtimeMs: number; sha256: string | null }> {
+  const result = new Map<
+    string,
+    { isDir: boolean; size: number; mtimeMs: number; sha256: string | null }
+  >();
   if (!existsSync(root)) return result;
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       const rel = full.slice(root.length);
       const st = statSync(full);
-      result.set(rel, { isDir: entry.isDirectory(), size: st.size, mtimeMs: st.mtimeMs });
+      const sha256 = entry.isDirectory()
+        ? null
+        : createHash('sha256').update(readFileSync(full)).digest('hex');
+      result.set(rel, { isDir: entry.isDirectory(), size: st.size, mtimeMs: st.mtimeMs, sha256 });
       if (entry.isDirectory()) walk(full);
     }
   };
@@ -272,9 +281,11 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
     mkdirSync(cleoHome, { recursive: true });
     mkdirSync(stateDir, { recursive: true });
     mkdirSync(homeDir, { recursive: true });
+    vi.stubEnv('CLEO_HOME', cleoHome);
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(sandboxDir, { recursive: true, force: true });
   });
 
@@ -500,6 +511,9 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       rmSync(`${globalDbPath}-wal`, { force: true });
       rmSync(`${globalDbPath}-shm`, { force: true });
 
+      // Confirm project-info.json is absent so identity probe exercises the relocation path.
+      expect(existsSync(join(projectCleo, 'project-info.json'))).toBe(false);
+
       // Create an existing project cleo.db with no __drizzle_migrations table + a superseded tasks.db.
       const projDbPath = join(projectCleo, 'cleo.db');
       const pdb = new DatabaseSync(projDbPath);
@@ -507,6 +521,8 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       pdb.close();
       writeFileSync(join(projectCleo, 'tasks.db'), 'legacy-placeholder');
 
+      const beforeHome = snapshotTree(cleoHome);
+      const beforeProject = snapshotTree(projectRoot);
       const before = snapshotTree(sandboxDir);
       const report = await runOnboardingDetect({
         cleoHome,
@@ -519,7 +535,9 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       });
       const after = snapshotTree(sandboxDir);
 
-      // Strictly zero mutations: no -wal/-shm sidecars, no migrations applied, no files written!
+      // Strictly zero byte/mtime/sidecar mutations in cleoHome, projectRoot, or sandbox!
+      expect(snapshotTree(cleoHome)).toEqual(beforeHome);
+      expect(snapshotTree(projectRoot)).toEqual(beforeProject);
       expect(after).toEqual(before);
       expect(existsSync(`${globalDbPath}-wal`)).toBe(false);
       expect(existsSync(`${globalDbPath}-shm`)).toBe(false);
@@ -1220,6 +1238,429 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       expect(declined.record.preference).toBe('declined');
       expect((await store.loadIndex()).preference).toBe('declined');
       assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Review regression tests (Findings 1-5)
+  // -------------------------------------------------------------------------
+  describe('Review regression tests (Findings 1-5)', () => {
+    it('Finding 1a: blocks RETRY_FROM_RECOVERY, RESUME, and mutating completions without verified recovery', () => {
+      const clock = makeClock();
+      const base = createInitialRunRecord({
+        runId: 'onb_gate_check',
+        installedVersion: '2026.12.13',
+        now: clock(),
+      });
+      // Enter RECOVERY_REQUIRED before any backup is verified.
+      const failed = transitionOnboardingRun(
+        base,
+        {
+          type: 'FAIL',
+          error: {
+            code: 'E_BACKUP_FAILED',
+            state: 'BACKUP',
+            stage: 'backup',
+            message: 'Backup failed',
+            remedy: 'Retry backup',
+            recoverable: true,
+            occurredAt: clock(),
+          },
+        },
+        clock(),
+      );
+      expect(failed.ok).toBe(true);
+      if (!failed.ok) return;
+
+      for (const mutatingTarget of [
+        'UPDATE_CLI',
+        'MIGRATE',
+        'ORGANIZE',
+        'VERIFY_LOCAL',
+        'LINK_RESTORE_OR_UPLOAD',
+      ] as const) {
+        const retry = transitionOnboardingRun(
+          failed.record,
+          { type: 'RETRY_FROM_RECOVERY', targetState: mutatingTarget },
+          clock(),
+        );
+        expect(retry.ok).toBe(false);
+        if (!retry.ok) {
+          expect(retry.code).toBe('E_RECOVERY_GATE_UNMET');
+        }
+      }
+
+      // RESUME into a mutating state without verified recovery must also be refused.
+      const pausedMutating: OnboardingRunRecord = {
+        ...base,
+        state: 'PAUSED',
+        resumeState: 'MIGRATE',
+        backupReceipt: makeBackupReceipt({ verified: false }),
+      };
+      const resumed = transitionOnboardingRun(pausedMutating, { type: 'RESUME' }, clock());
+      expect(resumed.ok).toBe(false);
+      if (!resumed.ok) {
+        expect(resumed.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+
+      // Mutating completion events without verified recovery are refused even if state matches.
+      const unverifiedMigrate: OnboardingRunRecord = {
+        ...base,
+        state: 'MIGRATE',
+        backupReceipt: makeBackupReceipt({ verified: false }),
+      };
+      const migDone = transitionOnboardingRun(
+        unverifiedMigrate,
+        { type: 'MIGRATE_COMPLETED', receipts: [makeReceipt()] },
+        clock(),
+      );
+      expect(migDone.ok).toBe(false);
+      if (!migDone.ok) {
+        expect(migDone.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+
+      const unverifiedOrganize: OnboardingRunRecord = {
+        ...base,
+        state: 'ORGANIZE',
+        backupReceipt: null,
+      };
+      const orgDone = transitionOnboardingRun(
+        unverifiedOrganize,
+        { type: 'ORGANIZE_COMPLETED', receipts: [makeReceipt({ kind: 'organize' })] },
+        clock(),
+      );
+      expect(orgDone.ok).toBe(false);
+      if (!orgDone.ok) {
+        expect(orgDone.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+
+      const unverifiedUpdateDone: OnboardingRunRecord = {
+        ...base,
+        state: 'UPDATE_CLI',
+        backupReceipt: makeBackupReceipt({ verified: false }),
+      };
+      const updDone = transitionOnboardingRun(
+        unverifiedUpdateDone,
+        { type: 'UPDATE_CLI_COMPLETED', newVersion: '2026.12.14' },
+        clock(),
+      );
+      expect(updDone.ok).toBe(false);
+      if (!updDone.ok) {
+        expect(updDone.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+    });
+
+    it('Finding 1b: FAIL while PAUSED or PAUSED_SAFE preserves the real resumeState', () => {
+      const clock = makeClock();
+      const base = createInitialRunRecord({
+        runId: 'onb_paused_fail',
+        installedVersion: '2026.12.13',
+        now: clock(),
+      });
+      const pausedRecord: OnboardingRunRecord = {
+        ...base,
+        state: 'PAUSED',
+        resumeState: 'UPDATE_CLI',
+        backupReceipt: makeBackupReceipt({ verified: true, verifiedAt: clock() }),
+      };
+      const failedFromPaused = transitionOnboardingRun(
+        pausedRecord,
+        {
+          type: 'FAIL',
+          error: {
+            code: 'E_UPDATE_INTERRUPTED',
+            state: 'PAUSED',
+            stage: 'update_migrate',
+            message: 'Restart failed',
+            remedy: 'Retry update',
+            recoverable: true,
+            occurredAt: clock(),
+          },
+        },
+        clock(),
+      );
+      expect(failedFromPaused.ok).toBe(true);
+      if (!failedFromPaused.ok) return;
+      expect(failedFromPaused.record.state).toBe('RECOVERY_REQUIRED');
+      expect(failedFromPaused.record.resumeState).toBe('UPDATE_CLI');
+
+      // Retry succeeds directly back to UPDATE_CLI (would have failed if resumeState was 'PAUSED').
+      const retried = transitionOnboardingRun(
+        failedFromPaused.record,
+        { type: 'RETRY_FROM_RECOVERY' },
+        clock(),
+      );
+      expect(retried.ok).toBe(true);
+      if (!retried.ok) return;
+      expect(retried.record.state).toBe('UPDATE_CLI');
+
+      // Same check for PAUSED_SAFE.
+      const pausedSafeRecord: OnboardingRunRecord = {
+        ...base,
+        state: 'PAUSED_SAFE',
+        resumeState: 'SYNC_CHOICE',
+        mutationCommitted: true,
+        backupReceipt: makeBackupReceipt({ verified: true, verifiedAt: clock() }),
+      };
+      const failedFromPausedSafe = transitionOnboardingRun(
+        pausedSafeRecord,
+        {
+          type: 'FAIL',
+          error: {
+            code: 'E_SYNC_ERR',
+            state: 'PAUSED_SAFE',
+            stage: 'sync_choice',
+            message: 'Sync error',
+            remedy: 'Retry sync choice',
+            recoverable: true,
+            occurredAt: clock(),
+          },
+        },
+        clock(),
+      );
+      expect(failedFromPausedSafe.ok).toBe(true);
+      if (!failedFromPausedSafe.ok) return;
+      expect(failedFromPausedSafe.record.resumeState).toBe('SYNC_CHOICE');
+    });
+
+    it('Finding 3: executeStep enters RECOVERY_REQUIRED when dispatch fails (e.g. E_SECRET_DETECTED)', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () => makeFreshDetectReport(),
+          createBackup: async () =>
+            makeBackupReceipt({
+              scope: 'fresh_baseline',
+              bundlePath: null,
+              encrypted: false,
+              manifestHash: null,
+            }),
+          verifyRecovery: async () => ({ verified: true, manifestHash: null }),
+          migrate: async () => [],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+          verifyLocal: async () => ({ healthy: true, details: 'OK' }),
+          // Leaking a secret token in handoffSessionId triggers E_SECRET_DETECTED inside dispatch!
+          accountDevice: async () => ({
+            organizationId: 'org_01',
+            handoffSessionId: 'sk-ant-api03-1234567890abcdefghijklmnop',
+            requiresTrialCheckout: false,
+          }),
+        },
+      });
+
+      const runId = 'onb_secret_in_step';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId);
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+      await executor.runUntilInteractive(runId);
+      await executor.dispatch(runId, {
+        type: 'CHOOSE_SYNC',
+        mode: 'cloud_sync',
+        uploadConsent: true,
+      });
+
+      // executeStep at ACCOUNT_DEVICE must NOT swallow E_SECRET_DETECTED and return unchanged record.
+      const afterStep = await executor.executeStep(runId);
+      expect(afterStep.state).toBe('RECOVERY_REQUIRED');
+      expect(afterStep.resumeState).toBe('ACCOUNT_DEVICE');
+      expect(afterStep.lastError?.code).toBe('E_SECRET_DETECTED');
+      expect(afterStep.lastError?.remedy).toContain('cleo launchpad resume');
+      assertRawRunFileHasNoSecrets(cleoHome, runId);
+    });
+
+    it('Finding 4: dispatch performs atomic read-modify-write via store.updateRun under the lock', async () => {
+      const innerStore = createOnboardingRunStore({ cleoHome });
+      let updateRunCalls = 0;
+      let saveRunCalls = 0;
+      const instrumentedStore = {
+        ...innerStore,
+        async saveRun(record: OnboardingRunRecord): Promise<OnboardingRunRecord> {
+          saveRunCalls += 1;
+          return innerStore.saveRun(record);
+        },
+        async updateRun(
+          runId: string,
+          updater: (current: OnboardingRunRecord) => OnboardingRunRecord,
+        ): Promise<OnboardingRunRecord> {
+          updateRunCalls += 1;
+          return innerStore.updateRun(runId, updater);
+        },
+      };
+
+      const executor = createOnboardingExecutor({
+        store: instrumentedStore,
+        cleoHome,
+        now: makeClock(),
+      });
+
+      const run = await executor.startRun({
+        runId: 'onb_locked_dispatch',
+        installedVersion: '2026.12.13',
+      });
+      expect(saveRunCalls).toBe(1);
+      expect(updateRunCalls).toBe(0);
+
+      const res = await executor.dispatch(run.runId, { type: 'BEGIN_DETECT' });
+      expect(res.ok).toBe(true);
+      expect(updateRunCalls).toBe(1);
+      // dispatch MUST NOT call unlocked saveRun!
+      expect(saveRunCalls).toBe(1);
+    });
+
+    it('Finding 5a: countBackupCaptureErrors counts real skipped projects and empty sections fail-closed', () => {
+      const makeExport = (overrides: Partial<PortableExportResult> = {}): PortableExportResult => ({
+        bundlePath: '/tmp/test.cleo-backup.tar.gz',
+        size: 1024,
+        scope: 'machine',
+        encrypted: false,
+        secretsIncluded: false,
+        memory: { included: true, encrypted: false, counts: {}, notice: 'ok' },
+        sections: [
+          {
+            kind: 'global-home',
+            root: cleoHome,
+            databases: 1,
+            files: 2,
+            excluded: [],
+            requiresReentry: [],
+          },
+        ],
+        machine: {
+          registered: 2,
+          included: 2,
+          skippedByReason: {},
+        },
+        ...overrides,
+      });
+
+      // Benign temp-path skip does not count as capture error.
+      expect(
+        countBackupCaptureErrors(
+          makeExport({
+            machine: { registered: 2, included: 1, skippedByReason: { 'temp-path': 1 } },
+          }),
+        ),
+      ).toBe(0);
+
+      // Missing path and missing live store count as capture errors.
+      expect(
+        countBackupCaptureErrors(
+          makeExport({
+            machine: {
+              registered: 3,
+              included: 1,
+              skippedByReason: { 'path-missing': 1, 'no-live-store': 1 },
+            },
+          }),
+        ),
+      ).toBe(2);
+
+      // Empty sections count as a capture error.
+      expect(countBackupCaptureErrors(makeExport({ sections: [] }))).toBe(1);
+    });
+
+    it('Finding 5b: defaultMigrate migrates global scope even when 0 projects are registered', async () => {
+      // Seed an existing global cleo.db with 0 registered projects.
+      const globalDbPath = join(cleoHome, 'cleo.db');
+      const gdb = new DatabaseSync(globalDbPath);
+      gdb.exec('CREATE TABLE IF NOT EXISTS sample_seed (id INTEGER PRIMARY KEY);');
+      gdb.close();
+
+      const store = createOnboardingRunStore({ cleoHome });
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () =>
+            makeLegacyDetectReport({
+              projects: [],
+              exodusNeeded: false,
+              supersededStoresCount: 0,
+              globalPendingMigrations: 1,
+              update: {
+                ...makeLegacyDetectReport().update,
+                updateAvailable: false,
+                targetVersion: null,
+              },
+            }),
+          createBackup: async () => makeBackupReceipt(),
+          verifyRecovery: async () => ({ verified: true, manifestHash: 'sha256:0123456789abcdef' }),
+          organize: async () => [
+            makeReceipt({ kind: 'organize', scope: 'global', projectId: null }),
+          ],
+          verifyLocal: async () => ({ healthy: true, details: 'Global migrated' }),
+        },
+      });
+
+      const runId = 'onb_global_only_migrate';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId);
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+
+      const result = await executor.runUntilInteractive(runId);
+      expect(result.state).toBe('SYNC_CHOICE');
+      expect(
+        result.migrationReceipts.some(
+          (r) =>
+            r.scope === 'global' && r.action === 'migrate.global_store' && r.status === 'applied',
+        ),
+      ).toBe(true);
+    });
+
+    it('Finding 5c: defaultVerifyLocal fails closed into RECOVERY_REQUIRED when detect reports warnings', async () => {
+      const store = createOnboardingRunStore({ cleoHome });
+      let detectCallCount = 0;
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: makeClock(),
+        adapters: {
+          detect: async () => {
+            detectCallCount += 1;
+            if (detectCallCount === 1) {
+              return makeFreshDetectReport();
+            }
+            // Post-mutation verifyLocal detect returns a diagnostic warning.
+            return makeFreshDetectReport({
+              warnings: ['Immutable migration probe skipped for cleo.db: EACCES'],
+            });
+          },
+          createBackup: async () =>
+            makeBackupReceipt({
+              scope: 'fresh_baseline',
+              bundlePath: null,
+              encrypted: false,
+              manifestHash: null,
+            }),
+          verifyRecovery: async () => ({ verified: true, manifestHash: null }),
+          migrate: async () => [],
+          organize: async () => [makeReceipt({ kind: 'organize', action: 'organize.workspace' })],
+        },
+      });
+
+      const runId = 'onb_verify_local_warnings';
+      await executor.startRun({ runId, installedVersion: '2026.12.13' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId);
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN' });
+
+      const stopped = await executor.runUntilInteractive(runId);
+      expect(stopped.state).toBe('RECOVERY_REQUIRED');
+      expect(stopped.resumeState).toBe('VERIFY_LOCAL');
+      expect(stopped.lastError?.code).toBe('E_VERIFY_LOCAL_FAILED');
+      expect(stopped.lastError?.message).toContain('EACCES');
     });
   });
 });
