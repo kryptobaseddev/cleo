@@ -1797,12 +1797,26 @@ it('collapses per-path git probe failures into one warning so a nearly full page
   const { sections, summary, tasks, epics } = clean;
   const tightBudget =
     estimateTokens({ sections, summary, tasks, epics, warnings: clean.warnings }) + 400;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
   const fit = await computeFittedResumeBoard(root, { prs: false, mbx: false }, tightBudget);
   expect(fit.withinBudget).toBe(true);
   expect(fit.board.tasks?.items).toHaveLength(50);
-  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([
-    'git probes unavailable: status (42 checkouts)',
-  ]);
+  expect(fit.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
+  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([]);
+  // Explicit continuation must also defer probes when the Git section won't fit.
+  const cursor = fit.board.tasks?.coverage.nextCursor;
+  expect(cursor).toBeTruthy();
+  const next = await computeFittedResumeBoard(
+    root,
+    { prs: false, mbx: false, limit: 50, cursor: cursor ?? '' },
+    tightBudget,
+  );
+  expect(next.withinBudget).toBe(true);
+  expect(next.board.tasks?.items).toHaveLength(50);
+  expect(next.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
 });
 
 it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX emits a scope warning', async () => {
@@ -2068,6 +2082,27 @@ it('probes just the fitted checkout page and returns the same records as an expl
   });
   expect(next.git.branches[0]?.worktreePath).toBe(paths[25]);
   expect(probes.sort()).toEqual(paths.slice(25, 50));
+  probes.length = 0;
+  const cursor = board.tasks?.coverage.nextCursor ?? '';
+  const query = { ...options, cursor, limit: 25 };
+  const continuation = await computeFittedResumeBoard(root, query);
+  expect(probes.length).toBe(continuation.board.git?.coverage.returned ?? 0);
+  probes.length = 0;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
+  const skipped = await computeFittedResumeBoard(root, { ...query, gitPage: false });
+  expect(skipped.board.tasks).toEqual(continuation.board.tasks);
+  expect(skipped.board.git?.coverage).toMatchObject({
+    returned: 0,
+    unassessed: 1,
+    reasons: ['Git page skipped (--no-git-page)'],
+  });
+  expect(spy.mock.calls.map(([[verb]]) => verb)).toContain('worktree');
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'for-each-ref')).toBe(false);
+  expect(probes).toEqual([]);
+  await expect(
+    computeFittedResumeBoard(root, { ...query, gitPage: false, gitCursor: 'invalid' }),
+  ).rejects.toThrow('A Git cursor requires the Git page');
 });
 
 for (const [failure, warning] of [

@@ -226,7 +226,7 @@ export async function readResumeGit(
 
   // T15293: fit against the ordered refs before starting per-checkout processes.
   // Give the preview its own rows because PR joins mutate the branch records.
-  if (deferProbes && branches.some((row, index) => index > 0 && row.worktreePath)) {
+  if (deferProbes && branches.some((row) => row.worktreePath)) {
     const preview = branches.map((row) => ({ ...row, prs: [], unassessed: ['pending'] }));
     return { git: page(preview, limit, []), byTask, assess, refreshWarnings };
   }
