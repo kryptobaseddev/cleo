@@ -61,7 +61,7 @@ import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import { normalizeContinuation } from './handoff.js';
+import { normalizeContinuation, selectHandoffWorkstreams } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -1246,6 +1246,12 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     truncated: total > returned,
     full,
   });
+  const { briefingRecoveryCommand } = await import('./briefing-recovery.js');
+  const workstreams = selectHandoffWorkstreams(
+    projectHandoff.workstreams,
+    RESUME_SECTION_LIMIT,
+    'resume',
+  );
   const sections: ResumeBoard['sections'] = {
     epics: cap(
       epicRollups.coverage.total,
@@ -1260,8 +1266,8 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     ),
     projectHandoff: cap(
       projectHandoff.workstreams.length,
-      Math.min(projectHandoff.workstreams.length, RESUME_SECTION_LIMIT),
-      'cleo briefing',
+      workstreams.length,
+      briefingRecoveryCommand('projectHandoff', { full: true }),
     ),
   };
   const matched = options.state
@@ -1292,7 +1298,7 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     continuity,
     projectHandoff: {
       ...projectHandoff,
-      workstreams: projectHandoff.workstreams.slice(0, RESUME_SECTION_LIMIT),
+      workstreams,
     },
     warnings,
   };

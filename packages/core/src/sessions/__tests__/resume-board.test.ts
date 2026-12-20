@@ -851,7 +851,7 @@ it('fits a default board on a store as large as cleocode, capping sections with 
     projectHandoff: expect.objectContaining({
       returned: RESUME_SECTION_LIMIT,
       truncated: true,
-      full: 'cleo briefing',
+      full: 'cleo briefing inject --section projectHandoff --full',
     }),
   });
   expect(board.sections.unowned.total).toBeGreaterThanOrEqual(64);
