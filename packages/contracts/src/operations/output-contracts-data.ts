@@ -134,6 +134,15 @@ const tasksShowOutputContract: OperationOutputContract = {
             description: 'Acceptance criteria (strings or typed gates).',
           },
           notes: { type: 'array', description: 'Timestamped notes; absent when none.' },
+          notePage: {
+            type: 'object',
+            required: ['items', 'total', 'nextBeforeNote'],
+            properties: {
+              items: { type: 'array', items: { type: 'string' } },
+              total: { type: 'integer' },
+              nextBeforeNote: { type: ['integer', 'null'] },
+            },
+          },
           labels: { type: 'array' },
           files: { type: 'array', description: 'Declared files (`--files`).' },
           depends: { type: 'array' },
@@ -196,6 +205,7 @@ const tasksShowOutputContract: OperationOutputContract = {
     '/data/task/verification/gates',
     '/data/task/verification/evidence',
     '/data/task/notes',
+    '/data/task/notePage',
     '/data/view/id',
     '/data/view/title',
   ],

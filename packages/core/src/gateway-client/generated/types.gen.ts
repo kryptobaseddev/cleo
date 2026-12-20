@@ -248,6 +248,14 @@ export type QueryTasksShowData = {
          * Expand relation/doc lists while preserving compact MVI counts
          */
         relations?: boolean;
+        /**
+         * Return 1 to 20 recent notes in task.notePage, oldest first. Notes can be superseded.
+         */
+        recentNotes?: number;
+        /**
+         * With recentNotes, pass notePage.nextBeforeNote to read the preceding page.
+         */
+        beforeNote?: number;
     };
     path?: never;
     query?: never;
@@ -309,6 +317,11 @@ export type QueryTasksShowResponses = {
                  * Timestamped notes; absent when none.
                  */
                 notes?: Array<unknown>;
+                notePage?: {
+                    items: Array<string>;
+                    total: number;
+                    nextBeforeNote: number | null;
+                };
                 labels?: Array<unknown>;
                 /**
                  * Declared files (`--files`).
