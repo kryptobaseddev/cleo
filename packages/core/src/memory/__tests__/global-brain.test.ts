@@ -11,7 +11,12 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { BrainCompactHit, FetchedBrainEntry, ObserveBrainResult } from '@cleocode/contracts';
+import type {
+  BrainCompactHit,
+  FetchedBrainEntry,
+  ObserveBrainResult,
+  SearchBrainCompactResult,
+} from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeBriefing } from '../../sessions/briefing.js';
 import {
@@ -432,6 +437,110 @@ describe('main brain (global store) memory (T13720)', () => {
       verified: false,
     });
     expect(data.results[0]?.data).not.toHaveProperty('source_type');
+  });
+
+  describe('ordinary owner recall (T15268)', () => {
+    it('recovers a non-contiguous lesson in both projects without a lesson hint', async () => {
+      const title = 'Check the MCP tool schema in each client';
+      const saved = await memoryObserve({
+        title,
+        text: 'A fresh client can advertise different parameters from a running session.',
+        type: 'lesson',
+        scope: 'global',
+      });
+      expect(saved.success).toBe(true);
+      const id = (saved.data as ObserveBrainResult).id;
+      const query = 'MCP schema';
+      const filtered = await memoryFind({ query, lessons: true }, project);
+      expect(filtered.data).toMatchObject({ results: [{ id, scope: 'global' }] });
+      for (const root of [project, join(dir, 'other')]) {
+        await closeAllDatabases();
+        _resetDualScopeDbCache();
+        mkdirSync(join(root, '.cleo'), { recursive: true });
+        vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
+        vi.stubEnv('CLEO_ROOT', root);
+        for (const compact of [false, true]) {
+          const found = await memoryFind({ query, compact, limit: 5 }, root);
+          expect(found.data).toMatchObject({ results: [{ id, title, scope: 'global' }] });
+        }
+      }
+    });
+
+    it('requires every literal term and prefers a title phrase before cutting the pool', async () => {
+      const exact = 'Check MCP schema';
+      for (const title of [exact, 'MCP client schema', 'Check MCP only', 'Schema only']) {
+        await memoryObserve({ title, text: title, scope: 'global' });
+      }
+      for (let n = 0; n < 6; n++) {
+        await memoryObserve({ title: 'MCP rollout', text: `Schema change ${n}`, scope: 'global' });
+      }
+      const found = await memoryFind({ query: 'mcp schema', limit: 2 }, project);
+      expect(found.data).toMatchObject({
+        results: [{ title: exact }, { title: 'MCP client schema' }],
+        truncated: { shown: 2 },
+      });
+      const all = await memoryFind({ query: 'schema MCP', limit: 0 }, project);
+      expect((all.data as SearchBrainCompactResult).results).toHaveLength(8);
+      const miss = await memoryFind({ query: 'schema nonexistent', limit: 5 }, project);
+      expect(miss.data).toMatchObject({ results: [] });
+    });
+
+    it('prefers an exact phrase across stores and preserves project priority on a tie', async () => {
+      const local = await getBrainAccessor(project);
+      await local.addObservation({
+        id: 'O-project',
+        type: 'discovery',
+        title: 'MCP tool schema',
+        narrative: 'Project note about the MCP tool schema',
+        sourceType: 'manual',
+      });
+      const exact = await memoryObserve({ text: 'MCP schema for every client', scope: 'global' });
+      const query = { query: 'MCP schema', limit: 2 };
+      const ranked = await memoryFind(query, project);
+      expect(ranked.data).toMatchObject({
+        results: [
+          { id: (exact.data as ObserveBrainResult).id, scope: 'global' },
+          { id: 'O-project' },
+        ],
+      });
+      await local.addObservation({
+        id: 'O-exact',
+        type: 'discovery',
+        title: 'Local MCP schema',
+        narrative: 'Current client parameters',
+        sourceType: 'manual',
+      });
+      const tied = await memoryFind({ ...query, limit: 1 }, project);
+      expect(tied.data).toMatchObject({ results: [{ id: 'O-exact' }] });
+    });
+
+    it('preserves literal wildcards, table filters, retirement and project-only filters', async () => {
+      const title = 'Lookup key_100%';
+      const saved = await memoryObserve({ title, text: 'Handle renewals', scope: 'global' });
+      const id = (saved.data as ObserveBrainResult).id;
+      await memoryObserve({ title: 'Lookup keyX1000', text: 'Other renewals', scope: 'global' });
+      await memoryDecisionStore({
+        decision: title,
+        rationale: 'Record renewals',
+        scope: 'global',
+      });
+      const query = 'key_100% renewals';
+      const lookup = { query, tables: ['observations'] };
+      expect((await memoryFind(lookup, project)).data).toMatchObject({ results: [{ id }] });
+      expect((await memoryFind({ query, tables: ['decisions'] }, project)).data).toMatchObject({
+        results: [{ type: 'decision', scope: 'global' }],
+      });
+      expect((await memoryFind({ ...lookup, agent: 'other' }, project)).data).toMatchObject({
+        results: [],
+      });
+      (await globalDb())
+        .prepare("UPDATE main.brain_observations SET invalid_at = datetime('now') WHERE id = ?")
+        .run(id);
+      expect((await memoryFind(lookup, project)).data).toMatchObject({ results: [] });
+      expect((await memoryFind({ ...lookup, includeHistory: true }, project)).data).toMatchObject({
+        results: [{ id }],
+      });
+    });
   });
 
   it('a LIKE wildcard in the query matches literally', async () => {
