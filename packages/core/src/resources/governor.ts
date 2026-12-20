@@ -74,6 +74,8 @@ import {
   criticalMemoryReading,
   evaluateMemoryGate,
   externalPressureFix,
+  isCriticalMemoryForLight,
+  LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES,
   type MemoryGateReporter,
 } from './pressure-gate.js';
 import { parentRunJob } from './run-admission.js';
@@ -83,7 +85,12 @@ import {
   sendResourceAdmit,
   sendResourceRelease,
 } from './supervisor-admit.js';
-import { TOP_MEMORY_COUNT, topMemoryConsumers, withProjects } from './top-memory.js';
+import {
+  aggregateMemoryConsumers,
+  TOP_MEMORY_COUNT,
+  topMemoryConsumers,
+  withProjects,
+} from './top-memory.js';
 
 let _log: ReturnType<typeof getLogger> | null = null;
 function log(): ReturnType<typeof getLogger> {
@@ -239,7 +246,17 @@ export function computeClassBudget(
 
   if (isLedgerClass(cls)) {
     const share = budgetShare(sample, evaluateMemoryGate(sample, false).refuse);
-    if (share === 'none') return 0;
+    if (share === 'none') {
+      if (cls === 'light') {
+        const reclaimable = sample.darwinMemory?.reclaimableBytes ?? sample.memAvailableBytes;
+        return !isCriticalMemoryForLight(sample) &&
+          reclaimable !== null &&
+          reclaimable >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES
+          ? 1
+          : 0;
+      }
+      return 0;
+    }
     if (share === 'one') return 1;
     const capacity = admissionCapacityBytes(totalBytes);
     const footprint = Math.min(footprintForClass(cls, totalBytes), capacity);
@@ -534,10 +551,11 @@ export async function takeAgentSessionLease(
   const reading = resolveGovernorMode() === 'off' ? null : criticalMemoryReading(sample);
   // The critical-memory veto has its own criterion, independent of the heavy gate's latch.
   if (reading !== null) {
-    const top = opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT));
+    const top = opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 5));
     const listed = (top() ?? []).filter((p) => p.pid !== process.pid);
     // Name each one's project (T14206); an injected list holds no real pids.
-    const processes = opts.topMemory === undefined ? withProjects(listed) : listed;
+    const named = opts.topMemory === undefined ? withProjects(listed) : listed;
+    const processes = aggregateMemoryConsumers(named, TOP_MEMORY_COUNT);
     const details = externalPressureDetails(
       { ...reading, topConsumers: { sampledAtMs: Date.now(), processes } },
       0,
@@ -648,7 +666,11 @@ async function admitThroughLedger(
   const fixed = opts.sample;
   const monitor = opts.monitor;
   const out = await admit(
-    { label: `class:${cls}`, footprintBytes: footprintForClass(cls, opts.totalMemBytes) },
+    {
+      label: `class:${cls}`,
+      footprintBytes: footprintForClass(cls, opts.totalMemBytes),
+      ...(cls === 'light' ? { boundedLight: true } : {}),
+    },
     {
       wait: opts.blocking ?? true,
       timeoutMs: opts.timeoutMs ?? 3_600_000,

@@ -38,16 +38,26 @@ import {
   entryCharge,
   entryLiveness,
   entryVerdict,
+  EXTERNAL_HOLD_DECAY_MS,
+  footprintForClass,
   footprintForTool,
   GIB,
   gitHookInstalled,
   HEAVY_FOOTPRINT_BYTES,
+  INITIAL_EXTERNAL_HOLD,
+  isExternallyHeld,
   isLatchedBelowRefuse,
+  isLedgerClass,
   LEDGER_HEARTBEAT_MS,
   LEDGER_HEARTBEAT_STALE_MS,
   LEDGER_ORPHAN_MS,
   LEDGER_RESERVATION_MS,
   type LedgerEntry,
+  LIGHT_CALIBRATED_MARGIN,
+  LIGHT_CALIBRATED_MIN_BYTES,
+  LIGHT_FOOTPRINT_BYTES,
+  LIGHT_NATIVE_FOOTPRINT_BYTES,
+  LIGHT_TREE_CEILING_BYTES,
   lightBudgetShare,
   nextCharge,
   type ProcessFacts,
@@ -63,6 +73,7 @@ import {
   suspectCycle,
   TINY_LANE_SLOTS,
   TINY_LANE_WINDOWS,
+  updateExternalHold,
   URGENT_AGING_MS,
 } from '../admission-ledger.js';
 import type { ResourceSample } from '../backend.js';
@@ -4282,5 +4293,334 @@ describe('a scoped build is charged its own plan, not a whole heavy run (T13759)
     expect(pass(bytes)).toEqual(['build', 'commit']);
     // Before T13759 each was charged 24 GiB, the whole halved budget: one at a time.
     expect(pass(24 * GIB)).toEqual(['build']);
+  });
+});
+
+describe('external memory pressure visibility, fail-fast, measuredSmall, and bounded --class light (T15243)', () => {
+  const MIB = 1024 ** 2;
+
+  it('AC1: waiting on memory pressure immediately reports queue position (N of M), aggregated external holders, and uses live seenDoc for holderReport', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15243-ac1-'));
+    _resetMemoryGateForTest();
+    let t = Date.now();
+    const pressureLines: string[] = [];
+    const notices: string[] = [];
+    // Seed an earlier waiter so our waiter is position 2 of 2 on t=0.
+    const earlier = entry({
+      id: 'earlier-waiter',
+      pid: 999_001,
+      startedAt: 'start-999001',
+      enqueuedAtMs: t - 5_000,
+      heartbeatAtMs: t,
+      footprintBytes: 6 * GIB,
+    });
+    const probe: PidProbe = {
+      liveness: (p) => (p === 999_001 || p === process.pid ? 'alive' : 'gone'),
+      groupLiveness: () => 'gone',
+      startedAt: (p) => `start-${p}`,
+    };
+    const commonBase = {
+      dir,
+      capacityBytes: 16 * GIB,
+      probe,
+      env: {},
+      facts: { ancestorsOf: () => [], groupOf: () => null, startedAt: () => null },
+      now: () => t,
+    };
+    try {
+      // Seed the ledger with an earlier waiting entry via a non-blocking pressure check isn't persisted,
+      // so write a valid v1 ledger doc directly with the earlier waiter.
+      writeFileSync(
+        join(dir, 'ledger.json'),
+        JSON.stringify({ version: 1, entries: [earlier], pressure: null }),
+      );
+      let topCall = 0;
+      const topMemory = () => {
+        topCall++;
+        return topCall === 1
+          ? [
+              { pid: 83406, command: 'RobloxStudio', footprintBytes: Math.round(3.15 * GIB) },
+              { pid: 91990, command: 'RobloxStudio', footprintBytes: Math.round(3.11 * GIB) },
+              { pid: 87392, command: 'RobloxStudio', footprintBytes: Math.round(3.1 * GIB) },
+              { pid: 100, command: 'loginwindow', footprintBytes: Math.round(2.1 * GIB) },
+            ]
+          : [{ pid: 555, command: 'Blender', footprintBytes: Math.round(11.0 * GIB) }];
+      };
+      const out = await admit(
+        { label: 'run:test-run', footprintBytes: 6 * GIB },
+        {
+          ...commonBase,
+          wait: true,
+          timeoutMs: 90_000,
+          externalPressureAfterMs: 600_000,
+          sample: async () => sampleAt(40),
+          topMemory,
+          sleep: async (ms) => {
+            t += Math.max(ms, 2_000);
+          },
+          memoryPressure: memoryGateReporter((l) => pressureLines.push(l), 'test-run job', {
+            now: () => t,
+          }),
+          notice: (l) => notices.push(l),
+        },
+      );
+      expect(out.admitted).toBe(false);
+      // t=0 notice immediately names position 2 of 2 and aggregated RobloxStudio × 3.
+      expect(pressureLines[0]).toContain('position 2 of 2');
+      expect(pressureLines[0]).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+      expect(pressureLines[0]).toContain('loginwindow pid 100 2.1 GiB');
+      // After 60s, holderReport uses live seenDoc (not stale first.doc), so it reflects the refreshed top consumer.
+      expect(notices.some((n) => n.includes('Blender pid 555 11.0 GiB'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      _resetMemoryGateForTest();
+    }
+  });
+
+  it('AC3: isExternallyHeld ignores latch-admitted light runs and updateExternalHold uses cumulative hold time with 30s decay', () => {
+    const reading = {
+      score: 40,
+      fullStall: 0,
+      refuseAbove: 25,
+      resumeAtOrBelow: 15,
+      latched: true,
+      memAvailableBytes: 4 * GIB,
+      summary: 'warning',
+    };
+    const latchLight = entry({
+      id: 'light',
+      state: 'admitted',
+      admittedAtMs: 100,
+      admittedBy: 'latch',
+      footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const heavyHolder = entry({
+      id: 'heavy',
+      state: 'admitted',
+      admittedAtMs: 100,
+      footprintBytes: 6 * GIB,
+    });
+    // Latch-admitted light run does NOT clear externallyHeld.
+    expect(isExternallyHeld(reading, [latchLight])).toBe(true);
+    // Real CLEO heavy holder DOES clear externallyHeld.
+    expect(isExternallyHeld(reading, [heavyHolder])).toBe(false);
+    // Latched below refuse (score <= 25) is not externally held.
+    expect(isExternallyHeld({ ...reading, score: 20 }, [])).toBe(false);
+
+    // Cumulative hold time survives a 10s flicker (< 30s decay) and reaches 120s quickly.
+    let s = INITIAL_EXTERNAL_HOLD;
+    s = updateExternalHold(s, true, 0);
+    s = updateExternalHold(s, true, 60_000);
+    expect(s.accumulatedMs).toBe(60_000);
+    s = updateExternalHold(s, false, 65_000); // flicker starts
+    s = updateExternalHold(s, true, 75_000); // resumes after 10s (< EXTERNAL_HOLD_DECAY_MS)
+    expect(s.accumulatedMs).toBe(65_000);
+    s = updateExternalHold(s, true, 130_000);
+    expect(s.accumulatedMs).toBe(120_000);
+
+    // Continuous non-held >= EXTERNAL_HOLD_DECAY_MS resets accumulated hold time.
+    s = updateExternalHold(s, false, 131_000);
+    s = updateExternalHold(s, false, 131_000 + EXTERNAL_HOLD_DECAY_MS);
+    expect(s.accumulatedMs).toBe(0);
+  });
+
+  it('AC3: heavy waiter fails fast with E_RESOURCE_EXTERNAL_PRESSURE even when latch light runs execute and pressure flickers briefly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15243-ac3-'));
+    _resetMemoryGateForTest();
+    let t = Date.now();
+    const t0 = t;
+    const probe: PidProbe = {
+      liveness: () => 'alive',
+      groupLiveness: () => 'gone',
+      startedAt: (p) => `start-${p}`,
+    };
+    try {
+      // An active latch-admitted light check sits in the ledger the whole time.
+      const activeLight = entry({
+        id: 'active-light',
+        pid: 888_001,
+        startedAt: 'start-888001',
+        state: 'admitted',
+        admittedAtMs: t,
+        heartbeatAtMs: t,
+        admittedBy: 'latch',
+        footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+        boundedLight: true,
+      });
+      writeFileSync(
+        join(dir, 'ledger.json'),
+        JSON.stringify({ version: 1, entries: [activeLight], pressure: null }),
+      );
+      // Pressure flickers briefly to 22 (latched below refuse) around t=60s for 8s,
+      // then stays at 40 — must still fail fast near ~2m, not stall to 10m timeout.
+      const out = await admit(
+        { label: 'run:test-run', footprintBytes: 6 * GIB },
+        {
+          dir,
+          capacityBytes: 16 * GIB,
+          probe,
+          env: {},
+          facts: { ancestorsOf: () => [], groupOf: () => null, startedAt: () => null },
+          wait: true,
+          timeoutMs: 600_000,
+          now: () => t,
+          sample: async () => {
+            const elapsed = t - t0;
+            const score = elapsed >= 60_000 && elapsed < 68_000 ? 22 : 40;
+            return sampleAt(score);
+          },
+          topMemory: () => [{ pid: 83406, command: 'RobloxStudio', footprintBytes: 9 * GIB }],
+          sleep: async (ms) => {
+            t += Math.max(ms, 2_000);
+          },
+        },
+      );
+      expect(out.admitted).toBe(false);
+      if (!out.admitted) {
+        expect(out.refusal.externalPressure).toBeDefined();
+        expect(out.refusal.externalPressure?.waitedMs).toBeLessThan(180_000);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      _resetMemoryGateForTest();
+    }
+  });
+
+  it('AC4: planRunFootprint bounds --class light (512 MiB native / 1 GiB test, 1 GiB heap, 1 worker, 1.5 GiB ceiling, calibrated)', () => {
+    expect(isLedgerClass('light')).toBe(true);
+    expect(footprintForClass('light', 64 * GIB)).toBe(LIGHT_FOOTPRINT_BYTES);
+
+    const stylua = planRunFootprint('light', ['stylua', '--check', 'src'], {}, 64);
+    expect(stylua.footprintBytes).toBe(LIGHT_NATIVE_FOOTPRINT_BYTES);
+    expect(stylua.treeCeilingBytes).toBe(LIGHT_TREE_CEILING_BYTES);
+    expect(stylua.overlay.NODE_OPTIONS).toContain('--max-old-space-size=1024');
+    expect(stylua.overlay.VITEST_MAX_WORKERS).toBe('1');
+    expect(stylua.resources?.heapMb).toBe(1024);
+    expect(stylua.resources?.workers).toBe(1);
+
+    // Single-file unit test under --class light: 1 GiB static, clamped inherited heap/workers.
+    const vitest = planRunFootprint(
+      'light',
+      ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+      { NODE_OPTIONS: '--max-old-space-size=8192', VITEST_MAX_WORKERS: '8' },
+      64,
+    );
+    expect(vitest.footprintBytes).toBe(LIGHT_FOOTPRINT_BYTES);
+    expect(vitest.treeCeilingBytes).toBe(LIGHT_TREE_CEILING_BYTES);
+    expect(vitest.overlay.NODE_OPTIONS).toContain('--max-old-space-size=1024');
+    expect(vitest.overlay.VITEST_MAX_WORKERS).toBe('1');
+    expect(vitest.resources?.clamped.length).toBeGreaterThanOrEqual(2);
+
+    // Calibrated peak: max(4 MiB, ceil(peak * 1.5)) (D11296 Q9).
+    const calibratedStylua = planRunFootprint(
+      'light',
+      ['stylua', '--check', 'src'],
+      {},
+      64,
+      undefined,
+      undefined,
+      '/repo',
+      undefined,
+      { commandPeak: () => 2 * MIB },
+    );
+    expect(calibratedStylua.footprintBytes).toBe(LIGHT_CALIBRATED_MIN_BYTES);
+
+    const calibratedVitest = planRunFootprint(
+      'light',
+      ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+      {},
+      64,
+      undefined,
+      undefined,
+      '/repo',
+      undefined,
+      { commandPeak: () => 330 * MIB },
+    );
+    expect(calibratedVitest.footprintBytes).toBe(Math.ceil(330 * MIB * LIGHT_CALIBRATED_MARGIN));
+  });
+
+  it('AC4: bounded --class light runs under external pressure (reclaimable >= 2 GiB, D11296 Q9 Option C swap exemption) while heavy classes wait, and measuredSmall <= LIGHT_FOOTPRINT_BYTES works', () => {
+    const heavy = entry({ id: 'heavy', enqueuedAtMs: 1, footprintBytes: 12 * GIB });
+    const light = entry({
+      id: 'light',
+      enqueuedAtMs: 2,
+      footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const light2 = entry({
+      id: 'light2',
+      enqueuedAtMs: 3,
+      footprintBytes: LIGHT_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const measuredAt1GiB = entry({
+      id: 'measured-1gib',
+      enqueuedAtMs: 4,
+      footprintBytes: LIGHT_FOOTPRINT_BYTES,
+      planBytes: 12 * GIB,
+    });
+
+    // Under external pressure with 2 GiB reclaimable (non-critical): 1 bounded light runs, heavy waits.
+    const pass1 = schedulePass([heavy, light, light2], {
+      capacityBytes: 48 * GIB,
+      share: 'none',
+      lightShare: 'none',
+      nowMs: 1_000,
+      latchedBelowRefuse: false,
+      reclaimableBytes: 2 * GIB,
+      criticalMemory: false,
+      criticalMemoryForLight: false,
+    });
+    expect(admittedIds(pass1)).toEqual(['light']);
+    expect(pass1.find((e) => e.id === 'light')?.admittedBy).toBe('latch');
+    expect(pass1.find((e) => e.id === 'heavy')?.state).toBe('waiting');
+    expect(pass1.find((e) => e.id === 'light2')?.state).toBe('waiting');
+
+    // Below 2 GiB reclaimable: bounded --class light does NOT run.
+    expect(
+      admittedIds(
+        schedulePass([light], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: Math.round(1.9 * GIB),
+          criticalMemory: false,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual([]);
+
+    // D11296 Q9 Option C: criticalMemory=true (macOS swap >=90% at warning),
+    // criticalMemoryForLight=false (reclaimable >= 4 GiB): bounded light runs, heavy & general wait.
+    expect(
+      admittedIds(
+        schedulePass([heavy, measuredAt1GiB, light], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: 6 * GIB,
+          criticalMemory: true,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual(['light']);
+
+    // Fixed measuredSmall predicate: footprintBytes === LIGHT_FOOTPRINT_BYTES with planBytes passes when CLEO is idle!
+    expect(
+      admittedIds(
+        schedulePass([heavy, measuredAt1GiB], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: 4 * GIB,
+          criticalMemory: false,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual(['measured-1gib']);
   });
 });

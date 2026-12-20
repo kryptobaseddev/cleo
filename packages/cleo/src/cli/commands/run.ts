@@ -154,13 +154,13 @@ export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Bounded light checks (--class light|lint|check) run with 1 GiB heap, 1 worker, and a 1.5 GiB tree ceiling. Servers and watchers: cleo run --class server -- <command...> (supervised)',
   },
   args: {
     class: {
       type: 'string',
       description:
-        'Resource class: test, build, typecheck, install, scan, full-build, db (default: inferred from the command), or server: start a long-lived server under supervision in the background (T15059)',
+        'Resource class: light (aliases: lint, check — bounded 1 GiB heap, 1 worker, 1.5 GiB tree ceiling), test, build, typecheck, install, scan, full-build, db (default: inferred from the command), or server: start a long-lived server under supervision in the background (T15059)',
     },
     'ceiling-mb': {
       type: 'string',
@@ -373,8 +373,16 @@ export const runCommand = defineCommand({
         ...projectRootOption(),
       },
     );
-    const { overlay, resources, footprintBytes, footprintReason, namedFiles, hookKey, planBytes } =
-      plan;
+    const {
+      overlay,
+      resources,
+      footprintBytes,
+      footprintReason,
+      namedFiles,
+      hookKey,
+      planBytes,
+      treeCeilingBytes,
+    } = plan;
     if (resources !== null) {
       notice(
         `planned resources: ${resources.summary}`,
@@ -413,6 +421,7 @@ export const runCommand = defineCommand({
         notice,
         ...(footprintBytes !== undefined ? { footprintBytes } : {}),
         ...(planBytes !== undefined ? { planBytes } : {}),
+        ...(treeCeilingBytes !== undefined ? { treeCeilingBytes } : {}),
         footprintReason,
         ...(namedFiles !== null ? { scope: 'narrowed' as const } : {}),
       }).finally(() => pushHook?.release());

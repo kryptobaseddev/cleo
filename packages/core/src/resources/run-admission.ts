@@ -711,6 +711,7 @@ export function processTreeUsage(rootPid: number, withCommands = false): Process
 
 /** Default maximum wall time of an admitted run, per class (T13563). */
 export const RUN_MAX_WALL_MS: Readonly<Partial<Record<ResourceClass, number>>> = {
+  light: 10 * 60_000,
   'test-run': 60 * 60_000,
   'scoped-build': 30 * 60_000,
   'full-build': 60 * 60_000,
