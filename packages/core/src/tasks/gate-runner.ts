@@ -77,6 +77,7 @@ import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/pa
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
+import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import { truncateString } from '../render/helpers.js';
@@ -89,6 +90,7 @@ import { captureWrapped } from '../resources/spawn-wrapper.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { acItemToText, acTextHash } from './ac-table.js';
+import { createTaskCommandContext } from './command-context.js';
 import { commandGateCmdProblem } from './command-gate-cmd.js';
 import { testGateArgv } from './command-line.js';
 import { resolveCanonicalProjectRoot } from './evidence.js';
@@ -649,10 +651,13 @@ async function runGateBatch(
   const deregister = registerTeardownAbort(controller);
   const deadlineAt =
     execution?.deadlineAt ?? Date.now() + unownedAdmissionMs(snapshot, options.env);
+  const processContext = createTaskCommandContext(projectRoot, treeRoot).process(
+    options.env ?? process.env,
+  );
   const batch: GateCaptureContext = {
     admissionReserveMs: reserveMs ?? admissionReserveMs(deadlineAt - Date.now()),
-    cwd: treeRoot,
-    env: { ...(options.env ?? process.env) },
+    cwd: processContext.cwd,
+    env: processContext.env,
     execution: {
       deadlineAt,
       signal: execution
@@ -780,7 +785,7 @@ async function runGateBatch(
                   )
                 : null;
             throw new Error(
-              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}${mergedGateCommit(gateRoot) && options.taskId ? ` Run \`${mergedGateVerifyCommand(options.taskId, projectRoot, mergedGateCommit(gateRoot)!, parsed.req)}\`.` : ''}`,
+              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}${mergedGateCommit(gateRoot) && options.taskId ? ` Run \`${mergedGateVerifyCommand(options.taskId, projectRoot, gateRoot, mergedGateCommit(gateRoot)!, parsed.req)}\`.` : ''}`,
             );
           }
           if (mergedGateCommit(gateRoot) && isCacheableGate(parsed))
@@ -792,7 +797,10 @@ async function runGateBatch(
               i,
               gateRoot,
               options.skipManual ?? true,
-              { ...batch, cwd: gateRoot },
+              {
+                ...batch,
+                ...createTaskCommandContext(projectRoot, gateRoot).process(batch.env),
+              },
               projectRoot,
             )),
             source: 'executed',
@@ -968,6 +976,7 @@ export class TypedRevalidationError extends Error {
  * to the merge's tree hash and tree-relative inputs, never to the path.
  *
  * @param taskId - Task whose gate must run.
+ * @param storeRoot - CLEO project root that owns the task store.
  * @param root - Existing repository from which to create the checkout.
  * @param mergeSha - Immutable merge commit to verify.
  * @param req - Optional requirement to run alone.
@@ -975,10 +984,12 @@ export class TypedRevalidationError extends Error {
  */
 export function mergedGateVerifyCommand(
   taskId: string,
+  storeRoot: string,
   root: string,
   mergeSha: string,
   req?: string,
 ): string {
+  const context = createTaskCommandContext(storeRoot, root);
   const nodeModules = join(root, 'node_modules');
   const checkout = '"$cleo_gate_checkout"';
   // T15068: the checkout lives in CLEO's scratch root with a registry record
@@ -997,30 +1008,30 @@ export function mergedGateVerifyCommand(
     // The owner's start time, so a reused pid is not mistaken for the owner.
     `"$(TZ=UTC LC_ALL=C LANG=C ps -o lstart= -p $$ 2>/dev/null)"`;
   return (
-    `( mkdir -p ${shellArg(scratchRoot)} && ` +
-    `cleo_gate_checkout=$(mktemp -d ${shellArg(join(scratchRoot, 'tasks-gate-runner-gate-checkout-XXXXXX'))}) && ` +
-    `${record} && git -C ${shellArg(root)} worktree add --detach ${checkout} ${shellArg(mergeSha)} || exit; ` +
+    `( mkdir -p ${shellQuoteAlways(scratchRoot)} && ` +
+    `cleo_gate_checkout=$(mktemp -d ${shellQuoteAlways(join(scratchRoot, 'tasks-gate-runner-gate-checkout-XXXXXX'))}) && ` +
+    `${record} && git -C ${shellQuoteAlways(root)} worktree add --detach ${checkout} ${shellQuoteAlways(mergeSha)} || exit; ` +
     `cleo_gate_cleanup() { ` +
     // Untracked, non-ignored install artefacts only; a quoted (unusual) path matches no pattern and is kept.
     `git -C ${checkout} ls-files --others --exclude-standard --directory | while IFS= read -r p; do ` +
     `case "$p" in node_modules|node_modules/|*/node_modules|*/node_modules/|.pnpm-store|.pnpm-store/) ` +
     // No trailing slash: rm -rf on "link/" could follow the root node_modules link.
     `rm -rf "$cleo_gate_checkout/\${p%/}";; esac; done; ` +
-    `git -C ${shellArg(root)} worktree remove ${checkout} && rm -f "$cleo_gate_checkout.json" || ` +
+    `git -C ${shellQuoteAlways(root)} worktree remove ${checkout} && rm -f "$cleo_gate_checkout.json" || ` +
     `echo "cleo: kept the gate checkout $cleo_gate_checkout (git worktree remove refused)" >&2; }; ` +
     `trap 'cleo_gate_cleanup; exit 130' INT; trap 'cleo_gate_cleanup; exit 143' TERM; ` +
     `( cd ${checkout} && ` +
     // The store path is relative: the shell, not this string, knows the checkout.
     `if [ -f pnpm-lock.yaml ]; then ${workerInstallCommand('.')}; ` +
     // Other managers (npm, Yarn, Bun) keep one root node_modules: link the source checkout's.
-    `elif [ -d ${shellArg(nodeModules)} ] && [ ! -e node_modules ]; then ln -s ${shellArg(nodeModules)} node_modules; fi && ` +
-    `cleo verify ${taskId} --run${req ? ` --req ${shellArg(req)}` : ''} ); ` +
+    `elif [ -d ${shellQuoteAlways(nodeModules)} ] && [ ! -e node_modules ]; then ln -s ${shellQuoteAlways(nodeModules)} node_modules; fi && ` +
+    `${context.cleoHere(`cleo verify ${taskId} --run${req ? ` --req ${shellQuoteAlways(req)}` : ''}`)} ); ` +
     `cleo_gate_status=$?; trap - INT TERM; cleo_gate_cleanup; exit "$cleo_gate_status" )`
   );
 }
 
 /** Exact command that re-records testsPassed (re-running typed gates) in `tree`. */
-function reverifyCommand(task: Task, tree: string): string {
+function reverifyCommand(task: Task, tree: string, storeRoot: string): string {
   const atoms = (task.verification?.evidence?.testsPassed?.atoms ?? []).flatMap((atom) => {
     switch (atom.kind) {
       case 'tool':
@@ -1036,7 +1047,9 @@ function reverifyCommand(task: Task, tree: string): string {
     }
   });
   const evidence = atoms.length > 0 ? atoms.join(';') : 'tool:test';
-  return `cd '${tree.replace(/'/g, `'\\''`)}' && cleo verify ${task.id} --gate testsPassed --evidence '${evidence}'`;
+  return createTaskCommandContext(storeRoot, tree).cleo(
+    `cleo verify ${task.id} --gate testsPassed --evidence ${shellQuoteAlways(evidence)}`,
+  );
 }
 
 /**
@@ -1055,7 +1068,7 @@ function assertTreeEquivalent(
   invocation: AcceptanceGateInvocation | undefined,
   artifacts: readonly AcceptanceGateArtifact[],
 ): void {
-  const fix = reverifyCommand(task, tree);
+  const fix = reverifyCommand(task, tree, projectRoot);
   const mergeCommit = mergedGateCommit(tree);
   if (mergeCommit) {
     const verifiedTree = gitOut(tree, ['rev-parse', `${bound.headSha}^{tree}`]);
@@ -1072,7 +1085,7 @@ function assertTreeEquivalent(
     // @sync-invariant none:input-shape a stored typed pass must prove the immutable merge inputs before completion
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel} ${bound.treeHash ? `inputs do not match merge commit ${mergeCommit.slice(0, 12)}` : 'has no recorded tree hash; re-run verification to migrate the stored pass'}`,
-      mergedGateVerifyCommand(task.id, projectRoot, mergeCommit, gateLabel),
+      mergedGateVerifyCommand(task.id, projectRoot, tree, mergeCommit, gateLabel),
     );
   }
   const real = (p: string): string => {
@@ -1549,11 +1562,6 @@ function describeTypedDrift(
   return `${parts.join('; ') || 'inputs changed'} since verification`;
 }
 
-/** `value` single-quoted for a POSIX shell. */
-function shellArg(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 /**
  * The cheapest command that re-binds a task's typed results in `tree`
  * (T14063): re-record a gate whose evidence runs nothing (`implemented`, when
@@ -1561,7 +1569,7 @@ function shellArg(value: string): string {
  * `--run-typed`, which re-runs only the typed gates no current pass covers.
  * Otherwise it re-records testsPassed ({@link reverifyCommand}).
  */
-function rebindCommand(task: Task, tree: string): string {
+function rebindCommand(task: Task, tree: string, storeRoot: string): string {
   const atoms = task.verification?.evidence?.implemented?.atoms ?? [];
   const cheap = atoms.map((atom) => {
     switch (atom.kind) {
@@ -1579,9 +1587,12 @@ function rebindCommand(task: Task, tree: string): string {
         return null;
     }
   });
+  const context = createTaskCommandContext(storeRoot, tree);
   if (cheap.length === 0 || cheap.some((atom) => atom === null))
-    return `${reverifyCommand(task, tree)} --run-typed`;
-  return `cd ${shellArg(tree)} && cleo verify ${task.id} --gate implemented --evidence ${shellArg(cheap.join(';'))} --run-typed`;
+    return `${reverifyCommand(task, tree, storeRoot)} --run-typed`;
+  return context.cleo(
+    `cleo verify ${task.id} --gate implemented --evidence ${shellQuoteAlways(cheap.join(';'))} --run-typed`,
+  );
 }
 
 /** Revalidate the stored result of the typed gate at `index`; throws when it does not stand. */
@@ -1632,7 +1643,7 @@ async function revalidateTypedResult(
       // @sync-invariant none:input-shape legacy receipts without a captured tree cannot prove the merge tree
       throw new TypedRevalidationError(
         `Typed requirement ${gate.req ?? index} has no clean-tree proof; re-run verification to migrate the stored pass`,
-        mergedGateVerifyCommand(task.id, root, mergedGateCommit(tree)!, gate.req),
+        mergedGateVerifyCommand(task.id, root, tree, mergedGateCommit(tree)!, gate.req),
       );
     assertTreeEquivalent(
       task,
@@ -1661,7 +1672,7 @@ async function revalidateTypedResult(
   // @sync-invariant none:input-shape a typed result whose inputs moved in its own tree is refused before the completion write; nothing is written
   throw new TypedRevalidationError(
     `Typed requirement ${label} ${binding.artifacts.length < artifacts.length ? 'input inventory predates test-file capture; re-run verification to migrate the stored pass' : describeTypedDrift(binding, invocation, artifacts, tree)}`,
-    rebindCommand(task, tree),
+    rebindCommand(task, tree, root),
   );
 }
 
