@@ -104,7 +104,7 @@ function commandAfterDashes(rawArgs: readonly string[]): string[] {
 async function exitAfterOutput(code: number): Promise<never> {
   await Promise.all(
     [process.stdout, process.stderr].map((stream) => {
-      if (!stream.writableLength || !stream.writable) return;
+      if (!stream.writableLength || !stream.writable) return Promise.resolve();
       return new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 2000);
         stream.write('', () => {
