@@ -23,9 +23,11 @@ import type { EngineResult } from '../engine-result.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
+import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
+import type { BoundSessionResolution } from '../store/session-store.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
@@ -1007,6 +1009,14 @@ export async function memoryFetch(
  * @remarks
  * Creates a new observation entry in brain.db with an O-prefixed ID.
  * Optionally refreshes the memory bridge after storing.
+ * Omitted project metadata comes from the declared project identity; omitted
+ * session and agent metadata describe this capture's active, bound publisher.
+ * Supplied provenance retains its existing validation and is never replaced.
+ * Optional caller lookup failures warn without blocking a global write.
+ * Unattended sentient daemons do not borrow an inherited terminal/environment
+ * identity; an active request-scoped connection can still identify its caller.
+ * Attribution of processing work to its live caller does not invent the
+ * authorship or derivation sources of the facts being processed.
  *
  * @example
  * ```typescript
@@ -1051,18 +1061,65 @@ export async function memoryObserve(
   // T13949: process lessons are cross-project, so they default to the main brain.
   const scope = params.scope ?? (params.type === 'lesson' ? 'global' : undefined);
   try {
+    let captureParams = params;
+    if (
+      params.project === undefined ||
+      params.sourceSessionId === undefined ||
+      params.agent === undefined
+    ) {
+      let contextRoot: string | undefined;
+      try {
+        contextRoot = resolveRoot(projectRoot);
+      } catch {
+        // Global capture also works outside a project; project writes retain their refusal below.
+      }
+      if (contextRoot) {
+        const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+        const identity = readDeclaredProjectIdentity(contextRoot);
+        if (identity) {
+          const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
+          let bound: BoundSessionResolution | null = null;
+          if (
+            (params.sourceSessionId === undefined || params.agent === undefined) &&
+            (!daemon || getCurrentConnectionSessionId() !== null)
+          ) {
+            try {
+              const { resolveBoundSession } = await import('../store/session-store.js');
+              bound = await resolveBoundSession(contextRoot);
+            } catch (error) {
+              pushWarning({
+                // @sync-invariant none:local-only lookup warning; capture continues without inferred attribution
+                code: 'W_MEMORY_CAPTURE_CONTEXT_UNAVAILABLE',
+                severity: 'warn',
+                message: `Capture continued without caller session metadata: ${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
+          }
+          const caller =
+            bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
+              ? bound.session
+              : undefined;
+          captureParams = {
+            ...params,
+            project: params.project ?? identity.projectId,
+            sourceSessionId: params.sourceSessionId ?? caller?.id,
+            agent: params.agent ?? caller?.agentIdentifier ?? undefined,
+          };
+        }
+      }
+    }
     if (scope === 'global') {
-      return { success: true, data: await observeGlobalBrain(params) };
+      return { success: true, data: await observeGlobalBrain(captureParams) };
     }
     const root = resolveRoot(projectRoot);
     const observeParams: ObserveBrainParams = {
       text: params.text,
       title: params.title,
       type: params.type as ObserveBrainParams['type'],
-      project: params.project,
-      sourceSessionId: params.sourceSessionId,
+      project: captureParams.project,
+      sourceSessionId: captureParams.sourceSessionId,
       sourceType: params.sourceType as ObserveBrainParams['sourceType'],
-      agent: params.agent,
+      agent: captureParams.agent,
       attachmentRefs: params.attachmentRefs,
       origin: params.origin,
       provenanceChain: params.provenanceChain,
@@ -1073,10 +1130,10 @@ export async function memoryObserve(
     // the async reinforcement queue for non-blocking writes (ULTRAPLAN L5).
     // All other observations use the existing synchronous path.
     let result: Awaited<ReturnType<typeof observeBrain>>;
-    if (isMentalModelObservation(observeParams) && observeParams.agent) {
+    if (isMentalModelObservation(observeParams) && params.agent) {
       result = await mentalModelQueue.enqueue(root, {
         ...observeParams,
-        agent: observeParams.agent,
+        agent: params.agent,
       });
     } else {
       result = await observeBrain(root, observeParams);
