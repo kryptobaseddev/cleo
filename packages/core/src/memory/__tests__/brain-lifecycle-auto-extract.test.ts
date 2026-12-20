@@ -29,8 +29,12 @@ vi.mock('../../store/memory-sqlite.js', () => ({
   getBrainNativeDb: mockGetBrainNativeDb,
 }));
 
-const mockStoreLearning = vi.hoisted(() => vi.fn().mockResolvedValue({ id: 'L-test-001' }));
-const mockStorePattern = vi.hoisted(() => vi.fn().mockResolvedValue({ id: 'P-test-001' }));
+const mockStoreLearning = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ id: 'L-test-001', stored: true }),
+);
+const mockStorePattern = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ id: 'P-test-001', stored: true }),
+);
 const mockCheckHashDedup = vi.hoisted(() => vi.fn().mockResolvedValue({ matched: false }));
 
 vi.mock('../learnings.js', () => ({
@@ -63,6 +67,7 @@ interface PromotionLogFixture {
   to_tier: string;
   score: number;
   fulfilled_at: string | null;
+  fulfillment_note?: string;
 }
 
 interface ObsFixture {
@@ -118,11 +123,14 @@ function buildMockNativeDb(opts: {
           get: () => undefined,
           all: () => [],
           run: (...args: unknown[]) => {
-            // args: (nowVal, logRowId) — fulfilled_at = ?, ... WHERE id = ?
+            // The last argument always identifies the fulfilled log row.
             const id = args[args.length - 1] as string;
             updateFn?.(id);
             const row = promotionLogRows.find((r) => r.id === id);
-            if (row) row.fulfilled_at = args[0] as string;
+            if (row) {
+              row.fulfilled_at = args[0] as string;
+              if (trimmed.includes('fulfillment_note = ?')) row.fulfillment_note = String(args[1]);
+            }
             return { changes: 1 };
           },
         };
@@ -138,8 +146,8 @@ afterEach(() => {
   vi.clearAllMocks();
   // Restore default mock implementations after each test
   mockCheckHashDedup.mockResolvedValue({ matched: false });
-  mockStoreLearning.mockResolvedValue({ id: 'L-test-001' });
-  mockStorePattern.mockResolvedValue({ id: 'P-test-001' });
+  mockStoreLearning.mockResolvedValue({ id: 'L-test-001', stored: true });
+  mockStorePattern.mockResolvedValue({ id: 'P-test-001', stored: true });
 });
 
 // ============================================================================
@@ -201,6 +209,35 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
     expect(result.rejected.dedup_hash).toBe(0);
     expect(result.rejected.store_error).toBe(0);
     expect(mockStoreLearning).toHaveBeenCalledTimes(6);
+  });
+
+  it('T15308 marks normalized merges fulfilled without counting them as promotions', async () => {
+    const observations = ['one', 'two', 'three'].map((title, i) => ({
+      id: `O-${i}`,
+      type: 'discovery',
+      title,
+      narrative: title,
+      created_at: '2026-04-01 00:00:00',
+      citation_count: 4,
+    }));
+    const promotionLogRows: PromotionLogFixture[] = observations.map((obs, i) => ({
+      id: `promo-${i}`,
+      observation_id: obs.id,
+      to_tier: i === 1 ? 'pattern' : 'learning',
+      score: 0.8,
+      fulfilled_at: null,
+    }));
+    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({ promotionLogRows, observations }));
+    mockStorePattern.mockResolvedValueOnce({ id: 'P-old', stored: false });
+    mockStoreLearning.mockResolvedValueOnce({ id: 'L-old', stored: false });
+    expect(await fulfillPromotionLog(PROJECT_ROOT)).toMatchObject({
+      promoted: 1,
+      merged: 2,
+      candidates: 3,
+    });
+    expect(promotionLogRows.map((r) => r.fulfillment_note)).toEqual(['merged', 'merged', 'stored']);
+    expect(promotionLogRows.every((r) => r.fulfilled_at)).toBe(true);
+    expect((await fulfillPromotionLog(PROJECT_ROOT)).promoted).toBe(0);
   });
 
   it('skips observations with no narrative or title', async () => {

@@ -814,8 +814,10 @@ export interface AutoExtractMetrics {
   invocations: number;
   /** Rows that passed dedup and were eligible for storage. */
   candidates: number;
-  /** Rows successfully written to brain_learnings or brain_patterns. */
+  /** New rows inserted into brain_learnings or brain_patterns. */
   promoted: number;
+  /** Existing rows matched by normalized content after a hash miss. */
+  merged: number;
   /** Per-reason rejection counts. */
   rejected: {
     already_fulfilled: number;
@@ -1490,6 +1492,7 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
     invocations: 0,
     candidates: 0,
     promoted: 0,
+    merged: 0,
     rejected: {
       already_fulfilled: 0,
       store_error: 0,
@@ -1620,35 +1623,39 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
 
     // Store in the appropriate typed table
     try {
+      let stored: boolean;
       if (logRow.to_tier === 'pattern') {
         const { storePattern } = await import('./patterns.js');
-        await storePattern(projectRoot, {
+        const result = await storePattern(projectRoot, {
           type: 'workflow',
           pattern: content,
           context: obs.title,
           _skipGate: true,
         });
+        stored = result.stored;
       } else {
         // learning (includes 'learning' and 'decision' → brain_learnings)
         const { storeLearning } = await import('./learnings.js');
-        await storeLearning(projectRoot, {
+        const result = await storeLearning(projectRoot, {
           insight: content,
           source: `promotion-log:${logRow.id}`,
           confidence: Math.min(logRow.score, 1.0),
           actionable: obs.type === 'bugfix' || obs.type === 'discovery',
           _skipGate: true,
         });
+        stored = result.stored;
       }
 
-      metrics.promoted++;
+      if (stored) metrics.promoted++;
+      else metrics.merged++;
 
       // Mark log row as fulfilled
       try {
         nativeDb
           .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = 'stored' WHERE id = ?`,
+            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = ? WHERE id = ?`,
           )
-          .run(now, logRow.id);
+          .run(now, stored ? 'stored' : 'merged', logRow.id);
       } catch {
         /* best-effort — fulfilled_at column may not exist in older schema */
       }

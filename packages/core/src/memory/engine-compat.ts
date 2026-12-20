@@ -21,6 +21,7 @@ import type {
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { EngineResult } from '../engine-result.js';
+import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
@@ -1257,13 +1258,7 @@ export async function memoryPatternStore(
     const result = await storePattern(root, params);
     return { success: true, data: result };
   } catch (error) {
-    return {
-      success: false,
-      error: {
-        code: 'E_PATTERN_STORE',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    return cleoErrorToEngineResult(error, 'E_PATTERN_STORE', String(error));
   }
 }
 
@@ -1359,13 +1354,7 @@ export async function memoryLearningStore(
     const result = await storeLearning(root, params);
     return { success: true, data: result };
   } catch (error) {
-    return {
-      success: false,
-      error: {
-        code: 'E_LEARNING_STORE',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    return cleoErrorToEngineResult(error, 'E_LEARNING_STORE', String(error));
   }
 }
 

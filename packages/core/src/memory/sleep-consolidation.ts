@@ -958,14 +958,14 @@ async function stepStrengthenPatterns(
     try {
       const impact =
         p.impact === 'high' || p.impact === 'medium' || p.impact === 'low' ? p.impact : 'medium';
-      await storePattern(projectRoot, {
+      const saved = await storePattern(projectRoot, {
         type: 'optimization',
         pattern: p.pattern.slice(0, 500),
         context: (p.context ?? '').slice(0, 500),
         impact,
         source: SLEEP_SOURCE,
       });
-      patternsGenerated++;
+      if (saved.stored) patternsGenerated++;
     } catch {
       /* best-effort */
     }
@@ -1135,14 +1135,14 @@ async function stepGenerateInsights(
 
     try {
       // Store as a learning (cross-cutting insights are learnings, not observations)
-      await storeLearning(projectRoot, {
+      const saved = await storeLearning(projectRoot, {
         insight: insight.insight.slice(0, 500),
         source: SLEEP_SOURCE,
         confidence,
         actionable: true,
         application: 'Cross-cutting insight synthesized from clustered observations',
       });
-      insightsStored++;
+      if (saved.stored) insightsStored++;
     } catch {
       /* best-effort */
     }

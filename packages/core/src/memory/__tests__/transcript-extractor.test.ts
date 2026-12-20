@@ -31,11 +31,11 @@ vi.mock('../decisions.js', () => ({
 }));
 
 vi.mock('../patterns.js', () => ({
-  storePattern: vi.fn().mockResolvedValue({ id: 'P-mock' }),
+  storePattern: vi.fn().mockResolvedValue({ id: 'P-mock', stored: true }),
 }));
 
 vi.mock('../learnings.js', () => ({
-  storeLearning: vi.fn().mockResolvedValue({ id: 'L-mock' }),
+  storeLearning: vi.fn().mockResolvedValue({ id: 'L-mock', stored: true }),
 }));
 
 vi.mock('../brain-retrieval.js', () => ({
@@ -198,20 +198,17 @@ describe('extractTranscript', () => {
     >[0] extends string
       ? never
       : Awaited<ReturnType<typeof stat>>);
-    vi.mocked(generateObject).mockResolvedValue({
+    vi.mocked(generateObject, { partial: true }).mockResolvedValue({
       object: MOCK_EXTRACTION_RESPONSE,
-      usage: { promptTokens: 100, completionTokens: 200 },
-      finishReason: 'stop',
-      warnings: [],
-    } as Awaited<ReturnType<typeof generateObject>>);
+    });
 
     // Default: no tombstone present (allow extraction to proceed)
     const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-    vi.mocked(getBrainNativeDb).mockReturnValue({
+    vi.mocked(getBrainNativeDb, { partial: true }).mockReturnValue({
       prepare: vi.fn().mockReturnValue({
         all: vi.fn().mockReturnValue([]), // empty = no existing tombstone
       }),
-    } as ReturnType<typeof getBrainNativeDb>);
+    });
   });
 
   it('returns extraction result with correct counts', async () => {
@@ -228,6 +225,21 @@ describe('extractTranscript', () => {
     expect(result.storedCount).toBe(3);
     expect(result.rejectedCount).toBe(0);
     expect(result.deleted).toBe(true);
+  });
+
+  it('T15308 excludes citations and refused writes from the new entry count', async () => {
+    vi.mocked(storePattern, { partial: true }).mockResolvedValueOnce({
+      id: 'P-existing',
+      stored: false,
+      gateAction: 'merged',
+    });
+    vi.mocked(storeLearning).mockRejectedValueOnce(new Error('refused by the gate'));
+    const result = await extractTranscript({
+      transcriptPath: '/tmp/test-session.jsonl',
+      projectRoot: '/test/project',
+      sessionId: 'test-session-001',
+    });
+    expect(result).toMatchObject({ extractedCount: 3, storedCount: 1, rejectedCount: 2 });
   });
 
   it('routes decisions to storeDecision', async () => {
@@ -327,7 +339,7 @@ describe('extractTranscript', () => {
   });
 
   it('filters memories below importance threshold', async () => {
-    vi.mocked(generateObject).mockResolvedValue({
+    vi.mocked(generateObject, { partial: true }).mockResolvedValue({
       object: {
         memories: [
           {
@@ -346,10 +358,7 @@ describe('extractTranscript', () => {
           },
         ],
       },
-      usage: { promptTokens: 50, completionTokens: 100 },
-      finishReason: 'stop',
-      warnings: [],
-    } as Awaited<ReturnType<typeof generateObject>>);
+    });
 
     const result = await extractTranscript({
       transcriptPath: '/tmp/test-session.jsonl',
@@ -379,11 +388,11 @@ describe('extractTranscript', () => {
   it('skips already-extracted sessions (tombstone check)', async () => {
     // Mock tombstone check to return existing record
     const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-    vi.mocked(getBrainNativeDb).mockReturnValue({
+    vi.mocked(getBrainNativeDb, { partial: true }).mockReturnValue({
       prepare: vi.fn().mockReturnValue({
         all: vi.fn().mockReturnValue([{ id: 'O-existing' }]),
       }),
-    } as ReturnType<typeof getBrainNativeDb>);
+    });
 
     const result = await extractTranscript({
       transcriptPath: '/tmp/test-session.jsonl',
