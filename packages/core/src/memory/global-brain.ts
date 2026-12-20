@@ -237,21 +237,29 @@ export async function listAcceptedGlobalDecisions(limit: number): Promise<BrainC
 }
 
 /**
+ * Identify IDs that can resolve in the owner store, including when it is offline.
+ *
+ * @param id - Requested memory identifier.
+ * @returns The owner entry type, or null for a project-only or unsupported ID.
+ */
+export function globalEntryType(id: string): 'observation' | 'decision' | null {
+  return id.startsWith('O-') ? 'observation' : id.startsWith('D') ? 'decision' : null;
+}
+
+/**
  * Fetch full main-brain rows by id (observations and decisions).
  *
  * @param ids - Entry ids; ids that are neither `O-…` nor `D…` are skipped.
  * @returns The rows found, tagged `scope: 'global'`.
  */
 export async function fetchGlobalBrain(ids: readonly string[]): Promise<FetchedBrainEntry[]> {
+  if (!ids.some(globalEntryType)) return [];
   const db = await globalNativeDb();
   const out: FetchedBrainEntry[] = [];
   for (const id of ids) {
-    const [type, table] = id.startsWith('O-')
-      ? (['observation', 'brain_observations'] as const)
-      : /^D/.test(id)
-        ? (['decision', 'brain_decisions'] as const)
-        : [null, null];
-    if (!table) continue;
+    const type = globalEntryType(id);
+    if (!type) continue;
+    const table = type === 'observation' ? 'brain_observations' : 'brain_decisions';
     const row = db.prepare(`SELECT * FROM main.${table} WHERE id = ?`).get(id);
     if (row) out.push({ id, type, data: camelRow(row), scope: 'global' });
   }
