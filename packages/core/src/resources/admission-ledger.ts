@@ -2556,6 +2556,11 @@ export interface AdmitOptions {
   readonly facts?: ProcessFacts;
   /** Pid probe for liveness (tests). */
   readonly probe?: PidProbe;
+  /**
+   * Process-table reader for wait-cycle detection in holder reports (tests, T15301).
+   * @defaultValue reads the host process table via `ps`
+   */
+  readonly processTable?: () => ReadonlyMap<number, { ppid: number; command: string }> | null;
   /** The requesting pid (tests). @defaultValue process.pid */
   readonly pid?: number;
   /** Clock (tests). @defaultValue Date.now */
@@ -3018,7 +3023,12 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     nonce: randomBytes(12).toString('hex'),
     pid,
     host: hostname(),
-    startedAt: pid === process.pid ? ownProcessStartedAt() : probe.startedAt(pid),
+    startedAt:
+      opts.probe !== undefined
+        ? opts.probe.startedAt(pid)
+        : pid === process.pid
+          ? ownProcessStartedAt()
+          : probe.startedAt(pid),
     label: req.label,
     // T14208: never persist an environment assignment or a secret.
     command: redactCommandLine(req.command ?? process.argv.slice(1).join(' ')),
@@ -3242,7 +3252,17 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
       if (now() - lastReportAt >= LEDGER_HOLDER_REPORT_MS && opts.notice) {
         lastReportAt = now();
         opts.notice(
-          holderReport(seenDoc, entry, pid, now() - t0, capacityBytes, now(), timeoutMs, probe),
+          holderReport(
+            seenDoc,
+            entry,
+            pid,
+            now() - t0,
+            capacityBytes,
+            now(),
+            timeoutMs,
+            probe,
+            opts.processTable,
+          ),
         );
       }
       const remaining = timeoutMs - (now() - t0);
@@ -3456,6 +3476,10 @@ function holderReport(
   nowMs: number,
   timeoutMs: number,
   probe: PidProbe,
+  readProcessTable: () => ReadonlyMap<
+    number,
+    { ppid: number; command: string }
+  > | null = processTable,
 ): string {
   const holders = doc.entries.filter((e) => e.state === 'admitted');
   const used = budgetLoad(doc, capacityBytes).bytes;
@@ -3473,7 +3497,7 @@ function holderReport(
         `gives up in ${age(Math.max(0, timeoutMs - waitedMs))}.`,
     );
   }
-  const table = holders.length > 0 ? processTable() : null;
+  const table = holders.length > 0 ? readProcessTable() : null;
   const cycle = table ? suspectCycle(pid, holders, table) : null;
   if (cycle) lines.push(cycle);
   return lines.join(' ');

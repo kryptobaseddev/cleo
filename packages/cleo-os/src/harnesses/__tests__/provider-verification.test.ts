@@ -289,19 +289,26 @@ describe.skipIf(process.platform === 'win32')('bounded external provider observa
         expect(result.outcome).toBe('deadline');
         expect(result.childClosed).toBe(true);
         expect(result.certification).toBe('unverified');
-        try {
-          const status = await readFile(`/proc/${pid}/stat`, 'utf8');
-          expect(status.slice(status.lastIndexOf(')') + 2).split(' ')[0]).toBe('Z');
-        } catch (error) {
-          // ENOENT: the descendant is already gone. ESRCH: it was reaped between
-          // opening /proc/<pid>/stat and reading it (T12738). Both mean "not running".
-          if (
-            !(error instanceof Error) ||
-            !('code' in error) ||
-            (error.code !== 'ENOENT' && error.code !== 'ESRCH')
-          )
-            throw error;
-        }
+        await vi.waitFor(
+          async () => {
+            try {
+              const status = await readFile(`/proc/${pid}/stat`, 'utf8');
+              // Linux closes fds in exit_files() before setting EXIT_ZOMBIE in
+              // exit_notify(), so poll briefly past the transient R/D/X exit state (#3306).
+              expect(status.slice(status.lastIndexOf(')') + 2).split(' ')[0]).toBe('Z');
+            } catch (error) {
+              // ENOENT: the descendant is already gone. ESRCH: it was reaped between
+              // opening /proc/<pid>/stat and reading it (T12738). Both mean "not running".
+              if (
+                !(error instanceof Error) ||
+                !('code' in error) ||
+                (error.code !== 'ENOENT' && error.code !== 'ESRCH')
+              )
+                throw error;
+            }
+          },
+          { timeout: 1000, interval: 10 },
+        );
       } finally {
         try {
           process.kill(pid, 'SIGKILL');
