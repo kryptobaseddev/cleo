@@ -488,7 +488,7 @@ describe('ci-scope-gate.yml.tmpl template contract', () => {
   it('parses as valid YAML, has no top-level paths-ignore, and supports PR, push, and workflow_dispatch backfill', () => {
     const templatePath = join(
       dirname(fileURLToPath(import.meta.url)),
-      '../../../templates/workflows/ci-scope-gate.yml.tmpl',
+      '../../../templates/github/workflows/ci-scope-gate.yml.tmpl',
     );
     const raw = readFileSync(templatePath, 'utf-8');
     const rendered = raw

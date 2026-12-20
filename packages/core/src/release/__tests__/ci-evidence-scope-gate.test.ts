@@ -115,11 +115,12 @@ function makePrPayload(opts: {
   title: string;
   body: string;
   changedPaths: string[];
+  mergedAt?: string;
   rollup?: Array<Record<string, unknown>>;
 }): Record<string, unknown> {
   return {
     state: 'MERGED',
-    mergedAt: '2026-12-19T12:00:00Z',
+    mergedAt: opts.mergedAt ?? '2030-01-01T12:00:00Z',
     headRefOid: opts.headSha,
     mergeCommit: { oid: opts.mergeSha },
     title: opts.title,
@@ -740,6 +741,7 @@ describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproductio
         skipContainmentInvariant: true,
       },
       root,
+      env.accessor,
     );
     return added.task.id;
   }
@@ -888,7 +890,7 @@ describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproductio
       {
         number: 224,
         body: `Closes: ${t129} AC1`,
-        mergedAt: '2026-12-19T12:00:00Z',
+        mergedAt: '2030-01-01T12:00:00Z',
         headRefOid: HEAD_224,
         mergeCommitSha: MERGE_224,
         statusCheckRollup: [],
@@ -896,7 +898,7 @@ describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproductio
       {
         number: 226,
         body: `Closes: ${t179} AC1`,
-        mergedAt: '2026-12-19T12:05:00Z',
+        mergedAt: '2030-01-01T12:05:00Z',
         headRefOid: HEAD_226,
         mergeCommitSha: MERGE_226,
         statusCheckRollup: [],
@@ -904,7 +906,7 @@ describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproductio
       {
         number: 227,
         body: `Closes: ${tControl} AC1`,
-        mergedAt: '2026-12-19T12:10:00Z',
+        mergedAt: '2030-01-01T12:10:00Z',
         headRefOid: head227,
         mergeCommitSha: merge227,
         statusCheckRollup: [],
@@ -1001,15 +1003,22 @@ describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproductio
       complete: async (_storeRoot, taskId) => {
         const task = await env.accessor.loadSingleTask(taskId);
         if (!task) return { ok: false, reason: 'task missing' };
-        await env.accessor.upsertSingleTask({ ...task, status: 'done' });
+        await env.accessor.upsertSingleTask({
+          ...task,
+          status: 'done',
+          pipelineStage: 'contribution',
+        });
         return { ok: true };
       },
     };
 
     const result = await sweepMergedClosures(root, { force: true }, deps);
 
+    expect(result.skippedReason).toBeUndefined();
     // T129 (PR #224) and T179 (PR #226) both closed through normal sweep with zero heavy CI & zero overrides!
-    expect(result.closed).toEqual(expect.arrayContaining([t129, t179]));
+    expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(
+      expect.arrayContaining([t129, t179]),
+    );
     expect(result.closed).not.toContain(tControl);
 
     // Control PR #227 (missing scope gate & missing heavy checks) stays refused fail-closed!

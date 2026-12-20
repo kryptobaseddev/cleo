@@ -361,7 +361,7 @@ export function isScopeDocsPath(path: string, extraCodeRoots?: readonly string[]
 /**
  * Classify a PR or commit's changed paths using the canonical scope-gate rules
  * (T15241). Used both in tests and as the reference classifier matching
- * `packages/core/templates/workflows/ci-scope-gate.yml.tmpl`.
+ * `packages/core/templates/github/workflows/ci-scope-gate.yml.tmpl`.
  *
  * @param changedPaths - Repo-relative changed paths from the diff.
  * @param opts - Optional extra code roots and default heavy jobs.
