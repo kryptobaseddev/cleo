@@ -1818,6 +1818,10 @@ export type QuerySessionBoardData = {
          */
         jobs?: boolean;
         /**
+         * Share repeated blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.
+         */
+        compact?: boolean;
+        /**
          * Continue Git rows separately with git.coverage.nextCursor
          */
         gitCursor?: string;

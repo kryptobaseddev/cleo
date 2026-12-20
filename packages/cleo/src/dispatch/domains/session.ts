@@ -152,6 +152,7 @@ async function sessionHandoffShowOp(params: SessionHandoffShowParams) {
 async function sessionBoardOp(
   params: Pick<ResumeBoardOptions, 'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'> & {
     jobs?: boolean;
+    compact?: boolean;
   },
 ) {
   const { computeFittedResumeBoard, readResumeJobs, RESUME_STATE_ORDER, RESUME_MAX_LIMIT } =
@@ -162,7 +163,8 @@ async function sessionBoardOp(
     error: { code: 'E_VALIDATION', message },
   });
   const extra = Object.keys(params).find(
-    (key) => !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx', 'jobs'].includes(key),
+    (key) =>
+      !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx', 'jobs', 'compact'].includes(key),
   );
   if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
   const { state, limit, cursor, gitCursor, prs, mbx } = params;
@@ -174,6 +176,9 @@ async function sessionBoardOp(
     return invalid('prs, mbx and jobs must be booleans');
   if ([cursor, gitCursor].some((v) => v !== undefined && (typeof v !== 'string' || !v.trim())))
     return invalid('cursor and gitCursor must be nonempty strings');
+  if (params.compact !== undefined && typeof params.compact !== 'boolean')
+    return invalid('compact must be a boolean');
+  if (params.jobs && params.compact) return invalid('compact cannot be used with jobs');
   if (params.jobs) {
     const result = await readResumeJobs(getProjectRoot(), {
       state,
@@ -186,7 +191,7 @@ async function sessionBoardOp(
     return 'error' in result ? invalid(result.error) : { success: true as const, data: result };
   }
   try {
-    const { board, ...budget } = await computeFittedResumeBoard(getProjectRoot(), {
+    const result = await computeFittedResumeBoard(getProjectRoot(), {
       state,
       limit,
       cursor,
@@ -195,7 +200,7 @@ async function sessionBoardOp(
       mbx,
       reconcile: false,
     });
-    if (!budget.withinBudget) {
+    if (!result.withinBudget) {
       return {
         success: false as const,
         error: {
@@ -206,6 +211,9 @@ async function sessionBoardOp(
         },
       };
     }
+    const { board, ...budget } = params.compact
+      ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
+      : result;
     return { success: true as const, data: { ...board, _budgetEnforcement: budget } };
   } catch (error) {
     if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))

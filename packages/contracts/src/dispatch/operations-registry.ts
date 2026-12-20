@@ -1230,6 +1230,13 @@ export const OPERATIONS: OperationDef[] = [
           'Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.',
       },
       {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description:
+          'Share repeated blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.',
+      },
+      {
         name: 'gitCursor',
         type: 'string',
         required: false,

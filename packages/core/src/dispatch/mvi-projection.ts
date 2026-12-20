@@ -25,6 +25,7 @@
 
 import type { RecordProjectionDisclosure } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { CompactResumeBudgetFit, ResumeBudgetFit } from '@cleocode/contracts/resume.js';
 import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
 import { TokenEstimator } from '@cleocode/lafs/tokenEstimator';
 import { CleoError } from '../errors.js';
@@ -713,6 +714,58 @@ const MAX_TRIMMED_PATHS = 20;
 function jsonBytes(value: unknown): number {
   const text = JSON.stringify(value);
   return text === undefined ? 0 : Buffer.byteLength(text, 'utf8');
+}
+
+/**
+ * Share identical records only after all page selection and budget cuts. Targets
+ * stay in the same task or handoff as their references. Never rewrite user text.
+ *
+ * @param fit - The final inline page from computeFittedResumeBoard.
+ * @returns The same page with smaller repeated values and an updated estimate.
+ * @task T15303
+ */
+export function compactResumeBoard(fit: ResumeBudgetFit): CompactResumeBudgetFit {
+  const { board } = fit;
+  const projected: CompactResumeBudgetFit['board'] = { ...board };
+  let changed = false;
+  const handoff = board.projectHandoff;
+  if (handoff) {
+    const ref = { $ref: '#/projectHandoff/openBlockers' } as const;
+    const ids = handoff.openBlockers;
+    if (jsonBytes(ids) > jsonBytes(ref)) {
+      const workstreams = handoff.workstreams.map((row) => {
+        if (
+          row.openBlockers.length !== ids.length ||
+          !ids.every((id, i) => row.openBlockers[i] === id)
+        )
+          return row;
+        changed = true;
+        return { ...row, openBlockers: ref };
+      });
+      projected.projectHandoff = { ...handoff, workstreams };
+    }
+  }
+  if (board.tasks) {
+    const items = board.tasks.items.map((row, i) => {
+      const intent = row.intent;
+      if (!intent?.latest || !intent.sources[0]) return row;
+      if (
+        intent.latest !== intent.sources[0] &&
+        JSON.stringify(intent.latest) !== JSON.stringify(intent.sources[0])
+      )
+        return row;
+      const latest = { $ref: `#/tasks/items/${i}/intent/sources/0` } as const;
+      if (jsonBytes(intent.latest) <= jsonBytes(latest)) return row;
+      changed = true;
+      return { ...row, intent: { ...intent, latest } };
+    });
+    projected.tasks = { ...board.tasks, items };
+  }
+  if (!changed) return fit;
+  const estimatedTokens = new TokenEstimator().estimate(projected);
+  return estimatedTokens < fit.estimatedTokens
+    ? { ...fit, board: projected, estimatedTokens }
+    : fit;
 }
 
 /** A value that can be shortened, with its size and where it sits. */

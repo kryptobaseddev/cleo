@@ -795,6 +795,37 @@ export interface ResumeBudgetFit {
   truncated: boolean;
 }
 
+/** A reference within the same returned board. The fragment starts at the board, inside data. */
+export interface ResumeBoardReference {
+  /** RFC 6901 fragment. Only the two fixed, same-section targets below are emitted. */
+  readonly $ref: '#/projectHandoff/openBlockers' | `#/tasks/items/${number}/intent/sources/0`;
+}
+
+/** Opt-in wire projection of a fitted page. The default board remains fully inline. */
+export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
+  /** Resolve references only at workstream.openBlockers and task.intent.latest. */
+  board: Omit<ResumeBudgetFit['board'], 'projectHandoff' | 'tasks'> & {
+    projectHandoff?: Omit<ProjectHandoff, 'workstreams'> & {
+      workstreams: Array<
+        Omit<ProjectHandoffWorkstream, 'openBlockers'> & {
+          openBlockers: string[] | ResumeBoardReference;
+        }
+      >;
+    };
+    tasks?: Omit<ResumeBoard['tasks'], 'items'> & {
+      items: Array<
+        Omit<ResumeTask, 'intent'> & {
+          intent:
+            | (Omit<ResumeIntent, 'latest'> & {
+                latest: ResumeIntent['latest'] | ResumeBoardReference;
+              })
+            | null;
+        }
+      >;
+    };
+  };
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
