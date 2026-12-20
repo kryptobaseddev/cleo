@@ -804,9 +804,6 @@ export function sandboxEnv(home, traceOut) {
     CLEO_HOME: join(home, '.cleo'),
     // Sandbox-only: the throwaway stores below may be migrated by this build.
     CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
-    // Keep snapshot workers inside the synchronous probe child so cleanup
-    // never races a detached writer.
-    CLEO_SESSION_END_SNAPSHOT: 'inline',
     CLEO_STARTUP_TRACE_OUT: traceOut,
   };
 }
@@ -1118,9 +1115,31 @@ export function buildPrecondition(build, requireBuild) {
 }
 
 /**
- * Remove a probe sandbox after its synchronous child processes have exited.
- * Retries cover descendants that are still exiting; a remaining cleanup error
- * is a warning so it cannot hide the probe and graph verdicts.
+ * Wait for detached session-end snapshot workers writing in this sandbox.
+ * Their worker arguments contain the project path, which remains visible after
+ * the probe exits and the worker is re-parented. A missing `ps` keeps the
+ * retry-and-warn fallback; a live worker gets a bounded wait.
+ *
+ * @param {string} sandbox
+ * @returns {void}
+ */
+function waitForSnapshotWorkers(sandbox) {
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const processes = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    if (processes.error || processes.status !== 0) return;
+    const writing = processes.stdout
+      .split('\n')
+      .some((line) => line.includes('session-end-snapshot-entry.') && line.includes(sandbox));
+    if (!writing) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+}
+
+/**
+ * Remove a probe sandbox after its synchronous and detached snapshot children
+ * have exited. Retries cover other descendants that are still exiting; a
+ * remaining cleanup error is a warning so it cannot hide the gate verdicts.
  *
  * @param {string} sandbox - Sandbox directory to remove.
  * @param {typeof rmSync} [remove] - Removal implementation (injectable for tests).
@@ -1129,6 +1148,7 @@ export function buildPrecondition(build, requireBuild) {
  */
 export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
   try {
+    waitForSnapshotWorkers(sandbox);
     remove(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch (error) {
     warn(`check-cli-startup-graph: WARNING: could not remove sandbox ${sandbox}: ${String(error)}`);
@@ -1142,6 +1162,7 @@ export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
  * @param {ReturnType<typeof buildPrecondition>} [overrides.precondition] - Build verdict.
  * @param {ReturnType<typeof walkStaticGraph>} [overrides.graph] - Static import graph.
  * @param {Probe[]} [overrides.probes] - Runtime probes to execute.
+ * @param {typeof runProbe} [overrides.probeRunner] - Probe runner.
  * @param {typeof cleanupSandbox} [overrides.cleanup] - Sandbox cleanup.
  * @param {(code: number) => void} [overrides.exit] - Process exit.
  * @returns {void}
@@ -1150,6 +1171,7 @@ export function main({
   precondition,
   graph,
   probes = PROBES,
+  probeRunner = runProbe,
   cleanup = cleanupSandbox,
   exit = process.exit,
 } = {}) {
@@ -1173,11 +1195,11 @@ export function main({
     );
   if (preconditionResult.action === 'fail') {
     console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
-    exit(2);
+    return exit(2);
   }
   if (preconditionResult.action === 'skip') {
     console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
-    exit(SKIPPED_EXIT_CODE);
+    return exit(SKIPPED_EXIT_CODE);
   }
 
   const failures = [];
@@ -1218,7 +1240,7 @@ export function main({
       const probeSession = probe.ownSession
         ? startSandboxSession(sandbox, probeProject, `probe-${probe.name}`)
         : sessionId;
-      const result = runProbe(probe, {
+      const result = probeRunner(probe, {
         sandbox,
         tracer,
         project: probeProject,
