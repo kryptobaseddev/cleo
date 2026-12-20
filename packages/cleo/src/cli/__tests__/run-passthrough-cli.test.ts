@@ -211,6 +211,37 @@ describe('cleo run --passthrough (compiled CLI)', () => {
       expect(JSON.parse(report).error.code).toBe('E_RESOURCE_DEFERRED');
     });
 
+    live('limits a reader that trickles past the deadline', { timeout: 20_000 }, async () => {
+      const trickle = spawn(process.execPath, [CLI_DIST, 'run', ...large], {
+        cwd: dir,
+        env: cliEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 16_000,
+        killSignal: 'SIGKILL',
+      });
+      // 56 KiB/s keeps the pipe moving but needs over 17 s for this report.
+      // The overall deadline is just over 10 s. Measure from first output.
+      let firstByte = 0;
+      let consumed = 0;
+      trickle.stdout.once('readable', () => {
+        firstByte = Date.now();
+      });
+      const reader = setInterval(() => {
+        consumed += trickle.stdout.read(14 * 1024)?.length ?? 0;
+      }, 250);
+      try {
+        const [code] = await once(trickle, 'exit');
+        const elapsed = Date.now() - firstByte;
+        expect(code).toBe(75);
+        expect(consumed).toBeGreaterThan(256 * 1024);
+        expect(elapsed).toBeGreaterThan(8500);
+        expect(elapsed).toBeLessThan(13_000);
+      } finally {
+        clearInterval(reader);
+        trickle.stdout.destroy();
+      }
+    });
+
     live('bounds a stalled passthrough reader', { timeout: 15_000 }, async () => {
       const stuck = spawn(process.execPath, [CLI_DIST, 'run', '--passthrough', ...large], {
         cwd: dir,
