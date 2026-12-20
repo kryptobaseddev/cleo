@@ -22,13 +22,13 @@ import { dirname } from 'node:path';
 import { resolveStableDeviceIdPath } from '@cleocode/paths';
 
 /** Process-lifetime cache so repeat callers do not re-read the disk. */
-let _cachedDeviceId: string | null = null;
+let _cachedDeviceId: { path: string; id: string } | null = null;
 
 /**
  * Return the stable device UUID for this CLEO installation.
  *
  * Creates the file on first call (atomic write — tmp+rename pattern). All
- * subsequent calls in the same process return the cached value. Across
+ * subsequent calls for the same home return the cached value. Across
  * processes, the file is the source of truth.
  *
  * The UUID is OPAQUE — callers MUST treat it as a stable identifier and not
@@ -39,15 +39,14 @@ let _cachedDeviceId: string | null = null;
  * @task T9321
  */
 export function getStableDeviceId(): string {
-  if (_cachedDeviceId !== null) return _cachedDeviceId;
-
   const path = resolveStableDeviceIdPath();
+  if (_cachedDeviceId?.path === path) return _cachedDeviceId.id;
 
   if (existsSync(path)) {
     try {
       const raw = readFileSync(path, 'utf-8').trim();
       if (raw.length > 0) {
-        _cachedDeviceId = raw;
+        _cachedDeviceId = { path, id: raw };
         return raw;
       }
     } catch {
@@ -75,7 +74,7 @@ export function getStableDeviceId(): string {
     // stability MUST surface a writable getCleoHome at install time.
   }
 
-  _cachedDeviceId = fresh;
+  _cachedDeviceId = { path, id: fresh };
   return fresh;
 }
 

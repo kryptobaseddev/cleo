@@ -22,10 +22,14 @@
  * @epic T12323
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import type { NexusFleetLocation, NexusReplicaAttachment } from '@cleocode/contracts';
 import { ReplicaPresence } from '@cleocode/contracts/cloud';
+import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
 import { z } from 'zod';
+import { shellQuote } from '../lib/shell-quote.js';
 import { probeGitState } from '../nexus/git-state.js';
+import type { SyncOpenOptions } from '../store/sync/replica.js';
 import { type FetchLike, Http, NexusError } from './http.js';
 import { NexusAccountError } from './nexus-auth.js';
 import { toReplicaPresence } from './presence.js';
@@ -75,29 +79,55 @@ export interface AttachProjectReplicaOptions {
 const attachAnswer = z.looseObject({ replicaId: z.string() });
 const presenceAnswer = z.looseObject({ presenceAt: z.string() });
 
+/** Refuse to replace another home's replica during an ordinary project link. */
+export function requireProjectReplicaHome(binding: ProjectReplicaBinding): void {
+  if (binding.matches) return;
+  const retry =
+    binding.boundHome &&
+    binding.boundHome !== binding.currentHome &&
+    !/\p{Cc}/u.test(binding.boundHome)
+      ? `run \`CLEO_HOME=${shellQuote(binding.boundHome)} cleo project link\` to keep the replica`
+      : `set CLEO_HOME to the home whose device-id is ${binding.boundDeviceId}, verify with \`cleo cloud status\`, then run \`cleo project link\``;
+  // @sync-invariant none:local-only a different home may not take over a local project replica
+  throw new NexusAccountError(
+    'E_NEXUS_REPLICA_HOME',
+    `the project replica belongs to local device ${binding.boundDeviceId}, but ${binding.currentHome} has ${binding.currentDeviceId ?? 'no readable device-id'}`,
+    `${retry}. Only run \`cleo project link --rebind\` to deliberately create a new replica in this home`,
+  );
+}
+
 /**
  * The binder over the canonical project store: opens it through the
  * dual-scope chokepoint (never a raw file) and binds in live mode.
  *
  * @param projectRoot - Project root whose `.cleo/cleo.db` holds the replica.
+ * @param rebind - Explicit permission to replace a foreign binding.
  * @returns A binder for {@link attachProjectReplica}.
  */
-export function canonicalReplicaBinder(projectRoot: string): ProjectReplicaBinder {
-  const open = async () => {
+export function canonicalReplicaBinder(projectRoot: string, rebind = false): ProjectReplicaBinder {
+  const withStore = async <T>(bind: (db: DatabaseSync, opts: SyncOpenOptions) => T): Promise<T> => {
     const { openDualScopeDb, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
-    const handle = await openDualScopeDb('project', projectRoot);
-    return { db: getDualScopeNativeDb(handle), dbPath: handle.dbPath };
+    // A live open could rebind a copy before the guarded bind sees it.
+    const handle = await openDualScopeDb('project', projectRoot, { dedicated: true });
+    try {
+      return bind(getDualScopeNativeDb(handle), {
+        dbPath: handle.dbPath,
+        scope: 'project',
+        mode: 'live',
+        ...(!rebind ? { checkProjectBinding: requireProjectReplicaHome } : {}),
+      });
+    } finally {
+      handle.close();
+    }
   };
   return {
     async ensure() {
       const { ensureProjectReplica } = await import('../store/sync/replica.js');
-      const { db, dbPath } = await open();
-      return ensureProjectReplica(db, { dbPath, mode: 'live' });
+      return withStore(ensureProjectReplica);
     },
     async rebindReenrolled() {
       const { rebindReplica } = await import('../store/sync/replica.js');
-      const { db, dbPath } = await open();
-      return rebindReplica(db, { dbPath, scope: 'project', mode: 'live' }, 'device-reenrolled');
+      return withStore((db, opts) => rebindReplica(db, opts, 'device-reenrolled'));
     },
   };
 }
@@ -211,7 +241,7 @@ export async function attachProjectReplica(
   return attachReplicaAt(
     {
       ...opts,
-      binder: opts.binder ?? canonicalReplicaBinder(opts.projectRoot),
+      binder: opts.binder ?? canonicalReplicaBinder(opts.projectRoot, opts.rebind === true),
       what: "this project's store",
       relink: '`cleo project link`',
       kind: 'project',
@@ -353,12 +383,10 @@ async function attachReplicaAt(
   const bound = await binder.ensure();
   let replicaId = bound.replicaId;
   let reboundFrom = bound.reboundFrom ?? null;
-  if (opts.rebind === true) {
+  if (opts.rebind === true && reboundFrom === null) {
     const rebound = await binder.rebindReenrolled();
     replicaId = rebound.replicaId;
-    // If ensure() already rebound a copy, the id that was last attached is
-    // that earlier one: keep it as the reported previous id (review N3b).
-    reboundFrom = reboundFrom ?? rebound.previousReplicaId;
+    reboundFrom = rebound.previousReplicaId;
   }
   try {
     await attach(replicaId);

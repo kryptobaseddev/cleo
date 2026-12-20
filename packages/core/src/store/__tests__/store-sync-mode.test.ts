@@ -8,13 +8,22 @@
  * @task T13336
  */
 
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { autoCloudSync } from '../../cloud/auto-sync.js';
-import { readNexusLocalReplicaId } from '../../cloud/nexus-cloud-status.js';
+import { getNexusCloudStatus, readNexusLocalReplicaId } from '../../cloud/nexus-cloud-status.js';
+import { linkProjectToNexus } from '../../cloud/nexus-link.js';
 import { runSyncRepair } from '../../doctor/sync-repair.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
 import { createBackup } from '../../system/backup.js';
@@ -27,17 +36,23 @@ import {
 } from '../dual-scope-db.js';
 import { repairStoresFromDoctor } from '../repair-store.js';
 import { captureBracketHooks, dropCaptureTriggers, setCaptureEnabled } from '../sync/capture.js';
+import { loadClock } from '../sync/clock-store.js';
 import { setSyncFlag } from '../sync/flags.js';
+import { pendingRebind } from '../sync/rebind.js';
 import {
   activeReplica,
   ensureGlobalReplica,
   ensureProjectReplica,
   listReplicas,
+  RETIRE_DUE_KEY,
   rebindAfterVaultRestore,
   rebindReplica,
   reconcileDue,
+  retireDue,
 } from '../sync/replica.js';
 import { readDeviceRegistry } from '../sync/replica-registry.js';
+import { upsertRowMeta } from '../sync/row-meta.js';
+import { putSyncMeta } from '../sync/schema.js';
 import { classifyStoreTriggers } from '../sync/trigger-classes.js';
 import { storeOutsideTestIsolation, TEST_SANDBOX_MARKER } from '../worktree-build-guard.js';
 
@@ -154,15 +169,100 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     ).toEqual([{ state: 'live' }]);
   });
 
-  it('rebinds a copy that lands at another canonical path', async () => {
+  it('reports the binding even when signed out and refuses a foreign link before contacting Nexus', async () => {
+    const ownerHome = join(dir, 'owner home');
+    vi.stubEnv('CLEO_HOME', ownerHome);
+    const { db, replicaId } = await boundCaptureStore();
+    const projectRoot = join(dir, 'project');
+    const owner = readDeviceRegistry()?.deviceId;
+    writeFileSync(join(projectRoot, '.cleo', 'project-id'), 'abc123def456\n');
+    vi.stubEnv('CLEO_NEXUS_DEVICE', '1');
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const opts = { projectRoot, fetch };
+    expect((await getNexusCloudStatus(opts)).local.replicaBinding).toMatchObject({
+      boundDeviceId: owner,
+      boundHome: realpathSync(ownerHome),
+      currentDeviceId: owner,
+      matches: true,
+    });
+    const other = join(dir, 'empty home');
+    vi.stubEnv('CLEO_HOME', other);
+    const status = await getNexusCloudStatus(opts);
+    expect(status.local.replicaId).toBe(replicaId);
+    expect(status.local.replicaBinding).toEqual({
+      boundDeviceId: owner,
+      boundHome: realpathSync(ownerHome),
+      currentHome: other,
+      currentDeviceId: null,
+      matches: false,
+    });
+    await expect(linkProjectToNexus(opts)).rejects.toMatchObject({
+      code: 'E_NEXUS_REPLICA_HOME',
+      fix: expect.stringContaining(`CLEO_HOME='${realpathSync(ownerHome)}' cleo project link`),
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(readDeviceRegistry()).toBeNull();
+    expect(listReplicas(db)).toHaveLength(1);
+    expect(reconcileDue(db)).toBeNull();
+  });
+
+  it('heals the clock and resumes a pending retirement without registering the foreign replica', async () => {
+    const { db, replicaId } = await boundCaptureStore();
+    upsertRowMeta(db, {
+      tbl: 'tasks_tasks',
+      uid: 'T1',
+      hlc: `9000000000000-000013-${replicaId}`,
+      fhlc: null,
+      origin: replicaId,
+      actor: null,
+      version: 1,
+      deleted: false,
+    });
+    const at = new Date().toISOString();
+    const due = {
+      from: '0192ffff-7f00-7000-8000-00000000000f',
+      to: replicaId,
+      scope: 'project',
+      reasons: ['rollback'],
+      hwm: { 'project:abc123def456': 7 },
+      at,
+    };
+    putSyncMeta(db, RETIRE_DUE_KEY, JSON.stringify(due), at);
+    _resetDualScopeDbCache();
+    _resetDeviceIdCacheForTests();
+    vi.stubEnv('CLEO_HOME', join(dir, 'worker-home'));
+    const reopened = await open(dbPath);
+    expect(loadClock(reopened, replicaId)).toMatchObject({ phys: 9000000000000, ctr: 14 });
+    expect(retireDue(reopened)).toBeNull();
+    expect(pendingRebind(reopened)).toMatchObject({
+      from: due.from,
+      to: replicaId,
+      lastReplicaSeq: 7,
+    });
+    expect(readDeviceRegistry()?.get(replicaId)).toBeUndefined();
+    expect(listReplicas(reopened)).toHaveLength(1);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('rebinds a copy at another canonical path (foreign home: %s)', async (foreign) => {
     const { db, replicaId } = await boundCaptureStore();
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     const copy = join(dir, 'other', '.cleo', 'cleo.db');
     mkdirSync(join(dir, 'other', '.cleo'), { recursive: true });
     copyFileSync(dbPath, copy);
+    if (foreign) {
+      _resetDeviceIdCacheForTests();
+      vi.stubEnv('CLEO_HOME', join(dir, 'other-home'));
+    }
     const row = activeReplica(await open(copy), 'project');
     expect(row?.replicaId).toBeDefined();
     expect(row?.replicaId).not.toBe(replicaId);
+    expect(row?.boundWhy).toBe(
+      foreign ? 'rebind:file-identity,foreign-device' : 'rebind:file-identity',
+    );
+    expect(activeReplica(db, 'project')?.replicaId).toBe(replicaId);
   });
 
   it('re-installs capture triggers a canonical reopen finds missing', async () => {

@@ -44,6 +44,8 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
+import { getCleoHome } from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
@@ -51,8 +53,12 @@ import { healClock, loadClock, storeClock, withImmediateTransaction } from './cl
 import { anySyncFlagOn } from './flags.js';
 import { encodeHlc } from './hlc.js';
 import { markInheritedRows } from './inherit.js';
-import { ReplicaRegistry, type ReplicaRegistryEntry } from './replica-registry.js';
-import { ensureSyncSchema, hasTable } from './schema.js';
+import {
+  ReplicaRegistry,
+  type ReplicaRegistryEntry,
+  readDeviceRegistry,
+} from './replica-registry.js';
+import { ensureSyncSchema, hasTable, putSyncMeta } from './schema.js';
 
 /** Which store a replica is. */
 export type ReplicaScope = 'project' | 'global';
@@ -398,6 +404,28 @@ export function rebindReasons(
   return out;
 }
 
+const HOME_PREFIX = 'sync.binding_home:';
+
+/** Compare a project replica with the caller's persisted local identity without minting one. */
+export function projectReplicaBinding(db: DatabaseSync, row: ReplicaRow): ProjectReplicaBinding {
+  const currentDeviceId = readDeviceRegistry()?.deviceId ?? null;
+  const currentHome = currentDeviceId ? realpathSync(getCleoHome()) : getCleoHome();
+  const recorded = hasTable(db, '_sync_meta')
+    ? db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(HOME_PREFIX + row.replicaId)
+        ?.value
+    : null;
+  const sameDevice = row.deviceId === currentDeviceId;
+  // Older stores recorded only the stable id. Never guess a foreign path or open one from a store.
+  const boundHome = typeof recorded === 'string' ? recorded : sameDevice ? currentHome : null;
+  return {
+    boundDeviceId: row.deviceId,
+    boundHome,
+    currentDeviceId,
+    currentHome,
+    matches: sameDevice && boundHome === currentHome,
+  };
+}
+
 function insertReplica(db: DatabaseSync, row: ReplicaRow): void {
   db.prepare(
     'INSERT INTO _sync_replica (replica_id, scope, nonce, device_id, file_ino, file_birth, bound_at, bound_why) ' +
@@ -412,6 +440,9 @@ function insertReplica(db: DatabaseSync, row: ReplicaRow): void {
     row.boundAt,
     row.boundWhy,
   );
+  if (row.scope === 'project' && readDeviceRegistry()?.deviceId === row.deviceId) {
+    putSyncMeta(db, HOME_PREFIX + row.replicaId, realpathSync(getCleoHome()), row.boundAt);
+  }
 }
 
 function mintRow(
@@ -487,6 +518,8 @@ export interface SyncOpenOptions {
   readonly deviceId?: string;
   /** The device registry. Required in `test` mode; defaults to the device's in `live` mode. */
   readonly registry?: ReplicaRegistry;
+  /** Project link checks the active binding again under the write lock, before any rebind. */
+  readonly checkProjectBinding?: (binding: ProjectReplicaBinding) => void;
   readonly stat?: StatFn;
   readonly now?: () => Date;
   /** Sync schema folder override (tests). */
@@ -512,8 +545,12 @@ function resolveContext(opts: SyncOpenOptions): { deviceId: string; registry: Re
     // @sync-invariant none:local-only test-mode guard: a test open never touches the device registry
     throw new Error("sync open mode 'test' needs an explicit registry; it never uses the device's");
   }
-  const deviceId = opts.deviceId ?? opts.registry?.deviceId ?? getStableDeviceId();
-  const registry = opts.registry ?? ReplicaRegistry.forDevice(deviceId);
+  // Use the same on-disk id as the ownership check, even if a long-lived process cached an older id.
+  const registry =
+    opts.registry ??
+    (opts.deviceId === undefined ? readDeviceRegistry() : null) ??
+    ReplicaRegistry.forDevice(opts.deviceId ?? getStableDeviceId());
+  const deviceId = opts.deviceId ?? registry.deviceId;
   if (registry.deviceId !== deviceId) {
     // @sync-invariant none:local-only the registry passed in is another device's; machine-local bookkeeping
     throw new Error(`registry belongs to device ${registry.deviceId}, not ${deviceId}`);
@@ -542,9 +579,9 @@ function register(
  * nothing beyond the flags and writes nothing. Otherwise, under
  * `BEGIN IMMEDIATE`: it binds an unbound store, rebinds a copy, a rolled-back
  * or a foreign store, and heals the clock. A device id inferred from CLEO_HOME
- * alone cannot take over an unchanged file: the bind returns `off` without
- * registering that replica here. An explicit link or caller-supplied device
- * still runs the foreign-device check. Successful binds refresh the registry
+ * alone cannot take over an unchanged file. Heal the clock and let the caller
+ * settle pending retirements without registering that replica here. An explicit
+ * device still runs the foreign-device check. Successful binds refresh the registry
  * (re-registering a store the registry lost, recording a rename).
  *
  * Called by every canonical `live` chokepoint open (`openDualScopeDbAtPath`, T13336).
@@ -658,15 +695,16 @@ function bindPass(
       healClock(db, minted.replicaId);
       return { row: minted, previous: undefined, reasons: [] as RebindReason[] };
     }
+    opts.checkProjectBinding?.(projectReplicaBinding(db, row));
     const entry = Object.hasOwn(known, row.replicaId) ? known[row.replicaId] : undefined;
     const persisted = storeHwm(db, row.replicaId);
     const reasons = rebindReasons(row, identity, deviceId, entry, persisted);
     // A worker with its own CLEO_HOME can open the very same file (T15236).
-    if (!allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device')
-      return null;
-    if (reasons.length === 0) {
+    const shared =
+      !allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device';
+    if (shared || reasons.length === 0) {
       healClock(db, row.replicaId);
-      return { row, previous: undefined, reasons, retires: false };
+      return { row, previous: undefined, reasons, retires: false, shared };
     }
     const current = rebindInTransaction(db, row, identity, deviceId, reasons, now);
     // §1.5 (T13335): the new replica reconciles against the stream before it
@@ -707,7 +745,6 @@ function bindPass(
     return { row: current, previous: row, reasons, retires };
   });
 
-  if (outcome === null) return { status: 'off' };
   let registryWritten = false;
   if (outcome.previous && Object.hasOwn(known, outcome.previous.replicaId)) {
     const prev = known[outcome.previous.replicaId] as ReplicaRegistryEntry;
@@ -728,7 +765,8 @@ function bindPass(
         ) || registryWritten;
     }
   }
-  registryWritten = register(registry, db, outcome.row, realpath, now) || registryWritten;
+  if (!outcome.shared)
+    registryWritten = register(registry, db, outcome.row, realpath, now) || registryWritten;
 
   return {
     status: outcome.previous ? 'rebound' : 'bound',
@@ -807,6 +845,7 @@ export function rebindReplicaWith<T>(
     const row = activeReplica(db, opts.scope);
     // @sync-invariant none:local-only no active replica to rebind; machine-local bookkeeping
     if (!row) throw new Error(`no active ${opts.scope} replica to rebind`);
+    opts.checkProjectBinding?.(projectReplicaBinding(db, row));
     const persisted = storeHwm(db, row.replicaId);
     const next = rebindInTransaction(db, row, identity, deviceId, [reason], now);
     const retired: ReplicaRow = { ...row, retiredAt: now.toISOString(), successor: next.replicaId };

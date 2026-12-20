@@ -12,7 +12,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listReplicas, reconcileDue } from '../../store/sync/replica.js';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
@@ -42,6 +43,7 @@ import {
   NexusDeviceStore,
 } from '../nexus-device.js';
 import { nexusApiErrorToAccountError } from '../nexus-enrol.js';
+import { linkProjectToNexus, readNexusProjectLink } from '../nexus-link.js';
 
 const API = 'https://api.nexus.test';
 const USER = '0198a1b2-0000-7000-8000-0000000000aa';
@@ -203,6 +205,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (savedFlag === undefined) delete process.env[NEXUS_DEVICE_ENV];
   else process.env[NEXUS_DEVICE_ENV] = savedFlag;
   if (savedHome === undefined) delete process.env['CLEO_HOME'];
@@ -543,6 +546,48 @@ describe('cloud status (E3, §4.4)', () => {
     expect(result.warnings.map((w) => w.code)).toContain(W_NEXUS_STATUS_HOLDERS);
   });
 
+  it('keeps an existing link across a home switch and changes the replica exactly once with --rebind', async () => {
+    vi.stubEnv('XDG_STATE_HOME', join(base, 'state'));
+    await signIn();
+    let switchDuringRegistration = false;
+    const other = join(base, 'other');
+    const server = mockServer({
+      '/v1/projects': () => {
+        if (switchDuringRegistration) process.env['CLEO_HOME'] = other;
+        return ok({ project: projectDetail.project, streamId: projectDetail.stream.streamId });
+      },
+      [`/v1/projects/${PROJECT_ID}/replicas`]: () => ok({ replicaId: REPLICA }),
+    });
+    const options = { ...opts(server.fetch), cliVersion: 'test' };
+    const first = await linkProjectToNexus(options);
+    expect(first.replica?.replicaId).toBeTruthy();
+    expect((await linkProjectToNexus(options)).replica?.replicaId).toBe(first.replica?.replicaId);
+    const original = readNexusProjectLink(projectRoot, API);
+
+    switchDuringRegistration = true;
+    const race = await failure(linkProjectToNexus(options));
+    expect(race.code).toBe('E_NEXUS_REPLICA_HOME');
+    expect(race.fix).toContain('cleo project link --rebind');
+    const calls = server.calls.length;
+    expect((await failure(linkProjectToNexus(options))).code).toBe('E_NEXUS_REPLICA_HOME');
+    expect(server.calls).toHaveLength(calls);
+    expect(readNexusProjectLink(projectRoot, API)).toEqual(original);
+
+    const next = await linkProjectToNexus({ ...options, rebind: true });
+    expect(next.replica?.reboundFrom).toBe(first.replica?.replicaId);
+    expect(next.replica?.replicaId).not.toBe(first.replica?.replicaId);
+    const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'), { readOnly: true });
+    try {
+      expect(listReplicas(db)).toHaveLength(2);
+      expect(reconcileDue(db)).toMatchObject({
+        from: first.replica?.replicaId,
+        to: next.replica?.replicaId,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it('reports ok for a linked project with a bound replica, sending projectId and replicaId', async () => {
     await signIn();
     linkProject();
@@ -565,6 +610,7 @@ describe('cloud status (E3, §4.4)', () => {
       profile: 'device',
       projectId: PROJECT_ID,
       replicaId: REPLICA,
+      replicaBinding: { boundDeviceId: 'host', boundHome: null, matches: false },
     });
     expect(result.local.linkPath).toContain('nexus-link.json');
     const q = server.calls[0]?.url.searchParams;
@@ -697,6 +743,10 @@ describe('cloud status (E3, §4.4)', () => {
     expect(result.verdict).toBe('attention');
     expect(codes).toContain(W_NEXUS_REPLICA_UNREADABLE);
     expect(codes).not.toContain(W_NEXUS_NO_REPLICA);
+    expect((await failure(linkProjectToNexus(opts(server.fetch)))).code).toBe(
+      'E_NEXUS_REPLICA_HOME',
+    );
+    expect(server.calls.every((call) => call.method === 'GET')).toBe(true);
   });
 
   it('review LOW-1: no -wal and a read-only .cleo directory skips the open (no sidecars)', async () => {
