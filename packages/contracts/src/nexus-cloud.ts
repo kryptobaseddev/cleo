@@ -529,6 +529,20 @@ export interface CloudStatusSummary {
   openConflicts: number | null;
 }
 
+/** Project store ownership on disk. These are local device ids, independent of Nexus enrolment. */
+export interface ProjectReplicaBinding {
+  /** Stable device id on the active replica row. */
+  readonly boundDeviceId: string;
+  /** Binding home, or null when legacy registry evidence is missing or ambiguous. */
+  readonly boundHome: string | null;
+  /** Stable device id in the calling home, if readable without creating one. */
+  readonly currentDeviceId: string | null;
+  /** CLEO home of this invocation. */
+  readonly currentHome: string;
+  /** Whether this home can attach the existing replica. */
+  readonly matches: boolean;
+}
+
 /** `CloudStatusResult.local` (§4.4): what this machine knows. Locations only, never a secret. */
 export interface CloudStatusLocal {
   /** API origin. */
@@ -543,6 +557,8 @@ export interface CloudStatusLocal {
   projectId: string | null;
   /** The active replica id of the current project's store (read-only; never bound here). */
   replicaId: string | null;
+  /** Local binding of that replica, absent when no active project replica was read. */
+  replicaBinding?: ProjectReplicaBinding;
   /**
    * Earlier replicas of the current project's store that this device retired
    * (from its local registry), newest first: the server still lists them.

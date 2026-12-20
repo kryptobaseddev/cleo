@@ -36,6 +36,7 @@ import {
   resolveProjectionMode,
 } from '@cleocode/core/dispatch/mvi-projection';
 import { extractByJsonPointer, isJsonPointer } from '@cleocode/core/dispatch/projection';
+import { resolveFieldExtraction } from '@cleocode/lafs/fieldExtraction';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
 import type { DispatchRequest, DispatchResponse, Middleware } from '../types.js';
@@ -45,13 +46,13 @@ import type { DispatchRequest, DispatchResponse, Middleware } from '../types.js'
  *
  * Priority: a per-request override carried as `req.params._projection` wins
  * (used by tests and any internal caller that wants to bypass the global
- * CLI flag). Otherwise the global opt-out signal from
- * {@link getProjectionOptOut} decides.
+ * CLI flag). Task search can also request specific fields or verbose rows
+ * without setting any process-wide CLI flags.
  */
-function resolveModeFor(req: DispatchRequest): ProjectionMode {
+function resolveModeFor(req: DispatchRequest, expandedSearch: boolean): ProjectionMode {
   const override = req.params?.['_projection'];
   if (override === 'full' || override === 'mvi') return override;
-  return resolveProjectionMode(getProjectionOptOut() || undefined);
+  return resolveProjectionMode(expandedSearch || getProjectionOptOut() || undefined);
 }
 
 /**
@@ -95,7 +96,11 @@ export function createMviRecordProjection(): Middleware {
   ): Promise<DispatchResponse> => {
     // Resolve the mode BEFORE stripping the override token so the per-request
     // override (used by tests and any internal caller) survives the cleanup.
-    const mode = resolveModeFor(req);
+    const search = req.domain === 'tasks' && req.operation === 'find' ? req.params : undefined;
+    const fieldsFlag = search?.['fields'];
+    const fields =
+      typeof fieldsFlag === 'string' ? resolveFieldExtraction({ fieldsFlag }).fields : undefined;
+    const mode = resolveModeFor(req, search?.['verbose'] === true || !!fields?.length);
 
     // Strip the override token so domain handlers don't see it.
     if (req.params && '_projection' in req.params) {
@@ -122,6 +127,23 @@ export function createMviRecordProjection(): Middleware {
         fieldPointerNeedsFullData(response.data, projected)
       ) {
         appliedMode = 'full';
+      } else if (
+        fields &&
+        req.source !== 'cli' &&
+        projected &&
+        typeof projected === 'object' &&
+        'results' in projected &&
+        Array.isArray(projected.results)
+      ) {
+        // CLI output already filters --fields. Other transports select only row
+        // keys here so the page counts and population metadata stay intact.
+        const keys = new Set(fields);
+        response.data = {
+          ...projected,
+          results: projected.results.map((row) =>
+            Object.fromEntries(Object.entries(row).filter(([key]) => keys.has(key))),
+          ),
+        };
       } else {
         response.data = projected;
       }

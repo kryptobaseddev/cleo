@@ -717,7 +717,7 @@ async function searchTasks(
  */
 export async function taskFind(
   projectRoot: string,
-  query: string,
+  query?: string,
   limit?: number,
   options?: {
     id?: string;

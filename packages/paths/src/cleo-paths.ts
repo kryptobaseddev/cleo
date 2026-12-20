@@ -22,6 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 // sqlite-lazy-init.test.ts (T1331). Only resolveCanonicalCleoDir's nexus-registry
 // lookup actually opens a database.
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import envPaths from 'env-paths';
 import { boundedExecOptions } from './exec-path.js';
 import {
   createPlatformPathsResolver,
@@ -78,6 +79,11 @@ export function getCleoHome(): string {
   return cleoResolver.getPlatformPaths().data;
 }
 
+/** The platform data directory before a CLEO_HOME override, for locating an earlier installation. */
+export function getDefaultCleoHome(): string {
+  return envPaths('cleo', { suffix: '' }).data;
+}
+
 /**
  * Get the absolute path to CLEO's global state directory.
  *
@@ -91,15 +97,16 @@ export function getCleoHome(): string {
  * macOS and Windows have no XDG state dir, so state lives beside the data it
  * describes and follows a `CLEO_HOME` override.
  *
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the state directory. Not created.
  *
  * @public
  * @task T12602
  */
-export function getCleoStateDir(): string {
+export function getCleoStateDir(home?: string): string {
   const paths = cleoResolver.getPlatformPaths();
   if (process.platform === 'darwin' || process.platform === 'win32') {
-    return join(paths.data, 'state');
+    return join(home ?? paths.data, 'state');
   }
   // env-paths maps `log` to $XDG_STATE_HOME/<app> on Linux.
   return paths.log;
@@ -198,17 +205,18 @@ export function resolveNexusVaultStatePath(): string {
  * on another device is not read there.
  *
  * @param deviceId - The stable device id (`getStableDeviceId()`).
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the registry file. Not created.
  * @throws {Error} When `deviceId` is not a plain identifier.
  *
  * @public
  * @task T12342
  */
-export function resolveSyncReplicaRegistryPath(deviceId: string): string {
+export function resolveSyncReplicaRegistryPath(deviceId: string, home?: string): string {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(deviceId)) {
     throw new Error(`invalid device id for the sync replica registry: ${deviceId}`);
   }
-  return join(getCleoStateDir(), 'sync', `replicas-${deviceId}.json`);
+  return join(getCleoStateDir(home), 'sync', `replicas-${deviceId}.json`);
 }
 
 /**
