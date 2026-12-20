@@ -42,8 +42,8 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
 import {
@@ -54,6 +54,12 @@ import {
   resolveSyncReplicaRegistryPath,
 } from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
+import {
+  deriveGlobalKeyFromMaterial,
+  type GlobalKeyMaterial,
+  openWithGlobalKey,
+  readGlobalKeyMaterialSync,
+} from '../../crypto/credentials.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
 import { healClock, loadClock, storeClock, withImmediateTransaction } from './clock-store.js';
@@ -414,43 +420,165 @@ export function rebindReasons(
 
 const HOME_PREFIX = 'sync.binding_home:';
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function registryHasProject(registryPath: string, row: ReplicaRow, realpath: string): boolean {
+  const { replicas } = new ReplicaRegistry(registryPath, row.deviceId).read();
+  const project = Object.hasOwn(replicas, row.replicaId) ? replicas[row.replicaId] : undefined;
+  return (
+    project?.scope === 'project' &&
+    !project.retiredAt &&
+    project.nonce === row.nonce &&
+    project.dbRealpath === realpath
+  );
+}
+
+function linkedDevicesForReplica(
+  dbRealpath: string,
+  replicaId: string,
+): Array<{ origin: string; nexusDeviceId: string }> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(dirname(dbRealpath), 'nexus-link.json'), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!isPlainRecord(raw) || raw.version !== 1 || !isPlainRecord(raw.links)) return [];
+  const out: Array<{ origin: string; nexusDeviceId: string }> = [];
+  for (const [originKey, entry] of Object.entries(raw.links)) {
+    if (
+      !isPlainRecord(entry) ||
+      entry.replicaId !== replicaId ||
+      typeof entry.nexusDeviceId !== 'string' ||
+      entry.nexusDeviceId.length === 0
+    ) {
+      continue;
+    }
+    try {
+      out.push({ origin: new URL(originKey).origin, nexusDeviceId: entry.nexusDeviceId });
+    } catch {
+      /* ignore malformed origin keys */
+    }
+  }
+  return out;
+}
+
+function entryOpensWithMaterial(
+  origin: string,
+  userId: string,
+  entry: Record<string, unknown>,
+  material: GlobalKeyMaterial,
+): boolean {
+  const leaves: Array<[string, string]> = [];
+  const add = (val: unknown, fieldPath: string): void => {
+    if (typeof val === 'string') leaves.push([val, fieldPath]);
+  };
+  if (isPlainRecord(entry.keys)) {
+    if (isPlainRecord(entry.keys.encryption)) {
+      add(entry.keys.encryption.privateKey, 'keys.encryption.privateKey');
+    }
+    if (isPlainRecord(entry.keys.signing)) {
+      add(entry.keys.signing.privateKey, 'keys.signing.privateKey');
+    }
+  }
+  if (isPlainRecord(entry.current)) add(entry.current.token, 'current.token');
+  if (isPlainRecord(entry.pending)) add(entry.pending.token, 'pending.token');
+  if (isPlainRecord(entry.raceCandidate)) add(entry.raceCandidate.token, 'raceCandidate.token');
+  for (const slot of ['pendingSignOut', 'pendingRevoke'] as const) {
+    const pendingEnd = entry[slot];
+    if (isPlainRecord(pendingEnd) && Array.isArray(pendingEnd.credentials)) {
+      for (let i = 0; i < pendingEnd.credentials.length; i++) {
+        const cred = pendingEnd.credentials[i];
+        if (isPlainRecord(cred)) add(cred.token, `${slot}.credentials.${i}.token`);
+      }
+    }
+  }
+  if (leaves.length === 0) return false;
+  const key = deriveGlobalKeyFromMaterial(
+    material,
+    `nexus-device:${JSON.stringify([origin, userId])}`,
+  );
+  return leaves.every(([cipher, fieldPath]) => openWithGlobalKey(cipher, key, fieldPath) !== null);
+}
+
+function homeOwnsNexusDevice(
+  realHome: string,
+  linked: ReadonlyArray<{ origin: string; nexusDeviceId: string }>,
+): boolean {
+  const devicePath = join(realHome, 'nexus-device.json');
+  if (storeOutsideTestIsolation(devicePath)) return false;
+  let parsed: unknown;
+  let material: GlobalKeyMaterial | null;
+  try {
+    if (!lstatSync(devicePath).isFile()) return false;
+    parsed = JSON.parse(readFileSync(devicePath, 'utf8'));
+    material = readGlobalKeyMaterialSync(realHome);
+  } catch {
+    return false;
+  }
+  if (
+    material === null ||
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.devices)
+  ) {
+    return false;
+  }
+  for (const { origin, nexusDeviceId } of linked) {
+    const users = Object.hasOwn(parsed.devices, origin) ? parsed.devices[origin] : undefined;
+    if (!isPlainRecord(users)) continue;
+    for (const [userId, entry] of Object.entries(users)) {
+      if (
+        isPlainRecord(entry) &&
+        entry.deviceId === nexusDeviceId &&
+        entryOpensWithMaterial(origin, userId, entry, material)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Before binding_home, only the machine's registry witnessed the bind. Use
- * known local homes, never a path supplied by the project. In shared XDG
- * state only a global store registration identifies the home.
+ * Before binding_home, only local project-to-home evidence can attribute a
+ * legacy replica. Off Linux the registry itself is per-home; in shared XDG
+ * state the registry must witness the project replica and the project's link
+ * must match a sealed Nexus device owned by one known home (never a global
+ * replica entry in shared state, which another home can register after copying
+ * device-id).
  */
 function legacyBindingHome(row: ReplicaRow, realpath: string, currentHome: string): string | null {
+  const candidates = [currentHome, resolveLegacyCleoDir(), getDefaultCleoHome()];
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const owners = new Set<string>();
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      const path = resolveSyncReplicaRegistryPath(row.deviceId, candidate);
+      if (seen.has(path) || storeOutsideTestIsolation(path)) continue;
+      seen.add(path);
+      if (registryHasProject(path, row, realpath)) {
+        owners.add(canonicalizePath(candidate));
+      }
+    }
+    return owners.size === 1 ? ([...owners][0] ?? null) : null;
+  }
+  const registryPath = resolveSyncReplicaRegistryPath(row.deviceId);
+  if (storeOutsideTestIsolation(registryPath) || !registryHasProject(registryPath, row, realpath)) {
+    return null;
+  }
+  const linked = linkedDevicesForReplica(realpath, row.replicaId);
+  if (linked.length === 0) return null;
   const owners = new Set<string>();
   const seen = new Set<string>();
-  for (const candidate of [currentHome, resolveLegacyCleoDir(), getDefaultCleoHome()]) {
-    const path = resolveSyncReplicaRegistryPath(row.deviceId, candidate);
-    if (seen.has(path) || storeOutsideTestIsolation(path)) continue;
-    seen.add(path);
-    const { replicas } = new ReplicaRegistry(path, row.deviceId).read();
-    const project = Object.hasOwn(replicas, row.replicaId) ? replicas[row.replicaId] : undefined;
-    if (
-      project?.scope !== 'project' ||
-      project.retiredAt ||
-      project.nonce !== row.nonce ||
-      project.dbRealpath !== realpath
-    )
-      continue;
-    const globals = Object.values(replicas).filter(
-      (entry) => entry?.scope === 'global' && !entry.retiredAt,
-    );
-    if (globals.length === 0 && (process.platform === 'darwin' || process.platform === 'win32')) {
-      // The registry itself is per-home on these platforms.
-      owners.add(realpathSync(candidate));
-    }
-    for (const { dbRealpath } of globals) {
-      if (
-        typeof dbRealpath !== 'string' ||
-        !isAbsolute(dbRealpath) ||
-        basename(dbRealpath) !== 'cleo.db'
-      )
-        return null;
-      owners.add(dirname(dbRealpath));
-    }
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const realHome = canonicalizePath(candidate);
+    if (seen.has(realHome)) continue;
+    seen.add(realHome);
+    if (homeOwnsNexusDevice(realHome, linked)) owners.add(realHome);
   }
   return owners.size === 1 ? ([...owners][0] ?? null) : null;
 }

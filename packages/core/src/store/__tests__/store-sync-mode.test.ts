@@ -8,6 +8,7 @@
  * @task T13336
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   copyFileSync,
   mkdirSync,
@@ -22,8 +23,14 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { autoCloudSync } from '../../cloud/auto-sync.js';
-import { canonicalReplicaBinder } from '../../cloud/nexus-attach.js';
+import { generateEd25519, generateX25519 } from '../../cloud/crypto.js';
+import { canonicalGlobalReplicaBinder, canonicalReplicaBinder } from '../../cloud/nexus-attach.js';
 import { getNexusCloudStatus, readNexusLocalReplicaId } from '../../cloud/nexus-cloud-status.js';
+import {
+  applyEnrolment,
+  NexusDeviceEnrolment,
+  NexusDeviceStore,
+} from '../../cloud/nexus-device.js';
 import { linkProjectToNexus } from '../../cloud/nexus-link.js';
 import { runSyncRepair } from '../../doctor/sync-repair.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
@@ -102,7 +109,57 @@ beforeEach(() => {
   dbPath = join(dir, 'project', '.cleo', 'cleo.db');
 });
 
+const PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform');
+
+function stubPlatform(platform: NodeJS.Platform): void {
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+}
+
+async function enrolDeviceInHome(
+  targetHome: string,
+  apiUrl: string,
+  deviceId: string,
+): Promise<void> {
+  mkdirSync(targetHome, { recursive: true, mode: 0o700 });
+  const enc = generateX25519();
+  const sig = generateEd25519();
+  const store = new NexusDeviceStore(join(targetHome, 'nexus-device.json'), {
+    cleoHome: targetHome,
+    lockWaitMs: 10_000,
+  });
+  await store.update((tx) => {
+    tx.set(
+      apiUrl,
+      '0198a1b2-0000-7000-8000-0000000000a1',
+      applyEnrolment(
+        tx.get(apiUrl, '0198a1b2-0000-7000-8000-0000000000a1'),
+        new NexusDeviceEnrolment({
+          deviceId,
+          keys: {
+            encryption: {
+              publicKey: enc.publicKey.toString('base64'),
+              privateKey: enc.privateKey.toString('base64'),
+            },
+            signing: {
+              publicKey: sig.publicKey.toString('base64'),
+              privateKey: sig.privateKey.toString('base64'),
+            },
+          },
+          credential: {
+            credentialId: '0198a1b2-0000-7000-8000-0000000000c1',
+            token: `cnx_d1_${randomBytes(32).toString('base64url')}`,
+            profile: 'device',
+            scopes: ['account:read', 'devices:read', 'projects:read'],
+            createdAt: '2026-04-17T00:00:00.000Z',
+          },
+        }),
+      ),
+    );
+  });
+}
+
 afterEach(() => {
+  if (PLATFORM) Object.defineProperty(process, 'platform', PLATFORM);
   _resetDualScopeDbCache();
   _resetDeviceIdCacheForTests();
   vi.unstubAllEnvs();
@@ -207,35 +264,89 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     expect(reconcileDue(db)).toBeNull();
   });
 
-  it('requires independent legacy registry evidence and names the lost device-id recovery', async () => {
+  it('requires independent project-to-home evidence on Linux shared XDG state without pre-seeding a global entry', async () => {
+    stubPlatform('linux');
     vi.stubEnv('HOME', dir);
     vi.stubEnv('USERPROFILE', dir);
+    vi.stubEnv('XDG_STATE_HOME', join(dir, 'state'));
     const owner = join(dir, '.cleo');
     vi.stubEnv('CLEO_HOME', owner);
     const { db, replicaId } = await boundCaptureStore();
     db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(`sync.binding_home:${replicaId}`);
     const registry = readDeviceRegistry();
     if (!registry) throw new Error('expected a device registry');
-    // XDG state is shared. The global replica records which home owns it.
-    registry.upsert('global', {
-      scope: 'global',
-      nonce: 'g',
-      dbRealpath: join(realpathSync(owner), 'cleo.db'),
-    });
     const projectRoot = join(dir, 'project');
+    const apiUrl = 'https://staging.example.test';
     writeFileSync(join(projectRoot, '.cleo', 'project-id'), 'abc123def456\n');
     const opts = {
       projectRoot,
-      apiUrl: 'https://staging.example.test',
+      apiUrl,
       fetch: vi.fn<typeof globalThis.fetch>(),
     };
     const binding = async () => (await readNexusLocalReplicaId(projectRoot)).replicaBinding;
     const devicePath = join(owner, 'device-id');
     const original = readFileSync(devicePath);
-    expect(await binding()).toMatchObject({ boundHome: realpathSync(owner), matches: true });
+
+    // Home B copies device-id and logs in (registering B as the SOLE global in shared XDG state).
+    // Home A was never pre-seeded globally.
     _resetDualScopeDbCache();
     vi.stubEnv('CLEO_HOME', home);
     copyFileSync(devicePath, join(home, 'device-id'));
+    await enrolDeviceInHome(home, apiUrl, '0198a1b2-0000-7000-8000-0000000000b2');
+    const homeGlobal = await canonicalGlobalReplicaBinder().ensure();
+    expect(registry.get(homeGlobal.replicaId)).toMatchObject({
+      scope: 'global',
+      dbRealpath: join(realpathSync(home), 'cleo.db'),
+    });
+    expect(
+      Object.values(registry.read().replicas).filter((e) => e.scope === 'global' && !e.retiredAt),
+    ).toHaveLength(1);
+
+    // Without independent project-to-home evidence, status must not attribute B and link must refuse
+    // without stamping sync.binding_home.
+    expect(await binding()).toMatchObject({
+      boundDeviceId: registry.deviceId,
+      boundHome: null,
+      currentDeviceId: registry.deviceId,
+      matches: false,
+    });
+    await expect(linkProjectToNexus(opts)).rejects.toMatchObject({
+      code: 'E_NEXUS_REPLICA_HOME',
+      fix: expect.stringContaining(`cleo project link --api-url ${apiUrl}`),
+    });
+    const afterRefusal = await open(dbPath);
+    expect(
+      afterRefusal
+        .prepare('SELECT value FROM _sync_meta WHERE key = ?')
+        .get(`sync.binding_home:${replicaId}`),
+    ).toBeUndefined();
+    expect(listReplicas(afterRefusal)).toHaveLength(1);
+
+    // Independent project-to-home evidence: project link names owner's sealed Nexus device.
+    const ownerNexusDevice = '0198a1b2-0000-7000-8000-0000000000a9';
+    await enrolDeviceInHome(owner, apiUrl, ownerNexusDevice);
+    writeFileSync(
+      join(projectRoot, '.cleo', 'nexus-link.json'),
+      JSON.stringify({
+        version: 1,
+        links: {
+          [apiUrl]: {
+            apiUrl,
+            localProjectId: 'abc123def456',
+            remoteProjectId: 'abc123def456',
+            organizationId: 'org-1',
+            label: 'project',
+            streamId: 'project:abc123def456',
+            linkedAt: '2026-04-17T00:00:00.000Z',
+            replicaId,
+            nexusDeviceId: ownerNexusDevice,
+            attachedAt: '2026-04-17T00:00:00.000Z',
+          },
+        },
+      }),
+    );
+
+    // From Home B (still sole global in shared XDG state), status names owner A and link refuses.
     await open(dbPath);
     expect(await binding()).toMatchObject({
       boundHome: realpathSync(owner),
@@ -244,8 +355,19 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     });
     await expect(linkProjectToNexus(opts)).rejects.toMatchObject({
       code: 'E_NEXUS_REPLICA_HOME',
-      fix: expect.stringContaining(`cleo project link --api-url ${opts.apiUrl}`),
+      fix: expect.stringContaining(
+        `CLEO_HOME=${realpathSync(owner)} cleo project link --api-url ${apiUrl}`,
+      ),
     });
+
+    // Copying owner's nexus-device.json into Home B without owner's machine-key cannot unseal.
+    copyFileSync(join(owner, 'nexus-device.json'), join(home, 'nexus-device.json'));
+    expect(await binding()).toMatchObject({
+      boundHome: realpathSync(owner),
+      matches: false,
+    });
+
+    // Lost device-id in owner home still names the recovery path.
     vi.stubEnv('CLEO_HOME', owner);
     rmSync(devicePath);
     expect(await binding()).toMatchObject({
@@ -259,8 +381,10 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     });
     expect(opts.fetch).not.toHaveBeenCalled();
     expect(readDeviceRegistry()).toBeNull();
+
+    // Restoring device-id proves ownership, while a wrong nonce in the registry still fails closed.
     writeFileSync(devicePath, original);
-    expect(await binding()).toMatchObject({ matches: true });
+    expect(await binding()).toMatchObject({ boundHome: realpathSync(owner), matches: true });
     const entry = registry.get(replicaId);
     if (!entry) throw new Error('expected the original registration');
     registry.upsert(replicaId, { ...entry, nonce: 'wrong' });
@@ -274,6 +398,63 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     rmSync(registry.path);
     vi.stubEnv('CLEO_HOME', home);
     expect(await binding()).toMatchObject({ boundHome: realpathSync(owner), matches: false });
+  });
+
+  it('attributes a legacy per-home registry on macOS without a global entry and rejects copied device-id', async () => {
+    stubPlatform('darwin');
+    vi.stubEnv('HOME', dir);
+    vi.stubEnv('USERPROFILE', dir);
+    const owner = join(dir, '.cleo');
+    vi.stubEnv('CLEO_HOME', owner);
+    const { db, replicaId } = await boundCaptureStore();
+    db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(`sync.binding_home:${replicaId}`);
+    const ownerRegistry = readDeviceRegistry();
+    if (!ownerRegistry) throw new Error('expected owner device registry');
+    const projectRoot = join(dir, 'project');
+    const apiUrl = 'https://staging.example.test';
+    writeFileSync(join(projectRoot, '.cleo', 'project-id'), 'abc123def456\n');
+    const opts = {
+      projectRoot,
+      apiUrl,
+      fetch: vi.fn<typeof globalThis.fetch>(),
+    };
+    const binding = async () => (await readNexusLocalReplicaId(projectRoot)).replicaBinding;
+    const devicePath = join(owner, 'device-id');
+    const original = readFileSync(devicePath);
+
+    expect(await binding()).toMatchObject({ boundHome: realpathSync(owner), matches: true });
+
+    // Home B copies device-id and registers its own global store in its per-home state dir.
+    _resetDualScopeDbCache();
+    vi.stubEnv('CLEO_HOME', home);
+    copyFileSync(devicePath, join(home, 'device-id'));
+    await canonicalGlobalReplicaBinder().ensure();
+    await open(dbPath);
+    expect(await binding()).toMatchObject({
+      boundHome: realpathSync(owner),
+      currentDeviceId: ownerRegistry.deviceId,
+      matches: false,
+    });
+    await expect(linkProjectToNexus(opts)).rejects.toMatchObject({
+      code: 'E_NEXUS_REPLICA_HOME',
+      fix: expect.stringContaining(`cleo project link --api-url ${apiUrl}`),
+    });
+
+    // Lost device-id in owner home names recovery.
+    vi.stubEnv('CLEO_HOME', owner);
+    rmSync(devicePath);
+    expect(await binding()).toMatchObject({
+      boundHome: realpathSync(owner),
+      currentDeviceId: null,
+      matches: false,
+    });
+    await expect(linkProjectToNexus(opts)).rejects.toMatchObject({
+      code: 'E_NEXUS_REPLICA_HOME',
+      fix: expect.stringContaining(join(realpathSync(owner), 'device-id')),
+    });
+    writeFileSync(devicePath, original);
+    expect(await binding()).toMatchObject({ boundHome: realpathSync(owner), matches: true });
+    expect(opts.fetch).not.toHaveBeenCalled();
   });
 
   it('heals the clock and resumes a pending retirement without registering the foreign replica', async () => {

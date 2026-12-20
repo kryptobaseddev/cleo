@@ -641,25 +641,76 @@ describe('cloud status (E3, §4.4)', () => {
 
   it('reports ok for a linked project with a bound replica, sending projectId and replicaId', async () => {
     await signIn();
-    linkProject();
     bindReplica();
-    // Legacy stores had no binding_home. The binding home's registry witnessed this nonce and file.
+    // Legacy stores had no binding_home. The binding home's registry witnessed this nonce and file,
+    // and on Linux shared XDG state the project link + sealed Nexus device identify the home.
     vi.stubEnv('HOME', base);
     vi.stubEnv('USERPROFILE', base);
     vi.stubEnv('XDG_STATE_HOME', join(base, 'state'));
     const owner = join(base, '.cleo');
-    mkdirSync(owner);
+    mkdirSync(owner, { mode: 0o700 });
+    const ownerDevice = '0198a1b2-0000-7000-8000-0000000000d9';
+    const ownerEnc = generateX25519();
+    const ownerSig = generateEd25519();
+    const ownerStore = new NexusDeviceStore(join(owner, 'nexus-device.json'), {
+      cleoHome: owner,
+      lockWaitMs: 10_000,
+    });
+    await ownerStore.update((tx) => {
+      tx.set(
+        API,
+        USER,
+        applyEnrolment(
+          tx.get(API, USER),
+          new NexusDeviceEnrolment({
+            deviceId: ownerDevice,
+            keys: {
+              encryption: {
+                publicKey: ownerEnc.publicKey.toString('base64'),
+                privateKey: ownerEnc.privateKey.toString('base64'),
+              },
+              signing: {
+                publicKey: ownerSig.publicKey.toString('base64'),
+                privateKey: ownerSig.privateKey.toString('base64'),
+              },
+            },
+            credential: {
+              credentialId: '0198a1b2-0000-7000-8000-0000000000c9',
+              token: `cnx_d1_${randomBytes(32).toString('base64url')}`,
+              profile: 'device',
+              scopes: ['account:read', 'devices:read', 'projects:read'],
+              createdAt: NOW,
+            },
+          }),
+        ),
+      );
+    });
+    writeFileSync(
+      join(projectRoot, '.cleo', 'nexus-link.json'),
+      JSON.stringify({
+        version: 1,
+        links: {
+          [API]: {
+            apiUrl: API,
+            localProjectId: PROJECT_ID,
+            remoteProjectId: PROJECT_ID,
+            organizationId: ORG,
+            label: 'proj',
+            streamId: `project:${PROJECT_ID}`,
+            linkedAt: NOW,
+            replicaId: REPLICA,
+            nexusDeviceId: ownerDevice,
+            attachedAt: NOW,
+          },
+        },
+      }),
+    );
     vi.stubEnv('CLEO_HOME', owner);
     const registry = ReplicaRegistry.forDevice('host');
     registry.upsert(REPLICA, {
       scope: 'project',
       nonce: 'n',
       dbRealpath: realpathSync(join(projectRoot, '.cleo', 'cleo.db')),
-    });
-    registry.upsert(GLOBAL_REPLICA, {
-      scope: 'global',
-      nonce: 'global',
-      dbRealpath: join(realpathSync(owner), 'cleo.db'),
     });
     vi.stubEnv('CLEO_HOME', home);
     const server = mockServer({ '/v1/status': () => ok(remote) });
