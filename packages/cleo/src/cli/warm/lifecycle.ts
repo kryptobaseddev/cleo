@@ -344,7 +344,7 @@ export function resolveWarmDaemonEntry(): string {
  * @param paths - The daemon's files. @defaultValue warmRunPaths()
  */
 export async function warmDaemonStatus(paths = warmRunPaths()): Promise<WarmDaemonStatus> {
-  const running = await socketIsLive(paths.socket);
+  const running = await socketIsLive(paths.socket).catch(() => false);
   const state = running ? readWarmState(paths.state) : null;
   const starting = !running && existsSync(paths.lock) && !startLockIsStale(paths.lock, Date.now());
   return {
@@ -463,7 +463,7 @@ export async function stopWarmDaemon(
   waitMs = 8000,
 ): Promise<WarmStopResult> {
   const pid = readWarmState(paths.state)?.pid ?? null;
-  if (pid === null || !(await socketIsLive(paths.socket)) || !pidAlive(pid)) {
+  if (pid === null || !(await socketIsLive(paths.socket).catch(() => false)) || !pidAlive(pid)) {
     return { stopped: false, pid: null, reason: 'not running' };
   }
   process.kill(pid, 'SIGTERM');

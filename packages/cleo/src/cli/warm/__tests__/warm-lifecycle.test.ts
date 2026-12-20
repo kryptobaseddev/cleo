@@ -12,6 +12,7 @@
  */
 
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -132,6 +133,37 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await autostartWarmDaemon(home, { env, entry })).toBe(false);
     expect(existsSync(paths.lock)).toBe(false);
   });
+
+  it.each([
+    '--version',
+    '--help',
+  ])('never starts a daemon for %s, even with a stale token', async (verb) => {
+    const opts = { cleoHome: home, version: '1.0.0', env: { CLEO_WARM: '1' }, daemonEntry: entry };
+    expect(await tryWarmCli([verb], opts)).toBeNull();
+    expect(existsSync(paths.lock)).toBe(false);
+    mkdirSync(paths.runDir);
+    writeFileSync(paths.token, 'old');
+    expect(await tryWarmCli([verb], opts)).toBeNull();
+    expect(existsSync(paths.lock)).toBe(false);
+  });
+
+  it.skipIf(process.getuid?.() === 0 || process.platform === 'win32')(
+    'treats an inaccessible socket as unavailable for status and stop only',
+    async () => {
+      mkdirSync(paths.runDir);
+      const denied = join(paths.runDir, 'denied');
+      mkdirSync(denied, { mode: 0 });
+      const inaccessible = { ...paths, socket: join(denied, 'warm.sock') };
+      writeFileSync(paths.state, JSON.stringify({ pid: 4194305 }));
+      try {
+        await expect(socketIsLive(inaccessible.socket)).rejects.toMatchObject({ code: 'EACCES' });
+        expect((await warmDaemonStatus(inaccessible)).running).toBe(false);
+        expect((await stopWarmDaemon(inaccessible)).stopped).toBe(false);
+      } finally {
+        chmodSync(denied, 0o700);
+      }
+    },
+  );
 
   it('backs off after a boot crash and retries when the window expires', async () => {
     const env = { CI: '1', CLEO_WARM: '1' };

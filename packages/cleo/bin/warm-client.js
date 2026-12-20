@@ -14,7 +14,7 @@
  * timeout. Only read commands are sent, so a request the client abandoned and
  * the daemon still runs is harmless.
  *
- * When it finds no daemon (no token, or nothing listening) it starts one
+ * On a miss, task reads (never version or help probes) start a daemon
  * detached for later calls ({@link autostartWarmDaemon}, T15091) and still
  * returns null, so no call waits for a cold start.
  *
@@ -29,22 +29,14 @@ import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isWarmCommand } from './warm-commands.js';
+
+export { WARM_COMMANDS } from './warm-commands.js';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
 export const WARM_PROTOCOL_VERSION = 2;
 /** Frame kinds; must equal WARM_FRAME_* in src/cli/warm/protocol.ts. */
 export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4 });
-/** Verbs sent to the daemon; must equal WARM_COMMANDS in src/cli/warm/protocol.ts. */
-export const WARM_COMMANDS = Object.freeze([
-  'show',
-  'find',
-  'next',
-  'current',
-  'list',
-  '--version',
-  '--help',
-]);
-
 /** Longest Unix socket path every supported platform binds (macOS sun_path is 104 bytes). */
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
@@ -183,13 +175,8 @@ export function callerEnv(env) {
  * @returns {Promise<number | null>} The exit code, or null: run the direct path.
  */
 export async function tryWarmCli(args, opts = {}) {
-  if (
-    !warmEnabled(opts.env ?? process.env) ||
-    !WARM_COMMANDS.includes(args[0] ?? '') ||
-    args.slice(1).includes('--help') ||
-    args.includes('-h')
-  )
-    return null;
+  if (!isWarmCommand(args) || !warmEnabled(opts.env ?? process.env)) return null;
+  const canStart = args[0] !== '--version' && args[0] !== '--help';
   let cleoHome;
   let paths;
   let token;
@@ -203,7 +190,7 @@ export async function tryWarmCli(args, opts = {}) {
     } catch {
       // No token: no daemon runs. Start one for later calls; this one runs
       // on the direct path.
-      await autostartWarmDaemon(cleoHome, { env: opts.env, entry: opts.daemonEntry });
+      if (canStart) await autostartWarmDaemon(cleoHome, { env: opts.env, entry: opts.daemonEntry });
       return null;
     }
     version =
@@ -249,7 +236,7 @@ export async function tryWarmCli(args, opts = {}) {
       if (!started) {
         // Nothing listens on the socket (the daemon crashed or was killed):
         // start a fresh one for later calls (T15091).
-        if (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT') {
+        if (canStart && (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT')) {
           settled = true;
           clearTimeout(timer);
           socket.destroy();

@@ -306,7 +306,11 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       }
       const request = parsed as WarmRequest;
       if (!tokensMatch(request.token, token)) return refuse(socket, 'E_WARM_AUTH');
-      if (request.version !== opts.version) return refuse(socket, 'E_WARM_VERSION');
+      if (request.version !== opts.version) {
+        refuse(socket, 'E_WARM_VERSION');
+        void close('version');
+        return;
+      }
       if (!WARM_COMMANDS.includes(request.argv[0] ?? ''))
         return refuse(socket, 'E_WARM_UNSUPPORTED');
       queue = queue.then(() => serve(request, socket));

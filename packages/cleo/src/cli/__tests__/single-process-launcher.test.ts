@@ -38,7 +38,13 @@ function installedPkg(cliSource: string, heapMb = 512): string {
   const pkg = join(dir, 'node_modules', '@cleocode', 'cleo');
   mkdirSync(join(pkg, 'bin'), { recursive: true });
   mkdirSync(join(pkg, 'dist', 'cli'), { recursive: true });
-  for (const f of ['cleo.js', 'heap-cap.js', 'launcher.sh', 'install-launcher.js']) {
+  for (const f of [
+    'cleo.js',
+    'heap-cap.js',
+    'launcher.sh',
+    'install-launcher.js',
+    'warm-commands.js',
+  ]) {
     copyFileSync(join(BIN_DIR, f), join(pkg, 'bin', f));
   }
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
