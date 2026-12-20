@@ -1646,6 +1646,14 @@ jobs:
           base_ref="origin/${{ github.base_ref || 'main' }}"
           echo "canon-check: diffing against $base_ref"
           node packages/cleo/dist/cli/index.js check canon docs --base "$base_ref"
+      # T15169: the stable release cut refuses on any docs rot (stale, duplicate
+      # or orphaned docs, T14111), and nothing checked it before merge, so a PR
+      # adding an unlinked research doc merged green and blocked the next cut
+      # (2026.12.12, 2026.12.13). Run the same scan here, on docs-only PRs too
+      # (no code gate), so the PR fails instead of the release.
+      - name: "Docs Rot Check (T15169): Fail on stale, duplicate or orphaned docs"
+        if: ${{ !cancelled() }}
+        run: node packages/cleo/dist/cli/index.js docs rot --strict
       # T9645: gate published docs SSoT vs the on-disk git files.
       # `cleo docs status` exits 2 when any publication has drifted, 0 when
       # all are in-sync. T13362: the ledger lives in the project store's

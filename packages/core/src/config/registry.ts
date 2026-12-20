@@ -23,7 +23,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ConfigManifestEntry } from '@cleocode/contracts';
 import {
   CLEO_CONFIG_MANIFEST,
@@ -32,8 +32,11 @@ import {
   PROJECT_CONTEXT_MANIFEST,
   PROJECT_INFO_MANIFEST,
 } from '@cleocode/contracts/config/manifest.js';
-import { getCleoHome } from '@cleocode/paths';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { getCleoHome, readProjectManifest } from '@cleocode/paths';
+import { CleoError } from '../errors.js';
 import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
+import type { ProjectResumeAnchorsSnapshot } from '../project-info.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './legacy-keys.js';
 
@@ -335,6 +338,96 @@ export async function loadProjectContext(projectRoot: string): Promise<ProjectCo
 // Lookup helpers — getConfigValue, validateConfig, checkDrift
 // ───────────────────────────────────────────────────────────────────────────
 
+// ───────────────────────────────────────────────────────────────────────────
+// Reserved: project resume anchors (T15144)
+// ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * Reserved config key whose value lives in the tracked `.cleo/project.json`
+ * manifest, never in a runtime `config.json` (T15144).
+ *
+ * @public
+ */
+export const PROJECT_RESUME_ANCHORS_KEY = 'project.resumeAnchors';
+
+/**
+ * Whether a key addresses the reserved resume-anchor namespace: the key
+ * itself, a descendant, or an ancestor whose value would contain it. Such keys
+ * never read, write or unset a runtime config shadow.
+ *
+ * @param key - Dot-separated config key.
+ * @returns `true` when the key is, contains or lies under the reserved key.
+ *
+ * @public
+ */
+export function isProjectResumeAnchorsKey(key: string): boolean {
+  const k = key.trim();
+  return (
+    k === PROJECT_RESUME_ANCHORS_KEY ||
+    k.startsWith(`${PROJECT_RESUME_ANCHORS_KEY}.`) ||
+    (k.length > 0 && PROJECT_RESUME_ANCHORS_KEY.startsWith(`${k}.`))
+  );
+}
+
+/**
+ * Build the validation refusal used for every unsupported reserved-key access.
+ *
+ * @param message - What was refused.
+ * @returns A {@link CleoError} with exit code 6 and a fix.
+ *
+ * @public
+ */
+export function projectResumeAnchorsRefusal(message: string): CleoError {
+  // @sync-invariant none:local-only the refusal concerns the project manifest file, not synced rows
+  return new CleoError(ExitCode.VALIDATION_ERROR, message, {
+    fix: `Use --scope project with the exact key ${PROJECT_RESUME_ANCHORS_KEY} and a JSON {"expectedProjectId","anchors"} request (null anchors clears).`,
+  });
+}
+
+/**
+ * Read project resume anchors from the explicit project's manifest only.
+ * Global, merged (the default) and nested or ancestor keys are refused; no
+ * runtime config file is read, so a config shadow or malformed config cannot
+ * supply or hide the value.
+ *
+ * @param key - Must be exactly {@link PROJECT_RESUME_ANCHORS_KEY}.
+ * @param opts.scope - Must be `'project'`.
+ * @param opts.projectRoot - Absolute project root owning the manifest.
+ * @returns The source-bound manifest snapshot (file, hash, identity, declaration).
+ * @throws {CleoError} Exit 6 for any other key, scope, or an invalid/changed identity.
+ *
+ * @public
+ */
+export async function readProjectResumeAnchorsConfig(
+  key: string,
+  opts: { scope: ResolveScope; projectRoot: string },
+): Promise<ProjectResumeAnchorsSnapshot> {
+  if (
+    key.trim() !== PROJECT_RESUME_ANCHORS_KEY ||
+    opts.scope !== 'project' ||
+    !isAbsolute(opts.projectRoot)
+  ) {
+    // @sync-invariant none:input-shape reserved key reads are refused outside the exact project form
+    throw projectResumeAnchorsRefusal(
+      `${key} is read only as ${PROJECT_RESUME_ANCHORS_KEY} with --scope project and an absolute project root.`,
+    );
+  }
+  const manifest = readProjectManifest(opts.projectRoot);
+  if (manifest.status !== 'valid') {
+    // @sync-invariant none:local-only an absent or invalid manifest has no identity to bind a read to
+    throw projectResumeAnchorsRefusal(
+      'The project manifest (.cleo/project.json) is absent or invalid.',
+    );
+  }
+  const { readProjectResumeAnchors } = await import('../project-info.js');
+  const snapshot = readProjectResumeAnchors(opts.projectRoot, manifest.manifest.id);
+  if (snapshot.projectId !== manifest.manifest.id) {
+    // @sync-invariant none:local-only a manifest identity change between reads is never reported as a value
+    throw projectResumeAnchorsRefusal('The project manifest identity changed while reading.');
+  }
+  return snapshot;
+}
+
 /**
  * Read a single value out of the resolved cascade by `.`-separated key path.
  *
@@ -350,6 +443,12 @@ export async function getConfigValue<T = unknown>(
   opts: { scope?: ResolveScope; projectRoot: string },
 ): Promise<T | undefined> {
   const scope = opts.scope ?? 'merged';
+  if (isProjectResumeAnchorsKey(key)) {
+    return (await readProjectResumeAnchorsConfig(key, {
+      scope,
+      projectRoot: opts.projectRoot,
+    })) as T;
+  }
   const resolved = await resolveCleoConfig({ scope, projectRoot: opts.projectRoot });
   return getNestedValue(resolved, resolveLegacyConfigKey(key)) as T | undefined;
 }
@@ -424,6 +523,10 @@ export async function unsetConfigValue(
   key: string,
   opts: { projectRoot: string; global?: boolean },
 ): Promise<UnsetResult> {
+  if (isProjectResumeAnchorsKey(key)) {
+    // @sync-invariant none:input-shape the reserved namespace has no unset fallback; null clears via set
+    throw projectResumeAnchorsRefusal(`${key} cannot be unset; set it with anchors null to clear.`);
+  }
   const scope: 'project' | 'global' = opts.global ? 'global' : 'project';
   const configPath = opts.global
     ? resolveGlobalConfigPath()

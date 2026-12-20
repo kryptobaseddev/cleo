@@ -1,5 +1,25 @@
 # Changelog
 
+## [2026.12.13] (2026-12-19)
+
+### Added
+
+- cleo config set/get with --scope project now author and read project.resumeAnchors in .cleo/project.json through the identity-bound manifest writer _(provenance: [T15144](https://github.com/kryptobaseddev/cleo/search?q=T15144&type=commits))_
+- cleo daemon warm start, stop and status manage the warm CLI daemon; a client that finds none starts one detached and runs its own call on the direct path _(provenance: [T15091](https://github.com/kryptobaseddev/cleo/search?q=T15091&type=commits))_
+
+### Changed
+
+- resolveCanonicalCleoDir keeps one read-only global cleo.db handle and caches its answers until PRAGMA data_version changes, instead of opening the store on every call _(provenance: [T15093](https://github.com/kryptobaseddev/cleo/search?q=T15093&type=commits))_
+- warm daemon serves find and next, from task rows it keeps until the store changes _(provenance: [T15095](https://github.com/kryptobaseddev/cleo/search?q=T15095&type=commits))_
+
+### Fixed
+
+- a cloud restore of a large store no longer runs out of heap while scrubbing machine state or relocating paths _(provenance: [T15132](https://github.com/kryptobaseddev/cleo/search?q=T15132&type=commits))_
+- cleo docs viewer start and cleo docs serve keep serving until stopped instead of exiting about 3 s after start _(provenance: [T15156](https://github.com/kryptobaseddev/cleo/search?q=T15156&type=commits))_
+- readAvailableBytes takes injectable readers; its test no longer compares against a second live memory sample _(provenance: [T15182](https://github.com/kryptobaseddev/cleo/search?q=T15182&type=commits))_
+- cleo doctor sync-journal and cleo doctor sync-triggers take --scope global, and a global sync refusal names that command _(provenance: [T15146](https://github.com/kryptobaseddev/cleo/search?q=T15146&type=commits))_
+- cloud sync no longer fails with 'UNIQUE constraint failed: docs_attachments.slug' when it rebases a doc slug that moved _(provenance: [T15148](https://github.com/kryptobaseddev/cleo/search?q=T15148&type=commits))_
+
 ## [2026.12.12] (2026-12-18)
 
 ### Added

@@ -4,11 +4,28 @@
  * @task T4458
  */
 
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getConfigValue, loadConfig } from '../config.js';
+import type { ProjectResumeAnchors } from '@cleocode/paths';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getConfigValue as getScopedConfigValue, unsetConfigValue } from '../config/registry.js';
+import { getConfigValue, getRawConfigValue, loadConfig, setConfigValue } from '../config.js';
+import { readProjectResumeAnchors } from '../project-info.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: vi.fn(actual.readFileSync),
+    writeFileSync: vi.fn(actual.writeFileSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
+});
+
+const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 
 describe('loadConfig', () => {
   let tempDir: string;
@@ -198,5 +215,313 @@ describe('getConfigValue', () => {
     process.env['CLEO_DIR'] = cleoDir;
     const config = await loadConfig(join(tempDir, 'project'));
     expect(config.leadRollup?.mode).toBe('active');
+  });
+});
+
+describe('project resume anchors', () => {
+  const key = 'project.resumeAnchors';
+  const projectId = 'c78d09c3a8ee';
+  let scratch: string;
+  let projectRoot: string;
+  let manifestFile: string;
+  let configFile: string;
+  let globalConfigFile: string;
+  const anchors = (id = projectId): ProjectResumeAnchors => ({
+    schemaVersion: 1,
+    projectId: id,
+    rootTaskIds: ['T4009'],
+    index: { kind: 'document', slug: 'project-index', sha256: 'b'.repeat(64) },
+    continuation: { kind: 'task', id: 'T4010' },
+    source: { kind: 'decision', id: 'D946' },
+  });
+  const bytes = () => actualFs.readFileSync(manifestFile, 'utf8');
+  const request = (value: ProjectResumeAnchors | null = anchors()) => ({
+    expectedProjectId: projectId,
+    anchors: value,
+  });
+  const seed = (id = projectId) =>
+    actualFs.writeFileSync(
+      manifestFile,
+      `${JSON.stringify({ schemaVersion: 1, id, name: 'Anchor Project', future: { keep: true } }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+
+  beforeEach(() => {
+    vi.mocked(fs.readFileSync).mockReset().mockImplementation(actualFs.readFileSync);
+    vi.mocked(fs.writeFileSync).mockReset().mockImplementation(actualFs.writeFileSync);
+    vi.mocked(fs.renameSync).mockReset().mockImplementation(actualFs.renameSync);
+    scratch = actualFs.mkdtempSync(join(tmpdir(), 'cleo-config-anchors-'));
+    projectRoot = join(scratch, 'project');
+    actualFs.mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
+    actualFs.mkdirSync(join(scratch, 'global'));
+    manifestFile = join(projectRoot, '.cleo', 'project.json');
+    configFile = join(projectRoot, '.cleo', 'config.json');
+    globalConfigFile = join(scratch, 'global', 'config.json');
+    for (const name of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT', 'CLEO_CONFIG_HOME']) {
+      vi.stubEnv(name, undefined);
+    }
+    vi.stubEnv('CLEO_DIR', join(projectRoot, '.cleo'));
+    vi.stubEnv('CLEO_HOME', join(scratch, 'global'));
+    vi.stubEnv('HOME', join(scratch, 'home'));
+    vi.stubEnv('XDG_DATA_HOME', join(scratch, 'xdg-data'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(scratch, 'xdg-config'));
+    vi.stubEnv('CLEO_DISABLE_PROJECT_AUTOREGISTER', '1');
+    seed();
+  });
+
+  afterEach(() => {
+    vi.mocked(fs.readFileSync).mockReset().mockImplementation(actualFs.readFileSync);
+    vi.mocked(fs.writeFileSync).mockReset().mockImplementation(actualFs.writeFileSync);
+    vi.mocked(fs.renameSync).mockReset().mockImplementation(actualFs.renameSync);
+    vi.unstubAllEnvs();
+    actualFs.rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it('writes and replaces portable declarations with exact manifest readback provenance', async () => {
+    for (const id of [projectId, '550e8400-e29b-41d4-a716-446655440000']) {
+      seed(id);
+      const first = await setConfigValue(
+        key,
+        JSON.stringify({ expectedProjectId: id, anchors: anchors(id) }),
+        projectRoot,
+      );
+      expect(first).toEqual({
+        key,
+        scope: 'project',
+        value: readProjectResumeAnchors(projectRoot, id),
+      });
+      expect(first.value).toMatchObject({
+        projectRoot,
+        expectedProjectId: id,
+        projectId: id,
+        file: manifestFile,
+        sha256: createHash('sha256').update(bytes()).digest('hex'),
+        declaration: { status: 'valid', anchors: anchors(id) },
+      });
+      const replacement = { ...anchors(id), rootTaskIds: ['T5000'] };
+      const second = await setConfigValue(
+        key,
+        { expectedProjectId: id, anchors: replacement },
+        projectRoot,
+      );
+      expect(await getScopedConfigValue(key, { scope: 'project', projectRoot })).toEqual(
+        second.value,
+      );
+      expect(JSON.parse(bytes())).toEqual({
+        schemaVersion: 1,
+        id,
+        name: 'Anchor Project',
+        future: { keep: true },
+        resumeAnchors: replacement,
+      });
+    }
+    expect(actualFs.existsSync(configFile)).toBe(false);
+    expect(actualFs.existsSync(globalConfigFile)).toBe(false);
+  });
+
+  it('clears only through explicit null and reads an absent declaration without fallback', async () => {
+    await setConfigValue(key, request(), projectRoot);
+    const cleared = await setConfigValue(key, request(null), projectRoot);
+    expect(cleared.value).toMatchObject({
+      projectId,
+      file: manifestFile,
+      sha256: createHash('sha256').update(bytes()).digest('hex'),
+      declaration: { status: 'absent' },
+    });
+    expect(JSON.parse(bytes())).not.toHaveProperty('resumeAnchors');
+    expect(await getScopedConfigValue(key, { scope: 'project', projectRoot })).toEqual(
+      cleared.value,
+    );
+    expect(actualFs.existsSync(configFile)).toBe(false);
+  });
+
+  it('refuses wrong, stale, missing and malformed portable identities before changing bytes', async () => {
+    const previous = bytes();
+    for (const expectedProjectId of ['foreign-id', '../invalid-id', '']) {
+      await expect(
+        setConfigValue(key, { expectedProjectId, anchors: anchors() }, projectRoot),
+      ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
+      expect(bytes()).toBe(previous);
+    }
+    seed('new-project-id');
+    const renamedIdentity = bytes();
+    await expect(setConfigValue(key, request(null), projectRoot)).rejects.toMatchObject({
+      name: 'CleoError',
+      code: 6,
+    });
+    expect(bytes()).toBe(renamedIdentity);
+    actualFs.rmSync(manifestFile);
+    await expect(setConfigValue(key, request(), projectRoot)).rejects.toThrow();
+    expect(actualFs.existsSync(manifestFile)).toBe(false);
+    actualFs.writeFileSync(manifestFile, '{bad manifest');
+    await expect(setConfigValue(key, request(), projectRoot)).rejects.toThrow();
+    expect(bytes()).toBe('{bad manifest');
+    expect(actualFs.existsSync(configFile)).toBe(false);
+  });
+
+  it('rejects partial, unsupported, malformed and foreign JSON rather than implicitly clearing', async () => {
+    await setConfigValue(key, request(), projectRoot);
+    const previous = bytes();
+    for (const value of [
+      null,
+      {},
+      { expectedProjectId: projectId },
+      { anchors: anchors() },
+      { ...request(), verified: true },
+      { ...request(), anchors: undefined },
+      { ...request(), anchors: { ...anchors(), schemaVersion: 2 } },
+      { ...request(), anchors: { ...anchors(), rootTaskIds: [] } },
+      { ...request(), anchors: anchors('foreign-id') },
+      { ...request(), anchors: { ...anchors(), source: { kind: 'task', id: 'not-a-task' } } },
+      { ...request(), anchors: { ...anchors(), noise: 'x'.repeat(4096) } },
+    ]) {
+      await expect(setConfigValue(key, value, projectRoot)).rejects.toMatchObject({
+        name: 'CleoError',
+        code: 6,
+      });
+      expect(bytes()).toBe(previous);
+    }
+    expect(actualFs.existsSync(configFile)).toBe(false);
+  });
+
+  it('refuses global and merged access without reading or mutating unrelated config', async () => {
+    actualFs.writeFileSync(configFile, '{bad project config');
+    actualFs.writeFileSync(globalConfigFile, '{bad global config');
+    const previous = bytes();
+    await expect(
+      setConfigValue(key, request(), projectRoot, { global: true }),
+    ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
+    for (const scope of ['global', 'merged'] as const) {
+      await expect(getScopedConfigValue(key, { scope, projectRoot })).rejects.toMatchObject({
+        name: 'CleoError',
+        code: 6,
+      });
+    }
+    await expect(getScopedConfigValue(key, { projectRoot })).rejects.toMatchObject({
+      name: 'CleoError',
+      code: 6,
+    });
+    await expect(setConfigValue(key, request())).rejects.toMatchObject({
+      name: 'CleoError',
+      code: 6,
+    });
+    expect(bytes()).toBe(previous);
+    expect(actualFs.readFileSync(configFile, 'utf8')).toBe('{bad project config');
+    expect(actualFs.readFileSync(globalConfigFile, 'utf8')).toBe('{bad global config');
+  });
+
+  it('does not read, write or unset a runtime shadow through reserved or nested keys', async () => {
+    const shadow = JSON.stringify({ project: { resumeAnchors: { untrusted: true } } });
+    actualFs.writeFileSync(configFile, shadow);
+    actualFs.writeFileSync(globalConfigFile, shadow);
+    expect(await getScopedConfigValue(key, { scope: 'project', projectRoot })).toMatchObject({
+      projectId,
+      declaration: { status: 'absent' },
+    });
+    expect(await getRawConfigValue(key, projectRoot)).toEqual(
+      readProjectResumeAnchors(projectRoot, projectId),
+    );
+    await expect(getConfigValue(key, projectRoot)).rejects.toMatchObject({
+      name: 'CleoError',
+      code: 6,
+    });
+    for (const nested of [key, `${key}.rootTaskIds`]) {
+      if (nested !== key) {
+        await expect(setConfigValue(nested, ['T9000'], projectRoot)).rejects.toMatchObject({
+          name: 'CleoError',
+          code: 6,
+        });
+        await expect(
+          getScopedConfigValue(nested, { scope: 'project', projectRoot }),
+        ).rejects.toMatchObject({ name: 'CleoError', code: 6 });
+      }
+      for (const global of [false, true]) {
+        await expect(unsetConfigValue(nested, { projectRoot, global })).rejects.toMatchObject({
+          name: 'CleoError',
+          code: 6,
+        });
+      }
+    }
+    await expect(
+      setConfigValue('project', { resumeAnchors: anchors() }, projectRoot),
+    ).rejects.toMatchObject({
+      name: 'CleoError',
+      code: 6,
+    });
+    expect(actualFs.readFileSync(configFile, 'utf8')).toBe(shadow);
+    expect(actualFs.readFileSync(globalConfigFile, 'utf8')).toBe(shadow);
+    expect(JSON.parse(bytes())).not.toHaveProperty('resumeAnchors');
+  });
+
+  it('returns committed manifest provenance despite malformed unrelated runtime config', async () => {
+    actualFs.writeFileSync(configFile, '{bad project config');
+    actualFs.writeFileSync(globalConfigFile, '{bad global config');
+    const written = await setConfigValue(key, request(), projectRoot);
+    const readback = readProjectResumeAnchors(projectRoot, projectId);
+    expect(written.value).toEqual(readback);
+    expect(readback.declaration).toEqual({ status: 'valid', anchors: anchors() });
+    expect(await getScopedConfigValue(key, { scope: 'project', projectRoot })).toEqual(readback);
+    expect(actualFs.readFileSync(configFile, 'utf8')).toBe('{bad project config');
+    expect(actualFs.readFileSync(globalConfigFile, 'utf8')).toBe('{bad global config');
+  });
+
+  it('propagates a real staging failure and restores prior bytes after a failed committed readback', async () => {
+    const previous = bytes();
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(() => {
+      throw new Error('injected anchor staging failure');
+    });
+    await expect(setConfigValue(key, request(), projectRoot)).rejects.toThrow(
+      'injected anchor staging failure',
+    );
+    expect(bytes()).toBe(previous);
+    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
+      actualFs.renameSync(from, to);
+      vi.mocked(fs.readFileSync).mockImplementationOnce(() => {
+        throw new Error('injected committed anchor readback failure');
+      });
+    });
+    await expect(setConfigValue(key, request(), projectRoot)).rejects.toThrow(
+      'injected committed anchor readback failure',
+    );
+    expect(bytes()).toBe(previous);
+    expect(actualFs.readdirSync(join(projectRoot, '.cleo'))).toEqual(['project.json']);
+    vi.mocked(fs.renameSync)
+      .mockImplementationOnce((from, to) => {
+        actualFs.renameSync(from, to);
+        vi.mocked(fs.readFileSync).mockImplementationOnce(() => {
+          throw new Error('injected unverified readback');
+        });
+      })
+      .mockImplementationOnce(() => {
+        throw new Error('injected rollback failure');
+      });
+    await expect(setConfigValue(key, request(), projectRoot)).rejects.toMatchObject({
+      name: 'AggregateError',
+      message: expect.stringContaining('outcome unknown'),
+    });
+    expect(JSON.parse(bytes())).toHaveProperty('resumeAnchors', anchors());
+    expect(
+      actualFs.readdirSync(join(projectRoot, '.cleo')).some((p) => p.endsWith('.rollback')),
+    ).toBe(true);
+  });
+
+  it('preserves ordinary project/global cascade and coercion', async () => {
+    const previous = bytes();
+    await setConfigValue('hierarchy.maxDepth', '5', projectRoot);
+    await setConfigValue('hierarchy.maxSiblings', '11', projectRoot, { global: true });
+    await setConfigValue('session.autoStart', 'false', projectRoot);
+    expect(await getScopedConfigValue('hierarchy.maxDepth', { projectRoot })).toBe(5);
+    expect(await getScopedConfigValue('hierarchy.maxSiblings', { projectRoot })).toBe(11);
+    expect(await getRawConfigValue('session.autoStart', projectRoot)).toBe(false);
+    expect(await getConfigValue<number>('hierarchy.maxDepth', projectRoot)).toEqual({
+      value: 5,
+      source: 'project',
+    });
+    expect(await unsetConfigValue('session.autoStart', { projectRoot })).toEqual({
+      key: 'session.autoStart',
+      scope: 'project',
+      removed: true,
+    });
+    expect(bytes()).toBe(previous);
   });
 });

@@ -2158,6 +2158,18 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
   nexus_schema_meta: { class: 'local-only', status: 'draft', source: 'draft §3' },
   nexus_sigils: { class: 'portable-personal', status: 'draft', source: 'draft §3' },
   nexus_user_profile: { class: 'portable-personal', status: 'draft', source: 'draft §3' },
+  office: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'drizzle-cleo-global t15167 (T15167, epic T15150)',
+    note: 'the office record (who owns what at every scope) on this device; becomes portable with the Nexus office mirror and cross-device directory, a follow-up of epic T15150. Backed up like every table',
+  },
+  office_event: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'drizzle-cleo-global t15167 (T15167, epic T15150)',
+    note: 'append-only office history (designations, offers, claims, declines, releases, reminders, lapses, duty samples); syncs with the office mirror follow-up of epic T15150',
+  },
   pi_session_entries: {
     class: 'local-only',
     status: 'draft',

@@ -9,11 +9,23 @@
  * @task T5241
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { formatProjectManifest, readDeclaredProjectIdentity } from '@cleocode/paths';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { memoryShow } from '../engine-compat.js';
+import { drainWarnings } from '../../output.js';
+import { runWithConnectionHandle } from '../../sessions/connection-session-handle.js';
+import {
+  _resetDualScopeDbCache,
+  getDualScopeNativeDb,
+  openDualScopeDb,
+} from '../../store/dual-scope-db.js';
+import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
+import { createSession, updateSession } from '../../store/session-store.js';
+import { closeAllDatabases } from '../../store/sqlite.js';
+import { memoryObserve, memoryShow } from '../engine-compat.js';
+import { mentalModelQueue } from '../mental-model-queue.js';
 import {
   pipelineManifestAppend,
   pipelineManifestArchive,
@@ -390,5 +402,404 @@ describe('Pipeline Manifest SQLite (moved from memory domain)', () => {
       expect(result.success).toBe(true);
       expect((result.data as any).total).toBe(1);
     });
+  });
+});
+
+describe('capture bound context', () => {
+  let dir: string;
+  let project: string;
+  const projectId = 'a1111111-1111-4111-8111-111111111111';
+  const boundId = 'S-capture-bound';
+  const agent = 'capture-fixture-agent';
+
+  beforeEach(async () => {
+    drainWarnings();
+    for (const key of [
+      'CLEO_SESSION_ID',
+      'CLEO_SESSION',
+      'CLAUDE_SESSION_ID',
+      'AIDER_SESSION_ID',
+      'CLEO_AGENT_ID',
+      'CLEO_SENTIENT_DAEMON',
+      'CLAUDE_CODE_SESSION_ID',
+      'CODEX_THREAD_ID',
+      'GEMINI_SESSION_ID',
+      'TMUX',
+      'TMUX_PANE',
+      'ZELLIJ_PANE_ID',
+      'WEZTERM_PANE',
+      'WT_SESSION',
+      'TERM_SESSION_ID',
+      'ITERM_SESSION_ID',
+    ])
+      vi.stubEnv(key, '');
+    dir = mkdtempSync(join(tmpdir(), 'cleo-capture-context-'));
+    project = join(dir, 'project');
+    mkdirSync(join(project, '.cleo'), { recursive: true });
+    mkdirSync(join(project, '.git'), { recursive: true });
+    writeFileSync(
+      join(project, '.cleo', 'project.json'),
+      formatProjectManifest({
+        schemaVersion: 1,
+        id: projectId,
+        name: 'Capture fixture',
+      }),
+    );
+    expect(readDeclaredProjectIdentity(project)?.projectId).toBe(projectId);
+    vi.stubEnv('CLEO_HOME', join(dir, 'home'));
+    vi.stubEnv('CLEO_ROOT', project);
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    await createSession(
+      {
+        id: boundId,
+        name: 'Bound fixture',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: '2026-01-01T00:00:00Z',
+      },
+      project,
+    );
+    expect(await updateSession(boundId, { agentIdentifier: agent }, project)).toMatchObject({
+      id: boundId,
+      agentIdentifier: agent,
+    });
+    vi.stubEnv('CLEO_SESSION_ID', boundId);
+  });
+
+  afterEach(async () => {
+    await mentalModelQueue.flush();
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    vi.restoreAllMocks();
+    drainWarnings();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+  });
+
+  async function native(scope: Parameters<typeof openDualScopeDb>[0]) {
+    const db = getDualScopeNativeDb(
+      await openDualScopeDb(scope, scope === 'project' ? project : undefined),
+    );
+    expect(db.prepare('PRAGMA database_list').all()).toContainEqual(
+      expect.objectContaining({
+        name: 'main',
+        file:
+          scope === 'project' ? join(project, '.cleo', 'cleo.db') : join(dir, 'home', 'cleo.db'),
+      }),
+    );
+    return db;
+  }
+
+  async function capture(params: Parameters<typeof memoryObserve>[0], root = project) {
+    const result = await memoryObserve(params, root);
+    expect(result.success).toBe(true);
+    const data = result.data;
+    if (
+      !result.success ||
+      !data ||
+      typeof data !== 'object' ||
+      !('id' in data) ||
+      typeof data.id !== 'string'
+    ) {
+      throw new Error('Expected an actual observation receipt');
+    }
+    return data.id;
+  }
+
+  async function reopen(id: string, scope: Parameters<typeof openDualScopeDb>[0]) {
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    return (await native(scope)).prepare('SELECT * FROM brain_observations WHERE id = ?').get(id);
+  }
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('fills only bound provenance in %s after physical reopen without rerouting', async (scope) => {
+    const queue = vi.spyOn(mentalModelQueue, 'enqueue');
+    const id = await capture({
+      text: 'Synthetic caller-bound capture retains its source context.',
+      type: 'discovery',
+      scope,
+    });
+    expect(queue).not.toHaveBeenCalled();
+    expect(await reopen(id, scope)).toMatchObject({
+      project: projectId,
+      source_session_id: boundId,
+      agent,
+      source_confidence: 'agent',
+      verified: 0,
+      attachments_json: null,
+      origin: null,
+      provenance_chain: null,
+    });
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('preserves explicit metadata and historical owner data in %s', async (scope) => {
+    const source = {
+      id: 'O-capture-source',
+      type: 'discovery' as const,
+      title: 'Historical fixture',
+      narrative: 'Synthetic historical source, preserved unchanged.',
+      contentHash: 'capture-source-hash',
+      sourceType: 'manual' as const,
+      agent: 'historical-source',
+      sourceConfidence: 'owner' as const,
+      verified: true,
+      qualityScore: 0.8,
+      createdAt: '2026-01-01 00:00:00',
+    };
+    if (scope === 'global') await addGlobalObservation(source);
+    else await (await getBrainAccessor(project)).addObservation(source);
+    const before = (await native(scope))
+      .prepare('SELECT * FROM brain_observations WHERE id = ?')
+      .get(source.id);
+    await createSession(
+      {
+        id: 'S-explicit-source',
+        name: 'Explicit earlier source',
+        status: 'ended',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: '2026-01-01T00:00:00Z',
+      },
+      project,
+    );
+    const id = await capture({
+      text: 'Synthetic explicit source metadata remains separate from the caller defaults.',
+      title: 'Preserve the supplied capture provenance',
+      type: 'lesson',
+      scope,
+      project: 'explicit-project',
+      sourceSessionId: 'S-explicit-source',
+      agent: 'explicit-writer',
+      attachmentRefs: ['a'.repeat(64)],
+      origin: 'test',
+      provenanceChain: [source.id],
+    });
+    expect(await reopen(id, scope)).toMatchObject({
+      project: 'explicit-project',
+      source_session_id: 'S-explicit-source',
+      agent: 'explicit-writer',
+      source_confidence: 'agent',
+      verified: 0,
+      attachments_json: JSON.stringify(['a'.repeat(64)]),
+      origin: 'test',
+      provenance_chain: JSON.stringify([source.id]),
+    });
+    expect(
+      (await native(scope)).prepare('SELECT * FROM brain_observations WHERE id = ?').get(source.id),
+    ).toEqual(before);
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('does not infer provenance from an ended caller in %s', async (scope) => {
+    expect(
+      await updateSession(boundId, { status: 'ended', endedAt: '2026-01-02T00:00:00Z' }, project),
+    ).toMatchObject({
+      id: boundId,
+      status: 'ended',
+      agentIdentifier: agent,
+    });
+    const id = await capture({
+      text: 'Synthetic ended caller remains a historical session, not the publisher.',
+      type: 'discovery',
+      scope,
+    });
+    expect(await reopen(id, scope)).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('does not borrow an inherited daemon identity in %s', async (scope) => {
+    vi.stubEnv('CLEO_SENTIENT_DAEMON', '1');
+    const queue = vi.spyOn(mentalModelQueue, 'enqueue');
+    const id = await capture({
+      text: 'Synthetic unattended digest cannot borrow the launching terminal identity.',
+      type: 'discovery',
+      scope,
+    });
+    expect(queue).not.toHaveBeenCalled();
+    expect(await reopen(id, scope)).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('retains an active request-scoped connection in a daemon host', async () => {
+    vi.stubEnv('CLEO_SENTIENT_DAEMON', '1');
+    vi.stubEnv('CLEO_SESSION_ID', 'S-not-the-request');
+    const id = await runWithConnectionHandle(
+      'capture-request',
+      () =>
+        capture({
+          text: 'Synthetic request owns its publisher context independently of daemon environment.',
+          type: 'discovery',
+          scope: 'global',
+        }),
+      boundId,
+    );
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: projectId,
+      source_session_id: boundId,
+      agent,
+    });
+  });
+
+  it('persists a global lesson with a warning when the project session store is unreadable', async () => {
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    const projectDb = join(project, '.cleo', 'cleo.db');
+    rmSync(projectDb);
+    mkdirSync(projectDb);
+    const id = await capture({
+      text: 'Synthetic global lessons remain writable when optional project provenance cannot be read.',
+      type: 'lesson',
+      title: 'Keep global capture available when project provenance is unreadable',
+    });
+    expect(drainWarnings()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'W_MEMORY_CAPTURE_CONTEXT_UNAVAILABLE', severity: 'warn' }),
+      ]),
+    );
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+      source_confidence: 'agent',
+      verified: 0,
+    });
+  });
+
+  it('does not attribute an unbound caller to the newest active session or a raw agent hint', async () => {
+    vi.stubEnv('CLEO_SESSION_ID', '');
+    vi.stubEnv('CLEO_AGENT_ID', 'unbound-environment-hint');
+    const id = await capture({
+      text: 'Synthetic unbound caller has no source session.',
+      type: 'discovery',
+    });
+    expect(await reopen(id, 'project')).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('does not borrow a source session from a foreign project', async () => {
+    const foreign = join(dir, 'foreign');
+    mkdirSync(join(foreign, '.cleo'), { recursive: true });
+    mkdirSync(join(foreign, '.git'), { recursive: true });
+    writeFileSync(
+      join(foreign, '.cleo', 'project.json'),
+      formatProjectManifest({
+        schemaVersion: 1,
+        id: 'b2222222-2222-4222-8222-222222222222',
+        name: 'Foreign fixture',
+      }),
+    );
+    await createSession(
+      {
+        id: 'S-foreign-caller',
+        name: 'Foreign source',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: '2026-01-01T00:00:00Z',
+      },
+      foreign,
+    );
+    expect(
+      await updateSession('S-foreign-caller', { agentIdentifier: 'foreign-agent' }, foreign),
+    ).toMatchObject({
+      id: 'S-foreign-caller',
+      agentIdentifier: 'foreign-agent',
+    });
+    vi.stubEnv('CLEO_SESSION_ID', 'S-foreign-caller');
+    const id = await capture({
+      text: 'Synthetic foreign session is not this caller.',
+      type: 'discovery',
+    });
+    expect(await reopen(id, 'project')).toMatchObject({
+      project: projectId,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('keeps global capture outside a project honest without creating a project store', async () => {
+    const outside = join(dir, 'outside');
+    mkdirSync(outside);
+    const id = await capture(
+      { text: 'Synthetic global capture outside a declared project.', scope: 'global' },
+      outside,
+    );
+    expect(existsSync(join(outside, '.cleo'))).toBe(false);
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: null,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('preserves the explicitly agent-tagged mental-model route and persisted receipt', async () => {
+    const queue = vi.spyOn(mentalModelQueue, 'enqueue');
+    const id = await capture({
+      text: 'Synthetic explicit agent capture keeps its established route.',
+      type: 'discovery',
+      agent: 'explicit-writer',
+    });
+    expect(queue).toHaveBeenCalledOnce();
+    expect(await reopen(id, 'project')).toMatchObject({
+      project: projectId,
+      source_session_id: boundId,
+      agent: 'explicit-writer',
+    });
+  });
+
+  it('retains global capture when optional project discovery is unavailable', async () => {
+    const paths = await import('../../paths.js');
+    const root = vi.spyOn(paths, 'getProjectRoot').mockImplementation(() => {
+      throw new Error('No project is available');
+    });
+    let id: string;
+    try {
+      const result = await memoryObserve({
+        text: 'Synthetic global capture without optional project discovery.',
+        scope: 'global',
+      });
+      expect(result.success).toBe(true);
+      const data = result.data;
+      if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') {
+        throw new Error('Expected an actual global observation receipt');
+      }
+      id = data.id;
+    } finally {
+      root.mockRestore();
+    }
+    expect(await reopen(id, 'global')).toMatchObject({
+      project: null,
+      source_session_id: null,
+      agent: null,
+    });
+  });
+
+  it('retains the existing invalid explicit source-session handling instead of rescuing it with the bound id', async () => {
+    const id = await capture({
+      text: 'Synthetic invalid explicit source stays invalid.',
+      type: 'discovery',
+      sourceSessionId: 'S-does-not-exist',
+    });
+    expect(await reopen(id, 'project')).toMatchObject({ source_session_id: null });
   });
 });

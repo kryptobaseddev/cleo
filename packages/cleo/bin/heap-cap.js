@@ -99,11 +99,20 @@ function safe(read) {
  * macOS reports most reclaimable memory as used, so os.freemem() alone can
  * read under 100 MB on an idle 64 GB Mac and shrink the cap for no reason.
  *
+ * Both readings are taken once, here; the readers are injectable so a caller
+ * (the test) compares against the same sample, never a later live one (T15182).
+ *
+ * @param {() => number} [readFree] free-memory reader, os.freemem by default.
+ * @param {(() => number) | null} [readAvailable] available-memory reader,
+ *   process.availableMemory by default (null on Node versions without it).
  * @returns {number} bytes available, or 0 when neither reading works.
  */
-export function readAvailableBytes() {
-  const free = safe(freemem);
-  const avail = typeof process.availableMemory === 'function' ? safe(() => process.availableMemory()) : 0;
+export function readAvailableBytes(
+  readFree = freemem,
+  readAvailable = typeof process.availableMemory === 'function' ? () => process.availableMemory() : null,
+) {
+  const free = safe(readFree);
+  const avail = readAvailable ? safe(readAvailable) : 0;
   return Math.max(free, avail);
 }
 

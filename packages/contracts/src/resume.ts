@@ -9,6 +9,7 @@
  * @task T14919
  */
 
+import type { BrainSourceConfidence } from './brain.js';
 import type { SessionBackgroundJobStatus } from './operations/session.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
@@ -644,11 +645,98 @@ export interface ProjectHandoff {
   truncated: boolean;
 }
 
+/** A portable project-local reference, without a dependency on the paths package. */
+export type ResumeProjectAnchorReference =
+  | { readonly kind: 'task' | 'decision'; readonly id: string }
+  | { readonly kind: 'document'; readonly slug: string; readonly sha256: string };
+
+/** Current task evidence for a declared anchor, independent of the board's selected page. */
+export interface ResumeProjectAnchorTask
+  extends Pick<ResumeTask, 'id' | 'title' | 'status' | 'claim' | 'lastEvidence' | 'linkedPrs'> {
+  /** The current board classification; null for a terminal task. */
+  stateClass: ResumeStateClass | null;
+  /** A lease and recorded session state do not prove an actor's process is alive. */
+  liveness: 'unknown';
+}
+
+/** Current document identity/head metadata; this projection does not read its content. */
+export interface ResumeProjectAnchorDocument {
+  /** Current slug after resolving any explicit alias. */
+  slug: string;
+  /** Native identity and current head, null when only legacy metadata exists. */
+  docUid: string | null;
+  headVersionUid: string | null;
+  /** Current metadata hash, compared to the declared pin. */
+  sha256: string;
+  /** Recorded lifecycle status, without an inferred current operating rule. */
+  lifecycleStatus: string | null;
+  /** Blob content/integrity is outside this metadata-only projection. */
+  contentVerified: false;
+}
+
+/** Stored decision provenance only; decision/rationale text is never current operating context here. */
+export interface ResumeProjectAnchorDecision {
+  /** Project-local decision identifier. */
+  id: string;
+  /** Stored confidence and outcome, not a new assessment. */
+  confidence: 'low' | 'medium' | 'high';
+  outcome: 'success' | 'failure' | 'mixed' | 'pending' | null;
+  /** Original authority and verification metadata, preserved without promotion. */
+  sourceConfidence: BrainSourceConfidence | null;
+  verified: boolean;
+  decidedBy: 'owner' | 'council' | 'agent';
+  confirmationState: 'proposed' | 'accepted' | 'superseded';
+  /** Retirement pointers remain visible even when the referenced row exists. */
+  invalidAt: string | null;
+  supersededBy: string | null;
+}
+
+/** One independently resolved reference; existence alone grants no owner authority. */
+export interface ResumeProjectAnchorResolution {
+  /** The exact reference declared in the manifest. */
+  reference: ResumeProjectAnchorReference;
+  /** A hash mismatch is distinct from a missing or unreadable reference. */
+  status: 'resolved' | 'missing' | 'mismatched' | 'unavailable';
+  /** Why this reference could not be resolved as declared. */
+  reason?: string;
+  /** Bounded metadata for the corresponding reference kind. */
+  task?: ResumeProjectAnchorTask;
+  document?: ResumeProjectAnchorDocument;
+  decision?: ResumeProjectAnchorDecision;
+}
+
+/** Project-owned declarations and their sourced current metadata before output budgeting. */
+export interface ResumeProjectAnchors {
+  /** Optional declaration diagnostics, separate from reference diagnostics. */
+  status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';
+  /** Explicit owning root and expected portable identity, never selected from sessions. */
+  projectRoot: string;
+  expectedProjectId: string | null;
+  /** Identity actually read from the manifest, null when it could not be read. */
+  projectId: string | null;
+  /** Exact manifest source and byte hash; null hash means no readable source. */
+  file: string;
+  sha256: string | null;
+  /** Missing coverage and invalid/unavailable sources remain explicit. */
+  reason?: string;
+  /** Syntax, existence and stored verification do not assess current owner authority or conflicts. */
+  authority: 'unassessed';
+  conflicts: 'unassessed';
+  /** At most eight roots, read independently of the selected task page. */
+  roots: ResumeProjectAnchorResolution[];
+  /** Explicit index, continuation and source; absent declarations invent none. */
+  index?: ResumeProjectAnchorResolution;
+  continuation?: ResumeProjectAnchorResolution;
+  source?: ResumeProjectAnchorResolution;
+}
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
+  /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
+  projectAnchors: ResumeProjectAnchors;
   /** Every task in the store per stored status (archived included), uncapped. */
   totals: Partial<Record<TaskStatus, number>> & { all: number };
   /** Every open task per state class, uncapped. */
