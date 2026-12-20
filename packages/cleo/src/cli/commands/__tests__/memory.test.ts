@@ -276,6 +276,7 @@ describe('explicit memory-use front door (T15117)', () => {
       text: 'Keep the original project identity.',
     });
     const handler = new MemoryHandler();
+    expect(handler.getSupportedOperations().mutate).toContain('usage.report');
     const params = { memoryId, taskId: 'T100', scope: 'global', used: false } as const;
     for (const bad of [
       { used: 'false' },

@@ -2279,6 +2279,7 @@ export class MemoryHandler implements DomainHandler {
       ],
       mutate: [
         'observe',
+        'usage.report',
         'decision.store',
         'pattern.store',
         'learning.store',
