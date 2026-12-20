@@ -43,7 +43,6 @@ import type {
   ResumeTask,
   ResumeWaitingOnGroups,
   SessionBackgroundJobStatus,
-  SessionContinuation,
   TaskPriority,
   TaskStatus,
   TaskType,
@@ -62,7 +61,13 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import { normalizeContinuation, selectHandoffWorkstreams } from './handoff.js';
+import {
+  aggregateProjectHandoff,
+  normalizeContinuation,
+  readDebriefHandoff,
+  readHandoffWindow,
+  selectHandoffWorkstreams,
+} from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -1239,32 +1244,35 @@ export async function readResumeJobs(
   return { backgroundJobs, stale, coverage };
 }
 
-/** The newest ended sessions with their handoff notes and structured continuations. */
-async function readContinuity(accessor: DataAccessor): Promise<ResumeSessionNote[]> {
-  type StoredHandoff = { note?: unknown; continuation?: Partial<SessionContinuation> | null };
-  const handoffOf = (json: string | null | undefined, nested: boolean): StoredHandoff | null => {
-    if (!json) return null;
-    try {
-      const parsed = JSON.parse(json) as StoredHandoff & { handoff?: StoredHandoff };
-      return (nested ? parsed.handoff : parsed) ?? null;
-    } catch {
-      return null;
-    }
-  };
-  return (await accessor.loadSessions({ newestEnded: { limit: 5 } })).map((session) => {
-    const handoff = handoffOf(session.handoffJson, false);
-    const debrief = handoffOf(session.debriefJson, true);
-    const note = [handoff?.note, debrief?.note].find((n) => typeof n === 'string');
-    return {
+/**
+ * Keep recent handoffs with content. If none exists, keep the latest end
+ * marker so a clean exit is still visible alongside crash recovery (T14996).
+ */
+function readContinuity({
+  rows,
+}: Awaited<ReturnType<typeof readHandoffWindow>>): ResumeSessionNote[] {
+  const notes: ResumeSessionNote[] = [];
+  let latest: ResumeSessionNote | undefined;
+  for (const { session, handoff } of rows) {
+    const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
+    const continuation = normalizeContinuation(handoff?.continuation);
+    // A partial primary handoff can coexist with richer debrief fields.
+    const fallback =
+      session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
+    const entry: ResumeSessionNote = {
       id: session.id,
       name: session.name,
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt ?? null,
-      note: typeof note === 'string' ? note : null,
-      // T14959: the structured continuation the session recorded at its end.
-      continuation: normalizeContinuation(handoff?.continuation ?? debrief?.continuation),
+      note:
+        note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
+      continuation: continuation ?? normalizeContinuation(fallback?.continuation),
     };
-  });
+    latest ??= entry;
+    if (entry.note || entry.continuation) notes.push(entry);
+    if (notes.length === 5) break;
+  }
+  return !notes.length && latest ? [latest] : notes;
 }
 
 /** The spawn command for a task. */
@@ -1535,7 +1543,13 @@ async function readResumeBoardSnapshot(
     () => readStalledJobs(projectRoot, RESUME_SECTION_LIMIT, true),
     null,
   );
-  const continuityRead = guarded(warnings, 'sessions', () => readContinuity(accessor), []);
+  const handoffs = readHandoffWindow(accessor);
+  const continuityRead = guarded(
+    warnings,
+    'sessions',
+    async () => readContinuity(await handoffs),
+    [],
+  );
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
     await Promise.all([
       summarize(projectRoot, db, now),
@@ -1552,10 +1566,7 @@ async function readResumeBoardSnapshot(
       guarded<ProjectHandoff>(
         warnings,
         'project handoff',
-        async () => {
-          const { getProjectHandoff } = await import('./handoff.js');
-          return getProjectHandoff(projectRoot);
-        },
+        async () => aggregateProjectHandoff(accessor, await handoffs),
         { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
       ),
       // T14996: orphaned sessions whose claims can still be adopted, and stopped registered jobs.
