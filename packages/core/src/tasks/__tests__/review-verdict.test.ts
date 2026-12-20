@@ -489,11 +489,17 @@ describe('recording a verdict (T14122)', () => {
       );
       expect(String(refused)).toMatch(/has no proven author/);
       expect(refused).toMatchObject({ fix: expect.stringContaining(claimHint(id)) });
-      // The presumed filer is still refused as an author, by session and by agent id.
-      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
-      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
-        /agent cleo-dev\) is an author of/,
-      );
+      // A filer is not a proven author, by either session or agent.
+      for (const [session, agent] of [
+        ['ses_filer', 'other'],
+        ['ses_elsewhere', 'cleo-dev'],
+      ] as const) {
+        await expect(verdictAs(id, session, agent)).rejects.toMatchObject({
+          codeName: 'E_AUTHOR_UNPROVEN',
+          message: expect.stringContaining('has no proven author'),
+          fix: expect.stringContaining(claimHint(id)),
+        });
+      }
       expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
       // Once the delivering session claims, the author is proven and another agent records.
       await env.accessor.claimTask(id, {
@@ -501,7 +507,8 @@ describe('recording a verdict (T14122)', () => {
         agentId: 'agent-worker',
         mode: 'acquire',
       });
-      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      const v = await verdictAs(id, 'ses_filer', 'cleo-dev');
+      expect(v.reviewer).toEqual({ sessionId: 'ses_filer', agentId: 'cleo-dev' });
       expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
     });
 
@@ -516,10 +523,12 @@ describe('recording a verdict (T14122)', () => {
       const id = await file('ses_filer', 'cleo-dev');
       await env.accessor.updateTaskFields(id, { assignee: 'placeholder' });
       // B3: the filer stays presumed next to the assignee, so the filer is refused.
-      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
-      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/has no proven author/);
+      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
+        /has no proven author/,
+      );
       await expect(verdictAs(id, 'ses_elsewhere2', 'placeholder')).rejects.toThrow(
-        /is an author of/,
+        /has no proven author/,
       );
       // B2: and a third agent is refused too, because the author is not proven.
       const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
@@ -562,7 +571,7 @@ describe('recording a verdict (T14122)', () => {
           },
           { deps },
         ),
-      ).rejects.toThrow(/agent agent-assignee\) is an author of/);
+      ).rejects.toThrow(/has no proven author/);
     });
 
     it('T14850 B5: spelling and @host do not hide a self-review', async () => {
@@ -595,7 +604,9 @@ describe('recording a verdict (T14122)', () => {
         (e: unknown) => e,
       );
       expect(String(refused)).toMatch(/has no proven author/);
-      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toMatchObject({
+        codeName: 'E_AUTHOR_UNPROVEN',
+      });
       expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
     });
     it('T14850: a legacy task with no claim, trailer, assignee or filer is refused, and the fix names the exact commands', async () => {
