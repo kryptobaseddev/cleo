@@ -218,18 +218,44 @@ export async function listTasks(
   }
 
   const includeArchive = options.includeArchive === true && !options.excludeArchived;
-  const filtered = await readTaskPopulation(dataAccessor, queryFilters, includeArchive);
-  const total =
-    options.status === 'archived'
-      ? await dataAccessor.countTasks({ status: 'archived' })
-      : (await dataAccessor.countTasks()) +
-        (includeArchive ? await dataAccessor.countTasks({ status: 'archived' }) : 0);
-  const { rows: tasks, population } = paginateTaskPopulation(
-    filtered,
-    options.limit ?? TASK_LIST_DEFAULT_LIMIT,
-    options.offset ?? 0,
-    options.status === 'archived' ? 'only' : includeArchive ? 'included' : 'excluded',
-  );
+  const limit = options.limit ?? TASK_LIST_DEFAULT_LIMIT;
+  const offset = options.offset ?? 0;
+  let tasks: Task[];
+  let population: TaskPopulation;
+  let total: number;
+  // The ordinary page has no archive merge or post-query filters. SQLite
+  // already counts the population before applying LIMIT and OFFSET.
+  if (
+    !includeArchive &&
+    Object.keys(queryFilters).every((key) => key === 'orderBy') &&
+    Number.isSafeInteger(limit) &&
+    limit > 0 &&
+    Number.isSafeInteger(offset) &&
+    offset >= 0
+  ) {
+    ({ tasks, total } = await dataAccessor.queryTasks({ ...queryFilters, limit, offset }));
+    population = {
+      matched: total,
+      returned: tasks.length,
+      truncated: tasks.length < total,
+      limit,
+      offset,
+      archive: 'excluded',
+    };
+  } else {
+    const filtered = await readTaskPopulation(dataAccessor, queryFilters, includeArchive);
+    total =
+      options.status === 'archived'
+        ? await dataAccessor.countTasks({ status: 'archived' })
+        : (await dataAccessor.countTasks()) +
+          (includeArchive ? await dataAccessor.countTasks({ status: 'archived' }) : 0);
+    ({ rows: tasks, population } = paginateTaskPopulation(
+      filtered,
+      limit,
+      offset,
+      options.status === 'archived' ? 'only' : includeArchive ? 'included' : 'excluded',
+    ));
+  }
   const page =
     population.limit === null && population.offset === 0
       ? { mode: 'none' as const }

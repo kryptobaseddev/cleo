@@ -20,39 +20,60 @@
  * @task T15072
  */
 
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { resolveHeapCapMb } from './heap-cap.js';
 
 /** The first line of the shim as published. */
 export const NODE_SHEBANG = '#!/usr/bin/env node';
-/** The first line of an installed launcher. */
+/** The first line of an installed POSIX launcher (Linux / fallback). */
 export const SH_SHEBANG = '#!/bin/sh';
+/** Faster macOS launcher shebang: avoids Apple's `/bin/sh` -> `/bin/bash` double-exec. */
+export const DASH_SHEBANG = '#!/bin/dash';
 /** How the launcher's second line starts: a JS string statement, then a JS comment. */
 export const PRELUDE_MARK = '":" //;';
 
 /**
  * Build the two-line sh prelude for a heap cap.
  *
- * The package directory is resolved at run time from `$0`, following
- * symlinks with plain `readlink` (POSIX, BusyBox and macOS), so a copied or
- * moved install still finds its launcher. When `bin/launcher.sh` is not
- * there, the prelude execs node on this file: the two-process JS shim, so
- * `cleo` always starts. The symlink walk stops after 40 hops (a cycle) and
- * falls back the same way; its variables are namespaced and unset, so an
- * exported `p` or `l` reaches node unchanged.
+ * The package directory is resolved at run time from `$0`. Standard layouts
+ * (direct `bin/cleo.js`, local `node_modules/.bin/cleo`, and global
+ * `<prefix>/bin/cleo`) resolve in-process via shell `-ef` inode checks with
+ * zero subshell forks; arbitrary symlinks fall back to a 40-hop `readlink`
+ * walk so moved or copied installs keep working. Offline probes and gated warm
+ * reads `exec` `bin/cleo-warm` directly without opening `bin/launcher.sh`.
  *
  * @param {number} heapMb - V8 old-space cap in MB.
+ * @param {string} [shebang] - Shell shebang line (`SH_SHEBANG` or `DASH_SHEBANG`).
  * @returns {string} the prelude, ending in a newline.
  */
-export function launcherPrelude(heapMb) {
+export function launcherPrelude(heapMb, shebang = SH_SHEBANG) {
   return (
-    `${SH_SHEBANG}\n` +
-    `${PRELUDE_MARK} __cleo_p=$0; __cleo_n=0; case $__cleo_p in */*) ;; *) __cleo_p=./$__cleo_p ;; esac; ` +
-    'while [ -h "$__cleo_p" ] && [ "$__cleo_n" -lt 40 ]; do __cleo_l=$(readlink "$__cleo_p"); ' +
+    `${shebang}\n` +
+    `${PRELUDE_MARK} __cleo_p=$0; case $__cleo_p in */*) ;; *) __cleo_p=./$__cleo_p ;; esac; __cleo_d=\${__cleo_p%/*}; ` +
+    'if [ ! -h "$__cleo_p" ]; then CLEO_PKG_DIR=$__cleo_d/..; ' +
+    'elif [ "$__cleo_p" -ef "$__cleo_d/../@cleocode/cleo/bin/cleo.js" ] 2>/dev/null; then CLEO_PKG_DIR=$__cleo_d/../@cleocode/cleo; ' +
+    'elif [ "$__cleo_p" -ef "$__cleo_d/../lib/node_modules/@cleocode/cleo/bin/cleo.js" ] 2>/dev/null; then CLEO_PKG_DIR=$__cleo_d/../lib/node_modules/@cleocode/cleo; ' +
+    'else __cleo_n=0; while [ -h "$__cleo_p" ] && [ "$__cleo_n" -lt 40 ]; do __cleo_l=$(readlink "$__cleo_p"); ' +
     'case $__cleo_l in /*) __cleo_p=$__cleo_l ;; *) __cleo_p=${__cleo_p%/*}/$__cleo_l ;; esac; __cleo_n=$((__cleo_n + 1)); done; ' +
-    'if [ -h "$__cleo_p" ]; then unset __cleo_p __cleo_l __cleo_n; exec node "$0" "$@"; fi; ' +
-    `CLEO_PKG_DIR=\${__cleo_p%/*}/..; CLEO_LAUNCH_HEAP_MB=${heapMb}; unset __cleo_p __cleo_l __cleo_n; ` +
+    'if [ -h "$__cleo_p" ]; then unset __cleo_p __cleo_d __cleo_l __cleo_n; exec node "$0" "$@"; fi; ' +
+    'CLEO_PKG_DIR=${__cleo_p%/*}/..; fi; ' +
+    `CLEO_LAUNCH_HEAP_MB=${heapMb}; unset __cleo_p __cleo_d __cleo_l __cleo_n; ` +
+    'case ${1-} in --version|--help) [ "$#" -eq 1 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ] && ' +
+    'CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="$CLEO_LAUNCH_HEAP_MB" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@" ;; ' +
+    'show|find|current|next|list) if [ "${CLEO_WARM-}" != 0 ] && { [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] || ' +
+    '{ [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }; } && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then ' +
+    'CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="$CLEO_LAUNCH_HEAP_MB" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"; fi ;; esac; ' +
     '[ -r "$CLEO_PKG_DIR/bin/launcher.sh" ] && . "$CLEO_PKG_DIR/bin/launcher.sh"; exec node "$0" "$@"\n'
   );
 }
@@ -66,18 +87,38 @@ export function launcherPrelude(heapMb) {
  */
 export function installLauncher(pkgRoot, opts = {}) {
   const platform = opts.platform ?? process.platform;
+  // Windows npm shims invoke node.exe and the daemon uses Unix sockets.
   if (platform === 'win32') return { installed: false, reason: 'windows' };
   if (!/[/\\]node_modules[/\\]/.test(pkgRoot)) return { installed: false, reason: 'not-installed-copy' };
   const bin = join(pkgRoot, 'bin', 'cleo.js');
   const lines = readFileSync(bin, 'utf8').split('\n');
   let body;
   if (lines[0] === NODE_SHEBANG) body = lines.slice(1);
-  else if (lines[0] === SH_SHEBANG && lines[1]?.startsWith(PRELUDE_MARK)) body = lines.slice(2);
+  else if ((lines[0] === SH_SHEBANG || lines[0] === DASH_SHEBANG) && lines[1]?.startsWith(PRELUDE_MARK))
+    body = lines.slice(2);
   else return { installed: false, reason: 'unexpected-shim' };
   const heapMb =
     opts.heapMb ?? resolveHeapCapMb({ env: {}, freeBytes: Number.POSITIVE_INFINITY, limitUsedBytes: -1 }).mb;
+  const shebang = platform === 'darwin' && existsSync('/bin/dash') ? DASH_SHEBANG : SH_SHEBANG;
   const tmp = `${bin}.${process.pid}.tmp`;
-  writeFileSync(tmp, launcherPrelude(heapMb) + body.join('\n'), { mode: statSync(bin).mode });
+  writeFileSync(tmp, launcherPrelude(heapMb, shebang) + body.join('\n'), { mode: statSync(bin).mode });
   renameSync(tmp, bin);
+  const native = join(pkgRoot, 'bin', 'cleo-warm');
+  const bundled = join(pkgRoot, 'bin', 'native', `warm-${platform}-${process.arch}`, 'cleo-warm');
+  rmSync(native, { force: true });
+  try {
+    copyFileSync(bundled, tmp);
+    chmodSync(tmp, 0o755);
+    // Verify this kernel can run the binary before routing reads through it.
+    const probe = spawnSync(tmp, ['--version'], { timeout: 3000, encoding: 'utf8' });
+    const cli = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
+    if (probe.status === 0 && cli.version && JSON.parse(probe.stdout).data.version === cli.version) {
+      renameSync(tmp, native);
+    }
+  } catch {
+    // Unsupported platforms and source installs keep the Node launcher.
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return { installed: true, reason: `heap cap ${heapMb} MB` };
 }

@@ -25,9 +25,11 @@ import { depsReady } from './deps-ready.js';
  * @param params - Optional scoring configuration
  * @param params.count - Number of suggestions to return (default: 1)
  * @param params.explain - When true, include scoring reasons in each suggestion
- * @param params.brain - Brain pattern scoring (default true). A one-line
- *   "next ready task" hint (stale `cleo current`, a completion's
- *   `nextSuggested`) passes false: no brain store is opened (T12689).
+ * @param params.brain - Brain pattern scoring (default true; read only when
+ *   `explain` is true because pattern factors carry zero weight and are only
+ *   emitted in `reasons`). A one-line "next ready task" hint (stale
+ *   `cleo current`, a completion's `nextSuggested`) passes false: no brain
+ *   store is opened (T12689).
  * @returns Ranked suggestions with scores and the total number of eligible candidates
  *
  * @remarks
@@ -72,8 +74,8 @@ export async function coreTaskNext(
   const { tasks: allTasks } = await accessor.queryTasks({ summary: true });
   const { ranked, totalCandidates } = await rankReadyTasks(accessor, allTasks, {
     currentPhase: await resolveRankingPhase(accessor, projectRoot),
-    // T12689: a one-line hint (`brain: false`) opens no brain store.
-    ...(params?.brain !== false && { projectRoot }),
+    // Pattern factors have zero weight and are only printed by --explain.
+    ...(params?.explain && params.brain !== false && { projectRoot }),
   });
 
   const count = Math.min(params?.count || 1, ranked.length);

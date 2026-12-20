@@ -47,6 +47,9 @@ jobs:
     name: cleo-supervisor prebuild (5 targets)
     uses: ./.github/workflows/cleo-supervisor-prebuild.yml
 
+  warm-prebuild:
+    uses: ./.github/workflows/cleo-warm-prebuild.yml
+
   # Everything that does NOT need a native binary, off the critical path: it
   # starts at t=0 alongside the native builds instead of after them. The build
   # output (dist/, studio-dist/ and the version-synced manifests) travels to
@@ -689,7 +692,7 @@ jobs:
   # they were built from THIS release's native source, then publishes.
   publish:
     name: Publish
-    needs: [build-verify, prebuild, cant-napi]
+    needs: [build-verify, prebuild, cant-napi, warm-prebuild]
     runs-on: ubuntu-latest
     # T14646: every wait in this job is bounded, so a pathological run fails
     # with its gate's own message before this timeout kills the job.
@@ -705,10 +708,10 @@ jobs:
     #   dependency gate     30  between waves 5 and 6; the CLI wave's budget
     #                           starts after it
     #   install             10  timeout-minutes on Install dependencies
-    #   downloads           20  timeout-minutes (5) on each of the 4 downloads
+    #   downloads           25  timeout-minutes (5) on each of the 5 downloads
     #   other steps         10  checkout, setup, verify, stage, GitHub Release:
     #                           no bound of their own, covered by this reserve
-    #   total              341  < 355 (GitHub's cap is 360).
+    #   total              346  < 355 (GitHub's cap is 360).
     #                           release-rc-gate.test.mjs recomputes it.
     # A healthy release finishes in minutes.
     timeout-minutes: 355
@@ -778,6 +781,30 @@ jobs:
             || git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
           git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
           node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
+
+      - name: Measure CLI package before adding native clients
+        working-directory: packages/cleo
+        run: npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-before.json"
+
+      - name: Download native CLI clients
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: packages/cleo/bin/native
+      - name: Verify bundled clients and render offline root help
+        run: |
+          cd packages/cleo
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            exe=cleo-warm
+            if [[ "$platform" == win32-* ]]; then exe=cleo-warm.exe; fi
+            test -s "bin/native/warm-$platform/$exe"
+          done
+          bash ../../scripts/render-warm-help.sh
+          npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-after.json"
+          jq -e '[.[0].files[].path | select(startswith("bin/native/warm-"))] | length == 5' "$RUNNER_TEMP/cli-after.json"
+          jq -rs '"Native clients and offline help add \(.[1][0].size - .[0][0].size) bytes packed and \(.[1][0].unpackedSize - .[0][0].unpackedSize) bytes unpacked."' \
+            "$RUNNER_TEMP/cli-before.json" "$RUNNER_TEMP/cli-after.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Download GitHub Release assets
         timeout-minutes: 5

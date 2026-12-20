@@ -223,10 +223,13 @@ function filesIdentity(paths: readonly string[]): string {
  * @param next - The environment to apply.
  */
 function swapEnv(next: Readonly<Record<string, string>>): Record<string, string> {
-  const previous: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) previous[k] = v;
-  for (const k of Object.keys(process.env)) if (!(k in next)) delete process.env[k];
-  for (const [k, v] of Object.entries(next)) process.env[k] = v;
+  const previous: Record<string, string> = Object.create(null);
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) previous[k] = v;
+    if (!Object.hasOwn(next, k)) delete process.env[k];
+  }
+  // Each write crosses into libuv. Most keys are identical on consecutive calls.
+  for (const [k, v] of Object.entries(next)) if (previous[k] !== v) process.env[k] = v;
   return previous;
 }
 

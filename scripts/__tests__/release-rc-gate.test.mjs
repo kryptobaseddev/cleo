@@ -421,14 +421,14 @@ describe('T14646 — every wait in the Publish job is bounded below the job time
     const bounded = steps.filter(
       (st) => st.name === 'Install dependencies' || /^Download /.test(st.name),
     );
-    expect(bounded).toHaveLength(5);
+    expect(bounded).toHaveLength(6);
     const boundedMin = bounded.reduce((sum, st) => sum + st['timeout-minutes'], 0);
     // Checkout, setup, verify, stage and the GitHub Release: the reserve the job comment names.
     const otherStepsMin = 10;
     const stable = 2 * publishMin + 2 * gateMin + soakMin + boundedMin + otherStepsMin;
     const canary = publishMin + 900_000 / 60_000 + soakMin + boundedMin + otherStepsMin;
     const cap = releaseYaml.jobs.publish['timeout-minutes'];
-    expect(Math.ceil(stable)).toBe(341);
+    expect(Math.ceil(stable)).toBe(346);
     expect(stable).toBeLessThan(cap);
     expect(canary).toBeLessThan(cap);
     expect(cap).toBeLessThanOrEqual(360);
@@ -449,6 +449,37 @@ describe('supervisor-attach follows the GitHub Release, not the whole publish jo
     );
     const create = releaseYaml.jobs.publish.steps.find((s) => s.id === 'gh_release');
     expect(create.run).toContain('echo "release_created=true" >> "$GITHUB_OUTPUT"');
+  });
+});
+
+describe('installed warm client benchmark (T15232)', () => {
+  const ci = parseYaml(readFileSync(path.join(WORKFLOWS, 'ci.yml'), 'utf8'));
+  const clients = parseYaml(readFileSync(path.join(WORKFLOWS, 'cleo-warm-prebuild.yml'), 'utf8'));
+
+  it('packs the same five builds as release and checks the installation on both hosts', () => {
+    const workflow = './.github/workflows/cleo-warm-prebuild.yml';
+    expect(releaseYaml.jobs['warm-prebuild'].uses).toBe(workflow);
+    expect(ci.jobs['warm-prebuild'].uses).toBe(workflow);
+    expect(clients.jobs.build.strategy.matrix.include.map((row) => row.platform).sort()).toEqual([
+      'darwin-arm64',
+      'darwin-x64',
+      'linux-arm64',
+      'linux-x64',
+      'win32-x64',
+    ]);
+    expect(ci.jobs['warm-pack'].needs).toContain('warm-prebuild');
+    const bench = ci.jobs['warm-benchmark'];
+    expect(bench.needs).toContain('warm-pack');
+    expect(bench.strategy.matrix.os).toEqual(['ubuntu-latest', 'macos-latest']);
+    expect(
+      bench.steps.some((step) => step.run?.startsWith('node scripts/bench/installed-warm.mjs ')),
+    ).toBe(true);
+    expect(
+      bench.steps.some(
+        (step) =>
+          step.uses?.startsWith('actions/upload-artifact@') && step.with.path.endsWith('/warm.md'),
+      ),
+    ).toBe(true);
   });
 });
 

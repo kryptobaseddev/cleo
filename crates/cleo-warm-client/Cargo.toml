@@ -6,8 +6,7 @@
 # cleo-warm-client is the native thin client of the warm CLI daemon (T15090
 # prototype; design: CLEO spec `cli-warm-daemon`). Node's own boot costs
 # ~40-110 ms before a single line of a JS client runs, which alone exceeds the
-# 50 ms target for a warm `cleo show`; this std-only binary starts in ~1 ms.
-# Not published and not yet packaged: distribution is a follow-up task.
+# 50 ms target for a warm `cleo show`; this binary starts in ~1 ms.
 
 [package]
 name = "cleo-warm-client"
@@ -21,3 +20,8 @@ publish = false
 [[bin]]
 name = "cleo-warm"
 path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
