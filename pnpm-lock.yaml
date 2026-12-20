@@ -319,8 +319,8 @@ importers:
         specifier: ^0.79.1
         version: 0.79.1
       agentmbx:
-        specifier: ^0.5.69
-        version: 0.5.69
+        specifier: ^0.5.92
+        version: 0.5.92
       check-disk-space:
         specifier: ^3.4.0
         version: 3.4.0
@@ -3010,8 +3010,8 @@ packages:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
 
-  agentmbx@0.5.69:
-    resolution: {integrity: sha512-thDbb2lRG3db18cnRkT0zCnuB2CCu+WSjemBHw671N3eljbcxqPuejL2rzqe3lvJO/KvTLDN+JaSVoVufdDOdQ==}
+  agentmbx@0.5.92:
+    resolution: {integrity: sha512-oms3w68ChgmK5/faLSkLA1G2prIMpY7JkGwbtM9YwCT1x2nUc0LvhcHdv1Z2fbkPTuMTEMphYk2H4m/TqnJxAQ==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -8837,7 +8837,7 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  agentmbx@0.5.69: {}
+  agentmbx@0.5.92: {}
 
   ai@6.0.162(zod@4.3.6):
     dependencies:
