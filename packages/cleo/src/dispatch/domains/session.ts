@@ -158,8 +158,13 @@ async function sessionBoardOp(
     compact?: boolean;
   },
 ) {
-  const { computeFittedResumeBoard, readResumeJobs, RESUME_STATE_ORDER, RESUME_MAX_LIMIT } =
-    await import('@cleocode/core/sessions/resume-board.js');
+  const {
+    computeFittedResumeBoard,
+    readResumeJobs,
+    ResumeCursorStaleError,
+    RESUME_STATE_ORDER,
+    RESUME_MAX_LIMIT,
+  } = await import('@cleocode/core/sessions/resume-board.js');
   const invalid = (message: string) => ({
     success: false as const,
     // @sync-invariant none:input-shape Reject unsupported query parameters before reading the board.
@@ -235,6 +240,12 @@ async function sessionBoardOp(
       : result;
     return { success: true as const, data: { ...board, _budgetEnforcement: budget } };
   } catch (error) {
+    if (error instanceof ResumeCursorStaleError) {
+      return {
+        success: false as const,
+        error: { code: error.code, message: error.message, fix: error.fix },
+      };
+    }
     if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))
       return invalid(error.message);
     throw error;

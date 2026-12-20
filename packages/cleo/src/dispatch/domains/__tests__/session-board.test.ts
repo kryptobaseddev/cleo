@@ -60,6 +60,24 @@ describe('session.board is a read-only project query (T15277)', () => {
     process.exitCode = undefined;
   });
 
+  it('T15336 returns the same restart instruction on CLI and MCP without retrying', async () => {
+    const { ResumeCursorStaleError } = await import('@cleocode/core/sessions/resume-board.js');
+    const error = new ResumeCursorStaleError();
+    read.mockRejectedValue(error);
+    await runCommand(resumeCommand, { rawArgs: ['--cursor', 'old'] });
+    expect(process.exitCode).toBe(6);
+    expect(cliError).toHaveBeenCalledWith(error.message, 6, {
+      name: 'E_CURSOR_STALE',
+      fix: error.fix,
+    });
+    expect(output).not.toHaveBeenCalled();
+    expect(await handler.query('board', { cursor: 'old' })).toEqual({
+      success: false,
+      error: { code: 'E_CURSOR_STALE', message: error.message, fix: error.fix },
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('T15303 shares compact output across CLI and local MCP without changing recovery policy', async () => {
     const openBlockers = Array.from({ length: 92 }, (_, i) => `T${9000 + i}`);
     const projectHandoff = { openBlockers, workstreams: [{ openBlockers }] };

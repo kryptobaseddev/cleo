@@ -17,6 +17,7 @@
  * @task T14919
  */
 
+import { hash } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
@@ -55,6 +56,7 @@ import type {
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -235,9 +237,21 @@ const STATUS_VALUES: readonly TaskStatus[] = [
 ];
 const WAITING_ON_VALUES: readonly TaskWaitingOn[] = ['owner', 'person', 'pr', 'lab', 'ci'];
 
-/** Encode a keyset cursor. */
-function encodeCursor(key: BoardKey): string {
-  return Buffer.from(JSON.stringify(key)).toString('base64url');
+/** A task page cannot safely continue across a change of project, scope or order. */
+export class ResumeCursorStaleError extends Error {
+  readonly code = 'E_CURSOR_STALE';
+  readonly fix =
+    'Restart from the first page without cursor or --cursor. Keep the same project and state filter.';
+
+  constructor() {
+    super('This task cursor does not match the current board, filter or ordering.');
+  }
+}
+
+/** The stamp detects drift. It never supplies identity, authorization or a lease clock. */
+function encodeCursor(key: BoardKey, revision: string): string {
+  const stamp = hash('sha256', revision + JSON.stringify(key), 'base64url');
+  return Buffer.from(JSON.stringify([1, stamp, key])).toString('base64url');
 }
 
 /**
@@ -246,31 +260,71 @@ function encodeCursor(key: BoardKey): string {
  * @throws Error when the cursor was not produced by {@link computeResumeBoard}.
  */
 function decodeCursor(cursor: string): BoardKey {
-  let key: unknown = null;
+  let frame: unknown;
   try {
-    key = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    frame = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
   } catch {
-    key = null;
+    frame = null;
   }
+  const legacy = Array.isArray(frame) && frame.length === 5;
+  const key = legacy
+    ? frame
+    : Array.isArray(frame) && frame.length === 3 && frame[0] === 1 && typeof frame[1] === 'string'
+      ? frame[2]
+      : null;
   if (
     Array.isArray(key) &&
     key.length === 5 &&
-    key.slice(0, 3).every((v) => typeof v === 'number') &&
+    key.slice(0, 3).every(Number.isFinite) &&
     key.slice(3).every((v) => typeof v === 'string')
-  )
+  ) {
+    // @sync-invariant none:input-shape unstamped keys cannot prove continuity
+    if (legacy) throw new ResumeCursorStaleError();
     return key as BoardKey;
+  }
   // @sync-invariant none:input-shape a malformed cursor is refused before anything is read
   throw new Error('not a cleo resume cursor; pass the nextCursor of a previous page');
 }
 
-/** Open counts per state class, one GROUP BY. */
-function stateCounts(db: DatabaseSync, now: string): ResumeStateCounts {
+const stampedConnections = new WeakSet<DatabaseSync>();
+
+/**
+ * Fold a fixed-size digest into the existing count pass for paged reads.
+ * Counts and update times alone miss swaps. Hash only the ordering fields,
+ * including the id, in a deterministic order independent of the query plan.
+ * Summary-only calls pay no hashing cost.
+ */
+function stateCounts(
+  db: DatabaseSync,
+  now: string,
+  scope?: { project: string; state?: ResumeStateClass },
+) {
+  if (scope && !stampedConnections.has(db)) {
+    db.aggregate<string>('cleo_resume_revision', {
+      directOnly: true,
+      start: '',
+      step: (digest, row) => hash('sha256', digest + String(row), 'base64url'),
+    });
+    stampedConnections.add(db);
+  }
   const open = zeroCounts();
+  const stamp = scope
+    ? ', cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id) AS stamp'
+    : '';
   const rows = db
-    .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
+    .prepare(
+      `WITH ${boardCte(now)} SELECT state, COUNT(*) AS n ${stamp} FROM board GROUP BY state ORDER BY state`,
+    )
     .all();
   for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
-  return open;
+  const revision = scope
+    ? JSON.stringify([
+        scope.project,
+        scope.state,
+        scope.state ? rows.filter((row) => row.state === scope.state) : rows,
+      ])
+    : '';
+  return { open, revision };
 }
 
 /** Ids of one class in board order, at most `max`. */
@@ -325,9 +379,7 @@ async function readProjectAnchors(
   db: DatabaseSync,
   now: string,
 ): Promise<ResumeProjectAnchors> {
-  const { projectManifestPath, readDeclaredProjectIdentity, readPortableProjectId } = await import(
-    '@cleocode/paths'
-  );
+  const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
     status: 'unavailable',
     projectRoot,
@@ -500,6 +552,7 @@ async function summarize(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
+  open = stateCounts(db, now).open,
 ): Promise<ResumeSummary> {
   const totals: ResumeSummary['totals'] = { all: 0 };
   const rows = db
@@ -517,7 +570,7 @@ async function summarize(
   return {
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
-    open: stateCounts(db, now),
+    open,
     respawn: topIds(db, now, 'paused', 20),
     waitingOn: waitingOnGroups(db, now, 20),
     waitingOnOwner: topIds(db, now, 'waiting-on-owner', 20),
@@ -1318,6 +1371,7 @@ function pageCoverage(
   more: boolean,
   total: number,
   limit: number,
+  revision: string,
 ): ResumeCoverage {
   const last = rows[rows.length - 1];
   return {
@@ -1326,7 +1380,9 @@ function pageCoverage(
     limit,
     truncated: more,
     nextCursor:
-      more && last ? encodeCursor([last.srank, last.prio, last.pos, last.created, last.id]) : null,
+      more && last
+        ? encodeCursor([last.srank, last.prio, last.pos, last.created, last.id], revision)
+        : null,
   };
 }
 
@@ -1452,12 +1508,23 @@ async function readResumeBoardSnapshot(
   // Read the first page keyset from SQLite so AgentMBX, linked PRs and orphan
   // recovery launch immediately alongside the already-running GitHub and Git reads.
   let now = claimClockNow();
-  let page = readPage(db, now, {
-    ...(options.state ? { state: options.state } : {}),
-    ...(after ? { after } : {}),
-    limit,
-    evidence: true,
-  });
+  const project = readDeclaredProjectIdentity(projectRoot)?.projectId ?? projectRoot;
+  function loadPage() {
+    // Keep counts, cursor validation and keyset rows on one SQLite snapshot.
+    // Release before any await, including reconciliation and external reads.
+    db.exec('SAVEPOINT resume_page');
+    try {
+      const { open, revision } = stateCounts(db, now, { project, state: options.state });
+      // @sync-invariant none:input-shape no continuation across different task orders
+      if (after && encodeCursor(after, revision) !== options.cursor)
+        throw new ResumeCursorStaleError();
+      const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
+      return { ...result, open, revision };
+    } finally {
+      db.exec('RELEASE resume_page');
+    }
+  }
+  let page = loadPage();
   let ids = page.rows.map((row) => row.id);
 
   // Start active/in-flight task mail immediately, independent of Git, linked PRs and
@@ -1519,12 +1586,7 @@ async function readResumeBoardSnapshot(
   let linked: LinkedPr[];
   if (recoveryMutated) {
     now = claimClockNow();
-    page = readPage(db, now, {
-      ...(options.state ? { state: options.state } : {}),
-      ...(after ? { after } : {}),
-      limit,
-      evidence: true,
-    });
+    page = loadPage();
     ids = page.rows.map((row) => row.id);
     linked = await readLinkedPrs(ids);
   } else {
@@ -1574,7 +1636,7 @@ async function readResumeBoardSnapshot(
   );
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
     await Promise.all([
-      summarize(projectRoot, db, now),
+      summarize(projectRoot, db, now, page.open),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',
@@ -1834,7 +1896,7 @@ async function readResumeBoardSnapshot(
     // pointers to each full view outlive the rows they stand for.
     sections,
     summary,
-    tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
+    tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },
     epics: epicRollups,
     git,
     mergeQueue,
@@ -1912,6 +1974,7 @@ async function readResumeBoardSnapshot(
     board,
     rows: page.rows,
     more: page.more,
+    revision: page.revision,
     assess: inventory?.assess,
     refreshWarnings: inventory?.refreshWarnings,
   };
@@ -1939,7 +2002,7 @@ export async function computeFittedResumeBoard(
     options.limit === undefined &&
     !options.cursor &&
     !options.gitCursor;
-  const { board, rows, more, assess, refreshWarnings } = await readResumeBoardSnapshot(
+  const { board, rows, more, revision, assess, refreshWarnings } = await readResumeBoardSnapshot(
     projectRoot,
     options,
     budget,
@@ -1974,6 +2037,7 @@ export async function computeFittedResumeBoard(
             more || retained.length < rows.length,
             board.tasks.coverage.total,
             limit,
+            revision,
           ),
         },
         git: resizeResumeGitPage(page.git, limit),
