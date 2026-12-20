@@ -35,6 +35,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_GATEWAY_URL } from '@cleocode/contracts/gateway/defaults.js';
 import { createCleoClient } from '@cleocode/core/gateway-client';
 import { type SpawnGatewayOptions, spawnGatewayIfDown } from '../gateway-auto-start.js';
 import {
@@ -68,7 +69,7 @@ import {
 } from './worker-stream.js';
 
 /** The default loopback gateway base URL (`cleo daemon serve` listener). */
-export const DEFAULT_TUI_BASE_URL = 'http://127.0.0.1:7777';
+export const DEFAULT_TUI_BASE_URL = DEFAULT_GATEWAY_URL;
 
 /**
  * The dispatch function the cockpit calls to spawn a worker. Defaults to the

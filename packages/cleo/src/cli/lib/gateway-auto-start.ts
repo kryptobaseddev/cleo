@@ -37,6 +37,10 @@ import { mkdir } from 'node:fs/promises';
 import * as net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_GATEWAY_HOST,
+  DEFAULT_GATEWAY_PORT,
+} from '@cleocode/contracts/gateway/defaults.js';
 import { spawnWrapped } from '@cleocode/core/resources/spawn-wrapper.js';
 
 // ---------------------------------------------------------------------------
@@ -44,10 +48,10 @@ import { spawnWrapped } from '@cleocode/core/resources/spawn-wrapper.js';
 // ---------------------------------------------------------------------------
 
 /** Default gateway port (`cleo daemon serve` default). */
-export const GATEWAY_DEFAULT_PORT = 7777;
+export const GATEWAY_DEFAULT_PORT = DEFAULT_GATEWAY_PORT;
 
 /** Default gateway host (loopback). */
-export const GATEWAY_DEFAULT_HOST = '127.0.0.1';
+export const GATEWAY_DEFAULT_HOST = DEFAULT_GATEWAY_HOST;
 
 /**
  * How long (ms) to wait for the gateway to become reachable after spawning.

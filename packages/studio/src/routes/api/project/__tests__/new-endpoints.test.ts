@@ -1,11 +1,11 @@
 /**
  * Smoke tests for the T990 Wave 1E admin endpoints:
  *
- *   POST /api/project/doctor        — wraps `cleo nexus doctor`
+ *   POST /api/project/doctor        — wraps `cleo doctor`
  *   GET  /api/project/backup        — lists snapshots (filesystem only)
  *   POST /api/project/backup        — wraps `cleo backup add`
  *   GET  /api/project/migrate       — read-only schema report
- *   POST /api/project/gc            — wraps `cleo nexus gc`
+ *   POST /api/project/gc            — wraps `cleo gc run`
  *   POST /api/project/reindex-all   — fans out `cleo nexus analyze`
  *   GET  /api/project/audit         — reads studio-actions.jsonl
  *
@@ -45,16 +45,17 @@ vi.mock('$lib/server/db/connections.js', () => ({
     brain: false,
     tasks: false,
     conduit: false,
-    'agent-registry': false,
-    nexusPath: '/tmp/nexus.db',
-    brainPath: '/tmp/brain.db',
-    tasksPath: '/tmp/tasks.db',
-    conduitPath: '/tmp/conduit.db',
-    signaldockPath: '/tmp/signaldock.db',
+    signaldock: false,
+    nexusPath: '/tmp/cleo.db',
+    brainPath: '/tmp/cleo.db',
+    tasksPath: '/tmp/cleo.db',
+    conduitPath: '/tmp/cleo.db',
+    signaldockPath: '/tmp/global-cleo.db',
   })),
   getNexusDb: vi.fn(() => null),
   getBrainDb: vi.fn(() => null),
   getTasksDb: vi.fn(() => null),
+  closeDbHandle: vi.fn(),
 }));
 
 import { readAuditLog as mockReadAuditLog } from '$lib/server/audit-log.js';
@@ -148,8 +149,8 @@ afterEach(() => {
 });
 
 describe('POST /api/project/doctor', () => {
-  it('calls `cleo nexus doctor --json`', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope({ schemaVersion: '7' }));
+  it('calls `cleo doctor --json` scoped to the active project path', async () => {
+    runCleoCli.mockResolvedValue(okEnvelope({ overall: 'pass', checks: [] }));
     const { POST } = await import('../doctor/+server.js');
 
     const res = await POST(
@@ -158,25 +159,40 @@ describe('POST /api/project/doctor', () => {
     expect(res.status).toBe(200);
 
     const args: string[] = runCleoCli.mock.calls[0][0];
-    expect(args[0]).toBe('nexus');
-    expect(args[1]).toBe('doctor');
-    expect(args).toContain('--json');
+    const opts = runCleoCli.mock.calls[0][1] as { cwd?: string } | undefined;
+    expect(args).toEqual(['doctor', '--json']);
+    expect(opts?.cwd).toBe(TEST_CTX.projectPath);
   });
 
-  it('forwards --project when projectId is supplied', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope());
+  it('scopes cwd to the registered project when projectId is supplied', async () => {
+    listRegisteredProjects.mockReturnValue([
+      {
+        projectId: 'proj-xyz',
+        name: 'xyz',
+        projectPath: '/tmp/xyz-project',
+        lastIndexed: null,
+        taskCount: 0,
+        nodeCount: 0,
+        relationCount: 0,
+        fileCount: 0,
+        lastSeen: '2026-12-20',
+        healthStatus: 'healthy',
+      },
+    ]);
+    runCleoCli.mockResolvedValue(okEnvelope({ overall: 'pass', checks: [] }));
     const { POST } = await import('../doctor/+server.js');
 
-    await POST(
+    const res = await POST(
       asEvent<typeof POST>({
         request: makeRequest({ projectId: 'proj-xyz' }),
         locals: { projectCtx: TEST_CTX },
       }),
     );
+    expect(res.status).toBe(200);
     const args: string[] = runCleoCli.mock.calls[0][0];
-    const idx = args.indexOf('--project');
-    expect(idx).toBeGreaterThan(-1);
-    expect(args[idx + 1]).toBe('proj-xyz');
+    const opts = runCleoCli.mock.calls[0][1] as { cwd?: string } | undefined;
+    expect(args).toEqual(['doctor', '--json']);
+    expect(opts?.cwd).toBe('/tmp/xyz-project');
   });
 });
 
@@ -234,29 +250,33 @@ describe('GET /api/project/migrate', () => {
 });
 
 describe('POST /api/project/gc', () => {
-  it('defaults to --dry-run', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope());
+  it('invokes `cleo gc run --json --dry-run` by default', async () => {
+    runCleoCli.mockResolvedValue(okEnvelope({ pruned: [], bytesFreed: 0 }));
     const { POST } = await import('../gc/+server.js');
-    await POST(
+    const res = await POST(
       asEvent<typeof POST>({ request: makeRequest({}), locals: { projectCtx: TEST_CTX } }),
     );
+    expect(res.status).toBe(200);
     const args: string[] = runCleoCli.mock.calls[0][0];
-    expect(args).toContain('--dry-run');
-    expect(args).not.toContain('--yes');
+    const opts = runCleoCli.mock.calls[0][1] as { cwd?: string } | undefined;
+    expect(args).toEqual(['gc', 'run', '--json', '--dry-run']);
+    expect(opts?.cwd).toBe(TEST_CTX.projectPath);
   });
 
-  it('uses --yes when dryRun is explicitly false', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope());
+  it('omits --dry-run (and passes no invalid --yes flag) when dryRun is explicitly false', async () => {
+    runCleoCli.mockResolvedValue(okEnvelope({ pruned: [], bytesFreed: 0 }));
     const { POST } = await import('../gc/+server.js');
-    await POST(
+    const res = await POST(
       asEvent<typeof POST>({
         request: makeRequest({ dryRun: false }),
         locals: { projectCtx: TEST_CTX },
       }),
     );
+    expect(res.status).toBe(200);
     const args: string[] = runCleoCli.mock.calls[0][0];
-    expect(args).toContain('--yes');
+    expect(args).toEqual(['gc', 'run', '--json']);
     expect(args).not.toContain('--dry-run');
+    expect(args).not.toContain('--yes');
   });
 });
 

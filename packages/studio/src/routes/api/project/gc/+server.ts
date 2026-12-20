@@ -1,11 +1,12 @@
 /**
  * POST /api/project/gc
  *
- * Runs `cleo nexus gc --json` to garbage-collect orphan rows / dead
- * edges in the nexus symbol graph. Always defaults to `--dry-run` unless
- * the caller explicitly sends `{ dryRun: false }`.
+ * Runs `cleo gc run --json` against the active project context to perform
+ * garbage collection. Always defaults to `--dry-run` unless the caller
+ * explicitly sends `{ dryRun: false }`.
  *
  * @task T990
+ * @task T15314
  * @wave 1E
  */
 
@@ -29,11 +30,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   const dryRun = body.dryRun !== false;
-  const args: string[] = ['nexus', 'gc', '--json'];
+  const args: string[] = ['gc', 'run', '--json'];
   if (dryRun) {
     args.push('--dry-run');
-  } else {
-    args.push('--yes');
   }
 
   recordAudit(locals.projectCtx.projectPath, {
@@ -46,6 +45,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const response = await executeCliAction(args, {
     errorCode: 'E_GC_FAILED',
     meta: { dryRun },
+    cwd: locals.projectCtx.projectPath,
   });
 
   recordAudit(locals.projectCtx.projectPath, {

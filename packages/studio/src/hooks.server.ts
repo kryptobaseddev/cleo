@@ -7,12 +7,14 @@
  *   2. Refresh the CSRF token cookie on every request so mutation
  *      modals always have one to echo back (see
  *      `$lib/server/csrf.ts`).
- *   3. Enforce a same-origin guard on every mutating admin endpoint
- *      (`/api/project/**` POST/DELETE). Studio binds to loopback in
- *      production — the guard is belt-and-braces in case it is ever
- *      bound to a LAN address.
+ *   3. Enforce a same-origin guard on every mutating `/api/**` endpoint
+ *      (POST/PUT/PATCH/DELETE across `/api/project/**`, `/api/tasks/**`,
+ *      `/api/memory/**`, `/api/credentials*`, `/api/setup/**`, and any
+ *      other API mutation route). Studio binds to loopback in production —
+ *      the guard is belt-and-braces in case it is ever bound to a LAN address.
  *
  * @task T990
+ * @task T15314
  * @wave 1E
  */
 
@@ -28,23 +30,12 @@ import {
 // Studio is a long-lived server: its brain writes run on the worker thread (T13126).
 useBrainWriterThread();
 
-/**
- * Path prefixes whose mutation verbs must pass the same-origin guard.
- *
- * `/api/project` — admin project mutations (T990).
- * `/api/tasks`   — interactive dispatcher writes: drag→transition (T11928) and
- *                  dispatch→spawn (T11930). Spawning provisions a worktree, so
- *                  these state-changing endpoints get the same loopback / CSRF
- *                  belt-and-braces as the admin surface.
- */
-const GUARDED_PATH_PREFIXES = ['/api/project', '/api/tasks'];
-
-/** HTTP verbs treated as state-changing by the guard. */
+/** HTTP verbs treated as state-changing by the same-origin CSRF guard. */
 const GUARDED_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** Does this pathname fall under a guarded mutation prefix? */
-function isGuardedPath(pathname: string): boolean {
-  return GUARDED_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+/** Does this pathname target an API route subject to the same-origin guard? */
+function isGuardedApiPath(pathname: string): boolean {
+  return pathname === '/api' || pathname.startsWith('/api/');
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
@@ -56,9 +47,9 @@ export const handle: Handle = async ({ event, resolve }) => {
   // --- CSRF cookie refresh ---------------------------------------------
   refreshCsrfToken(event.cookies);
 
-  // --- same-origin guard for admin mutations ---------------------------
+  // --- same-origin guard for all API mutations -------------------------
   if (
-    isGuardedPath(event.url.pathname) &&
+    isGuardedApiPath(event.url.pathname) &&
     GUARDED_METHODS.has(event.request.method.toUpperCase())
   ) {
     if (!isSameOriginRequest(event.request)) {
@@ -67,7 +58,7 @@ export const handle: Handle = async ({ event, resolve }) => {
           success: false,
           error: {
             code: 'E_CROSS_ORIGIN',
-            message: 'Admin mutations require a same-origin request.',
+            message: 'API mutations require a same-origin request.',
           },
         },
         { status: 403 },

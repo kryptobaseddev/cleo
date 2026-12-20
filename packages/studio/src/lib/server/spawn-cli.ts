@@ -10,9 +10,16 @@
  */
 
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 
 /** Timeout for CLI commands in milliseconds. */
 const CLI_TIMEOUT_MS = 60_000;
+
+/** Optional execution overrides for {@link runCleoCli}. */
+export interface RunCleoCliOptions {
+  /** Working directory (and project root) for the spawned `cleo` process. */
+  cwd?: string;
+}
 
 /** LAFS-style envelope returned by all `cleo … --json` commands. */
 export interface CliEnvelope {
@@ -38,16 +45,28 @@ export interface CliResult {
  * Run a `cleo` CLI command and collect its output.
  *
  * @param args - Arguments to pass to the `cleo` binary (e.g. `['nexus', 'analyze', '/path']`).
+ * @param options - Optional execution overrides (such as target project `cwd`).
  * @returns A promise that resolves with the collected CLI output.
  *
  * @example
  * const result = await runCleoCli(['nexus', 'projects', 'remove', 'proj-123', '--json']);
  */
-export function runCleoCli(args: string[]): Promise<CliResult> {
+export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise<CliResult> {
   return new Promise((resolve) => {
     const cleoBin = process.env['CLEO_BIN'] ?? 'cleo';
+    const cwd = options?.cwd?.trim() || undefined;
     const child = spawn(cleoBin, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(cwd
+        ? {
+            cwd,
+            env: {
+              ...process.env,
+              CLEO_ROOT: cwd,
+              CLEO_DIR: join(cwd, '.cleo'),
+            },
+          }
+        : {}),
     });
 
     let stdout = '';

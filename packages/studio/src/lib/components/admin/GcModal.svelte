@@ -1,6 +1,6 @@
 <!--
   GcModal — dry-run preview + typed-word confirm for
-  `cleo nexus gc` garbage collection.
+  `cleo gc run` garbage collection.
 
   Safety pattern:
     1. Preview (dry-run) is the default action — no side effects.
@@ -14,6 +14,7 @@
 
   interface GcResult {
     removed?: number;
+    pruned?: unknown[];
     dryRun?: boolean;
     [key: string]: unknown;
   }
@@ -88,9 +89,10 @@
           {:else}
             <span class="tag tag-live">REMOVED</span>
           {/if}
-          {#if typeof result.removed === 'number'}
+          {#if typeof result.removed === 'number' || Array.isArray(result.pruned)}
+            {@const count = typeof result.removed === 'number' ? result.removed : (result.pruned?.length ?? 0)}
             <span class="result-summary">
-              {result.removed} row{result.removed === 1 ? '' : 's'}
+              {count} item{count === 1 ? '' : 's'}
               {result.dryRun ? 'would be removed' : 'removed'}
             </span>
           {/if}
