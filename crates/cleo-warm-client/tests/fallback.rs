@@ -229,14 +229,122 @@ fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
         )
     );
     assert!(run("--help", "").stdout.ends_with(b"USAGE cleo\n"));
-    assert_eq!(run("list", "").status.code(), Some(7));
+
+    // Start the live daemon BEFORE testing CI / CLEO_WARM=0 gating so broken
+    // gating hits the daemon (returning "ok" / exit 0) and fails the test.
     let mut frames = frame(1, b"ok");
     frames.extend(frame(3, b"0"));
     let daemon = f.daemon(Some(frames));
+
+    let ci_list = run("list", "");
+    assert_eq!(ci_list.status.code(), Some(7));
+    assert_ne!(ci_list.stdout, b"ok");
+
+    let disabled_list = run("list", "0");
+    assert_eq!(disabled_list.status.code(), Some(7));
+    assert_ne!(disabled_list.stdout, b"ok");
+
+    // Missing help.txt makes offline --help miss; it must NOT contact the live
+    // daemon under CI or CLEO_WARM=0.
+    std::fs::remove_file(f.root.join("bin/help.txt")).unwrap();
+    let ci_help_miss = run("--help", "");
+    assert_eq!(ci_help_miss.status.code(), Some(7));
+    assert_ne!(ci_help_miss.stdout, b"ok");
+
+    let disabled_help_miss = run("--help", "0");
+    assert_eq!(disabled_help_miss.status.code(), Some(7));
+    assert_ne!(disabled_help_miss.stdout, b"ok");
+
+    // Explicit opt-in MUST reach the live daemon and be the single request it served.
     let out = run("list", "1");
     assert_eq!(out.stdout, b"ok");
     assert!(out.status.success());
-    daemon.join().unwrap();
+    let served_request = daemon.join().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&served_request).unwrap();
+    assert_eq!(parsed["argv"], serde_json::json!(["list"]));
+}
+
+#[test]
+fn offline_miss_never_contacts_daemon_when_ci_or_disabled() {
+    let f = Fixture::new();
+    let mut frames = frame(1, b"from-daemon\n");
+    frames.extend(frame(3, b"0"));
+    let daemon = f.daemon(Some(frames));
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // Direct invocation with CI=true (no CLEO_WARM=1) and no help.txt: must fall back, never hit daemon.
+    let ci_out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .arg("--help")
+        .env("CLEO_HOME", f.root.join("home"))
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CI", "true")
+        .env_remove("CLEO_WARM")
+        .env_remove("CLEO_WARM_AUTOSTART")
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(ci_out.status.code(), Some(7));
+    assert_ne!(ci_out.stdout, b"from-daemon\n");
+
+    // Direct invocation with CLEO_WARM=0 and no help.txt: must fall back, never hit daemon.
+    let off_out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .arg("--help")
+        .env("CLEO_HOME", f.root.join("home"))
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_WARM", "0")
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(off_out.status.code(), Some(7));
+    assert_ne!(off_out.stdout, b"from-daemon\n");
+
+    // Confirm the daemon is still untouched and answers an opted-in request.
+    let opted_in = f.run(&["list"]);
+    assert!(opted_in.status.success());
+    assert_eq!(opted_in.stdout, b"from-daemon\n");
+    let req = daemon.join().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&req).unwrap();
+    assert_eq!(parsed["argv"], serde_json::json!(["list"]));
+}
+
+#[test]
+fn supervised_fallback_reports_sigabrt_as_cli_aborted_envelope() {
+    let f = Fixture::new();
+    let node = f.root.join("bin/node");
+    std::fs::write(&node, "#!/bin/sh\nkill -ABRT $$\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .args(["show", "T1"])
+        .env("CLEO_HOME", f.root.join("home"))
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_LAUNCH_HEAP_MB", "512")
+        .env("CLEO_WARM", "0")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error"]["codeName"], "E_CLI_ABORTED");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("512 MB")
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .starts_with("cleo: E_CLI_ABORTED:")
+    );
 }
 
 #[test]

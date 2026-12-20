@@ -16,11 +16,23 @@
 # with exit 1, the same envelope bin/cleo.js prints, and to forward signals so
 # the CLI never outlives it.
 
-# Offline probes cannot abort the Node heap and need no supervising shell.
+# Offline probes and warm-eligible reads exec the native client directly;
+# cleo-warm handles its own warm-gating and supervises any fallback Node child.
 case ${1-} in
   --version|--help)
     if [ "$#" -eq 1 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
-      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+    fi ;;
+  show|find|current|next|list)
+    # Match warmEnabled in warm-client.js. Missing token goes through the JS
+    # client's guarded autostart so the first read can prime later calls.
+    if [ "${CLEO_WARM-}" != 0 ] && {
+      [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] ||
+      { [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }
+    } && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
     fi ;;
 esac
 
@@ -58,27 +70,9 @@ trap 'cleo_forward HUP' HUP
 # A background job's stdin is /dev/null unless redirected, so hand it ours.
 # With the cap in execArgv, bin/cleo.js imports the CLI in-process.
 exec 3<&0
-cleo_native=
-case ${1-} in
-  show|find|current|next|list)
-    # Match warmEnabled in warm-client.js. Missing token goes through the JS
-    # client's guarded autostart so the first read can prime later calls.
-    if [ "${CLEO_WARM-}" != 0 ] && {
-      [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] ||
-      { [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }
-    }; then
-      cleo_native=1
-    fi ;;
-esac
-if [ -n "$cleo_native" ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
-  CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_WARM_HEAP_MB="$cleo_mb" \
-    "$CLEO_PKG_DIR/bin/cleo-warm" "$@" <&3 3<&- &
-  cleo_pid=$!
-else
-  node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \
-    "$CLEO_PKG_DIR/bin/cleo.js" "$@" <&3 3<&- &
-  cleo_pid=$!
-fi
+node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \
+  "$CLEO_PKG_DIR/bin/cleo.js" "$@" <&3 3<&- &
+cleo_pid=$!
 exec 3<&-
 
 # A trapped signal interrupts wait (status > 128) while the CLI still runs.

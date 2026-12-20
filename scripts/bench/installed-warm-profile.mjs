@@ -27,9 +27,10 @@ for (const [obj, methods, field] of [
 // Requests run serially. A connect-only probe never sends a request.
 subscribe('net.server.socket', ({ socket }) => {
   socket.prependOnceListener('data', () => {
-    totals = { json: 0, sqlite: 0 };
+    const start = performance.now();
+    totals = { total: 0, json: 0, sqlite: 0 };
     socket.once('finish', () => {
-      const row = totals;
+      const row = { ...totals, total: performance.now() - start };
       totals = undefined;
       appendFileSync(file, JSON.stringify(row) + '\n');
     });

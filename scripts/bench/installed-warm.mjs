@@ -261,17 +261,18 @@ async function benchmark(root, dir, report) {
   env.CLEO_WARM_AUTOSTART = '0';
   const help = readFileSync(join(pkg, 'bin/help.txt'), 'utf8');
   assert.match(help, /USAGE cleo/);
+  const nativeBin = join(pkg, 'bin/cleo-warm');
   const lines = [
     `## Installed CLI ${version} on ${process.platform}-${process.arch}`,
     '',
-    `Executable \`${bin}\` · Node ${process.version} · 10 samples per row`,
+    `Launcher \`${bin}\` · Direct binary \`${nativeBin}\` · Node ${process.version} · 10 samples per row`,
     '',
     `Five bundled clients add ${packedBytes} bytes packed and ${sizes.reduce((a, b) => a + b)} bytes unpacked (both archives include offline help).`,
     '',
-    '| Command | p50 (ms) | Target (ms) |',
-    '| --- | ---: | ---: |',
+    '| Command | Launcher p50 (ms) | Direct binary p50 (ms) | Target (ms) |',
+    '| --- | ---: | ---: | ---: |',
   ];
-  function measure(exe, args, verify, target) {
+  function timeRuns(exe, args, verify) {
     const samples = [];
     for (let i = 0; i < 10; i++) {
       const t = performance.now();
@@ -279,27 +280,32 @@ async function benchmark(root, dir, report) {
       samples.push(performance.now() - t);
       verify(out);
     }
-    const ms = median(samples);
-    lines.push(
-      `| ${exe === bin ? 'cleo' : 'node'} ${args.join(' ')} | ${ms.toFixed(2)} | ${target ? '< ' + target : 'floor'} |`,
-    );
-    return ms;
+    return median(samples);
   }
-  measure(process.execPath, ['-e', '0'], (out) => assert.equal(out, ''));
-  measure(bin, ['--version'], (out) => assert.equal(data(out).version, version), 15);
-  measure(bin, ['--help'], (out) => assert.equal(out, help), 15);
+  const nodeFloor = timeRuns(process.execPath, ['-e', '0'], (out) => assert.equal(out, ''));
+  lines.push(`| node -e 0 | ${nodeFloor.toFixed(2)} | — | floor |`);
+  function measurePair(args, verify, target) {
+    const launcherMs = timeRuns(bin, args, verify);
+    const directMs = timeRuns(nativeBin, args, verify);
+    lines.push(
+      `| cleo ${args.join(' ')} | ${launcherMs.toFixed(2)} | ${directMs.toFixed(2)} | < ${target} |`,
+    );
+    return launcherMs;
+  }
+  measurePair(['--version'], (out) => assert.equal(data(out).version, version), 15);
+  measurePair(['--help'], (out) => assert.equal(out, help), 15);
   const slow = [];
   await withDaemon(pkg, options, false, async (check) => {
     for (const [args, verify] of reads) {
       verify(runChecked(bin, args, options));
       await check(1);
-      if (measure(bin, args, verify, 30) >= 30) slow.push([args, verify]);
-      await check(10);
+      if (measurePair(args, verify, 30) >= 30) slow.push([args, verify]);
+      await check(20);
     }
   });
   lines.push(
     '',
-    'All 50 timed reads and five warm-ups reached the same daemon. Timing is advisory.',
+    'All 100 timed reads (50 launcher + 50 direct binary) and five warm-ups reached the same daemon. Timing is advisory.',
   );
   function publish() {
     const text = lines.join('\n') + '\n';
@@ -316,8 +322,8 @@ async function benchmark(root, dir, report) {
       '',
       'Socket connect is a separate probe of the same listener. JSON and SQLite times are inside the daemon.',
       '',
-      '| Command | Connect | JSON | SQLite |',
-      '| --- | ---: | ---: | ---: |',
+      '| Command | Connect | Daemon total | JSON | SQLite |',
+      '| --- | ---: | ---: | ---: | ---: |',
     );
     await withDaemon(pkg, options, true, async (check) => {
       const path = join(env.CLEO_HOME, 'run/warm.sock');
@@ -340,9 +346,12 @@ async function benchmark(root, dir, report) {
           .slice(-10)
           .map((line) => JSON.parse(line));
         assert.equal(stats.length, 10);
-        const row = [times, stats.map((s) => s.json), stats.map((s) => s.sqlite)].map((xs) =>
-          median(xs).toFixed(3),
-        );
+        const row = [
+          times,
+          stats.map((s) => s.total),
+          stats.map((s) => s.json),
+          stats.map((s) => s.sqlite),
+        ].map((xs) => median(xs).toFixed(3));
         lines.push(`| ${args[0]} | ${row.join(' | ')} |`);
       }
     });

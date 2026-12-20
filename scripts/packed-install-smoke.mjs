@@ -803,7 +803,8 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 function withoutLauncherPrelude(pkgName, path, bytes) {
   if (pkgName !== '@cleocode/cleo' || path !== 'bin/cleo.js') return bytes;
   const lines = bytes.toString('utf8').split('\n');
-  if (lines[0] !== '#!/bin/sh' || !lines[1]?.startsWith('":" //;')) return bytes;
+  if ((lines[0] !== '#!/bin/sh' && lines[0] !== '#!/bin/dash') || !lines[1]?.startsWith('":" //;'))
+    return bytes;
   return Buffer.from(['#!/usr/bin/env node', ...lines.slice(2)].join('\n'), 'utf8');
 }
 
@@ -1778,7 +1779,10 @@ syncBuiltinESMExports();
       // T15072: postinstall must have installed the single-process launcher, and
       // an exec of the bin (how users run cleo, through its shebang) must work.
       const installedBin = readFileSync(realpathSync(binary), 'utf8').split('\n');
-      if (installedBin[0] !== '#!/bin/sh' || !installedBin[1]?.startsWith('":" //;'))
+      if (
+        (installedBin[0] !== '#!/bin/sh' && installedBin[0] !== '#!/bin/dash') ||
+        !installedBin[1]?.startsWith('":" //;')
+      )
         throw new Error('Installed CLI is missing the single-process launcher (T15072).');
       const execVersion = (
         await runInstalled(binary, ['--version'], {

@@ -58,11 +58,60 @@ fn main() -> ExitCode {
         {
             return ExitCode::from(std::io::stdout().write_all(output.as_bytes()).is_err() as u8);
         }
-        if let Some(code) = warm(args, started_ms, &mut prime) {
+        if warm_enabled()
+            && let Some(code) = warm(args, started_ms, &mut prime)
+        {
             return ExitCode::from(code);
         }
     }
     direct(prime)
+}
+
+/// Mirror `warmEnabled` in `packages/cleo/bin/warm-client.js`:
+/// CI and test runners must explicitly opt in, and `CLEO_WARM=0` always disables warm reads.
+fn warm_enabled() -> bool {
+    if std::env::var_os("CLEO_WARM").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return false;
+    }
+    let is_one = |key: &str| std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"));
+    if is_one("CLEO_WARM") || is_one("CLEO_WARM_AUTOSTART") {
+        return true;
+    }
+    let non_empty = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    !(non_empty("CI")
+        || non_empty("VITEST")
+        || non_empty("NODE_TEST_CONTEXT")
+        || non_empty("JEST_WORKER_ID")
+        || std::env::var_os("NODE_ENV").as_deref() == Some(std::ffi::OsStr::new("test")))
+}
+
+/// Format a UTC `SystemTime` as `YYYY-MM-DDTHH:MM:SS.mmmZ` without linking
+/// `chrono` / `iana-time-zone` (which pulls `CoreFoundation` and `libiconv` on macOS).
+fn utc_rfc3339_millis(time: std::time::SystemTime) -> String {
+    let dur = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
 /// Mirror createCliMeta's project disclosure without opening a store.
@@ -170,7 +219,7 @@ fn version_line() -> Option<String> {
             operation: "cli.output",
             request_id: uuid::Uuid::new_v4().to_string(),
             duration_ms: 0,
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            timestamp: utc_rfc3339_millis(std::time::SystemTime::now()),
             session_id,
             origin_session_id,
             execution_session_id,
@@ -209,12 +258,16 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
+    if !warm_enabled() {
+        return None;
+    }
     let verb = args.first()?;
     if !WARM_COMMANDS.contains(&verb.as_str())
         || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
     {
         return None;
     }
+    let can_prime = verb != "--version" && verb != "--help";
     let run_dir = cleo_home()?.join("run");
     let socket_path = run_dir.join("warm.sock");
     if socket_path.as_os_str().len() > MAX_SOCKET_PATH {
@@ -222,7 +275,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     }
     let token_path = run_dir.join("warm.token");
     if !token_path.is_file() {
-        *prime = !token_path.exists();
+        *prime = can_prime && !token_path.exists();
         return None;
     }
     let token = std::fs::read_to_string(token_path).ok()?;
@@ -238,6 +291,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     }
     env.remove("CLEO_WARM_DIRECT");
     env.remove("CLEO_WARM_HEAP_MB");
+    env.remove("CLEO_LAUNCH_HEAP_MB");
     if let Some(marker) = env.remove("CLEO_CLI_UV_THREADPOOL_SIZE")
         && env.get("UV_THREADPOOL_SIZE") == Some(&marker)
     {
@@ -298,7 +352,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         let (kind, payload) = match rx.recv_timeout(wait) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                *prime = true;
+                *prime = can_prime;
                 return None;
             }
             Err(_) => return lost(started, &mut err),
@@ -357,28 +411,77 @@ fn bin_dir() -> Option<PathBuf> {
         .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
 }
 
+/// Resolve the V8 heap cap using the same precedence as `bin/launcher.sh`:
+/// operator's `NODE_OPTIONS`, then `CLEO_MAX_OLD_SPACE_MB`, then install-time cap.
+fn resolve_launch_heap_mb(default_mb: &str) -> String {
+    if let Ok(opts) = std::env::var("NODE_OPTIONS") {
+        for tok in opts.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("--max-old-space-size=")
+                && !val.is_empty()
+            {
+                return val.to_owned();
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("CLEO_MAX_OLD_SPACE_MB")
+        && !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u64>().is_ok_and(|n| n > 0)
+    {
+        return raw;
+    }
+    if default_mb.is_empty() {
+        "1536".to_owned()
+    } else {
+        default_mb.to_owned()
+    }
+}
+
 /// Preserve the launcher's heap cap and skip a second socket attempt.
+///
+/// When `CLEO_LAUNCH_HEAP_MB` is set (the installed launcher `exec`'d this
+/// binary directly, skipping `launcher.sh`), supervise the fallback `node`
+/// child: set the default libuv threadpool, forward `SIGINT`/`SIGTERM`/`SIGHUP`,
+/// and turn a `SIGABRT` heap abort into the `E_CLI_ABORTED` envelope.
 fn direct(prime: bool) -> ExitCode {
     let dir = bin_dir();
     let Some(dir) = dir else {
         eprintln!("[cleo] cannot locate the cleo package for the direct path");
         return ExitCode::from(1);
     };
+    let launch_default = std::env::var("CLEO_LAUNCH_HEAP_MB").ok();
+    let heap = if let Ok(explicit) = std::env::var("CLEO_WARM_HEAP_MB") {
+        Some(explicit)
+    } else {
+        launch_default.as_deref().map(resolve_launch_heap_mb)
+    };
     let mut cmd = std::process::Command::new("node");
-    if let Ok(heap) = std::env::var("CLEO_WARM_HEAP_MB") {
-        cmd.arg(format!("--max-old-space-size={heap}"))
+    if let Some(ref mb) = heap {
+        cmd.arg(format!("--max-old-space-size={mb}"))
             .arg("--disable-warning=ExperimentalWarning");
     }
     cmd.arg(dir.join("cleo.js"))
         .args(std::env::args_os().skip(1))
         .env_remove("CLEO_WARM_DIRECT")
-        .env_remove("CLEO_WARM_HEAP_MB");
+        .env_remove("CLEO_WARM_HEAP_MB")
+        .env_remove("CLEO_LAUNCH_HEAP_MB");
+    if launch_default.is_some()
+        && std::env::var_os("UV_THREADPOOL_SIZE").is_none_or(|v| v.is_empty())
+    {
+        cmd.env("UV_THREADPOOL_SIZE", "64")
+            .env("CLEO_CLI_UV_THREADPOOL_SIZE", "64");
+    }
     // Only a missing token or dead listener may reach the JS client's guarded autostart.
     if !prime {
         cmd.env("CLEO_WARM", "0");
     }
     #[cfg(unix)]
     {
+        if let Some(ref mb) = heap
+            && launch_default.is_some()
+        {
+            return supervise_direct(cmd, mb);
+        }
         use std::os::unix::process::CommandExt;
         let error = cmd.exec();
         eprintln!("[cleo] could not start node: {error}");
@@ -391,6 +494,106 @@ fn direct(prime: bool) -> ExitCode {
             Err(_) => ExitCode::from(1),
         }
     }
+}
+
+#[cfg(unix)]
+mod unix_supervise {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    pub const SIGHUP: i32 = 1;
+    pub const SIGINT: i32 = 2;
+    pub const SIGABRT: i32 = 6;
+    pub const SIGTERM: i32 = 15;
+
+    pub static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+    pub static PENDING_SIG: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" {
+        pub fn kill(pid: i32, sig: i32) -> i32;
+        pub fn signal(sig: i32, handler: Option<extern "C" fn(i32)>) -> usize;
+    }
+
+    pub extern "C" fn forward_signal(sig: i32) {
+        let pid = CHILD_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: kill(2) is async-signal-safe and pid is a live child pid.
+            unsafe {
+                kill(pid, sig);
+            }
+        } else {
+            PENDING_SIG.store(sig, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Supervise the fallback `node` process so `exec cleo-warm` keeps full
+/// signal-forwarding and `E_CLI_ABORTED` parity with `bin/launcher.sh`.
+#[cfg(unix)]
+fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::Ordering;
+    use unix_supervise::{
+        CHILD_PID, PENDING_SIG, SIGABRT, SIGHUP, SIGINT, SIGTERM, forward_signal,
+    };
+
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+        // SAFETY: forward_signal is an extern "C" fn calling only async-signal-safe primitives.
+        unsafe {
+            unix_supervise::signal(sig, Some(forward_signal));
+        }
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("[cleo] could not start node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let pid = child.id() as i32;
+    CHILD_PID.store(pid, Ordering::SeqCst);
+    let pending = PENDING_SIG.swap(0, Ordering::SeqCst);
+    if pending > 0 {
+        // SAFETY: pid is the live child we just spawned.
+        unsafe {
+            unix_supervise::kill(pid, pending);
+        }
+    }
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("[cleo] failed waiting for node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    CHILD_PID.store(0, Ordering::SeqCst);
+    if let Some(sig) = status.signal() {
+        if sig == SIGABRT {
+            let msg = format!(
+                "the CLI process (pid {pid}) aborted. If the output above reads \"Reached heap limit\", it exhausted its {heap_mb} MB V8 heap cap (chosen from this machine's RAM)."
+            );
+            let fix = "Run \"cleo doctor\" to check the project store size; if it reports a bloated store, run \"cleo session archive\" to move old session payloads out of the database (reversible with \"cleo session archive-restore <file>\"), then retry.";
+            let envelope = serde_json::json!({
+                "success": false,
+                "error": {
+                    "code": 1,
+                    "codeName": "E_CLI_ABORTED",
+                    "message": msg,
+                    "fix": fix,
+                    "retryable": false,
+                }
+            });
+            println!("{envelope}");
+            eprintln!("cleo: E_CLI_ABORTED: {msg} {fix}");
+            return ExitCode::from(1);
+        }
+        // SAFETY: None is SIG_DFL (0); restore default disposition and re-raise.
+        unsafe {
+            unix_supervise::signal(sig, None);
+            unix_supervise::kill(std::process::id() as i32, sig);
+        }
+        return ExitCode::from(128u8.saturating_add(sig as u8));
+    }
+    ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 /// The CLEO home `@cleocode/paths` resolves (CLEO_HOME, else the platform data dir).
@@ -437,7 +640,8 @@ fn is_tty(fd: i32) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::read_frame;
+    use super::{read_frame, utc_rfc3339_millis};
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn rejects_truncated_and_oversized_frames() {
@@ -447,5 +651,25 @@ mod tests {
         );
         assert!(read_frame(&mut &[1, 0, 0, 0, 1][..]).is_none());
         assert!(read_frame(&mut &[1, 255, 255, 255, 255][..]).is_none());
+    }
+
+    #[test]
+    fn formats_utc_rfc3339_millis_across_leap_years() {
+        assert_eq!(utc_rfc3339_millis(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        // 2000-02-29T12:34:56.789Z (leap day on 400-year boundary)
+        assert_eq!(
+            utc_rfc3339_millis(UNIX_EPOCH + Duration::new(951_827_696, 789_000_000)),
+            "2000-02-29T12:34:56.789Z"
+        );
+        // 2024-02-29T23:59:59.999Z
+        assert_eq!(
+            utc_rfc3339_millis(UNIX_EPOCH + Duration::new(1_709_251_199, 999_000_000)),
+            "2024-02-29T23:59:59.999Z"
+        );
+        // 2026-12-20T09:46:02.952Z
+        assert_eq!(
+            utc_rfc3339_millis(UNIX_EPOCH + Duration::new(1_797_759_962, 952_000_000)),
+            "2026-12-20T09:46:02.952Z"
+        );
     }
 }

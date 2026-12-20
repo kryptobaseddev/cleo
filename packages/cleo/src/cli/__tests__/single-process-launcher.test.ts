@@ -21,7 +21,12 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { installLauncher, NODE_SHEBANG, SH_SHEBANG } from '../../../bin/install-launcher.js';
+import {
+  DASH_SHEBANG,
+  installLauncher,
+  NODE_SHEBANG,
+  SH_SHEBANG,
+} from '../../../bin/install-launcher.js';
 
 const BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../bin');
 const posix = process.platform !== 'win32';
@@ -272,6 +277,13 @@ describe('installLauncher (T15072)', () => {
     const twice = readFileSync(bin, 'utf8').split('\n');
     expect(twice[1]).toContain('CLEO_LAUNCH_HEAP_MB=2048;');
     expect(twice.slice(2)).toEqual(original.slice(1));
+    if (process.platform === 'darwin') {
+      installLauncher(dirname(dirname(bin)), { platform: 'darwin', heapMb: 1024 });
+      const mac = readFileSync(bin, 'utf8').split('\n');
+      expect(mac[0]).toBe(DASH_SHEBANG);
+      expect(mac[1]).toContain('CLEO_LAUNCH_HEAP_MB=1024;');
+      expect(mac.slice(2)).toEqual(original.slice(1));
+    }
   });
 
   it('never runs on Windows, in a source checkout, or over an unknown shim', () => {

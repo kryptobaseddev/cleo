@@ -22,7 +22,6 @@ name = "cleo-warm"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
