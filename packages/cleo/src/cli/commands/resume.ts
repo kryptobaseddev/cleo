@@ -109,7 +109,7 @@ export const resumeCommand = defineCommand({
       return;
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
-    const { computeFittedResumeBoard, readResumeJobs } = await import(
+    const { computeFittedResumeBoard, readResumeJobs, ResumeCursorStaleError } = await import(
       '@cleocode/core/sessions/resume-board.js'
     );
     if (args.jobs && args.compact) {
@@ -163,7 +163,12 @@ export const resumeCommand = defineCommand({
       prs: !negatedFlag(args, 'prs'),
       mbx: !negatedFlag(args, 'mbx'),
       reconcile: true,
+    }).catch((error: unknown) => {
+      if (!(error instanceof ResumeCursorStaleError)) throw error;
+      cliError(error.message, 6, { name: error.code, fix: error.restartFix(!!args.compact) });
+      process.exitCode = 6;
     });
+    if (!result) return;
     const served = result.board.tasks?.coverage.limit;
     if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {

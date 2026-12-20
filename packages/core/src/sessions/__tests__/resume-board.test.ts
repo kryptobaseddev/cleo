@@ -501,6 +501,82 @@ it('T15304 shows an SDK end without a stored handoff and preserves real history'
   expect(recent().map((r) => r.rows)).toEqual([1]);
 });
 
+describe('T15336 task cursor consistency', () => {
+  const options = { state: 'proposed' as const, limit: 12, prs: false, mbx: false, gitPage: false };
+  const stale = { code: 'E_CURSOR_STALE', fix: expect.stringMatching(/restart.*without.*cursor/i) };
+
+  it('rejects a cross-page priority swap and returns each task exactly once on restart', async () => {
+    const accessor = await getTaskAccessor(root);
+    // T9007 is the one proposed row already in the fixture.
+    const ids = [...Array.from({ length: 23 }, (_, i) => `T${8000 + i}`), 'T9007'];
+    const put = (id: string, position: number) =>
+      accessor.upsertSingleTask(
+        task(id, {
+          status: 'proposed',
+          position,
+          priority: position < 12 ? 'high' : 'medium',
+        }),
+      );
+    for (const [i, id] of ids.entries()) await put(id, i);
+    async function page(cursor?: string) {
+      const { board } = await computeFittedResumeBoard(root, { ...options, cursor });
+      if (!board.tasks) throw new Error('missing page');
+      return {
+        ids: board.tasks.items.map((item) => item.id),
+        next: board.tasks.coverage.nextCursor,
+      };
+    }
+    async function walk(expected: string[]) {
+      const first = await page();
+      expect(first.ids).toEqual(expected.slice(0, 12));
+      if (!first.next) throw new Error('missing continuation');
+      const last = await page(first.next);
+      expect(last.next).toBeNull();
+      expect([...first.ids, ...last.ids]).toEqual(expected);
+      return first.next;
+    }
+    const cursor = await walk(ids);
+    // Same membership, counts, timestamps and set of positions. Continuing would
+    // repeat T8000 on page two and skip T9007, which moved to page one.
+    await put('T8000', 23);
+    await put('T9007', 0);
+    await expect(page(cursor)).rejects.toMatchObject({
+      code: 'E_CURSOR_STALE',
+      fix: 'Restart without the cursor. Run `cleo resume --state proposed --limit 12 --no-git-page --no-prs --no-mbx` or call `cleo_session_board {"state":"proposed","limit":12,"gitPage":false,"prs":false,"mbx":false}`.',
+    });
+    await walk(['T9007', ...ids.slice(1, -1), 'T8000']);
+  });
+
+  it('binds the project and filter, allows a changed page size, and refuses legacy keys', async () => {
+    const query = { ...options, state: 'ready' as const };
+    const { tasks } = await computeResumeBoard(root, query);
+    const cursor = tasks.coverage.nextCursor;
+    if (!cursor) throw new Error('missing cursor');
+    // A change outside the selected state only invalidates the unfiltered walk.
+    const unfiltered = { limit: 12, prs: false, mbx: false, gitPage: false };
+    const all = await computeResumeBoard(root, unfiltered);
+    const allCursor = all.tasks.coverage.nextCursor;
+    if (!allCursor) throw new Error('missing unfiltered cursor');
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleTask(task('T8000', { status: 'proposed' }));
+    await expect(
+      computeResumeBoard(root, { ...unfiltered, cursor: allCursor }),
+    ).rejects.toMatchObject(stale);
+    const next = await computeResumeBoard(root, { ...query, cursor, limit: 1 });
+    expect(next.tasks.items).toHaveLength(1);
+    await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject(stale);
+    const legacy = Buffer.from(JSON.stringify([4, 2, 12, AT, 'T20011'])).toString('base64url');
+    await expect(computeResumeBoard(root, { ...query, cursor: legacy })).rejects.toMatchObject(
+      stale,
+    );
+    await writeFile(
+      join(root, '.cleo', 'project.json'),
+      formatProjectManifest({ schemaVersion: 1, id: 'resume-anchor-project-b', name: 'Other' }),
+    );
+    await expect(computeResumeBoard(root, { ...query, cursor })).rejects.toMatchObject(stale);
+  });
+});
+
 describe('project anchors beyond recent sessions', () => {
   beforeEach(() => {
     const sandbox = process.env.CLEO_TEST_ALLOWED_DB_ROOTS;
