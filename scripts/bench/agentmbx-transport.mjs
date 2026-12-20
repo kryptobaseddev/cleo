@@ -7,7 +7,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -23,6 +23,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
+const FIXTURE_AGENTMBX_VERSION = '0.5.92';
 
 /** Percentile of ascending samples using linear interpolation. */
 export function percentile(sorted, p) {
@@ -60,8 +61,16 @@ export function compareScenarios(baseline, candidate) {
     }
   }
   const workload = (report) => {
-    const { runs, payloadBytes, backlog, history } = report.configuration ?? {};
-    return { runs, payloadBytes, backlog, history };
+    const {
+      runs,
+      payloadBytes,
+      backlog,
+      history,
+      concurrency,
+      warmupRuns,
+      durability,
+    } = report.configuration ?? {};
+    return { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability };
   };
   const hardware = (report) => {
     const { node, platform, arch, cpu, totalMemoryBytes } = report.environment ?? {};
@@ -99,12 +108,33 @@ export function compareScenarios(baseline, candidate) {
   return comparisons;
 }
 
+/** Verify every expected stable ID and exact body exactly once across replay. */
+export function auditReplay(messages, expectedBodies) {
+  const seen = new Set();
+  for (const message of messages) {
+    if (typeof message.id !== 'string' || !expectedBodies.has(message.id)) {
+      throw new Error(`replay returned unknown or omitted message ${message.id ?? 'without an id'}`);
+    }
+    if (seen.has(message.id)) throw new Error(`replay duplicated ${message.id}`);
+    if (message.body !== expectedBodies.get(message.id)) {
+      throw new Error(`replay changed required content for ${message.id}`);
+    }
+    seen.add(message.id);
+  }
+  const missing = [...expectedBodies.keys()].filter((id) => !seen.has(id));
+  if (missing.length) throw new Error(`replay dropped ${missing.length} message(s), starting with ${missing[0]}`);
+  return { stableIdsVerified: seen.size, exactBodiesVerified: seen.size };
+}
+
 function parseOptions(argv) {
   const options = {
     runs: 10,
     payloadBytes: 1024,
     backlog: 1000,
     history: 10000,
+    concurrency: 1,
+    warmupRuns: 0,
+    durability: 'agentmbx-default-transaction',
     transport: 'cli',
     out: null,
   };
@@ -186,22 +216,50 @@ function runProcess(command, args, options = {}) {
 async function installedAgentMbx() {
   const result = await runProcess('agentmbx', ['version', '--json']);
   const report = JSON.parse(result.stdout);
-  const bin = report.bin;
-  if (typeof bin !== 'string' || !bin) throw new Error('AgentMBX version did not name its binary');
-  const root = dirname(dirname(realpathSync(bin)));
-  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  return { root, bin: realpathSync(bin), version: pkg.version };
+  if (typeof report.bin !== 'string' || !report.bin) {
+    throw new Error('AgentMBX version did not name its binary');
+  }
+  const checkout = process.env.AGENTMBX_CHECKOUT;
+  const root = checkout ? resolve(checkout) : dirname(dirname(realpathSync(report.bin)));
+  const bin = checkout ? join(root, 'bin', 'agentmbx.js') : realpathSync(report.bin);
+  const pkgText = readFileSync(join(root, 'package.json'), 'utf8');
+  const pkg = JSON.parse(pkgText);
+  if (pkg.version !== FIXTURE_AGENTMBX_VERSION) {
+    throw new Error(
+      `private fixture setup requires AgentMBX ${FIXTURE_AGENTMBX_VERSION}; found ${pkg.version}`,
+    );
+  }
+  let registry = { integrity: null, shasum: null };
+  if (!checkout) {
+    registry = await runProcess(
+      'npm',
+      ['view', `agentmbx@${pkg.version}`, 'dist.integrity', 'dist.shasum', '--json'],
+      { timeoutMs: 15000 },
+    )
+      .then((answer) => JSON.parse(answer.stdout))
+      .catch(() => ({ integrity: null, shasum: null }));
+  }
+  return {
+    root,
+    bin,
+    version: pkg.version,
+    packageJsonSha256: createHash('sha256').update(pkgText).digest('hex'),
+    registryIntegrity: registry.integrity ?? null,
+    registryShasum: registry.shasum ?? null,
+  };
 }
 
 async function loadFixtureModules(root) {
   const load = (file) => import(pathToFileURL(join(root, 'src', file)).href);
   const [
+    { openMailbox },
     { MbxNode },
     { IdentityLeases, inspectLeaseProcess },
     { registerIdentity },
     { fingerprint },
     { startMcpRelay },
   ] = await Promise.all([
+    load('core.ts'),
     load('node.ts'),
     load('identity-leases.ts'),
     load('registry.ts'),
@@ -209,6 +267,7 @@ async function loadFixtureModules(root) {
     load('mcp-relay.ts'),
   ]);
   return {
+    openMailbox,
     MbxNode,
     IdentityLeases,
     inspectLeaseProcess,
@@ -240,11 +299,12 @@ function makeFixture(modules, home) {
   return { node, relay };
 }
 
-function fileBytes(path) {
+function fileBytes(path, required = false) {
   try {
     return statSync(path).size;
-  } catch {
-    return 0;
+  } catch (error) {
+    if (!required && error?.code === 'ENOENT') return null;
+    throw new Error(`cannot read benchmark storage ${path}: ${error.message}`);
   }
 }
 
@@ -327,16 +387,21 @@ async function runBaseline(options) {
   const record = (name, values) => {
     scenarios[name] = {
       latency: summarize(values.samples),
+      coldStartMs: values.samples[0],
+      steadyState: values.samples.length > 1 ? summarize(values.samples.slice(1)) : null,
       counters: values.counters ?? {},
       resources: values.resources ?? {},
     };
   };
-  const deliveryCount = (id, recipient) =>
-    Number(
-      node.store.db
-        .prepare("SELECT count(*) n FROM deliveries WHERE msg_id=? AND agent=? AND state<>'acked'")
-        .get(id, recipient).n,
-    );
+  const deliveryRows = async (id, recipient) => {
+    const result = await cli([
+      'inbox', '--as', recipient, '--all', '--newest', '--limit', '50', '--cli', 'claude', '--session', `${recipient}-session`, '--json',
+    ]);
+    const parsed = JSON.parse(result.stdout);
+    const rows = Array.isArray(parsed) ? parsed : parsed.messages;
+    if (!Array.isArray(rows)) throw new Error(`inbox for ${recipient} returned no rows`);
+    return rows.filter((row) => row.id === id);
+  };
   const send = async (to, key, body) => {
     const result = await cli([
       'send',
@@ -359,8 +424,26 @@ async function runBaseline(options) {
     return { ...parseSend(result), ms: result.ms };
   };
   try {
-    const payload =
-      `baseline-${randomUUID()}:` + 'x'.repeat(Math.max(1, options.payloadBytes - 40));
+    const prefix = `baseline-${randomUUID()}:`;
+    const payload = prefix + 'x'.repeat(options.payloadBytes - Buffer.byteLength(prefix));
+    if (Buffer.byteLength(payload) !== options.payloadBytes) {
+      throw new Error('payload sizing is not exact');
+    }
+    const expectedBodies = new Map();
+    const expectDirect = (id, body) => {
+      if (expectedBodies.has(id)) throw new Error(`fixture reused message id ${id}`);
+      expectedBodies.set(id, body);
+    };
+    const directStatus = JSON.parse(
+      (
+        await cli([
+          'status', '--cli', 'claude', '--session', 'direct-session', '--json', '--schema', 'mbx.status/v1',
+        ])
+      ).stdout,
+    );
+    if (directStatus.agent !== 'direct') {
+      throw new Error(`notification session resolves to ${directStatus.agent ?? 'nobody'}, not direct`);
+    }
     for (const [name, to, recipients] of [
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
@@ -370,11 +453,14 @@ async function runBaseline(options) {
       const notifySamples = [];
       let delivered = 0;
       for (let i = 0; i < options.runs; i += 1) {
-        const sent = await send(to, `${name}:${randomUUID()}`, `${payload}${i}`);
+        const sent = await send(to, `${name}:${randomUUID()}`, payload);
         samples.push(sent.ms);
+        if (name === 'local-direct-cli') expectDirect(sent.id, payload);
         for (const recipient of recipients) {
-          const count = deliveryCount(sent.id, recipient);
-          if (count !== 1) throw new Error(`${name} delivered ${count} copies to ${recipient}`);
+          const rows = await deliveryRows(sent.id, recipient);
+          if (rows.length !== 1 || rows[0].state === 'acked') {
+            throw new Error(`${name} delivered ${rows.length} live copies to ${recipient}`);
+          }
           delivered += 1;
         }
         if (name === 'local-direct-cli') {
@@ -383,6 +469,7 @@ async function runBaseline(options) {
         }
       }
       const first = await send(to, `${name}:duplicate-check`, payload);
+      if (name === 'local-direct-cli') expectDirect(first.id, payload);
       const duplicate = await send(to, `${name}:duplicate-check`, payload);
       if (!duplicate.duplicate || duplicate.id !== first.id)
         throw new Error(`${name} idempotency failed`);
@@ -393,26 +480,33 @@ async function runBaseline(options) {
           expectedDeliveries: options.runs * recipients.length,
           delivered,
           duplicatesSuppressed: 1,
+          sameKeyRetries: 1,
+          retryScope: 'local-send-idempotency-key',
           messageLoss: options.runs * recipients.length - delivered,
           notifyLatency: name === 'local-direct-cli' ? summarize(notifySamples) : null,
+          notifyConnectorPath: name === 'local-direct-cli' ? 'in-harness-relay' : null,
+          notifyRecipientCheck:
+            name === 'local-direct-cli' ? 'exact cli+session status resolved to direct' : null,
         },
         resources: {
           harnessCpuMs: (cpuUsed.user + cpuUsed.system) / 1000,
           harnessMaxRssBytes: process.resourceUsage().maxRSS * 1024,
-          storeBytes: fileBytes(join(home, 'mbx.db')),
+          storeBytes: fileBytes(join(home, 'mbx.db'), true),
           walBytes: fileBytes(join(home, 'mbx.db-wal')),
         },
       });
     }
 
     for (let i = 0; i < options.backlog; i += 1) {
-      node.send({
+      const body = `required-fact-${i}:${payload}`;
+      const seeded = node.send({
         from: 'sender',
         to: ['direct'],
         subject: `backlog ${i}`,
-        body: `required-fact-${i}:${payload}`,
+        body,
         kind: 'message',
       });
+      expectDirect(seeded.envelope.id, body);
     }
     for (const [name, args] of [
       [
@@ -439,17 +533,19 @@ async function runBaseline(options) {
     }
 
     for (let i = options.backlog; i < options.history; i += 1) {
-      node.send({
+      const body = `required-fact-${i}:${payload}`;
+      const seeded = node.send({
         from: 'sender',
         to: ['direct'],
         subject: `history ${i}`,
-        body: `required-fact-${i}:${payload}`,
+        body,
         kind: 'message',
       });
+      expectDirect(seeded.envelope.id, body);
     }
     const replaySamples = [];
     let replayTokens = 0;
-    let replayMessages = 0;
+    const replayRows = [];
     let cursor;
     let lastId = null;
     do {
@@ -464,7 +560,7 @@ async function runBaseline(options) {
         '--limit',
         '50',
         '--max-bytes',
-        '65536',
+        '262144',
         ...(cursor ? ['--cursor', cursor] : []),
       ];
       const result = await cli(args);
@@ -472,18 +568,14 @@ async function runBaseline(options) {
       replayTokens += tokenEncoding.encode(result.stdout).length;
       const page = JSON.parse(result.stdout);
       if (!Array.isArray(page.messages)) throw new Error('replay page has no messages array');
-      replayMessages += page.messages.length;
+      replayRows.push(...page.messages);
       lastId = page.messages.at(-1)?.id ?? lastId;
       cursor = page.next_cursor;
       if (page.has_more && !cursor) throw new Error('replay has more rows but no cursor');
       if (!page.has_more) break;
     } while (replaySamples.length < Math.ceil((options.history + options.runs + 1) / 50) + 10);
-    const expectedDirectMessages = options.history + options.runs + 1;
-    if (replayMessages !== expectedDirectMessages || !lastId) {
-      throw new Error(
-        `replay returned ${replayMessages}; expected ${expectedDirectMessages} direct messages`,
-      );
-    }
+    const replayAudit = auditReplay(replayRows, expectedBodies);
+    if (!lastId) throw new Error('replay returned no final stable ID');
     const retrieved = await cli([
       'read',
       lastId,
@@ -494,13 +586,17 @@ async function runBaseline(options) {
       '--session',
       'direct-session',
     ]);
-    if (!retrieved.stdout.includes('required-fact-'))
-      throw new Error('stable-ID retrieval lost the required fact');
+    const expectedLastBody = expectedBodies.get(lastId);
+    if (!retrieved.stdout.includes(expectedLastBody)) {
+      throw new Error('stable-ID retrieval changed the final required fact');
+    }
     record('replay-10k-history-cli', {
       samples: replaySamples,
       counters: {
         history: options.history,
-        replayMessages,
+        replayMessages: replayRows.length,
+        ...replayAudit,
+        requiredFactsVerified: options.history,
         stableIdRetrieved: true,
         requiredFactRetained: true,
       },
@@ -521,14 +617,36 @@ async function runBaseline(options) {
     if (!ack.stdout.trim()) throw new Error('ack returned no receipt');
     record('ack-cli', { samples: [ack.ms], counters: { acknowledged: true } });
 
-    const persisted = deliveryCount(lastId, 'direct');
-    if (persisted !== 0) throw new Error('ack was not durable in the isolated store');
+    const persisted = await deliveryRows(lastId, 'direct');
+    if (persisted.length !== 1 || persisted[0].state !== 'acked') {
+      throw new Error('ack was not durable in the isolated store');
+    }
     fixture.relay.stop();
     node.close();
-    const reopened = new modules.MbxNode(home, { host: 'bench-local' });
-    const messagePreserved = reopened.store.hasMessage(lastId);
-    reopened.close();
-    if (!messagePreserved) throw new Error('reopen did not preserve message history');
+    const restartStarted = performance.now();
+    const reopened = modules.openMailbox({
+      home,
+      as: 'direct',
+      cli: 'claude',
+      session: 'direct-session',
+    });
+    try {
+      const persisted = await reopened.read(lastId);
+      if (persisted.message.id !== lastId) throw new Error('reopen changed the message identity');
+      const inbox = await reopened.inbox({ all: true, newest: true, limit: 50 });
+      const delivery = inbox.find((row) => row.id === lastId);
+      if (delivery?.state !== 'acked') throw new Error('restart lost the durable acknowledgement');
+    } finally {
+      await reopened.close();
+    }
+    record('restart-recovery-cli', {
+      samples: [performance.now() - restartStarted],
+      counters: {
+        reconnect: 'closed and reopened the isolated mailbox through agentmbx/core',
+        messagePreserved: true,
+        acknowledgementPersisted: true,
+      },
+    });
 
     return {
       schema: SCHEMA,
@@ -545,10 +663,25 @@ async function runBaseline(options) {
         cleoSha,
         agentmbxVersion: agentmbx.version,
         agentmbxSha: agentMbxSha,
+        agentmbxSource: process.env.AGENTMBX_CHECKOUT ? 'declared-checkout' : 'npm-package',
+        agentmbxPackageJsonSha256: agentmbx.packageJsonSha256,
+        agentmbxRegistryIntegrity: agentmbx.registryIntegrity,
+        agentmbxRegistryShasum: agentmbx.registryShasum,
+        fixtureApiVersion: FIXTURE_AGENTMBX_VERSION,
+        notifyConnectorPath: 'in-harness-relay',
       },
       scenarios,
       unmeasured: {
-        cloudRelay: 'requires the two-host T928 fixture and an explicitly selected relay',
+        cloudRelay: {
+          status: 'unavailable',
+          reason: 'requires the two-host T928 fixture and an explicitly selected relay',
+          networkFloorMs: null,
+        },
+        edge: {
+          status: 'unavailable',
+          reason: 'no second physical edge host or measured network path was selected',
+          networkFloorMs: null,
+        },
         childCpu:
           'Node exec does not expose child-resource usage portably; harness CPU is named per scenario',
       },

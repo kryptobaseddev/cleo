@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { compareScenarios, percentile, summarize } from '../bench/agentmbx-transport.mjs';
+import {
+  auditReplay,
+  compareScenarios,
+  percentile,
+  summarize,
+} from '../bench/agentmbx-transport.mjs';
 
 describe('AgentMBX baseline statistics', () => {
   it('interpolates percentiles without reordering the recorded samples', () => {
@@ -36,6 +41,50 @@ const report = (p95 = 100) => ({
   scenarios: {
     direct: { latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 } },
   },
+});
+
+describe('AgentMBX replay audit', () => {
+  const expected = new Map([
+    ['m1', 'required-fact-1'],
+    ['m2', 'required-fact-2'],
+  ]);
+
+  it('verifies every stable ID and exact required fact', () => {
+    expect(
+      auditReplay(
+        [
+          { id: 'm1', body: 'required-fact-1' },
+          { id: 'm2', body: 'required-fact-2' },
+        ],
+        expected,
+      ),
+    ).toEqual({ stableIdsVerified: 2, exactBodiesVerified: 2 });
+  });
+
+  it('fails when one ID is dropped, duplicated, unknown, or changed', () => {
+    expect(() => auditReplay([{ id: 'm1', body: 'required-fact-1' }], expected)).toThrow(
+      'dropped 1 message',
+    );
+    expect(() =>
+      auditReplay(
+        [
+          { id: 'm1', body: 'required-fact-1' },
+          { id: 'm1', body: 'required-fact-1' },
+        ],
+        expected,
+      ),
+    ).toThrow('duplicated m1');
+    expect(() =>
+      auditReplay(
+        [
+          { id: 'm1', body: 'wrong' },
+          { id: 'm2', body: 'required-fact-2' },
+        ],
+        expected,
+      ),
+    ).toThrow('changed required content');
+    expect(() => auditReplay([{ id: 'unknown', body: 'x' }], expected)).toThrow('unknown');
+  });
 });
 
 describe('AgentMBX baseline comparison', () => {
