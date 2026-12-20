@@ -13,6 +13,7 @@ import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
+import { readBriefingRecoverySection } from '../briefing-recovery.js';
 import { getLastHandoff, getProjectHandoff, PROJECT_HANDOFF_SESSION_WINDOW } from '../handoff.js';
 import { computeResumeBoard } from '../resume-board.js';
 
@@ -22,7 +23,15 @@ let root: string;
 function ended(
   id: string,
   endedAt: string,
-  handoff: { lastTask: string | null; note: string; nextSuggested?: string[] },
+  handoff: {
+    lastTask: string | null;
+    note: string;
+    nextSuggested?: string[];
+    openBlockers?: string[];
+    nextAction?: string | null;
+    tasksCompleted?: string[];
+    continuation?: { nextActions: string[] };
+  },
   extra: Partial<Session> = {},
 ): Session {
   return {
@@ -38,16 +47,17 @@ function ended(
     tasksCreated: [],
     handoffJson: JSON.stringify({
       lastTask: handoff.lastTask,
-      tasksCompleted: [],
+      tasksCompleted: handoff.tasksCompleted ?? [],
       tasksCreated: [],
       decisionsRecorded: 0,
       nextSuggested: handoff.nextSuggested ?? [],
-      openBlockers: [],
+      openBlockers: handoff.openBlockers ?? [],
       openBugs: [],
       note: handoff.note,
       noteChars: handoff.note.length,
-      nextAction: null,
-      nextActionChars: 0,
+      nextAction: handoff.nextAction ?? null,
+      nextActionChars: handoff.nextAction?.length ?? 0,
+      continuation: handoff.continuation,
     }),
     ...extra,
   } as Session;
@@ -133,6 +143,120 @@ describe('project handoff aggregated across sessions (T14958)', () => {
   it('records agent names as provenance and needs none to read', async () => {
     const { workstreams } = await getProjectHandoff(root);
     expect(workstreams.map((w) => w.agent)).toEqual(['worker-T300', null, 'lead']);
+  });
+
+  it('retains the project map after more than twenty empty global sessions (T15276)', async () => {
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 26; i++) {
+      const at = new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString();
+      await accessor.upsertSingleSession(ended(`ses_empty${i}`, at, { lastTask: null, note: '' }));
+    }
+
+    const full = await getProjectHandoff(root);
+    expect(full).toMatchObject({ sessionsRead: 29, truncated: true });
+    expect(full.workstreams).toHaveLength(20);
+    expect(full.workstreams.at(-1)).toMatchObject({ key: 'task:T100', note: 'main project map' });
+    expect(full.workstreams[0]?.sessionId).toBe('ses_empty25');
+    const briefing = await computeBriefing(root, { scope: 'global' });
+    expect(briefing.projectHandoff).toEqual(full);
+    const board = await computeResumeBoard(root, { prs: false });
+    expect(board.projectHandoff.workstreams.map((w) => w.sessionId)).toEqual([
+      'ses_empty25',
+      'ses_worker',
+      'ses_epic',
+      'ses_lead',
+    ]);
+    expect(board.sections.projectHandoff).toEqual({
+      total: 20,
+      returned: 4,
+      truncated: true,
+      full: 'cleo briefing inject --section projectHandoff --full',
+    });
+  });
+
+  it('keeps a single copy of the repeated Axiom snapshot with the real next action (T15276)', async () => {
+    const accessor = await getTaskAccessor(root);
+    const openBlockers = Array.from({ length: 92 }, (_, i) => `T${5000 + i}`);
+    const nextSuggested = ['T1', 'T2', 'T3'];
+    for (let i = 0; i < 20; i++) {
+      const at = new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString();
+      await accessor.upsertSingleSession(
+        ended(`ses_repeat${i}`, at, {
+          lastTask: i === 12 ? 'T4168' : null,
+          note: '',
+          nextSuggested,
+          openBlockers,
+          nextAction: i === 12 ? 'Verify the queued review' : null,
+        }),
+      );
+    }
+    const board = await computeResumeBoard(root, { prs: false });
+    const preview = board.projectHandoff;
+    const repeats = preview.workstreams.filter((w) => w.sessionId.startsWith('ses_repeat'));
+    expect(repeats).toEqual([
+      expect.objectContaining({
+        sessionId: 'ses_repeat12',
+        nextAction: 'Verify the queued review',
+        nextSuggested,
+        openBlockers,
+      }),
+    ]);
+    expect(preview.openBlockers).toEqual(openBlockers);
+    const raw = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
+    expect(raw.truncated).toBe(false);
+    const full = JSON.parse(raw.content ?? '');
+    expect(full.workstreams).toHaveLength(20);
+    expect(full.workstreams[0].sessionId).toBe('ses_repeat19');
+    expect(preview.nextSuggested).toEqual(full.nextSuggested);
+    expect(board.sections.projectHandoff).toMatchObject({
+      returned: 4,
+      total: 20,
+      truncated: true,
+      full: raw.full,
+    });
+    expect(JSON.stringify(preview).length).toBeLessThan(JSON.stringify(full).length / 4);
+  });
+
+  it('keeps distinct evidence and the latest representative for each ordered snapshot (T15276)', async () => {
+    const accessor = await getTaskAccessor(root);
+    const rows: Array<Partial<Parameters<typeof ended>[2]>> = [
+      { nextAction: 'Run review' },
+      { tasksCompleted: ['T77'] },
+      { note: 'One note' },
+      { note: 'One note' },
+      { continuation: { nextActions: ['Continue from the saved branch'] } },
+      { nextSuggested: ['T1', 'T2'] },
+      { nextSuggested: ['T1', 'T2'], note: '   ' },
+      { nextSuggested: ['T2', 'T1'] },
+      { openBlockers: ['T9'] },
+    ];
+    for (const [i, fields] of rows.entries()) {
+      await accessor.upsertSingleSession(
+        ended(`ses_diff${i}`, new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString(), {
+          note: '',
+          lastTask: null,
+          ...fields,
+        }),
+      );
+    }
+    const board = await computeResumeBoard(root, { prs: false });
+    const selected = board.projectHandoff.workstreams;
+    expect(selected.map((w) => w.sessionId)).toEqual([
+      'ses_diff8',
+      'ses_diff7',
+      'ses_diff4',
+      'ses_diff3',
+      'ses_diff2',
+      'ses_diff1',
+      'ses_diff0',
+      'ses_worker',
+      'ses_epic',
+      'ses_lead',
+    ]);
+    expect(selected.find((w) => w.sessionId === 'ses_diff4')?.nextAction).toBe(
+      'Continue from the saved branch',
+    );
+    expect(board.projectHandoff.openBlockers).toEqual(['T9']);
   });
 
   it('reads a bounded window of ended sessions and says when it truncated', async () => {
