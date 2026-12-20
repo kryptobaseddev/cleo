@@ -184,7 +184,6 @@ describe('resolveHierarchyPolicy with loaded configuration', () => {
     projectDir = await mkdtemp(join(tmpdir(), 'cleo-hierarchy-policy-'));
     vi.stubEnv('CLEO_DIR', join(projectDir, '.cleo'));
     vi.stubEnv('CLEO_HOME', join(projectDir, 'global'));
-    vi.stubEnv('CLEO_CONFIG_HOME', join(projectDir, 'global'));
     vi.stubEnv('CLEO_HIERARCHY_ENFORCEMENT_PROFILE', undefined);
     vi.stubEnv('CLEO_HIERARCHY_MAX_DEPTH', undefined);
     vi.stubEnv('CLEO_HIERARCHY_MAX_SIBLINGS', undefined);

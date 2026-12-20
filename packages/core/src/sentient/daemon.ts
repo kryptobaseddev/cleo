@@ -797,9 +797,9 @@ export async function bootstrapDaemon(
   if (typeof opts.superviseStudio === 'boolean') {
     shouldSuperviseStudio = opts.superviseStudio;
   } else {
-    // Resolve canonical global config path
-    const { getGlobalConfigPath } = await import('../paths.js');
-    const defaultConfigPath = getGlobalConfigPath();
+    // Resolve global config path: ~/.cleo/config.json
+    const { getCleoHome } = await import('../paths.js');
+    const defaultConfigPath = join(getCleoHome(), 'config.json');
     const configPath = opts.globalConfigPath ?? defaultConfigPath;
     shouldSuperviseStudio = await readSuperviseStudioConfig(configPath);
   }
@@ -949,8 +949,8 @@ export async function bootstrapDaemon(
   // Reads `daemon.curator.enabled` + `daemon.curator.runEveryHours` from
   // ~/.cleo/config.json. When disabled, no cron is scheduled.
   {
-    const { getGlobalConfigPath } = await import('../paths.js');
-    const curatorConfigPath = opts.globalConfigPath ?? getGlobalConfigPath();
+    const { getCleoHome } = await import('../paths.js');
+    const curatorConfigPath = opts.globalConfigPath ?? join(getCleoHome(), 'config.json');
     const curatorCfg = await readCuratorConfig(curatorConfigPath);
 
     if (curatorCfg.enabled) {
@@ -1276,8 +1276,8 @@ export async function getSentientDaemonStatus(projectRoot: string): Promise<Sent
   }
 
   // T1683: resolve Studio supervision flag from global config.
-  const { getGlobalConfigPath } = await import('../paths.js');
-  const globalConfigPath = getGlobalConfigPath();
+  const { getCleoHome } = await import('../paths.js');
+  const globalConfigPath = join(getCleoHome(), 'config.json');
   const supervisesStudio = await readSuperviseStudioConfig(globalConfigPath);
 
   return {

@@ -23,7 +23,6 @@ let home: string;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'cleo-t13994-'));
   vi.stubEnv('CLEO_HOME', home);
-  vi.stubEnv('CLEO_CONFIG_HOME', join(home, 'config'));
 });
 
 afterEach(() => {

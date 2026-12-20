@@ -25,7 +25,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveLeadRollupMode, rollupEpicStatus, rollupWaveStatus } from '../lead-rollup.js';
 
 const SAVED_CLEO_HOME = process.env['CLEO_HOME'];
-const SAVED_CLEO_CONFIG_HOME = process.env['CLEO_CONFIG_HOME'];
 let cleoHomeRoot: string;
 let projectRoot: string;
 
@@ -43,7 +42,6 @@ beforeEach(() => {
   mkdirSync(cleoHomeRoot, { recursive: true });
   mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
   process.env['CLEO_HOME'] = cleoHomeRoot;
-  process.env['CLEO_CONFIG_HOME'] = cleoHomeRoot;
 });
 
 afterEach(() => {
@@ -51,11 +49,6 @@ afterEach(() => {
     delete process.env['CLEO_HOME'];
   } else {
     process.env['CLEO_HOME'] = SAVED_CLEO_HOME;
-  }
-  if (SAVED_CLEO_CONFIG_HOME === undefined) {
-    delete process.env['CLEO_CONFIG_HOME'];
-  } else {
-    process.env['CLEO_CONFIG_HOME'] = SAVED_CLEO_CONFIG_HOME;
   }
   rmSync(cleoHomeRoot, { recursive: true, force: true });
   rmSync(projectRoot, { recursive: true, force: true });

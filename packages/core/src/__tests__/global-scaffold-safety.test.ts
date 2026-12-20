@@ -1,21 +1,20 @@
 /**
- * Regression & invariant tests for T15309:
+ * Regression & invariant tests for T15309 (AC1–AC3):
  *
  * - AC1: `ensureGlobalHome` never deletes a path any CLEO subsystem writes:
  *        `backups`, `VERSION`, and `schemas` leave `STALE_GLOBAL_ENTRIES`, and
  *        every remaining entry is proven legacy by scanning current writers
- *        across `packages/`.
- * - AC2: Legacy entries are moved into `<cleoHome>/.archive/legacy-<iso>/` with
- *        a JSON receipt (`receipt.json`) instead of being deleted, and nothing
- *        in `global-scaffold.ts` removes recursively.
+ *        across `packages/` (with non-vacuous positive controls proving the
+ *        scanner detects live single- and multi-segment global joins).
+ * - AC2: Legacy entries are moved into a collision-proof archive directory
+ *        (`<cleoHome>/.archive/legacy-<iso>-<random>/`, created via non-recursive
+ *        `mkdir`) with a JSON receipt (`receipt.json`, `flag: 'wx'`) instead of
+ *        being deleted, and nothing in `global-scaffold.ts` removes recursively.
+ *        Two runs in the exact same millisecond create distinct archive folders
+ *        and never overwrite each other's files or receipts.
  * - AC3: Running `bootstrapGlobalCleo({})` (postinstall) twice over a global
  *        home holding `backups/sqlite/*.db` snapshots preserves every snapshot
  *        byte-for-byte (plus `VERSION` and `schemas/`).
- * - AC4: Global config path is one canonical location (`<platformPaths.config>/config.json`):
- *        `cleo config --global` (`setConfigValue` / `resolveCleoConfig` /
- *        `getConfigValue`), `setup` (`WizardRunner`), `llm` (`resolveCredentials`),
- *        `logger`, and `ensureGlobalHome` all read and write the exact same file,
- *        with one-time forward migration from legacy `<cleoHome>/config.json`.
  *
  * @task T15309
  */
@@ -33,25 +32,15 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { _resetCleoPlatformPathsCache, getGlobalConfigPath } from '@cleocode/paths';
+import { _resetCleoPlatformPathsCache } from '@cleocode/paths';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bootstrapGlobalCleo } from '../bootstrap.js';
-import { getConfigValue as getRegistryConfigValue, resolveCleoConfig } from '../config/registry.js';
-import { getConfigValue as getLegacyConfigValue, setConfigValue } from '../config.js';
-import { clearAnthropicKeyCache, resolveCredentials } from '../llm/credentials.js';
-import {
-  _resetGlobalConfigMigrationLatch,
-  configDirGlobalConfigPath,
-  legacyGlobalConfigPath,
-} from '../llm/global-config-migration.js';
-import { resolveLoggerConfig } from '../logger.js';
 import {
   ensureGlobalHome,
   LEGACY_ARCHIVE_SUBDIR,
   type LegacyArchiveReceipt,
   STALE_GLOBAL_ENTRIES,
 } from '../scaffold/global-scaffold.js';
-import { createIdentitySection, StubWizardIO, WizardRunner } from '../setup/index.js';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, '..', '..', '..', '..');
@@ -99,11 +88,66 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Build regexes matching global-home path joins (`join(cleoHome, ...)`,
+ * `path.join(getCleoHome(), ...)`, template literals) for an entry name.
+ *
+ * Note: closing quote characters are non-word characters, so we MUST anchor
+ * the end of the segment list on `[,)]` (next argument or call close), NEVER
+ * on `\b` after a quote.
+ */
+function buildGlobalWriterPatterns(entry: string): {
+  directJoin: RegExp;
+  wholePathJoin: RegExp;
+  templateLiteral: RegExp;
+} {
+  const homeExpr = '(?:getCleoHome\\(\\)|cleoHome|globalHome|dataRoot|legacyCleoHome)';
+  const segments = entry
+    .split('/')
+    .map((seg) => `['"\`]${escapeRegExp(seg)}['"\`]`)
+    .join('\\s*,\\s*');
+  return {
+    directJoin: new RegExp(`\\bjoin\\s*\\(\\s*${homeExpr}\\s*,\\s*${segments}\\s*[,)]`),
+    wholePathJoin: new RegExp(
+      `\\bjoin\\s*\\(\\s*${homeExpr}\\s*,\\s*['"\`]${escapeRegExp(entry)}['"\`]\\s*[,)]`,
+    ),
+    templateLiteral: new RegExp(
+      `\\$\\{\\s*${homeExpr}\\s*\\}/${escapeRegExp(entry)}(?=[/\`"'\`\\s})])`,
+    ),
+  };
+}
+
+function scanGlobalWriters(
+  sourceFiles: readonly string[],
+  entries: readonly string[],
+): Array<{ entry: string; file: string; line: number; text: string }> {
+  const compiled = entries.map((entry) => ({ entry, ...buildGlobalWriterPatterns(entry) }));
+  const hits: Array<{ entry: string; file: string; line: number; text: string }> = [];
+
+  for (const file of sourceFiles) {
+    const lines = readFileSync(file, 'utf-8').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? '';
+      if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
+      for (const { entry, directJoin, wholePathJoin, templateLiteral } of compiled) {
+        if (directJoin.test(line) || wholePathJoin.test(line) || templateLiteral.test(line)) {
+          hits.push({
+            entry,
+            file: relative(REPO_ROOT, file),
+            line: i + 1,
+            text: line.trim(),
+          });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
 let suiteRoot: string;
 let runDir: string;
 let homeDir: string;
 let cleoHome: string;
-let cleoConfigHome: string;
 let projectDir: string;
 
 beforeAll(() => {
@@ -118,12 +162,10 @@ beforeEach(async () => {
   runDir = mkdtempSync(join(suiteRoot, 'run-'));
   homeDir = join(runDir, 'home');
   cleoHome = join(runDir, 'cleo-data');
-  cleoConfigHome = join(runDir, 'cleo-config');
   projectDir = join(runDir, 'project');
   for (const d of [
     homeDir,
     cleoHome,
-    cleoConfigHome,
     join(projectDir, '.cleo'),
     join(runDir, 'data-home'),
     join(runDir, 'config-home'),
@@ -134,25 +176,16 @@ beforeEach(async () => {
   vi.stubEnv('HOME', homeDir);
   vi.stubEnv('USERPROFILE', homeDir);
   vi.stubEnv('CLEO_HOME', cleoHome);
-  vi.stubEnv('CLEO_CONFIG_HOME', cleoConfigHome);
+  vi.stubEnv('CLEO_CONFIG_HOME', join(runDir, 'cleo-config'));
   vi.stubEnv('XDG_DATA_HOME', join(runDir, 'data-home'));
   vi.stubEnv('XDG_CONFIG_HOME', join(runDir, 'config-home'));
   vi.stubEnv('XDG_CACHE_HOME', join(runDir, 'cache-home'));
   vi.stubEnv('CLEO_ROOT', projectDir);
   vi.stubEnv('CLEO_DIR', join(projectDir, '.cleo'));
-  for (const name of [
-    'AGENTS_HOME',
-    'CLAUDE_HOME',
-    'CLAUDE_CONFIG_DIR',
-    'CODEX_HOME',
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-  ]) {
+  for (const name of ['AGENTS_HOME', 'CLAUDE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
     vi.stubEnv(name, undefined);
   }
   _resetCleoPlatformPathsCache();
-  _resetGlobalConfigMigrationLatch();
-  clearAnthropicKeyCache();
   const { _resetPlatformPathsCache } = await import('../system/platform-paths.js');
   _resetPlatformPathsCache();
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -162,8 +195,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   _resetCleoPlatformPathsCache();
-  _resetGlobalConfigMigrationLatch();
-  clearAnthropicKeyCache();
   const { _resetPlatformPathsCache } = await import('../system/platform-paths.js');
   _resetPlatformPathsCache();
 });
@@ -180,58 +211,44 @@ describe('AC1: STALE_GLOBAL_ENTRIES excludes live global writers', () => {
     expect(entries).not.toContain('schemas');
   });
 
+  it('writer-detection regex is non-vacuous (matches single- and multi-segment global joins)', () => {
+    const backups = buildGlobalWriterPatterns('backups');
+    expect(backups.directJoin.test("return join(cleoHome, 'backups', 'sqlite');")).toBe(true);
+    expect(backups.directJoin.test("join(getCleoHome(), 'backups', 'user-profile')")).toBe(true);
+    expect(backups.directJoin.test("path.join(cleoHome, 'backups')")).toBe(true);
+
+    const nested = buildGlobalWriterPatterns('templates/templates');
+    expect(nested.directJoin.test("join(getCleoHome(), 'templates', 'templates')")).toBe(true);
+    expect(nested.wholePathJoin.test("join(cleoHome, 'templates/templates')")).toBe(true);
+
+    const version = buildGlobalWriterPatterns('VERSION');
+    expect(version.directJoin.test("writeFile(join(cleoHome, 'VERSION'), data)")).toBe(true);
+    expect(version.directJoin.test("const versionPath = join(dataRoot, 'VERSION');")).toBe(true);
+
+    const schemas = buildGlobalWriterPatterns('schemas');
+    expect(schemas.directJoin.test("return join(getCleoHome(), 'schemas');")).toBe(true);
+  });
+
   it('proves every remaining STALE_GLOBAL_ENTRIES item has zero live global-home writers in packages/', () => {
     const sourceFiles = collectNonTestSourceFiles(PACKAGES_DIR).filter(
       (file) => resolve(file) !== resolve(GLOBAL_SCAFFOLD_SRC),
     );
     expect(sourceFiles.length).toBeGreaterThan(100);
 
-    // Match path joins that root directly in a global CLEO home expression
-    // (`getCleoHome()`, `cleoHome`, `globalHome`, `dataRoot`) followed by one
-    // of the stale entry segments.
-    const hits: Array<{ entry: string; file: string; line: number; text: string }> = [];
+    // Positive control against the real codebase: the three removed entries DO
+    // have live global-home writers caught by this exact scanner.
+    const liveControls = scanGlobalWriters(sourceFiles, ['backups', 'VERSION', 'schemas']);
+    const liveEntriesFound = new Set(liveControls.map((h) => h.entry));
+    expect(liveEntriesFound).toEqual(new Set(['backups', 'VERSION', 'schemas']));
 
-    const entryPatterns = STALE_GLOBAL_ENTRIES.map((entry) => {
-      const segments = entry
-        .split('/')
-        .map((seg) => `['"\`]${escapeRegExp(seg)}['"\`]`)
-        .join('\\s*,\\s*');
-      return {
-        entry,
-        directJoin: new RegExp(
-          `\\bjoin\\s*\\(\\s*(?:getCleoHome\\(\\)|cleoHome|globalHome|dataRoot)\\s*,\\s*${segments}\\b`,
-        ),
-        wholePathJoin: new RegExp(
-          `\\bjoin\\s*\\(\\s*(?:getCleoHome\\(\\)|cleoHome|globalHome|dataRoot)\\s*,\\s*['"\`]${escapeRegExp(entry)}['"\`]`,
-        ),
-      };
-    });
-
-    for (const file of sourceFiles) {
-      const lines = readFileSync(file, 'utf-8').split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i] ?? '';
-        // Skip pure comment lines.
-        if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
-        for (const { entry, directJoin, wholePathJoin } of entryPatterns) {
-          if (directJoin.test(line) || wholePathJoin.test(line)) {
-            hits.push({
-              entry,
-              file: relative(REPO_ROOT, file),
-              line: i + 1,
-              text: line.trim(),
-            });
-          }
-        }
-      }
-    }
-
+    // Every remaining entry in STALE_GLOBAL_ENTRIES MUST have zero hits.
+    const hits = scanGlobalWriters(sourceFiles, STALE_GLOBAL_ENTRIES);
     expect(hits).toEqual([]);
   });
 });
 
 // ---------------------------------------------------------------------------
-// AC2 — Legacy entries archived with a JSON receipt, never deleted recursively
+// AC2 — Legacy entries archived into collision-proof dirs with a receipt, never deleted
 // ---------------------------------------------------------------------------
 
 describe('AC2: ensureGlobalHome archives legacy entries with a receipt and never deletes', () => {
@@ -242,8 +259,7 @@ describe('AC2: ensureGlobalHome archives legacy entries with a receipt and never
     expect(src).not.toMatch(/recursive\s*:\s*true\s*,\s*force\s*:\s*true/);
   });
 
-  it('moves legacy entries into <cleoHome>/.archive/legacy-<iso>/ with a valid receipt.json', async () => {
-    // Seed several legacy entries (file, directory tree, nested path).
+  it('moves legacy entries into <cleoHome>/.archive/legacy-<iso>-<random>/ with a valid receipt.json', async () => {
     writeFileSync(join(cleoHome, 'brain-worker.pid'), '12345\n', 'utf-8');
     writeFileSync(join(cleoHome, '.install-state'), 'legacy-state\n', 'utf-8');
     mkdirSync(join(cleoHome, 'adrs'), { recursive: true });
@@ -257,20 +273,19 @@ describe('AC2: ensureGlobalHome archives legacy entries with a receipt and never
 
     await ensureGlobalHome();
 
-    // Originals are no longer at the global home root.
     expect(existsSync(join(cleoHome, 'brain-worker.pid'))).toBe(false);
     expect(existsSync(join(cleoHome, '.install-state'))).toBe(false);
     expect(existsSync(join(cleoHome, 'adrs'))).toBe(false);
     expect(existsSync(join(cleoHome, 'templates', 'templates'))).toBe(false);
 
-    // One archive folder under <cleoHome>/.archive/legacy-<iso>/ was created.
     const archiveRoot = join(cleoHome, LEGACY_ARCHIVE_SUBDIR);
     expect(existsSync(archiveRoot)).toBe(true);
-    const archiveDirs = readdirSync(archiveRoot).filter((d) => d.startsWith('legacy-'));
+    const archiveDirs = readdirSync(archiveRoot).filter((d) =>
+      /^legacy-\d{4}-\d{2}-\d{2}T.+-[0-9a-f]{8}$/.test(d),
+    );
     expect(archiveDirs).toHaveLength(1);
     const archiveDir = join(archiveRoot, archiveDirs[0]!);
 
-    // Every moved entry survived with exact original contents.
     expect(readFileSync(join(archiveDir, 'brain-worker.pid'), 'utf-8')).toBe('12345\n');
     expect(readFileSync(join(archiveDir, '.install-state'), 'utf-8')).toBe('legacy-state\n');
     expect(readFileSync(join(archiveDir, 'adrs', 'ADR-001.md'), 'utf-8')).toBe('# Legacy ADR\n');
@@ -278,7 +293,6 @@ describe('AC2: ensureGlobalHome archives legacy entries with a receipt and never
       'nested template content\n',
     );
 
-    // Receipt JSON lists every archived entry with from/to paths.
     const receiptPath = join(archiveDir, 'receipt.json');
     expect(existsSync(receiptPath)).toBe(true);
     const receipt = JSON.parse(readFileSync(receiptPath, 'utf-8')) as LegacyArchiveReceipt;
@@ -300,6 +314,44 @@ describe('AC2: ensureGlobalHome archives legacy entries with a receipt and never
     await ensureGlobalHome();
     const archiveDirsAfterSecond = readdirSync(archiveRoot).filter((d) => d.startsWith('legacy-'));
     expect(archiveDirsAfterSecond).toHaveLength(1);
+  });
+
+  it('two runs in the exact same millisecond create distinct archive dirs without overwriting files or receipts', async () => {
+    const fixedIso = '2026-12-20T19:00:00.000Z';
+    vi.spyOn(Date.prototype, 'toISOString').mockReturnValue(fixedIso);
+
+    // Run 1: archive first legacy file.
+    writeFileSync(join(cleoHome, 'brain-worker.pid'), 'run-1-pid\n', 'utf-8');
+    await ensureGlobalHome();
+
+    // Run 2 in the exact same millisecond: archive another legacy file with the same name.
+    writeFileSync(join(cleoHome, 'brain-worker.pid'), 'run-2-pid\n', 'utf-8');
+    await ensureGlobalHome();
+
+    const archiveRoot = join(cleoHome, LEGACY_ARCHIVE_SUBDIR);
+    const archiveDirs = readdirSync(archiveRoot)
+      .filter((d) => d.startsWith('legacy-2026-12-20T19-00-00-000Z-'))
+      .sort();
+    expect(archiveDirs).toHaveLength(2);
+    expect(archiveDirs[0]).not.toBe(archiveDirs[1]);
+
+    const payloads = archiveDirs
+      .map((d) => readFileSync(join(archiveRoot, d, 'brain-worker.pid'), 'utf-8'))
+      .sort();
+    expect(payloads).toEqual(['run-1-pid\n', 'run-2-pid\n']);
+
+    // Both receipts survived intact and match their respective archive dirs.
+    for (const d of archiveDirs) {
+      const dirAbs = join(archiveRoot, d);
+      const receipt = JSON.parse(
+        readFileSync(join(dirAbs, 'receipt.json'), 'utf-8'),
+      ) as LegacyArchiveReceipt;
+      expect(receipt.schemaVersion).toBe(1);
+      expect(receipt.archivedAt).toBe(fixedIso);
+      expect(receipt.archiveDir).toBe(dirAbs);
+      expect(receipt.entries).toHaveLength(1);
+      expect(receipt.entries[0]?.entry).toBe('brain-worker.pid');
+    }
   });
 });
 
@@ -343,74 +395,5 @@ describe('AC3: bootstrapGlobalCleo preserves backups/sqlite snapshots byte-for-b
       expect(sha256(actual)).toBe(expected.digest);
       expect(actual.equals(expected.bytes)).toBe(true);
     }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// AC4 — Unified global config path across config --global, setup, LLM, logger, scaffold
-// ---------------------------------------------------------------------------
-
-describe('AC4: single canonical global config path across all readers and writers', () => {
-  it('migrates legacy <cleoHome>/config.json forward once and unifies config --global, setup, LLM, logger, and scaffold', async () => {
-    const canonicalPath = getGlobalConfigPath();
-    const legacyPath = legacyGlobalConfigPath();
-
-    expect(canonicalPath).toBe(join(cleoConfigHome, 'config.json'));
-    expect(configDirGlobalConfigPath()).toBe(canonicalPath);
-    expect(canonicalPath).not.toBe(legacyPath);
-
-    // Seed a legacy data-dir global config (pre-unification install).
-    writeFileSync(
-      legacyPath,
-      JSON.stringify({
-        logging: { level: 'warn' },
-        llm: { providers: { openai: { apiKey: 'sk-unified-key' } } },
-      }),
-      'utf-8',
-    );
-
-    // 1. Reading via `cleo config --global` (registry) migrates the legacy file forward once.
-    const resolvedGlobal = await resolveCleoConfig({ scope: 'global', projectRoot: projectDir });
-    expect((resolvedGlobal['logging'] as { level?: string } | undefined)?.level).toBe('warn');
-    expect(existsSync(canonicalPath)).toBe(true);
-    expect(existsSync(legacyPath)).toBe(false);
-    expect(existsSync(`${legacyPath}.pre-e1-bak`)).toBe(true);
-
-    // 2. `cleo config set --global` writes to the exact same canonical file.
-    await setConfigValue('logging.level', 'debug', projectDir, { global: true });
-    expect(existsSync(legacyPath)).toBe(false);
-    expect(
-      await getRegistryConfigValue('logging.level', { scope: 'global', projectRoot: projectDir }),
-    ).toBe('debug');
-    expect((await getLegacyConfigValue<string>('logging.level', projectDir)).value).toBe('debug');
-
-    // 3. `cleo setup` (identity section) writes to the exact same canonical file.
-    const runner = new WizardRunner([createIdentitySection()]);
-    const setupResult = await runner.runSection('identity', new StubWizardIO(), {
-      nonInteractive: true,
-      agentName: 'UnifiedCleo',
-      projectRoot: projectDir,
-    });
-    expect(setupResult.changed).toBe(true);
-    expect(existsSync(legacyPath)).toBe(false);
-    expect(
-      await getRegistryConfigValue('agent.name', { scope: 'global', projectRoot: projectDir }),
-    ).toBe('UnifiedCleo');
-
-    // 4. LLM credentials resolver reads the provider key from the exact same canonical file.
-    const creds = resolveCredentials('openai');
-    expect(creds.source).toBe('global-config');
-    expect(creds.apiKey).toBe('sk-unified-key');
-
-    // 5. Logger reads logging.level from the exact same canonical file.
-    const loggerCfg = resolveLoggerConfig(join(projectDir, '.cleo'));
-    expect(loggerCfg.level).toBe('debug');
-
-    // 6. `ensureGlobalHome()` preserves the canonical file and never recreates `<cleoHome>/config.json`.
-    await ensureGlobalHome();
-    expect(existsSync(legacyPath)).toBe(false);
-    const finalJson = JSON.parse(readFileSync(canonicalPath, 'utf-8')) as Record<string, unknown>;
-    expect((finalJson['agent'] as { name?: string } | undefined)?.name).toBe('UnifiedCleo');
-    expect((finalJson['logging'] as { level?: string } | undefined)?.level).toBe('debug');
   });
 });

@@ -30,22 +30,18 @@ const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 describe('loadConfig', () => {
   let tempDir: string;
   const origHome = process.env['CLEO_HOME'];
-  const origConfigHome = process.env['CLEO_CONFIG_HOME'];
   const origDir = process.env['CLEO_DIR'];
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-config-test-'));
     // Point to a non-existent global config
     process.env['CLEO_HOME'] = join(tempDir, 'global');
-    process.env['CLEO_CONFIG_HOME'] = join(tempDir, 'global');
   });
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
     if (origHome !== undefined) process.env['CLEO_HOME'] = origHome;
     else delete process.env['CLEO_HOME'];
-    if (origConfigHome !== undefined) process.env['CLEO_CONFIG_HOME'] = origConfigHome;
-    else delete process.env['CLEO_CONFIG_HOME'];
     if (origDir !== undefined) process.env['CLEO_DIR'] = origDir;
     else delete process.env['CLEO_DIR'];
     // Clean up any env vars we set
@@ -110,7 +106,6 @@ describe('loadConfig', () => {
       }),
     );
     process.env['CLEO_HOME'] = globalDir;
-    process.env['CLEO_CONFIG_HOME'] = globalDir;
 
     // Create project config that overrides one value
     const cleoDir = join(tempDir, 'project', '.cleo');
@@ -136,21 +131,17 @@ describe('loadConfig', () => {
 describe('getConfigValue', () => {
   let tempDir: string;
   const origHome = process.env['CLEO_HOME'];
-  const origConfigHome = process.env['CLEO_CONFIG_HOME'];
   const origDir = process.env['CLEO_DIR'];
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-config-test-'));
     process.env['CLEO_HOME'] = join(tempDir, 'global');
-    process.env['CLEO_CONFIG_HOME'] = join(tempDir, 'global');
   });
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
     if (origHome !== undefined) process.env['CLEO_HOME'] = origHome;
     else delete process.env['CLEO_HOME'];
-    if (origConfigHome !== undefined) process.env['CLEO_CONFIG_HOME'] = origConfigHome;
-    else delete process.env['CLEO_CONFIG_HOME'];
     if (origDir !== undefined) process.env['CLEO_DIR'] = origDir;
     else delete process.env['CLEO_DIR'];
     delete process.env['CLEO_FORMAT'];
@@ -263,16 +254,14 @@ describe('project resume anchors', () => {
     projectRoot = join(scratch, 'project');
     actualFs.mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
     actualFs.mkdirSync(join(scratch, 'global'));
-    actualFs.mkdirSync(join(scratch, 'global-config'));
     manifestFile = join(projectRoot, '.cleo', 'project.json');
     configFile = join(projectRoot, '.cleo', 'config.json');
-    globalConfigFile = join(scratch, 'global-config', 'config.json');
+    globalConfigFile = join(scratch, 'global', 'config.json');
     for (const name of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT', 'CLEO_CONFIG_HOME']) {
       vi.stubEnv(name, undefined);
     }
     vi.stubEnv('CLEO_DIR', join(projectRoot, '.cleo'));
     vi.stubEnv('CLEO_HOME', join(scratch, 'global'));
-    vi.stubEnv('CLEO_CONFIG_HOME', join(scratch, 'global-config'));
     vi.stubEnv('HOME', join(scratch, 'home'));
     vi.stubEnv('XDG_DATA_HOME', join(scratch, 'xdg-data'));
     vi.stubEnv('XDG_CONFIG_HOME', join(scratch, 'xdg-config'));

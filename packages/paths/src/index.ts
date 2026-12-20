@@ -44,7 +44,6 @@ export {
   getCleoSystemInfo,
   getCleoTemplatesTildePath,
   getDefaultCleoHome,
-  getGlobalConfigPath,
   legacyAliasClaimants,
   legacyProjectId,
   type RecordedProjectPath,

@@ -34,9 +34,7 @@ import {
 // CLEO_HOME (which `createPlatformPathsResolver` honours as the data-dir
 // override) for the lifetime of each test, then restore it.
 const SAVED_CLEO_HOME = process.env['CLEO_HOME'];
-const SAVED_CLEO_CONFIG_HOME = process.env['CLEO_CONFIG_HOME'];
 let cleoHomeRoot: string;
-let cleoConfigRoot: string;
 let projectRoot: string;
 
 function uniqueDir(prefix: string): string {
@@ -45,13 +43,10 @@ function uniqueDir(prefix: string): string {
 
 beforeEach(() => {
   cleoHomeRoot = uniqueDir('cleo-registry-home');
-  cleoConfigRoot = uniqueDir('cleo-registry-config');
   projectRoot = uniqueDir('cleo-registry-proj');
   mkdirSync(cleoHomeRoot, { recursive: true });
-  mkdirSync(cleoConfigRoot, { recursive: true });
   mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
   process.env['CLEO_HOME'] = cleoHomeRoot;
-  process.env['CLEO_CONFIG_HOME'] = cleoConfigRoot;
 });
 
 afterEach(() => {
@@ -60,18 +55,12 @@ afterEach(() => {
   } else {
     process.env['CLEO_HOME'] = SAVED_CLEO_HOME;
   }
-  if (SAVED_CLEO_CONFIG_HOME === undefined) {
-    delete process.env['CLEO_CONFIG_HOME'];
-  } else {
-    process.env['CLEO_CONFIG_HOME'] = SAVED_CLEO_CONFIG_HOME;
-  }
   rmSync(cleoHomeRoot, { recursive: true, force: true });
-  rmSync(cleoConfigRoot, { recursive: true, force: true });
   rmSync(projectRoot, { recursive: true, force: true });
 });
 
 function writeGlobalConfig(obj: unknown): void {
-  writeFileSync(join(cleoConfigRoot, 'config.json'), JSON.stringify(obj));
+  writeFileSync(join(cleoHomeRoot, 'config.json'), JSON.stringify(obj));
 }
 
 function writeProjectConfig(obj: unknown): void {

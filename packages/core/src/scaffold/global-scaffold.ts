@@ -4,16 +4,14 @@
  * ensureGlobalScaffold orchestrator.
  */
 
+import { randomBytes } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import { existsSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
-import { canonicalizePath, getGlobalConfigPath } from '@cleocode/paths';
-import {
-  ensureGlobalConfigMigrated,
-  GLOBAL_CONFIG_FILE_MODE,
-} from '../llm/global-config-migration.js';
+import { canonicalizePath } from '@cleocode/paths';
+import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
 import { pushWarning } from '../output.js';
 import {
   getCleoCantWorkflowsDir,
@@ -199,6 +197,40 @@ function resolveCleoOsHubTemplateRoot(): string | null {
   return candidates.find((p) => existsSync(p)) ?? null;
 }
 
+/** Maximum attempts to allocate a unique `legacy-<iso>-<random>` archive dir. */
+const MAX_ARCHIVE_DIR_ATTEMPTS = 16;
+
+/**
+ * Create a brand-new, collision-proof archive directory
+ * `<archiveParent>/legacy-<stamp>-<random>` using non-recursive `mkdir`.
+ *
+ * Retries on `EEXIST` with fresh random bytes so two runs within the same
+ * millisecond never share a directory or overwrite an existing archive or
+ * `receipt.json`.
+ */
+async function createUniqueArchiveDir(
+  archiveParent: string,
+  archiveStamp: string,
+): Promise<string> {
+  await mkdir(archiveParent, { recursive: true });
+  for (let attempt = 0; attempt < MAX_ARCHIVE_DIR_ATTEMPTS; attempt++) {
+    const suffix = randomBytes(4).toString('hex');
+    const candidate = join(archiveParent, `legacy-${archiveStamp}-${suffix}`);
+    try {
+      await mkdir(candidate, { recursive: false });
+      return candidate;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  // @sync-invariant none:local-only local archive directory allocation never writes synced tables
+  throw new Error(
+    `Could not allocate unique legacy archive directory under ${archiveParent} after ${MAX_ARCHIVE_DIR_ATTEMPTS} attempts`,
+  );
+}
+
 /**
  * Ensure the global ~/.cleo/ home directory and its required
  * subdirectories exist. Idempotent.
@@ -215,17 +247,12 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
     await mkdir(join(cleoHome, subdir), { recursive: true });
   }
 
-  // Migrate any legacy `<cleoHome>/config.json` forward before checking or
-  // scaffolding the canonical config file (T15309).
-  ensureGlobalConfigMigrated();
-
-  const globalConfigPath = getGlobalConfigPath();
+  const globalConfigPath = join(cleoHome, 'config.json');
   if (!existsSync(globalConfigPath)) {
     const templatePath = join(getPackageRoot(), 'templates', 'global-config.template.json');
     if (existsSync(templatePath)) {
       const template = readFileSync(templatePath, 'utf-8');
       const resolved = template.replace('{{SCHEMA_VERSION_GLOBAL_CONFIG}}', '1.0.0');
-      await mkdir(dirname(globalConfigPath), { recursive: true });
       // The global config can hold provider keys: owner-only (T14221).
       await writeFile(globalConfigPath, resolved, { mode: GLOBAL_CONFIG_FILE_MODE });
     }
@@ -245,7 +272,17 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
 
   const archivedAt = new Date().toISOString();
   const archiveStamp = archivedAt.replace(/[:.]/g, '-');
-  const primaryArchiveDir = join(cleoHome, LEGACY_ARCHIVE_SUBDIR, `legacy-${archiveStamp}`);
+  const allocatedArchiveDirs = new Map<string, string>();
+  const getOrCreateArchiveDir = async (archiveBaseHome: string): Promise<string> => {
+    const existing = allocatedArchiveDirs.get(archiveBaseHome);
+    if (existing !== undefined) return existing;
+    const created = await createUniqueArchiveDir(
+      join(archiveBaseHome, LEGACY_ARCHIVE_SUBDIR),
+      archiveStamp,
+    );
+    allocatedArchiveDirs.set(archiveBaseHome, created);
+    return created;
+  };
   const receiptsByDir = new Map<string, LegacyArchivedEntry[]>();
 
   for (const homeDir of cleanupPaths) {
@@ -255,10 +292,15 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
       if (!existsSync(stalePath)) continue;
 
       const relDest = isLegacyHome ? join('legacy-home', stale) : stale;
-      let targetArchiveDir = primaryArchiveDir;
-      let destPath = join(targetArchiveDir, relDest);
+      let targetArchiveDir: string;
+      let destPath: string;
       try {
-        await mkdir(dirname(destPath), { recursive: true });
+        targetArchiveDir = await getOrCreateArchiveDir(cleoHome);
+        destPath = join(targetArchiveDir, relDest);
+        const destParent = dirname(destPath);
+        if (destParent !== targetArchiveDir) {
+          await mkdir(destParent, { recursive: true });
+        }
         await rename(stalePath, destPath);
       } catch (err) {
         // Cross-device move (e.g. legacy `~/.cleo` on a different volume):
@@ -266,10 +308,13 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
         // never deletes anything recursively.
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code === 'EXDEV' && isLegacyHome) {
-          targetArchiveDir = join(homeDir, LEGACY_ARCHIVE_SUBDIR, `legacy-${archiveStamp}`);
-          destPath = join(targetArchiveDir, stale);
           try {
-            await mkdir(dirname(destPath), { recursive: true });
+            targetArchiveDir = await getOrCreateArchiveDir(homeDir);
+            destPath = join(targetArchiveDir, stale);
+            const destParent = dirname(destPath);
+            if (destParent !== targetArchiveDir) {
+              await mkdir(destParent, { recursive: true });
+            }
             await rename(stalePath, destPath);
           } catch (fallbackErr) {
             warnScaffoldPartial(
@@ -301,11 +346,10 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
       entries,
     };
     try {
-      await writeFile(
-        join(archiveDir, 'receipt.json'),
-        `${JSON.stringify(receipt, null, 2)}\n`,
-        'utf-8',
-      );
+      await writeFile(join(archiveDir, 'receipt.json'), `${JSON.stringify(receipt, null, 2)}\n`, {
+        encoding: 'utf-8',
+        flag: 'wx',
+      });
     } catch (err) {
       warnScaffoldPartial(
         `Could not write legacy archive receipt in ${archiveDir}: ${err instanceof Error ? err.message : String(err)}`,

@@ -26,7 +26,7 @@
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '../gc/daemon.js';
-import { getGlobalConfigPath } from '../paths.js';
+import { getCleoHome } from '../paths.js';
 import {
   type BootstrapDaemonOptions,
   getSentientDaemonStatus,
@@ -383,7 +383,7 @@ async function _writeSuperviseStudioConfig(value: boolean): Promise<void> {
   const { readFile, writeFile, mkdir } = await import('node:fs/promises');
   const { dirname } = await import('node:path');
 
-  const configPath = getGlobalConfigPath();
+  const configPath = join(getCleoHome(), 'config.json');
   let config: Record<string, unknown> = {};
   try {
     const raw = await readFile(configPath, 'utf-8');

@@ -130,7 +130,6 @@ describe('startFileLogger (T14605)', () => {
     await mkdir(join(cleoDir, 'logs'), { recursive: true });
     // Isolate from the machine's global config and any CLEO_LOG_* override.
     vi.stubEnv('CLEO_HOME', join(tempDir, 'home'));
-    vi.stubEnv('CLEO_CONFIG_HOME', join(tempDir, 'config'));
     vi.stubEnv('CLEO_LOG_LEVEL', undefined);
     vi.stubEnv('CLEO_LOG_FILE', undefined);
   }
@@ -246,7 +245,6 @@ describe('startProjectFileLogger: the CLI startup path (T14605)', () => {
   async function setup(): Promise<string> {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-cli-logger-'));
     vi.stubEnv('CLEO_HOME', join(tempDir, 'home'));
-    vi.stubEnv('CLEO_CONFIG_HOME', join(tempDir, 'config'));
     vi.stubEnv('CLEO_DIR', undefined);
     vi.stubEnv('CLEO_PROJECT_ROOT', undefined);
     vi.stubEnv('CLEO_LOG_LEVEL', undefined);

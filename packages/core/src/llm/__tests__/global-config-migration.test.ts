@@ -311,9 +311,8 @@ describe.skipIf(process.platform === 'win32')('global config file mode (T14221)'
   });
 
   it('a pre-existing 0644 global config becomes 0600 on the next write', async () => {
-    const { configDir } = stageTempHome();
-    mkdirSync(configDir, { recursive: true });
-    const path = configDirGlobalConfigPath();
+    stageTempHome();
+    const path = legacyGlobalConfigPath();
     writeFileSync(path, '{}\n', { mode: 0o644 });
     chmodSync(path, 0o644);
 

@@ -93,8 +93,6 @@ function isolateHomes(): string {
   mkdirSync(home, { recursive: true });
   process.env['XDG_DATA_HOME'] = xdgRoot;
   process.env['XDG_CONFIG_HOME'] = xdgConfig;
-  process.env['CLEO_HOME'] = join(xdgRoot, 'cleo');
-  process.env['CLEO_CONFIG_HOME'] = join(xdgConfig, 'cleo');
   process.env['HOME'] = home;
   process.env['CLEO_PROJECT_ROOT'] = projectRoot;
   return projectRoot;

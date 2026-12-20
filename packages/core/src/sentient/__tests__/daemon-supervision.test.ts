@@ -206,24 +206,23 @@ describe('getSentientDaemonStatus — Studio supervision fields', () => {
 
   it('studioStatus is "disabled" when config.daemon.superviseStudio=false', async () => {
     // Write a global config that disables Studio supervision.
-    // readSuperviseStudioConfig reads the canonical global config (CLEO_CONFIG_HOME/config.json).
+    // CLEO_HOME points to root; readSuperviseStudioConfig reads ${CLEO_HOME}/config.json
+    // (NOT ${CLEO_HOME}/.cleo/config.json — global config lives at CLEO_HOME root).
     const configPath = join(root, 'config.json');
     await writeFile(configPath, JSON.stringify({ daemon: { superviseStudio: false } }), 'utf-8');
 
-    // Override CLEO_HOME and CLEO_CONFIG_HOME to point to our temp root.
+    // Override CLEO_HOME to point to our temp root.
     const origHome = process.env['CLEO_HOME'];
-    const origConfigHome = process.env['CLEO_CONFIG_HOME'];
     process.env['CLEO_HOME'] = root;
-    process.env['CLEO_CONFIG_HOME'] = root;
     try {
       const status = await getSentientDaemonStatus(root);
+      // The config is at root/config.json (CLEO_HOME = root).
+      // readSuperviseStudioConfig reads CLEO_HOME/config.json.
       expect(status.supervisesStudio).toBe(false);
       expect(status.studioStatus).toBe('disabled');
     } finally {
       if (origHome === undefined) delete process.env['CLEO_HOME'];
       else process.env['CLEO_HOME'] = origHome;
-      if (origConfigHome === undefined) delete process.env['CLEO_CONFIG_HOME'];
-      else process.env['CLEO_CONFIG_HOME'] = origConfigHome;
     }
   });
 });

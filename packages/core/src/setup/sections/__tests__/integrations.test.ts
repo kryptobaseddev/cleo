@@ -68,10 +68,10 @@ function makeTempRoot(): { root: string; projectRoot: string } {
   process.env['XDG_DATA_HOME'] = join(root, 'data');
   process.env['XDG_CONFIG_HOME'] = join(root, 'config');
   process.env['CLEO_HOME'] = join(root, 'cleo-home');
-  process.env['CLEO_CONFIG_HOME'] = join(root, 'config', 'cleo');
   process.env['HOME'] = root;
   delete process.env['CLEO_DIR'];
   delete process.env['CLEO_ROOT'];
+  delete process.env['CLEO_CONFIG_HOME'];
 
   _resetCleoPlatformPathsCache();
   _resetCredentialPoolSingletonForTests();
@@ -113,7 +113,7 @@ describe('integrations section — non-interactive', () => {
     expect(result.summary).toContain('conduit.dbPath=/var/cleo/conduit.db');
 
     // Verify global config for SignalDock + Studio.
-    const globalCfgPath = join(root, 'config', 'cleo', 'config.json');
+    const globalCfgPath = join(root, 'cleo-home', 'config.json');
     expect(existsSync(globalCfgPath)).toBe(true);
     const globalCfg = JSON.parse(readFileSync(globalCfgPath, 'utf-8')) as {
       signaldock?: { enabled?: boolean; endpoint?: string };
@@ -159,9 +159,7 @@ describe('integrations section — non-interactive', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('signaldock.enabled=false');
 
-    const globalCfg = JSON.parse(
-      readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8'),
-    ) as {
+    const globalCfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
       signaldock?: { enabled?: boolean };
     };
     expect(globalCfg.signaldock?.enabled).toBe(false);
@@ -197,7 +195,7 @@ describe('integrations section — non-interactive', () => {
 
     expect(result.changed).toBe(false);
     expect(result.summary).toMatch(/SignalDock is retired/);
-    expect(existsSync(join(root, 'config', 'cleo', 'config.json'))).toBe(false);
+    expect(existsSync(join(root, 'cleo-home', 'config.json'))).toBe(false);
   });
 
   it('throws E_SETUP_INVALID_VALUE for a relative conduitPath', async () => {
@@ -254,9 +252,7 @@ describe('integrations section — interactive', () => {
     expect(result.summary).toContain('studio.enabled=true');
     expect(result.summary).toContain('conduit.dbPath=default');
 
-    const globalCfg = JSON.parse(
-      readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8'),
-    ) as {
+    const globalCfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
       signaldock?: { enabled?: boolean; endpoint?: string };
       studio?: { enabled?: boolean };
     };
@@ -281,9 +277,7 @@ describe('integrations section — interactive', () => {
     expect(result.summary).toContain('signaldock.enabled=false');
     expect(result.summary).toContain('studio.enabled=false');
 
-    const globalCfg = JSON.parse(
-      readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8'),
-    ) as {
+    const globalCfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
       signaldock?: { enabled?: boolean };
       studio?: { enabled?: boolean };
     };
@@ -328,9 +322,7 @@ describe('integrations section — interactive', () => {
 
     await runner.runSection('integrations', io, { projectRoot });
 
-    const globalCfg = JSON.parse(
-      readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8'),
-    ) as {
+    const globalCfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
       signaldock?: { endpoint?: string };
     };
     expect(globalCfg.signaldock?.endpoint).toBe('http://localhost:4000');
