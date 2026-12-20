@@ -21,8 +21,10 @@ import { taskUpdate } from '../../tasks/update.js';
 import { computeResumeBoard } from '../resume-board.js';
 import {
   buildIntent,
+  mbxIntentFromSearch,
   noteIntent,
   prBodySummary,
+  readHeadCommits,
   readMbxIntents,
   waitOf,
 } from '../resume-intent.js';
@@ -118,17 +120,87 @@ describe('intent sources (T14997)', () => {
     expect(waitOf('pr', null, AT, PAST)?.due).toBe(true);
   });
 
-  it('stops an injected mailbox reader at the first failure', async () => {
+  it('keeps successful mailbox reads on either side of a failed search', async () => {
+    expect(
+      mbxIntentFromSearch(
+        JSON.stringify([
+          { id: 'm1', from: 'a', subject: 'old', created_at: '2026-12-16T01:00:00Z' },
+          { id: 'm2', from: 'b', subject: 'T1 rebased', created_at: '2026-12-16T02:00:00Z' },
+        ]),
+      ),
+    ).toEqual({ source: 'mbx', at: '2026-12-16T02:00:00.000Z', text: 'b: T1 rebased', ref: 'm2' });
     const calls: string[] = [];
     const read = await readMbxIntents(['T1', 'T2', 'T3'], async (id) => {
       calls.push(id);
       if (id === 'T2') throw new Error('no current identity lease');
       return { source: 'mbx', at: AT, text: id, ref: null };
     });
-    expect(calls).toEqual(['T1', 'T2']);
-    expect([...read.byTask.keys()]).toEqual(['T1']);
+    expect(calls).toEqual(['T1', 'T2', 'T3']);
+    expect([...read.byTask.keys()]).toEqual(['T1', 'T3']);
     expect(read.warning).toBe('mbx threads: not read (no current identity lease)');
   });
+});
+
+it('starts ten searches together and stops waiting for only the stalled one', async () => {
+  vi.useFakeTimers();
+  try {
+    const ids = Array.from({ length: 11 }, (_, i) => `T${i}`);
+    const reader = vi.fn(async (id: string) => {
+      if (id === 'T1') return new Promise<never>(() => {});
+      return { source: 'mbx' as const, at: AT, text: id, ref: null };
+    });
+    const pending = readMbxIntents(ids, reader);
+    expect(reader.mock.calls.flat()).toEqual(ids.slice(0, 10));
+    await vi.advanceTimersByTimeAsync(2000);
+    const result = await pending;
+    expect(result.warning).toContain('deadline exceeded');
+    expect([...result.byTask.keys()]).toEqual(ids.slice(0, 10).filter((id) => id !== 'T1'));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+let root: string;
+
+/** A session row in one harness. */
+function session(id: string, agent: string, provider: string, status: Session['status']): Session {
+  return {
+    id,
+    name: id,
+    status,
+    scope: { type: 'global' },
+    taskWork: { taskId: null, setAt: null },
+    startedAt: AT,
+    agentIdentifier: agent,
+    providerId: provider,
+    notes: [],
+    tasksCompleted: [],
+    tasksCreated: [],
+  } as Session;
+}
+
+beforeEach(async () => {
+  vi.stubEnv('CLEO_ROOT', undefined);
+  vi.stubEnv('CLEO_DIR', undefined);
+  vi.stubEnv('CLEO_SESSION_ID', undefined);
+  vi.stubEnv('CLEO_AGENT_ID', undefined);
+  root = await mkdtemp(join(tmpdir(), 'cleo-t14997-'));
+  await mkdir(join(root, '.cleo', 'backups', 'operational'), { recursive: true });
+  await writeFile(
+    join(root, '.cleo', 'config.json'),
+    JSON.stringify({
+      enforcement: { session: { requiredForMutate: false } },
+      lifecycle: { mode: 'off' },
+      verification: { enabled: false },
+    }),
+  );
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  const { closeAllDatabases } = await import('../../store/sqlite.js');
+  await closeAllDatabases().catch(() => undefined);
+  await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
 describe('project task search on resume (T15267)', () => {
@@ -191,6 +263,48 @@ describe('project task search on resume (T15267)', () => {
     expect(refused.byTask.size).toBe(0);
     expect(refused.warning).toMatch(/lease/);
     expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it('parses legacy text only after an unsupported batch and names the scope limitation', async () => {
+    const run = vi
+      .fn<mbx.MbxRunner>()
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" })
+      .mockResolvedValueOnce(
+        ok(
+          [
+            '01MA8TXKMD2FHB58SV8ABYAGJ3  2026-12-19T04:21Z  peer@host → me@host  [message]  Old',
+            '01MA8TXKMD2FHB58SV8ABYAGJ4  2026-12-20T04:21Z  peer@host on behalf of lead → me@host  [reply, needs reply]  Ready for review',
+          ].join('\n'),
+        ),
+      )
+      .mockResolvedValueOnce(ok('malformed summary'));
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const result = await readMbxIntents(['T123', 'T124'], undefined, root);
+    expect(run.mock.calls.map(([args]) => args)).toEqual([
+      ['search', '--tasks', 'T123,T124', '--project', root, '--json'],
+      ['search', 'T123', '--project', root, '--json'],
+      ['search', 'T124', '--project', root, '--json'],
+    ]);
+    expect([...result.byTask]).toEqual([
+      [
+        'T123',
+        {
+          source: 'mbx',
+          at: '2026-12-20T04:21:00.000Z',
+          text: 'peer@host: Ready for review',
+          ref: message.id,
+        },
+      ],
+    ]);
+    expect(result.warning).toContain('cannot verify project scope');
+    run.mockClear();
+    run
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" })
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 1, stderr: 'no current identity lease' });
+    const revoked = await readMbxIntents(['T123', 'T124'], undefined, root);
+    expect(revoked.byTask.size).toBe(0);
+    expect(revoked.warning).toContain('lease');
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -283,7 +397,6 @@ process.stdout.write(process.env.MBX_TEST_PAGE);
     for (const failure of [
       { missing: true, exitCode: null },
       { missing: false, exitCode: null },
-      { missing: false, exitCode: 2, stderr: "Unknown option '--tasks'" },
     ]) {
       run.mockResolvedValueOnce({ ...ok(''), ...failure });
       const read = await readMbxIntents(['T123'], undefined, root);
@@ -291,49 +404,6 @@ process.stdout.write(process.env.MBX_TEST_PAGE);
       expect(read.warning).toMatch(/mbx threads:.*(unavailable|time|upgrade)/i);
     }
   });
-});
-
-let root: string;
-
-/** A session row in one harness. */
-function session(id: string, agent: string, provider: string, status: Session['status']): Session {
-  return {
-    id,
-    name: id,
-    status,
-    scope: { type: 'global' },
-    taskWork: { taskId: null, setAt: null },
-    startedAt: AT,
-    agentIdentifier: agent,
-    providerId: provider,
-    notes: [],
-    tasksCompleted: [],
-    tasksCreated: [],
-  } as Session;
-}
-
-beforeEach(async () => {
-  vi.stubEnv('CLEO_ROOT', undefined);
-  vi.stubEnv('CLEO_DIR', undefined);
-  vi.stubEnv('CLEO_SESSION_ID', undefined);
-  vi.stubEnv('CLEO_AGENT_ID', undefined);
-  root = await mkdtemp(join(tmpdir(), 'cleo-t14997-'));
-  await mkdir(join(root, '.cleo', 'backups', 'operational'), { recursive: true });
-  await writeFile(
-    join(root, '.cleo', 'config.json'),
-    JSON.stringify({
-      enforcement: { session: { requiredForMutate: false } },
-      lifecycle: { mode: 'off' },
-      verification: { enabled: false },
-    }),
-  );
-});
-
-afterEach(async () => {
-  vi.unstubAllEnvs();
-  const { closeAllDatabases } = await import('../../store/sqlite.js');
-  await closeAllDatabases().catch(() => undefined);
-  await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
 describe('a fresh session resumes an in-flight PR train with no handoff (T14997)', () => {
@@ -527,4 +597,195 @@ describe('a fresh session resumes an in-flight PR train with no handoff (T14997)
     expect(cleared?.waitingOn ?? null).toBeNull();
     expect(cleared?.waitingFor ?? null).toBeNull();
   });
+
+  it('batches known branch SHAs into one git show call and falls back when head is missing', async () => {
+    const bounded = await import('../../git/bounded-git.js');
+    const sha1 = 'a'.repeat(40);
+    const sha2 = 'b'.repeat(40);
+    const calls: string[][] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args) => {
+      calls.push([...args]);
+      if (args[0] === 'show') {
+        return {
+          code: 0,
+          stdout: [
+            `${sha1}\x1faaaaaaa\x1f2026-12-16T10:00:00Z\x1ffix(T1): batched one`,
+            `${sha2}\x1fbbbbbbb\x1f2026-12-16T11:00:00Z\x1ffix(T2): batched two`,
+          ].join('\n'),
+          stderr: '',
+          timedOut: false,
+          overflowed: false,
+          spawnError: null,
+        };
+      }
+      return {
+        code: 0,
+        stdout: 'ccccccc\x1f2026-12-16T12:00:00Z\x1ffix(T3): fallback',
+        stderr: '',
+        timedOut: false,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+    const { commits, unavailable } = await readHeadCommits(root, [
+      { id: 'T1', branch: { branch: 'task/T1', head: sha1, worktreePath: join(root, 'w1') } },
+      { id: 'T2', branch: { branch: 'task/T2', head: sha2, worktreePath: join(root, 'w2') } },
+      { id: 'T3', branch: { branch: 'task/T3', head: null, worktreePath: join(root, 'w3') } },
+    ]);
+    expect(unavailable).toBe(false);
+    expect(calls.filter((c) => c[0] === 'show')).toHaveLength(1);
+    expect(calls.filter((c) => c[0] === 'log')).toHaveLength(1);
+    expect(commits.get('T1')?.subject).toBe('fix(T1): batched one');
+    expect(commits.get('T2')?.subject).toBe('fix(T2): batched two');
+    expect(commits.get('T3')?.subject).toBe('fix(T3): fallback');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'caches only static --tasks absence per binary while still rechecking leases live',
+    async () => {
+      const paths = await import('@cleocode/paths');
+      const platform = paths.getCleoPlatformPaths();
+      vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+      const logFile = join(root, 'mbx-calls.log');
+      const bin = join(root, 'agentmbx-legacy');
+      await writeFile(
+        bin,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv.includes('--tasks')) {
+  process.stderr.write("agentmbx: Unknown option '--tasks'\\n");
+  process.exit(2);
+}
+process.stderr.write('agentmbx: no current identity lease belongs to this caller.\\n');
+process.exit(1);
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+
+      const first = await readMbxIntents(['T100'], undefined, root);
+      expect(first.warning).toMatch(/lease/);
+      const second = await readMbxIntents(['T100'], undefined, root);
+      expect(second.warning).toMatch(/lease/);
+      const logged = (await readFile(logFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((r) => JSON.parse(r) as string[]);
+      // First call probes --tasks then live legacy search; second skips --tasks but still checks lease live.
+      expect(logged).toEqual([
+        ['search', '--tasks', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+      ]);
+
+      // Upgrading the binary invalidates the static capability cache immediately.
+      const capture = JSON.stringify({
+        schema: 'mbx.task-search/v1',
+        results: [{ task: 'T100', message: null }],
+      });
+      await writeFile(
+        bin,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(${JSON.stringify(capture)});
+`,
+        { mode: 0o700 },
+      );
+      const upgraded = await readMbxIntents(['T100'], undefined, root);
+      expect(upgraded.warning).toBeNull();
+      const afterUpgrade = (await readFile(logFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((r) => JSON.parse(r) as string[]);
+      expect(afterUpgrade.at(-1)).toEqual([
+        'search',
+        '--tasks',
+        'T100',
+        '--project',
+        root,
+        '--json',
+      ]);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'hashes the resolveAgentMbxBin launcher so upgrading ~/.local/share/agentmbx/bin/agentmbx invalidates the cache',
+    async () => {
+      const paths = await import('@cleocode/paths');
+      const platform = paths.getCleoPlatformPaths();
+      vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+
+      const fakeHome = join(root, 'home');
+      const launcherDir = join(fakeHome, '.local', 'share', 'agentmbx', 'bin');
+      const pathDir = join(root, 'path-bin');
+      await mkdir(launcherDir, { recursive: true });
+      await mkdir(pathDir, { recursive: true });
+
+      const launcher = join(launcherDir, 'agentmbx');
+      const decoy = join(pathDir, 'agentmbx');
+      const logFile = join(root, 'launcher-calls.log');
+
+      // Decoy on PATH stays untouched across the upgrade to prove identity hashes the real launcher.
+      await writeFile(decoy, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+      await writeFile(
+        launcher,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv.includes('--tasks')) {
+  process.stderr.write("agentmbx: Unknown option '--tasks'\\n");
+  process.exit(2);
+}
+process.stderr.write('agentmbx: no current identity lease belongs to this caller.\\n');
+process.exit(1);
+`,
+        { mode: 0o700 },
+      );
+
+      vi.stubEnv('HOME', fakeHome);
+      vi.stubEnv('CLEO_AGENTMBX_BIN', '');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+      vi.stubEnv('PATH', `${pathDir}:${process.env['PATH'] ?? ''}`);
+
+      expect((await readMbxIntents(['T100'], undefined, root)).warning).toMatch(/lease/);
+      expect((await readMbxIntents(['T100'], undefined, root)).warning).toMatch(/lease/);
+      expect(
+        (await readFile(logFile, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((r) => JSON.parse(r) as string[]),
+      ).toEqual([
+        ['search', '--tasks', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+      ]);
+
+      // Upgrade ONLY the ~/.local/share/agentmbx/bin/agentmbx launcher (decoy on PATH unchanged).
+      const capture = JSON.stringify({
+        schema: 'mbx.task-search/v1',
+        results: [{ task: 'T100', message: null }],
+      });
+      await writeFile(
+        launcher,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(${JSON.stringify(capture)});
+`,
+        { mode: 0o700 },
+      );
+      const upgraded = await readMbxIntents(['T100'], undefined, root);
+      expect(upgraded.warning).toBeNull();
+      expect(
+        (await readFile(logFile, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((r) => JSON.parse(r) as string[])
+          .at(-1),
+      ).toEqual(['search', '--tasks', 'T100', '--project', root, '--json']);
+    },
+  );
 });
