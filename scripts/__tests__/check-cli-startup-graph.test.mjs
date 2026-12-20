@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPrecondition,
+  cleanupSandbox,
   FORBIDDEN_STATIC_EXTERNALS,
   judgeProbe,
   PROBES,
@@ -76,6 +77,41 @@ describe('walkStaticGraph', () => {
     expect(graph.externals.filter((spec) => FORBIDDEN_STATIC_EXTERNALS.includes(spec))).toEqual([
       '@cleocode/core',
     ]);
+  });
+});
+
+describe('cleanupSandbox', () => {
+  it('removes the sandbox recursively with retries', () => {
+    const removals = [];
+    const warnings = [];
+    cleanupSandbox(
+      '/tmp/startup-graph-probe',
+      (path, options) => removals.push({ path, options }),
+      (message) => warnings.push(message),
+    );
+    expect(removals).toEqual([
+      {
+        path: '/tmp/startup-graph-probe',
+        options: { recursive: true, force: true, maxRetries: 5, retryDelay: 100 },
+      },
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns without failing when cleanup still races a late writer', () => {
+    const warnings = [];
+    expect(() =>
+      cleanupSandbox(
+        '/tmp/startup-graph-probe',
+        () => {
+          throw new Error('ENOTEMPTY: directory not empty');
+        },
+        (message) => warnings.push(message),
+      ),
+    ).not.toThrow();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(warnings[0]).toContain('ENOTEMPTY');
   });
 });
 

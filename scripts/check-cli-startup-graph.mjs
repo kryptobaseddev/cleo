@@ -1114,6 +1114,24 @@ export function buildPrecondition(build, requireBuild) {
   };
 }
 
+/**
+ * Remove a probe sandbox after its synchronous child processes have exited.
+ * Retries cover descendants that are still exiting; a remaining cleanup error
+ * is a warning so it cannot hide the probe and graph verdicts.
+ *
+ * @param {string} sandbox - Sandbox directory to remove.
+ * @param {typeof rmSync} [remove] - Removal implementation (injectable for tests).
+ * @param {(message: string) => void} [warn] - Warning writer (injectable for tests).
+ * @returns {void}
+ */
+export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
+  try {
+    remove(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    warn(`check-cli-startup-graph: WARNING: could not remove sandbox ${sandbox}: ${String(error)}`);
+  }
+}
+
 function main() {
   const json = process.argv.includes('--json');
   const ci = process.env.CI;
@@ -1202,7 +1220,7 @@ function main() {
       }
     }
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    cleanupSandbox(sandbox);
   }
 
   const summary = {
