@@ -61,15 +61,8 @@ export function compareScenarios(baseline, candidate) {
     }
   }
   const workload = (report) => {
-    const {
-      runs,
-      payloadBytes,
-      backlog,
-      history,
-      concurrency,
-      warmupRuns,
-      durability,
-    } = report.configuration ?? {};
+    const { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
+      report.configuration ?? {};
     return { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability };
   };
   const hardware = (report) => {
@@ -113,7 +106,9 @@ export function auditReplay(messages, expectedBodies) {
   const seen = new Set();
   for (const message of messages) {
     if (typeof message.id !== 'string' || !expectedBodies.has(message.id)) {
-      throw new Error(`replay returned unknown or omitted message ${message.id ?? 'without an id'}`);
+      throw new Error(
+        `replay returned unknown or omitted message ${message.id ?? 'without an id'}`,
+      );
     }
     if (seen.has(message.id)) throw new Error(`replay duplicated ${message.id}`);
     if (message.body !== expectedBodies.get(message.id)) {
@@ -122,7 +117,8 @@ export function auditReplay(messages, expectedBodies) {
     seen.add(message.id);
   }
   const missing = [...expectedBodies.keys()].filter((id) => !seen.has(id));
-  if (missing.length) throw new Error(`replay dropped ${missing.length} message(s), starting with ${missing[0]}`);
+  if (missing.length)
+    throw new Error(`replay dropped ${missing.length} message(s), starting with ${missing[0]}`);
   return { stableIdsVerified: seen.size, exactBodiesVerified: seen.size };
 }
 
@@ -395,7 +391,18 @@ async function runBaseline(options) {
   };
   const deliveryRows = async (id, recipient) => {
     const result = await cli([
-      'inbox', '--as', recipient, '--all', '--newest', '--limit', '50', '--cli', 'claude', '--session', `${recipient}-session`, '--json',
+      'inbox',
+      '--as',
+      recipient,
+      '--all',
+      '--newest',
+      '--limit',
+      '50',
+      '--cli',
+      'claude',
+      '--session',
+      `${recipient}-session`,
+      '--json',
     ]);
     const parsed = JSON.parse(result.stdout);
     const rows = Array.isArray(parsed) ? parsed : parsed.messages;
@@ -437,12 +444,21 @@ async function runBaseline(options) {
     const directStatus = JSON.parse(
       (
         await cli([
-          'status', '--cli', 'claude', '--session', 'direct-session', '--json', '--schema', 'mbx.status/v1',
+          'status',
+          '--cli',
+          'claude',
+          '--session',
+          'direct-session',
+          '--json',
+          '--schema',
+          'mbx.status/v1',
         ])
       ).stdout,
     );
     if (directStatus.agent !== 'direct') {
-      throw new Error(`notification session resolves to ${directStatus.agent ?? 'nobody'}, not direct`);
+      throw new Error(
+        `notification session resolves to ${directStatus.agent ?? 'nobody'}, not direct`,
+      );
     }
     for (const [name, to, recipients] of [
       ['local-direct-cli', 'direct', ['direct']],
