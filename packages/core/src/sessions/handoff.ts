@@ -29,7 +29,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
-import { getTaskAccessor } from '../store/data-accessor.js';
+import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
 import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
@@ -340,7 +340,11 @@ function readSessionHandoff(session: Session): HandoffData | null {
       // Skip invalid handoff data
     }
   }
-  // T4959: debriefJson is a superset containing handoff as a nested field
+  return readDebriefHandoff(session);
+}
+
+/** The nested handoff in a legacy debrief (T4959), if readable. @internal */
+export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
     try {
       const debrief = JSON.parse(session.debriefJson);
@@ -476,23 +480,46 @@ export function selectHandoffWorkstreams(
  */
 export async function getProjectHandoff(projectRoot: string): Promise<ProjectHandoff> {
   const accessor = await getTaskAccessor(projectRoot);
+  return aggregateProjectHandoff(accessor, await readHandoffWindow(accessor));
+}
+
+/**
+ * Read the recent handoffs once for the project map and the resume note preview.
+ * @internal
+ */
+export async function readHandoffWindow(accessor: DataAccessor) {
   const page = await accessor.loadSessions({
     status: 'ended',
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
-  const window = page
+  const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
       (a, b) =>
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
+  return {
+    full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
+    rows: sessions.map((session) => ({ session, handoff: readSessionHandoff(session) })),
+  };
+}
+
+/**
+ * Group the shared window by workstream. A failed overflow probe must not
+ * discard the note preview, which only needs the first page.
+ * @internal
+ */
+export async function aggregateProjectHandoff(
+  accessor: DataAccessor,
+  { full, rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+): Promise<ProjectHandoff> {
   // A full window probes one row past it (keyset), so no read exceeds the
   // window (T14453 bounded slices) and truncation is still exact.
-  const oldest = window.at(-1);
+  const oldest = rows.at(-1)?.session;
   const truncated =
-    page.length >= PROJECT_HANDOFF_SESSION_WINDOW && oldest?.endedAt
+    full && oldest?.endedAt
       ? (
           await accessor.loadSessions({
             status: 'ended',
@@ -503,8 +530,7 @@ export async function getProjectHandoff(projectRoot: string): Promise<ProjectHan
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   let sessionsRead = 0;
-  for (const session of window) {
-    const handoff = readSessionHandoff(session);
+  for (const { session, handoff } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     const key = workstreamKey(session, handoff);
