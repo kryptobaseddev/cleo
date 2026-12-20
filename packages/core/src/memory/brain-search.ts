@@ -496,7 +496,7 @@ function searchWithFts5(
   // T12073: conjunctive-first. `fts5Queries.and` requires every term (high
   // precision); the OR form is used only when AND matches nothing, preserving
   // the recall the disjunctive builder was introduced for (T553).
-  const fts5Queries = buildFts5Queries(query);
+  const fts5Queries = buildFts5Queries(query, { regularPlurals: true });
   const partialTypes: NonNullable<BrainMemorySearchResult['partialTypes']> = [];
 
   if (tables.includes('decisions')) {
@@ -852,6 +852,8 @@ export function escapeFts5Query(query: string): string {
 export interface Fts5QueryPair {
   /** All terms required — high precision, may return nothing. */
   readonly and: string;
+  /** Optional project retry. Every term still has to match the same row. */
+  readonly allForms?: string;
   /** Any term matches — high recall, used only as a fallback. */
   readonly or: string;
   /** Number of usable terms extracted from the query. */
@@ -889,6 +891,7 @@ export interface Fts5QueryPair {
  * without letting it dominate the common case.
  *
  * @param query - the raw user query.
+ * @param options - Allow regular English plurals to match a complete singular token in multiword project queries.
  * @returns AND/OR MATCH expressions and the usable term count.
  *
  * @example
@@ -901,10 +904,14 @@ export interface Fts5QueryPair {
  * @task T553
  * @task T12073
  */
-export function buildFts5Queries(query: string): Fts5QueryPair {
+export function buildFts5Queries(
+  query: string,
+  options?: { regularPlurals?: boolean },
+): Fts5QueryPair {
   const rawTokens = query.trim().split(/\s+/).filter(Boolean);
   const seen = new Set<string>();
   const terms: string[] = [];
+  const forms: string[] = [];
 
   for (const t of rawTokens) {
     // Strip leading/trailing non-word characters (e.g. "EPIC:" → "EPIC", "—" → "")
@@ -918,11 +925,26 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
     // Quote to neutralise FTS5 syntax characters, then append the prefix
     // operator OUTSIDE the quotes — `"foo"*` is the documented way to combine
     // a quoted string with a prefix match.
-    terms.push(`"${stripped.replace(/"/g, '""')}"*`);
+    const term = `"${stripped.replace(/"/g, '""')}"*`;
+    terms.push(term);
+    // Prefixes find "counts" from "count" but not the reverse. Only retry
+    // simple words, never shorten IDs, and never turn "counts" into "counter".
+    const plural =
+      options?.regularPlurals &&
+      /^[A-Za-z][a-z]{3,}s$/.test(stripped) &&
+      !/(ss|us|is|ies)$/.test(lower);
+    forms.push(plural ? `(${term} OR "${lower.slice(0, -1)}")` : term);
   }
 
   if (terms.length === 0) return { and: '""', or: '""', termCount: 0 };
-  return { and: terms.join(' AND '), or: terms.join(' OR '), termCount: terms.length };
+  const and = terms.join(' AND ');
+  const allForms = forms.join(' AND ');
+  return {
+    and,
+    or: terms.join(' OR '),
+    termCount: terms.length,
+    ...(terms.length > 1 && allForms !== and ? { allForms } : {}),
+  };
 }
 
 /**
@@ -944,6 +966,10 @@ export function matchConjunctiveFirst<T>(
 ): T[] {
   const conjunctive = run(queries.and);
   if (conjunctive.length > 0 || queries.termCount < 2) return conjunctive;
+  if (queries.allForms) {
+    const matches = run(queries.allForms);
+    if (matches.length) return matches;
+  }
   const partial = run(queries.or);
   if (partial.length) onPartial?.();
   return partial;

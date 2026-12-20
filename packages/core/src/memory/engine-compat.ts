@@ -863,6 +863,16 @@ export async function memoryFind(
           },
           'defer',
         );
+    if (withDocs) {
+      // T14197: docs are best-effort on a read; a docs store that cannot be
+      // read or indexed leaves the BRAIN hits standing alone.
+      const docs = await import('../docs/lineage.js')
+        .then(({ findCurrentDocs }) => findCurrentDocs(root, params.query, pool))
+        .catch(() => []);
+      result.results = rankDocHitsWithBrain(result.results, docs);
+      result.total += docs.length;
+      result.tokensEstimated += docs.length * 50;
+    }
     // A table can fall back to OR even when a different store has a full hit.
     // Count only eligible candidates after provenance and date filtering.
     const partialCount = result.results.filter((hit) => hit.partial).length;
@@ -877,16 +887,6 @@ export async function memoryFind(
         result.results = result.results.filter((hit) => !hit.partial);
         result.total = result.results.length;
       }
-    }
-    if (withDocs) {
-      // T14197: docs are best-effort on a read; a docs store that cannot be
-      // read or indexed leaves the BRAIN hits standing alone.
-      const docs = await import('../docs/lineage.js')
-        .then(({ findCurrentDocs }) => findCurrentDocs(root, params.query, pool))
-        .catch(() => []);
-      result.results = rankDocHitsWithBrain(result.results, docs);
-      result.total += docs.length;
-      result.tokensEstimated += docs.length * 50;
     }
     // T13720: main-brain hits follow the project's, under their own limit, so a
     // busy project never hides them. Agent provenance and date windows are

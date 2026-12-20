@@ -298,6 +298,7 @@ export function docsFtsMatch(query: string): string | null {
  * @param projectRoot - Project root.
  * @param query - The search text.
  * @param limit - Maximum slugs.
+ * @param onPartial - For memory recall, prefer all terms and report an OR-only retry.
  * @returns The slugs, or null when there is no usable index (no FTS5, not
  *   yet built and not buildable now, or unreadable).
  * @example
@@ -309,6 +310,7 @@ export async function searchDocsFts(
   projectRoot: string,
   query: string,
   limit: number,
+  onPartial?: () => void,
 ): Promise<string[] | null> {
   try {
     const sync = await syncDocsFts(projectRoot, {
@@ -320,14 +322,21 @@ export async function searchDocsFts(
     if (!indexExists(native)) return null;
     const match = docsFtsMatch(query);
     if (match === null || limit <= 0) return [];
-    const rows = native
-      .prepare(
-        `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
-          `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
-          `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
-      )
-      .all(match, limit) as Array<{ slug: string }>;
-    return rows.map((row) => row.slug);
+    const stmt = native.prepare(
+      `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+        `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+        `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
+    );
+    const search = (expression: string) =>
+      (stmt.all(expression, limit) as Array<{ slug: string }>).map((row) => row.slug);
+    // Only the generated separators are unquoted. User terms are single
+    // alphanumeric words, so they cannot supply an operator here.
+    if (!onPartial || !match.includes(' OR ')) return search(match);
+    const all = search(match.replaceAll(' OR ', ' AND '));
+    if (all.length) return all;
+    const some = search(match);
+    if (some.length) onPartial();
+    return some;
   } catch {
     return null;
   }

@@ -191,6 +191,66 @@ describe('partial project matches (T15269)', () => {
     }
   });
 
+  it('recovers regular plural queries only with all terms and a complete singular token', async () => {
+    const find = async (query: string) => {
+      const r = await memoryFind({ query, tables: ['observations'] }, env.tempDir);
+      expect(r.success).toBe(true);
+      return (r.data as SearchBrainCompactResult).results;
+    };
+    const hits = await find('satellites docking');
+    expect(hits).toHaveLength(3);
+    expect(hits.every((r) => !r.partial)).toBe(true);
+    expect(await find('satellites missingword')).toHaveLength(0);
+    expect(await find('satellites')).toHaveLength(0);
+    expect(await find('satellite docks')).toHaveLength(0);
+    expect(await find('satellite1s docking')).toHaveLength(0);
+  });
+
+  it('discloses OR-only document matches alongside project fallback without burying a lesson', async () => {
+    const { createAttachmentStore } = await import('../../store/attachment-store.js');
+    const store = createAttachmentStore();
+    for (const slug of ['one', 'two', 'three']) {
+      const bytes = Buffer.from('Satellite procedures and status ' + slug);
+      await store.put(
+        bytes,
+        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+        'task',
+        'T101',
+        'test',
+        env.tempDir,
+        { slug, type: 'plan' },
+      );
+    }
+    const find = async (query: string, includePartial = false, limit = 2) => {
+      const r = await memoryFind(
+        { query, includePartial, limit, tables: ['observations', 'docs'] },
+        env.tempDir,
+      );
+      expect(r.success).toBe(true);
+      return r.data as SearchBrainCompactResult;
+    };
+    const miss = 'satellite vestibule';
+    expect(await find(miss)).toMatchObject({
+      results: [],
+      total: 0,
+      tokensEstimated: 0,
+      partialMatches: { atLeast: 6, included: false },
+    });
+    const all = await find(miss, true, 0);
+    expect(all.results).toHaveLength(6);
+    expect(all.results.every((r) => r.partial)).toBe(true);
+    expect((await find(miss, true, 1)).results[0]).toMatchObject({
+      type: 'observation',
+      partial: true,
+    });
+    // Body matches and single words still work with the same docs index.
+    for (const query of ['satellite status', 'status']) {
+      const hits = await find(query);
+      expect(hits.results).toHaveLength(2);
+      expect(hits.results.every((r) => r.type === 'doc' && !r.partial)).toBe(true);
+    }
+  });
+
   it('records only emitted project ids after the final cap', async () => {
     const { settleBackgroundOps } = await import('../../store/background-ops.js');
     const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
