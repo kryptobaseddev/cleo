@@ -23,21 +23,22 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
   existsSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, join } from 'node:path';
 import type {
   EngineResult,
@@ -66,6 +67,8 @@ import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
+import { withLockSync } from '../store/lock.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
@@ -116,8 +119,8 @@ export const MERGE_SWEEP_OVERLAP_MS = 15 * 60_000;
 export const MERGE_SWEEP_MAX_RUN_MS = 90_000;
 
 /**
- * A sweep lock whose heartbeat is older than this is stale and may be taken:
- * several times the longest a sweep runs ({@link MERGE_SWEEP_CHILD_TIMEOUT_MS}).
+ * Grace period for old or incomplete sweep tokens without a usable PID.
+ * A known live sweep retains its lock even when its heartbeat is late.
  */
 export const MERGE_SWEEP_LOCK_STALE_MS = 5 * MERGE_SWEEP_CHILD_TIMEOUT_MS;
 
@@ -818,10 +821,9 @@ function writeSweepState(storeRoot: string, state: SweepState): void {
 
 /**
  * Take the sweep lock for a store (T14101): an `O_EXCL` lock file held for
- * the whole sweep, its mtime refreshed while the sweep runs. A lock whose
- * heartbeat is older than {@link MERGE_SWEEP_LOCK_STALE_MS} is moved aside by
- * `rename` (only one caller's rename succeeds) and taken. Null when another
- * sweep holds it.
+ * the whole sweep. Reclaim an exited local holder immediately. A late
+ * heartbeat alone cannot displace a live sweep. Unrecognized tokens retain
+ * the existing heartbeat grace period.
  *
  * @param storeRoot - CLEO store root.
  * @returns The release function, or null.
@@ -834,39 +836,101 @@ export function acquireMergeSweepLock(
     join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
     MERGE_SWEEP_LOCK_STALE_MS,
     now,
+    probePidLiveness,
   );
+}
+
+// A boot UUID cannot change within this process. Avoid a sysctl on every
+// retry while a verdict waits for a sweep.
+let cachedSweepPidScope: string | undefined;
+
+/**
+ * A hostname alone does not identify a machine. Require the kernel's boot
+ * UUID and, on Linux, its PID namespace before probing a shared store's PID.
+ * Unavailable or unrecognized identities retain the usual heartbeat grace.
+ */
+function sweepPidScope(): string | null {
+  if (cachedSweepPidScope) return cachedSweepPidScope;
+  try {
+    const host = hostname();
+    if (!host) return null;
+    let boot: string;
+    const scope = [process.platform, host];
+    if (process.platform === 'linux') {
+      boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      const namespace = readlinkSync('/proc/self/ns/pid');
+      if (!/^pid:\[\d+\]$/.test(namespace)) return null;
+      scope.push(boot, namespace);
+    } else if (process.platform === 'darwin') {
+      boot = execFileSync(
+        '/usr/sbin/sysctl',
+        ['-n', 'kern.bootsessionuuid'],
+        boundedExecOptions({
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+          maxBuffer: 1024,
+        }),
+      ).trim();
+      scope.push(boot);
+    } else {
+      return null;
+    }
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(boot)) return null;
+    cachedSweepPidScope = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+    return cachedSweepPidScope;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Take an `O_EXCL` lock file held for a whole run, its mtime refreshed every
- * 30 s while the run lasts (the lock behind {@link acquireMergeSweepLock};
- * the worktree census uses it too, T14275). A lock whose heartbeat is older
- * than `staleMs` is moved aside by `rename` (only one caller's rename
- * succeeds) and taken. Null when another run holds it.
+ * 30 s while the run lasts. Sweep locks can also prove an exited local
+ * holder. Unscoped locks (including the worktree census) use heartbeat age.
  *
  * @param lock - The lock file path.
  * @param staleMs - Heartbeat age after which the lock is stale.
  * @param now - Clock (ms).
+ * @param probe - For local sweep locks, use holder liveness for complete tokens.
  * @returns The release function, or null.
  */
 export function acquireHeartbeatLock(
   lock: string,
   staleMs: number,
   now: () => number = Date.now,
+  probe?: typeof probePidLiveness,
 ): (() => void) | null {
+  const scope = probe ? sweepPidScope() : null;
   let judged: string | null = null;
   try {
-    if (now() - statSync(lock).mtimeMs < staleMs) return null;
     judged = readFileSync(lock, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
-  if (judged !== null && !stealStaleLock(lock, judged)) return null;
-  const token = `${process.pid}:${Date.now()}:${Math.random()}`;
+  if (judged !== null) {
+    try {
+      // A partial write, a legacy token or a different PID namespace cannot
+      // establish a local exit. Keep the original heartbeat grace for them.
+      const holder = /^([1-9]\d*):\d+:\d+(?:\.\d+)?(?:e-\d+)?:v1:([a-f0-9]{64})$/.exec(judged);
+      const pid = Number(holder?.[1]);
+      const stale =
+        probe && holder && holder[2] === scope
+          ? () => pid > 1 && pid <= 0x7fffffff && probe(pid) === 'gone'
+          : () => now() - statSync(lock).mtimeMs >= staleMs;
+      if (!stale() || !stealStaleLock(lock, judged, stale)) return null;
+    } catch {
+      return null;
+    }
+  }
+  const token = `${process.pid}:${Date.now()}:${Math.random()}` + (scope ? ':v1:' + scope : '');
   try {
     const fd = openSync(lock, 'wx');
-    writeFileSync(fd, token);
-    closeSync(fd);
+    try {
+      writeFileSync(fd, token);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -909,49 +973,35 @@ export function lockHolds(lock: string, token: string): boolean {
 }
 
 /**
- * Move aside the stale lock whose token was `judged`, and only that one: rename
- * it to a unique name and read the token there. Another stealer may have
- * replaced the stale lock with a fresh one between the read and the rename; if
- * the renamed file is not the judged one, put it back (`link` refuses to
- * clobber a lock created meanwhile) and give up.
+ * Serialize stale takeovers and recheck the judged token before removing
+ * anything. Renaming first can temporarily expose an empty path after a
+ * different contender has already replaced the stale holder.
  *
  * @param lock - The lock path.
  * @param judged - The token read from the lock judged stale.
+ * @param stillStale - Recheck the heartbeat or PID while holding the takeover guard.
  * @returns True when the judged lock was removed.
  * @internal Exported for tests.
  */
-export function stealStaleLock(lock: string, judged: string): boolean {
-  const aside = `${lock}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+export function stealStaleLock(
+  lock: string,
+  judged: string,
+  stillStale: () => boolean = () => true,
+): boolean {
   try {
-    renameSync(lock, aside);
+    return withLockSync(
+      lock + '.takeover',
+      () => {
+        if (!lockHolds(lock, judged) || !stillStale()) return false;
+        unlinkSync(lock);
+        return true;
+      },
+      { waitMs: 0 },
+    );
   } catch {
+    // A competing takeover, a lost lock or a filesystem error is not a win.
     return false;
   }
-  let got: string | null = null;
-  try {
-    got = readFileSync(aside, 'utf-8');
-  } catch {
-    // Unreadable: treat as not the judged lock.
-  }
-  if (got !== judged) {
-    try {
-      linkSync(aside, lock);
-    } catch {
-      // A newer lock already stands; it is the live one.
-    }
-    try {
-      unlinkSync(aside);
-    } catch {
-      // Nothing left to clean.
-    }
-    return false;
-  }
-  try {
-    unlinkSync(aside);
-  } catch {
-    // Already gone.
-  }
-  return true;
 }
 
 /**

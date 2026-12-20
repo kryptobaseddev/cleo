@@ -9,7 +9,8 @@
  * @task T14101
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -20,7 +21,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -40,6 +41,7 @@ import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
+import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
 import { createTaskCommandContext } from '../command-context.js';
@@ -54,6 +56,7 @@ import {
   runTaskGates,
 } from '../gate-runner.js';
 import {
+  acquireHeartbeatLock,
   acquireMergeSweepLock,
   claimMergeSweep,
   defaultMergeCloseDeps,
@@ -2838,6 +2841,170 @@ describe('review fixes (#2555 review at a36298391)', () => {
 
 describe('re-review fixes (#2555 at d95a2597c)', () => {
   const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
+
+  const scopedIt = it.runIf(process.platform === 'linux' || process.platform === 'darwin');
+
+  function sweepToken(pid: number): string {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      return readFileSync(lockPath(), 'utf8').replace(/^\d+:/, pid + ':');
+    } finally {
+      release?.();
+    }
+  }
+
+  it('T15300: legacy tokens have no host or PID namespace and retain heartbeat grace', () => {
+    const legacy = '912348:1234:0.123';
+    writeFileSync(lockPath(), legacy);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(legacy);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'T15300: Macs with the same hostname but different boots cannot reclaim each other’s lock',
+    () => {
+      const token = sweepToken(912348);
+      const boot = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 1024,
+      }).trim();
+      const scope = (uuid: string) =>
+        createHash('sha256')
+          .update(JSON.stringify(['darwin', hostname(), uuid]))
+          .digest('hex');
+      expect(token.endsWith(':v1:' + scope(boot))).toBe(true);
+      const otherBoot = '00000000-0000-4000-8000-000000000000';
+      const foreign = token.replace(scope(boot), scope(otherBoot));
+      writeFileSync(lockPath(), foreign);
+      const probe = vi.fn(() => 'gone' as const);
+      expect(
+        acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe),
+      ).toBeNull();
+      expect(probe).not.toHaveBeenCalled();
+      expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+    },
+  );
+
+  scopedIt('T15300: a different host or PID namespace cannot be probed locally', () => {
+    const local = sweepToken(912348);
+    expect(local).toMatch(/:v1:[a-f0-9]{64}$/);
+    const foreign = local.slice(0, -1) + (local.endsWith('a') ? 'b' : 'a');
+    writeFileSync(lockPath(), foreign);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+  });
+
+  it('T15300: a second stealer cannot move the lock during another takeover', () => {
+    const held = sweepToken(912348);
+    writeFileSync(lockPath(), held);
+    withLockSync(lockPath() + '.takeover', () => {
+      expect(stealStaleLock(lockPath(), held)).toBe(false);
+      expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+    });
+    expect(stealStaleLock(lockPath(), held)).toBe(true);
+  });
+
+  scopedIt(
+    'T15300: recovers a fresh lock held by an exited process before the next refresh',
+    () => {
+      const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(child.status).toBe(0);
+      writeFileSync(lockPath(), sweepToken(child.pid));
+      const release = acquireMergeSweepLock(root);
+      try {
+        expect(release).not.toBeNull();
+        expect(acquireMergeSweepLock(root)).toBeNull();
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  scopedIt('T15300: protects a live sweep even when its heartbeat is late', () => {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      const held = readFileSync(lockPath(), 'utf8');
+      const contender = acquireMergeSweepLock(
+        root,
+        () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS,
+      );
+      try {
+        expect(contender).toBeNull();
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        contender?.();
+      }
+    } finally {
+      release?.();
+    }
+  });
+
+  it('T15300: a partially written fresh token cannot establish an exited holder', () => {
+    writeFileSync(lockPath(), '1234567:');
+    expect(acquireMergeSweepLock(root)).toBeNull();
+  });
+
+  scopedIt('T15300: an out-of-range PID cannot be treated as an exited process', () => {
+    const held = sweepToken(0x80000000);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  it('T15300: a heartbeat renewed before takeover preserves the lock', () => {
+    const held = 'legacy';
+    writeFileSync(lockPath(), held);
+    const old = (Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 60_000) / 1000;
+    utimesSync(lockPath(), old, old);
+    const now = vi
+      .fn(() => {
+        const renewed = new Date();
+        utimesSync(lockPath(), renewed, renewed);
+        return renewed.getTime();
+      })
+      .mockImplementationOnce(Date.now);
+    expect(acquireMergeSweepLock(root, now)).toBeNull();
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  scopedIt.each(['EPERM', 'EIO'])(
+    'T15300: a system probe reporting %s does not release a sweep',
+    (code) => {
+      const held = sweepToken(912348);
+      writeFileSync(lockPath(), held);
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error(code), { code });
+      });
+      try {
+        expect(
+          acquireMergeSweepLock(root, () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS),
+        ).toBeNull();
+        expect(kill).toHaveBeenCalledWith(912348, 0);
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        kill.mockRestore();
+      }
+    },
+  );
+
+  scopedIt('T15300: an inconclusive liveness check cannot displace the current sweep', () => {
+    const held = sweepToken(process.pid);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'unknown' as const);
+    expect(acquireHeartbeatLock(lockPath(), 0, Date.now, probe)).toBeNull();
+    expect(probe).toHaveBeenCalledWith(process.pid);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
 
   it('a stale lock is stolen; a fresh one is not', () => {
     writeFileSync(lockPath(), 'old-token');

@@ -49,7 +49,11 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { reportMergeCloseNotRefreshed, startMergeSweep } from '../merge-sweep-spawn.js';
+import {
+  reportMergeCloseNotRefreshed,
+  reviewRefreshReceipt,
+  startMergeSweep,
+} from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** A positive PR number, or null. */
@@ -141,8 +145,8 @@ const verdictCommand = defineCommand({
     });
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
-    if (args.shadow !== true) await refreshPr(root, pr);
-    cliOutput(verdict, { command: 'review', operation: 'review.verdict' });
+    const receipt = args.shadow === true ? {} : await refreshPr(root, pr);
+    cliOutput({ ...verdict, ...receipt }, { command: 'review', operation: 'review.verdict' });
   },
 });
 
@@ -150,13 +154,14 @@ const verdictCommand = defineCommand({
  * Start the one-PR `cleo/merge-close` refresh a recorded verdict or request asks for (T14817);
  * when it does not start, log it and name `cleo merge-close --pr N` on stderr (T14878).
  */
-async function refreshPr(root: string, pr: number): Promise<void> {
+async function refreshPr(root: string, pr: number) {
   const started = await startMergeSweep(root, {
     throttled: false,
     command: 'review',
     prNumber: pr,
   });
   if (!started.started) await reportMergeCloseNotRefreshed(root, pr, started.reason);
+  return { mergeClose: reviewRefreshReceipt(pr, started) };
 }
 
 const approveCommand = defineCommand({
@@ -193,8 +198,8 @@ const approveCommand = defineCommand({
     });
     // T14817: approve records counted met verdicts, so it refreshes the PR's cleo/merge-close
     // status the same way `review verdict` does.
-    if (result.recorded.some((r) => r.acs.length > 0)) await refreshPr(root, pr);
-    cliOutput(result, { command: 'review', operation: 'review.approve' });
+    const receipt = result.recorded.some((r) => r.acs.length > 0) ? await refreshPr(root, pr) : {};
+    cliOutput({ ...result, ...receipt }, { command: 'review', operation: 'review.approve' });
     if (result.checks.some((c) => c.gaps.length > 0)) process.exitCode = 1;
   },
 });
@@ -331,9 +336,14 @@ const requestCommand = defineCommand({
     }
     // T14817: the named reviewer shows as pending on the PR at once. T14827: a withdrawal
     // leaves nothing pending, so it starts no refresh.
-    if (args.withdraw !== true) await refreshPr(root, pr);
+    const receipt = args.withdraw === true ? {} : await refreshPr(root, pr);
     cliOutput(
-      { prNumber: pr, tasks: taskIds, named: await namedReviewersFor(root, taskIds, pr) },
+      {
+        prNumber: pr,
+        tasks: taskIds,
+        named: await namedReviewersFor(root, taskIds, pr),
+        ...receipt,
+      },
       { command: 'review', operation: 'review.request' },
     );
   },

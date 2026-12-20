@@ -13,9 +13,24 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ReviewRefreshReceipt } from '@cleocode/contracts';
 
 /** Why no sweep started, or null when one did. */
-export type MergeSweepSpawnResult = { started: true } | { started: false; reason: string };
+export type MergeSweepSpawnResult =
+  | { started: true }
+  | { started: false; reason: string; scheduled?: true };
+
+/** Give CLI and remote agents the same recovery command without claiming a detached job succeeded. */
+export function reviewRefreshReceipt(
+  pr: number,
+  result: MergeSweepSpawnResult,
+): ReviewRefreshReceipt {
+  return {
+    status: result.started || result.scheduled ? 'pending' : 'skipped',
+    ...(!result.started ? { reason: result.reason } : {}),
+    fix: `cleo merge-close --pr ${pr}`,
+  };
+}
 
 /** What the spawn reads and starts; tests inject fakes. */
 export interface MergeSweepSpawnOptions {
@@ -34,7 +49,7 @@ export interface MergeSweepSpawnOptions {
   readonly minIntervalMs?: number;
   /** Override for tests. */
   readonly deps?: {
-    readonly spawnChild: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
+    readonly spawnChild?: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
     readonly env: NodeJS.ProcessEnv;
     readonly cwd: string;
     readonly execPath: string;
@@ -98,7 +113,8 @@ export async function startMergeSweep(
         }
         return {
           started: false,
-          reason: 'refreshed within the last ' + opts.minIntervalMs + ' ms',
+          scheduled: true,
+          reason: 'refresh coalesced within ' + opts.minIntervalMs + ' ms',
         };
       }
       lastRefreshStart.set(key, now);
@@ -123,8 +139,12 @@ export async function startMergeSweep(
       });
       // T14827: an async spawn failure (ENOENT, EAGAIN) is an 'error' event; with no listener
       // it would crash the review command that only wanted a best-effort refresh.
-      child.on('error', () => undefined);
+      const launched = await new Promise<boolean>((resolve) => {
+        child.once('spawn', () => resolve(true));
+        child.once('error', () => resolve(false));
+      });
       child.unref();
+      if (!launched) return { started: false, reason: 'could not start' };
     }
     return { started: true };
   } catch {

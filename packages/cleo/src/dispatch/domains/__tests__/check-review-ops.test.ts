@@ -12,14 +12,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const buildReviewPacket = vi.fn();
 const checkPrReviews = vi.fn();
 const recordReviewVerdict = vi.fn();
-const startMergeSweep = vi.fn();
+const startMergeSweep = vi.fn().mockResolvedValue({ started: true });
 
 vi.mock('@cleocode/core/tasks/review-verdict.js', () => ({
   buildReviewPacket,
   checkPrReviews,
   recordReviewVerdict,
 }));
-vi.mock('../../../cli/merge-sweep-spawn.js', () => ({ startMergeSweep }));
+vi.mock('../../../cli/merge-sweep-spawn.js', async (original) => ({
+  ...(await original<typeof import('../../../cli/merge-sweep-spawn.js')>()),
+  startMergeSweep,
+}));
 vi.mock('../../../../../core/src/paths.js', async () => {
   const actual = await vi.importActual<typeof import('../../../../../core/src/paths.js')>(
     '../../../../../core/src/paths.js',
@@ -100,6 +103,10 @@ describe('check.review.* handlers (T14879)', () => {
     recordReviewVerdict.mockResolvedValue({ id: 'v1' });
     const res = await handler.mutate('review.verdict', GOOD);
     expect(res.success).toBe(true);
+    expect(res.data).toEqual({
+      id: 'v1',
+      mergeClose: { status: 'pending', fix: 'cleo merge-close --pr 7' },
+    });
     expect(recordReviewVerdict).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining(GOOD),
@@ -109,6 +116,17 @@ describe('check.review.* handlers (T14879)', () => {
       expect.any(String),
       expect.objectContaining({ prNumber: 7 }),
     );
+  });
+
+  it('T15300: reports a skipped refresh with the retry command without losing the verdict', async () => {
+    recordReviewVerdict.mockResolvedValue({ id: 'v2' });
+    startMergeSweep.mockResolvedValueOnce({ started: false, reason: 'could not start' });
+    const res = await handler.mutate('review.verdict', GOOD);
+    expect(res.success).toBe(true);
+    expect(res.data).toEqual({
+      id: 'v2',
+      mergeClose: { status: 'skipped', reason: 'could not start', fix: 'cleo merge-close --pr 7' },
+    });
   });
 
   it("the verdict is recorded as the caller: its agent reaches core as CLEO_AGENT_ID, never the host's (#3143 nit)", async () => {

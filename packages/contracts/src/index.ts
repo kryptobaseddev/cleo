@@ -2152,6 +2152,7 @@ export type {
   CheckReviewPacketParams,
   CheckReviewVerdictParams,
   ComplianceMetrics,
+  ReviewRefreshReceipt,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
   ValidateCanonDocsParams,

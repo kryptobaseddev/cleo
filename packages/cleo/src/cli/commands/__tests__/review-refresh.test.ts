@@ -17,7 +17,11 @@ const recordReviewRequest = vi.fn(async () => undefined);
 const cliOutput = vi.fn();
 const state = vi.hoisted(() => ({ root: '/proj', rootCalls: 0 }));
 
-vi.mock('../../merge-sweep-spawn.js', () => ({ startMergeSweep, reportMergeCloseNotRefreshed }));
+vi.mock('../../merge-sweep-spawn.js', async (original) => ({
+  ...(await original<typeof import('../../merge-sweep-spawn.js')>()),
+  startMergeSweep,
+  reportMergeCloseNotRefreshed,
+}));
 vi.mock('@cleocode/core/paths.js', () => ({
   getProjectRoot: () => {
     state.rootCalls += 1;
@@ -73,6 +77,10 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
       command: 'review',
       prNumber: 3090,
     });
+    expect(cliOutput).toHaveBeenCalledWith(
+      { id: 'v1', mergeClose: { status: 'pending', fix: 'cleo merge-close --pr 3090' } },
+      { command: 'review', operation: 'review.verdict' },
+    );
   });
 
   it('with no gh credentials the real sweep start declines and the verdict is still recorded and printed (T14827)', async () => {
@@ -108,7 +116,14 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
       expect(spawned).toEqual([]);
       expect(recordReviewVerdict).toHaveBeenCalledTimes(1);
       expect(cliOutput).toHaveBeenCalledWith(
-        { id: 'v1' },
+        {
+          id: 'v1',
+          mergeClose: {
+            status: 'skipped',
+            reason: 'sweeps are off here',
+            fix: 'cleo merge-close --pr 3090',
+          },
+        },
         { command: 'review', operation: 'review.verdict' },
       );
     } finally {
@@ -122,7 +137,14 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
     await (await sub('verdict'))({ args: verdictArgs });
     expect(reportMergeCloseNotRefreshed).toHaveBeenCalledWith('/proj', 3090, 'sweeps are off here');
     expect(cliOutput).toHaveBeenCalledWith(
-      { id: 'v1' },
+      {
+        id: 'v1',
+        mergeClose: {
+          status: 'skipped',
+          reason: 'sweeps are off here',
+          fix: 'cleo merge-close --pr 3090',
+        },
+      },
       { command: 'review', operation: 'review.verdict' },
     );
     await (await sub('verdict'))({ args: verdictArgs });
@@ -151,6 +173,10 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
     await (await sub('verdict'))({ args: { ...verdictArgs, shadow: true } });
     expect(recordReviewVerdict).toHaveBeenCalledTimes(1);
     expect(startMergeSweep).not.toHaveBeenCalled();
+    expect(cliOutput).toHaveBeenCalledWith(
+      { id: 'v1' },
+      { command: 'review', operation: 'review.verdict' },
+    );
   });
 
   it('a refused verdict starts no refresh', async () => {
