@@ -217,6 +217,11 @@ const findCommand = defineCommand({
       type: 'string',
       description: 'Maximum results (default 10; 0 = every match)',
     },
+    'include-partial': {
+      type: 'boolean',
+      description:
+        'Include partial project full-text matches after stronger hits when a table matches only some words. Each fallback is marked partial.',
+    },
     compact: {
       type: 'boolean',
       description:
@@ -256,6 +261,18 @@ const findCommand = defineCommand({
       return;
     }
 
+    if (
+      args['include-partial'] &&
+      (args['pattern-type'] !== undefined ||
+        args['min-confidence'] !== undefined ||
+        args.actionable)
+    ) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        '--include-partial cannot be combined with --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
+      );
+    }
+
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
       await dispatchFromCli(
@@ -270,7 +287,13 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'pattern' && !args.history && !args.docs && !args.compact) {
+    } else if (
+      memType === 'pattern' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !args['include-partial']
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -282,7 +305,13 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'learning' && !args.history && !args.docs && !args.compact) {
+    } else if (
+      memType === 'learning' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !args['include-partial']
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -305,6 +334,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
+          ...(args['include-partial'] === true && { includePartial: true }),
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,

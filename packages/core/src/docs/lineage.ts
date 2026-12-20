@@ -289,7 +289,10 @@ export async function findCurrentDocs(
 ): Promise<BrainCompactHit[]> {
   // Over-fetch: superseded matches fold into their current doc.
   const { searchDocsFts } = await import('./docs-fts.js');
-  let slugs = await searchDocsFts(projectRoot, query, limit * 3);
+  let partial = false;
+  let slugs = await searchDocsFts(projectRoot, query, limit * 3, () => {
+    partial = true;
+  });
   if (slugs === null) {
     // No usable index (no FTS5, or none yet and the store is busy): the n-gram
     // scan, and no doc hits when even that cannot read the store.
@@ -322,6 +325,7 @@ export async function findCurrentDocs(
     out.push({
       id: current,
       type: 'doc',
+      ...(partial ? { partial: true as const } : {}),
       title: ref.meta.summary ?? current,
       date: ref.ownRow.createdAt,
       rrfScore: 1 / (out.length + 1 + DOC_RRF_K),
