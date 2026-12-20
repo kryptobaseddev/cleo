@@ -4256,8 +4256,15 @@ export async function resolveCiEvidenceAtom(
     gateLists.every((g) => scopeManifest.gateVerdicts[g.gate] === 'not-applicable')
   ) {
     const observedBadRequired = checks.some((c) => {
-      if (!judgedRequired.includes(c.name)) return false;
-      if (pinMatch(c, pins[c.name]) === 'mismatch') return false;
+      const qualified = c.workflowName && c.name ? `${c.workflowName} / ${c.name}` : undefined;
+      const matchedReq = judgedRequired.find(
+        (req) =>
+          (req === c.name ||
+            req === c.workflowName ||
+            (qualified !== undefined && req === qualified)) &&
+          pinMatch(c, pins[req]) !== 'mismatch',
+      );
+      if (!matchedReq) return false;
       if (c.headSha !== pr.mergeCommitSha && c.headSha !== head) return false;
       if (c.status.toLowerCase() !== 'completed') return true;
       const conc = (c.conclusion ?? '').toLowerCase();

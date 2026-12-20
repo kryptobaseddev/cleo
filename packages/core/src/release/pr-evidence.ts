@@ -1313,9 +1313,10 @@ export function evaluateRollup(
     if (check.conclusion === 'SUCCESS') successCount++;
     const workflow = check.workflowName ?? '';
     const name = check.name ?? '';
+    const qualifiedName = workflow && name ? `${workflow} / ${name}` : '';
 
     for (const req of requiredWorkflows) {
-      const nameMatch = req === name;
+      const nameMatch = req === name || (qualifiedName !== '' && req === qualifiedName);
       const workflowMatch = req === workflow;
       if (!nameMatch && !workflowMatch) continue;
       const entry = status.get(req);
@@ -1324,7 +1325,7 @@ export function evaluateRollup(
       const isPending =
         check.status !== undefined && check.status !== 'COMPLETED' && check.status !== 'NEUTRAL';
       if (isPending) {
-        entry.pending.push(name || '(unnamed)');
+        entry.pending.push(qualifiedName || name || '(unnamed)');
         continue;
       }
       // SUCCESS or SKIPPED (conditional skip) both count as satisfying
@@ -1342,10 +1343,10 @@ export function evaluateRollup(
         check.conclusion !== 'SKIPPED' &&
         check.conclusion !== 'NEUTRAL'
       ) {
-        // Exact-name match with FAILURE/CANCELLED/TIMED_OUT/etc. is fatal —
-        // the named gate explicitly failed and cannot be excused by a sibling
+        // Exact-name or workflow-qualified job match with FAILURE/CANCELLED/TIMED_OUT/etc.
+        // is fatal — the named gate explicitly failed and cannot be excused by a sibling
         // workflow success.
-        entry.nameMatchFailure.push(name);
+        entry.nameMatchFailure.push(req === qualifiedName ? qualifiedName : name);
       }
     }
   }
@@ -1450,11 +1451,54 @@ export type FetchGhCommitCheckRuns = (
 >;
 
 /**
+ * Whether any latest check in `rollup` matching one of `requiredWorkflows`
+ * (by exact job name, workflow name, or workflow-qualified `"<workflow> / <name>"`)
+ * is still pending or concluded without `SUCCESS`/`SKIPPED`/`NEUTRAL` (T15241 AC3).
+ *
+ * Guards the docs-only `not-applicable` rescue so a failed or pending job under
+ * a required workflow never turns into `not-applicable`, even if another job in
+ * the workflow succeeded alongside a missing sibling check.
+ */
+function findBadRequiredCheck(
+  rollup: GhPrViewPayload['statusCheckRollup'],
+  requiredWorkflows: readonly string[],
+): { status: 'failed' | 'pending'; label: string } | null {
+  let pendingLabel: string | null = null;
+  for (const check of latestCompletedRuns(rollup)) {
+    const workflow = check.workflowName ?? '';
+    const name = check.name ?? '';
+    const qualifiedName = workflow && name ? `${workflow} / ${name}` : '';
+    const matched = requiredWorkflows.some(
+      (req) => req === name || req === workflow || (qualifiedName !== '' && req === qualifiedName),
+    );
+    if (!matched) continue;
+    const label = qualifiedName || name || workflow || '(unnamed)';
+    const isPending =
+      check.status !== undefined && check.status !== 'COMPLETED' && check.status !== 'NEUTRAL';
+    if (isPending) {
+      pendingLabel ??= label;
+      continue;
+    }
+    if (
+      check.conclusion !== 'SUCCESS' &&
+      check.conclusion !== 'SKIPPED' &&
+      check.conclusion !== 'NEUTRAL'
+    ) {
+      return { status: 'failed', label };
+    }
+  }
+  return pendingLabel !== null ? { status: 'pending', label: pendingLabel } : null;
+}
+
+/**
  * Default {@link FetchGhCommitCheckRuns}: `gh api
- * repos/{owner}/{repo}/commits/<sha>/check-runs`, run in `cwd` so `gh`
- * resolves the repository the same way `gh pr view` does.
+ * repos/{owner}/{repo}/commits/<sha>/check-runs` joined with `actions/runs`
+ * so each merge-commit job keeps both its job `name` and its parent
+ * `workflowName`, and zero-job queued/failed workflow runs remain visible
+ * (T13611, T15241).
  *
  * @task T13611
+ * @task T15241
  */
 export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha, cwd) => {
   if (!isGitWorkTree(cwd) || !isGhCliAvailable()) {
@@ -1463,6 +1507,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
       reason: `gh cannot query check runs from ${cwd} (no work tree or gh CLI).`,
     };
   }
+  const repo = ghRepo(cwd) ?? '{owner}/{repo}';
   let stdout: string;
   try {
     stdout = execFileSync(
@@ -1470,9 +1515,9 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
       [
         'api',
         '--paginate',
-        `repos/${ghRepo(cwd) ?? '{owner}/{repo}'}/commits/${sha}/check-runs?per_page=100`,
+        `repos/${repo}/commits/${sha}/check-runs?per_page=100`,
         '--jq',
-        '.check_runs[] | {name, status, conclusion, started_at, completed_at}',
+        '.check_runs[] | {name, status, conclusion, started_at, completed_at, details_url, check_suite_id: .check_suite.id, workflow_name}',
       ],
       boundedExecOptions({
         encoding: 'utf-8',
@@ -1485,27 +1530,152 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
     if (isGhTimeout(err)) return { ok: false, reason: ghTimeoutReason(`gh api ${sha} check-runs`) };
     return { ok: false, reason: `gh api check-runs for ${sha.slice(0, 12)} failed` };
   }
-  const upper = (v: unknown): string | null => (typeof v === 'string' ? v.toUpperCase() : null);
-  const checks: GhPrViewPayload['statusCheckRollup'] = [];
+  const rawCheckRuns: Record<string, unknown>[] = [];
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
-    let run: Record<string, unknown>;
     try {
-      run = JSON.parse(line) as Record<string, unknown>;
+      rawCheckRuns.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
       return {
         ok: false,
         reason: `gh api check-runs for ${sha.slice(0, 12)} returned malformed JSON`,
       };
     }
+  }
+
+  // Join check-runs against GitHub Actions workflow runs for `sha` so every
+  // job preserves its `workflowName` (matching required workflow names like
+  // "CI" and workflow-qualified names like "CI / Unit Tests"), and so workflow
+  // runs with zero materialized jobs (queued, startup_failure, cancelled) can
+  // never appear as missing (T15241 AC3).
+  let wfStdout: string;
+  try {
+    wfStdout = execFileSync(
+      'gh',
+      [
+        'api',
+        '--paginate',
+        `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`,
+        '--jq',
+        '.workflow_runs[] | {id, name, check_suite_id, status, conclusion, run_started_at, updated_at}',
+      ],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
+    );
+  } catch (err) {
+    if (isGhTimeout(err)) {
+      return { ok: false, reason: ghTimeoutReason(`gh api ${sha} actions/runs`) };
+    }
+    return { ok: false, reason: `gh api actions/runs for ${sha.slice(0, 12)} failed` };
+  }
+
+  interface RawWorkflowRun {
+    id: number;
+    name: string;
+    checkSuiteId?: number;
+    status: string | null;
+    conclusion: string | null;
+    startedAt: string | null;
+    completedAt: string | null;
+  }
+  const workflowRuns: RawWorkflowRun[] = [];
+  const wfByRunId = new Map<number, string>();
+  const wfBySuiteId = new Map<number, { id: number; name: string }>();
+  for (const line of wfStdout.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return {
+        ok: false,
+        reason: `gh api actions/runs for ${sha.slice(0, 12)} returned malformed JSON`,
+      };
+    }
+    const items = Array.isArray(parsed['workflow_runs'])
+      ? (parsed['workflow_runs'] as Record<string, unknown>[])
+      : [parsed];
+    for (const w of items) {
+      if (typeof w !== 'object' || w === null) continue;
+      const id = typeof w['id'] === 'number' ? w['id'] : 0;
+      const name = typeof w['name'] === 'string' ? w['name'] : '';
+      const checkSuiteId =
+        typeof w['check_suite_id'] === 'number' ? w['check_suite_id'] : undefined;
+      if (id > 0 && name) wfByRunId.set(id, name);
+      if (checkSuiteId !== undefined && name) {
+        const prev = wfBySuiteId.get(checkSuiteId);
+        if (!prev || id >= prev.id) wfBySuiteId.set(checkSuiteId, { id, name });
+      }
+      if (name) {
+        workflowRuns.push({
+          id,
+          name,
+          ...(checkSuiteId !== undefined ? { checkSuiteId } : {}),
+          status: typeof w['status'] === 'string' ? w['status'] : null,
+          conclusion: typeof w['conclusion'] === 'string' ? w['conclusion'] : null,
+          startedAt: typeof w['run_started_at'] === 'string' ? w['run_started_at'] : null,
+          completedAt: typeof w['updated_at'] === 'string' ? w['updated_at'] : null,
+        });
+      }
+    }
+  }
+
+  const upper = (v: unknown): string | null => (typeof v === 'string' ? v.toUpperCase() : null);
+  const checks: GhPrViewPayload['statusCheckRollup'] = [];
+  const matchedRunIds = new Set<number>();
+  const matchedSuiteIds = new Set<number>();
+
+  for (const run of rawCheckRuns) {
+    const detailsMatch =
+      typeof run['details_url'] === 'string'
+        ? /\/actions\/runs\/(\d+)/.exec(run['details_url'])
+        : null;
+    const detailsRunId = detailsMatch ? Number(detailsMatch[1]) : undefined;
+    const suiteId = typeof run['check_suite_id'] === 'number' ? run['check_suite_id'] : undefined;
+    let workflowName: string | undefined;
+    if (detailsRunId !== undefined && wfByRunId.has(detailsRunId)) {
+      workflowName = wfByRunId.get(detailsRunId);
+      matchedRunIds.add(detailsRunId);
+    } else if (suiteId !== undefined && wfBySuiteId.has(suiteId)) {
+      const wf = wfBySuiteId.get(suiteId);
+      workflowName = wf?.name;
+      if (wf && wf.id > 0) matchedRunIds.add(wf.id);
+      matchedSuiteIds.add(suiteId);
+    } else if (typeof run['workflow_name'] === 'string' && run['workflow_name'].length > 0) {
+      workflowName = run['workflow_name'];
+    }
     checks.push({
       ...(typeof run['name'] === 'string' ? { name: run['name'] } : {}),
+      ...(workflowName ? { workflowName } : {}),
       status: upper(run['status']) ?? 'COMPLETED',
       conclusion: upper(run['conclusion']),
       startedAt: typeof run['started_at'] === 'string' ? run['started_at'] : null,
       completedAt: typeof run['completed_at'] === 'string' ? run['completed_at'] : null,
     });
   }
+
+  // Emit workflow-level entries for workflow runs that had no check-run jobs
+  // materialized (e.g. queued, startup_failure, or cancelled before any job
+  // started) so they are judged as pending/failed rather than missing.
+  for (const wf of workflowRuns) {
+    const alreadyMatched =
+      (wf.id > 0 && matchedRunIds.has(wf.id)) ||
+      (wf.checkSuiteId !== undefined && matchedSuiteIds.has(wf.checkSuiteId));
+    if (alreadyMatched) continue;
+    checks.push({
+      name: wf.name,
+      workflowName: wf.name,
+      status: upper(wf.status) ?? 'COMPLETED',
+      conclusion: upper(wf.conclusion),
+      startedAt: wf.startedAt,
+      completedAt: wf.completedAt,
+    });
+  }
+
   return { ok: true, checks };
 };
 
@@ -1764,9 +1934,11 @@ export async function resolvePrEvidenceAtom(
   // the merged change itself passed. Every required check green on the merge
   // commit's own (default-branch push) run proves the merged code; red or
   // missing there, the refusal stands.
+  let mergeChecks: GhPrViewPayload['statusCheckRollup'] = [];
   if (!rollupResult.ok && mergeCommitSha && /^[0-9a-f]{40}$/i.test(mergeCommitSha)) {
     const fetchMerge = opts.fetchGhCommitCheckRuns ?? defaultFetchGhCommitCheckRuns;
     const merged = await fetchMerge(mergeCommitSha, executionRoot);
+    if (merged.ok) mergeChecks = merged.checks;
     const onMerge = merged.ok
       ? evaluateRollup(merged.checks, prRequired, rollupOptions)
       : // Unreadable merge-commit checks prove nothing either way: not "missing".
@@ -1848,7 +2020,10 @@ export async function resolvePrEvidenceAtom(
       if (!rollupResult.ok) {
         const onlyMissing =
           checksStatus.length > 0 && checksStatus.every((status) => status === 'missing');
-        if (scopeRes.ok && scopeRes.notApplicable && onlyMissing) {
+        const badObserved =
+          findBadRequiredCheck(payload.statusCheckRollup, prRequired) ??
+          findBadRequiredCheck(mergeChecks, prRequired);
+        if (scopeRes.ok && scopeRes.notApplicable && onlyMissing && badObserved === null) {
           scopeManifest = scopeRes.ref;
           rollupResult = {
             ok: true,
@@ -1856,16 +2031,22 @@ export async function resolvePrEvidenceAtom(
             totalChecks: Math.max(1, payload.statusCheckRollup.length),
           };
         } else {
-          const scopeDetail = scopeRes.ok
-            ? `Pinned scope gate "${activeScopeGateConfig.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
-            : `Pinned scope gate "${activeScopeGateConfig.name}": ${scopeRes.reason}`;
-          const scopeStatus: RequiredChecksStatus | null = !scopeRes.ok
-            ? scopeRes.status === 'pending'
-              ? 'pending'
-              : scopeRes.status === 'missing'
-                ? 'missing'
-                : 'failed'
-            : null;
+          const scopeDetail =
+            badObserved !== null
+              ? `Observed ${badObserved.status} required check "${badObserved.label}" — bad or pending CI never becomes not-applicable.`
+              : scopeRes.ok
+                ? `Pinned scope gate "${activeScopeGateConfig.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
+                : `Pinned scope gate "${activeScopeGateConfig.name}": ${scopeRes.reason}`;
+          const scopeStatus: RequiredChecksStatus | null =
+            badObserved !== null
+              ? badObserved.status
+              : !scopeRes.ok
+                ? scopeRes.status === 'pending'
+                  ? 'pending'
+                  : scopeRes.status === 'missing'
+                    ? 'missing'
+                    : 'failed'
+                : null;
           return {
             ok: false,
             reason: `${rollupResult.reason}\n  ${scopeDetail}`,

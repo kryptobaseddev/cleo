@@ -16,7 +16,9 @@
  * @epic T15238
  */
 
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CiScopeGateConfig } from '@cleocode/contracts/project-context.js';
@@ -27,6 +29,8 @@ import {
   ciScopeGatePinKey,
   classifyScopePaths,
   computeScopeManifestSha256,
+  defaultFetchBackfillRuns,
+  GITHUB_ACTIONS_APP_ID,
   isScopeDocsPath,
   readCiScopeGateDetailed,
   resolveCiScopeManifest,
@@ -506,6 +510,164 @@ describe('resolveCiScopeManifest', () => {
     );
     expect(res.ok).toBe(false);
     expect(!res.ok && res.status).toBe('missing');
+  });
+
+  it('carries appId through defaultFetchBackfillRuns so numeric app pins verify on backfill and wrong numeric pins refuse', async () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), 'cleo-backfill-appid-repo-'));
+    const binDir = mkdtempSync(join(tmpdir(), 'cleo-backfill-appid-bin-'));
+    const origPath = process.env['PATH'];
+    try {
+      execFileSync('git', ['init', '-q', tmpRepo]);
+      execFileSync('git', [
+        '-C',
+        tmpRepo,
+        'remote',
+        'add',
+        'origin',
+        `https://github.com/${REPO}.git`,
+      ]);
+
+      const backfillHeadSha = '5'.repeat(40);
+      const backfillManifest = makeManifest({
+        prNumber: 226,
+        event: 'workflow_dispatch',
+        backfill: true,
+      });
+      const bytes = manifestBytes(backfillManifest);
+
+      const workflowRuns = [
+        {
+          id: 777001,
+          name: 'CI Scope Gate',
+          path: WORKFLOW,
+          event: 'workflow_dispatch',
+          head_branch: 'main',
+          head_sha: backfillHeadSha,
+          status: 'completed',
+          conclusion: 'success',
+          check_suite_id: 888001,
+          run_attempt: 1,
+          display_title: `CI Scope Backfill PR #226 (${MERGE_SHA})`,
+          repository: { default_branch: 'main' },
+        },
+      ];
+
+      const ghScript = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('gh version 2.60.0-test');
+  process.exit(0);
+}
+if (args[0] === 'api') {
+  const endpoint = args[1] || '';
+  if (endpoint.includes('event=workflow_dispatch')) {
+    console.log(JSON.stringify({ total_count: 1, workflow_runs: ${JSON.stringify(workflowRuns)} }));
+    process.exit(0);
+  }
+  if (endpoint.includes('check-suites/888001')) {
+    console.log(JSON.stringify({ id: 888001, app: { id: 4242, slug: 'github-actions' } }));
+    process.exit(0);
+  }
+}
+process.exit(1);
+`;
+      writeFileSync(join(binDir, 'gh'), ghScript, { mode: 0o755 });
+      process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`;
+
+      // 1. Default github.com numeric pin (15368): carries appId=15368 and verifies!
+      const numericActionsConfig: CiScopeGateConfig = {
+        ...PINNED_CONFIG,
+        app: GITHUB_ACTIONS_APP_ID,
+      };
+      const fetched = await defaultFetchBackfillRuns(numericActionsConfig, tmpRepo);
+      expect(fetched.ok).toBe(true);
+      if (fetched.ok) {
+        expect(fetched.runs.length).toBe(1);
+        expect(fetched.runs[0]?.appId).toBe(GITHUB_ACTIONS_APP_ID);
+      }
+
+      const resolvedNumeric = await resolveCiScopeManifest(
+        {
+          config: numericActionsConfig,
+          executionRoot: tmpRepo,
+          repository: REPO,
+          prNumber: 226,
+          headSha: HEAD_SHA,
+          mergeCommitSha: MERGE_SHA,
+          changedPaths: ['docs/architecture/ohio-extraction.md'],
+          mainOnly: false,
+        },
+        {
+          fetchCommitScopeRuns: async () => ({ ok: true, runs: [] }),
+          fetchBackfillRuns: defaultFetchBackfillRuns,
+          fetchManifestBytes: async () => ({ ok: true, rawBytes: bytes }),
+          readWorkflowDefinitionSha: () => WF_DEF_SHA,
+          readFirstParentSha: () => BASE_SHA,
+        },
+      );
+      expect(resolvedNumeric.ok).toBe(true);
+      if (resolvedNumeric.ok) {
+        expect(resolvedNumeric.notApplicable).toBe(true);
+        expect(resolvedNumeric.ref.backfill).toBe(true);
+        expect(resolvedNumeric.ref.pinKey).toBe(ciScopeGatePinKey(numericActionsConfig));
+      }
+
+      // 2. Non-default (e.g. GHES) numeric app pin resolved from check-suite app.id (4242):
+      const ghesConfig: CiScopeGateConfig = { ...PINNED_CONFIG, app: 4242 };
+      const resolvedGhes = await resolveCiScopeManifest(
+        {
+          config: ghesConfig,
+          executionRoot: tmpRepo,
+          repository: REPO,
+          prNumber: 226,
+          headSha: HEAD_SHA,
+          mergeCommitSha: MERGE_SHA,
+          changedPaths: ['docs/architecture/ohio-extraction.md'],
+          mainOnly: false,
+        },
+        {
+          fetchCommitScopeRuns: async () => ({ ok: true, runs: [] }),
+          fetchBackfillRuns: defaultFetchBackfillRuns,
+          fetchManifestBytes: async () => ({ ok: true, rawBytes: bytes }),
+          readWorkflowDefinitionSha: () => WF_DEF_SHA,
+          readFirstParentSha: () => BASE_SHA,
+        },
+      );
+      expect(resolvedGhes.ok).toBe(true);
+      if (resolvedGhes.ok) {
+        expect(resolvedGhes.notApplicable).toBe(true);
+        expect(resolvedGhes.ref.runId).toBe(777001);
+      }
+
+      // 3. Unmatched numeric app pin (99999) MUST still refuse as untrusted!
+      const wrongNumericConfig: CiScopeGateConfig = { ...PINNED_CONFIG, app: 99999 };
+      const refusedNumeric = await resolveCiScopeManifest(
+        {
+          config: wrongNumericConfig,
+          executionRoot: tmpRepo,
+          repository: REPO,
+          prNumber: 226,
+          headSha: HEAD_SHA,
+          mergeCommitSha: MERGE_SHA,
+          changedPaths: ['docs/architecture/ohio-extraction.md'],
+          mainOnly: false,
+        },
+        {
+          fetchCommitScopeRuns: async () => ({ ok: true, runs: [] }),
+          fetchBackfillRuns: defaultFetchBackfillRuns,
+          fetchManifestBytes: async () => ({ ok: true, rawBytes: bytes }),
+          readWorkflowDefinitionSha: () => WF_DEF_SHA,
+          readFirstParentSha: () => BASE_SHA,
+        },
+      );
+      expect(refusedNumeric.ok).toBe(false);
+      expect(!refusedNumeric.ok && refusedNumeric.status).toBe('untrusted');
+    } finally {
+      if (origPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = origPath;
+      rmSync(tmpRepo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
   });
 });
 

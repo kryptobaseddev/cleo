@@ -64,6 +64,9 @@ export const SCOPE_BUILTIN_CODE_ROOTS: readonly string[] = Object.freeze([
 /** Most recent `workflow_dispatch` runs inspected for a historical-SHA backfill. */
 const MAX_BACKFILL_RUNS_SCANNED = 20;
 
+/** GitHub.com numeric app id for the built-in `github-actions` app (matches `cut.ts`). */
+export const GITHUB_ACTIONS_APP_ID = 15368;
+
 /** One scope-gate check/workflow run observed on GitHub. */
 export interface ScopeRunRecord {
   /** GitHub Actions workflow run id (used to download the manifest artifact). */
@@ -1060,6 +1063,7 @@ export async function defaultFetchBackfillRuns(
     Array.isArray((wfRes.data as { workflow_runs?: unknown }).workflow_runs)
       ? (wfRes.data as { workflow_runs: unknown[] }).workflow_runs
       : [];
+  const suiteAppCache = new Map<number, { slug?: string; id?: number } | null>();
   const runs: ScopeRunRecord[] = [];
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue;
@@ -1069,11 +1073,48 @@ export async function defaultFetchBackfillRuns(
       typeof w.repository === 'object' && w.repository !== null
         ? (w.repository as { default_branch?: unknown })
         : undefined;
+    const wApp =
+      typeof w.app === 'object' && w.app !== null
+        ? (w.app as { slug?: unknown; id?: unknown })
+        : undefined;
+    let appSlug = typeof wApp?.slug === 'string' ? wApp.slug : 'github-actions';
+    let appId = typeof wApp?.id === 'number' ? wApp.id : undefined;
+    if (
+      appId === undefined &&
+      typeof config.app === 'number' &&
+      config.app !== GITHUB_ACTIONS_APP_ID &&
+      typeof w.check_suite_id === 'number'
+    ) {
+      let cached = suiteAppCache.get(w.check_suite_id);
+      if (cached === undefined) {
+        const suiteRes = ghApiJson(`repos/{repo}/check-suites/${w.check_suite_id}`, cwd);
+        if (suiteRes.ok && typeof suiteRes.data === 'object' && suiteRes.data !== null) {
+          const suiteApp = (suiteRes.data as { app?: unknown }).app;
+          if (typeof suiteApp === 'object' && suiteApp !== null) {
+            const a = suiteApp as { slug?: unknown; id?: unknown };
+            cached = {
+              ...(typeof a.slug === 'string' ? { slug: a.slug } : {}),
+              ...(typeof a.id === 'number' ? { id: a.id } : {}),
+            };
+          } else {
+            cached = null;
+          }
+        } else {
+          cached = null;
+        }
+        suiteAppCache.set(w.check_suite_id, cached);
+      }
+      if (cached?.id !== undefined) appId = cached.id;
+      if (cached?.slug !== undefined) appSlug = cached.slug;
+    }
+    if (appId === undefined) appId = GITHUB_ACTIONS_APP_ID;
     runs.push({
       runId: w.id,
       checkName: config.name,
-      // GitHub Actions workflow runs are always posted by the `github-actions` app.
-      appSlug: 'github-actions',
+      // GitHub Actions workflow runs are always posted by the `github-actions` app
+      // (numeric app id 15368 on github.com, or the check-suite's app id on GHES).
+      appSlug,
+      appId,
       ...(typeof w.path === 'string' ? { workflowPath: w.path } : {}),
       ...(typeof w.event === 'string' ? { event: w.event } : {}),
       ...(typeof w.head_branch === 'string' ? { headBranch: w.head_branch } : {}),

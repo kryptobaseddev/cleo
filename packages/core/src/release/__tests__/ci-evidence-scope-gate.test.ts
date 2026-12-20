@@ -45,7 +45,11 @@ import {
   computeScopeManifestSha256,
   type ResolveCiScopeManifestDeps,
 } from '../ci-scope-manifest.js';
-import { evaluateRollup, resolvePrEvidenceAtom } from '../pr-evidence.js';
+import {
+  defaultFetchGhCommitCheckRuns,
+  evaluateRollup,
+  resolvePrEvidenceAtom,
+} from '../pr-evidence.js';
 
 const SCOPE_WORKFLOW = '.github/workflows/ci-scope-gate.yml';
 const HEAVY_WORKFLOW = '.github/workflows/ci.yml';
@@ -257,10 +261,59 @@ describe('evaluateRollup precedence — failure and pending always beat missing 
       rollup: [],
       expected: 'missing',
     },
+    {
+      label: 'required workflow name "CI" with failed job "Unit Tests" (not missing)',
+      rollup: [
+        { name: 'Unit Tests', workflowName: 'CI', status: 'COMPLETED', conclusion: 'FAILURE' },
+      ],
+      requiredOverride: ['CI'],
+      expected: 'failed',
+    },
+    {
+      label: 'required workflow name "CI" with pending job "Unit Tests" (not missing)',
+      rollup: [{ name: 'Unit Tests', workflowName: 'CI', status: 'IN_PROGRESS', conclusion: null }],
+      requiredOverride: ['CI'],
+      expected: 'pending',
+    },
+    {
+      label: 'workflow-qualified "CI / Unit Tests" failed alongside green sibling job in CI',
+      rollup: [
+        { name: 'Lint', workflowName: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        { name: 'Unit Tests', workflowName: 'CI', status: 'COMPLETED', conclusion: 'FAILURE' },
+      ],
+      requiredOverride: ['CI / Unit Tests'],
+      expected: 'failed',
+    },
+    {
+      label: 'workflow-qualified "CI / Unit Tests" pending alongside green sibling job in CI',
+      rollup: [
+        { name: 'Lint', workflowName: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        { name: 'Unit Tests', workflowName: 'CI', status: 'IN_PROGRESS', conclusion: null },
+      ],
+      requiredOverride: ['CI / Unit Tests'],
+      expected: 'pending',
+    },
+    {
+      label: 'workflow-qualified "CI / Unit Tests" failed + missing sibling required check',
+      rollup: [
+        { name: 'Unit Tests', workflowName: 'CI', status: 'COMPLETED', conclusion: 'FAILURE' },
+      ],
+      requiredOverride: ['CI / Unit Tests', 'Lockfile Check'],
+      expected: 'failed',
+    },
   ])('$label => checksStatus=$expected', ({ rollup, requiredOverride, expected }) => {
     const res = evaluateRollup(rollup, requiredOverride ?? required, { prNumber: 224 });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.checksStatus).toBe(expected);
+  });
+
+  it('accepts a green workflow-qualified job name "CI / Unit Tests"', () => {
+    const res = evaluateRollup(
+      [{ name: 'Unit Tests', workflowName: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      ['CI / Unit Tests'],
+      { prNumber: 224 },
+    );
+    expect(res.ok).toBe(true);
   });
 });
 
@@ -1281,6 +1334,7 @@ interface FakeGhFixture {
   readonly workflowRunsBySha: Record<string, Array<Record<string, unknown>>>;
   readonly backfillRuns: Array<Record<string, unknown>>;
   readonly artifactsByRunId: Record<string, { artifact: string; content: string }>;
+  readonly checkSuitesById?: Record<string, Record<string, unknown>>;
 }
 
 /**
@@ -1399,6 +1453,9 @@ if (args[0] === 'api') {
           conclusion: r.conclusion,
           started_at: r.started_at ?? null,
           completed_at: r.completed_at ?? null,
+          details_url: r.details_url ?? null,
+          check_suite_id: r.check_suite && typeof r.check_suite.id === 'number' ? r.check_suite.id : null,
+          workflow_name: r.workflow_name ?? null,
         }));
       }
       process.exit(0);
@@ -1410,7 +1467,27 @@ if (args[0] === 'api') {
   if (actionsRunsMatch) {
     const sha = actionsRunsMatch[1];
     const runs = fixture.workflowRunsBySha[sha] ?? [];
+    if (jq.includes('.workflow_runs[]')) {
+      for (const w of runs) {
+        console.log(JSON.stringify({
+          id: w.id,
+          name: w.name,
+          check_suite_id: w.check_suite_id ?? null,
+          status: w.status ?? null,
+          conclusion: w.conclusion ?? null,
+          run_started_at: w.run_started_at ?? null,
+          updated_at: w.updated_at ?? null,
+        }));
+      }
+      process.exit(0);
+    }
     console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
+    process.exit(0);
+  }
+  const checkSuiteMatch = /check-suites\\/(\\d+)/i.exec(endpoint);
+  if (checkSuiteMatch) {
+    const suite = (fixture.checkSuitesById ?? {})[checkSuiteMatch[1]] ?? {};
+    console.log(JSON.stringify(suite));
     process.exit(0);
   }
   if (endpoint.includes('event=workflow_dispatch')) {
@@ -1929,5 +2006,451 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(qa179Ci?.kind === 'ci' && qa179Ci.scopeManifest).toEqual(
       impl179Pr?.kind === 'pr' ? impl179Pr.scopeManifest : null,
     );
+  }, 60_000);
+
+  it('preserves merge job workflowName so failed or pending jobs under required "CI" or "CI / Unit Tests" never turn into N/A under default implemented-only docs policy (AC3)', async () => {
+    const repo = initHubGitRepo();
+
+    // Configure required workflow "CI" (NOT the job name "Unit Tests") and use
+    // the DEFAULT docs verification policy (no requiredGatesByKind override =>
+    // documentation tasks default to implemented-only per verification-policy.ts:160).
+    const projectContext = makeRobloxContext({ ...BASE_SCOPE_GATE }, [
+      { name: 'CI', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+    ]);
+    writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(projectContext));
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({
+        version: '2.11.0',
+        verification: {
+          enabled: true,
+          requiredGates: ['implemented', 'testsPassed', 'qaPassed'],
+        },
+        lifecycle: { mode: 'advisory' },
+        enforcement: { acceptance: { mode: 'warn' } },
+        session: { autoStart: false, multiSession: false },
+      }),
+    );
+
+    const tFailedJob = await seedDocsTaskAndVerdict({
+      title: 'Docs PR whose merge commit has failed Unit Tests under required CI',
+      docPath: 'docs/architecture/ohio-extraction.md',
+      prNumber: 224,
+      headSha: repo.pr224.head,
+    });
+    const tPendingJob = await seedDocsTaskAndVerdict({
+      title: 'Docs PR whose merge commit has pending Unit Tests under required CI',
+      docPath: 'docs/design/economy.md',
+      prNumber: 226,
+      headSha: repo.pr226.head,
+    });
+    const tCleanDocs = await seedDocsTaskAndVerdict({
+      title: 'Docs PR with no CI run and verified scope gate',
+      docPath: 'docs/unverified.md',
+      prNumber: 227,
+      headSha: repo.pr227.head,
+    });
+    const tQueuedWorkflow = await seedDocsTaskAndVerdict({
+      title: 'Docs PR whose merge commit has queued CI workflow with 0 jobs',
+      docPath: 'docs/failed-check.md',
+      prNumber: 228,
+      headSha: repo.pr228.head,
+    });
+
+    const bytes224 = toBytes(
+      makeManifest({
+        prNumber: 224,
+        event: 'push',
+        baseSha: repo.pr224.base,
+        headSha: repo.pr224.head,
+        mergeSha: repo.pr224.merge,
+        workflowDefinitionSha: repo.wfDefSha,
+        changedPaths: ['docs/architecture/ohio-extraction.md'],
+      }),
+    );
+    const bytes226 = toBytes(
+      makeManifest({
+        prNumber: 226,
+        event: 'push',
+        baseSha: repo.pr226.base,
+        headSha: repo.pr226.head,
+        mergeSha: repo.pr226.merge,
+        workflowDefinitionSha: repo.wfDefSha,
+        changedPaths: ['docs/design/economy.md'],
+      }),
+    );
+    const bytes227 = toBytes(
+      makeManifest({
+        prNumber: 227,
+        event: 'push',
+        baseSha: repo.pr227.base,
+        headSha: repo.pr227.head,
+        mergeSha: repo.pr227.merge,
+        workflowDefinitionSha: repo.wfDefSha,
+        changedPaths: ['docs/unverified.md'],
+      }),
+    );
+    const bytes228 = toBytes(
+      makeManifest({
+        prNumber: 228,
+        event: 'push',
+        baseSha: repo.pr228.base,
+        headSha: repo.pr228.head,
+        mergeSha: repo.pr228.merge,
+        workflowDefinitionSha: repo.wfDefSha,
+        changedPaths: ['docs/failed-check.md'],
+      }),
+    );
+
+    const mergedPrs: MergedPrRecord[] = [
+      {
+        number: 224,
+        body: `Closes: ${tFailedJob} AC1`,
+        mergedAt: '2030-01-01T12:00:00Z',
+        headRefOid: repo.pr224.head,
+        mergeCommitSha: repo.pr224.merge,
+        statusCheckRollup: [],
+      },
+      {
+        number: 226,
+        body: `Closes: ${tPendingJob} AC1`,
+        mergedAt: '2030-01-01T12:05:00Z',
+        headRefOid: repo.pr226.head,
+        mergeCommitSha: repo.pr226.merge,
+        statusCheckRollup: [],
+      },
+      {
+        number: 227,
+        body: `Closes: ${tCleanDocs} AC1`,
+        mergedAt: '2030-01-01T12:10:00Z',
+        headRefOid: repo.pr227.head,
+        mergeCommitSha: repo.pr227.merge,
+        statusCheckRollup: [],
+      },
+      {
+        number: 228,
+        body: `Closes: ${tQueuedWorkflow} AC1`,
+        mergedAt: '2030-01-01T12:15:00Z',
+        headRefOid: repo.pr228.head,
+        mergeCommitSha: repo.pr228.merge,
+        statusCheckRollup: [],
+      },
+    ];
+
+    const { binDir } = installGhShim({
+      repo: 'kryptobaseddev/ohio-extraction',
+      mergedPrs,
+      prPayloads: {
+        '224': makePrPayload({
+          prNumber: 224,
+          headSha: repo.pr224.head,
+          mergeSha: repo.pr224.merge,
+          title: `docs(${tFailedJob}): architecture`,
+          body: `Closes: ${tFailedJob} AC1`,
+          changedPaths: ['docs/architecture/ohio-extraction.md'],
+          rollup: [],
+        }),
+        '226': makePrPayload({
+          prNumber: 226,
+          headSha: repo.pr226.head,
+          mergeSha: repo.pr226.merge,
+          title: `docs(${tPendingJob}): economy`,
+          body: `Closes: ${tPendingJob} AC1`,
+          changedPaths: ['docs/design/economy.md'],
+          rollup: [],
+        }),
+        '227': makePrPayload({
+          prNumber: 227,
+          headSha: repo.pr227.head,
+          mergeSha: repo.pr227.merge,
+          title: `docs(${tCleanDocs}): clean`,
+          body: `Closes: ${tCleanDocs} AC1`,
+          changedPaths: ['docs/unverified.md'],
+          rollup: [],
+        }),
+        '228': makePrPayload({
+          prNumber: 228,
+          headSha: repo.pr228.head,
+          mergeSha: repo.pr228.merge,
+          title: `docs(${tQueuedWorkflow}): queued`,
+          body: `Closes: ${tQueuedWorkflow} AC1`,
+          changedPaths: ['docs/failed-check.md'],
+          rollup: [],
+        }),
+      },
+      checkRunsBySha: {
+        [repo.pr224.merge]: [
+          {
+            id: 9101,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr224.merge,
+            details_url:
+              'https://github.com/kryptobaseddev/ohio-extraction/actions/runs/324001/job/9101',
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60224 },
+          },
+          {
+            id: 9102,
+            name: 'Unit Tests',
+            status: 'completed',
+            conclusion: 'failure',
+            head_sha: repo.pr224.merge,
+            details_url:
+              'https://github.com/kryptobaseddev/ohio-extraction/actions/runs/324002/job/9102',
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60224 }, // Same check_suite_id as Scope Gate — details_url disambiguates!
+          },
+        ],
+        [repo.pr226.merge]: [
+          {
+            id: 9201,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr226.merge,
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60226 },
+          },
+          {
+            id: 9202,
+            name: 'Unit Tests',
+            status: 'in_progress',
+            conclusion: null,
+            head_sha: repo.pr226.merge,
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60227 }, // Matched via check_suite_id fallback
+          },
+        ],
+        [repo.pr227.merge]: [
+          {
+            id: 9301,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr227.merge,
+            details_url:
+              'https://github.com/kryptobaseddev/ohio-extraction/actions/runs/327001/job/9301',
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60228 },
+          },
+        ],
+        [repo.pr228.merge]: [
+          {
+            id: 9401,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr228.merge,
+            details_url:
+              'https://github.com/kryptobaseddev/ohio-extraction/actions/runs/328001/job/9401',
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 60229 },
+          },
+        ],
+      },
+      workflowRunsBySha: {
+        [repo.pr224.merge]: [
+          {
+            id: 324001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr224.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 60224,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+          {
+            id: 324002,
+            name: 'CI',
+            path: HEAVY_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr224.merge,
+            status: 'completed',
+            conclusion: 'failure',
+            check_suite_id: 60224,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+        [repo.pr226.merge]: [
+          {
+            id: 326001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr226.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 60226,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+          {
+            id: 326002,
+            name: 'CI',
+            path: HEAVY_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr226.merge,
+            status: 'in_progress',
+            conclusion: null,
+            check_suite_id: 60227,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+        [repo.pr227.merge]: [
+          {
+            id: 327001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr227.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 60228,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+        [repo.pr228.merge]: [
+          {
+            id: 328001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr228.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 60229,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+          {
+            id: 328002,
+            name: 'CI',
+            path: HEAVY_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr228.merge,
+            status: 'queued',
+            conclusion: null,
+            check_suite_id: 60230,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+      },
+      backfillRuns: [],
+      artifactsByRunId: {
+        '324001': { artifact: 'ci-scope-manifest', content: bytes224.toString('utf-8') },
+        '326001': { artifact: 'ci-scope-manifest', content: bytes226.toString('utf-8') },
+        '327001': { artifact: 'ci-scope-manifest', content: bytes227.toString('utf-8') },
+        '328001': { artifact: 'ci-scope-manifest', content: bytes228.toString('utf-8') },
+      },
+    });
+    shimBins.push(binDir);
+    process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`;
+
+    // Verify defaultFetchGhCommitCheckRuns directly preserves workflowName on all three shapes.
+    const merge224Checks = await defaultFetchGhCommitCheckRuns(repo.pr224.merge, root);
+    expect(merge224Checks.ok).toBe(true);
+    if (merge224Checks.ok) {
+      expect(merge224Checks.checks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'Unit Tests',
+            workflowName: 'CI',
+            status: 'COMPLETED',
+            conclusion: 'FAILURE',
+          }),
+        ]),
+      );
+    }
+    const merge226Checks = await defaultFetchGhCommitCheckRuns(repo.pr226.merge, root);
+    expect(merge226Checks.ok).toBe(true);
+    if (merge226Checks.ok) {
+      expect(merge226Checks.checks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'Unit Tests',
+            workflowName: 'CI',
+            status: 'IN_PROGRESS',
+            conclusion: null,
+          }),
+        ]),
+      );
+    }
+    const merge228Checks = await defaultFetchGhCommitCheckRuns(repo.pr228.merge, root);
+    expect(merge228Checks.ok).toBe(true);
+    if (merge228Checks.ok) {
+      expect(merge228Checks.checks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'CI',
+            workflowName: 'CI',
+            status: 'QUEUED',
+            conclusion: null,
+          }),
+        ]),
+      );
+    }
+
+    // Also verify workflow-qualified required name "CI / Unit Tests" refuses both failed and pending!
+    const qualifiedContext = makeRobloxContext({ ...BASE_SCOPE_GATE }, [
+      { name: 'CI / Unit Tests', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+    ]);
+    const qualifiedFailed = await resolvePrEvidenceAtom(
+      224,
+      { storeRoot: root, executionRoot: root },
+      { bypassCache: true, projectContext: qualifiedContext },
+    );
+    expect(qualifiedFailed.ok).toBe(false);
+    if (!qualifiedFailed.ok) {
+      expect(qualifiedFailed.checksStatus).toContain('failed');
+    }
+    const qualifiedPending = await resolvePrEvidenceAtom(
+      226,
+      { storeRoot: root, executionRoot: root },
+      { bypassCache: true, projectContext: qualifiedContext },
+    );
+    expect(qualifiedPending.ok).toBe(false);
+    if (!qualifiedPending.ok) {
+      expect(qualifiedPending.checksStatus).toContain('pending');
+    }
+
+    // Drive the REAL merge-close sweep under the default implemented-only docs policy:
+    // ONLY clean docs PR #227 may close; #224 (failed Unit Tests under CI), #226
+    // (pending Unit Tests under CI), and #228 (queued 0-job CI workflow) MUST be refused!
+    const result = await sweepMergedClosures(root, { force: true }, defaultMergeCloseDeps);
+
+    expect(result.skippedReason).toBeUndefined();
+    expect(result.closed).toEqual([tCleanDocs]);
+    expect(result.closed).not.toContain(tFailedJob);
+    expect(result.closed).not.toContain(tPendingJob);
+    expect(result.closed).not.toContain(tQueuedWorkflow);
+
+    expect(result.refused).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ taskId: tFailedJob, prNumber: 224 }),
+        expect.objectContaining({ taskId: tPendingJob, prNumber: 226 }),
+        expect.objectContaining({ taskId: tQueuedWorkflow, prNumber: 228 }),
+      ]),
+    );
+
+    expect((await env.accessor.loadSingleTask(tCleanDocs))?.status).toBe('done');
+    expect((await env.accessor.loadSingleTask(tFailedJob))?.status).not.toBe('done');
+    expect((await env.accessor.loadSingleTask(tPendingJob))?.status).not.toBe('done');
+    expect((await env.accessor.loadSingleTask(tQueuedWorkflow))?.status).not.toBe('done');
   }, 60_000);
 });
