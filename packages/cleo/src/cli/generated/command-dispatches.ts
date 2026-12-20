@@ -1773,4 +1773,41 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     ],
     load: async () => (await import('../commands/worktree.js')).worktreeCommand as CommandDef,
   },
+  {
+    name: 'rm',
+    description: 'Delete a task (soft delete to archive)',
+    dispatches: ['tasks.delete'],
+    load: async () => (await import('../commands/delete.js')).deleteCommand as CommandDef,
+  },
+  {
+    name: 'ls',
+    description: 'List tasks with optional filters',
+    dispatches: ['tasks.list'],
+    load: async () => (await import('../commands/list.js')).listCommand as CommandDef,
+  },
+  {
+    name: 'tags',
+    description: 'List all labels (no args), or show tasks for a label (cleo labels <name>)',
+    dispatches: ['tasks.label.list', 'tasks.list'],
+    load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
+  },
+  {
+    name: 'pipeline',
+    description: 'Project-level phase lifecycle management',
+    dispatches: [
+      'pipeline.phase.advance',
+      'pipeline.phase.delete',
+      'pipeline.phase.list',
+      'pipeline.phase.rename',
+      'pipeline.phase.set',
+      'pipeline.phase.show',
+    ],
+    load: async () => (await import('../commands/phase.js')).phaseCommand as CommandDef,
+  },
+  {
+    name: 'version',
+    description: 'Display CLEO version',
+    dispatches: [],
+    load: async () => ({ meta: { name: 'version' } }),
+  },
 ] as const;

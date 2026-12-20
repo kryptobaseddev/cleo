@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.21.0
+version: 3.22.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.21.0
+  version: 3.22.0
   tier: core
   install: harness
   covers:
@@ -424,11 +424,16 @@ For mailbox context, `cleo resume` reads up to ten in-flight task IDs in one
 project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
 warning means coverage is incomplete. Check the installed AgentMBX version and
 the active identity before concluding that no mail exists. Read the referenced
-message before acting on its subject.
+message before acting on its subject. Legacy AgentMBX text searches cannot
+verify project scope and produce a warning. Mailbox results are never cached.
 
 `cleo resume` matches open PRs to local branches by same-repository head ref.
-Check the PR head SHA before using its review verdict. Local commits may still
-be unpushed. The Git inventory flags mismatched Closes lines separately from Refs.
+It reads Git, GitHub, mailbox intent and orphan reconciliation concurrently,
+each with its own deadline. PR snapshots can be up to 30 seconds old. Each Git
+probe gets its own deadline, and failed Git probes collapse into one summary
+warning. Check `warnings` and use `cleo merge train` for a fresh check before
+relying on the reviewed head. Local commits may still be unpushed. The Git
+inventory flags mismatched Closes lines separately from Refs.
 
 `cleo merge train` does the merging (dry run by default; `--execute` acts). It
 merges an open PR only on the exact head that was reviewed (pinned with

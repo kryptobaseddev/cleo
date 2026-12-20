@@ -133,6 +133,9 @@ export function listRegisteredWorktrees(projectRoot: string): LocatedWorktree[] 
   }
 }
 
+/** Registry query shared by the synchronous reader and hardened asynchronous probes. */
+export const WORKTREE_LIST_ARGS = ['worktree', 'list', '--porcelain'] as const;
+
 /**
  * Read git's worktree registry for the repository containing `cwd`.
  *
@@ -149,7 +152,7 @@ export function listRegisteredWorktrees(projectRoot: string): LocatedWorktree[] 
  * @task T10866
  */
 export function readWorktreePorcelain(cwd: string): LocatedWorktree[] {
-  return parseWorktreePorcelain(gitSync(['worktree', 'list', '--porcelain'], cwd));
+  return parseWorktreePorcelain(gitSync([...WORKTREE_LIST_ARGS], cwd));
 }
 
 /**
