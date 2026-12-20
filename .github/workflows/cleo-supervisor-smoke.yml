@@ -40,6 +40,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.94.0
 
+      - name: Warm client protocol and launcher
+        run: cargo test --locked -p cleo-warm-client
+
       # Lifecycle smoke: SIGKILL child -> backoff restart -> atomic pidfile.
       # Also runs the fast idle_rss_smoke + the backoff-schedule assertion.
       - name: Lifecycle + fast smoke tests

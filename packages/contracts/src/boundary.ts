@@ -320,10 +320,9 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
   },
   {
     module: 'cleo-warm-client',
-    intent: 'scaffold-pending-consumer',
+    intent: 'io-coordination',
     rustCore: 'crates/cleo-warm-client',
     canonicalHome: 'cleocode',
-    plannedConsumerEta: '2027-03-31',
     perfBudget: {
       startup_max_ms: 5,
       memory_max_mb: 5,
@@ -334,7 +333,7 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
     },
     amendments: ['adr-078-boundary-registry'],
     rationale:
-      'Native thin client of the warm CLI daemon (T15090 prototype, spec cli-warm-daemon): std-only bin that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; its consumer is the packaged cleo entry (T15092).',
+      'Native thin client of the warm CLI daemon (T15232, spec cli-warm-daemon): optional per-platform executable that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; the installed POSIX launcher selects the matching binary.',
   },
   {
     module: 'integration-tests',

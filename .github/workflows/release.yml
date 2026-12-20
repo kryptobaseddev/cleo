@@ -47,6 +47,26 @@ jobs:
     name: cleo-supervisor prebuild (5 targets)
     uses: ./.github/workflows/cleo-supervisor-prebuild.yml
 
+  warm-prebuild:
+    strategy:
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: darwin-x64, runner: macos-15-intel }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: linux-x64, runner: ubuntu-latest }
+          - { platform: win32-x64, runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - run: cargo build --locked --release -p cleo-warm-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warm-${{ matrix.platform }}
+          path: target/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
   # Everything that does NOT need a native binary, off the critical path: it
   # starts at t=0 alongside the native builds instead of after them. The build
   # output (dist/, studio-dist/ and the version-synced manifests) travels to
@@ -689,7 +709,7 @@ jobs:
   # they were built from THIS release's native source, then publishes.
   publish:
     name: Publish
-    needs: [build-verify, prebuild, cant-napi]
+    needs: [build-verify, prebuild, cant-napi, warm-prebuild]
     runs-on: ubuntu-latest
     # T14646: every wait in this job is bounded, so a pathological run fails
     # with its gate's own message before this timeout kills the job.
@@ -705,10 +725,10 @@ jobs:
     #   dependency gate     30  between waves 5 and 6; the CLI wave's budget
     #                           starts after it
     #   install             10  timeout-minutes on Install dependencies
-    #   downloads           20  timeout-minutes (5) on each of the 4 downloads
+    #   downloads           25  timeout-minutes (5) on each of the 5 downloads
     #   other steps         10  checkout, setup, verify, stage, GitHub Release:
     #                           no bound of their own, covered by this reserve
-    #   total              341  < 355 (GitHub's cap is 360).
+    #   total              346  < 355 (GitHub's cap is 360).
     #                           release-rc-gate.test.mjs recomputes it.
     # A healthy release finishes in minutes.
     timeout-minutes: 355
@@ -778,6 +798,23 @@ jobs:
             || git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
           git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
           node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
+
+      - name: Download native CLI clients
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: packages
+      - name: Verify native clients and render offline root help
+        run: |
+          for dir in packages/warm-*; do
+            exe=cleo-warm
+            if [[ "$dir" == *win32* ]]; then exe=cleo-warm.exe; fi
+            test -s "$dir/$exe"
+            chmod +x "$dir/$exe"
+          done
+          NO_COLOR=1 node packages/cleo/dist/cli/index.js --help > packages/cleo/bin/help.txt
+          grep -q 'USAGE cleo' packages/cleo/bin/help.txt
 
       - name: Download GitHub Release assets
         timeout-minutes: 5
@@ -1132,6 +1169,11 @@ jobs:
             #
             # Wave 1 — no @cleocode/* dependency at all.
             start_publish_window "$SMALL_WAVES_BUDGET_S"
+            publish_pkg warm-darwin-arm64
+            publish_pkg warm-darwin-x64
+            publish_pkg warm-linux-arm64
+            publish_pkg warm-linux-x64
+            publish_pkg warm-win32-x64
             publish_pkg paths
             publish_pkg lafs
             publish_pkg agents

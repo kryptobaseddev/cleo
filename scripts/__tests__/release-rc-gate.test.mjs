@@ -168,9 +168,9 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
   it('publishes the candidate to canary, checks and soaks it, then publishes the release to latest', () => {
     const { status, log } = runPublish({ rc: RC });
     expect(status, log.join('\n')).toBe(0);
-    expect(PACKAGES.length).toBe(18);
-    expect(publishes(log, 'canary')).toHaveLength(18);
-    expect(publishes(log, 'latest')).toHaveLength(18);
+    expect(PACKAGES.length).toBe(23);
+    expect(publishes(log, 'canary')).toHaveLength(PACKAGES.length);
+    expect(publishes(log, 'latest')).toHaveLength(PACKAGES.length);
     const at = (pred) => log.findIndex(pred);
     const order = [
       at((l) => l === `sync ${RC}`),
@@ -194,7 +194,7 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
   it('a candidate that does not install from npm never reaches latest', () => {
     const { status, log } = runPublish({ rc: RC, payloadExit: 1 });
     expect(status).not.toBe(0);
-    expect(publishes(log, 'canary')).toHaveLength(18);
+    expect(publishes(log, 'canary')).toHaveLength(PACKAGES.length);
     expect(publishes(log, 'latest')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('soak '))).toBe(false);
   });
@@ -223,20 +223,20 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     expect(status, log.join('\n')).toBe(0);
     expect(publishes(log, 'canary')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('payload '))).toBe(true);
-    expect(publishes(log, 'latest')).toHaveLength(18);
+    expect(publishes(log, 'latest')).toHaveLength(PACKAGES.length);
   });
 
   it('a prerelease (no candidate) publishes straight to its own tag', () => {
     const { status, log } = runPublish({ rc: '', tag: 'beta' });
     expect(status, log.join('\n')).toBe(0);
-    expect(publishes(log, 'beta')).toHaveLength(18);
+    expect(publishes(log, 'beta')).toHaveLength(PACKAGES.length);
     expect(publishes(log, 'canary')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('payload ') || l.startsWith('soak '))).toBe(false);
   });
   it('an independent canary publishes only canary and runs both blocking gates', () => {
     const { status, log } = runPublish({ rc: '', tag: 'canary' });
     expect(status, log.join('\n')).toBe(0);
-    expect(publishes(log, 'canary')).toHaveLength(18);
+    expect(publishes(log, 'canary')).toHaveLength(PACKAGES.length);
     expect(publishes(log, 'latest')).toHaveLength(0);
     expect(log).toContain(`digest digest --root ${dir}`);
     expect(log.some((line) => line.startsWith('payload '))).toBe(true);
@@ -250,7 +250,7 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
       payloadVerdict: 'pending',
     });
     expect(status, log.join('\n')).toBe(0);
-    expect(publishes(log, 'canary')).toHaveLength(18);
+    expect(publishes(log, 'canary')).toHaveLength(PACKAGES.length);
     expect(log.some((line) => line.startsWith('soak '))).toBe(false);
   });
   it('an independent canary whose check found a defect still fails (T14192)', () => {
@@ -421,14 +421,14 @@ describe('T14646 — every wait in the Publish job is bounded below the job time
     const bounded = steps.filter(
       (st) => st.name === 'Install dependencies' || /^Download /.test(st.name),
     );
-    expect(bounded).toHaveLength(5);
+    expect(bounded).toHaveLength(6);
     const boundedMin = bounded.reduce((sum, st) => sum + st['timeout-minutes'], 0);
     // Checkout, setup, verify, stage and the GitHub Release: the reserve the job comment names.
     const otherStepsMin = 10;
     const stable = 2 * publishMin + 2 * gateMin + soakMin + boundedMin + otherStepsMin;
     const canary = publishMin + 900_000 / 60_000 + soakMin + boundedMin + otherStepsMin;
     const cap = releaseYaml.jobs.publish['timeout-minutes'];
-    expect(Math.ceil(stable)).toBe(341);
+    expect(Math.ceil(stable)).toBe(346);
     expect(stable).toBeLessThan(cap);
     expect(canary).toBeLessThan(cap);
     expect(cap).toBeLessThanOrEqual(360);

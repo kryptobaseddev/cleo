@@ -74,6 +74,31 @@ const REPORT_PROCESS =
   'process.stdout.write(JSON.stringify({ execArgv: process.execArgv, parent }));\n';
 
 describe.runIf(posix)('installed launcher (T15072)', () => {
+  it('installs a matching optional client and drops it on version skew', () => {
+    const bin = installedPkg("process.stdout.write('node');");
+    const pkg = dirname(dirname(bin));
+    copyFileSync(join(BIN_DIR, 'warm-client.js'), join(pkg, 'bin', 'warm-client.js'));
+    const native = join(dirname(pkg), `warm-linux-${process.arch}`);
+    mkdirSync(native);
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module', version: '1' }));
+    writeFileSync(join(native, 'package.json'), JSON.stringify({ version: '1' }));
+    writeFileSync(
+      join(native, 'cleo-warm'),
+      `#!/bin/sh
+if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native; fi
+`,
+    );
+    installLauncher(pkg, { platform: 'linux' });
+    expect(exec(bin, ['list'], { CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' }).stdout).toBe(
+      'native\n',
+    );
+    expect(exec(bin, ['list'], { CLEO_WARM: '0' }).stdout).toBe('node');
+    expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
+    writeFileSync(join(native, 'package.json'), JSON.stringify({ version: '2' }));
+    installLauncher(pkg, { platform: 'linux' });
+    expect(exec(bin, ['list'], { CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' }).stdout).toBe('node');
+  });
+
   it('runs a store command in exactly one node process, under the install-time cap', () => {
     const run = exec(installedPkg(REPORT_PROCESS), ['show', 'T1']);
     expect(run.status).toBe(0);

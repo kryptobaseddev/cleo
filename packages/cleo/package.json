@@ -73,6 +73,11 @@
     "directory": "packages/cleo"
   },
   "optionalDependencies": {
+    "@cleocode/warm-darwin-arm64": "workspace:*",
+    "@cleocode/warm-darwin-x64": "workspace:*",
+    "@cleocode/warm-linux-arm64": "workspace:*",
+    "@cleocode/warm-linux-x64": "workspace:*",
+    "@cleocode/warm-win32-x64": "workspace:*",
     "tree-sitter": "0.25.1",
     "tree-sitter-c": "0.24.1",
     "tree-sitter-cpp": "^0.23.4",

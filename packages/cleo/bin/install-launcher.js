@@ -20,7 +20,9 @@
  * @task T15072
  */
 
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { resolveHeapCapMb } from './heap-cap.js';
 
@@ -79,5 +81,27 @@ export function installLauncher(pkgRoot, opts = {}) {
   const tmp = `${bin}.${process.pid}.tmp`;
   writeFileSync(tmp, launcherPrelude(heapMb) + body.join('\n'), { mode: statSync(bin).mode });
   renameSync(tmp, bin);
+  // Resolve from the installed CLI so npm hoisting and pnpm layouts both work.
+  const native = join(pkgRoot, 'bin', 'cleo-warm');
+  rmSync(native, { force: true });
+  try {
+    const resolve = createRequire(bin).resolve;
+    const name = `@cleocode/warm-${platform}-${process.arch}`;
+    const manifest = JSON.parse(readFileSync(resolve(`${name}/package.json`), 'utf8'));
+    const cli = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
+    if (cli.version && manifest.version === cli.version) {
+      copyFileSync(resolve(`${name}/cleo-warm`), tmp);
+      chmodSync(tmp, 0o755);
+      // A platform match alone cannot guarantee loader or libc compatibility.
+      const probe = spawnSync(tmp, ['--version'], { timeout: 3000, encoding: 'utf8' });
+      if (probe.status === 0 && JSON.parse(probe.stdout).data.version === cli.version) {
+        renameSync(tmp, native);
+      }
+    }
+  } catch {
+    // Optional dependencies may be omitted or unsupported. Keep the Node launcher.
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return { installed: true, reason: `heap cap ${heapMb} MB` };
 }

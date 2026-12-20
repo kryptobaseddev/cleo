@@ -375,6 +375,8 @@ jobs:
               - 'scripts/native-source-hash.mjs'
               - '.github/workflows/worktree-napi-prebuild.yml'
             supervisor_smoke:
+              - 'crates/cleo-warm-client/**'
+              - 'packages/cleo/bin/launcher.sh'
               - 'crates/cleo-supervisor/**'
               - 'rust-toolchain.toml'
               - 'Cargo.toml'

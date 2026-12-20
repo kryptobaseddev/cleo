@@ -2,7 +2,7 @@
 // Copyright (c) 2026 kryptobaseddev
 //
 //! The native warm client runs the direct path (`node <dir>/cleo.js <args>`
-//! with `CLEO_WARM` cleared) whenever the daemon cannot answer before any
+//! with `CLEO_WARM=0`) whenever the daemon cannot answer before any
 //! output: no daemon, a refusal, or no first frame in time; and relays the
 //! daemon's bytes and exit code when it does answer (T15090).
 //!
@@ -32,6 +32,8 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("home/run")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
         let node = root.join("bin/node");
         std::fs::write(
             &node,
@@ -58,7 +60,6 @@ impl Fixture {
             .args(args)
             .env("CLEO_HOME", self.root.join("home"))
             .env("CLEO_WARM_DIRECT", self.root.join("pkg-bin"))
-            .env("CLEO_WARM_VERSION", "1.0.0")
             .env("CLEO_WARM_FIRST_FRAME_MS", "200")
             .env("CLEO_WARM", "1")
             .env("PATH", path)
@@ -107,7 +108,7 @@ fn assert_direct(out: &Output, cleo_js: &Path) {
     assert_eq!(out.status.code(), Some(7), "stdout: {stdout}");
     assert_eq!(
         stdout,
-        format!("direct {} show T1\nCLEO_WARM=unset\n", cleo_js.display())
+        format!("direct {} show T1\nCLEO_WARM=0\n", cleo_js.display())
     );
 }
 
@@ -123,7 +124,10 @@ fn falls_back_when_the_daemon_refuses() {
     let daemon = f.daemon(Some(frame(4, b"E_WARM_VERSION")));
     assert_direct(&f.run(&["show", "T1"]), &f.root.join("pkg-bin/cleo.js"));
     let request = daemon.join().unwrap();
-    assert!(request.contains("\"v\":2"), "{request}");
+    let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(parsed["version"], "1.0.0");
+    assert_eq!(parsed["token"], "token");
+    assert_eq!(parsed["v"], 2);
     assert!(request.contains("\"ppidStart\":\""), "{request}");
 }
 
@@ -137,7 +141,7 @@ fn falls_back_when_the_daemon_never_answers() {
 #[test]
 fn never_sends_a_verb_the_daemon_does_not_serve() {
     let f = Fixture::new();
-    let out = f.run(&["find", "x"]);
+    let out = f.run(&["add", "x"]);
     assert_eq!(out.status.code(), Some(7));
     assert!(!f.socket().exists());
 }
@@ -157,4 +161,54 @@ fn relays_the_daemons_bytes_and_exit_code() {
         "{\"success\":false}\n"
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "note\n");
+}
+
+#[test]
+fn never_replays_partial_output() {
+    let f = Fixture::new();
+    let daemon = f.daemon(Some(frame(1, b"partial")));
+    let out = f.run(&["list"]);
+    daemon.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"partial");
+}
+
+#[test]
+fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
+    let f = Fixture::new();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_cleo-warm"),
+        f.root.join("bin/cleo-warm"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.join("bin/help.txt"),
+        "CLEO (cleo v1.0.0)\nUSAGE cleo\n",
+    )
+    .unwrap();
+    let run = |verb: &str, enabled: &str| {
+        Command::new("/bin/sh")
+            .env("CLEO_HOME", f.root.join("home"))
+            .env("CLEO_PKG_DIR", &f.root)
+            .env("PATH", f.root.join("bin"))
+            .env("CI", "true")
+            .env("CLEO_WARM", enabled)
+            .env_remove("CLEO_WARM_AUTOSTART")
+            .args(["../../packages/cleo/bin/launcher.sh", verb])
+            .output()
+            .unwrap()
+    };
+    let version = run("--version", "");
+    assert!(version.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
+    assert_eq!(envelope["data"]["version"], "1.0.0");
+    assert!(run("--help", "").stdout.ends_with(b"USAGE cleo\n"));
+    assert_eq!(run("list", "").status.code(), Some(7));
+    let mut frames = frame(1, b"ok");
+    frames.extend(frame(3, b"0"));
+    let daemon = f.daemon(Some(frames));
+    let out = run("list", "1");
+    assert_eq!(out.stdout, b"ok");
+    assert!(out.status.success());
+    daemon.join().unwrap();
 }
