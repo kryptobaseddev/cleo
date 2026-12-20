@@ -1117,6 +1117,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.reason.why',
       'memory.search.hybrid',
       'memory.timeline',
+      'memory.usage.report',
       'memory.verify',
       'memory.watch',
     ],

@@ -29,7 +29,12 @@ import { computeObservationQuality } from './quality-scoring.js';
 /** SQLite `datetime('now')` shape, the format the project brain writers use. */
 const nowSql = (): string => new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-async function globalNativeDb(): Promise<DatabaseSync> {
+/**
+ * Read the owner store via its shared handle. Writes must use a capture frame.
+ * @returns Native main-brain connection.
+ * @internal
+ */
+export async function globalNativeDb(): Promise<DatabaseSync> {
   const { getDualScopeNativeDb, openDualScopeDb } = await import('../store/dual-scope-db.js');
   return getDualScopeNativeDb(await openDualScopeDb('global'));
 }

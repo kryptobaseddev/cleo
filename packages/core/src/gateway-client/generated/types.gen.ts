@@ -7372,6 +7372,51 @@ export type MutateOrchestrateParallelResponses = {
 
 export type MutateOrchestrateParallelResponse = MutateOrchestrateParallelResponses[keyof MutateOrchestrateParallelResponses];
 
+export type MutateMemoryUsageReportData = {
+    body: {
+        /**
+         * Existing memory ID
+         */
+        memoryId: string;
+        /**
+         * Existing task in the current project
+         */
+        taskId: string;
+        /**
+         * True if applied, false if explicitly unused
+         */
+        used: boolean;
+        /**
+         * project or global
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/usage.report';
+};
+
+export type MutateMemoryUsageReportResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryUsageReportResponse = MutateMemoryUsageReportResponses[keyof MutateMemoryUsageReportResponses];
+
 export type MutateMemoryObserveData = {
     body: {
         /**
@@ -7618,7 +7663,12 @@ export type MutateMemoryGraphRemoveResponses = {
 export type MutateMemoryGraphRemoveResponse = MutateMemoryGraphRemoveResponses[keyof MutateMemoryGraphRemoveResponses];
 
 export type QueryMemoryQualityData = {
-    body?: never;
+    body?: {
+        /**
+         * project or global for owner memory use in this project
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/quality';

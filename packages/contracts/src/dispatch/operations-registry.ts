@@ -4685,6 +4685,38 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'mutate',
     domain: 'memory',
+    operation: 'usage.report',
+    description: 'Record explicit use or non-use of an existing memory for a project task',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['memoryId', 'taskId', 'used'],
+    params: [
+      {
+        name: 'memoryId',
+        type: 'string',
+        required: true,
+        description: 'Existing memory ID',
+        cli: { positional: true },
+      },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Existing task in the current project',
+      },
+      {
+        name: 'used',
+        type: 'boolean',
+        required: true,
+        description: 'True if applied, false if explicitly unused',
+      },
+      { name: 'scope', type: 'string', required: false, description: 'project or global' },
+    ] satisfies ParamDef[],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
     operation: 'observe',
     description: 'memory.observe (mutate) — save observation to brain.db',
     tier: 0,
@@ -4849,7 +4881,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'project or global for owner memory use in this project',
+      },
+    ] satisfies ParamDef[],
   },
   {
     gateway: 'query',

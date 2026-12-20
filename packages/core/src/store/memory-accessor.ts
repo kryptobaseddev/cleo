@@ -1749,22 +1749,33 @@ export interface GlobalDecisionInsert {
 /**
  * Run one write on the global store inside `BEGIN IMMEDIATE` and one capture
  * frame, so the sealer seals it as one transaction (no frame when capture is off).
+ * @param write - Synchronous operation in the open frame.
+ * @param busyTimeoutMs - Optional shorter lock wait for best-effort telemetry.
+ * @returns The operation result after commit.
+ * @internal
  */
-async function inGlobalCaptureFrame<T>(write: (db: DatabaseSync) => T): Promise<T> {
+export async function inGlobalCaptureFrame<T>(
+  write: (db: DatabaseSync) => T,
+  busyTimeoutMs?: number,
+): Promise<T> {
   const { getDualScopeNativeDb, openDualScopeDb } = await import('./dual-scope-db.js');
   const { finishCaptureFrame, openCaptureFrame } = await import('./sync/capture.js');
   const { currentWriteActorJson } = await import('./sync/write-actor.js');
   const db = getDualScopeNativeDb(await openDualScopeDb('global'));
-  db.exec('BEGIN IMMEDIATE');
+  const { withImmediateTransaction } = await import('./sync/clock-store.js');
+  const prior =
+    busyTimeoutMs === undefined ? undefined : db.prepare('PRAGMA busy_timeout').get()?.timeout;
   try {
-    const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
-    const out = write(db);
-    finishCaptureFrame(db, frame);
-    db.exec('COMMIT');
-    return out;
-  } catch (err) {
-    if (db.isTransaction) db.exec('ROLLBACK');
-    throw err;
+    if (typeof prior === 'number' && Number.isSafeInteger(busyTimeoutMs))
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    return withImmediateTransaction(db, () => {
+      const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
+      const out = write(db);
+      finishCaptureFrame(db, frame);
+      return out;
+    });
+  } finally {
+    if (typeof prior === 'number') db.exec(`PRAGMA busy_timeout = ${prior}`);
   }
 }
 

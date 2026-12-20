@@ -10,7 +10,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { typedAll, typedGet } from '../../store/typed-query.js';
 import type { UsageLogRow } from '../quality-feedback.js';
@@ -85,6 +85,279 @@ describe('Memory Quality Feedback', () => {
 
     beforeEach(async () => {
       db = await seedContext(tempDir, projectId, 'O-explicit', 'T100');
+    });
+
+    describe('global source-bound explicit use', () => {
+      let global: DatabaseSync;
+      let memoryId: string;
+      const base = { scope: 'global', taskId: 'T100' } as const;
+      const otherId = 'cbd4d431-9c90-4461-b607-7661f641f849';
+      beforeEach(async () => {
+        const { _resetDualScopeDbCache, openDualScopeDb, getDualScopeNativeDb } = await import(
+          '../../store/dual-scope-db.js'
+        );
+        const { observeGlobalBrain } = await import('../global-brain.js');
+        vi.stubEnv('CLEO_HOME', join(tempDir, 'home'));
+        _resetDualScopeDbCache('global');
+        global = getDualScopeNativeDb(await openDualScopeDb('global'));
+        expect(global.prepare('PRAGMA database_list').get()?.file).toContain(
+          join('home', 'cleo.db'),
+        );
+        memoryId = (
+          await observeGlobalBrain({
+            type: 'lesson',
+            title: 'Use the portable identity',
+            text: 'Recover the linked origin for project receipts.',
+          })
+        ).id;
+      });
+      afterEach(async () => {
+        const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
+        _resetDualScopeDbCache('global');
+        vi.unstubAllEnvs();
+      });
+
+      it.each([
+        true,
+        false,
+      ])('persists used=%s across reopen, separates equal task IDs and deduplicates retries', async (used) => {
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        const { _resetDualScopeDbCache, openDualScopeDb, getDualScopeNativeDb } = await import(
+          '../../store/dual-scope-db.js'
+        );
+        const report = { ...base, memoryId, used };
+        const receipt = await reportMemoryUsage(tempDir, report);
+        expect(receipt).toMatchObject({
+          ...report,
+          projectId,
+          projectRoot: tempDir,
+          outcome: 'unknown',
+        });
+        _resetDualScopeDbCache('global');
+        expect(global.isOpen).toBe(false);
+        global = getDualScopeNativeDb(await openDualScopeDb('global'));
+        expect(global.prepare('SELECT * FROM brain_usage_log').get()).toMatchObject({
+          id: receipt.usageId,
+          entry_id: memoryId,
+          task_id: projectId + ':T100',
+          used: Number(used),
+          outcome: 'unknown',
+          uid: expect.any(String),
+        });
+        expect(await reportMemoryUsage(tempDir, report)).toEqual(receipt);
+        const other = join(tempDir, 'other');
+        await seedContext(other, otherId, 'O-foreign', 'T100');
+        expect(await reportMemoryUsage(other, report)).toMatchObject({ projectId: otherId });
+        expect(usageCount(global)).toBe(2);
+        expect(usageCount(db)).toBe(0);
+        await reportMemoryUsage(tempDir, { ...report, used: !used });
+        expect(usageCount(global)).toBe(3);
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          projectId,
+          reports: 1,
+          used: Number(!used),
+          unused: Number(used),
+          knownOutcomes: 0,
+          successful: 0,
+          recordedRetrievals: 0,
+        });
+        expect(await getGlobalMemoryUsage(other)).toMatchObject({
+          projectId: otherId,
+          reports: 1,
+          used: Number(used),
+        });
+      });
+
+      it('keeps missing reports, explicit unused, unknown outcomes and dropped telemetry distinct', async () => {
+        const { memoryFind, memoryFetch } = await import('../engine-compat.js');
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        expect(
+          await memoryFind({ query: 'portable identity', lessons: true, compact: true }, tempDir),
+        ).toMatchObject({
+          success: true,
+          data: { results: [{ id: memoryId, scope: 'global' }], globalRetrieval: 'recorded' },
+        });
+        expect(await memoryFetch({ ids: [memoryId, 'O-absent'] }, tempDir)).toMatchObject({
+          success: true,
+          data: { globalRetrieval: 'recorded' },
+        });
+        expect(global.prepare('SELECT query FROM brain_retrieval_log').all()).toEqual(
+          Array(2).fill({ query: 'project:' + projectId }),
+        );
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          recordedRetrievals: 2,
+          distinctRetrieved: 1,
+          unreportedRetrieved: 1,
+          reports: 0,
+          used: 0,
+          unused: 0,
+        });
+        await reportMemoryUsage(tempDir, { ...base, memoryId, used: false });
+        global.exec(
+          'CREATE TRIGGER drop_log BEFORE INSERT ON brain_retrieval_log BEGIN SELECT RAISE(IGNORE); END',
+        );
+        expect(await memoryFind({ query: 'portable identity' }, tempDir)).toMatchObject({
+          success: true,
+          data: { globalRetrieval: 'unrecorded' },
+        });
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          recordedRetrievals: 2,
+          unreportedRetrieved: 0,
+          reports: 1,
+          unused: 1,
+          used: 0,
+          knownOutcomes: 0,
+          successful: 0,
+        });
+      });
+
+      it('global source-bound explicit use', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        const { resolveStoreOwnerRoot } = await import('../../project-scope.js');
+        const { memoryFetch } = await import('../engine-compat.js');
+        const checkout = join(tempDir, 'linked');
+        await mkdir(join(checkout, '.cleo'), { recursive: true });
+        await mkdir(join(tempDir, '.git', 'worktrees', 'linked'), { recursive: true });
+        await writeFile(join(tempDir, '.cleo', 'project-info.json'), JSON.stringify({ projectId }));
+        await writeFile(
+          join(checkout, '.git'),
+          'gitdir: ' + join(tempDir, '.git', 'worktrees', 'linked') + '\n',
+        );
+        await writeFile(join(checkout, '.cleo', 'project-id'), otherId + '\n');
+        expect(resolveStoreOwnerRoot(checkout)).toBe(tempDir);
+        const report = { ...base, memoryId, used: true };
+        await expect(reportMemoryUsage(checkout, report)).rejects.toThrow(/identity/);
+        await expect(getGlobalMemoryUsage(checkout)).rejects.toThrow(/identity/);
+        expect(await memoryFetch({ ids: [memoryId] }, checkout)).toMatchObject({
+          success: true,
+          data: { globalRetrieval: 'unrecorded' },
+        });
+        expect(usageCount(global)).toBe(0);
+        await writeFile(join(checkout, '.cleo', 'project-id'), projectId + '\n');
+        const receipt = await reportMemoryUsage(checkout, report);
+        expect(receipt).toMatchObject({
+          ...report,
+          projectRoot: tempDir,
+          projectId,
+          outcome: 'unknown',
+        });
+        expect(
+          global.prepare('SELECT task_id FROM brain_usage_log WHERE id=?').get(receipt.usageId),
+        ).toEqual({ task_id: projectId + ':T100' });
+      });
+
+      it('does not credit a report made later in the same second as completion', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage, trackTaskMemoryOutcome } = await import(
+          '../quality-feedback.js'
+        );
+        const clock = new Date('2026-12-18T12:00:00.800Z');
+        db.exec(
+          "UPDATE tasks_tasks SET status='done',pipeline_stage='contribution',completed_at='2026-12-18T12:00:00.100Z' WHERE id='T100'",
+        );
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          vi.setSystemTime(clock);
+          await reportMemoryUsage(tempDir, { ...base, memoryId, used: true });
+          await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+          expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ used: 1, successful: 0 });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('associates a real merge-close completion without the CLI dispatch handler', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        const { defaultMergeCloseDeps } = await import('../../tasks/merge-close.js');
+        const { awaitBackgroundOps } = await import('../../store/background-ops.js');
+        db.prepare("UPDATE tasks_tasks SET acceptance_json=? WHERE id='T100'").run(
+          JSON.stringify(['persist the report', 'close via merge', 'recover the outcome']),
+        );
+        await reportMemoryUsage(tempDir, { ...base, memoryId, used: true });
+        expect(await defaultMergeCloseDeps.complete(tempDir, 'T100', 321)).toEqual({ ok: true });
+        await awaitBackgroundOps();
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ used: 1, successful: 1 });
+        await reportMemoryUsage(tempDir, { ...base, memoryId, used: false });
+        expect(await defaultMergeCloseDeps.complete(tempDir, 'T100', 321)).toEqual({ ok: true });
+        await awaitBackgroundOps();
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ unused: 1, successful: 0 });
+      });
+
+      it('correlates only a committed completion with the latest positive report, without changing verification', async () => {
+        const { getGlobalMemoryUsage, reportMemoryUsage, trackTaskMemoryOutcome } = await import(
+          '../quality-feedback.js'
+        );
+        const report = { ...base, memoryId, used: true };
+        const receipt = await reportMemoryUsage(tempDir, report);
+        await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          knownOutcomes: 0,
+          successful: 0,
+        });
+        db.exec(
+          "UPDATE tasks_tasks SET status='done',pipeline_stage='contribution',completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='T100'",
+        );
+        await trackTaskMemoryOutcome(tempDir, 'T100', 'verified');
+        expect(usageCount(global)).toBe(1);
+        await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+        await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+        expect(await reportMemoryUsage(tempDir, report)).toEqual(receipt);
+        expect(usageCount(global)).toBe(2);
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          reports: 1,
+          used: 1,
+          knownOutcomes: 1,
+          successful: 1,
+        });
+        await reportMemoryUsage(tempDir, { ...report, used: false });
+        await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({
+          reports: 1,
+          used: 0,
+          unused: 1,
+          knownOutcomes: 0,
+          successful: 0,
+        });
+        expect(
+          global.prepare('SELECT verified FROM brain_observations WHERE id=?').get(memoryId)
+            ?.verified,
+        ).toBe(0);
+      });
+
+      it('rejects absent records, invalid scope, forged context and a dropped write without minting a receipt', async () => {
+        const { reportMemoryUsage } = await import('../quality-feedback.js');
+        const valid = { ...base, memoryId, used: true };
+        const original = global
+          .prepare('SELECT * FROM brain_observations WHERE id=?')
+          .get(memoryId);
+        for (const invalid of [
+          { memoryId: 'O-explicit' },
+          { memoryId: 'O-absent' },
+          { memoryId: 'T100' },
+          { taskId: 'T999' },
+          { scope: 'other' },
+          { projectId: otherId },
+          { outcome: 'success' },
+        ]) {
+          await expect(
+            reportMemoryUsage(tempDir, { ...valid, ...invalid } as typeof valid),
+          ).rejects.toThrow();
+        }
+        db.exec('BEGIN');
+        try {
+          await expect(reportMemoryUsage(tempDir, valid)).rejects.toThrow(/commit/);
+        } finally {
+          db.exec('ROLLBACK');
+        }
+        global.exec(
+          'CREATE TRIGGER ignore_usage BEFORE INSERT ON brain_usage_log BEGIN SELECT RAISE(IGNORE); END',
+        );
+        await expect(reportMemoryUsage(tempDir, valid)).rejects.toThrow(/persist/);
+        expect(usageCount(global)).toBe(0);
+        expect(usageCount(db)).toBe(0);
+        expect(global.prepare('SELECT * FROM brain_observations WHERE id=?').get(memoryId)).toEqual(
+          original,
+        );
+      });
     });
 
     it.each([

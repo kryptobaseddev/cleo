@@ -26,7 +26,6 @@ import type { tasks as coreTasks } from '@cleocode/core';
 import { TASKS_SUGGESTED_NEXT_BUILDERS } from '@cleocode/core/dispatch/suggested-next';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
-import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import {
   defineTypedHandler,
   lafsError,
@@ -538,18 +537,6 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       // T14053 — `--no-integrate`
       noIntegrate: params.noIntegrate,
     });
-    // T14759: correlate reported use only after successful completion.
-    // T12217: teardown must settle the write before closing the store.
-    if (result.success) {
-      void trackBackgroundOp(async () => {
-        try {
-          const { trackTaskMemoryOutcome } = await import('@cleocode/core/memory/quality-feedback');
-          await trackTaskMemoryOutcome(projectRoot, params.taskId, 'success');
-        } catch {
-          // Quality tracking errors must never surface to the complete flow
-        }
-      });
-    }
     return wrapCoreResult(result, 'complete');
   },
 

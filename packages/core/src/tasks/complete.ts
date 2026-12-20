@@ -1904,6 +1904,17 @@ export async function taskComplete(
       });
     }
 
+    // Both strict CLI completion and the merge sweep enter here. A retry
+    // above must not give a later memory report credit for earlier work.
+    void trackBackgroundOp(async () => {
+      try {
+        const { trackTaskMemoryOutcome } = await import('../memory/quality-feedback.js');
+        await trackTaskMemoryOutcome(projectRoot, taskId, 'success');
+      } catch {
+        // The task already committed. Feedback is best effort.
+      }
+    });
+
     // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
     // and session_id when the task has none yet (T14718).
     // Best-effort — failure here must not roll back the completion that already landed.
