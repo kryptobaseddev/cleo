@@ -459,14 +459,20 @@ const usageReportCommand = defineCommand({
     if (args.scope !== undefined && args.scope !== 'global' && args.scope !== 'project') {
       throw new CleoError(ExitCode.VALIDATION_ERROR, '--scope must be project or global.');
     }
-    const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-    const receipt = await reportMemoryUsage(getProjectRoot(), {
+    const response = await dispatchRaw('mutate', 'memory', 'usage.report', {
       memoryId: args['memory-id'],
       taskId: args.task,
       used: args.used === 'true',
       ...(args.scope !== undefined ? { scope: args.scope } : {}),
     });
-    cliOutput(receipt, { command: 'memory usage-report', operation: 'memory.usage.report' });
+    if (!response.success) {
+      throw new CleoError(
+        response.error?.exitCode ?? ExitCode.VALIDATION_ERROR,
+        response.error?.message ?? 'Memory report failed.',
+        { codeName: response.error?.code, fix: response.error?.fix },
+      );
+    }
+    cliOutput(response.data, { command: 'memory usage-report', operation: 'memory.usage.report' });
   },
 });
 

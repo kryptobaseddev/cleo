@@ -428,7 +428,7 @@ export class MemoryHandler implements DomainHandler {
         }
 
         case 'quality': {
-          const result = await memoryQualityReport(projectRoot);
+          const result = await memoryQualityReport(projectRoot, paramString(params, 'scope'));
           return wrapResult(result, 'query', 'memory', operation, startTime);
         }
 
@@ -1549,6 +1549,35 @@ export class MemoryHandler implements DomainHandler {
 
     try {
       switch (operation) {
+        case 'usage.report': {
+          const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
+          if (
+            !params ||
+            typeof params.memoryId !== 'string' ||
+            typeof params.taskId !== 'string' ||
+            typeof params.used !== 'boolean' ||
+            (params.scope !== undefined && params.scope !== 'project' && params.scope !== 'global')
+          ) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              'E_INVALID_INPUT',
+              'Expected memoryId, taskId, boolean used and optional project or global scope.',
+              startTime,
+            );
+          }
+          // Preserve all input keys so the strict API can reject invented
+          // project IDs, outcomes and other attempts to change authority.
+          const data = await reportMemoryUsage(projectRoot, {
+            ...params,
+            memoryId: params.memoryId,
+            taskId: params.taskId,
+            used: params.used,
+            scope: params.scope,
+          });
+          return wrapResult({ success: true, data }, 'mutate', 'memory', operation, startTime);
+        }
         case 'observe': {
           const text = paramStringRequired(params, 'text');
           if (!text) {

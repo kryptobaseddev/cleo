@@ -267,6 +267,43 @@ describe('explicit memory-use front door (T15117)', () => {
     });
   });
 
+  it('global source-bound explicit use via the public API and memory adapter', async () => {
+    const { reportMemoryUsage } = await import('@cleocode/core/memory');
+    const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');
+    const { id: memoryId } = await observeGlobalBrain({
+      type: 'lesson',
+      title: 'Persist the source',
+      text: 'Keep the original project identity.',
+    });
+    const handler = new MemoryHandler();
+    const params = { memoryId, taskId: 'T100', scope: 'global', used: false } as const;
+    for (const bad of [
+      { used: 'false' },
+      { projectId: FOREIGN_ID },
+      { outcome: 'success' },
+      { taskId: 'T999' },
+      { scope: 'other' },
+    ]) {
+      expect((await handler.mutate('usage.report', { ...params, ...bad })).success).toBe(false);
+    }
+    expect(await handler.query('quality', { scope: 'global' })).toMatchObject({
+      success: true,
+      data: { reports: 0 },
+    });
+    const first = await handler.mutate('usage.report', params);
+    expect(first).toMatchObject({
+      success: true,
+      data: { ...params, projectId: PROJECT_ID, outcome: 'unknown' },
+    });
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    expect(await reportMemoryUsage(project, params)).toEqual(first.data);
+    expect(await handler.query('quality', { scope: 'global' })).toMatchObject({
+      success: true,
+      data: { projectId: PROJECT_ID, scope: 'global', reports: 1, unused: 1, used: 0 },
+    });
+  });
+
   it('documents true/false, unreported absence and unknown outcome through native help/catalogs', async () => {
     const subs = await (typeof memoryCommand.subCommands === 'function'
       ? memoryCommand.subCommands()
@@ -287,7 +324,7 @@ describe('explicit memory-use front door (T15117)', () => {
     );
     const tools = COMMAND_TOOL_INDEX.find((entry) => entry.name === 'memory');
     expect(tools?.description).toMatch(/usage-report/);
-    expect(tools?.dispatches).not.toContain('memory.usage.report');
+    expect(tools?.dispatches).toContain('memory.usage.report');
     expect(usageCount()).toBe(0);
   });
 

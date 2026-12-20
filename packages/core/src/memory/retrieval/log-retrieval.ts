@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { readPortableProjectId } from '@cleocode/paths';
+import type { BrainCompactHit } from '@cleocode/contracts/memory/search.js';
+
 /**
  * How long a retrieval-log write waits for the write lock (T14202). Past it
  * the row is dropped, never queued or retried: a search (and the CLI's exit,
@@ -106,15 +107,20 @@ function writeRetrievalRow(
 export async function logGlobalRetrieval(
   root: string,
   source: 'find' | 'fetch',
-  hits: readonly { id: string; scope?: string }[],
+  hits: readonly Pick<BrainCompactHit, 'id' | 'scope'>[],
 ) {
   const ids = [...new Set(hits.filter((h) => h.scope === 'global').map((h) => h.id))];
   if (!ids.length) return {};
   try {
-    const identity = readPortableProjectId(root);
-    if (identity.status !== 'valid') return { globalRetrieval: 'unrecorded' };
+    const { readUsageProject } = await import('../quality-feedback.js');
+    const identity = readUsageProject(root);
+    if (!identity) return { globalRetrieval: 'unrecorded' };
     const { inGlobalCaptureFrame } = await import('../../store/memory-accessor.js');
     await inGlobalCaptureFrame((db) => {
+      if (readUsageProject(root)?.projectId !== identity.projectId) {
+        // @sync-invariant none:local-only a change of store owner invalidates source telemetry
+        throw new Error('The project identity changed before logging retrieval.');
+      }
       const written = writeRetrievalRow(db, 'project:' + identity.projectId, ids, source);
       if (Number(written.changes) !== 1) {
         // @sync-invariant none:local-only report missing telemetry when the local insert was ignored

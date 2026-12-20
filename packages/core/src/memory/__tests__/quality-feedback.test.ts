@@ -211,6 +211,77 @@ describe('Memory Quality Feedback', () => {
         });
       });
 
+      it('global source-bound explicit use', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        const { resolveStoreOwnerRoot } = await import('../../project-scope.js');
+        const { memoryFetch } = await import('../engine-compat.js');
+        const checkout = join(tempDir, 'linked');
+        await mkdir(join(checkout, '.cleo'), { recursive: true });
+        await mkdir(join(tempDir, '.git', 'worktrees', 'linked'), { recursive: true });
+        await writeFile(join(tempDir, '.cleo', 'project-info.json'), JSON.stringify({ projectId }));
+        await writeFile(
+          join(checkout, '.git'),
+          'gitdir: ' + join(tempDir, '.git', 'worktrees', 'linked') + '\n',
+        );
+        await writeFile(join(checkout, '.cleo', 'project-id'), otherId + '\n');
+        expect(resolveStoreOwnerRoot(checkout)).toBe(tempDir);
+        const report = { ...base, memoryId, used: true };
+        await expect(reportMemoryUsage(checkout, report)).rejects.toThrow(/identity/);
+        await expect(getGlobalMemoryUsage(checkout)).rejects.toThrow(/identity/);
+        expect(await memoryFetch({ ids: [memoryId] }, checkout)).toMatchObject({
+          success: true,
+          data: { globalRetrieval: 'unrecorded' },
+        });
+        expect(usageCount(global)).toBe(0);
+        await writeFile(join(checkout, '.cleo', 'project-id'), projectId + '\n');
+        const receipt = await reportMemoryUsage(checkout, report);
+        expect(receipt).toMatchObject({
+          ...report,
+          projectRoot: tempDir,
+          projectId,
+          outcome: 'unknown',
+        });
+        expect(
+          global.prepare('SELECT task_id FROM brain_usage_log WHERE id=?').get(receipt.usageId),
+        ).toEqual({ task_id: projectId + ':T100' });
+      });
+
+      it('does not credit a report made later in the same second as completion', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage, trackTaskMemoryOutcome } = await import(
+          '../quality-feedback.js'
+        );
+        const clock = new Date('2026-12-18T12:00:00.800Z');
+        db.exec(
+          "UPDATE tasks_tasks SET status='done',pipeline_stage='contribution',completed_at='2026-12-18T12:00:00.100Z' WHERE id='T100'",
+        );
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          vi.setSystemTime(clock);
+          await reportMemoryUsage(tempDir, { ...base, memoryId, used: true });
+          await trackTaskMemoryOutcome(tempDir, 'T100', 'success');
+          expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ used: 1, successful: 0 });
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('associates a real merge-close completion without the CLI dispatch handler', async () => {
+        const { reportMemoryUsage, getGlobalMemoryUsage } = await import('../quality-feedback.js');
+        const { defaultMergeCloseDeps } = await import('../../tasks/merge-close.js');
+        const { awaitBackgroundOps } = await import('../../store/background-ops.js');
+        db.prepare("UPDATE tasks_tasks SET acceptance_json=? WHERE id='T100'").run(
+          JSON.stringify(['persist the report', 'close via merge', 'recover the outcome']),
+        );
+        await reportMemoryUsage(tempDir, { ...base, memoryId, used: true });
+        expect(await defaultMergeCloseDeps.complete(tempDir, 'T100', 321)).toEqual({ ok: true });
+        await awaitBackgroundOps();
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ used: 1, successful: 1 });
+        await reportMemoryUsage(tempDir, { ...base, memoryId, used: false });
+        expect(await defaultMergeCloseDeps.complete(tempDir, 'T100', 321)).toEqual({ ok: true });
+        await awaitBackgroundOps();
+        expect(await getGlobalMemoryUsage(tempDir)).toMatchObject({ unused: 1, successful: 0 });
+      });
+
       it('correlates only a committed completion with the latest positive report, without changing verification', async () => {
         const { getGlobalMemoryUsage, reportMemoryUsage, trackTaskMemoryOutcome } = await import(
           '../quality-feedback.js'
@@ -223,7 +294,7 @@ describe('Memory Quality Feedback', () => {
           successful: 0,
         });
         db.exec(
-          "UPDATE tasks_tasks SET status='done',pipeline_stage='contribution',completed_at=datetime('now') WHERE id='T100'",
+          "UPDATE tasks_tasks SET status='done',pipeline_stage='contribution',completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='T100'",
         );
         await trackTaskMemoryOutcome(tempDir, 'T100', 'verified');
         expect(usageCount(global)).toBe(1);

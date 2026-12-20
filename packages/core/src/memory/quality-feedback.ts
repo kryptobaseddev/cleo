@@ -34,7 +34,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
-import { captureProjectScope, worktreeScope } from '../project-scope.js';
+import { captureProjectScope, resolveStoreOwnerRoot, worktreeScope } from '../project-scope.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
 
 // ============================================================================
@@ -171,6 +171,28 @@ function invalidUsageReport(message: string): CleoError {
   });
 }
 
+/**
+ * Resolve the same root as the project task store. A linked checkout may
+ * inherit the parent's declaration, but may never substitute a different ID.
+ * @param root - Captured working directory.
+ * @returns Validated store owner, or null for missing or conflicting identity.
+ * @internal
+ */
+export function readUsageProject(root: string) {
+  const projectRoot = resolveStoreOwnerRoot(root);
+  const owner = readPortableProjectId(projectRoot);
+  if (owner.status !== 'valid') return null;
+  if (projectRoot !== root) {
+    const checkout = readPortableProjectId(root);
+    if (
+      checkout.status === 'invalid' ||
+      (checkout.status === 'valid' && checkout.projectId !== owner.projectId)
+    )
+      return null;
+  }
+  return { projectRoot, projectId: owner.projectId };
+}
+
 // Match the two owner record types exposed by fetchGlobalBrain.
 function hasGlobalMemory(db: DatabaseSync, id: string): boolean {
   if (id.startsWith('O-'))
@@ -192,8 +214,8 @@ export async function getGlobalMemoryUsage(projectRoot: string): Promise<MemoryU
   const { globalNativeDb } = await import('./global-brain.js');
   const db = await globalNativeDb();
   scope.execution?.assertActive();
-  const identity = readPortableProjectId(scope.worktreeRoot);
-  if (identity.status !== 'valid') {
+  const identity = readUsageProject(scope.worktreeRoot);
+  if (!identity) {
     // @sync-invariant none:local-only an invalid identity cannot select project metrics
     throw invalidUsageReport('Global memory metrics require a valid project identity.');
   }
@@ -270,8 +292,8 @@ export async function reportMemoryUsage(
   }
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
   const root = scope.worktreeRoot;
-  const identity = readPortableProjectId(root);
-  if (identity.status !== 'valid') {
+  const identity = readUsageProject(root);
+  if (!identity) {
     // @sync-invariant none:local-only identity files bind this local report's source
     throw invalidUsageReport('Explicit memory-use reporting requires a valid project identity.');
   }
@@ -288,8 +310,11 @@ export async function reportMemoryUsage(
         // @sync-invariant none:local-only a still uncommitted project task cannot authorize a global write
         throw invalidUsageReport('An explicit memory-use report must own its commit.');
       }
-      const currentIdentity = readPortableProjectId(root);
-      if (currentIdentity.status !== 'valid' || currentIdentity.projectId !== identity.projectId) {
+      const currentIdentity = readUsageProject(root);
+      if (
+        currentIdentity?.projectId !== identity.projectId ||
+        currentIdentity.projectRoot !== identity.projectRoot
+      ) {
         // @sync-invariant none:local-only the captured report source must retain its local identity
         throw invalidUsageReport('The report project identity changed before persistence.');
       }
@@ -337,7 +362,8 @@ export async function reportMemoryUsage(
           : undefined;
       let row = latest;
       if (!row || row.used !== Number(used) || row.outcome !== 'unknown') {
-        const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const instant = new Date().toISOString();
+        const now = store === 'global' ? instant : instant.replace('T', ' ').slice(0, 19);
         const written = usageInsert(db).run(memoryId, taskKey, Number(used), 'unknown', now);
         row = typedGet<UsageLogRow>(
           db.prepare('SELECT * FROM main.brain_usage_log WHERE id = ?'),
@@ -363,7 +389,7 @@ export async function reportMemoryUsage(
         ...(store === 'global' ? { scope: store } : {}),
         usageId: row.id,
         projectId: identity.projectId,
-        projectRoot: root,
+        projectRoot: identity.projectRoot,
         memoryId: row.entry_id,
         taskId,
         used: row.used === 1,
@@ -527,8 +553,8 @@ export async function trackTaskMemoryOutcome(
   }
   withImmediateTransaction(nativeDb, correlate);
   if (outcome !== 'success') return;
-  const identity = readPortableProjectId(projectRoot);
-  if (identity.status !== 'valid') return;
+  const identity = readUsageProject(projectRoot);
+  if (!identity) return;
   const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
   const { existsSync } = await import('node:fs');
   if (!existsSync(resolveDualScopeDbPath('global'))) return;
@@ -540,16 +566,17 @@ export async function trackTaskMemoryOutcome(
   const { inGlobalCaptureFrame } = await import('../store/memory-accessor.js');
   const { RETRIEVAL_LOG_BUSY_TIMEOUT_MS } = await import('./retrieval/log-retrieval.js');
   await inGlobalCaptureFrame((db) => {
-    const current = readPortableProjectId(projectRoot);
+    const current = readUsageProject(projectRoot);
     if (
-      current.status !== 'valid' ||
+      !current ||
+      current.projectRoot !== identity.projectRoot ||
       current.projectId !== identity.projectId ||
       nativeDb.isTransaction
     )
       return;
     const task = nativeDb
       .prepare(
-        "SELECT datetime(completed_at) AS completed FROM main.tasks_tasks WHERE id=? AND status='done'",
+        "SELECT completed_at AS completed FROM main.tasks_tasks WHERE id=? AND status='done'",
       )
       .get(taskId);
     if (typeof task?.completed !== 'string') return;
@@ -558,7 +585,7 @@ export async function trackTaskMemoryOutcome(
     const entries = typedAll<Pick<UsageLogRow, 'entry_id'>>(
       db.prepare(`SELECT entry_id FROM main.brain_usage_log
       WHERE id IN (SELECT max(id) FROM main.brain_usage_log WHERE task_id=? GROUP BY entry_id)
-      AND used=1 AND outcome='unknown' AND datetime(created_at)<=?`),
+      AND used=1 AND outcome='unknown' AND julianday(created_at)<=julianday(?)`),
       taskKey,
       task.completed,
     );

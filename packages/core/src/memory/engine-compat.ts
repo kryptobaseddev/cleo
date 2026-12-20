@@ -2443,7 +2443,8 @@ export async function memoryGraphRemove(
  * quality score distribution, and noise ratio.
  *
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult containing a MemoryQualityReport object
+ * @param scope - The project store (default) or the owner store for this project.
+ * @returns EngineResult containing the selected quality metrics.
  *
  * @example
  * ```typescript
@@ -2451,11 +2452,17 @@ export async function memoryGraphRemove(
  * if (result.success) console.log(result.data.noiseRatio);
  * ```
  */
-export async function memoryQualityReport(projectRoot?: string): Promise<EngineResult> {
+export async function memoryQualityReport(
+  projectRoot?: string,
+  scope?: string,
+): Promise<EngineResult> {
+  const scopeError = invalidScope(scope);
+  if (scopeError) return scopeError;
   try {
     const root = resolveRoot(projectRoot);
-    const { getMemoryQualityReport } = await import('./quality-feedback.js');
-    const report = await getMemoryQualityReport(root);
+    const { getMemoryQualityReport, getGlobalMemoryUsage } = await import('./quality-feedback.js');
+    const report =
+      scope === 'global' ? await getGlobalMemoryUsage(root) : await getMemoryQualityReport(root);
     return { success: true, data: report };
   } catch (error) {
     return {
