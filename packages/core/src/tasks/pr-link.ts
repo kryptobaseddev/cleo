@@ -212,18 +212,54 @@ export async function linkTaskPr(
   deps: PrLinkDeps = defaultPrLinkDeps,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TaskPrLink> {
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  if ((await (await getTaskAccessor(projectRoot)).loadSingleTask(input.taskId)) === null)
-    // @sync-invariant none:input-shape an unknown task is refused before anything is written
-    throw new CleoError(ExitCode.NOT_FOUND, `Task ${input.taskId} not found`, {
-      fix: 'cleo find "<title words>" --include-archive',
-    });
-  const snap = await deps.readPr(projectRoot, input.prNumber);
-  return appendLink(
+  const [link] = await linkPrToTasks(
     projectRoot,
-    { taskId: input.taskId, prNumber: input.prNumber, ...snap, source: 'link' },
+    { taskIds: [input.taskId], prNumber: input.prNumber },
+    deps,
     env,
   );
+  return link;
+}
+
+/**
+ * Record a single PR snapshot for every distinct task in the selection.
+ * Validate all tasks before the first write. Audit appends remain per task.
+ *
+ * @param projectRoot - Project root.
+ * @param input - Task IDs and the PR they share.
+ * @param deps - GitHub access.
+ * @param env - Environment identifying the actor.
+ * @returns Stored links in first-seen task order.
+ */
+export async function linkPrToTasks(
+  projectRoot: string,
+  input: { taskIds: readonly string[]; prNumber: number },
+  deps: PrLinkDeps = defaultPrLinkDeps,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<TaskPrLink[]> {
+  const ids = new Set(input.taskIds);
+  if (!ids.size) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  for (const taskId of ids) {
+    if ((await accessor.loadSingleTask(taskId)) === null)
+      // @sync-invariant none:input-shape an unknown task is refused before anything is written
+      throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} not found`, {
+        fix: 'cleo find "<title words>" --include-archive',
+      });
+  }
+  const snap = await deps.readPr(projectRoot, input.prNumber);
+  const links: TaskPrLink[] = [];
+  for (const taskId of ids) {
+    links.push(
+      await appendLink(
+        projectRoot,
+        { taskId, prNumber: input.prNumber, ...snap, source: 'link' },
+        env,
+      ),
+    );
+  }
+  return links;
 }
 
 /** The outcome of refreshing one linked PR. */

@@ -284,6 +284,8 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
       [...args],
       {
         timeout: opts?.timeoutMs ?? AGENTMBX_TIMEOUT_MS,
+        // A read-only probe that ignores SIGTERM must not keep the caller alive.
+        killSignal: args[0] === 'search' || args[0] === 'status' ? 'SIGKILL' : 'SIGTERM',
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },

@@ -136,21 +136,17 @@ export interface TasksListResult {
 /**
  * Parameters for `tasks.find`.
  *
- * @remarks
- * Re-synced to match `taskFind(projectRoot, query, limit, options)` in the
- * dispatch layer. Legacy contract exposed only `{query, limit}` and hid
- * the 7 additional filter options agents actually need.
- *
- * @task T963 — contract↔impl drift reconciliation (T910 audit)
+ * Supply text, an ID or a filter (status, kind, label, parent or urgent=true).
+ * The search engine rejects requests without a selector.
  */
 export interface TasksFindParams {
-  /** Free-text search query. @task T963 */
-  query: string;
+  /** Free-text search query or full task ID. */
+  query?: string;
   /** Max results. @task T963 */
   limit?: number;
-  /** Exact task ID lookup (bypasses search). @task T963 */
+  /** Case-insensitive task ID fragment. */
   id?: string;
-  /** When true, require exact string match instead of fuzzy. @task T963 */
+  /** Require a case-sensitive full title match. */
   exact?: boolean;
   /** Explicitly allow character-subsequence matching. Default is lexical. */
   fuzzy?: boolean;

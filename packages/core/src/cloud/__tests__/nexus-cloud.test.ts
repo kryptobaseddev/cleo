@@ -8,11 +8,22 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { listReplicas, reconcileDue } from '../../store/sync/replica.js';
+import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
@@ -42,6 +53,7 @@ import {
   NexusDeviceStore,
 } from '../nexus-device.js';
 import { nexusApiErrorToAccountError } from '../nexus-enrol.js';
+import { linkProjectToNexus, readNexusProjectLink } from '../nexus-link.js';
 
 const API = 'https://api.nexus.test';
 const USER = '0198a1b2-0000-7000-8000-0000000000aa';
@@ -67,7 +79,7 @@ function ok(data: object): Response {
   return json(200, { success: true, data, meta: { requestId: 'r' } });
 }
 
-function fail(status: number, code: string, details?: Record<string, string>): Response {
+function fail(status: number, code: string, details?: Record<string, string | boolean>): Response {
   return json(status, {
     success: false,
     error: {
@@ -203,6 +215,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (savedFlag === undefined) delete process.env[NEXUS_DEVICE_ENV];
   else process.env[NEXUS_DEVICE_ENV] = savedFlag;
   if (savedHome === undefined) delete process.env['CLEO_HOME'];
@@ -543,10 +556,163 @@ describe('cloud status (E3, §4.4)', () => {
     expect(result.warnings.map((w) => w.code)).toContain(W_NEXUS_STATUS_HOLDERS);
   });
 
+  it('keeps an existing link across a home switch and changes the replica exactly once with --rebind', async () => {
+    vi.stubEnv('XDG_STATE_HOME', join(base, 'state'));
+    await signIn();
+    let switchDuringRegistration = false;
+    const other = join(base, 'other');
+    const server = mockServer({
+      '/v1/projects': () => {
+        if (switchDuringRegistration) process.env['CLEO_HOME'] = other;
+        return ok({ project: projectDetail.project, streamId: projectDetail.stream.streamId });
+      },
+      [`/v1/projects/${PROJECT_ID}/replicas`]: () => ok({ replicaId: REPLICA }),
+    });
+    const options = { ...opts(server.fetch), cliVersion: 'test' };
+    const first = await linkProjectToNexus(options);
+    expect(first.replica?.replicaId).toBeTruthy();
+    expect((await linkProjectToNexus(options)).replica?.replicaId).toBe(first.replica?.replicaId);
+    const original = readNexusProjectLink(projectRoot, API);
+
+    switchDuringRegistration = true;
+    const race = await failure(linkProjectToNexus(options));
+    expect(race.code).toBe('E_NEXUS_REPLICA_HOME');
+    expect(race.fix).toContain(`cleo project link --rebind --api-url ${API}`);
+    expect(race.fix).toContain(`cleo project link --api-url ${API}`);
+    const calls = server.calls.length;
+    expect((await failure(linkProjectToNexus(options))).code).toBe('E_NEXUS_REPLICA_HOME');
+    expect(server.calls).toHaveLength(calls);
+    expect(readNexusProjectLink(projectRoot, API)).toEqual(original);
+
+    const next = await linkProjectToNexus({ ...options, rebind: true });
+    expect(next.replica?.reboundFrom).toBe(first.replica?.replicaId);
+    expect(next.replica?.replicaId).not.toBe(first.replica?.replicaId);
+    const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'), { readOnly: true });
+    try {
+      expect(listReplicas(db)).toHaveLength(2);
+      expect(reconcileDue(db)).toMatchObject({
+        from: first.replica?.replicaId,
+        to: next.replica?.replicaId,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    'explicit rebind',
+    'revoked holder',
+  ])('keeps unsent edits due for replay on %s', async (route) => {
+    vi.stubEnv('XDG_STATE_HOME', join(base, 'state'));
+    await signIn();
+    let attaches = 0;
+    const server = mockServer({
+      '/v1/projects': () =>
+        ok({ project: projectDetail.project, streamId: projectDetail.stream.streamId }),
+      [`/v1/projects/${PROJECT_ID}/replicas`]: () => {
+        attaches++;
+        return route === 'revoked holder' && attaches === 2
+          ? fail(409, 'E_CONFLICT', { holderState: 'revoked', holderSameUser: true })
+          : ok({ replicaId: REPLICA });
+      },
+    });
+    const options = { ...opts(server.fetch), cliVersion: 'test' };
+    const first = await linkProjectToNexus(options);
+    const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+    try {
+      setCaptureEnabled(db, 'project', true);
+      db.exec(
+        "INSERT INTO tasks_tasks (id, title, type, status) VALUES ('T1', 'unsent', 'task', 'pending')",
+      );
+      const edits = db.prepare("SELECT state FROM _sync_capture WHERE tbl = 'tasks_tasks'");
+      expect(edits.all()).toEqual([{ state: 'live' }]);
+      const next = await linkProjectToNexus({ ...options, rebind: route === 'explicit rebind' });
+      expect(next.replica?.reboundFrom).toBe(first.replica?.replicaId);
+      expect(edits.all()).toEqual([{ state: 'inherited' }]);
+      expect(reconcileDue(db)).toMatchObject({
+        from: first.replica?.replicaId,
+        to: next.replica?.replicaId,
+      });
+      expect(attaches).toBe(route === 'explicit rebind' ? 2 : 3);
+    } finally {
+      db.close();
+    }
+  });
+
   it('reports ok for a linked project with a bound replica, sending projectId and replicaId', async () => {
     await signIn();
-    linkProject();
     bindReplica();
+    // Legacy stores had no binding_home. The binding home's registry witnessed this nonce and file,
+    // and on Linux shared XDG state the project link + sealed Nexus device identify the home.
+    vi.stubEnv('HOME', base);
+    vi.stubEnv('USERPROFILE', base);
+    vi.stubEnv('XDG_STATE_HOME', join(base, 'state'));
+    const owner = join(base, '.cleo');
+    mkdirSync(owner, { mode: 0o700 });
+    const ownerDevice = '0198a1b2-0000-7000-8000-0000000000d9';
+    const ownerEnc = generateX25519();
+    const ownerSig = generateEd25519();
+    const ownerStore = new NexusDeviceStore(join(owner, 'nexus-device.json'), {
+      cleoHome: owner,
+      lockWaitMs: 10_000,
+    });
+    await ownerStore.update((tx) => {
+      tx.set(
+        API,
+        USER,
+        applyEnrolment(
+          tx.get(API, USER),
+          new NexusDeviceEnrolment({
+            deviceId: ownerDevice,
+            keys: {
+              encryption: {
+                publicKey: ownerEnc.publicKey.toString('base64'),
+                privateKey: ownerEnc.privateKey.toString('base64'),
+              },
+              signing: {
+                publicKey: ownerSig.publicKey.toString('base64'),
+                privateKey: ownerSig.privateKey.toString('base64'),
+              },
+            },
+            credential: {
+              credentialId: '0198a1b2-0000-7000-8000-0000000000c9',
+              token: `cnx_d1_${randomBytes(32).toString('base64url')}`,
+              profile: 'device',
+              scopes: ['account:read', 'devices:read', 'projects:read'],
+              createdAt: NOW,
+            },
+          }),
+        ),
+      );
+    });
+    writeFileSync(
+      join(projectRoot, '.cleo', 'nexus-link.json'),
+      JSON.stringify({
+        version: 1,
+        links: {
+          [API]: {
+            apiUrl: API,
+            localProjectId: PROJECT_ID,
+            remoteProjectId: PROJECT_ID,
+            organizationId: ORG,
+            label: 'proj',
+            streamId: `project:${PROJECT_ID}`,
+            linkedAt: NOW,
+            replicaId: REPLICA,
+            nexusDeviceId: ownerDevice,
+            attachedAt: NOW,
+          },
+        },
+      }),
+    );
+    vi.stubEnv('CLEO_HOME', owner);
+    const registry = ReplicaRegistry.forDevice('host');
+    registry.upsert(REPLICA, {
+      scope: 'project',
+      nonce: 'n',
+      dbRealpath: realpathSync(join(projectRoot, '.cleo', 'cleo.db')),
+    });
+    vi.stubEnv('CLEO_HOME', home);
     const server = mockServer({ '/v1/status': () => ok(remote) });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.verdict).toBe('ok');
@@ -565,6 +731,7 @@ describe('cloud status (E3, §4.4)', () => {
       profile: 'device',
       projectId: PROJECT_ID,
       replicaId: REPLICA,
+      replicaBinding: { boundDeviceId: 'host', boundHome: realpathSync(owner), matches: false },
     });
     expect(result.local.linkPath).toContain('nexus-link.json');
     const q = server.calls[0]?.url.searchParams;
@@ -697,6 +864,10 @@ describe('cloud status (E3, §4.4)', () => {
     expect(result.verdict).toBe('attention');
     expect(codes).toContain(W_NEXUS_REPLICA_UNREADABLE);
     expect(codes).not.toContain(W_NEXUS_NO_REPLICA);
+    expect((await failure(linkProjectToNexus(opts(server.fetch)))).code).toBe(
+      'E_NEXUS_REPLICA_HOME',
+    );
+    expect(server.calls.every((call) => call.method === 'GET')).toBe(true);
   });
 
   it('review LOW-1: no -wal and a read-only .cleo directory skips the open (no sidecars)', async () => {

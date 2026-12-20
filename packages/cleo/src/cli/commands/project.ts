@@ -331,7 +331,7 @@ const linkSubCommand = defineCommand({
     rebind: {
       type: 'boolean',
       description:
-        'Use only after E_NEXUS_REPLICA_COPIED: give this copy of the project a new replica id before attaching it (this machine was re-enrolled, or the store was copied). Each run mints a new id and leaves the old one on the server as stale history.',
+        'Give this copy a new replica id before attaching it. To keep an existing replica, use the CLEO home identified by cleo cloud status and omit --rebind. Each run mints a new id and leaves the old one on the server as stale history.',
     },
     'api-url': NEXUS_API_URL_ARG,
     json: { type: 'boolean', description: 'Output raw JSON envelope.', default: false },

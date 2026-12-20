@@ -413,7 +413,7 @@ export interface ResumeMergeQueue {
   /** True when merge evaluation ran. A live list can still supply navigation when false. */
   available: boolean;
   /** Whether open heads were read independently of the merge decision. */
-  listing?: 'live' | 'unavailable' | 'disabled';
+  listing?: 'live' | 'cached' | 'unavailable' | 'disabled';
   /** The open PR listing reached its limit and may omit more heads. */
   possiblyTruncated?: boolean;
   /** Why it is unavailable. */

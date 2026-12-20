@@ -36,7 +36,7 @@ export const opsCommand = defineCommand({
     command: {
       type: 'string',
       description:
-        'With --tree: keep only this top-level CLI command and the operations it dispatches to',
+        "With --tree, select a root with its operations or a quoted path such as 'memory find' for just that subtree. Use --domain and --mcp-only with roots only.",
     },
     'mcp-only': {
       type: 'boolean',

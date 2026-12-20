@@ -59,6 +59,8 @@ interface PrintedRun {
   dirty: string;
   tree: string;
   checkout: string;
+  store: string;
+  evidence: string;
   status: number | null;
   stderr: string;
 }
@@ -82,7 +84,7 @@ function stubCleo(pkgDir: string, dep: string, verifyTail: string): NodeJS.Proce
       `resolves=$(cd ${pkgDir} && node -e "try{require.resolve('${dep}');process.stdout.write('yes')}catch{process.stdout.write('no')}")`,
       'dirty=$(git status --porcelain --untracked-files=no)',
       'tree=$(git rev-parse HEAD^{tree})',
-      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" > ${JSON.stringify(report())}`,
+      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s","store":"%s","evidence":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" "$CLEO_PROJECT_ROOT" "$CLEO_EVIDENCE_GIT_ROOT" > ${JSON.stringify(report())}`,
       // T15068: keep the checkout's scratch record, which the cleanup removes.
       `cp "$PWD.json" ${JSON.stringify(join(base, 'record.json'))} 2>/dev/null || true`,
       verifyTail,
@@ -115,8 +117,9 @@ function runPrinted(
   pkgDir: string,
   dep: string,
   verifyTail = 'exit 0',
+  storeRoot = root,
 ): PrintedRun {
-  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', storeRoot, root, merge)], {
     env: stubCleo(pkgDir, dep, verifyTail),
     encoding: 'utf-8',
   });
@@ -137,7 +140,7 @@ function runPrintedSignalled(
   const env = stubCleo('.', 'none', 'sleep 30');
   const child = spawn(
     'bash',
-    ['-c', `${mergedGateVerifyCommand('T1', root, merge)}; echo "status=$?" >&2`],
+    ['-c', `${mergedGateVerifyCommand('T1', root, root, merge)}; echo "status=$?" >&2`],
     { env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let stderr = '';
@@ -213,12 +216,29 @@ describe('mergedGateVerifyCommand dependency layout (T14625)', () => {
     // The source checkout has deps installed: only its root node_modules could be linked.
     execFileSync('pnpm', ['install', '--offline'], { cwd: root, stdio: 'ignore' });
 
-    expect(runPrinted(root, merge, 'packages/a', 'b')).toMatchObject({
+    const out = runPrinted(root, merge, 'packages/a', 'b');
+    expect(out).toMatchObject({
       resolves: 'yes',
       dirty: '',
       tree: git(root, ['rev-parse', `${merge}^{tree}`]),
+      store: root,
+      evidence: out.checkout,
     });
+    expect(out.evidence).not.toBe(root);
   }, 60_000);
+
+  it('pins CLEO_PROJECT_ROOT to the store and CLEO_EVIDENCE_GIT_ROOT to the temp merge checkout (T15244)', () => {
+    const { root, merge } = plainRepo();
+    const storeRoot = join(base, "hub store 'quoted'");
+    mkdirSync(storeRoot, { recursive: true });
+
+    const out = runPrinted(root, merge, '.', 'none', 'exit 0', storeRoot);
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.store).toBe(storeRoot);
+    expect(out.evidence).toBe(out.checkout);
+    expect(out.evidence).not.toBe(root);
+    expect(out.evidence).not.toBe(storeRoot);
+  });
 
   it('links the root node_modules for a project without pnpm-lock.yaml (npm, Yarn, Bun)', () => {
     const root = join(base, 'repo');
@@ -261,7 +281,7 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
 
   it('records the running shell and its start time as the checkout owner (T15068)', async () => {
     const { root, merge } = plainRepo();
-    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, root, merge)], {
       env: stubCleo('.', 'none', 'exit 0'),
       stdio: 'ignore',
     });

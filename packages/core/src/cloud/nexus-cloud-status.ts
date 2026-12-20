@@ -199,6 +199,8 @@ function deviceOnly(checks: readonly NexusCloudStatusCheck[]): NexusCloudStatusC
 export interface NexusLocalReplicaRead {
   /** The active replica id, or `null` (no store, no bound replica, or unreadable). */
   readonly replicaId: string | null;
+  /** Local device and home of the active replica, when bound. */
+  readonly replicaBinding?: CloudStatusLocal['replicaBinding'];
   /**
    * `true` when the store exists but could not be read: `replicaId: null` then
    * means "unknown", not "unbound", so the caller must not conclude not-linked.
@@ -240,14 +242,16 @@ function unreadableStore(reason: string): NexusLocalReplicaRead {
 export async function readNexusLocalReplicaId(projectRoot: string): Promise<NexusLocalReplicaRead> {
   // The project store path, as resolveDualScopeDbPath('project', root) builds it.
   const path = join(resolveCleoDir(projectRoot), 'cleo.db');
-  const { activeReplica } = await import('../store/sync/replica.js');
-  const read = await readStoreSnapshot(
-    path,
-    (db) => activeReplica(db, 'project')?.replicaId ?? null,
-  );
+  const { activeReplica, projectReplicaBinding } = await import('../store/sync/replica.js');
+  const read = await readStoreSnapshot(path, (db) => {
+    const row = activeReplica(db, 'project');
+    return row
+      ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
+      : { replicaId: null };
+  });
   if (read.kind === 'absent') return { replicaId: null, unreadable: false, warning: null };
   if (read.kind === 'unreadable') return unreadableStore(read.reason);
-  return { replicaId: read.value, unreadable: false, warning: null };
+  return { ...read.value, unreadable: false, warning: null };
 }
 
 /** What {@link readStoreSnapshot} found. */
@@ -1003,6 +1007,7 @@ export async function getNexusCloudStatus(
     profile: null,
     projectId,
     replicaId,
+    ...(replica.replicaBinding ? { replicaBinding: replica.replicaBinding } : {}),
     retiredReplicas,
     linkPath: isLocal && project?.link ? project.linkPath : null,
     credentialsPath: devices.location,

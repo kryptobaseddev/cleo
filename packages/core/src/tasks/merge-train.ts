@@ -894,22 +894,35 @@ export async function runMergeTrain(
 }
 
 /** Run `gh` in `cwd`; any failure is a {@link MergeTrainApiError}. */
-async function gh(args: string[], cwd: string): Promise<string> {
+const execFileAsync = promisify(execFile);
+
+/** Optional timeout and cancellation controls for {@link runMergeTrainGh}. */
+export interface MergeTrainGhOptions {
+  /** Per-call timeout override in ms (defaults to `ghQueryTimeoutMs()`). */
+  timeoutMs?: number;
+  /** Optional abort signal to cancel an in-flight `gh` child. */
+  signal?: AbortSignal;
+}
+
+/** Run `gh` without blocking other probes. Failures retain the train's retry semantics. */
+export async function runMergeTrainGh(
+  args: string[],
+  cwd: string,
+  options: MergeTrainGhOptions = {},
+): Promise<string> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
-    // A blocking GitHub read starves the concurrent Git inventory of its deadline.
-    const pending = promisify(execFile)(
+    const { stdout } = await execFileAsync(
       'gh',
       args,
       boundedExecOptions({
         cwd,
-        encoding: 'utf-8',
         maxBuffer: 64 * 1024 * 1024,
-        timeout: ghQueryTimeoutMs(),
+        timeout: options.timeoutMs ?? ghQueryTimeoutMs(),
+        ...(options.signal ? { signal: options.signal } : {}),
       }),
     );
-    pending.child.stdin?.end();
-    return (await pending).stdout;
+    return stdout;
   } catch (err) {
     const stderr = (err as { stderr?: unknown }).stderr;
     const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
@@ -931,11 +944,14 @@ function jsonLines(out: string): Array<Record<string, unknown>> {
  * repository from its remote.
  *
  * @param cwd - A work tree of the repository.
+ * @param options - Optional timeout and cancellation for GitHub reads.
  * @returns The client.
  */
 export function ghMergeTrainGitHub(
   cwd: string,
+  options: MergeTrainGhOptions = {},
 ): MergeTrainGitHub & Pick<MigrationSource, 'listDir'> {
+  const gh = (args: string[], dir: string) => runMergeTrainGh(args, dir, options);
   const repo = 'repos/{owner}/{repo}';
   return {
     async defaultBranch() {
@@ -946,10 +962,10 @@ export function ghMergeTrainGitHub(
         )
       ).trim();
     },
-    async openPrs(options) {
+    async openPrs(query) {
       const fields =
         'number,headRefOid,headRefName,isCrossRepository,isDraft,body,labels,baseRefName' +
-        (options?.includeFiles ? ',files' : '');
+        (query?.includeFiles ? ',files' : '');
       const out = await gh(
         [
           'pr',
@@ -970,7 +986,7 @@ export function ghMergeTrainGitHub(
         ...(r.isCrossRepository === false && typeof r.headRefName === 'string'
           ? { headRef: r.headRefName }
           : {}),
-        ...(options?.includeFiles && Array.isArray(r.files)
+        ...(query?.includeFiles && Array.isArray(r.files)
           ? {
               files: r.files.map((file: { path?: unknown; changeType?: unknown }) => ({
                 path: String(file.path ?? ''),

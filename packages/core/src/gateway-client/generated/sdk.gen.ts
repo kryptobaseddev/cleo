@@ -187,9 +187,16 @@ export const queryTasksList = <ThrowOnError extends boolean = false>(options?: O
 });
 
 /**
- * tasks.find (query)
+ * Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).
  */
-export const queryTasksFind = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksFindData, ThrowOnError>): RequestResult<QueryTasksFindResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksFindResponses, unknown, ThrowOnError>({ url: '/v1/tasks/find', ...options });
+export const queryTasksFind = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksFindData, ThrowOnError>): RequestResult<QueryTasksFindResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksFindResponses, unknown, ThrowOnError>({
+    url: '/v1/tasks/find',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tasks.tree (query)

@@ -34,7 +34,7 @@
 
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { ensureTaskAuthor } from '@cleocode/core/tasks/auto-author.js';
-import { linkedPrsFor, linkTaskPr, refreshPrLinks } from '@cleocode/core/tasks/pr-link.js';
+import { linkedPrsFor, linkPrToTasks, refreshPrLinks } from '@cleocode/core/tasks/pr-link.js';
 import { approvePr } from '@cleocode/core/tasks/review-approve.js';
 import { runReviewDispatch } from '@cleocode/core/tasks/review-dispatch.js';
 import { addReviewRecord } from '@cleocode/core/tasks/review-record.js';
@@ -389,7 +389,7 @@ const linkCommand = defineCommand({
     const taskIds = taskList(args.task);
     if (taskIds === undefined) return invalid('--task needs at least one task id');
     const root = getProjectRoot();
-    for (const taskId of taskIds) await linkTaskPr(root, { taskId, prNumber: pr });
+    await linkPrToTasks(root, { taskIds, prNumber: pr });
     cliOutput(
       { prNumber: pr, linked: await linkedPrsFor(root, taskIds) },
       { command: 'review', operation: 'review.link' },
