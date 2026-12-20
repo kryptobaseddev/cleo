@@ -11,6 +11,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { computeObservationQuality } from '../memory/quality-scoring.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 
 /** Session data needed to create a memory bridge observation. */
@@ -21,7 +22,7 @@ export interface SessionBridgeData {
   duration: number;
   /** Tasks created during the session (optional, defaults to []). */
   tasksCreated?: string[];
-  /** Optional human-authored note from session end. */
+  /** Optional note supplied at session end, including automated merge notes. */
   note?: string;
 }
 
@@ -31,12 +32,15 @@ export interface SessionBridgeResult {
   observationId: string | null;
   /** Number of task links written to brain_task_observations. */
   taskLinksCreated: number;
+  /** Distinguishes an intentionally empty session from a failed write. */
+  skippedReason?: 'empty-session';
 }
 
 /**
  * Bridge session end data to brain.db as a 'session-summary' observation.
  *
- * Creates one brain_observations row of type 'session-summary' linked to the
+ * Skips sessions without task activity or a note before opening the store.
+ * Otherwise creates one unverified 'session-summary' linked to the
  * ending session, then inserts rows into brain_task_observations for every task
  * that was completed or created during the session. This makes the session
  * context discoverable via `cleo memory find` queries without reading any
@@ -57,6 +61,9 @@ export async function bridgeSessionToMemory(
 
   // Collect all task IDs touched in this session (completed + created, deduplicated)
   const allTaskIds = Array.from(new Set([...tasksCompleted, ...tasksCreated]));
+  if (!allTaskIds.length && !note?.trim()) {
+    return { observationId: null, taskLinksCreated: 0, skippedReason: 'empty-session' };
+  }
 
   // Build narrative for the observation
   const completedList = tasksCompleted.length > 0 ? tasksCompleted.join(', ') : 'none';
@@ -73,7 +80,19 @@ export async function bridgeSessionToMemory(
     .join(' ')
     .trim();
 
-  const title = `Session summary: ${tasksCompleted.length} completed, ${tasksCreated.length} created (${scope})`;
+  let title = `Session summary: ${tasksCompleted.length} completed, ${tasksCreated.length} created (${scope})`;
+  if (!allTaskIds.length && note) {
+    // Briefings show titles. Keep free text in the narrative and distinguish
+    // mentioned tasks from the actual session work used for links below.
+    const mentions = new Set<string>();
+    for (const [id] of note.matchAll(/\bT[0-9]{1,7}\b/g)) {
+      mentions.add(id);
+      if (mentions.size === 3) break;
+    }
+    title = `Session note (${scope})${mentions.size ? ` · ${[...mentions].join(', ')}` : ''}`;
+  }
+  const sourceConfidence = tasksCompleted.length ? 'task-outcome' : 'agent';
+  const memoryTier = allTaskIds.length >= 2 ? 'medium' : 'short';
 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
   const contentHash = createHash('sha256')
@@ -97,12 +116,17 @@ export async function bridgeSessionToMemory(
       sourceSessionId: sessionId,
       sourceType: 'session-debrief',
       agent: null,
-      qualityScore: 0.7,
+      qualityScore: computeObservationQuality({
+        text: narrative,
+        title,
+        sourceConfidence,
+        memoryTier,
+      }),
       createdAt: now,
-      memoryTier: allTaskIds.length >= 2 ? 'medium' : 'short',
+      memoryTier,
       memoryType: 'episodic',
-      sourceConfidence: 'task-outcome',
-      verified: true,
+      sourceConfidence,
+      verified: false,
     });
 
     // Link the observation to every task touched in this session

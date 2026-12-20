@@ -8,10 +8,11 @@
  * @epic T1611
  */
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bridgeSessionToMemory } from '../session-memory-bridge.js';
 
 describe('bridgeSessionToMemory', () => {
@@ -19,6 +20,9 @@ describe('bridgeSessionToMemory', () => {
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-bridge-test-'));
+    vi.stubEnv('CLEO_HOME', join(tempDir, 'home'));
+    vi.stubEnv('CLEO_ROOT', tempDir);
+    vi.stubEnv('CLEO_DIR', join(tempDir, '.cleo'));
     await mkdir(join(tempDir, '.cleo'), { recursive: true });
     await mkdir(join(tempDir, '.cleo', 'backups', 'operational'), { recursive: true });
   });
@@ -36,6 +40,7 @@ describe('bridgeSessionToMemory', () => {
     } catch {
       /* module may not be loaded */
     }
+    vi.unstubAllEnvs();
     await Promise.race([
       rm(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 }).catch(() => {}),
       new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
@@ -94,7 +99,6 @@ describe('bridgeSessionToMemory', () => {
     expect(result.observationId).not.toBeNull();
 
     // Verify the observation was written with correct type
-    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
     const accessor = await getBrainAccessor(tempDir);
     const obs = await accessor.getObservation(result.observationId!);
 
@@ -102,21 +106,84 @@ describe('bridgeSessionToMemory', () => {
     expect(obs!.type).toBe('session-summary');
     expect(obs!.sourceType).toBe('session-debrief');
     expect(obs!.sourceSessionId).toBe('ses_test_004');
+    expect(obs!.verified).toBe(false);
+    expect(obs!.sourceConfidence).toBe('task-outcome');
     expect(obs!.narrative).toContain('T400');
     expect(obs!.narrative).toContain('Good session');
   });
 
-  it('returns zero taskLinksCreated when no tasks in session', async () => {
+  it.each([
+    undefined,
+    '',
+    '  \n\t',
+  ])('skips sessions with no activity and note %j before opening a store', async (note) => {
+    const before = await readdir(join(tempDir, '.cleo'));
     const result = await bridgeSessionToMemory(tempDir, {
       sessionId: 'ses_test_005',
       scope: 'global',
       tasksCompleted: [],
       tasksCreated: [],
       duration: 60,
+      note,
     });
 
-    expect(result.observationId).not.toBeNull();
+    expect(result).toEqual({
+      observationId: null,
+      taskLinksCreated: 0,
+      skippedReason: 'empty-session',
+    });
+    expect(await readdir(join(tempDir, '.cleo'))).toEqual(before);
+    const accessor = await getBrainAccessor(tempDir);
+    expect(
+      await accessor.findObservations({ sourceSessionId: 'ses_test_005', includeHistory: true }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['task T15194 merged (T14803)', 'Session note (global) · T15194, T14803'],
+    [
+      'Private details about T7, T7 and T22. T33 T44 T12345678',
+      'Session note (global) · T7, T22, T33',
+    ],
+    ['Keep this context for later', 'Session note (global)'],
+  ])('keeps note-only context without treating mentions as work or exposing prose: %s', async (note, title) => {
+    const sessionId = 'ses_note_only';
+    const result = await bridgeSessionToMemory(tempDir, {
+      sessionId,
+      scope: 'global',
+      duration: 90,
+      tasksCompleted: [],
+      note,
+    });
     expect(result.taskLinksCreated).toBe(0);
+    const rows = await (await getBrainAccessor(tempDir)).findObservations({
+      sourceSessionId: sessionId,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: result.observationId,
+      title,
+      verified: false,
+      sourceConfidence: 'agent',
+      narrative: expect.stringContaining(note),
+    });
+  });
+
+  it('retains creation-only work without claiming a verified completion', async () => {
+    const result = await bridgeSessionToMemory(tempDir, {
+      sessionId: 'ses_created',
+      scope: 'global',
+      duration: 0,
+      tasksCompleted: [],
+      tasksCreated: ['T500'],
+    });
+    expect(result.taskLinksCreated).toBe(1);
+    const obs = await (await getBrainAccessor(tempDir)).getObservation(result.observationId!);
+    expect(obs).toMatchObject({
+      verified: false,
+      sourceConfidence: 'agent',
+      narrative: expect.stringContaining('T500'),
+    });
   });
 
   it('resolves without throwing for a normal session', async () => {
