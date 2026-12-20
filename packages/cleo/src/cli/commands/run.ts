@@ -89,7 +89,7 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliError, cliOutput } from '../renderers/index.js';
+import { cliError, type CliErrorDetails, cliOutput } from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
   const idx = rawArgs.indexOf('--');
@@ -97,35 +97,62 @@ function commandAfterDashes(rawArgs: readonly string[]): string[] {
 }
 
 /**
- * A pipe write can still be pending even when write() returned true. Wait for
- * a zero-byte write behind it on each busy stream, including passthrough stderr.
- * Bound the wait if the reader stops consuming output (T15326).
+ * Node completes a write only once the entire chunk is flushed. Split large
+ * envelopes at byte boundaries so a progressing reader renews the idle timer.
+ * A hard exit still bounds a pipe that nobody is reading (T15326).
  */
-async function exitAfterOutput(code: number): Promise<never> {
-  await Promise.all(
-    [process.stdout, process.stderr].map((stream) => {
-      if (!stream.writableLength || !stream.writable) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 2000);
-        stream.write('', () => {
-          clearTimeout(timer);
-          resolve();
+async function exitAfterOutput(code: number, stderr: boolean, line: string): Promise<never> {
+  const bytes = Buffer.from(line);
+  const stream = stderr ? process.stderr : process.stdout;
+  const idle = setTimeout(() => process.exit(code), 2000);
+  try {
+    const chunkSize = 4096;
+    for (let offset = 0; offset < bytes.length && stream.writable; offset += chunkSize) {
+      stream.write(bytes.subarray(offset, offset + chunkSize));
+      // Even a write below the high-water mark can still be pending.
+      if (stream.writableLength) {
+        await new Promise<void>((resolve) => {
+          stream.write('', () => resolve());
         });
+      }
+      idle.refresh();
+    }
+    // Human errors, silent-mode errors and preceding notices write directly.
+    if (process.stderr.writable && process.stderr.writableLength) {
+      await new Promise<void>((resolve) => {
+        process.stderr.write('', () => resolve()); // json-stream-hygiene-allowed: zero-byte flush
       });
-    }),
-  );
+    }
+  } finally {
+    clearTimeout(idle);
+  }
   process.exit(code);
 }
 
-function invalid(message: string, fix: string, stderr: boolean): Promise<never> {
+function runError(
+  status: number,
+  stderr: boolean,
+  message: string,
+  code: number | string,
+  details: CliErrorDetails,
+): Promise<never> {
+  let line = '';
   cliError(
     message,
-    'E_VALIDATION',
-    { name: 'E_VALIDATION', fix },
+    code,
+    details,
     { operation: 'resources.run' },
-    { stderr },
+    {
+      writeJson(json) {
+        line = json;
+      },
+    },
   );
-  return exitAfterOutput(6);
+  return exitAfterOutput(status, stderr, line);
+}
+
+function invalid(message: string, fix: string, stderr: boolean): Promise<never> {
+  return runError(6, stderr, message, 'E_VALIDATION', { name: 'E_VALIDATION', fix });
 }
 
 /** Map a child outcome to the runner's exit code. */
@@ -157,17 +184,13 @@ function exitFailed(
       ? `could not start command: ${result.spawnError}`
       : `command ${result.signal !== null ? `killed by ${result.signal}` : `exited with ${result.exitCode}`}`;
   if (passthrough && result.spawnError === null) {
-    process.stderr.write(`[cleo run] ${RUN_COMMAND_FAILED_CODE}: ${message}\n`); // json-stream-hygiene-allowed: --passthrough failure line; stdout belongs to the child
-  } else {
-    cliError(
-      message,
-      RUN_COMMAND_FAILED_CODE,
-      { name: RUN_COMMAND_FAILED_CODE, details: data },
-      { operation: 'resources.run' },
-      { stderr: passthrough },
-    );
+    const line = `[cleo run] ${RUN_COMMAND_FAILED_CODE}: ${message}\n`;
+    return exitAfterOutput(code, true, line);
   }
-  return exitAfterOutput(code);
+  return runError(code, passthrough, message, RUN_COMMAND_FAILED_CODE, {
+    name: RUN_COMMAND_FAILED_CODE,
+    details: data,
+  });
 }
 
 /** cleo run — admit a heavy command through the machine-wide governor. */
@@ -355,14 +378,11 @@ export const runCommand = defineCommand({
       const report = workspaceResolutionForTestRun(process.cwd(), argv);
       const err = report === null ? null : workspaceResolutionError(report);
       if (err !== null) {
-        cliError(
-          err.message,
-          err.codeName,
-          { name: err.codeName, fix: err.fix, details: err.details },
-          { operation: 'resources.run' },
-          { stderr: passthrough },
-        );
-        return exitAfterOutput(err.code);
+        return runError(err.code, passthrough, err.message, err.codeName, {
+          name: err.codeName,
+          fix: err.fix,
+          details: err.details,
+        });
       }
       // Warnings go to stderr (notice), never into --passthrough's stdout.
       for (const warning of report === null
@@ -456,27 +476,25 @@ export const runCommand = defineCommand({
       // which writes to stdout: under --passthrough that is the child's
       // byte stream (#1777 R8-2).
       if (err instanceof GovernedRunInTestRunnerError) {
-        cliError(
-          err.message,
-          err.codeName,
-          { name: err.codeName, fix: err.fix, details: err.details },
-          { operation: 'resources.run' },
-          { stderr: passthrough },
-        );
-        return exitAfterOutput(err.code);
+        return runError(err.code, passthrough, err.message, err.codeName, {
+          name: err.codeName,
+          fix: err.fix,
+          details: err.details,
+        });
       }
-      cliError(
+      return runError(
+        1,
+        passthrough,
         `cleo run failed: ${err instanceof Error ? err.message : String(err)}`,
         1,
         { name: 'E_GENERAL' },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      return exitAfterOutput(1);
     }
 
     if (result.kind === 'deferred') {
-      cliError(
+      return runError(
+        RUN_DEFERRED_EXIT_CODE,
+        passthrough,
         `not started: ${result.reason}`,
         RESOURCE_DEFERRED_CODE,
         {
@@ -485,36 +503,31 @@ export const runCommand = defineCommand({
           fix: result.fix,
           alternatives: result.alternatives,
         },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      return exitAfterOutput(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'external-pressure') {
       // T14282: the pressure is another program's; name it, never an off switch.
       const { kind: _external, fix, ...details } = result;
-      cliError(
+      return runError(
+        RUN_DEFERRED_EXIT_CODE,
+        passthrough,
         `not started: ${fix}`,
         RESOURCE_EXTERNAL_PRESSURE_CODE,
         { name: RESOURCE_EXTERNAL_PRESSURE_CODE, details, fix },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      return exitAfterOutput(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'interrupted') {
       // T13681: a signal while queued is reported, never a silent exit.
       const { kind: _interrupted, ...details } = result;
-      cliError(
+      return runError(
+        128 + (constants.signals[result.signal] ?? 0),
+        passthrough,
         `interrupted by ${result.signal} while waiting in the queue: nothing started`,
         RUN_INTERRUPTED_CODE,
         { name: RUN_INTERRUPTED_CODE, details },
-        { operation: 'resources.run' },
-        { stderr: passthrough },
       );
-      return exitAfterOutput(128 + (constants.signals[result.signal] ?? 0));
     }
 
     const code = runExitCode(result);

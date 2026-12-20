@@ -10,9 +10,11 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -46,16 +48,20 @@ const asRoot = process.getuid?.() === 0;
  * (`CLEO_RESOURCE_SAMPLE_FILE`, T14282) stands in for the host; the deferral
  * case below still fills the byte budget.
  */
+function cliEnv() {
+  return {
+    PATH: process.env.PATH,
+    HOME: join(dir, 'home'),
+    CLEO_HOME: cleoHome,
+    TMPDIR: dir,
+    CLEO_RESOURCE_SAMPLE_FILE: process.env.CLEO_RESOURCE_SAMPLE_FILE,
+  };
+}
+
 function cleo(args: readonly string[], input?: string) {
   const r = spawnSync(process.execPath, [CLI_DIST, ...args], {
     cwd: dir,
-    env: {
-      PATH: process.env.PATH,
-      HOME: join(dir, 'home'),
-      CLEO_HOME: cleoHome,
-      TMPDIR: dir,
-      CLEO_RESOURCE_SAMPLE_FILE: process.env.CLEO_RESOURCE_SAMPLE_FILE,
-    },
+    env: cliEnv(),
     input,
     timeout: 60_000,
   });
@@ -115,12 +121,13 @@ describe('cleo run --passthrough (compiled CLI)', () => {
     },
   );
 
-  live('T15326 drains large deferrals on stdout and passthrough stderr before exit 75', () => {
-    // A live process that is not an ancestor of the CLI (a sibling, so the run
-    // cannot ride its admission) holds the whole machine budget: a newcomer
-    // without --wait defers without running.
-    const holder = spawn('sleep', ['60'], { stdio: 'ignore' });
-    try {
+  describe('T15326 deferred reports through pipes', () => {
+    const command = 'turbo run build';
+    beforeEach(() => {
+      // A live process that is not an ancestor of the CLI (a sibling, so the run
+      // cannot ride its admission) holds the whole machine budget: a newcomer
+      // without --wait defers without running.
+      const holder = spawn('sleep', ['60'], { stdio: 'ignore' });
       const ledgerDir = join(cleoHome, 'admission');
       mkdirSync(ledgerDir, { recursive: true });
       const now = Date.now();
@@ -131,7 +138,7 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         host: hostname(),
         startedAt: null,
         label: 'run:full-build',
-        command: 'turbo run build',
+        command,
         cwd: dir,
         footprintBytes: 1024 ** 5,
         state: 'admitted',
@@ -144,6 +151,17 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         join(ledgerDir, 'ledger.json'),
         `${JSON.stringify({ version: 1, entries: [entry] })}\n`,
       );
+      return () => {
+        holder.kill();
+      };
+    });
+
+    afterEach(() => {
+      // Retry alternatives quote the child command. Only a side effect proves it ran.
+      expect(existsSync(join(dir, 'ran'))).toBe(false);
+    });
+
+    live('drains stdout and passthrough stderr before exit 75', () => {
       // Ledger commands are shortened for display. Enlarge the shell-quoted
       // retry alternatives with a harmless positional argument to the child.
       const padding = "'".repeat(32 * 1024);
@@ -162,14 +180,61 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         expect(envelope.success).toBe(false);
         expect(envelope.error.code).toBe('E_RESOURCE_DEFERRED');
         expect(envelope.error.fix).toBeTruthy();
-        expect(envelope.error.details.running[0].command).toBe(entry.command);
+        expect(envelope.error.details.running[0].command).toBe(command);
       }
-      // The child never ran (the envelope's alternatives quote the command, so
-      // only a side effect can prove it).
-      expect(existsSync(join(dir, 'ran'))).toBe(false);
-    } finally {
-      holder.kill();
-    }
+    });
+
+    // Keep one argument below the OS size limit and the report well above pipe capacity.
+    const large = ['--class', 'full-build', '--', 'sh', '-c', 'touch ran', "'".repeat(96 * 1024)];
+    live('keeps writing while the reader makes progress', { timeout: 20_000 }, async () => {
+      const slow = spawn(process.execPath, [CLI_DIST, 'run', ...large], {
+        cwd: dir,
+        env: cliEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 15_000,
+        killSignal: 'SIGKILL',
+      });
+      const exited = once(slow, 'exit').then(([code]) => ({ code, at: Date.now() }));
+      const chunks: Buffer[] = [];
+      let firstByte = 0;
+      for await (const chunk of slow.stdout) {
+        firstByte ||= Date.now();
+        chunks.push(chunk);
+        await delay(Math.min(700, Math.ceil(chunk.length / 200)));
+      }
+      const { code, at } = await exited;
+      expect(code).toBe(75);
+      expect(firstByte).toBeGreaterThan(0);
+      expect(at - firstByte).toBeGreaterThan(2000);
+      const report = Buffer.concat(chunks).toString('utf8');
+      expect(report.endsWith('\n')).toBe(true);
+      expect(JSON.parse(report).error.code).toBe('E_RESOURCE_DEFERRED');
+    });
+
+    live('bounds a stalled passthrough reader', { timeout: 15_000 }, async () => {
+      const stuck = spawn(process.execPath, [CLI_DIST, 'run', '--passthrough', ...large], {
+        cwd: dir,
+        env: cliEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 10_000,
+        killSignal: 'SIGKILL',
+      });
+      // Leave stderr unread until exit. A hung writer would be killed, losing exit 75.
+      const output: Buffer[] = [];
+      stuck.stdout.on('data', (chunk) => {
+        output.push(chunk);
+      });
+      let firstByte = 0;
+      stuck.stderr.once('readable', () => {
+        firstByte = Date.now();
+      });
+      const [code] = await once(stuck, 'exit');
+      stuck.stderr.destroy();
+      expect(code).toBe(75);
+      expect(firstByte).toBeGreaterThan(0);
+      expect(Date.now() - firstByte).toBeGreaterThan(1500);
+      expect(output).toHaveLength(0);
+    });
   });
 
   (asRoot ? it.skip : live)(
