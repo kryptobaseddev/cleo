@@ -19,8 +19,23 @@ export interface TaskCommandContext {
   cleo(...commands: readonly string[]): string;
   /** Render CLEO commands for a caller already inside the selected checkout. */
   cleoHere(...commands: readonly string[]): string;
+  /**
+   * Render CLEO commands for a caller already inside a shell-evaluated checkout
+   * directory (such as `"$cleo_gate_checkout"`), pinning `CLEO_PROJECT_ROOT` to
+   * the store and `CLEO_EVIDENCE_GIT_ROOT` to that shell expression.
+   */
+  cleoInShellDir(shellDirExpr: string, ...commands: readonly string[]): string;
+  /**
+   * Bind a single-line bare `cleo` command to both roots; leave prose,
+   * multi-line hints, non-CLEO commands, and already-bound commands untouched.
+   */
+  remedy(text: string): string;
   /** Render a non-CLEO tool command that enters the execution root. */
   tool(command: string): string;
+}
+
+function isBareCleoCommand(text: string): boolean {
+  return text.length > 0 && !/[\r\n]/.test(text) && /^cleo(?:\s|$)/.test(text);
 }
 
 /**
@@ -36,13 +51,17 @@ export function createTaskCommandContext(
     CLEO_PROJECT_ROOT: storeRoot,
     CLEO_EVIDENCE_GIT_ROOT: executionRoot,
   } as const;
-  const cleoHere = (...commands: readonly string[]): string =>
+  const cleoInShellDir = (shellDirExpr: string, ...commands: readonly string[]): string =>
     commands
       .map(
         (command) =>
-          `CLEO_PROJECT_ROOT=${shellQuote(storeRoot)} CLEO_EVIDENCE_GIT_ROOT=${shellQuote(executionRoot)} ${command}`,
+          `CLEO_PROJECT_ROOT=${shellQuote(storeRoot)} CLEO_EVIDENCE_GIT_ROOT=${shellDirExpr} ${command}`,
       )
       .join(' && ');
+  const cleoHere = (...commands: readonly string[]): string =>
+    cleoInShellDir(shellQuote(executionRoot), ...commands);
+  const cleo = (...commands: readonly string[]): string =>
+    `cd ${shellQuote(executionRoot)} && ${cleoHere(...commands)}`;
   return {
     storeRoot,
     executionRoot,
@@ -50,8 +69,13 @@ export function createTaskCommandContext(
     cwd: executionRoot,
     env,
     process: (base = process.env) => ({ cwd: executionRoot, env: { ...base, ...env } }),
-    cleo: (...commands) => `cd ${shellQuote(executionRoot)} && ${cleoHere(...commands)}`,
+    cleo,
     cleoHere,
+    cleoInShellDir,
+    remedy: (text) => {
+      const trimmed = text.trim();
+      return isBareCleoCommand(trimmed) ? cleo(trimmed) : text;
+    },
     tool: (command) => `cd ${shellQuote(executionRoot)} && ${command}`,
   };
 }

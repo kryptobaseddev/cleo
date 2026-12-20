@@ -431,7 +431,9 @@ async function readinessBlockers(input: {
       code: 'evidence-refused',
       message: checked.message,
       next: {
-        command: input.context.cleo(checked.fix ?? `cleo show ${taskId} --full`),
+        command: checked.fix
+          ? input.context.remedy(checked.fix)
+          : input.context.cleo(`cleo show ${taskId} --full`),
         why: 'The validators cleo done records through refuse this evidence.',
       },
       cause: checked.code,
@@ -449,12 +451,10 @@ function bindChangeSetBlocker(
   blocker: DonePlanBlocker,
   context: TaskCommandContext,
 ): DonePlanBlocker {
-  const command = blocker.next.command;
-  const prefixed = /^CLEO_EVIDENCE_GIT_ROOT=\S+ (cleo .*)$/.exec(command);
-  const cleo = command.startsWith('cleo ') ? command : (prefixed?.[1] ?? null);
-  return cleo === null
+  const command = context.remedy(blocker.next.command);
+  return command === blocker.next.command
     ? blocker
-    : { ...blocker, next: { ...blocker.next, command: context.cleo(cleo) } };
+    : { ...blocker, next: { ...blocker.next, command } };
 }
 
 function orderBlockers(blockers: DonePlanBlocker[]): DonePlanBlocker[] {

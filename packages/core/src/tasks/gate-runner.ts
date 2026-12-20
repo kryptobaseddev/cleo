@@ -1025,7 +1025,7 @@ export function mergedGateVerifyCommand(
     `if [ -f pnpm-lock.yaml ]; then ${workerInstallCommand('.')}; ` +
     // Other managers (npm, Yarn, Bun) keep one root node_modules: link the source checkout's.
     `elif [ -d ${shellQuoteAlways(nodeModules)} ] && [ ! -e node_modules ]; then ln -s ${shellQuoteAlways(nodeModules)} node_modules; fi && ` +
-    `${context.cleoHere(`cleo verify ${taskId} --run${req ? ` --req ${shellQuoteAlways(req)}` : ''}`)} ); ` +
+    `${context.cleoInShellDir(checkout, `cleo verify ${taskId} --run${req ? ` --req ${shellQuoteAlways(req)}` : ''}`)} ); ` +
     `cleo_gate_status=$?; trap - INT TERM; cleo_gate_cleanup; exit "$cleo_gate_status" )`
   );
 }

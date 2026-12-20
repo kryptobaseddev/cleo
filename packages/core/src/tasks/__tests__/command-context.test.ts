@@ -91,4 +91,31 @@ describe('task command context (T15244)', () => {
       },
     });
   });
+
+  it('binds single-line bare cleo remedies and leaves prose or already-bound remedies verbatim', () => {
+    const context = createTaskCommandContext(storeRoot, executionRoot);
+    expect(context.remedy('cleo done T215 --plan')).toBe(context.cleo('cleo done T215 --plan'));
+    const multiLineProse = [
+      "Gate 'implemented' requires programmatic evidence. Use ONE of:",
+      "  - cleo verify T#### --gate implemented --evidence 'commit:<sha>;files:path/a.ts'",
+    ].join('\n');
+    expect(context.remedy(multiLineProse)).toBe(multiLineProse);
+    expect(context.remedy('Run cleo verify first.')).toBe('Run cleo verify first.');
+    const alreadyBound = context.cleoHere('cleo done T215 --plan');
+    expect(context.remedy(alreadyBound)).toBe(alreadyBound);
+  });
+
+  it('expands a shell-evaluated checkout directory for CLEO_EVIDENCE_GIT_ROOT in cleoInShellDir', () => {
+    const context = createTaskCommandContext(storeRoot, executionRoot);
+    const script =
+      `cleo_gate_checkout=${JSON.stringify(managedWorktree)}; ` +
+      `cd "$cleo_gate_checkout" && ${context.cleoInShellDir('"$cleo_gate_checkout"', 'cleo verify T215 --run')}`;
+    const result = spawnSync('/bin/sh', ['-c', script], { cwd: storeRoot, env, encoding: 'utf-8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls()[0]).toMatchObject({
+      cwd: managedWorktree,
+      store: storeRoot,
+      evidence: managedWorktree,
+    });
+  });
 });

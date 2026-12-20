@@ -16,13 +16,15 @@
  * @task T12623
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -30,6 +32,7 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type { EvidenceAtom, VerificationGate } from '@cleocode/contracts';
+import { formatGateRequirementHint } from '@cleocode/contracts/evidence-atom-schema.js';
 import type { ProjectContext } from '@cleocode/contracts/project-context.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -40,23 +43,28 @@ vi.mock('../../resources/top-memory.js', async (importOriginal) => ({
 }));
 
 import { engineSuccess } from '../../engine-result.js';
+import { canonicalProjectId } from '../../nexus/identity.js';
+import { getProjectRoot } from '../../paths.js';
 import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
 import { ResourceMonitor } from '../../resources/monitor.js';
 import { _resetMemoryGateForTest } from '../../resources/pressure-gate.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { resetDbState } from '../../store/sqlite.js';
+import { createSqliteDataAccessor } from '../../store/sqlite-data-accessor.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { acTextHash } from '../ac-identity.js';
 import { acItemToText } from '../ac-table.js';
 import { addTask } from '../add.js';
-import type { ChangeSetDeps } from '../change-set.js';
+import { type ChangeSetDeps, deriveTaskChangeSet, dirtyTreeBlocker } from '../change-set.js';
 import { createTaskCommandContext } from '../command-context.js';
 import { satisfyGatesFromMergedCi } from '../complete-ci.js';
 import {
   type DeriveTaskEvidenceOptions,
   deriveTaskEvidence,
   notReadyReason,
+  planTaskDone,
+  shellQuote,
 } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import {
@@ -1187,70 +1195,451 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
 });
 
 describe('an external task worktree keeps its store and execution roots (T15244)', () => {
-  it('plans successfully in the raw worktree and binds commands issued from the hub', async () => {
-    const id = await seedTask(['Change src/a.ts to return 2']);
-    const code = `${root}-external code'`;
-    const origin = `${code}-origin.git`;
-    const worktree = `${code} worktree'`;
-    mkdirSync(join(code, 'src'), { recursive: true });
-    git(code, ['init', '-q', '-b', 'main']);
-    git(code, ['config', 'user.name', 'Test']);
-    git(code, ['config', 'user.email', 'test@example.com']);
-    writeFileSync(join(code, 'src', 'a.ts'), 'export const a = 1;\n');
-    git(code, ['add', '.']);
-    git(code, ['commit', '-q', '-m', 'init']);
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
-    git(code, ['remote', 'add', 'origin', origin]);
-    git(code, ['push', '-q', '-u', 'origin', 'main']);
-    git(code, ['remote', 'set-head', 'origin', 'main']);
-    git(code, ['worktree', 'add', '-q', '-b', `task/${id}`, worktree]);
-    writeFileSync(join(worktree, 'src', 'a.ts'), 'export const a = 2;\n');
-    git(worktree, ['commit', '-q', '-am', `${id}: change a`]);
-    const externalDeps: ChangeSetDeps = {
-      ...deps,
-      env: { CLEO_EVIDENCE_GIT_ROOT: code },
+  it('changes an external raw worktree from exit 4 E_CLEO_NOT_FOUND to a ready plan and runs every printed command from all three roots', async () => {
+    const base = join(dirname(root), `t15244-${randomUUID()}`);
+    mkdirSync(base, { recursive: true });
+    const realBase = realpathSync(base);
+    const hub = join(realBase, "hub store 'quoted'");
+    const managedWorktree = join(realBase, "managed worktree 'quoted'");
+    const externalCode = join(realBase, "external code'");
+    const externalOrigin = join(realBase, 'external-origin.git');
+    const externalWorktree = join(realBase, "external code' worktree'");
+    const binDir = join(realBase, 'bin');
+    const recordFile = join(realBase, 'cleo-calls.jsonl');
+
+    interface CapturedCall {
+      cwd: string;
+      args: string[];
+      projectRoot: string | null;
+      evidenceRoot: string | null;
+    }
+
+    const noNetDeps: ChangeSetDeps = {
+      listMergedPrs: async () => ({ ok: true, prs: [] }),
+      listPrsForCommit: async () => [],
+      listTaskDocs: async () => [],
+      listTaskDecisions: async () => [],
     };
-    vi.stubEnv('CLEO_EVIDENCE_GIT_ROOT', code);
+
+    const execPrinted = (command: string, startCwd: string): CapturedCall[] => {
+      rmSync(recordFile, { force: true });
+      const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete childEnv['CLEO_ROOT'];
+      delete childEnv['CLEO_DIR'];
+      delete childEnv['CLEO_PROJECT_ROOT'];
+      delete childEnv['CLEO_EVIDENCE_GIT_ROOT'];
+      childEnv['PATH'] = `${binDir}:${process.env['PATH'] ?? ''}`;
+      childEnv['CLEO_CALL_RECORD'] = recordFile;
+
+      const result = spawnSync('/bin/sh', ['-c', command], {
+        cwd: startCwd,
+        env: childEnv,
+        encoding: 'utf-8',
+      });
+      expect(result.status, `command failed from ${startCwd}: ${command}\n${result.stderr}`).toBe(
+        0,
+      );
+      expect(result.stderr).toBe('');
+      return readFileSync(recordFile, 'utf-8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as CapturedCall);
+    };
+
+    const withResolvedScope = async <T>(
+      cwd: string,
+      projectRootEnv: string | null,
+      evidenceRootEnv: string | null,
+      fn: () => Promise<T> | T,
+    ): Promise<T> => {
+      const prevCwd = process.cwd();
+      const prevEnv = {
+        CLEO_ROOT: process.env['CLEO_ROOT'],
+        CLEO_DIR: process.env['CLEO_DIR'],
+        CLEO_PROJECT_ROOT: process.env['CLEO_PROJECT_ROOT'],
+        CLEO_EVIDENCE_GIT_ROOT: process.env['CLEO_EVIDENCE_GIT_ROOT'],
+      };
+      try {
+        process.chdir(cwd);
+        delete process.env['CLEO_ROOT'];
+        delete process.env['CLEO_DIR'];
+        if (projectRootEnv === null) delete process.env['CLEO_PROJECT_ROOT'];
+        else process.env['CLEO_PROJECT_ROOT'] = projectRootEnv;
+        if (evidenceRootEnv === null) delete process.env['CLEO_EVIDENCE_GIT_ROOT'];
+        else process.env['CLEO_EVIDENCE_GIT_ROOT'] = evidenceRootEnv;
+        return await fn();
+      } finally {
+        process.chdir(prevCwd);
+        for (const [key, value] of Object.entries(prevEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
+
     try {
+      // 1. Real external repository with an external raw worker worktree (no .cleo/).
+      mkdirSync(join(externalCode, 'src'), { recursive: true });
+      git(externalCode, ['init', '-q', '-b', 'main']);
+      git(externalCode, ['config', 'user.name', 'Test']);
+      git(externalCode, ['config', 'user.email', 'test@example.com']);
+      writeFileSync(join(externalCode, 'src', 'a.ts'), 'export const a = 1;\n');
+      git(externalCode, ['add', '.']);
+      git(externalCode, ['commit', '-q', '-m', 'init external']);
+      execFileSync('git', ['init', '-q', '--bare', '-b', 'main', externalOrigin]);
+      git(externalCode, ['remote', 'add', 'origin', externalOrigin]);
+      git(externalCode, ['push', '-q', '-u', 'origin', 'main']);
+      git(externalCode, ['remote', 'set-head', 'origin', 'main']);
+
+      // 2. Real CLEO hub store (path with space & quote) + real managed worktree of the hub.
+      mkdirSync(join(hub, '.cleo'), { recursive: true });
+      git(hub, ['init', '-q', '-b', 'main']);
+      git(hub, ['config', 'user.name', 'Test']);
+      git(hub, ['config', 'user.email', 'test@example.com']);
+      writeFileSync(join(hub, '.gitignore'), '.cleo/\n');
+      writeFileSync(join(hub, 'README.md'), 'hub\n');
+      git(hub, ['add', '.']);
+      git(hub, ['commit', '-q', '-m', 'init hub']);
+      git(hub, ['worktree', 'add', '-q', '-b', 'wt/managed', managedWorktree]);
+
+      writeFileSync(
+        join(hub, '.cleo', 'config.json'),
+        JSON.stringify({
+          enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
+          lifecycle: { mode: 'off' },
+          verification: { enabled: false },
+        }),
+      );
+      const { id: hubProjectId } = await canonicalProjectId(hub);
+      writeFileSync(
+        join(hub, '.cleo', 'project-info.json'),
+        JSON.stringify({
+          schemaVersion: '1.0.0',
+          projectId: hubProjectId,
+          projectHash: hubProjectId,
+          cleoVersion: 'test',
+          lastUpdated: new Date().toISOString(),
+        }),
+      );
+      writeFileSync(
+        join(hub, '.cleo', 'project-context.json'),
+        JSON.stringify({
+          primaryType: 'node',
+          evidence: { gitRoot: externalCode },
+          testing: { command: 'node -e 0' },
+          lint: { command: 'node -e 0' },
+          typecheck: { command: 'node -e 0' },
+        }),
+      );
+
+      const hubAccessor = await createSqliteDataAccessor(hub);
+      const { task } = await addTask(
+        {
+          title: 'T215 external worktree repro',
+          description: 'Change src/a.ts in the external worker worktree',
+          acceptance: ['Change src/a.ts to return 2'],
+          kind: 'work',
+          skipContainmentInvariant: true,
+        },
+        hub,
+        hubAccessor,
+      );
+      const id = task.id;
+
+      // 3. Create the raw external worker worktree for task/<id> and cache tool passes.
+      git(externalCode, ['worktree', 'add', '-q', '-b', `task/${id}`, externalWorktree]);
+      writeFileSync(join(externalWorktree, 'src', 'a.ts'), 'export const a = 2;\n');
+      git(externalWorktree, ['commit', '-q', '-am', `${id}: change a`]);
       for (const tool of ['test', 'lint', 'typecheck']) {
-        const resolved = resolveToolCommand(tool, root);
+        const resolved = resolveToolCommand(tool, hub);
         if (!resolved.ok) throw new Error(resolved.reason);
-        await runToolCached(resolved.command, root, {
-          executionRoot: worktree,
+        await runToolCached(resolved.command, hub, {
+          executionRoot: externalWorktree,
           skipGlobalSemaphore: true,
         });
       }
 
-      const fromHub = await deriveTaskEvidence(id, {
-        projectRoot: root,
-        cwd: root,
-        satisfies: 'all',
-        deps: externalDeps,
+      // 4. Executable `cleo` shim capturing exact shell-resolved cwd, env, and argv.
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(
+        join(binDir, 'cleo'),
+        [
+          '#!/bin/sh',
+          `exec ${shellQuote(process.execPath)} -e 'const fs=require("fs");fs.appendFileSync(process.env.CLEO_CALL_RECORD,JSON.stringify({cwd:process.cwd(),args:process.argv.slice(1),projectRoot:process.env.CLEO_PROJECT_ROOT??null,evidenceRoot:process.env.CLEO_EVIDENCE_GIT_ROOT??null})+"\\n")' "$@"`,
+        ].join('\n'),
+      );
+      chmodSync(join(binDir, 'cleo'), 0o755);
+
+      // 5. AC4 BEFORE: old unbound `cd <worktree> && cleo done <id> --plan` resolves the
+      //    external repo via project-scope.ts and fails with exit 4 E_CLEO_NOT_FOUND.
+      const [unboundCall] = execPrinted(
+        `cd ${shellQuote(externalWorktree)} && cleo done ${id} --plan --satisfies all`,
+        hub,
+      );
+      expect(unboundCall).toMatchObject({
+        cwd: externalWorktree,
+        projectRoot: null,
+        evidenceRoot: null,
       });
-      expect(fromHub.changeSet).toMatchObject({
-        executionRoot: worktree,
+      await withResolvedScope(
+        unboundCall!.cwd,
+        unboundCall!.projectRoot,
+        unboundCall!.evidenceRoot,
+        async () => {
+          expect(getProjectRoot()).toBe(externalCode);
+          const failed = await planTaskDone(id, { satisfies: 'all', deps: noNetDeps });
+          expect(failed.success).toBe(false);
+          if (!failed.success) {
+            expect(failed.error.code).toBe('E_CLEO_NOT_FOUND');
+            expect(failed.error.exitCode).toBe(4);
+          }
+        },
+      );
+      resetDbState();
+      rmSync(join(externalCode, '.cleo'), { recursive: true, force: true });
+
+      // 6. AC4 AFTER: hub `done --plan` (using real getProjectRoot) emits a bound remedy
+      //    that succeeds from hub, raw worktree, and managed worktree while keeping executionRoot.
+      const fromHub = await withResolvedScope(hub, null, null, async () => {
+        expect(getProjectRoot()).toBe(hub);
+        return planTaskDone(id, { satisfies: 'all', deps: noNetDeps });
+      });
+      expect(fromHub.success).toBe(true);
+      if (!fromHub.success) throw new Error(fromHub.error.message);
+      expect(fromHub.data.changeSet).toMatchObject({
+        executionRoot: externalWorktree,
         rootSource: 'task-worktree',
       });
-      expect(fromHub.next?.command).toBe(plannedCleo(worktree, `cleo done ${id} --satisfies all`));
+      expect(fromHub.data.blockers[0]?.code).toBe('run-from-worktree');
+      const hubRemedy = fromHub.data.next?.command;
+      expect(hubRemedy).toBe(
+        createTaskCommandContext(hub, externalWorktree).cleo(`cleo done ${id} --satisfies all`),
+      );
 
-      const fromWorktree = await deriveTaskEvidence(id, {
-        projectRoot: root,
-        cwd: worktree,
-        satisfies: 'all',
-        deps: externalDeps,
-      });
-      expect(fromWorktree.ready, JSON.stringify(fromWorktree.blockers)).toBe(true);
-      expect(fromWorktree.changeSet.executionRoot).toBe(worktree);
-      expect(fromWorktree.commands.length).toBeGreaterThan(0);
-      for (const command of fromWorktree.commands) {
-        expect(command).toContain(`CLEO_PROJECT_ROOT=${root}`);
-        expect(command).toContain(`CLEO_EVIDENCE_GIT_ROOT='${worktree.replace(/'/g, `'\\''`)}'`);
+      let worktreeCommands: string[] = [];
+      for (const startCwd of [hub, externalWorktree, managedWorktree]) {
+        const [remedyCall] = execPrinted(hubRemedy!, startCwd);
+        expect(remedyCall).toMatchObject({
+          cwd: externalWorktree,
+          projectRoot: hub,
+          evidenceRoot: externalWorktree,
+          args: ['done', id, '--satisfies', 'all'],
+        });
+        const replanned = await withResolvedScope(
+          remedyCall!.cwd,
+          remedyCall!.projectRoot,
+          remedyCall!.evidenceRoot,
+          async () => {
+            expect(getProjectRoot()).toBe(hub);
+            return planTaskDone(id, { satisfies: 'all', deps: noNetDeps });
+          },
+        );
+        expect(replanned.success).toBe(true);
+        if (!replanned.success) throw new Error(replanned.error.message);
+        expect(replanned.data.ready, JSON.stringify(replanned.data.blockers)).toBe(true);
+        expect(replanned.data.changeSet.executionRoot).toBe(externalWorktree);
+        expect(replanned.data.commands.length).toBeGreaterThan(0);
+        worktreeCommands = replanned.data.commands;
       }
+
+      // 7. AC2: every command `done --plan` emits runs verbatim via /bin/sh from all 3 roots,
+      //    resolves getProjectRoot() to the hub store, and verifies every planned gate.
+      const capturedFromWorktree: CapturedCall[] = [];
+      for (const startCwd of [hub, externalWorktree, managedWorktree]) {
+        for (const printed of worktreeCommands) {
+          const [call] = execPrinted(printed, startCwd);
+          expect(call).toMatchObject({
+            cwd: externalWorktree,
+            projectRoot: hub,
+            evidenceRoot: externalWorktree,
+          });
+          await withResolvedScope(call!.cwd, call!.projectRoot, call!.evidenceRoot, () => {
+            expect(getProjectRoot()).toBe(hub);
+          });
+          if (startCwd === externalWorktree) capturedFromWorktree.push(call!);
+        }
+      }
+
+      const verifyCalls = capturedFromWorktree.filter((c) => c.args[0] === 'verify');
+      expect(verifyCalls.length).toBeGreaterThan(0);
+      for (const call of verifyCalls) {
+        const gateIdx = call.args.indexOf('--gate');
+        const evidenceIdx = call.args.indexOf('--evidence');
+        expect(gateIdx).toBeGreaterThan(0);
+        expect(evidenceIdx).toBeGreaterThan(0);
+        const gate = call.args[gateIdx + 1] as VerificationGate;
+        const evidence = call.args[evidenceIdx + 1]!;
+        const verified = await withResolvedScope(
+          call.cwd,
+          call.projectRoot,
+          call.evidenceRoot,
+          async () =>
+            validateGateVerify(getProjectRoot(), {
+              taskId: call.args[1]!,
+              gate,
+              evidence,
+            }),
+        );
+        expect(verified.success, JSON.stringify(verified)).toBe(true);
+      }
+      expect(capturedFromWorktree.at(-1)?.args).toEqual(['complete', id]);
     } finally {
-      vi.unstubAllEnvs();
-      git(code, ['worktree', 'remove', '--force', worktree]);
-      rmSync(code, { recursive: true, force: true });
-      rmSync(origin, { recursive: true, force: true });
+      resetDbState();
+      if (existsSync(externalCode) && existsSync(externalWorktree)) {
+        git(externalCode, ['worktree', 'remove', '--force', externalWorktree]);
+      }
+      if (existsSync(hub) && existsSync(managedWorktree)) {
+        git(hub, ['worktree', 'remove', '--force', managedWorktree]);
+      }
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('prints multi-line validator prose verbatim instead of wrapping it as a shell command (T15244)', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    await cacheTestPass();
+
+    const proseHint = formatGateRequirementHint('implemented');
+    const prosePlan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps,
+      previewEvidence: async () => ({
+        ok: false,
+        code: 'E_EVIDENCE_INSUFFICIENT',
+        message: 'missing hard atom',
+        fix: proseHint,
+      }),
+    });
+    expect(prosePlan.blockers[0]).toMatchObject({
+      code: 'evidence-refused',
+      next: { command: proseHint },
+    });
+    expect(prosePlan.blockers[0]?.next.command).not.toContain('CLEO_PROJECT_ROOT=');
+
+    const commandPlan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps,
+      previewEvidence: async () => ({
+        ok: false,
+        code: 'E_EVIDENCE_STALE',
+        message: 're-run verify',
+        fix: `cleo verify ${id} --run`,
+      }),
+    });
+    expect(commandPlan.blockers[0]).toMatchObject({
+      code: 'evidence-refused',
+      next: { command: plannedCleo(root, `cleo verify ${id} --run`) },
+    });
+  });
+
+  it('shell-quotes change-set git -C paths with single quotes and builds git-root remedies via the renderer (T15244)', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    const quotedBase = join(dirname(root), `t15244-quoted-${randomUUID()}`);
+    const quotedRepo = join(quotedBase, "repo 'quoted'");
+    const quotedOrigin = join(quotedBase, 'origin.git');
+    try {
+      mkdirSync(join(quotedRepo, 'src'), { recursive: true });
+      git(quotedRepo, ['init', '-q', '-b', 'main']);
+      git(quotedRepo, ['config', 'user.name', 'Test']);
+      git(quotedRepo, ['config', 'user.email', 'test@example.com']);
+      writeFileSync(join(quotedRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+      git(quotedRepo, ['add', '.']);
+      git(quotedRepo, ['commit', '-q', '-m', 'init']);
+      execFileSync('git', ['init', '-q', '--bare', '-b', 'main', quotedOrigin]);
+      git(quotedRepo, ['remote', 'add', 'origin', quotedOrigin]);
+      git(quotedRepo, ['push', '-q', '-u', 'origin', 'main']);
+      git(quotedRepo, ['remote', 'set-head', 'origin', 'main']);
+
+      // Dirty-tree blockers on a path containing a space and single quote run cleanly in /bin/sh.
+      writeFileSync(join(quotedRepo, 'src', 'a.ts'), 'export const a = 2;\n');
+      const unlanded = dirtyTreeBlocker(quotedRepo, false);
+      expect(unlanded?.next.command).toBe(
+        `git -C ${shellQuote(quotedRepo)} commit -am "<message>"`,
+      );
+      const unlandedSyntax = spawnSync('/bin/sh', ['-n', '-c', unlanded!.next.command], {
+        encoding: 'utf-8',
+      });
+      expect(unlandedSyntax.status, unlandedSyntax.stderr).toBe(0);
+
+      const landed = dirtyTreeBlocker(quotedRepo, true);
+      expect(landed?.next.command).toBe(
+        `git -C ${shellQuote(quotedRepo)} stash push -m "unreviewed edits"`,
+      );
+      const stashRun = spawnSync('/bin/sh', ['-c', landed!.next.command], { encoding: 'utf-8' });
+      expect(stashRun.status, stashRun.stderr).toBe(0);
+      expect(git(quotedRepo, ['status', '--porcelain', '--untracked-files=no'])).toBe('');
+
+      // Missing merge commit emits a shell-quoted `git -C ... fetch origin` that runs cleanly.
+      const task = (await env.accessor.loadSingleTask(id))!;
+      const missingMerge = await deriveTaskChangeSet(
+        { task, storeRoot: root, cwd: quotedRepo, prNumber: 77 },
+        {
+          listMergedPrs: async () => ({ ok: true, prs: [] }),
+          listTaskDocs: async () => [],
+          listTaskDecisions: async () => [],
+          viewPr: async () => ({
+            number: 77,
+            title: `${id}: work`,
+            state: 'MERGED',
+            baseRefName: 'main',
+            headRefName: `task/${id}`,
+            commits: [],
+          }),
+          resolvePr: async () => ({
+            ok: true,
+            prNumber: 77,
+            mergeCommitSha: '0123456789abcdef0123456789abcdef01234567',
+            changedPaths: ['src/a.ts'],
+          }),
+          fetchOrigin: () => false,
+          env: { CLEO_EVIDENCE_GIT_ROOT: quotedRepo },
+        },
+      );
+      expect(missingMerge.blockers[0]?.code).toBe('merge-commit-missing');
+      expect(missingMerge.blockers[0]?.next.command).toBe(
+        `git -C ${shellQuote(quotedRepo)} fetch origin`,
+      );
+      const fetchRun = spawnSync('/bin/sh', ['-c', missingMerge.blockers[0]!.next.command], {
+        encoding: 'utf-8',
+      });
+      expect(fetchRun.status, fetchRun.stderr).toBe(0);
+
+      // E_EVIDENCE_GIT_ROOT builds its command via the shared renderer with CLEO_PROJECT_ROOT pinned.
+      const gitRootPlan = await deriveTaskEvidence(id, {
+        projectRoot: root,
+        cwd: root,
+        prNumber: 77,
+        deps: {
+          ...deps,
+          viewPr: async () => ({
+            number: 77,
+            title: `${id}: work`,
+            state: 'MERGED',
+            baseRefName: 'main',
+            headRefName: `task/${id}`,
+            commits: [],
+          }),
+          resolvePr: async () => ({
+            ok: false,
+            codeName: 'E_EVIDENCE_GIT_ROOT',
+            reason: 'not a git repository',
+          }),
+        },
+      });
+      const gitRootBlocker = gitRootPlan.blockers.find((b) => b.code === 'git-root');
+      expect(gitRootBlocker?.next.command).toBe(
+        createTaskCommandContext(root, '<path to the repository>').cleoHere(
+          `cleo done ${id} --plan`,
+        ),
+      );
+    } finally {
+      rmSync(quotedBase, { recursive: true, force: true });
     }
   });
 });
