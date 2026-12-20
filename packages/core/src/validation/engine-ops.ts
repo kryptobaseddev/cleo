@@ -84,33 +84,6 @@ import {
   hasCallsiteCoverageLabel,
   hasEngineMigrationLabel,
 } from '../verification/evidence-atoms.js';
-import {
-  checkArchitectureDecisionManifest,
-  validateArchitectureDecisionTask,
-} from './protocols/architecture-decision.js';
-import {
-  checkArtifactPublishManifest,
-  validateArtifactPublishTask,
-} from './protocols/artifact-publish.js';
-import { checkConsensusManifest, validateConsensusTask } from './protocols/consensus.js';
-import { checkContributionManifest, validateContributionTask } from './protocols/contribution.js';
-import {
-  checkDecompositionManifest,
-  validateDecompositionTask,
-} from './protocols/decomposition.js';
-import {
-  checkImplementationManifest,
-  validateImplementationTask,
-} from './protocols/implementation.js';
-import { checkProvenanceManifest, validateProvenanceTask } from './protocols/provenance.js';
-import { checkReleaseManifest, validateReleaseTask } from './protocols/release.js';
-import { checkResearchManifest, validateResearchTask } from './protocols/research.js';
-import {
-  checkSpecificationManifest,
-  validateSpecificationTask,
-} from './protocols/specification.js';
-import { checkTestingManifest, validateTestingTask } from './protocols/testing.js';
-import { checkValidationManifest, validateValidationTask } from './protocols/validation.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1567,6 +1540,9 @@ export async function validateProtocolConsensus(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkConsensusManifest, validateConsensusTask } = await import(
+      './protocols/consensus.js'
+    );
     const { mode, strict, votingMatrixFile } = params;
 
     if (mode === 'task') {
@@ -1599,6 +1575,9 @@ export async function validateProtocolContribution(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkContributionManifest, validateContributionTask } = await import(
+      './protocols/contribution.js'
+    );
     const { mode, strict } = params;
 
     if (mode === 'task') {
@@ -1628,6 +1607,9 @@ export async function validateProtocolDecomposition(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkDecompositionManifest, validateDecompositionTask } = await import(
+      './protocols/decomposition.js'
+    );
     const { mode, strict, epicId } = params;
 
     if (mode === 'task') {
@@ -1657,6 +1639,9 @@ export async function validateProtocolImplementation(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkImplementationManifest, validateImplementationTask } = await import(
+      './protocols/implementation.js'
+    );
     const { mode, strict } = params;
 
     if (mode === 'task') {
@@ -1686,6 +1671,9 @@ export async function validateProtocolSpecification(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkSpecificationManifest, validateSpecificationTask } = await import(
+      './protocols/specification.js'
+    );
     const { mode, strict, specFile } = params;
 
     if (mode === 'task') {
@@ -1715,6 +1703,7 @@ export async function validateProtocolResearch(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkResearchManifest, validateResearchTask } = await import('./protocols/research.js');
     const { mode, strict, hasCodeChanges } = params;
     if (mode === 'task') {
       if (!params.taskId) {
@@ -1742,6 +1731,9 @@ export async function validateProtocolArchitectureDecision(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkArchitectureDecisionManifest, validateArchitectureDecisionTask } = await import(
+      './protocols/architecture-decision.js'
+    );
     const { mode, strict, adrContent, status, hitlReviewed, downstreamFlagged, persistedInDb } =
       params;
     const adrOpts = { strict, adrContent, status, hitlReviewed, downstreamFlagged, persistedInDb };
@@ -1771,6 +1763,9 @@ export async function validateProtocolValidation(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkValidationManifest, validateValidationTask } = await import(
+      './protocols/validation.js'
+    );
     const { mode, strict, specMatchConfirmed, testSuitePassed, protocolComplianceChecked } = params;
     const validationOpts = {
       strict,
@@ -1804,6 +1799,7 @@ export async function validateProtocolTesting(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkTestingManifest, validateTestingTask } = await import('./protocols/testing.js');
     const {
       mode,
       strict,
@@ -1865,6 +1861,7 @@ export async function validateProtocolRelease(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkReleaseManifest, validateReleaseTask } = await import('./protocols/release.js');
     const { mode, strict, version, hasChangelog } = params;
     const releaseOpts = { strict, version, hasChangelog };
     if (mode === 'task') {
@@ -1893,6 +1890,9 @@ export async function validateProtocolArtifactPublish(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkArtifactPublishManifest, validateArtifactPublishTask } = await import(
+      './protocols/artifact-publish.js'
+    );
     const { mode, strict, artifactType, buildPassed } = params;
     const artifactOpts = { strict, artifactType, buildPassed };
     if (mode === 'task') {
@@ -1921,6 +1921,9 @@ export async function validateProtocolProvenance(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkProvenanceManifest, validateProvenanceTask } = await import(
+      './protocols/provenance.js'
+    );
     const { mode, strict, hasAttestation, hasSbom } = params;
     const provenanceOpts = { strict, hasAttestation, hasSbom };
     if (mode === 'task') {
