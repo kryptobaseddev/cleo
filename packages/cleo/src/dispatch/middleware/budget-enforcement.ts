@@ -179,6 +179,8 @@ async function fitProjectBriefing(
     capBytes = Math.floor(capBytes * 0.8)
   ) {
     const cut = capEnvelopeData(original, { fullView, capBytes });
+    // A bare cap disclosure cannot serve as a project briefing.
+    if (!cut.data || typeof cut.data !== 'object' || !('resume' in cut.data)) continue;
     const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
     await noteWithheldRecovery(req, candidate);
     if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)

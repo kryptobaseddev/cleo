@@ -1671,14 +1671,11 @@ async function readResumeBoardSnapshot(
         : !preview.withinBudget || !!preview.board.git || !!preview.board.mergeQueue);
     const finish = queueRead.finish;
     board.mergeQueue = await guarded(warnings, 'merge queue', () => finish(needed), mergeQueue);
-    if (!needed) {
-      if (prioritizeRecovery && !board.mergeQueue.available && !board.mergeQueue.reason) {
-        board.mergeQueue = {
-          ...board.mergeQueue,
-          reason: 'PR list only. Run cleo resume --limit 1 for review and CI checks.',
-        };
-      }
-      return { board, rows: page.rows, more: page.more };
+    if (!needed && prioritizeRecovery && !board.mergeQueue.available && !board.mergeQueue.reason) {
+      board.mergeQueue = {
+        ...board.mergeQueue,
+        reason: 'PR list only. Run cleo resume --limit 1 for review and CI checks.',
+      };
     }
   }
   if (

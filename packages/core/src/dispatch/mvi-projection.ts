@@ -800,7 +800,10 @@ function reserveResume(
   )
     return { paths: [] };
   const anchors = summary['projectAnchors'];
-  const paths = nested ? ['/resume'] : ['/projectAnchors', '/totals', '/open', '/next'];
+  // Reserve the entry point and its ancestors, leaving ready and waiting
+  // previews eligible for reduction even when nested inside a briefing.
+  const prefix = nested ? '/resume' : '';
+  const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
   // Leave room for the cut marker and native section commands.
   const allowance = cap - 1024;
   if (jsonBytes(summary) <= allowance) return { paths };
@@ -846,7 +849,10 @@ function reserveResume(
         });
       }
   }
-  return { paths, ...(jsonBytes(anchors) < before ? { trimmed: paths[0] } : {}) };
+  return {
+    paths,
+    ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
+  };
 }
 
 /**
@@ -893,7 +899,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   const stamped = (): Record<string, unknown> => ({ ...root, _truncated: true, _capped: marker });
   const unprotectedBytes = (): number =>
     Object.keys(root)
-      .filter((k) => !MVI_TRUTH_FIELDS.includes(k) && !reserve.paths.includes('/' + k))
+      .filter(
+        (k) => !MVI_TRUTH_FIELDS.includes(k) && !reserve.paths.some((p) => p.split('/')[1] === k),
+      )
       .reduce((sum, k) => sum + jsonBytes(root[k]), 0);
 
   // Each pass halves one value, so the loop is bounded by the payload's size.
@@ -906,7 +914,10 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     // payload; otherwise the largest contributor is cut, wherever it sits.
     const eligible = reserve.paths.length
       ? candidates.filter(
-          (c) => !reserve.paths.some((p) => c.path === p || c.path.startsWith(p + '/')),
+          (c) =>
+            !reserve.paths.some(
+              (p) => c.path === p || c.path.startsWith(p + '/') || p.startsWith(c.path + '/'),
+            ),
         )
       : candidates;
     const unprotected = eligible.filter((c) => !c.protectedField);
@@ -928,7 +939,17 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       _truncated: true,
       _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 },
     };
-    const essential = Object.fromEntries(reserve.paths.map((p) => [p.slice(1), root[p.slice(1)]]));
+    const essential: Record<string, unknown> = {};
+    for (const path of reserve.paths) {
+      const [, key, child] = path.split('/');
+      if (!key) continue;
+      const source = root[key];
+      if (child && isRecord(source)) {
+        essential[key] ??= {};
+        const nested = essential[key] as Record<string, unknown>;
+        nested[child] = source[child];
+      } else essential[key] = source;
+    }
     const minimal = { ...essential, ...disclosure };
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

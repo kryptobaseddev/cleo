@@ -698,9 +698,27 @@ describe('project anchors retain resume budget', () => {
     expect(next.tasks.items[0]?.id).toBe(all.tasks.items[first.items.length]?.id);
     // An oversized first page can defer expensive merge checks. It must
     // distinguish a live PR list from a verified merge decision.
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args],
+        {
+          cwd: root,
+          input: '',
+        },
+      );
+    git('init', '-b', 'task/T9001');
+    git('commit', '--allow-empty', '--no-gpg-sign', '-m', 'base');
     const listed = {
       available: false,
-      prs: queue.prs.map((pr) => ({ ...pr, review: null, action: 'retry', reason: 'unchecked' })),
+      prs: queue.prs.map((pr) => ({
+        ...pr,
+        headRef: 'task/T9001',
+        closes: ['T9002'],
+        review: null,
+        action: 'retry',
+        reason: 'unchecked',
+      })),
     };
     const finish = vi.fn(async (needed: boolean) => (needed ? queue : listed));
     const live = {
@@ -712,6 +730,20 @@ describe('project anchors retain resume budget', () => {
     expect(preview.board.mergeQueue).toMatchObject({
       ...listed,
       reason: expect.stringContaining('cleo resume --limit 1'),
+    });
+    expect(preview.board.warnings).toContainEqual(
+      expect.stringContaining('merge queue: PR list only'),
+    );
+    expect(
+      preview.board.git?.branches.find((row) => row.ref === 'refs/heads/task/T9001')?.prs,
+    ).toContainEqual(
+      expect.objectContaining({ number: 42, headSha: 'b'.repeat(40), review: null }),
+    );
+    expect(preview.board.git?.anomalies).toContainEqual({
+      kind: 'closes-mismatch',
+      pr: 42,
+      taskId: 'T9001',
+      closes: ['T9002'],
     });
     const checked = await computeFittedResumeBoard(root, { ...live, limit: 1 });
     expect(finish).toHaveBeenLastCalledWith(true);

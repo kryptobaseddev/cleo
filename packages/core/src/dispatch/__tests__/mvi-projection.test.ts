@@ -145,6 +145,32 @@ it('retains entry points alongside a bounded review history when unrelated field
   expect(pr.verdicts).toHaveLength(1000);
 });
 
+it('retains nested entry points after the smaller middleware cap and an unshrinkable sibling cut', () => {
+  const projectAnchors = {
+    projectId: 'axiom',
+    roots: [{ reference: { id: 'T12' } }],
+    index: { reference: { slug: 'all-work' }, status: 'resolved' },
+    continuation: { reference: { id: 'T18' }, status: 'resolved' },
+  };
+  const essential = {
+    projectAnchors,
+    totals: { all: 4206 },
+    open: { active: 19 },
+    next: 'cleo resume',
+  };
+  const ready = Array.from({ length: 900 }, (_, i) => 'T' + i);
+  const resume = { ...essential, ready, waitingOn: { owner: { total: 900, ids: ready } } };
+  for (const extras of [{}, Object.fromEntries(ready.map((id) => [id, 1]))]) {
+    const cut = capEnvelopeData(
+      { resume, ...extras },
+      { fullView: 'cleo briefing --full', capBytes: 6553 },
+    );
+    expect(cut.bytes).toBeLessThanOrEqual(6553);
+    expect(cut.data).toMatchObject({ resume: essential, _truncated: true });
+    expect(ready).toHaveLength(900);
+  }
+});
+
 const FULL_TASK = {
   id: 'T9922',
   title: 'MVI projection default',
