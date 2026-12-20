@@ -66,6 +66,7 @@ import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
+import { type PidProbe, systemPidProbe } from '../resources/slot-holder.js';
 import { createTaskCommandContext } from './command-context.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
@@ -116,8 +117,8 @@ export const MERGE_SWEEP_OVERLAP_MS = 15 * 60_000;
 export const MERGE_SWEEP_MAX_RUN_MS = 90_000;
 
 /**
- * A sweep lock whose heartbeat is older than this is stale and may be taken:
- * several times the longest a sweep runs ({@link MERGE_SWEEP_CHILD_TIMEOUT_MS}).
+ * Grace period for old or incomplete sweep tokens without a usable PID.
+ * A known live sweep retains its lock even when its heartbeat is late.
  */
 export const MERGE_SWEEP_LOCK_STALE_MS = 5 * MERGE_SWEEP_CHILD_TIMEOUT_MS;
 
@@ -818,10 +819,9 @@ function writeSweepState(storeRoot: string, state: SweepState): void {
 
 /**
  * Take the sweep lock for a store (T14101): an `O_EXCL` lock file held for
- * the whole sweep, its mtime refreshed while the sweep runs. A lock whose
- * heartbeat is older than {@link MERGE_SWEEP_LOCK_STALE_MS} is moved aside by
- * `rename` (only one caller's rename succeeds) and taken. Null when another
- * sweep holds it.
+ * the whole sweep. Reclaim an exited local holder immediately. A late
+ * heartbeat alone cannot displace a live sweep. Unrecognized tokens retain
+ * the existing heartbeat grace period.
  *
  * @param storeRoot - CLEO store root.
  * @returns The release function, or null.
@@ -834,6 +834,7 @@ export function acquireMergeSweepLock(
     join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
     MERGE_SWEEP_LOCK_STALE_MS,
     now,
+    systemPidProbe.liveness,
   );
 }
 
@@ -847,17 +848,24 @@ export function acquireMergeSweepLock(
  * @param lock - The lock file path.
  * @param staleMs - Heartbeat age after which the lock is stale.
  * @param now - Clock (ms).
+ * @param probe - For local sweep locks, use holder liveness for complete tokens.
  * @returns The release function, or null.
  */
 export function acquireHeartbeatLock(
   lock: string,
   staleMs: number,
   now: () => number = Date.now,
+  probe?: PidProbe['liveness'],
 ): (() => void) | null {
   let judged: string | null = null;
   try {
-    if (now() - statSync(lock).mtimeMs < staleMs) return null;
     judged = readFileSync(lock, 'utf-8');
+    // O_EXCL creates an empty file before the writer publishes pid:time:nonce.
+    // Never treat a partial token or an inconclusive probe as proof of exit.
+    const pid = Number(/^([1-9]\d*):\d+:\d+(?:\.\d+)?(?:e-\d+)?$/.exec(judged)?.[1]);
+    if (probe && pid <= 0x7fffffff) {
+      if (probe(pid) !== 'gone') return null;
+    } else if (now() - statSync(lock).mtimeMs < staleMs) return null;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }

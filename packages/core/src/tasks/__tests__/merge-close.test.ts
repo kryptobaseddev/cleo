@@ -9,7 +9,7 @@
  * @task T14101
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -54,6 +54,7 @@ import {
   runTaskGates,
 } from '../gate-runner.js';
 import {
+  acquireHeartbeatLock,
   acquireMergeSweepLock,
   claimMergeSweep,
   defaultMergeCloseDeps,
@@ -2838,6 +2839,53 @@ describe('review fixes (#2555 review at a36298391)', () => {
 
 describe('re-review fixes (#2555 at d95a2597c)', () => {
   const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
+
+  it('T15300: recovers a fresh lock held by an exited process before the next refresh', () => {
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+    expect(child.status).toBe(0);
+    writeFileSync(lockPath(), `${child.pid}:${Date.now()}:0.123`);
+    const release = acquireMergeSweepLock(root);
+    try {
+      expect(release).not.toBeNull();
+      expect(acquireMergeSweepLock(root)).toBeNull();
+    } finally {
+      release?.();
+    }
+  });
+
+  it('T15300: protects a live sweep even when its heartbeat is late', () => {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      const held = readFileSync(lockPath(), 'utf8');
+      const contender = acquireMergeSweepLock(
+        root,
+        () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS,
+      );
+      try {
+        expect(contender).toBeNull();
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        contender?.();
+      }
+    } finally {
+      release?.();
+    }
+  });
+
+  it('T15300: a partially written fresh token cannot establish an exited holder', () => {
+    writeFileSync(lockPath(), '1234567:');
+    expect(acquireMergeSweepLock(root)).toBeNull();
+  });
+
+  it('T15300: an inconclusive liveness check cannot displace the current sweep', () => {
+    const held = `${process.pid}:${Date.now()}:0.123`;
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'unknown' as const);
+    expect(acquireHeartbeatLock(lockPath(), 0, Date.now, probe)).toBeNull();
+    expect(probe).toHaveBeenCalledWith(process.pid);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
 
   it('a stale lock is stolen; a fresh one is not', () => {
     writeFileSync(lockPath(), 'old-token');

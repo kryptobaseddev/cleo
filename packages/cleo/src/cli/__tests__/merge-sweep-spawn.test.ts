@@ -12,7 +12,11 @@ vi.mock('@cleocode/core/tasks/merge-close.js', async (importOriginal) => ({
   lazySweepBlockedReason: async () => null,
 }));
 
-import { reportMergeCloseNotRefreshed, startMergeSweep } from '../merge-sweep-spawn.js';
+import {
+  reportMergeCloseNotRefreshed,
+  reviewRefreshReceipt,
+  startMergeSweep,
+} from '../merge-sweep-spawn.js';
 
 describe('startMergeSweep (T14817)', () => {
   let root: string;
@@ -52,6 +56,26 @@ describe('startMergeSweep (T14817)', () => {
     expect(calls[0]?.args).toEqual(['/cli/index.js', 'done', '--from-merge', '3090', '--quiet']);
   });
 
+  it('T15300: a child that fails to spawn reports a skipped refresh', async () => {
+    withCiSatisfies(true);
+    const result = await startMergeSweep(root, {
+      throttled: false,
+      command: 'review',
+      prNumber: 7,
+      deps: {
+        cwd: root,
+        execPath: join(root, 'absent-executable'),
+        script: 'unused',
+        env: { GH_TOKEN: 'x' },
+      },
+    });
+    expect(reviewRefreshReceipt(7, result)).toEqual({
+      status: 'skipped',
+      reason: 'could not start',
+      fix: 'cleo merge-close --pr 7',
+    });
+  });
+
   it('minIntervalMs coalesces refreshes of one PR and runs one trailing refresh (#3143 nit)', async () => {
     withCiSatisfies(true);
     vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
@@ -65,6 +89,10 @@ describe('startMergeSweep (T14817)', () => {
           deps: deps({ GH_TOKEN: 'x' }),
         });
       expect(await refresh(5101)).toEqual({ started: true });
+      expect(reviewRefreshReceipt(5101, await refresh(5101))).toMatchObject({
+        status: 'pending',
+        fix: 'cleo merge-close --pr 5101',
+      });
       // Ten more calls inside the interval start nothing now...
       for (let i = 0; i < 10; i++) expect((await refresh(5101)).started).toBe(false);
       // ...another PR is not held back by it...

@@ -607,14 +607,20 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     );
     // T14817: a counted verdict refreshes the PR's cleo/merge-close status, as the CLI does.
     if (params.shadow !== true) {
-      const { startMergeSweep } = await import('../../cli/merge-sweep-spawn.js');
+      const { reviewRefreshReceipt, startMergeSweep } = await import(
+        '../../cli/merge-sweep-spawn.js'
+      );
       // Coalesced per PR (15 s): a remote caller cannot start a detached child per call.
-      await startMergeSweep(root, {
+      const started = await startMergeSweep(root, {
         throttled: false,
         command: 'review',
         prNumber: pr,
         minIntervalMs: 15_000,
       });
+      return lafsSuccess(
+        { ...verdict, mergeClose: reviewRefreshReceipt(pr, started) },
+        'review.verdict',
+      );
     }
     return lafsSuccess(verdict, 'review.verdict');
   },

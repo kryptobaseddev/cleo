@@ -449,6 +449,16 @@ export interface CheckReviewVerdictParams {
   agent?: string;
 }
 
+/** A counted verdict may be durable while GitHub still shows the previous review. */
+export interface ReviewRefreshReceipt {
+  /** A detached or coalesced refresh is pending until independently confirmed. */
+  status: 'pending' | 'skipped';
+  /** Why no new child started, when applicable. */
+  reason?: string;
+  /** Recheck just this PR if the status stays stale. */
+  fix: string;
+}
+
 /**
  * Typed operation record for the check domain.
  *
@@ -492,5 +502,8 @@ export type CheckOps = {
   readonly protocol: readonly [ValidateProtocolParams, ValidateProtocolResult];
   readonly 'review.packet': readonly [CheckReviewPacketParams, ReviewPacket];
   readonly 'review.check': readonly [CheckReviewCheckParams, CheckReviewCheckResult];
-  readonly 'review.verdict': readonly [CheckReviewVerdictParams, ReviewVerdict];
+  readonly 'review.verdict': readonly [
+    CheckReviewVerdictParams,
+    ReviewVerdict & { mergeClose?: ReviewRefreshReceipt },
+  ];
 };
