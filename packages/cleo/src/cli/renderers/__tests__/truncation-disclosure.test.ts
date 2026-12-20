@@ -14,6 +14,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveFieldContext, setFieldContext } from '../../field-context.js';
 import { setFormatContext } from '../../format-context.js';
 import { setOutputMode } from '../../output-context.js';
 import { cliOutput } from '../index.js';
@@ -208,8 +209,60 @@ describe('population disclosure at the actual renderer funnel', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setOutputMode('envelope');
+    setFieldContext(resolveFieldContext({}));
     setFormatContext({ format: 'json', source: 'default', quiet: false });
   });
+  it.each([
+    ['find', 'results', 1],
+    ['list', 'tasks', 1],
+    ['find', 'results', 0],
+  ] as const)('projects %s %s and preserves page facts for %i returned rows', (command, key, returned) => {
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    setFieldContext(resolveFieldContext({ fields: 'id,title' }));
+    const population = {
+      matched: 3,
+      returned,
+      truncated: true,
+      archive: 'included',
+      limit: 1,
+      offset: returned ? 1 : 3,
+    };
+    cliOutput(
+      {
+        [key]: returned ? [{ id: 'T1', title: 'one', status: 'pending' }] : [],
+        total: 3,
+        population,
+      },
+      { command, operation: `tasks.${command}` },
+    );
+    expect(JSON.parse(stdout.mock.calls.flat().join('')).data).toEqual({
+      [key]: returned ? [{ id: 'T1', title: 'one' }] : [],
+      total: 3,
+      population,
+    });
+  });
+
+  it('does not reintroduce population when selecting a top-level field', () => {
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    setFieldContext(resolveFieldContext({ fields: 'total' }));
+    cliOutput(
+      {
+        results: [],
+        total: 0,
+        population: {
+          matched: 0,
+          returned: 0,
+          truncated: false,
+          archive: 'excluded',
+          limit: null,
+          offset: 0,
+        },
+      },
+      { command: 'find', operation: 'tasks.find' },
+    );
+    expect(JSON.parse(stdout.mock.calls.flat().join('')).data).toEqual({ total: 0 });
+  });
+
   it.each([
     'id',
     'count',
