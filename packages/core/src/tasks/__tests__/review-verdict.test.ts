@@ -390,7 +390,6 @@ describe('recording a verdict (T14122)', () => {
     await bindTestSession(env);
     await expect(record()).rejects.toThrow(/has no recorded author/);
     vi.stubEnv('CLEO_SESSION_ID', '');
-    vi.stubEnv('CLEO_AGENT_ID', ''); // An agent name can now bind its own session without a provider.
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
   });
 

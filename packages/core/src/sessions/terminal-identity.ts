@@ -990,6 +990,58 @@ export function resolveTerminalKeys(options: ResolveTerminalKeysOptions = {}): T
   return keys;
 }
 
+/**
+ * Strip the per-agent qualification from a caller's terminal keys so the
+ * resulting list matches what the parent process (without `CLEO_AGENT_ID`)
+ * resolved and bound (T15242).
+ *
+ * Inverse of the `CLEO_AGENT_ID` branches in {@link resolveTerminalKeys}:
+ * - drops explicit `agent` keys (`<shared>|agent:<id>`);
+ * - for a `harness` key carrying `#agent=<id>`:
+ *   - a {@link KNOWN_HARNESSES} anchor drops `#agent=<id>` (and re-scopes its
+ *     `|under` from the agent key back to the provider key when present);
+ *   - an {@link OWNER_PROCESS_SHELLS} anchor reverts to `proc:<pid>@<start>`
+ *     when unscoped (bare shell), or is dropped when scoped under an env key
+ *     (multiplexer pane or terminal tab);
+ *   - a generic host anchor (anchored only because `CLEO_AGENT_ID` was set) is
+ *     dropped.
+ *
+ * @param keys - Identity keys resolved for the calling agent.
+ * @returns The parent's identity keys in the same precedence order.
+ * @task T15242
+ */
+export function parentTerminalKeys(keys: readonly TerminalKey[]): TerminalKey[] {
+  const agent = keys.find((k) => k.kind === 'agent');
+  const provider = keys.find((k) => k.kind === 'provider');
+  const parent: TerminalKey[] = [];
+  for (const key of keys) {
+    if (key.kind === 'agent') continue;
+    if (key.kind === 'harness') {
+      const match = /^harness:([^:]+):(\d+@[^|]+?)#agent=[^|]+(?:\|(.+))?$/.exec(key.key);
+      if (match?.[1] && match[2]) {
+        const [, program, proc, under] = match;
+        if (KNOWN_HARNESSES.has(program)) {
+          const parentUnder = provider && agent && under === agent.key ? provider.key : under;
+          parent.push({
+            key: `harness:${program}:${proc}${parentUnder ? `|${parentUnder}` : ''}`,
+            source: key.source,
+            kind: 'harness',
+          });
+        } else if (OWNER_PROCESS_SHELLS.has(program) && !under) {
+          parent.push({
+            key: `proc:${proc}`,
+            source: key.source,
+            kind: 'process',
+          });
+        }
+        continue;
+      }
+    }
+    parent.push(key);
+  }
+  return parent;
+}
+
 /** {@link resolveTerminalKeys} without the worktree key: env keys and the ancestor anchor. */
 function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): TerminalKey[] {
   const env = options.env ?? process.env;

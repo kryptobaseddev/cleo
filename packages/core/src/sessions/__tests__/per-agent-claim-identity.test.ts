@@ -14,11 +14,39 @@
 import { randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ProcessAncestor,
+  ResolveTerminalKeysOptions,
+  TerminalKey,
+} from '../terminal-identity.js';
+
+const sim = vi.hoisted(() => ({
+  table: {} as Record<number, ProcessAncestor & { args?: string }>,
+  ppid: 0,
+}));
+
+vi.mock('../terminal-identity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../terminal-identity.js')>();
+  return {
+    ...actual,
+    resolveTerminalKeys: (options?: ResolveTerminalKeysOptions): TerminalKey[] =>
+      sim.ppid > 1
+        ? actual.resolveTerminalKeys({
+            ...options,
+            ppid: options?.ppid ?? sim.ppid,
+            lookupProcess: options?.lookupProcess ?? ((pid) => sim.table[pid] ?? null),
+            lookupArgs: options?.lookupArgs ?? ((pid) => sim.table[pid]?.args ?? null),
+          })
+        : actual.resolveTerminalKeys(options),
+  };
+});
+
 import { CleoError } from '../../errors.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
   createSession,
+  endSession,
   ensureAgentSession,
   getSession,
   resolveBoundSession,
@@ -33,6 +61,18 @@ import {
   reviewVerdictsFor,
 } from '../../tasks/review-verdict.js';
 import { resolveTerminalKeys } from '../terminal-identity.js';
+
+const SIM_START = 'Tue Sep 30 12:00:00 2026';
+
+/** Build one simulated process-table row for non-provider resolution tests. */
+function simProc(
+  pid: number,
+  ppid: number,
+  command: string,
+  args?: string,
+): ProcessAncestor & { args?: string } {
+  return { pid, ppid, startedAt: SIM_START, command, ...(args ? { args } : {}) };
+}
 
 /** Identity variables cleared for every test, so the host shell never leaks in. */
 const IDENTITY_ENV = [
@@ -95,6 +135,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  sim.ppid = 0;
+  sim.table = {};
   await env.cleanup();
   vi.unstubAllEnvs();
 });
@@ -168,19 +210,161 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     expect((await resolveBoundSession(env.tempDir))?.session.id).toBe(LEAD);
   });
 
-  it('uses a scoped agent key without a provider and keeps the parent binding', async () => {
-    const pane = { TERM_SESSION_ID: 'tab-1' };
-    const child = { ...pane, CLEO_AGENT_ID: 'reviewer-one', CLEO_SESSION_ID: LEAD };
-    const keys = resolveTerminalKeys({ env: child, ppid: 1 });
-    await bindTerminalToSession(LEAD, env.tempDir, resolveTerminalKeys({ env: pane, ppid: 1 }));
-    const id = await ensureAgentSession(env.tempDir, keys, child);
-    expect(id).toBeTruthy();
-    expect(await getSession(id ?? '', env.tempDir)).toMatchObject({
-      parentSessionId: LEAD,
-      agentHandle: child.CLEO_AGENT_ID,
+  describe('non-provider parent resolution without ppid:1 (T15242)', () => {
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly parentEnv: Record<string, string>;
+      readonly table: () => Record<number, ProcessAncestor & { args?: string }>;
+      readonly ppid: number;
+      readonly expectedParentKeyPrefix: string;
+    }> = [
+      {
+        name: 'claude harness (no provider env, bare)',
+        parentEnv: {},
+        table: () => ({
+          1: simProc(1, 0, 'launchd'),
+          100: simProc(100, 1, 'node', 'node /usr/local/bin/claude'),
+          200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo review verdict'"),
+        }),
+        ppid: 200,
+        expectedParentKeyPrefix: 'harness:claude:100@',
+      },
+      {
+        name: 'kimi harness inside terminal tab',
+        parentEnv: { TERM_SESSION_ID: 'tab-1' },
+        table: () => ({
+          1: simProc(1, 0, 'launchd'),
+          50: simProc(50, 1, 'Terminal'),
+          100: simProc(100, 50, 'python3.12', 'python3.12 /usr/local/bin/kimi --yolo'),
+          200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo review verdict'"),
+        }),
+        ppid: 200,
+        expectedParentKeyPrefix: 'harness:kimi:100@',
+      },
+      {
+        name: 'tmux pane + interactive shell (multiplexer shadowed by child harness key)',
+        parentEnv: {
+          TMUX: '/tmp/tmux-501/default,50,0',
+          TMUX_PANE: '%1',
+          TERM_SESSION_ID: 'tab-1',
+        },
+        table: () => ({
+          1: simProc(1, 0, 'launchd'),
+          50: simProc(50, 1, 'tmux'),
+          100: simProc(100, 50, 'zsh', '-zsh'),
+          200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo review verdict'"),
+        }),
+        ppid: 200,
+        expectedParentKeyPrefix: 'env:TMUX_PANE=',
+      },
+      {
+        name: 'bare interactive shell (proc:)',
+        parentEnv: {},
+        table: () => ({
+          1: simProc(1, 0, 'launchd'),
+          100: simProc(100, 1, 'zsh', '-zsh'),
+          200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo review verdict'"),
+        }),
+        ppid: 200,
+        expectedParentKeyPrefix: 'proc:100@',
+      },
+    ];
+
+    it.each(
+      cases.flatMap((c) => [false, true].map((inherited) => ({ ...c, inherited }))),
+    )('$name (inherited CLEO_SESSION_ID=$inherited): binds child to live parent and resolves it', async ({
+      parentEnv,
+      table,
+      ppid,
+      expectedParentKeyPrefix,
+      inherited,
+    }) => {
+      // Clear the shared provider binding from beforeEach so no provider env is active.
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+      await unbindSessionTerminals(LEAD, env.tempDir);
+
+      sim.table = table();
+      sim.ppid = ppid;
+
+      const parentKeys = resolveTerminalKeys({ env: parentEnv });
+      const bound = await bindTerminalToSession(LEAD, env.tempDir, parentKeys);
+      expect(bound.some((k) => k.key.startsWith(expectedParentKeyPrefix))).toBe(true);
+
+      const childEnv: Record<string, string> = {
+        ...parentEnv,
+        CLEO_AGENT_ID: 'reviewer-one',
+        ...(inherited ? { CLEO_SESSION_ID: LEAD } : {}),
+      };
+      const childKeys = resolveTerminalKeys({ env: childEnv });
+      const id = await ensureAgentSession(env.tempDir, childKeys, childEnv);
+      expect(id).toBeTruthy();
+      expect(id).not.toBe(LEAD);
+      expect(await getSession(id ?? '', env.tempDir)).toMatchObject({
+        parentSessionId: LEAD,
+        agentHandle: 'reviewer-one',
+      });
+      // Idempotent across repeated calls.
+      expect(await ensureAgentSession(env.tempDir, childKeys, childEnv)).toBe(id);
+      // Child resolves to its own session (not stuck on the inherited parent), while the parent keeps LEAD.
+      expect((await resolveBoundSession(env.tempDir, childEnv))?.session.id).toBe(id);
+      expect((await resolveBoundSession(env.tempDir, parentEnv))?.session.id).toBe(LEAD);
     });
-    expect(await ensureAgentSession(env.tempDir, keys, child)).toBe(id);
-    expect((await resolveBoundSession(env.tempDir, pane))?.session.id).toBe(LEAD);
+
+    it('tmux sibling pane sharing TERM_SESSION_ID never inherits another pane’s session', async () => {
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+      await unbindSessionTerminals(LEAD, env.tempDir);
+      sim.table = {
+        1: simProc(1, 0, 'launchd'),
+        50: simProc(50, 1, 'tmux'),
+        100: simProc(100, 50, 'zsh', '-zsh'),
+        200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo start T001'"),
+      };
+      sim.ppid = 200;
+
+      const pane1 = {
+        TMUX: '/tmp/tmux-501/default,50,0',
+        TMUX_PANE: '%1',
+        TERM_SESSION_ID: 'tab-1',
+      };
+      const pane2Child = {
+        TMUX: '/tmp/tmux-501/default,50,0',
+        TMUX_PANE: '%2',
+        TERM_SESSION_ID: 'tab-1',
+        CLEO_AGENT_ID: 'reviewer-sibling',
+      };
+      await bindTerminalToSession(LEAD, env.tempDir, resolveTerminalKeys({ env: pane1 }));
+      expect(
+        await ensureAgentSession(env.tempDir, resolveTerminalKeys({ env: pane2Child }), pane2Child),
+      ).toBeNull();
+      expect(await resolveBoundSession(env.tempDir, pane2Child)).toBeNull();
+    });
+
+    it('unbound non-provider caller with CLEO_AGENT_ID never auto-mints a session (nor after parent ends)', async () => {
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+      await unbindSessionTerminals(LEAD, env.tempDir);
+      sim.table = {
+        1: simProc(1, 0, 'launchd'),
+        100: simProc(100, 1, 'zsh', '-zsh'),
+        200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo start T001'"),
+      };
+      sim.ppid = 200;
+
+      const parentEnv = {};
+      const childEnv = { CLEO_AGENT_ID: 'reviewer-unbound' };
+      // No parent bound at all: must return null and stay unbound.
+      expect(
+        await ensureAgentSession(env.tempDir, resolveTerminalKeys({ env: childEnv }), childEnv),
+      ).toBeNull();
+      expect(await resolveBoundSession(env.tempDir, childEnv)).toBeNull();
+
+      // Parent bound, then ended: must also return null and stay unbound.
+      await bindTerminalToSession(LEAD, env.tempDir, resolveTerminalKeys({ env: parentEnv }));
+      await endSession(LEAD, 'done', env.tempDir);
+      expect(
+        await ensureAgentSession(env.tempDir, resolveTerminalKeys({ env: childEnv }), childEnv),
+      ).toBeNull();
+      expect(await resolveBoundSession(env.tempDir, childEnv)).toBeNull();
+    });
   });
 
   it.each([

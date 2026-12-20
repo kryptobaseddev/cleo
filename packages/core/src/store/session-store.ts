@@ -22,6 +22,7 @@ import {
   bindingProcess,
   isBindingProcessLive,
   isResumableProviderKey,
+  parentTerminalKeys,
   resolveTerminalKeys,
   type TerminalKey,
   type TerminalKeyKind,
@@ -1461,9 +1462,13 @@ export async function ensureAgentSession(
   env: Readonly<Record<string, string | undefined>> = process.env,
   parentSessionId?: string | null,
 ): Promise<string | null> {
-  const { agent: named, worktree, provider, pane, tab } = splitTerminalKeys(keys);
+  const { agent: named, worktree, provider, pane } = splitTerminalKeys(keys);
   const agentId = env['CLEO_AGENT_ID']?.trim();
-  const agent = named ?? (agentId && pane?.kind === 'harness' ? pane : undefined);
+  const agent =
+    named ??
+    (agentId && pane?.kind === 'harness' && pane.key.includes(`#agent=${agentId}`)
+      ? pane
+      : undefined);
   if (!provider && !agent) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -1496,16 +1501,24 @@ export async function ensureAgentSession(
       if (explicit && own.parentSessionId !== explicit.id) return null;
       return own.id;
     }
-    const sharedKey = provider ?? worktree ?? (pane === agent ? tab : (pane ?? tab));
-    const sharedId =
-      parentSessionId ?? (sharedKey && (await readBinding(db, sharedKey))?.sessionId);
+    const parent = parentSessionId
+      ? await getSession(parentSessionId, scope.worktreeRoot).then((s) =>
+          s?.status === 'active' ? s : null,
+        )
+      : ((
+          await resolveTerminalBinding(scope.worktreeRoot, parentTerminalKeys(keys), {
+            readOnly: true,
+          })
+        )?.session ?? null);
     if (
       explicit?.status === 'active' &&
-      (sharedId !== explicit.id || (explicit.agentHandle || explicit.agentIdentifier) === agentId)
+      (parent?.id !== explicit.id || (explicit.agentHandle || explicit.agentIdentifier) === agentId)
     )
       return null;
-    const shared = sharedId ? await getSession(sharedId, scope.worktreeRoot) : null;
-    const parent = shared?.status === 'active' ? shared : null;
+    // Without a harness provider key, require a live parent session so an
+    // unbound caller with CLEO_AGENT_ID never auto-mints an unparented session
+    // and bypasses E_SESSION_UNBOUND (T15242).
+    if (!provider && !parent) return null;
     const now = new Date().toISOString();
     const id = generateSessionId();
     await createSession(
