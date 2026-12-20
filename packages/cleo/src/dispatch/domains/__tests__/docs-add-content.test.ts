@@ -89,6 +89,23 @@ describe('docs.add --content inline authoring (T10965)', () => {
     }
   });
 
+  it('stores a 76,730-character sectioned council document byte-for-byte (T15239)', async () => {
+    const prefix = '# The Council\n\n## Phase 1 — advisors\n\n';
+    const body = `${prefix}${'x'.repeat(76_730 - prefix.length)}`;
+    const handler = new DocsHandler();
+    const added = await handler.mutate('add', {
+      ownerId: 'T15239',
+      content: body,
+      slug: 'large-council-run',
+      attachedBy: 'content-test',
+    });
+    expect(added.success).toBe(true);
+
+    const decoded = await createDocsReadModel().fetchDecoded('large-council-run');
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) expect(decoded.content).toBe(body);
+  });
+
   it('reads body from a string and reports E_INVALID_INPUT when no source is given', async () => {
     const handler = new DocsHandler();
     const response = await handler.mutate('add', { ownerId: 'T961' });

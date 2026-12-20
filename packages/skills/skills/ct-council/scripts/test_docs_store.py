@@ -1,9 +1,8 @@
 """Tests for the CleoDocs store write in run_council.py (T13363 AC2).
 
-The store push is additive and non-fatal: these tests mock subprocess.run
-(no real `cleo` binary or store is touched) and prove the invocation shape,
-the idempotent add→update fallback, and that failures never raise into
-ingest.
+These tests mock subprocess.run (no real `cleo` binary or store is touched)
+and prove the invocation shape, the idempotent add→update fallback, and that
+ingest records store skips/failures in INDEX and exits nonzero.
 """
 
 from __future__ import annotations
@@ -179,42 +178,57 @@ class TestIngestOrdering(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _ingest(self, cleo_behaviour):
+    def _ingest(self, cleo_behaviour, *, no_store=False):
         def fake_run(cmd, *a, **kw):
             if cmd and cmd[0] == "cleo":
                 return cleo_behaviour(cmd)
             return self.REAL_RUN(cmd, *a, **kw)  # real validate.py / telemetry.py
 
         args = argparse.Namespace(run_dir=str(self.run_dir), log=str(self.log), tokens=None,
-                                  wall_clock=None, owner="ses_x", no_store=False)
+                                  wall_clock=None, owner="ses_x", no_store=no_store)
         with mock.patch.object(run_council.subprocess, "run", side_effect=fake_run) as m:
             code = run_council.cmd_ingest(args)
         index = [json.loads(line) for line in (self.tmp / "runs" / "INDEX.jsonl").read_text().splitlines()]
         return code, m, index[0]
 
-    def _assert_records_written(self, code, entry):
-        self.assertEqual(code, 0)
+    def _assert_records_written(self, entry):
         self.assertTrue(self.log.read_text().strip(), "telemetry JSONL record missing")
         self.assertEqual(entry["status"], "ingested")
 
-    def test_hung_cleo_does_not_block_and_records_still_land(self):
+    def test_hung_cleo_fails_ingest_and_records_still_land(self):
         def hung(cmd):
             raise subprocess.TimeoutExpired(cmd, run_council.CLEO_TIMEOUT_SEC)
         code, _, entry = self._ingest(hung)
-        self._assert_records_written(code, entry)
-        self.assertNotIn("docs_slug", entry)
+        self.assertEqual(code, 1)
+        self._assert_records_written(entry)
+        self.assertIsNone(entry["docs_slug"])
+        self.assertEqual(entry["docs_store_status"], "failed")
+        self.assertEqual(entry["docs_store_skip_reason"], "store-write-failed")
 
-    def test_failed_write_stamps_no_docs_slug(self):
+    def test_failed_write_fails_ingest_and_stamps_no_docs_slug(self):
         code, _, entry = self._ingest(lambda cmd: _completed(cmd, returncode=1, stderr="E_BOOM"))
-        self._assert_records_written(code, entry)
-        self.assertNotIn("docs_slug", entry)
+        self.assertEqual(code, 1)
+        self._assert_records_written(entry)
+        self.assertIsNone(entry["docs_slug"])
+        self.assertEqual(entry["docs_store_status"], "failed")
 
-    def test_skipped_write_stamps_no_docs_slug(self):
+    def test_missing_owner_fails_ingest_and_records_the_skip(self):
         args_owner = mock.patch.object(run_council, "resolve_docs_owner", return_value=None)
         with args_owner:
             code, m, entry = self._ingest(lambda cmd: _completed(cmd, returncode=0))
-        self._assert_records_written(code, entry)
-        self.assertNotIn("docs_slug", entry)
+        self.assertEqual(code, 1)
+        self._assert_records_written(entry)
+        self.assertIsNone(entry["docs_slug"])
+        self.assertEqual(entry["docs_store_status"], "skipped")
+        self.assertEqual(entry["docs_store_skip_reason"], "no-owner")
+        self.assertFalse(any(c.args[0][0] == "cleo" for c in m.call_args_list))
+
+    def test_no_store_records_an_intentional_skip_without_failing(self):
+        code, m, entry = self._ingest(lambda cmd: _completed(cmd, returncode=0), no_store=True)
+        self.assertEqual(code, 0)
+        self._assert_records_written(entry)
+        self.assertEqual(entry["docs_store_status"], "skipped")
+        self.assertEqual(entry["docs_store_skip_reason"], "--no-store")
         self.assertFalse(any(c.args[0][0] == "cleo" for c in m.call_args_list))
 
     def test_successful_write_runs_last_and_stamps_docs_slug(self):
@@ -226,9 +240,11 @@ class TestIngestOrdering(unittest.TestCase):
             self.assertTrue((self.tmp / "runs" / "INDEX.jsonl").exists(), "store write ran before INDEX")
             return _completed(cmd, returncode=0)
         code, _, entry = self._ingest(ok)
-        self._assert_records_written(code, entry)
+        self.assertEqual(code, 0)
+        self._assert_records_written(entry)
         self.assertEqual(order, ["cleo"])
         self.assertEqual(entry["docs_slug"], "council-run-abcdef12")
+        self.assertEqual(entry["docs_store_status"], "stored")
 
 
 if __name__ == "__main__":
