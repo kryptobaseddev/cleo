@@ -48,6 +48,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { MergeSweepResult, ReviewJudgement } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import type { MigrationSource, PrFile } from '../sessions/resume-merge-order.js';
 import { normalizeReviewerName, resolveNamedReviewers, reviewerKey } from './review-request.js';
 
 /** Label that lets a PR merge while main is red: it is the fix. */
@@ -65,6 +66,9 @@ export const MERGE_TRAIN_LOCK_STALE_MS = 10 * 60_000;
 const LOCK_FILE = 'merge-train.lock';
 const STATE_FILE = 'merge-train-state.json';
 
+/** Upper bound of the GitHub open-PR read. A full page may have more results. */
+export const MERGE_TRAIN_PR_LIMIT = 100;
+
 /** An open PR as the train reads it. */
 export interface TrainPr {
   /** PR number. */
@@ -73,6 +77,8 @@ export interface TrainPr {
   headSha: string;
   /** Same-repository source branch for the resume inventory. */
   headRef?: string;
+  /** Paths from this same head, requested only by the resume migration reader. */
+  files?: PrFile[];
   /** Draft PRs never merge. */
   isDraft: boolean;
   /** PR body (its `Closes:`/`Refs:`/`Merge-After:` lines). */
@@ -121,7 +127,7 @@ export interface MergeTrainGitHub {
   /** The repository's default branch. */
   defaultBranch(): Promise<string>;
   /** Open PRs. */
-  openPrs(): Promise<TrainPr[]>;
+  openPrs(options?: { includeFiles: boolean }): Promise<TrainPr[]>;
   /** Whether a PR has merged. */
   prMerged(prNumber: number): Promise<boolean>;
   /** Workflow runs, newest first, filtered by commit or branch and event. */
@@ -887,6 +893,7 @@ export async function runMergeTrain(
   return result;
 }
 
+/** Run `gh` in `cwd`; any failure is a {@link MergeTrainApiError}. */
 const execFileAsync = promisify(execFile);
 
 /** Optional timeout and cancellation controls for {@link runMergeTrainGh}. */
@@ -937,13 +944,13 @@ function jsonLines(out: string): Array<Record<string, unknown>> {
  * repository from its remote.
  *
  * @param cwd - A work tree of the repository.
- * @param options - Optional timeout/cancellation applied to `gh` calls.
+ * @param options - Optional timeout and cancellation for GitHub reads.
  * @returns The client.
  */
 export function ghMergeTrainGitHub(
   cwd: string,
   options: MergeTrainGhOptions = {},
-): MergeTrainGitHub {
+): MergeTrainGitHub & Pick<MigrationSource, 'listDir'> {
   const gh = (args: string[], dir: string) => runMergeTrainGh(args, dir, options);
   const repo = 'repos/{owner}/{repo}';
   return {
@@ -955,11 +962,21 @@ export function ghMergeTrainGitHub(
         )
       ).trim();
     },
-    async openPrs() {
+    async openPrs(query) {
       const fields =
-        'number,headRefOid,headRefName,isCrossRepository,isDraft,body,labels,baseRefName';
+        'number,headRefOid,headRefName,isCrossRepository,isDraft,body,labels,baseRefName' +
+        (query?.includeFiles ? ',files' : '');
       const out = await gh(
-        ['pr', 'list', '--state', 'open', '--limit', '100', '--json', fields],
+        [
+          'pr',
+          'list',
+          '--state',
+          'open',
+          '--limit',
+          String(MERGE_TRAIN_PR_LIMIT),
+          '--json',
+          fields,
+        ],
         cwd,
       );
       const rows = JSON.parse(out) as Array<Record<string, unknown>>;
@@ -968,6 +985,14 @@ export function ghMergeTrainGitHub(
         headSha: String(r.headRefOid ?? ''),
         ...(r.isCrossRepository === false && typeof r.headRefName === 'string'
           ? { headRef: r.headRefName }
+          : {}),
+        ...(query?.includeFiles && Array.isArray(r.files)
+          ? {
+              files: r.files.map((file: { path?: unknown; changeType?: unknown }) => ({
+                path: String(file.path ?? ''),
+                change: String(file.changeType ?? '').toLowerCase(),
+              })),
+            }
           : {}),
         isDraft: r.isDraft === true,
         body: typeof r.body === 'string' ? r.body : '',
@@ -1031,6 +1056,18 @@ export function ghMergeTrainGitHub(
         );
       } catch (err) {
         if (err instanceof MergeTrainApiError && /\b404\b|Not Found/.test(err.message)) return null;
+        throw err;
+      }
+    },
+    async listDir(ref, dir) {
+      try {
+        const out = await gh(
+          ['api', `repos/{owner}/{repo}/contents/${dir}?ref=${ref}`, '--jq', '.[].name'],
+          cwd,
+        );
+        return out.split('\n').filter((name) => name !== '');
+      } catch (err) {
+        if (err instanceof MergeTrainApiError && /\b404\b|Not Found/.test(err.message)) return [];
         throw err;
       }
     },

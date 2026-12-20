@@ -410,8 +410,12 @@ export interface ResumeEpicRollup {
 
 /** The merge queue: open PRs with heads, review and CI state. */
 export interface ResumeMergeQueue {
-  /** False when it was not read (`--no-prs`, briefing) or GitHub failed. */
+  /** True when merge evaluation ran. A live list can still supply navigation when false. */
   available: boolean;
+  /** Whether open heads were read independently of the merge decision. */
+  listing?: 'live' | 'cached' | 'unavailable' | 'disabled';
+  /** The open PR listing reached its limit and may omit more heads. */
+  possiblyTruncated?: boolean;
   /** Why it is unavailable. */
   reason?: string;
   /** Main's latest completed push run. */

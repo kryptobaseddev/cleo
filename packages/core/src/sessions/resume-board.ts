@@ -806,6 +806,7 @@ interface MergeQueueReadOptions {
 function prCacheScope(): readonly (string | undefined)[] {
   const env = process.env;
   return [
+    'resume-pr-files-v1',
     process.cwd(), // CWD-OK: GitHub resolves the repository from the invoking worktree.
     env.CLEO_EVIDENCE_GIT_ROOT,
     env.GH_HOST,
@@ -836,6 +837,8 @@ function decodeCachedPrs(data: string): CachedPrs | undefined {
 /** Build the partial queue snapshot and PR bodies map from listed open PRs. */
 function buildListedQueue(
   open: TrainPr[],
+  limit: number,
+  cached: boolean,
   parseMergeDirectives: (body: string) => {
     directives: Array<{ kind: string; taskId: string }>;
   },
@@ -860,7 +863,13 @@ function buildListedQueue(
         reason: 'merge checks unavailable',
       };
     });
-  return { bodies, listed, partial: { queue: { available: false, prs: listed }, bodies } };
+  const queue: ResumeMergeQueue = {
+    available: false,
+    listing: cached ? 'cached' : 'live',
+    ...(open.length >= limit ? { possiblyTruncated: true } : {}),
+    prs: listed,
+  };
+  return { bodies, listed, partial: { queue, bodies } };
 }
 
 /** {@link readMergeQueue}, keeping each open PR's body for task intent (T14997). */
@@ -868,11 +877,13 @@ async function readMergeQueueWithBodies(
   projectRoot: string,
   options: MergeQueueReadOptions = {},
 ): Promise<QueueSnapshot> {
-  const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
+  const { defaultMergeTrainDeps, runMergeTrain, MERGE_TRAIN_PR_LIMIT } = await import(
+    '../tasks/merge-train.js'
+  );
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
   const { resumePrCache } = await import('./resume-intent.js');
-  const useCache = Boolean(options.onListed || options.prelisted);
+  const useCache = Boolean(options.onListed && !options.prelisted);
   const cache = useCache ? resumePrCache(projectRoot, prCacheScope()) : undefined;
   const cached = options.prelisted ? undefined : await cache?.read(decodeCachedPrs);
   let open: TrainPr[];
@@ -880,11 +891,13 @@ async function readMergeQueueWithBodies(
     open = options.prelisted;
   } else {
     try {
-      open = cached?.open ?? (await deps.github.openPrs());
+      open =
+        cached?.open ?? (await deps.github.openPrs({ includeFiles: !options.migrationSource }));
     } catch (error) {
       return {
         queue: {
           available: false,
+          listing: 'unavailable',
           reason: (error instanceof Error ? error.message : String(error)).slice(0, 240),
           prs: [],
         },
@@ -893,13 +906,18 @@ async function readMergeQueueWithBodies(
     }
     if (!cached) await cache?.write(JSON.stringify({ open }));
   }
-  const { bodies, listed, partial } = buildListedQueue(open, parseMergeDirectives);
+  const { bodies, listed, partial } = buildListedQueue(
+    open,
+    MERGE_TRAIN_PR_LIMIT,
+    !!cached,
+    parseMergeDirectives,
+  );
   if (
     cached?.queue?.available &&
     Array.isArray(cached.queue.prs) &&
     cached.queue.prs.every((p) => Array.isArray(p.tasks) && bodies.has(p.number))
   )
-    return { queue: cached.queue, bodies };
+    return { queue: { ...cached.queue, listing: 'cached' }, bodies };
   if (options.onListed && !(await options.onListed(partial))) return partial;
   let branch: Promise<string> | undefined;
   const github = {
@@ -910,7 +928,13 @@ async function readMergeQueueWithBodies(
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
     return {
-      queue: { ...partial.queue, reason: result.skippedReason ?? result.stopped },
+      queue: {
+        ...partial.queue,
+        reason: (result.skippedReason ?? result.stopped ?? 'Merge evaluation unavailable').slice(
+          0,
+          240,
+        ),
+      },
       bodies,
     };
   const decisions = new Map(result.decisions.map((d) => [d.prNumber, d]));
@@ -933,12 +957,15 @@ async function readMergeQueueWithBodies(
     migrations = await readPrMigrations(
       prs,
       await github.defaultBranch(),
-      await (options.migrationSource ?? ghMigrationSource)(projectRoot),
+      options.migrationSource
+        ? await options.migrationSource(projectRoot)
+        : await ghMigrationSource(projectRoot, open),
     );
   } catch (error) {
     migrationsUnread = error instanceof Error ? error.message : String(error);
   }
   const queue: ResumeMergeQueue = {
+    ...partial.queue,
     available: true,
     ...(result.main ? { main: result.main } : {}),
     prs: prs.map((pr) => {
@@ -955,12 +982,16 @@ async function readMergeQueueWithBodies(
     ...(migrations.tips.length > 0 ? { migrationTips: migrations.tips } : {}),
     ...(migrationsUnread ? { migrationsUnread } : {}),
   };
-  if (
+  if (cache && cacheable(queue)) await cache.write(JSON.stringify({ open, queue }));
+  return { queue, bodies };
+}
+
+function cacheable(queue: ResumeMergeQueue): boolean {
+  return (
+    queue.available &&
     !queue.migrationsUnread &&
     !queue.prs.some((pr) => pr.action === 'retry' || pr.migrationsUnread)
-  )
-    await cache?.write(JSON.stringify({ open, queue }));
-  return { queue, bodies };
+  );
 }
 
 // Review and closure checks can themselves run synchronous git and gh. Keep the
@@ -1005,10 +1036,16 @@ async function readQueueSource(
   }
   // Check the 30 s PR cache and run the async `gh pr list` directly in the parent
   // so truncated boards and cache hits never pay for a forked Node process.
-  const [{ resumePrCache }, { parseMergeDirectives }, { ghQueryTimeoutMs }] = await Promise.all([
+  const [
+    { resumePrCache },
+    { parseMergeDirectives },
+    { ghQueryTimeoutMs },
+    { ghMergeTrainGitHub, MERGE_TRAIN_PR_LIMIT },
+  ] = await Promise.all([
     import('./resume-intent.js'),
     import('../tasks/merge-close.js'),
     import('../release/github-pr.js'),
+    import('../tasks/merge-train.js'),
   ]);
   const cache = resumePrCache(root, prCacheScope());
   const cached = await cache.read(decodeCachedPrs);
@@ -1016,10 +1053,7 @@ async function readQueueSource(
   if (cached?.open) {
     open = cached.open;
   } else {
-    const [{ ghMergeTrainGitHub }, { resolveEvidenceExecutionRoot }] = await Promise.all([
-      import('../tasks/merge-train.js'),
-      import('../tasks/evidence.js'),
-    ]);
+    const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
     const timeoutMs = Math.min(2000, ghQueryTimeoutMs());
     const abort = new AbortController();
     const github = ghMergeTrainGitHub(resolveEvidenceExecutionRoot(root), {
@@ -1027,7 +1061,10 @@ async function readQueueSource(
       signal: abort.signal,
     });
     try {
-      const result = await withDeadline(github.openPrs(), Date.now() + timeoutMs);
+      const result = await withDeadline(
+        github.openPrs({ includeFiles: true }),
+        Date.now() + timeoutMs,
+      );
       if (typeof result === 'symbol') {
         abort.abort();
         // @sync-invariant none:local-only optional source expired
@@ -1040,6 +1077,7 @@ async function readQueueSource(
       return {
         queue: {
           available: false,
+          listing: 'unavailable',
           reason: (error instanceof Error ? error.message : String(error)).slice(0, 240),
           prs: [],
         },
@@ -1048,13 +1086,18 @@ async function readQueueSource(
     }
     await cache.write(JSON.stringify({ open }));
   }
-  const { bodies, partial } = buildListedQueue(open, parseMergeDirectives);
+  const { bodies, partial } = buildListedQueue(
+    open,
+    MERGE_TRAIN_PR_LIMIT,
+    !!cached,
+    parseMergeDirectives,
+  );
   if (
     cached?.queue?.available &&
     Array.isArray(cached.queue.prs) &&
     cached.queue.prs.every((p) => Array.isArray(p.tasks) && bodies.has(p.number))
   ) {
-    return { queue: cached.queue, bodies };
+    return { queue: { ...cached.queue, listing: 'cached' }, bodies };
   }
   return {
     ...partial,
@@ -1088,7 +1131,12 @@ async function readQueueSource(
       await next(3000);
       const response = next(15_000);
       child.send({ open });
-      return (await response).snapshot?.queue ?? partial.queue;
+      // Keep the original capture time. A new child cache would reset the 30 s TTL.
+      const evaluated = (await response).snapshot?.queue;
+      if (!evaluated) return partial.queue;
+      const queue = { ...evaluated, listing: partial.queue.listing };
+      if (cacheable(queue)) await cache.write(JSON.stringify({ open, queue }));
+      return queue;
     },
   };
 }
@@ -1242,12 +1290,17 @@ async function readResumeBoardSnapshot(
           'merge queue',
           () => readQueueSource(projectRoot, options.readMergeQueue),
           {
-            queue: { available: false, reason: 'GitHub could not be read', prs: [] },
+            queue: {
+              available: false,
+              listing: 'unavailable',
+              reason: 'GitHub could not be read',
+              prs: [],
+            },
             bodies: new Map(),
           },
         )
       : Promise.resolve<QueueSnapshot>({
-          queue: { available: false, reason: 'not read (--no-prs)', prs: [] },
+          queue: { available: false, listing: 'disabled', reason: 'not read (--no-prs)', prs: [] },
           bodies: new Map(),
         });
   const gitModPromise = import('./resume-git.js');
@@ -1682,20 +1735,31 @@ async function readResumeBoardSnapshot(
         ...board.mergeQueue,
         reason: 'PR list only. Run cleo resume --limit 1 for review and CI checks.',
       };
+      warnings.push(`merge queue: ${board.mergeQueue.reason}`);
     }
   }
+  if (board.mergeQueue.possiblyTruncated)
+    warnings.push(
+      `merge queue: listing reached ${board.mergeQueue.prs.length} open PRs. More may exist. Check GitHub before planning merge order.`,
+    );
   if (
     options.prs !== false &&
     !board.mergeQueue.available &&
     !warnings.some((w) => w.startsWith('merge queue:'))
   )
-    warnings.push(`merge queue: ${board.mergeQueue.reason ?? 'GitHub unavailable'}`);
+    warnings.push(
+      board.mergeQueue.listing === 'live' || board.mergeQueue.listing === 'cached'
+        ? 'merge queue: checks unavailable. Use PRs for navigation only. See mergeQueue.reason.'
+        : board.mergeQueue.listing === 'unavailable'
+          ? 'merge queue: open PRs unavailable. Check GitHub before assuming the queue is empty.'
+          : `merge queue: ${board.mergeQueue.reason ?? 'GitHub unavailable'}`,
+    );
   if (board.mergeQueue.available && board.mergeQueue.prs.some((pr) => pr.action === 'retry'))
     warnings.push('merge queue: some PR checks unavailable');
   if (board.mergeQueue.migrationsUnread || board.mergeQueue.prs.some((pr) => pr.migrationsUnread))
     warnings.push('merge queue: GitHub migration data unavailable');
   attachResumePrs(git, board.mergeQueue);
-  if (board.mergeQueue.available) {
+  if (board.mergeQueue.available && !board.mergeQueue.possiblyTruncated) {
     const { deriveMergeOrder } = await import('./resume-merge-order.js');
     board.mergeQueue = {
       ...board.mergeQueue,

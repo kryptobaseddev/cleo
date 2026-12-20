@@ -8,6 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
@@ -709,8 +710,9 @@ describe('project anchors retain resume budget', () => {
       );
     git('init', '-b', 'task/T9001');
     git('commit', '--allow-empty', '--no-gpg-sign', '-m', 'base');
-    const listed = {
+    const listed: ResumeMergeQueue = {
       available: false,
+      listing: 'live',
       prs: queue.prs.map((pr) => ({
         ...pr,
         headRef: 'task/T9001',
@@ -1756,6 +1758,153 @@ it('reports a Git read that failed completely as unassessed (T14994)', async () 
   }
 });
 
+describe('independent PR navigation (T15278)', () => {
+  const head = 'a'.repeat(40);
+  const fixture = {
+    number: 42,
+    headRefOid: head,
+    headRefName: 'task/T9002',
+    isCrossRepository: false,
+    body: 'Closes: T9001 AC1\nRefs: T9002 AC1',
+    isDraft: true,
+    baseRefName: 'main',
+    files: [{ path: 'db/0001_prior.sql', changeType: 'MODIFIED' }],
+  };
+  const navigation = {
+    number: 42,
+    headSha: head,
+    headRef: 'task/T9002',
+    tasks: ['T9001', 'T9002'],
+    closes: ['T9001'],
+  };
+
+  async function snapshot(
+    mode: 'live' | 'actions' | 'both' | 'list' | 'empty' | 'disabled' | 'capped' | 'concurrent',
+  ) {
+    const calls = join(root, 'gh-calls');
+    const rows =
+      mode === 'empty'
+        ? []
+        : mode === 'capped'
+          ? Array.from({ length: 100 }, (_, i) => ({ ...fixture, number: i + 1 }))
+          : [fixture];
+    await writeFile(calls, '');
+    await writeFile(
+      join(root, 'gh'),
+      `#!/bin/sh
+echo "$1 $2" >> "${calls}"
+case "$1 $2" in
+  'repo view')
+    ${
+      mode === 'concurrent'
+        ? `
+    touch "${calls}.started"
+    n=0
+    while [ ! -f "${calls}.ready" ]; do
+      n=$((n+1))
+      if [ "$n" -ge 100 ]; then echo "node event loop blocked" >&2; exit 1; fi
+      sleep 0.02
+    done`
+        : ''
+    }
+    echo main ;;
+  'pr list') ${mode === 'both' || mode === 'list' ? 'echo "listing failed" >&2; exit 1' : `printf '%s' '${JSON.stringify(rows)}'`} ;;
+  'api '*actions/runs*) ${mode === 'actions' || mode === 'both' ? 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1' : 'exit 0'} ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+    const board = await computeResumeBoard(root, {
+      prs: mode !== 'disabled',
+      // Run the real evaluator in this process. Vitest transforms TypeScript imports
+      // here but not in the production evaluator fork. Exercise its parent separately.
+      readMergeQueue: (projectRoot) => readMergeQueue(projectRoot),
+      mbx: false,
+      reconcile: false,
+    });
+    const reads = (await readFile(calls, 'utf8')).split('\n').filter(Boolean);
+    expect(reads.filter((x) => x === 'pr list')).toHaveLength(mode === 'disabled' ? 0 : 1);
+    // The current reader lists heads first. No evaluation is safe if that fails.
+    expect(reads.filter((x) => x === 'repo view')).toHaveLength(
+      ['disabled', 'both', 'list'].includes(mode) ? 0 : 1,
+    );
+    if (mode === 'disabled') expect(reads).toEqual([]);
+    return {
+      queue: board.mergeQueue,
+      warnings: board.warnings.filter((w) => w.startsWith('merge queue:')),
+    };
+  }
+
+  it('lets other board reads progress while GitHub is still running', async () => {
+    // The child cannot finish until this process handles a timer after it starts.
+    const timer = setInterval(() => {
+      if (existsSync(join(root, 'gh-calls.started')))
+        writeFileSync(join(root, 'gh-calls.ready'), '');
+    }, 10);
+    try {
+      const { queue } = await snapshot('concurrent');
+      expect(queue.available, queue.reason).toBe(true);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+  it('discloses a full GitHub page and withholds incomplete ordering', async () => {
+    const { queue, warnings } = await snapshot('capped');
+    expect(queue.prs).toHaveLength(100);
+    expect(queue.possiblyTruncated).toBe(true);
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toEqual([expect.stringContaining('More may exist')]);
+  });
+  it('retains live navigation without authority after an Actions outage', async () => {
+    const { queue, warnings } = await snapshot('actions');
+    expect(queue).toMatchObject({
+      available: false,
+      listing: 'live',
+      prs: [{ ...navigation, review: null, action: 'retry' }],
+    });
+    expect(queue.reason).toMatch(/rate limit/i);
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/navigation/i);
+  });
+  it.each([
+    'both',
+    'list',
+  ] as const)('discloses missing navigation after %s failed without retrying', async (mode) => {
+    const { queue, warnings } = await snapshot(mode);
+    expect(queue).toMatchObject({ available: false, listing: 'unavailable', prs: [] });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/unavailable/i);
+  });
+  it('keeps the decisions and migration paths tied to one head', async () => {
+    const { queue, warnings } = await snapshot('live');
+    expect(queue).toMatchObject({
+      available: true,
+      listing: 'live',
+      prs: [
+        {
+          ...navigation,
+          action: 'skip',
+          reason: 'draft',
+          migrationEdits: [{ path: 'db/0001_prior.sql', change: 'modified' }],
+        },
+      ],
+    });
+    expect(warnings).toEqual([]);
+  });
+  it.each(['empty', 'disabled'] as const)('distinguishes %s from a failed read', async (mode) => {
+    const { queue, warnings } = await snapshot(mode);
+    expect(queue).toMatchObject({
+      available: mode === 'empty',
+      listing: mode === 'empty' ? 'live' : 'disabled',
+      prs: [],
+    });
+    expect(warnings).toEqual([]);
+  });
+});
+
 it('reads same-repository heads from gh and excludes Refs from Closes', async () => {
   const train = await import('../../tasks/merge-train.js');
   const pr = {
@@ -1798,13 +1947,17 @@ printf '%s' '${json}'
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
     const listed = await readMergeQueue(root, { onListed: async () => false });
     expect(listed.prs).toHaveLength(2);
+    expect(listed.listing).toBe('live');
     expect(spy).not.toHaveBeenCalled();
     await writeFile(join(root, 'gh'), '#!/bin/sh\nexit 1\n');
     const result = await readMergeQueue(root, { onListed: async () => true });
+    expect(result.listing).toBe('cached');
     expect(spy).toHaveBeenCalledTimes(1);
     const at = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(at + 30_001);
-    expect((await readMergeQueue(root, { onListed: async () => false })).prs).toHaveLength(0);
+    const expired = await readMergeQueue(root, { onListed: async () => false });
+    expect(expired.prs).toHaveLength(0);
+    expect(expired.listing).toBe('unavailable');
     expect(result.prs[0]).toMatchObject({
       headRef: 'task/T9002',
       tasks: ['T9001', 'T9002'],
