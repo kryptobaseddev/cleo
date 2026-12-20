@@ -111,6 +111,21 @@
       "import": "./dist/setup/*.js",
       "require": "./dist/setup/*.js"
     },
+    "./onboarding": {
+      "types": "./dist/onboarding/index.d.ts",
+      "import": "./dist/onboarding/index.js",
+      "require": "./dist/onboarding/index.js"
+    },
+    "./onboarding/*": {
+      "types": "./dist/onboarding/*.d.ts",
+      "import": "./dist/onboarding/*.js",
+      "require": "./dist/onboarding/*.js"
+    },
+    "./onboarding/*.js": {
+      "types": "./dist/onboarding/*.d.ts",
+      "import": "./dist/onboarding/*.js",
+      "require": "./dist/onboarding/*.js"
+    },
     "./config/registry": {
       "types": "./dist/config/registry.d.ts",
       "import": "./dist/config/registry.js",
