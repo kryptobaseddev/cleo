@@ -514,6 +514,26 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     ).toBeDefined();
   });
 
+  it('a pull to head whose apply deferred transactions does not rebind until they apply (T15192)', async () => {
+    const { a, stream, old, late } = await offlineOverBudget();
+    // The first unsent segment reaches the stream: own echoes to apply at head.
+    stream.append(late.sealed, late.rs, old, a.device);
+    const partial = await pullStream(
+      a.db,
+      pullOpts(a, stream, { apply: { budgetMs: 0, pageOps: 1 } }),
+    );
+    expect(partial.after).toBe(stream.segments.length);
+    expect(partial.apply?.deferred).toBeGreaterThan(0);
+    expect(partial.rebind).toBeNull();
+    expect(undoBudgetRebindDue(a.db)).toBe(true);
+    expect(replicaOf(a)).toBe(old);
+    // Once every staged transaction applied, the pull at head rebinds.
+    const done = await pullStream(a.db, pullOpts(a, stream));
+    expect(done.apply?.deferred).toBe(0);
+    expect(done.rebind?.previousReplicaId).toBe(old);
+    expect(undoBudgetRebindDue(a.db)).toBe(false);
+  });
+
   it('a replica that never landed a segment retires with no journal transaction', async () => {
     const a = await author();
     const stream = fakeStream();

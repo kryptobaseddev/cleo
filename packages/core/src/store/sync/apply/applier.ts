@@ -169,6 +169,17 @@ export interface ApplyStagedOptions {
   /** The undo budget in bytes; defaults to 256 MiB (`UNDO_BUDGET_BYTES`). */
   readonly undoBudgetBytes?: number;
   /**
+   * Start no new page once this many ms have passed (T15192): what is left
+   * stays staged for the next apply, counted in {@link ApplyReport.deferred}.
+   * Every pass still applies at least one page. Unbounded by default.
+   */
+  readonly budgetMs?: number;
+  /**
+   * Leaves the write lock free for `ms` between two frames (T15192); defaults
+   * to blocking this thread. A test seam.
+   */
+  readonly writerTurn?: (ms: number) => void;
+  /**
    * Secret values the receiver unsealed and re-encrypted under its own machine
    * key BEFORE the frame (§2.7, H1; T13467), keyed by {@link openedSecretKey}.
    * An op whose sealed secret has no entry here stays pending.
@@ -244,6 +255,8 @@ export interface ApplyReport {
   readonly undoBudget: UndoBudget | null;
   /** Why nothing was applied (PAC-15 apply preconditions), when so. */
   readonly blocked?: string;
+  /** Staged transactions left for the next apply once {@link ApplyStagedOptions.budgetMs} ran out (T15192). */
+  readonly deferred: number;
 }
 
 /** An op's decision inside its transaction. */
@@ -1700,6 +1713,21 @@ export const REBASE_PAGE_OPS = 2_000;
 /** A page stops taking transactions after this long (§3.5 Rule 3). */
 export const REBASE_PAGE_MS = 50;
 
+/** Frames that held the write lock this long in all since the last writer turn give other writers one (T15192). */
+export const WRITER_TURN_AFTER_MS = 100;
+
+/**
+ * How long the applier leaves the write lock free after such a frame: longer
+ * than SQLite's longest busy-handler sleep (100 ms), so a writer waiting in
+ * `busy_timeout` always takes the lock before the next frame does (T15192).
+ */
+export const WRITER_TURN_MS = 150;
+
+/** Block this thread for `ms` without holding any lock (the apply is synchronous). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** A staged transaction of a page, with the actor its apply frame records. */
 interface PageTxn {
   readonly st: StagedTxn;
@@ -1996,6 +2024,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       held: [],
       undoBudget: null,
       blocked,
+      deferred: 0,
     };
   }
   reopenRefusedSchema(db, opts.stream);
@@ -2012,8 +2041,13 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   let passes = 0;
   let rebased = 0;
   const heldTxns = new Set<string>();
+  const deadline = opts.budgetMs === undefined ? Number.POSITIVE_INFINITY : now() + opts.budgetMs;
+  let deferred = 0;
+  // Write-lock time since other writers last had a turn: short frames back to back starve them too.
+  let heldSinceTurn = 0;
+  const writerTurn = opts.writerTurn ?? sleepSync;
   const runPasses = (): void => {
-    for (let progress = true; progress && passes < maxPasses; ) {
+    for (let progress = true; progress && passes < maxPasses && deferred === 0; ) {
       progress = false;
       passes += 1;
       const heldReplicas = new Set<string>();
@@ -2033,6 +2067,11 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       // Each page is one frame and one scoped rebase (§3.5 Rule 3): rewind the
       // page's scope once, apply its transactions in stream order, replay once.
       for (let at = 0; at < staged.length; ) {
+        // T15192: out of budget, the rest waits for the next apply.
+        if (at > 0 && now() >= deadline) {
+          deferred = staged.length - at;
+          break;
+        }
         const page = takePage(staged, at, opts.pageOps ?? REBASE_PAGE_OPS);
         const pageStart = now();
         const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api) => {
@@ -2114,20 +2153,27 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           return taken;
         });
         at += done;
+        // T15192: back-to-back frames starved writers waiting in busy_timeout, since
+        // the next frame took the lock back at once. Leave it free for their turn.
+        heldSinceTurn += now() - pageStart;
+        if (heldSinceTurn >= WRITER_TURN_AFTER_MS && at < staged.length) {
+          writerTurn(WRITER_TURN_MS);
+          heldSinceTurn = 0;
+        }
       }
     }
   };
   runPasses();
   // The origin of a lost uid collision re-keys its row, then the held winner
   // places under the freed uid (T12341 §6.4, T13397).
-  if (settleLostUidCollisions(db, opts).length > 0) {
+  if (deferred === 0 && settleLostUidCollisions(db, opts).length > 0) {
     opts.seal?.();
     runPasses();
   }
   // The origin of a row that lost a key collision re-mints its key, then the
   // held insert places (T13405). Driven by the open conflicts, so a failed
   // re-mint is retried by the next apply (T13431).
-  if (remintLostKeyCollisions(db, opts).length > 0) {
+  if (deferred === 0 && remintLostKeyCollisions(db, opts).length > 0) {
     opts.seal?.();
     runPasses();
   }
@@ -2155,5 +2201,6 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     undoBudget: sequencingOn
       ? recordUndoBudget(db, new Date(now()).toISOString(), opts.undoBudgetBytes)
       : null,
+    deferred,
   };
 }
