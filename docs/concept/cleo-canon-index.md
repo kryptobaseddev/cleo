@@ -100,6 +100,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [CLEO terminology register](../research/cleo-terminology-register.md) — every name for memory, graph, cloud, sync and messaging concepts, with proposed canonical names.
 - [BRAIN recall benchmark](../research/brain-recall-benchmark.md) — the measured baseline for whether a fresh agent recalls sourced BRAIN facts, after a crash and after a restore; every later BRAIN change is measured against it.
 - [Owner brain gap matrix](../research/owner-brain-gap-matrix.md) — every clause of the owner vision D11287 mapped to current code, existing tasks and gaps, with the build order (local owner brain first) and MCP and CLI parity gaps.
+- [Roblox field-lessons 100x improvement plan](../plan/roblox-field-lessons-improvement-plan.md) — deduplicated 4-wave sequence across 16 tasks covering all seven Roblox field lessons (T15238), sibling codebase defects, expected improvements and owner decisions.
 
 ---
 
