@@ -791,7 +791,7 @@ function runProbe(probe, env) {
  * @param {string} traceOut
  * @returns {NodeJS.ProcessEnv}
  */
-function sandboxEnv(home, traceOut) {
+export function sandboxEnv(home, traceOut) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith('CLEO_') || key.startsWith('CLAUDE_')) delete env[key];
@@ -804,6 +804,9 @@ function sandboxEnv(home, traceOut) {
     CLEO_HOME: join(home, '.cleo'),
     // Sandbox-only: the throwaway stores below may be migrated by this build.
     CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+    // Keep snapshot workers inside the synchronous probe child so cleanup
+    // never races a detached writer.
+    CLEO_SESSION_END_SNAPSHOT: 'inline',
     CLEO_STARTUP_TRACE_OUT: traceOut,
   };
 }
@@ -1132,35 +1135,55 @@ export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
   }
 }
 
-function main() {
+/**
+ * Run the startup graph gate.
+ *
+ * @param {object} [overrides] - Injectable boundaries for unit tests.
+ * @param {ReturnType<typeof buildPrecondition>} [overrides.precondition] - Build verdict.
+ * @param {ReturnType<typeof walkStaticGraph>} [overrides.graph] - Static import graph.
+ * @param {Probe[]} [overrides.probes] - Runtime probes to execute.
+ * @param {typeof cleanupSandbox} [overrides.cleanup] - Sandbox cleanup.
+ * @param {(code: number) => void} [overrides.exit] - Process exit.
+ * @returns {void}
+ */
+export function main({
+  precondition,
+  graph,
+  probes = PROBES,
+  cleanup = cleanupSandbox,
+  exit = process.exit,
+} = {}) {
   const json = process.argv.includes('--json');
   const ci = process.env.CI;
   const requireBuild =
     process.argv.includes('--require-build') || (ci !== undefined && ci !== '' && ci !== 'false');
   const entryExists = existsSync(CLI_ENTRY);
   const newest = newestSource(SOURCE_ROOTS);
-  const precondition = buildPrecondition(
-    {
-      entryExists,
-      entryMtimeMs: entryExists ? statSync(CLI_ENTRY).mtimeMs : 0,
-      isBundle: entryExists && readFileSync(CLI_ENTRY, 'utf8').includes(BUNDLE_MARKER),
-      newest: newest === null ? null : { ...newest, path: newest.path.slice(REPO_ROOT.length + 1) },
-    },
-    requireBuild,
-  );
-  if (precondition.action === 'fail') {
-    console.error(`check-cli-startup-graph: ${precondition.message}`);
-    process.exit(2);
+  const preconditionResult =
+    precondition ??
+    buildPrecondition(
+      {
+        entryExists,
+        entryMtimeMs: entryExists ? statSync(CLI_ENTRY).mtimeMs : 0,
+        isBundle: entryExists && readFileSync(CLI_ENTRY, 'utf8').includes(BUNDLE_MARKER),
+        newest:
+          newest === null ? null : { ...newest, path: newest.path.slice(REPO_ROOT.length + 1) },
+      },
+      requireBuild,
+    );
+  if (preconditionResult.action === 'fail') {
+    console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
+    exit(2);
   }
-  if (precondition.action === 'skip') {
-    console.error(`check-cli-startup-graph: ${precondition.message}`);
-    process.exit(SKIPPED_EXIT_CODE);
+  if (preconditionResult.action === 'skip') {
+    console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
+    exit(SKIPPED_EXIT_CODE);
   }
 
   const failures = [];
-  const graph = walkStaticGraph(CLI_ENTRY);
+  const graphResult = graph ?? walkStaticGraph(CLI_ENTRY);
   for (const forbidden of FORBIDDEN_STATIC_EXTERNALS) {
-    if (graph.externals.includes(forbidden)) {
+    if (graphResult.externals.includes(forbidden)) {
       failures.push(`static graph of dist/cli/index.js imports the barrel '${forbidden}'`);
     }
   }
@@ -1170,12 +1193,12 @@ function main() {
   try {
     const tracer = join(sandbox, 'tracer.mjs');
     writeFileSync(tracer, TRACER_SOURCE);
-    const project = PROBES.some((probe) => probe.needsProject) ? initSandboxProject(sandbox) : '';
-    const sessionId = PROBES.some((probe) => probe.session)
+    const project = probes.some((probe) => probe.needsProject) ? initSandboxProject(sandbox) : '';
+    const sessionId = probes.some((probe) => probe.session)
       ? startSandboxSession(sandbox, project)
       : '';
     let gateProject = '';
-    for (const probe of PROBES) {
+    for (const probe of probes) {
       // T14453: a seeded probe gets a project of its own so its rows cannot
       // change what the other probes measure.
       let probeProject = project;
@@ -1220,11 +1243,15 @@ function main() {
       }
     }
   } finally {
-    cleanupSandbox(sandbox);
+    cleanup(sandbox);
   }
 
   const summary = {
-    staticGraph: { files: graph.files.length, bytes: graph.bytes, externals: graph.externals },
+    staticGraph: {
+      files: graphResult.files.length,
+      bytes: graphResult.bytes,
+      externals: graphResult.externals,
+    },
     probes: results.map(({ name, exitCode, modules, maxRssMb }) => ({
       name,
       exitCode,
@@ -1240,7 +1267,7 @@ function main() {
         `${summary.staticGraph.externals.length} external specifiers`,
     );
     for (const probe of summary.probes) {
-      const budget = PROBES.find((entry) => entry.name === probe.name);
+      const budget = probes.find((entry) => entry.name === probe.name);
       console.log(
         `  ${probe.name.padEnd(8)} ${String(probe.modules).padStart(5)} modules (budget ${budget?.maxModules}), ` +
           `${probe.maxRssMb} MB peak RSS (ceiling ${budget?.maxRssMb}), exit ${probe.exitCode}`,
@@ -1250,7 +1277,7 @@ function main() {
   if (failures.length > 0) {
     console.error('\ncheck-cli-startup-graph: FAILED');
     for (const failure of failures) console.error(`  ${failure}`);
-    process.exit(1);
+    exit(1);
   }
 }
 

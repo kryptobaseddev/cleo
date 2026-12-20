@@ -6,14 +6,16 @@
  * graph is walked, and how a probe is judged against its budgets.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildPrecondition,
   cleanupSandbox,
   FORBIDDEN_STATIC_EXTERNALS,
   judgeProbe,
+  main,
   PROBES,
   SKIPPED_EXIT_CODE,
+  sandboxEnv,
   staticImportSpecifiers,
   topPackages,
   walkStaticGraph,
@@ -80,6 +82,13 @@ describe('walkStaticGraph', () => {
   });
 });
 
+describe('sandboxEnv', () => {
+  it('keeps session-end snapshots inside the synchronous probe child', () => {
+    const env = sandboxEnv('/tmp/startup-graph-home', '/tmp/startup-graph-trace.json');
+    expect(env.CLEO_SESSION_END_SNAPSHOT).toBe('inline');
+  });
+});
+
 describe('cleanupSandbox', () => {
   it('removes the sandbox recursively with retries', () => {
     const removals = [];
@@ -112,6 +121,39 @@ describe('cleanupSandbox', () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('WARNING');
     expect(warnings[0]).toContain('ENOTEMPTY');
+  });
+});
+
+describe('main', () => {
+  it('cleans up and still exits 1 for a graph violation when cleanup warns', () => {
+    const warnings = [];
+    const exits = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: ['@cleocode/core'] },
+        probes: [],
+        cleanup: (sandbox) => {
+          cleanupSandbox(
+            sandbox,
+            () => {
+              throw new Error('ENOTEMPTY: directory not empty');
+            },
+            (message) => warnings.push(message),
+          );
+          cleanupSandbox(sandbox);
+        },
+        exit: (code) => exits.push(code),
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(exits).toEqual([1]);
   });
 });
 
