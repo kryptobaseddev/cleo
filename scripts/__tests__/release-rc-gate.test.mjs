@@ -452,6 +452,37 @@ describe('supervisor-attach follows the GitHub Release, not the whole publish jo
   });
 });
 
+describe('installed warm client benchmark (T15232)', () => {
+  const ci = parseYaml(readFileSync(path.join(WORKFLOWS, 'ci.yml'), 'utf8'));
+  const clients = parseYaml(readFileSync(path.join(WORKFLOWS, 'cleo-warm-prebuild.yml'), 'utf8'));
+
+  it('packs the same five builds as release and checks the installation on both hosts', () => {
+    const workflow = './.github/workflows/cleo-warm-prebuild.yml';
+    expect(releaseYaml.jobs['warm-prebuild'].uses).toBe(workflow);
+    expect(ci.jobs['warm-prebuild'].uses).toBe(workflow);
+    expect(clients.jobs.build.strategy.matrix.include.map((row) => row.platform).sort()).toEqual([
+      'darwin-arm64',
+      'darwin-x64',
+      'linux-arm64',
+      'linux-x64',
+      'win32-x64',
+    ]);
+    expect(ci.jobs['warm-pack'].needs).toContain('warm-prebuild');
+    const bench = ci.jobs['warm-benchmark'];
+    expect(bench.needs).toContain('warm-pack');
+    expect(bench.strategy.matrix.os).toEqual(['ubuntu-latest', 'macos-latest']);
+    expect(
+      bench.steps.some((step) => step.run?.startsWith('node scripts/bench/installed-warm.mjs ')),
+    ).toBe(true);
+    expect(
+      bench.steps.some(
+        (step) =>
+          step.uses?.startsWith('actions/upload-artifact@') && step.with.path.endsWith('/warm.md'),
+      ),
+    ).toBe(true);
+  });
+});
+
 describe('macOS supervisor release binaries (T14436)', () => {
   const prebuild = parseYaml(
     readFileSync(path.join(WORKFLOWS, 'cleo-supervisor-prebuild.yml'), 'utf8'),

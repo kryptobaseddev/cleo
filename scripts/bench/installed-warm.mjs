@@ -1,0 +1,278 @@
+#!/usr/bin/env node
+/** Measure the installed native launcher on a disposable, populated store (T15232). */
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { connect } from 'node:net';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { readPublishedPackages } from '../execute-payload.mjs';
+import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
+import { percentile } from './hot-commands.mjs';
+
+const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
+const median = (values) =>
+  percentile(
+    values.sort((a, b) => a - b),
+    0.5,
+  );
+
+/** Pack once on Linux. Every workspace dependency must come from the same revision. */
+async function pack(dir, before) {
+  const files = {};
+  mkdirSync(dir);
+  for (const name of await readPublishedPackages()) {
+    const cwd = join('packages', name);
+    const pkg = json(join(cwd, 'package.json'));
+    execFileSync('pnpm', ['pack', '--pack-destination', dir], {
+      cwd,
+      timeout: 120_000,
+      stdio: ['ignore', 'ignore', 'inherit'],
+      env: { ...process.env, npm_config_ignore_scripts: 'true' },
+    });
+    const file = `${pkg.name.replace('@', '').replace('/', '-')}-${pkg.version}.tgz`;
+    assert.ok(statSync(join(dir, file)).size > 0);
+    files[pkg.name] = file;
+  }
+  const cli = files['@cleocode/cleo'];
+  const packedBytes = statSync(join(dir, cli)).size - statSync(join(before, cli)).size;
+  assert.ok(packedBytes > 0);
+  writeFileSync(join(dir, 'pack.json'), JSON.stringify({ files, packedBytes }));
+}
+
+/** An unsuccessful command, malformed envelope or wrong fixture is never a sample. */
+function data(stdout) {
+  const response = JSON.parse(stdout);
+  assert.equal(response.success, true, stdout);
+  return response.data;
+}
+
+/** Use the installed writer to create one focused and one ready task. */
+function seed(run, env) {
+  const session = data(run(['session', 'start', '--scope', 'global', '--name', 'Warm benchmark']));
+  assert.match(session.id, /^ses_/);
+  env.CLEO_SESSION_ID = session.id;
+  function create(args, title) {
+    const id = run([
+      ...args,
+      '--title',
+      title,
+      '--description',
+      `Installed CLI fixture for ${title}`,
+      '--acceptance',
+      'one|two|three|four|five',
+      '--output',
+      'id',
+    ]).trim();
+    assert.match(id, /^T\d+$/);
+    return id;
+  }
+  const saga = create(['saga', 'create'], 'Benchmark program');
+  const epic = create(['add', '--type', 'epic', '--parent', saga], 'Benchmark group');
+  const add = ['add', '--type', 'task', '--parent', epic];
+  const active = create(add, 'Warm fixture');
+  const ready = create(add, 'Verify installed package');
+  data(run(['start', active]));
+  return [
+    [['show', active], (out) => assert.equal(data(out).task.id, active)],
+    [['find', 'Warm'], (out) => assert.ok(data(out).results.some((t) => t.id === active))],
+    [['current'], (out) => assert.equal(data(out).currentTask, active)],
+    [['next'], (out) => assert.equal(data(out).suggestions[0].id, ready)],
+    [['list'], (out) => assert.ok(data(out).tasks.some((t) => t.id === ready))],
+  ];
+}
+
+/** The state file updates just after the exit frame. Wait outside the timed interval. */
+async function withDaemon(pkg, options, profile, run) {
+  const version = json(join(pkg, 'package.json')).version;
+  const state = join(options.env.CLEO_HOME, 'run/warm.json');
+  const trace = new URL('./installed-warm-profile.mjs', import.meta.url);
+  const daemon = spawn(
+    process.execPath,
+    [...(profile ? ['--import', trace.href] : []), join(pkg, 'bin/warm-daemon.js')],
+    { cwd: options.cwd, env: options.env, stdio: 'inherit' },
+  );
+  const closed = once(daemon, 'close');
+  let served = 0;
+  async function check(count = 0) {
+    served += count;
+    for (let i = 0; i < 500; i++) {
+      assert.equal(daemon.exitCode, null, 'Daemon exited');
+      if (existsSync(state)) {
+        const s = json(state);
+        assert.equal(s.pid, daemon.pid);
+        assert.equal(s.version, version);
+        if (s.served >= served) return assert.equal(s.served, served);
+      }
+      await sleep(20);
+    }
+    assert.fail(`Expected ${served} warm requests`);
+  }
+  try {
+    await check();
+    await run(check);
+  } finally {
+    daemon.kill();
+    const kill = setTimeout(() => daemon.kill('SIGKILL'), 7000);
+    const [code] = await closed;
+    clearTimeout(kill);
+    assert.equal(code, 0, 'Warm daemon shutdown failed');
+  }
+}
+
+async function benchmark(root, dir, report) {
+  const { files, packedBytes } = json(join(dir, 'pack.json'));
+  const env = sandboxEnvironment(root);
+  const overrides = Object.fromEntries(
+    Object.entries(files).map(([name, file]) => [name, `file:${join(dir, file)}`]),
+  );
+  writeFileSync(
+    join(root, 'package.json'),
+    JSON.stringify({
+      private: true,
+      dependencies: { '@cleocode/cleo': overrides['@cleocode/cleo'] },
+      overrides,
+    }),
+  );
+  execFileSync('npm', ['install', '--no-audit', '--no-fund'], {
+    cwd: root,
+    env,
+    timeout: 300_000,
+    stdio: 'inherit',
+  });
+  const pkg = join(root, 'node_modules/@cleocode/cleo');
+  const bin = join(root, 'node_modules/.bin/cleo');
+  const { version } = json(join(pkg, 'package.json'));
+  assert.equal(version, json('packages/cleo/package.json').version);
+  const platforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'];
+  const client = (p) =>
+    join(pkg, 'bin/native', `warm-${p}`, p.startsWith('win32') ? 'cleo-warm.exe' : 'cleo-warm');
+  const sizes = platforms.map((p) => statSync(client(p)).size);
+  assert.ok(sizes.every((n) => n > 0));
+  assert.deepEqual(
+    readFileSync(join(pkg, 'bin/cleo-warm')),
+    readFileSync(client(`${process.platform}-${process.arch}`)),
+  );
+  const options = { cwd: env.CLEO_ROOT, env, encoding: 'utf8', timeout: 15_000 };
+  const reads = seed((args) => execFileSync(bin, args, options), env);
+  // Let the shell resolve readlink normally, but make an unexpected Node fallback fail.
+  writeFileSync(join(root, 'node'), '#!/bin/sh\necho "Unexpected Node fallback" >&2\nexit 91\n', {
+    mode: 0o755,
+  });
+  env.PATH = `${root}:${env.PATH}`;
+  env.CLEO_WARM = '1';
+  env.CLEO_WARM_AUTOSTART = '0';
+  const help = readFileSync(join(pkg, 'bin/help.txt'), 'utf8');
+  assert.match(help, /USAGE cleo/);
+  const lines = [
+    `## Installed CLI ${version} on ${process.platform}-${process.arch}`,
+    '',
+    `Executable \`${bin}\` · Node ${process.version} · 10 samples per row`,
+    '',
+    `Five bundled clients add ${packedBytes} bytes packed and ${sizes.reduce((a, b) => a + b)} bytes unpacked (both archives include offline help).`,
+    '',
+    '| Command | p50 (ms) | Target (ms) |',
+    '| --- | ---: | ---: |',
+  ];
+  function measure(exe, args, verify, target) {
+    const samples = [];
+    for (let i = 0; i < 10; i++) {
+      const t = performance.now();
+      const out = execFileSync(exe, args, options);
+      samples.push(performance.now() - t);
+      verify(out);
+    }
+    const ms = median(samples);
+    lines.push(
+      `| ${exe === bin ? 'cleo' : 'node'} ${args.join(' ')} | ${ms.toFixed(2)} | ${target ? '< ' + target : 'floor'} |`,
+    );
+    return ms;
+  }
+  measure(process.execPath, ['-e', '0'], (out) => assert.equal(out, ''));
+  measure(bin, ['--version'], (out) => assert.equal(data(out).version, version), 15);
+  measure(bin, ['--help'], (out) => assert.equal(out, help), 15);
+  const slow = [];
+  await withDaemon(pkg, options, false, async (check) => {
+    for (const [args, verify] of reads) {
+      verify(execFileSync(bin, args, options));
+      await check(1);
+      if (measure(bin, args, verify, 30) >= 30) slow.push([args, verify]);
+      await check(10);
+    }
+  });
+  lines.push(
+    '',
+    'All 50 timed reads and five warm-ups reached the same daemon. Timing is advisory.',
+  );
+  function publish() {
+    const text = lines.join('\n') + '\n';
+    process.stdout.write(text);
+    appendFileSync(report, text);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+    lines.length = 0;
+  }
+  publish();
+  if (slow.length) {
+    lines.push(
+      '',
+      '### Diagnostic rerun (ms)',
+      '',
+      'Socket connect is a separate probe of the same listener. JSON and SQLite times are inside the daemon.',
+      '',
+      '| Command | Connect | JSON | SQLite |',
+      '| --- | ---: | ---: | ---: |',
+    );
+    await withDaemon(pkg, options, true, async (check) => {
+      const path = join(env.CLEO_HOME, 'run/warm.sock');
+      for (const [args, verify] of slow) {
+        verify(execFileSync(bin, args, options));
+        await check(1);
+        const times = [];
+        for (let i = 0; i < 10; i++) {
+          const start = performance.now();
+          const socket = connect(path);
+          await once(socket, 'connect');
+          times.push(performance.now() - start);
+          socket.destroy();
+          verify(execFileSync(bin, args, options));
+        }
+        await check(10);
+        const stats = readFileSync(join(env.CLEO_HOME, 'profile.jsonl'), 'utf8')
+          .trim()
+          .split('\n')
+          .slice(-10)
+          .map((line) => JSON.parse(line));
+        assert.equal(stats.length, 10);
+        const row = [times, stats.map((s) => s.json), stats.map((s) => s.sqlite)].map((xs) =>
+          median(xs).toFixed(3),
+        );
+        lines.push(`| ${args[0]} | ${row.join(' | ')} |`);
+      }
+    });
+    publish();
+  }
+}
+
+const [first, second, third] = process.argv.slice(2);
+if (first === '--pack') await pack(resolve(second), resolve(third));
+else {
+  // Short path for Darwin's 104-byte Unix socket limit.
+  assert.ok(first && second, 'Pass the cohort directory and report path');
+  const root = realpathSync(mkdtempSync('/tmp/cleo-warm-'));
+  try {
+    await benchmark(root, resolve(first), second);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}

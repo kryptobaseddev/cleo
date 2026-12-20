@@ -48,36 +48,7 @@ jobs:
     uses: ./.github/workflows/cleo-supervisor-prebuild.yml
 
   warm-prebuild:
-    strategy:
-      matrix:
-        include:
-          - { platform: darwin-arm64, target: aarch64-apple-darwin, runner: macos-15 }
-          - { platform: darwin-x64, target: x86_64-apple-darwin, runner: macos-15-intel }
-          - { platform: linux-arm64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
-          - { platform: linux-x64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
-          - { platform: win32-x64, target: x86_64-pc-windows-msvc, runner: windows-latest }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
-        with:
-          targets: ${{ matrix.target }}
-      - run: cargo build --locked --release --target ${{ matrix.target }} -p cleo-warm-client
-        env:
-          CARGO_PROFILE_RELEASE_STRIP: symbols
-          CARGO_PROFILE_RELEASE_LTO: fat
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
-          CARGO_PROFILE_RELEASE_PANIC: abort
-      - name: Check static Linux client
-        if: runner.os == 'Linux'
-        run: |
-          file target/${{ matrix.target }}/release/cleo-warm | grep -E 'static(-pie)? linked|statically linked'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: warm-${{ matrix.platform }}
-          path: target/${{ matrix.target }}/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
-          if-no-files-found: error
+    uses: ./.github/workflows/cleo-warm-prebuild.yml
 
   # Everything that does NOT need a native binary, off the critical path: it
   # starts at t=0 alongside the native builds instead of after them. The build
@@ -829,10 +800,7 @@ jobs:
             if [[ "$platform" == win32-* ]]; then exe=cleo-warm.exe; fi
             test -s "bin/native/warm-$platform/$exe"
           done
-          NO_COLOR=1 node dist/cli/index.js --help > bin/help.txt
-          env -u CI -u NO_COLOR -u TEST TERM=xterm FORCE_COLOR=1 node dist/cli/index.js --help > bin/help-color.txt
-          grep -q 'USAGE cleo' bin/help.txt
-          grep -q $'\033' bin/help-color.txt
+          bash ../../scripts/render-warm-help.sh
           npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-after.json"
           jq -e '[.[0].files[].path | select(startswith("bin/native/warm-"))] | length == 5' "$RUNNER_TEMP/cli-after.json"
           jq -rs '"Native clients and offline help add \(.[1][0].size - .[0][0].size) bytes packed and \(.[1][0].unpackedSize - .[0][0].unpackedSize) bytes unpacked."' \

@@ -111,6 +111,7 @@ jobs:
       cant_napi: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.cant_napi }}
       # T13279: path scope of worktree-napi-prebuild.yml, called below.
       worktree_napi: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.worktree_napi }}
+      warm_client: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.warm_client }}
       # T13279: path scope of cleo-supervisor-smoke.yml, called below.
       supervisor_smoke: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.supervisor_smoke }}
       # T13279: path scope of skills-depth-check.yml, called below.
@@ -374,6 +375,14 @@ jobs:
               - 'pnpm-lock.yaml'
               - 'scripts/native-source-hash.mjs'
               - '.github/workflows/worktree-napi-prebuild.yml'
+            warm_client:
+              - 'crates/cleo-warm-client/**'
+              - 'packages/cleo/bin/**'
+              - 'packages/cleo/src/cli/warm/**'
+              - 'packages/cleo/src/cli/help-renderer.ts'
+              - 'scripts/bench/installed-warm*.mjs'
+              - 'scripts/render-warm-help.sh'
+              - '.github/workflows/cleo-warm-prebuild.yml'
             supervisor_smoke:
               - 'crates/cleo-warm-client/**'
               - 'packages/cleo/bin/launcher.sh'
@@ -2894,6 +2903,75 @@ jobs:
     if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true'
     uses: ./.github/workflows/cant-napi-build.yml
 
+  warm-prebuild:
+    needs: [ changes ]
+    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true'
+    uses: ./.github/workflows/cleo-warm-prebuild.yml
+
+  # Install the same tarballs on both hosts, with the release's five clients.
+  warm-pack:
+    needs: [ build, warm-prebuild ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      - run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: Pack baseline with offline help, without binaries
+        working-directory: packages/cleo
+        run: |
+          bash ../../scripts/render-warm-help.sh
+          mkdir "$RUNNER_TEMP/before"
+          pnpm pack --pack-destination "$RUNNER_TEMP/before"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: packages/cleo/bin/native
+      - run: node scripts/bench/installed-warm.mjs --pack "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/before"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-tarballs
+          path: ${{ runner.temp }}/cohort
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  warm-benchmark:
+    needs: [ warm-pack ]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-tarballs
+          path: ${{ runner.temp }}/cohort
+      - name: Measure installed CLI (timing is advisory)
+        run: node scripts/bench/installed-warm.mjs "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/warm.md"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warm-benchmark-${{ matrix.os }}
+          path: ${{ runner.temp }}/warm.md
+          if-no-files-found: error
+
   cleo-supervisor-smoke-gate:
     name: cleo-supervisor smoke
     needs: [ changes ]
@@ -2954,6 +3032,9 @@ jobs:
       - worktree-napi-gate
       - forge-ts-check
       - cant-napi-gate
+      - warm-prebuild
+      - warm-pack
+      - warm-benchmark
       - cleo-supervisor-smoke-gate
       - skills-depth-gate
       - release-pipeline-matrix-gate
