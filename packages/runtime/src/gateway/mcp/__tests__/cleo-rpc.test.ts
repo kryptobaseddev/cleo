@@ -388,6 +388,7 @@ describe('cleo-rpc org and project pinning', () => {
 describe('cleo-rpc undeclared params', () => {
   it.each([
     ['query', 'show', { taskId: 'T1', bogus: 1 }],
+    ['query', 'find', { query: 'x', bogus: 1 }],
     ['query', 'tree', { taskId: 'T1' }],
     ['mutate', 'add', { title: 'x', __admin: true }],
     ['mutate', 'complete', { taskId: 'T1', force: true }],
@@ -401,7 +402,7 @@ describe('cleo-rpc undeclared params', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('runs when every key is declared, and does not restrict ops that declare no params', async () => {
+  it('allows declared keys, including a task filter without query text', async () => {
     const { handler, calls } = fakeGateway();
     const rpc = createCleoRpcHandler(handler, opts());
     expect(
@@ -412,12 +413,11 @@ describe('cleo-rpc undeclared params', () => {
         )
       ).status,
     ).toBe('ok');
-    // tasks.find declares no params in the registry yet, so nothing to check against.
-    expect(
-      (await rpc.handle(req({ gateway: 'query', operation: 'find', params: { query: 'x' } }), AUTH))
-        .status,
-    ).toBe('ok');
+    const params = { parent: 'T1', openOnly: true, limit: 3, offset: 1 };
+    const result = await rpc.handle(req({ gateway: 'query', operation: 'find', params }), AUTH);
+    expect(result.status).toBe('ok');
     expect(calls).toHaveLength(2);
+    expect(calls[1]?.params).toEqual(params);
   });
 });
 

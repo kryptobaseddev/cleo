@@ -60,6 +60,7 @@ revision, while current code and CLI help remain the implementation authority.
 
 - [Brain package](../spec/cleo-brain-package.md) — the five-substrate package and query contract.
 - [NEXUS architecture](../spec/cleo-nexus-architecture.md) — cross-project identity, registration and discovery design.
+- [Cleo orchestrator](../spec/cleo-orchestrator.md) — the one owner-named orchestrator above every project: its system-tier record, install and upgrade registration, and device-wide status.
 - [Dispatch adapter](../spec/cleo-dispatch-adapter.md) — the typed boundary between registry parameters and domain handlers.
 - [Runtime logging](../spec/cleo-logging-contract.md) — diagnostics, audit ownership and retention rules.
 - [Database architecture](../spec/database-architecture.md) — stores, JSON-column storage classes (TEXT, JSONB, junction) and the JSONB read rules.
@@ -99,6 +100,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [CLEO terminology register](../research/cleo-terminology-register.md) — every name for memory, graph, cloud, sync and messaging concepts, with proposed canonical names.
 - [BRAIN recall benchmark](../research/brain-recall-benchmark.md) — the measured baseline for whether a fresh agent recalls sourced BRAIN facts, after a crash and after a restore; every later BRAIN change is measured against it.
 - [Owner brain gap matrix](../research/owner-brain-gap-matrix.md) — every clause of the owner vision D11287 mapped to current code, existing tasks and gaps, with the build order (local owner brain first) and MCP and CLI parity gaps.
+- [Roblox field-lessons 100x improvement plan](../plan/roblox-field-lessons-improvement-plan.md) — deduplicated 4-wave sequence across 16 tasks covering all seven Roblox field lessons (T15238), sibling codebase defects, expected improvements and owner decisions.
 
 ---
 

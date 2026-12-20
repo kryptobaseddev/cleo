@@ -70,6 +70,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
 import { isGitWorkTree } from '../git/work-tree.js';
@@ -82,10 +83,18 @@ import {
   reviewedDirectiveLinkage,
 } from '../tasks/evidence.js';
 import type { ReviewDeps } from '../tasks/review-verdict.js';
+import {
+  isScopeDocsPath,
+  type ResolveCiScopeManifestDeps,
+  readCiScopeGateDetailed,
+  resolveCiScopeManifest,
+  scopeManifestMatchesPin,
+} from './ci-scope-manifest.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from './github-pr.js';
 import {
   describeRequiredWorkflowsSource,
   type FetchGhBranchProtection,
+  originRepoSlug,
   type PrAtomResolution,
   type RequiredCheckPinSpec,
   type RequiredChecksStatus,
@@ -305,8 +314,16 @@ export interface ResolveCiEvidenceOptions {
   componentPrNumber?: number;
   /** Component PR reader; defaults to `gh pr view`. */
   viewComponentPr?: ViewComponentPr;
-  /** Persist nothing: no PR-result or branch-protection cache writes (the `--plan` preview). */
+  /**
+   * Read-only cache flag: persist nothing (the `--plan` preview).
+   */
   readOnly?: boolean;
+  /**
+   * Injectable scope-manifest fetchers for `evidence.ciScopeGate` (D11295,
+   * T15241). Shared with {@link resolvePrEvidenceAtom} so `pr:` and `ci:`
+   * consume the same verified scope result.
+   */
+  scopeManifestDeps?: ResolveCiScopeManifestDeps;
   /**
    * First-parent commits of `ref` after `mergeSha`, oldest first, already
    * bounded to {@link CI_DESCENDANT_MAX_CANDIDATES} within
@@ -3905,10 +3922,27 @@ export async function resolveCiEvidenceAtom(
     };
   }
 
-  const projectContext = opts.projectContext ?? null;
+  const projectContext = opts.projectContext ?? readProjectContextFile(roots.storeRoot);
   const readOnly = opts.readOnly === true;
+  const scopeGateSpec = readCiScopeGateDetailed(projectContext);
+  if (scopeGateSpec.configured && !scopeGateSpec.ok) {
+    // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any write
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+      reason: `ci:${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
+    };
+  }
+  const scopeGateConfig =
+    scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
   const pr = await (
-    opts.resolvePr ?? ((n, r) => resolvePrEvidenceAtom(n, r, { projectContext, readOnly }))
+    opts.resolvePr ??
+    ((n, r) =>
+      resolvePrEvidenceAtom(n, r, {
+        projectContext,
+        readOnly,
+        ...(opts.scopeManifestDeps ? { scopeManifestDeps: opts.scopeManifestDeps } : {}),
+      }))
   )(prNumber, roots);
   if (!pr.ok)
     return {
@@ -4063,11 +4097,12 @@ export async function resolveCiEvidenceAtom(
   // stands on main after review. Its PR runs are never consulted.
   const eventChecks = required.workflows.some((name) => pins[name]?.event !== undefined);
   const pinnedWorkflows = [
-    ...new Set(
-      (eventChecks ? required.workflows : mapped).flatMap((name) =>
+    ...new Set([
+      ...(eventChecks ? required.workflows : mapped).flatMap((name) =>
         pins[name]?.workflow ? [pins[name]!.workflow!] : [],
       ),
-    ),
+      ...(scopeGateConfig ? [scopeGateConfig.workflow] : []),
+    ]),
   ];
   const editedWorkflows = pr.changedPaths.filter((path) =>
     pinnedWorkflows.some((workflow) => {
@@ -4135,6 +4170,7 @@ export async function resolveCiEvidenceAtom(
     const jobs = ciChecks.jobs?.[g.key];
     return jobs && !Array.isArray(jobs) ? [`evidence.ciChecks.jobs.${g.key}`] : [];
   });
+  let headChecksUnreadable = false;
   if (
     !mainOnly &&
     head &&
@@ -4143,9 +4179,50 @@ export async function resolveCiEvidenceAtom(
   ) {
     const onHead = await fetchChecks(head, cwd);
     if (onHead.ok) checks = [...checks, ...onHead.checks];
+    else headChecksUnreadable = true;
   }
 
-  const docsOnlyDiff = pr.changedPaths.length > 0 && pr.changedPaths.every(isCiDocumentPath);
+  // D11295 (T15241): reuse the verified scope manifest already resolved by pr:
+  // ONLY when its pin fingerprint still matches every pin field (`name`, `app`,
+  // `workflow`, `artifact`, `codeRoots`, `allowBackfill`) of the current
+  // `evidence.ciScopeGate` config; otherwise re-verify so tightened pins cannot
+  // be bypassed by a stale cached or injected N/A receipt (AC4).
+  let scopeManifest: CiScopeManifestRef | undefined =
+    scopeGateConfig !== null &&
+    pr.scopeManifest !== undefined &&
+    scopeManifestMatchesPin(pr.scopeManifest, scopeGateConfig)
+      ? pr.scopeManifest
+      : undefined;
+  if (scopeGateConfig && !scopeManifest) {
+    const scopeRes = await resolveCiScopeManifest(
+      {
+        config: scopeGateConfig,
+        executionRoot: cwd,
+        repository: originRepoSlug(cwd),
+        prNumber,
+        ...(head ? { headSha: head } : {}),
+        mergeCommitSha: pr.mergeCommitSha,
+        changedPaths: pr.changedPaths,
+        ...(pr.changedFilesError !== undefined ? { changedFilesError: pr.changedFilesError } : {}),
+        mainOnly,
+      },
+      opts.scopeManifestDeps,
+    );
+    if (scopeRes.ok) {
+      scopeManifest = scopeRes.ref;
+    } else if (scopeRes.status !== 'missing') {
+      // @sync-invariant none:input-shape failed/untrusted/unreadable/classifier-error scope gate fails closed before write
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_TESTS_FAILED',
+        reason: `ci:${prNumber} scope gate "${scopeGateConfig.name}" failed verification: ${scopeRes.reason}`,
+      };
+    }
+  }
+
+  const docsOnlyDiff =
+    pr.changedPaths.length > 0 &&
+    pr.changedPaths.every((p) => isScopeDocsPath(p, scopeGateConfig?.codeRoots));
   const jobSpecs = docsOnlyDiff ? [] : gateJobSpecs(gateLists, ciChecks.jobs, pins);
   const pushUnmet =
     !docsOnlyDiff &&
@@ -4164,6 +4241,66 @@ export async function resolveCiEvidenceAtom(
     ...(head && !mainOnly ? { prHeadSha: head } : {}),
     pins,
   });
+
+  // D11295 (T15241): explicit `not-applicable` verdict from the verified
+  // pinned scope gate for docs-only diffs outside every code root (never for
+  // code, mixed, code-root, workflow-editing, or failed/cancelled/pending/unreadable runs).
+  if (
+    !judgedChecks.ok &&
+    !headChecksUnreadable &&
+    scopeGateConfig &&
+    scopeManifest &&
+    scopeManifest.classification === 'docs-only' &&
+    !mainOnly &&
+    docsOnlyDiff &&
+    gateLists.every((g) => scopeManifest.gateVerdicts[g.gate] === 'not-applicable')
+  ) {
+    const observedBadRequired = checks.some((c) => {
+      const qualified = c.workflowName && c.name ? `${c.workflowName} / ${c.name}` : undefined;
+      const matchedReq = judgedRequired.find(
+        (req) =>
+          (req === c.name ||
+            req === c.workflowName ||
+            (qualified !== undefined && req === qualified)) &&
+          pinMatch(c, pins[req]) !== 'mismatch',
+      );
+      if (!matchedReq) return false;
+      if (c.headSha !== pr.mergeCommitSha && c.headSha !== head) return false;
+      if (c.status.toLowerCase() !== 'completed') return true;
+      const conc = (c.conclusion ?? '').toLowerCase();
+      return conc !== 'success' && conc !== 'skipped' && conc !== 'neutral';
+    });
+    if (!observedBadRequired) {
+      const gateChecks: { testsPassed?: string[]; qaPassed?: string[] } = {};
+      for (const g of gateLists) gateChecks[g.gate] = [scopeGateConfig.name];
+      return {
+        ok: true,
+        atom: {
+          kind: 'ci',
+          prNumber,
+          mergeCommitSha: pr.mergeCommitSha,
+          checks: [
+            {
+              name: scopeGateConfig.name,
+              conclusion: 'not-applicable',
+              sha: pr.mergeCommitSha,
+              app: scopeManifest.app,
+              workflow: scopeManifest.workflow,
+              event: scopeManifest.event,
+            },
+          ],
+          ...(mergeTree !== null ? { testedTree: mergeTree } : {}),
+          scopeManifest,
+          requiredSource: required.source.tier,
+          taskId: context.task.id,
+          gateChecks,
+          ...(opts.componentPrNumber !== undefined
+            ? { componentPrNumber: opts.componentPrNumber }
+            : {}),
+        },
+      };
+    }
+  }
   // T12742: a merge-commit push run cancelled by a concurrency group (merges
   // landing back to back) may be stood in for by the first decisive green push
   // run on a later default-branch commit — only when the PR head's own
@@ -4615,6 +4752,7 @@ export async function resolveCiEvidenceAtom(
       ...(currentHead ? { currentHead: true } : {}),
       ...(mainOnly ? { mainOnly: true } : {}),
       ...(Object.keys(filterSkipped).length > 0 ? { filterSkippedJobs: filterSkipped } : {}),
+      ...(scopeManifest !== undefined ? { scopeManifest } : {}),
       requiredSource: required.source.tier,
       taskId: context.task.id,
       gateChecks,

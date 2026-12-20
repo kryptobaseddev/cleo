@@ -153,6 +153,9 @@ export async function bootstrapGlobalCleo(options?: BootstrapOptions): Promise<B
   // null peer cards — defeating Wave 8's enriched-spawn promise.
   await syncCanonicalSigilsStep(ctx);
 
+  // Step 5d (T15166): register the system-tier Cleo orchestrator, once.
+  await registerOrchestratorStep(ctx);
+
   // Step 6 (removed, T13128): provider adapter installation. Its discovery
   // read `<packageRoot>/packages/adapters/<dir>/manifest.json`, which exists in
   // no installed package and no project, so it never found an adapter. Had it
@@ -164,6 +167,36 @@ export async function bootstrapGlobalCleo(options?: BootstrapOptions): Promise<B
   await verifyBootstrapHealth(ctx);
 
   return ctx;
+}
+
+// ── Step 5d: system-tier orchestrator ───────────────────────────────
+
+/**
+ * Register the system-tier Cleo orchestrator (T15166). Idempotent: creates
+ * `<cleoHome>/orchestrator.json` on first install and leaves an existing one
+ * unchanged; an unreadable record is reported, never replaced. Never fails the
+ * bootstrap.
+ *
+ * @param ctx - Bootstrap context to record the outcome in.
+ */
+export async function registerOrchestratorStep(ctx: BootstrapContext): Promise<void> {
+  try {
+    const { registerOrchestrator } = await import('./system/orchestrator.js');
+    const result = await registerOrchestrator({ trigger: 'install', dryRun: ctx.isDryRun });
+    if (result.outcome === 'created' || result.outcome === 'would-create') {
+      ctx.created.push(
+        `orchestrator '${result.record?.name}' ${ctx.isDryRun ? 'would be ' : ''}registered (${result.path})`,
+      );
+    } else if (result.outcome === 'invalid') {
+      ctx.warnings.push(
+        `orchestrator record ${result.path} left unchanged: ${result.reason}; inspect it, then run: cleo orchestrator status`,
+      );
+    }
+  } catch (err) {
+    ctx.warnings.push(
+      `orchestrator registration: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 // ── Step 0.5: ~/.cleo canonical symlink ──────────────────────────────

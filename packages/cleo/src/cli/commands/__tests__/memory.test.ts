@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryUsageReceipt } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
+import { getGlobalMemoryUsage } from '@cleocode/core/memory/quality-feedback';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
 import {
   _resetDualScopeDbCache,
@@ -20,6 +22,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryHandler } from '../../../dispatch/domains/memory.js';
 import { COMMAND_TOOL_INDEX } from '../../generated/command-dispatches.js';
 import { COMMAND_MANIFEST } from '../../generated/command-manifest.js';
+import { getOutputMode, setOutputMode } from '../../output-context.js';
+import { brainCommand } from '../brain.js';
 import { memoryCommand } from '../memory.js';
 
 const PROJECT_ID = 'b4dc1054-2283-40e9-9adf-534bb17791be';
@@ -73,7 +77,10 @@ function noWriteSnapshot(native = db) {
   };
 }
 
-async function runMemory(argv: string[]) {
+async function runMemory(
+  argv: string[],
+  command: Parameters<typeof runCommand>[0] = memoryCommand,
+) {
   const writes: string[] = [];
   const stdout = vi
     .spyOn(process.stdout, 'write')
@@ -82,7 +89,7 @@ async function runMemory(argv: string[]) {
       return true;
     });
   try {
-    await runCommand(memoryCommand, { rawArgs: argv });
+    await runCommand(command, { rawArgs: argv });
     return writes.join('');
   } finally {
     stdout.mockRestore();
@@ -195,6 +202,169 @@ describe('explicit memory-use front door (T15117)', () => {
     ).toEqual(persisted);
   });
 
+  it.each([
+    true,
+    false,
+  ])('reports global used=%s explicitly and refuses implicit collisions', async (used) => {
+    await addGlobalObservation({
+      id: 'O-local',
+      type: 'lesson',
+      title: 'Shared display ID',
+      narrative: 'A different memory in the owner store',
+      contentHash: 'shared-id',
+      sourceType: 'agent',
+      agent: null,
+      sourceConfidence: 'agent',
+      verified: false,
+      qualityScore: 0.5,
+      createdAt: '2026-01-01 00:00:00',
+    });
+    const argv = ['usage-report', 'O-local', '--task', 'T100', '--used', String(used)];
+    await expect(runMemory(argv)).rejects.toThrow(/scope/i);
+    await expect(runMemory([...argv, '--scope', 'other'])).rejects.toThrow(/scope/i);
+    const handler = new MemoryHandler();
+    expect(await handler.query('fetch', { ids: ['O-local'] })).toMatchObject({
+      success: true,
+      data: {
+        globalRetrieval: 'recorded',
+        results: expect.arrayContaining([
+          expect.objectContaining({ id: 'O-local', scope: 'global' }),
+        ]),
+      },
+    });
+    expect(await getGlobalMemoryUsage(project)).toMatchObject({
+      reports: 0,
+      unreportedRetrieved: 1,
+    });
+    const envelope = JSON.parse(await runMemory([...argv, '--scope', 'global']));
+    expect(envelope).toMatchObject({
+      success: true,
+      data: {
+        projectId: PROJECT_ID,
+        taskId: 'T100',
+        scope: 'global',
+        memoryId: 'O-local',
+        used,
+        outcome: 'unknown',
+      },
+    });
+    expect(usageCount()).toBe(0);
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    expect(await getGlobalMemoryUsage(project)).toMatchObject({
+      reports: 1,
+      used: Number(used),
+      unused: Number(!used),
+      unreportedRetrieved: 0,
+    });
+    expect(JSON.parse(await runMemory([...argv, '--scope', 'project']))).toMatchObject({
+      success: true,
+      data: { used },
+    });
+    expect(
+      JSON.parse(await runMemory(['quality', '--scope', 'global'], brainCommand)),
+    ).toMatchObject({
+      success: true,
+      data: { scope: 'global', projectId: PROJECT_ID, reports: 1, recordedRetrievals: 1 },
+    });
+  });
+
+  it.each([
+    ['pattern', '--pattern-type', 'workflow'],
+    ['learning', '--min-confidence', '0.9'],
+    ['learning', '--actionable'],
+  ])('rejects partial search instead of dropping %s filter %s', async (...args: string[]) => {
+    await expect(
+      runMemory(['find', 'fixture', '--include-partial', '--type', ...args]),
+    ).rejects.toThrow(/--include-partial cannot be combined/);
+  });
+
+  it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
+    const query = 'fixture nonexistentword';
+    const base = ['find', query, '--type', 'observation', '--compact'];
+    const strict = JSON.parse(await runMemory(base));
+    expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
+    const expanded = JSON.parse(await runMemory([...base, '--include-partial']));
+    expect(expanded.data.results).toMatchObject([{ id: 'O-local', partial: true }]);
+    const handler = new MemoryHandler();
+    const adapter = await handler.query('find', {
+      query,
+      tables: ['observations'],
+      compact: true,
+      includePartial: true,
+    });
+    expect(adapter.data).toEqual(expanded.data);
+  });
+
+  it.each([
+    'envelope',
+    'silent',
+  ] as const)('invalid brain quality scope exits with validation in %s mode', async (mode) => {
+    const previous = process.exitCode;
+    const output = getOutputMode();
+    const global = getDualScopeNativeDb(await openDualScopeDb('global'));
+    const before = [noWriteSnapshot(), noWriteSnapshot(global)];
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      process.exitCode = 0;
+      setOutputMode(mode);
+      const stdout = await runMemory(['quality', '--scope', 'wrong'], brainCommand);
+      expect(process.exitCode).toBe(ExitCode.VALIDATION_ERROR);
+      if (mode === 'silent') {
+        expect(stdout).toBe('');
+        expect(stderr).toHaveBeenCalledWith(expect.stringContaining('E_VALIDATION'));
+      } else {
+        expect(JSON.parse(stdout)).toMatchObject({
+          success: false,
+          error: { codeName: 'E_VALIDATION' },
+        });
+      }
+      expect([noWriteSnapshot(), noWriteSnapshot(global)]).toEqual(before);
+    } finally {
+      stderr.mockRestore();
+      process.exitCode = previous;
+      setOutputMode(output);
+    }
+  });
+
+  it('global source-bound explicit use via the public API and memory adapter', async () => {
+    const { reportMemoryUsage } = await import('@cleocode/core/memory');
+    const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');
+    const { id: memoryId } = await observeGlobalBrain({
+      type: 'lesson',
+      title: 'Persist the source',
+      text: 'Keep the original project identity.',
+    });
+    const handler = new MemoryHandler();
+    expect(handler.getSupportedOperations().mutate).toContain('usage.report');
+    const params = { memoryId, taskId: 'T100', scope: 'global', used: false } as const;
+    for (const bad of [
+      { used: 'false' },
+      { projectId: FOREIGN_ID },
+      { outcome: 'success' },
+      { taskId: 'T999' },
+      { scope: 'other' },
+    ]) {
+      expect((await handler.mutate('usage.report', { ...params, ...bad })).success).toBe(false);
+    }
+    expect(await handler.query('quality', { scope: 'global' })).toMatchObject({
+      success: true,
+      data: { reports: 0 },
+    });
+    const first = await handler.mutate('usage.report', params);
+    expect(first).toMatchObject({
+      success: true,
+      data: { ...params, projectId: PROJECT_ID, outcome: 'unknown' },
+    });
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    expect(await reportMemoryUsage(project, params)).toEqual(first.data);
+    expect(await handler.query('quality', { scope: 'global' })).toMatchObject({
+      success: true,
+      data: { projectId: PROJECT_ID, scope: 'global', reports: 1, unused: 1, used: 0 },
+    });
+  });
+
   it('documents true/false, unreported absence and unknown outcome through native help/catalogs', async () => {
     const subs = await (typeof memoryCommand.subCommands === 'function'
       ? memoryCommand.subCommands()
@@ -215,7 +385,7 @@ describe('explicit memory-use front door (T15117)', () => {
     );
     const tools = COMMAND_TOOL_INDEX.find((entry) => entry.name === 'memory');
     expect(tools?.description).toMatch(/usage-report/);
-    expect(tools?.dispatches).not.toContain('memory.usage.report');
+    expect(tools?.dispatches).toContain('memory.usage.report');
     expect(usageCount()).toBe(0);
   });
 

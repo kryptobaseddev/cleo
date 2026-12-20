@@ -115,11 +115,15 @@ describe('completion clears focus with a compare-and-clear in one transaction', 
 });
 
 describe('a stale `cleo current` hint does no brain scoring', () => {
-  it('coreTaskNext with brain:false never searches patterns; the default does', async () => {
+  it('coreTaskNext skips pattern search without explain or with brain:false; explain searches patterns', async () => {
     const { root } = await scratchProject();
     await coreTaskNext(root, { count: 1, brain: false });
     expect(searchPatterns).not.toHaveBeenCalled();
     await coreTaskNext(root, { count: 1 });
+    expect(searchPatterns).not.toHaveBeenCalled();
+    await coreTaskNext(root, { count: 1, explain: true, brain: false });
+    expect(searchPatterns).not.toHaveBeenCalled();
+    await coreTaskNext(root, { count: 1, explain: true });
     expect(searchPatterns).toHaveBeenCalled();
   });
 

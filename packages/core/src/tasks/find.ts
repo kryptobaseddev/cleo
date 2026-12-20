@@ -467,7 +467,19 @@ async function searchTasks(
         : [],
     }),
   };
-  let allTasks = await readTaskPopulation(acc, filters, options.includeArchive);
+  // A bare id hit outranks every text match. Probe just those primary keys
+  // before copying the whole warm population. Misses still search free text.
+  const candidates =
+    !options.id && !options.exact && !options.fuzzy && !options.field
+      ? bareTaskIds(options.query)
+      : [];
+  const byId =
+    candidates.length && summary && !options.urgent
+      ? await readTaskPopulation(acc, { ...filters, ids: candidates })
+      : [];
+  let allTasks = byId.length
+    ? byId
+    : await readTaskPopulation(acc, filters, options.includeArchive);
 
   // T9905: unified urgency filter. Disjunctive across the two orthogonal axes:
   //   priority IN ('critical','high') OR severity IN ('P0','P1')
@@ -483,10 +495,7 @@ async function searchTasks(
   // cleo find T852, got nothing, and fell back to listing 500 tasks. Only an EXACT id
   // hit takes this path; any other query (including digits that match no task) is a
   // normal text search, and --exact / --fuzzy / --field keep their text meaning.
-  const bareId =
-    !options.id && !options.exact && !options.fuzzy && !options.field
-      ? bareTaskIds(options.query).find((c) => allTasks.some((t) => t.id.toUpperCase() === c))
-      : undefined;
+  const bareId = candidates.find((c) => allTasks.some((t) => t.id.toUpperCase() === c));
   const bareIdHit = bareId !== undefined;
 
   if (options.id || bareIdHit) {
@@ -717,7 +726,7 @@ async function searchTasks(
  */
 export async function taskFind(
   projectRoot: string,
-  query: string,
+  query?: string,
   limit?: number,
   options?: {
     id?: string;

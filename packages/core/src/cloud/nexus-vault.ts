@@ -1646,9 +1646,7 @@ async function pushJournalCheckpoint(
   warnings: CloudWarning[],
 ): Promise<CloudPushResult> {
   for (let attempt = 0; ; attempt++) {
-    // Applied to the end, unbudgeted: the snapshot is taken at the pull position,
-    // so a transaction staged short of it but deferred would be missing from it (T15192).
-    const synced0 = await syncOneStream({ conn, key }, opts, scope, null);
+    const synced0 = await syncOneStream({ conn, key }, opts, scope, 'checkpoint');
     if (synced0.status !== 'synced') {
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -3157,10 +3155,7 @@ export async function confirmableRetirements(
   }
 }
 
-async function pullWithSession(
-  opened: StreamSession,
-  applyBudgetMs: number | null = CLOUD_SYNC_APPLY_BUDGET_MS,
-): Promise<PullStreamReport> {
+async function pullWithSession(opened: StreamSession): Promise<PullStreamReport> {
   const session = await withCompletedRebind(opened);
   const { conn, key, t } = session;
   const replicaId = t.replicaId;
@@ -3270,7 +3265,7 @@ async function pullWithSession(
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
     // T15192: a bounded apply; the rest stays staged for the next sync.
-    apply: applyBudgetMs === null ? {} : { budgetMs: applyBudgetMs },
+    apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
   // Its server half at once, so this run's next push announces the retire.
   if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
@@ -3382,7 +3377,7 @@ async function syncOneStream(
   shared: { readonly conn: NexusVaultConnection; readonly key: NexusAccountKey },
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean },
   scope: CloudVaultScope,
-  applyBudgetMs: number | null = CLOUD_SYNC_APPLY_BUDGET_MS,
+  mode: 'sync' | 'checkpoint' = 'sync',
 ): Promise<CloudSyncStreamResult> {
   let session: StreamSession;
   try {
@@ -3412,7 +3407,7 @@ async function syncOneStream(
   }
   let pull: PullStreamReport;
   try {
-    pull = await pullWithSession(session, applyBudgetMs);
+    pull = await pullWithSession(session);
     // A pull that rebound at head (T13278): push again as the successor, so
     // the retire and the reconcile leave in this run.
     if (pull.rebind !== null) {
@@ -3442,6 +3437,10 @@ async function syncOneStream(
   const legs = classifySyncLegs(push, pull);
   const { skipped, refused } = legs;
   const apply = pull.apply;
+  // The checkpoint covers the pull cursor. Deferred transactions would be missing from it.
+  if (mode === 'checkpoint' && apply?.deferred) {
+    refused.push(`${apply.deferred} staged transactions still await apply`);
+  }
   return syncStreamResult(scope, {
     streamId,
     status: legs.disabled

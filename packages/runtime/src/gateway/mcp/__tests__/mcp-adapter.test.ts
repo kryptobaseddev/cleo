@@ -140,7 +140,24 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f + 22 T14879 tools (74 tools)', () => {
+  it('advertises the local project board without requiring a prior identity (T15277)', async () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_session_board');
+    expect(tool).toBeDefined();
+    expect(tool?.inputSchema.required ?? []).toEqual([]);
+    expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual([
+      'cursor',
+      'gitCursor',
+      'jobs',
+      'limit',
+      'mbx',
+      'prs',
+      'state',
+    ]);
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
+  });
+
+  it('publishes the complete curated stdio tool set', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
@@ -153,9 +170,10 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...T14879_TOOL_NAMES,
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
+        'cleo_session_board',
       ].sort(),
     );
-    expect(names).toHaveLength(76);
+    expect(names).toHaveLength(77);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -274,6 +292,27 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('routes selector-free board reads and both cursors through a query (T15277)', async () => {
+    const { handler, calls } = fakeHandler();
+    const params = { cursor: 'task', gitCursor: 'git', limit: 4, prs: false, mbx: false };
+    const queries = [{}, params, { jobs: true, limit: 5, cursor: 'jobs-page' }];
+    for (const args of queries) {
+      const result = await callTool(handler, 'cleo_session_board', args);
+      expect(result.isError).toBeFalsy();
+    }
+    expect(calls).toEqual(
+      queries.map((params) =>
+        expect.objectContaining({
+          source: 'mcp',
+          gateway: 'query',
+          domain: 'session',
+          operation: 'board',
+          params,
+        }),
+      ),
+    );
+  });
 
   it('maps tools/call → source:mcp DispatchRequest through the handler', async () => {
     const { handler, calls } = fakeHandler();

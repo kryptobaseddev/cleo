@@ -217,6 +217,11 @@ const findCommand = defineCommand({
       type: 'string',
       description: 'Maximum results (default 10; 0 = every match)',
     },
+    'include-partial': {
+      type: 'boolean',
+      description:
+        'Include partial project full-text matches after stronger hits when a table matches only some words. Each fallback is marked partial.',
+    },
     compact: {
       type: 'boolean',
       description:
@@ -256,6 +261,18 @@ const findCommand = defineCommand({
       return;
     }
 
+    if (
+      args['include-partial'] &&
+      (args['pattern-type'] !== undefined ||
+        args['min-confidence'] !== undefined ||
+        args.actionable)
+    ) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        '--include-partial cannot be combined with --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
+      );
+    }
+
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
       await dispatchFromCli(
@@ -270,7 +287,13 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'pattern' && !args.history && !args.docs && !args.compact) {
+    } else if (
+      memType === 'pattern' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !args['include-partial']
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -282,7 +305,13 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'learning' && !args.history && !args.docs && !args.compact) {
+    } else if (
+      memType === 'learning' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !args['include-partial']
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -305,6 +334,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
+          ...(args['include-partial'] === true && { includePartial: true }),
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,
@@ -416,7 +446,7 @@ const observeCommand = defineCommand({
   },
 });
 
-/** cleo memory usage-report — commit an explicit project-local memory-use report. */
+/** cleo memory usage-report — commit an explicit report for the selected memory store. */
 const usageReportCommand = defineCommand({
   meta: {
     name: 'usage-report',
@@ -429,7 +459,12 @@ const usageReportCommand = defineCommand({
     'memory-id': {
       type: 'positional',
       required: true,
-      description: 'Existing project-local memory ID',
+      description: 'Existing memory ID from the selected store',
+    },
+    scope: {
+      type: 'string',
+      description:
+        'project (default) or global for owner memory. Required when the ID occurs in both.',
     },
     task: { type: 'string', required: true, description: 'Existing task in this project' },
     used: {
@@ -451,13 +486,23 @@ const usageReportCommand = defineCommand({
     if (args.used !== 'true' && args.used !== 'false') {
       throw new CleoError(ExitCode.VALIDATION_ERROR, '--used must be exactly true or false.');
     }
-    const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-    const receipt = await reportMemoryUsage(getProjectRoot(), {
+    if (args.scope !== undefined && args.scope !== 'global' && args.scope !== 'project') {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--scope must be project or global.');
+    }
+    const response = await dispatchRaw('mutate', 'memory', 'usage.report', {
       memoryId: args['memory-id'],
       taskId: args.task,
       used: args.used === 'true',
+      ...(args.scope !== undefined ? { scope: args.scope } : {}),
     });
-    cliOutput(receipt, { command: 'memory usage-report', operation: 'memory.usage.report' });
+    if (!response.success) {
+      throw new CleoError(
+        response.error?.exitCode ?? ExitCode.VALIDATION_ERROR,
+        response.error?.message ?? 'Memory report failed.',
+        { codeName: response.error?.code, fix: response.error?.fix ?? undefined },
+      );
+    }
+    cliOutput(response.data, { command: 'memory usage-report', operation: 'memory.usage.report' });
   },
 });
 

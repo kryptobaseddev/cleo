@@ -34,20 +34,30 @@ import {
   describeCharge,
   describeHolders,
   describeScope,
+  EXTERNAL_HOLD_DECAY_MS,
   enclosingGrant,
   entryCharge,
   entryLiveness,
   entryVerdict,
+  footprintForClass,
   footprintForTool,
   GIB,
   gitHookInstalled,
   HEAVY_FOOTPRINT_BYTES,
+  INITIAL_EXTERNAL_HOLD,
+  isExternallyHeld,
   isLatchedBelowRefuse,
+  isLedgerClass,
   LEDGER_HEARTBEAT_MS,
   LEDGER_HEARTBEAT_STALE_MS,
   LEDGER_ORPHAN_MS,
   LEDGER_RESERVATION_MS,
   type LedgerEntry,
+  LIGHT_CALIBRATED_MARGIN,
+  LIGHT_CALIBRATED_MIN_BYTES,
+  LIGHT_FOOTPRINT_BYTES,
+  LIGHT_NATIVE_FOOTPRINT_BYTES,
+  LIGHT_TREE_CEILING_BYTES,
   lightBudgetShare,
   nextCharge,
   type ProcessFacts,
@@ -64,6 +74,7 @@ import {
   TINY_LANE_SLOTS,
   TINY_LANE_WINDOWS,
   URGENT_AGING_MS,
+  updateExternalHold,
 } from '../admission-ledger.js';
 import type { ResourceSample } from '../backend.js';
 import {
@@ -94,6 +105,41 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 const HOST = hostname();
+
+/**
+ * Deterministic synthetic pid so test admissions never read or collide with
+ * the live test worker's `process.pid` (which caused #3333-#3337 whenever the
+ * worker happened to receive pid 4242, filtering out fixture consumer `agy`).
+ */
+const TEST_PID = 50_000;
+
+/** Synthetic liveness probe: no live `kill(0)` or `ps` reads (T15301). */
+const syntheticProbe: PidProbe = {
+  liveness: () => 'alive',
+  startedAt: (pid) => `start-${pid}`,
+  groupLiveness: () => 'gone',
+};
+
+/** Synthetic process-tree facts: no live `ps` ancestry/group reads (T15301). */
+const syntheticFacts: ProcessFacts = {
+  ancestorsOf: () => [],
+  groupOf: () => null,
+  startedAt: (pid) => `start-${pid}`,
+};
+
+/** Synthetic empty process table: no live `ps -A` wait-cycle scan (T15301). */
+const syntheticProcessTable = (): ReadonlyMap<number, { ppid: number; command: string }> =>
+  new Map();
+
+/** Injected readers shared by every `admit()` test so none reads live host state (T15301). */
+const injectedReaders = {
+  pid: TEST_PID,
+  env: {},
+  topMemory: () => [],
+  probe: syntheticProbe,
+  facts: syntheticFacts,
+  processTable: syntheticProcessTable,
+};
 
 function entry(over: Partial<LedgerEntry> & Pick<LedgerEntry, 'id'>): LedgerEntry {
   return {
@@ -485,11 +531,10 @@ describe('progress guarantee: one small run at a time passes the latch unless me
     const dir = mkdtempSync(join(tmpdir(), 'cleo-latch-small-'));
     _resetMemoryGateForTest();
     const opts = {
+      ...injectedReaders,
       capacityBytes: 16 * GIB,
       sample: async () => sampleAt(40),
-      env: {},
       pollMs: 5,
-      topMemory: () => [],
       dir,
       wait: false,
     };
@@ -1069,6 +1114,7 @@ describe('status names what holds the budget (T13132)', () => {
         }),
       ],
       61_000,
+      syntheticProbe,
     );
     expect(line).toMatch(
       /^tool:test \[scope=full, task T1043\] pid 4242 on .*18 GiB, for 1m 01s; /,
@@ -1220,11 +1266,10 @@ describe('a never-paused run at backoff starts by the idle rule (T14098)', () =>
     _resetMemoryGateForTest();
     // CPU saturation: backoff, while the memory gate admits.
     const opts = {
+      ...injectedReaders,
       capacityBytes: 10 * GIB,
       sample: async () => sampleAt(0, 60),
-      env: {},
       pollMs: 5,
-      topMemory: () => [],
       dir,
     };
     try {
@@ -1277,11 +1322,10 @@ describe('a run is admitted at its measured charge; a climb past it restores the
     const dir = mkdtempSync(join(tmpdir(), 'cleo-ledger-measured-'));
     _resetMemoryGateForTest();
     const opts = {
+      ...injectedReaders,
       capacityBytes: 16 * GIB,
       sample: async () => sampleAt(0),
-      env: {},
       pollMs: 5,
-      topMemory: () => [],
       dir,
     };
     try {
@@ -1309,7 +1353,7 @@ describe('a run is admitted at its measured charge; a climb past it restores the
         plannedBytes: 12 * GIB,
         measuredPeakBytes: null,
       });
-      expect(describeHolders(readLedger(dir), Date.now())[0]).toMatch(
+      expect(describeHolders(readLedger(dir), Date.now(), syntheticProbe)[0]).toMatch(
         /charged 1\.0 GiB \(planned 12 GiB \(scoped-build plan, measured peak 0\.8 GiB \+ 25%\)\)/,
       );
       // The tree climbs past its measured charge: back to the plan.
@@ -1400,8 +1444,8 @@ describe('admit (one ledger, real critical section)', () => {
     _resetMemoryGateForTest();
   });
 
-  // No real `top`/`ps` probe in these tests: a refusal names an empty list.
-  const base = { capacityBytes, sample: calm, env: {}, pollMs: 5, topMemory: () => [] };
+  // No live `top`/`ps`/memory/pid reads in these tests: every reader is injected (T15301).
+  const base = { ...injectedReaders, capacityBytes, sample: calm, pollMs: 5 };
 
   it.each([
     'child',
@@ -1594,25 +1638,42 @@ describe('admit (one ledger, real critical section)', () => {
 
   it('a run started as env SECRET_KEY=abc cmd neither stores nor prints abc (T14208)', async () => {
     const holder = await admit(
-      { label: 'tool:test', footprintBytes: 6 * GIB, command: 'env SECRET_KEY=abc cmd' },
+      { label: 'tool:test', footprintBytes: 6 * GIB, command: 'env SECRET_KEY=abc cmd', cwd: '/p' },
       { ...base, dir, wait: false },
     );
     expect(holder.admitted).toBe(true);
     const waiting = await admit(
-      { label: 'tool:test', footprintBytes: 6 * GIB, command: 'env OTHER_TOKEN=xyz cmd' },
+      {
+        label: 'tool:test',
+        footprintBytes: 6 * GIB,
+        command: 'env OTHER_TOKEN=xyz cmd',
+        cwd: '/p',
+      },
       { ...base, dir, wait: false },
     );
     expect(waiting.admitted).toBe(false);
-    // Stored: the ledger file never holds the values.
+    // Stored: the ledger file never holds the secret values. Strip random hex
+    // `id`/`nonce` and host name before checking the short hex token `abc` so
+    // a 3-digit hex collision in randomBytes() cannot flake (#2802).
     const raw = readFileSync(join(dir, 'ledger.json'), 'utf-8');
-    expect(raw).not.toContain('abc');
+    expect(raw).not.toContain('SECRET_KEY=abc');
+    expect(raw).not.toContain('OTHER_TOKEN=xyz');
     expect(raw).toContain('SECRET_KEY=<redacted>');
+    const doc = JSON.parse(raw) as { entries: Array<Record<string, unknown>> };
+    const sanitized = JSON.stringify({
+      ...doc,
+      entries: doc.entries.map(({ id: _id, nonce: _nonce, host: _host, ...rest }) => rest),
+    });
+    expect(sanitized).not.toContain('abc');
+    expect(sanitized).not.toContain('xyz');
     // Printed: status rows and the refusal naming the holder.
     expect(readLedger(dir).map((e) => e.command)).toContain('env SECRET_KEY=<redacted> cmd');
     // The whole refusal (reason, holders, alternatives) names neither value.
     const refusal = waiting.admitted ? '' : JSON.stringify(waiting.refusal);
     expect(refusal).not.toBe('');
-    expect(refusal).not.toContain('abc');
+    expect(refusal).not.toContain('SECRET_KEY=abc');
+    expect(refusal).not.toContain('OTHER_TOKEN=xyz');
+    expect(refusal.replaceAll(HOST, '<host>')).not.toContain('abc');
     expect(refusal).not.toContain('xyz');
     if (holder.admitted) await holder.grant.release();
   });
@@ -2319,7 +2380,7 @@ describe('admit (one ledger, real critical section)', () => {
       { ...base, dir, wait: false },
     );
     if (!outer.admitted) throw new Error('expected an admission');
-    const holderPid = process.pid;
+    const holderPid = TEST_PID;
     const nested = await admit(
       { label: 'tool:test', footprintBytes: 10 * GIB },
       {
@@ -2351,7 +2412,7 @@ describe('admit (one ledger, real critical section)', () => {
         { ...base, dir, wait: false },
       );
       if (!outer.admitted) throw new Error('expected an admission');
-      const holderPid = process.pid;
+      const holderPid = TEST_PID;
       const nested = await admit(
         { label: 'run:full-build', footprintBytes: innerBytes },
         {
@@ -2409,9 +2470,11 @@ describe('admit (one ledger, real critical section)', () => {
       { ...base, dir, wait: false, probe: gone },
     );
     expect(next.admitted).toBe(true);
-    expect(readLedger(dir).map((e) => e.pid)).toEqual([process.pid]);
+    expect(readLedger(dir).map((e) => e.pid)).toEqual([TEST_PID]);
     if (next.admitted) await next.grant.release();
-    expect(await reapLedger({ dir, probe: gone, capacityBytes, sample: calm })).toEqual([]);
+    expect(
+      await reapLedger({ dir, probe: gone, capacityBytes, sample: calm, topMemory: () => [] }),
+    ).toEqual([]);
   });
 
   describe('a dead holder is released once nothing it started runs (T14066, T13046)', () => {
@@ -2443,7 +2506,7 @@ describe('admit (one ledger, real critical section)', () => {
         { ...base, dir, wait: false, probe: reused },
       );
       expect(next.admitted).toBe(true);
-      expect(readLedger(dir).map((e) => e.pid)).toEqual([process.pid]);
+      expect(readLedger(dir).map((e) => e.pid)).toEqual([TEST_PID]);
       if (next.admitted) await next.grant.release();
       if (held.admitted) await held.grant.release();
     });
@@ -2461,7 +2524,7 @@ describe('admit (one ledger, real critical section)', () => {
       let childAlive = true;
       const probe: PidProbe = {
         liveness: (pid) =>
-          pid === process.pid || (pid === 4_000_002 && childAlive) ? 'alive' : 'gone',
+          pid === TEST_PID || (pid === 4_000_002 && childAlive) ? 'alive' : 'gone',
         startedAt: (pid) => (pid === 4_000_002 ? 'child-start' : null),
         groupLiveness: () => 'gone',
       };
@@ -2779,7 +2842,15 @@ describe('admit (one ledger, real critical section)', () => {
     // Past the orphan bound it is reaped like any holder.
     const old = { ...unsized, heartbeatAtMs: now - LEDGER_ORPHAN_MS };
     writeFileSync(ledgerPath(), JSON.stringify({ version: 1, entries: [old] }));
-    expect(await reapLedger({ dir, capacityBytes, sample: calm })).toEqual(['future-2']);
+    expect(
+      await reapLedger({
+        dir,
+        capacityBytes,
+        sample: calm,
+        probe: syntheticProbe,
+        topMemory: () => [],
+      }),
+    ).toEqual(['future-2']);
     expect(readForeignEntries(dir)).toEqual([]);
   });
 
@@ -3183,9 +3254,9 @@ describe('admit (one ledger, real critical section)', () => {
       const out = await admit(
         { label: `tool:t${i}`, footprintBytes: GIB },
         {
+          ...base,
+          pid: TEST_PID + i,
           capacityBytes: cap,
-          sample: calm,
-          env: {},
           dir,
           wait: true,
           timeoutMs: 60_000,
@@ -3204,8 +3275,66 @@ describe('admit (one ledger, real critical section)', () => {
     expect(done).toBe(20);
     expect(peak).toBeLessThanOrEqual(3);
     expect(peak).toBeGreaterThan(1);
-    expect(readLedger(dir)).toEqual([]);
+    // A lock-contended release may exceed the 250 ms cooperative cleanup bound
+    // and hand retirement off to the background retry (#3072); wait for drain.
+    await vi.waitFor(() => expect(readLedger(dir)).toEqual([]), {
+      timeout: 5_000,
+      interval: 25,
+    });
   }, 60_000);
+
+  it('injected pid, probe, facts, topMemory and processTable keep admit() isolated from live host state (T15301)', async () => {
+    // Regression pin for #3333-#3337: even if a fixture consumer has the same
+    // pid as this live test worker (`process.pid`), injecting `opts.pid` keeps
+    // it in the reported external consumers instead of filtering it out.
+    const colliding = { pid: process.pid, command: 'agy', footprintBytes: 17 * GIB };
+    const tableReader = vi.fn(() => new Map<number, { ppid: number; command: string }>());
+    const refused = await admit(
+      { label: 'tool:test', footprintBytes: 4 * GIB },
+      {
+        ...base,
+        pid: process.pid + 100_000,
+        dir,
+        wait: false,
+        sample: async () => sampleAt(40),
+        topMemory: () => [colliding],
+        processTable: tableReader,
+      },
+    );
+    expect(refused.admitted).toBe(false);
+    if (!refused.admitted) {
+      expect(refused.refusal.memoryPressure?.topConsumers?.processes).toEqual([colliding]);
+      expect(refused.refusal.reason).toContain(`agy pid ${process.pid} 17.0 GiB`);
+    }
+    // Injected `processTable` is used by holderReport() when a waiter waits >= 60 s.
+    _resetMemoryGateForTest();
+    const holder = await admit(
+      { label: 'tool:test', footprintBytes: capacityBytes },
+      { ...base, dir, wait: false, processTable: tableReader },
+    );
+    expect(holder.admitted).toBe(true);
+    let t = Date.now();
+    const notices: string[] = [];
+    const waited = await admit(
+      { label: 'tool:build', footprintBytes: capacityBytes },
+      {
+        ...base,
+        dir,
+        wait: true,
+        timeoutMs: 90_000,
+        now: () => t,
+        sleep: async (ms) => {
+          t += Math.max(ms, 1_000);
+        },
+        notice: (line) => notices.push(line),
+        processTable: tableReader,
+      },
+    );
+    expect(waited.admitted).toBe(false);
+    expect(tableReader).toHaveBeenCalledTimes(1);
+    expect(notices.some((line) => line.startsWith('still waiting after'))).toBe(true);
+    if (holder.admitted) await holder.grant.release();
+  });
 });
 
 describe('cleo run is charged by its real scope (T13367)', () => {
@@ -3363,6 +3492,7 @@ describe('cleo run is charged by its real scope (T13367)', () => {
         }),
       ],
       1_000,
+      syntheticProbe,
     )[0];
     expect(line).toContain('(biome check on 2 named paths)');
   });
@@ -4282,5 +4412,332 @@ describe('a scoped build is charged its own plan, not a whole heavy run (T13759)
     expect(pass(bytes)).toEqual(['build', 'commit']);
     // Before T13759 each was charged 24 GiB, the whole halved budget: one at a time.
     expect(pass(24 * GIB)).toEqual(['build']);
+  });
+});
+
+describe('external memory pressure visibility, fail-fast, measuredSmall, and bounded --class light (T15243)', () => {
+  const MIB = 1024 ** 2;
+
+  it('AC1: waiting on memory pressure immediately reports queue position (N of M), aggregated external holders, and uses live seenDoc for holderReport', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15243-ac1-'));
+    _resetMemoryGateForTest();
+    let t = Date.now();
+    const pressureLines: string[] = [];
+    const notices: string[] = [];
+    // Seed an earlier waiter so our waiter is position 2 of 2 on t=0.
+    const earlier = entry({
+      id: 'earlier-waiter',
+      pid: 999_001,
+      startedAt: 'start-999001',
+      enqueuedAtMs: t - 5_000,
+      heartbeatAtMs: t,
+      footprintBytes: 6 * GIB,
+    });
+    const probe: PidProbe = {
+      liveness: (p) => (p === 999_001 || p === TEST_PID ? 'alive' : 'gone'),
+      groupLiveness: () => 'gone',
+      startedAt: (p) => `start-${p}`,
+    };
+    const commonBase = {
+      ...injectedReaders,
+      dir,
+      capacityBytes: 16 * GIB,
+      probe,
+      now: () => t,
+    };
+    try {
+      // Seed the ledger with an earlier waiting entry via a non-blocking pressure check isn't persisted,
+      // so write a valid v1 ledger doc directly with the earlier waiter.
+      writeFileSync(
+        join(dir, 'ledger.json'),
+        JSON.stringify({ version: 1, entries: [earlier], pressure: null }),
+      );
+      let topCall = 0;
+      const topMemory = () => {
+        topCall++;
+        return topCall === 1
+          ? [
+              { pid: 83406, command: 'RobloxStudio', footprintBytes: Math.round(3.15 * GIB) },
+              { pid: 91990, command: 'RobloxStudio', footprintBytes: Math.round(3.11 * GIB) },
+              { pid: 87392, command: 'RobloxStudio', footprintBytes: Math.round(3.1 * GIB) },
+              { pid: 100, command: 'loginwindow', footprintBytes: Math.round(2.1 * GIB) },
+            ]
+          : [{ pid: 555, command: 'Blender', footprintBytes: Math.round(11.0 * GIB) }];
+      };
+      const out = await admit(
+        { label: 'run:test-run', footprintBytes: 6 * GIB },
+        {
+          ...commonBase,
+          wait: true,
+          timeoutMs: 90_000,
+          externalPressureAfterMs: 600_000,
+          sample: async () => sampleAt(40),
+          topMemory,
+          sleep: async (ms) => {
+            t += Math.max(ms, 2_000);
+          },
+          memoryPressure: memoryGateReporter((l) => pressureLines.push(l), 'test-run job', {
+            now: () => t,
+          }),
+          notice: (l) => notices.push(l),
+        },
+      );
+      expect(out.admitted).toBe(false);
+      // t=0 notice immediately names position 2 of 2 and aggregated RobloxStudio × 3.
+      expect(pressureLines[0]).toContain('position 2 of 2');
+      expect(pressureLines[0]).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+      expect(pressureLines[0]).toContain('loginwindow pid 100 2.1 GiB');
+      // After 60s, holderReport uses live seenDoc (not stale first.doc), so it reflects the refreshed top consumer.
+      expect(notices.some((n) => n.includes('Blender pid 555 11.0 GiB'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      _resetMemoryGateForTest();
+    }
+  });
+
+  it('AC3: isExternallyHeld ignores latch-admitted light runs and updateExternalHold uses cumulative hold time with 30s decay', () => {
+    const reading = {
+      score: 40,
+      fullStall: 0,
+      refuseAbove: 25,
+      resumeAtOrBelow: 15,
+      latched: true,
+      memAvailableBytes: 4 * GIB,
+      summary: 'warning',
+    };
+    const latchLight = entry({
+      id: 'light',
+      state: 'admitted',
+      admittedAtMs: 100,
+      admittedBy: 'latch',
+      footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const heavyHolder = entry({
+      id: 'heavy',
+      state: 'admitted',
+      admittedAtMs: 100,
+      footprintBytes: 6 * GIB,
+    });
+    // Latch-admitted light run does NOT clear externallyHeld.
+    expect(isExternallyHeld(reading, [latchLight])).toBe(true);
+    // Real CLEO heavy holder DOES clear externallyHeld.
+    expect(isExternallyHeld(reading, [heavyHolder])).toBe(false);
+    // Latched below refuse (score <= 25) is not externally held.
+    expect(isExternallyHeld({ ...reading, score: 20 }, [])).toBe(false);
+
+    // Cumulative hold time survives a 10s flicker (< 30s decay) and reaches 120s quickly.
+    let s = INITIAL_EXTERNAL_HOLD;
+    s = updateExternalHold(s, true, 0);
+    s = updateExternalHold(s, true, 60_000);
+    expect(s.accumulatedMs).toBe(60_000);
+    s = updateExternalHold(s, false, 65_000); // flicker starts
+    s = updateExternalHold(s, true, 75_000); // resumes after 10s (< EXTERNAL_HOLD_DECAY_MS)
+    expect(s.accumulatedMs).toBe(65_000);
+    s = updateExternalHold(s, true, 130_000);
+    expect(s.accumulatedMs).toBe(120_000);
+
+    // Continuous non-held >= EXTERNAL_HOLD_DECAY_MS resets accumulated hold time.
+    s = updateExternalHold(s, false, 131_000);
+    s = updateExternalHold(s, false, 131_000 + EXTERNAL_HOLD_DECAY_MS);
+    expect(s.accumulatedMs).toBe(0);
+  });
+
+  it('AC3: heavy waiter fails fast with E_RESOURCE_EXTERNAL_PRESSURE even when latch light runs execute and pressure flickers briefly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15243-ac3-'));
+    _resetMemoryGateForTest();
+    let t = Date.now();
+    const t0 = t;
+    const probe: PidProbe = {
+      liveness: () => 'alive',
+      groupLiveness: () => 'gone',
+      startedAt: (p) => `start-${p}`,
+    };
+    try {
+      // An active latch-admitted light check sits in the ledger the whole time.
+      const activeLight = entry({
+        id: 'active-light',
+        pid: 888_001,
+        startedAt: 'start-888001',
+        state: 'admitted',
+        admittedAtMs: t,
+        heartbeatAtMs: t,
+        admittedBy: 'latch',
+        footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+        boundedLight: true,
+      });
+      writeFileSync(
+        join(dir, 'ledger.json'),
+        JSON.stringify({ version: 1, entries: [activeLight], pressure: null }),
+      );
+      // Pressure flickers briefly to 22 (latched below refuse) around t=60s for 8s,
+      // then stays at 40 — must still fail fast near ~2m, not stall to 10m timeout.
+      const out = await admit(
+        { label: 'run:test-run', footprintBytes: 6 * GIB },
+        {
+          ...injectedReaders,
+          dir,
+          capacityBytes: 16 * GIB,
+          probe,
+          wait: true,
+          timeoutMs: 600_000,
+          now: () => t,
+          sample: async () => {
+            const elapsed = t - t0;
+            const score = elapsed >= 60_000 && elapsed < 68_000 ? 22 : 40;
+            return sampleAt(score);
+          },
+          topMemory: () => [{ pid: 83406, command: 'RobloxStudio', footprintBytes: 9 * GIB }],
+          sleep: async (ms) => {
+            t += Math.max(ms, 2_000);
+          },
+        },
+      );
+      expect(out.admitted).toBe(false);
+      if (!out.admitted) {
+        expect(out.refusal.externalPressure).toBeDefined();
+        expect(out.refusal.externalPressure?.waitedMs).toBeLessThan(180_000);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      _resetMemoryGateForTest();
+    }
+  });
+
+  it('AC4: planRunFootprint bounds --class light (512 MiB native / 1 GiB test, 1 GiB heap, 1 worker, 1.5 GiB ceiling, calibrated)', () => {
+    expect(isLedgerClass('light')).toBe(true);
+    expect(footprintForClass('light', 64 * GIB)).toBe(LIGHT_FOOTPRINT_BYTES);
+
+    const stylua = planRunFootprint('light', ['stylua', '--check', 'src'], {}, 64);
+    expect(stylua.footprintBytes).toBe(LIGHT_NATIVE_FOOTPRINT_BYTES);
+    expect(stylua.treeCeilingBytes).toBe(LIGHT_TREE_CEILING_BYTES);
+    expect(stylua.overlay.NODE_OPTIONS).toContain('--max-old-space-size=1024');
+    expect(stylua.overlay.VITEST_MAX_WORKERS).toBe('1');
+    expect(stylua.resources?.heapMb).toBe(1024);
+    expect(stylua.resources?.workers).toBe(1);
+
+    // Single-file unit test under --class light: 1 GiB static, clamped inherited heap/workers.
+    const vitest = planRunFootprint(
+      'light',
+      ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+      { NODE_OPTIONS: '--max-old-space-size=8192', VITEST_MAX_WORKERS: '8' },
+      64,
+    );
+    expect(vitest.footprintBytes).toBe(LIGHT_FOOTPRINT_BYTES);
+    expect(vitest.treeCeilingBytes).toBe(LIGHT_TREE_CEILING_BYTES);
+    expect(vitest.overlay.NODE_OPTIONS).toContain('--max-old-space-size=1024');
+    expect(vitest.overlay.VITEST_MAX_WORKERS).toBe('1');
+    expect(vitest.resources?.clamped.length).toBeGreaterThanOrEqual(2);
+
+    // Calibrated peak: max(4 MiB, ceil(peak * 1.5)) (D11296 Q9).
+    const calibratedStylua = planRunFootprint(
+      'light',
+      ['stylua', '--check', 'src'],
+      {},
+      64,
+      undefined,
+      undefined,
+      '/repo',
+      undefined,
+      { commandPeak: () => 2 * MIB },
+    );
+    expect(calibratedStylua.footprintBytes).toBe(LIGHT_CALIBRATED_MIN_BYTES);
+
+    const calibratedVitest = planRunFootprint(
+      'light',
+      ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+      {},
+      64,
+      undefined,
+      undefined,
+      '/repo',
+      undefined,
+      { commandPeak: () => 330 * MIB },
+    );
+    expect(calibratedVitest.footprintBytes).toBe(Math.ceil(330 * MIB * LIGHT_CALIBRATED_MARGIN));
+  });
+
+  it('AC4: bounded --class light runs under external pressure (reclaimable >= 2 GiB, D11296 Q9 Option C swap exemption) while heavy classes wait, and measuredSmall <= LIGHT_FOOTPRINT_BYTES works', () => {
+    const heavy = entry({ id: 'heavy', enqueuedAtMs: 1, footprintBytes: 12 * GIB });
+    const light = entry({
+      id: 'light',
+      enqueuedAtMs: 2,
+      footprintBytes: LIGHT_NATIVE_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const light2 = entry({
+      id: 'light2',
+      enqueuedAtMs: 3,
+      footprintBytes: LIGHT_FOOTPRINT_BYTES,
+      boundedLight: true,
+    });
+    const measuredAt1GiB = entry({
+      id: 'measured-1gib',
+      enqueuedAtMs: 4,
+      footprintBytes: LIGHT_FOOTPRINT_BYTES,
+      planBytes: 12 * GIB,
+    });
+
+    // Under external pressure with 2 GiB reclaimable (non-critical): 1 bounded light runs, heavy waits.
+    const pass1 = schedulePass([heavy, light, light2], {
+      capacityBytes: 48 * GIB,
+      share: 'none',
+      lightShare: 'none',
+      nowMs: 1_000,
+      latchedBelowRefuse: false,
+      reclaimableBytes: 2 * GIB,
+      criticalMemory: false,
+      criticalMemoryForLight: false,
+    });
+    expect(admittedIds(pass1)).toEqual(['light']);
+    expect(pass1.find((e) => e.id === 'light')?.admittedBy).toBe('latch');
+    expect(pass1.find((e) => e.id === 'heavy')?.state).toBe('waiting');
+    expect(pass1.find((e) => e.id === 'light2')?.state).toBe('waiting');
+
+    // Below 2 GiB reclaimable: bounded --class light does NOT run.
+    expect(
+      admittedIds(
+        schedulePass([light], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: Math.round(1.9 * GIB),
+          criticalMemory: false,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual([]);
+
+    // D11296 Q9 Option C: criticalMemory=true (macOS swap >=90% at warning),
+    // criticalMemoryForLight=false (reclaimable >= 4 GiB): bounded light runs, heavy & general wait.
+    expect(
+      admittedIds(
+        schedulePass([heavy, measuredAt1GiB, light], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: 6 * GIB,
+          criticalMemory: true,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual(['light']);
+
+    // Fixed measuredSmall predicate: footprintBytes === LIGHT_FOOTPRINT_BYTES with planBytes passes when CLEO is idle!
+    expect(
+      admittedIds(
+        schedulePass([heavy, measuredAt1GiB], {
+          capacityBytes: 48 * GIB,
+          share: 'none',
+          lightShare: 'none',
+          nowMs: 1_000,
+          reclaimableBytes: 4 * GIB,
+          criticalMemory: false,
+          criticalMemoryForLight: false,
+        }),
+      ),
+    ).toEqual(['measured-1gib']);
   });
 });

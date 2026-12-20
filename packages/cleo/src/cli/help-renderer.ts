@@ -33,7 +33,13 @@ import { showUsage as cittyShowUsage } from 'citty';
 
 const noColor = (() => {
   const env = globalThis.process?.env ?? {};
-  return env.NO_COLOR === '1' || env.TERM === 'dumb' || env.TEST || env.CI;
+  return (
+    env.NO_COLOR ||
+    env.TERM === 'dumb' ||
+    env.TEST ||
+    env.CI ||
+    (!process.stdout.isTTY && env.FORCE_COLOR !== '1')
+  );
 })();
 
 const ansi =

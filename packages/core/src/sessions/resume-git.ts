@@ -6,11 +6,11 @@ import type {
   ResumeGitState,
   ResumeMergeQueue,
 } from '@cleocode/contracts';
+import { parseWorktreePorcelain, WORKTREE_LIST_ARGS } from '@cleocode/worktree/worktree-locate.js';
 import { runBoundedGit } from '../git/bounded-git.js';
 import { runWithConcurrency } from '../lib/concurrency.js';
 import { parsePorcelainV2Status } from '../nexus/git-state.js';
 import { liveClaimSqlParts } from '../store/task-claim.js';
-import { enumerateWorktrees } from '../worktree/list.js';
 import { PROTECTED_BRANCHES } from '../worktree/publish.js';
 import {
   readSentinelIndex,
@@ -26,6 +26,39 @@ function key(row: ResumeGitBranch): string {
   return row.worktreePath ? '0' + row.worktreePath : '1' + row.ref;
 }
 
+/** Resolve task branches independently of ref history, status and divergence probes. */
+export async function readResumeCheckouts(root: string) {
+  const result = await runBoundedGit(WORKTREE_LIST_ARGS, {
+    cwd: root,
+    deadline: Date.now() + 2000,
+  });
+  if (result.code !== 0 || result.overflowed || result.timedOut)
+    // @sync-invariant none:local-only an unavailable checkout list cannot change a claim
+    throw new Error('git worktree list unavailable');
+  const adopted = new Map(readSentinelIndex(root).map((entry) => [entry.path, entry.taskId]));
+  const byTask = new Map<string, ResumeBranch>();
+  const checkouts = parseWorktreePorcelain(result.stdout)
+    .filter((tree) => !tree.bare)
+    .map(({ path, branch, head }) => {
+      const taskId =
+        adopted.get(path) ?? (branch && taskIdFromBranch(branch)) ?? taskIdFromWorktreeDir(path);
+      if (taskId && branch) byTask.set(taskId, { branch, head: head ?? null, worktreePath: path });
+      return { path, branch, head: head ?? null, taskId };
+    });
+  return { checkouts, byTask };
+}
+
+const REF_NAMESPACES = ['refs/heads', 'refs/remotes'] as const;
+
+/** Read local and remote branch refs independently so callers can overlap it with store queries. */
+export async function readResumeRefs(root: string): Promise<string | null> {
+  const result = await runBoundedGit(
+    ['for-each-ref', '--format=%(refname) %(objectname) %(symref) %(upstream)', ...REF_NAMESPACES],
+    { cwd: root, deadline: Date.now() + 2000 },
+  );
+  return result.code === 0 && !result.overflowed && !result.timedOut ? result.stdout : null;
+}
+
 /** Read the full ref index but probe only the requested page, with a fresh deadline per call. */
 export async function readResumeGit(
   root: string,
@@ -34,21 +67,24 @@ export async function readResumeGit(
   warnings: string[],
   limit: number,
   afterKey: string,
+  checkoutRead = readResumeCheckouts(root),
+  refsRead?: Promise<string | null>,
+  deferProbes = false,
 ) {
-  const checkouts = enumerateWorktrees(root);
-  const adopted = new Map(readSentinelIndex(root).map((entry) => [entry.path, entry.taskId]));
-
   async function git(args: string[], cwd = root) {
     const result = await runBoundedGit(args, { cwd, deadline: Date.now() + 2000 });
     if (result.code === 0 && !result.overflowed && !result.timedOut) return result.stdout;
-    warnings.push(`git ${args[0]} unavailable in ${cwd}`);
     return null;
   }
-  const namespaces = ['refs/heads', 'refs/remotes'];
-  const raw = await git([
-    'for-each-ref',
-    '--format=%(refname) %(objectname) %(symref) %(upstream)',
-    ...namespaces,
+  const namespaces = [...REF_NAMESPACES];
+  const [{ checkouts, byTask }, raw] = await Promise.all([
+    checkoutRead,
+    refsRead ??
+      git([
+        'for-each-ref',
+        '--format=%(refname) %(objectname) %(symref) %(upstream)',
+        ...namespaces,
+      ]),
   ]);
   const heads = new Map<string, string>();
   const upstream = new Map<string, string>();
@@ -71,19 +107,14 @@ export async function readResumeGit(
   const defaultName = base?.slice(base.startsWith(LOCAL) ? LOCAL.length : ORIGIN.length);
   const originBase = base?.startsWith(ORIGIN) ? base : null;
   const all: ResumeGitBranch[] = [];
-  const byTask = new Map<string, ResumeBranch>();
   const checked = new Set<string>();
   function add(
     ref: string | null,
     branch: string | null,
     head: string | null,
     path: string | null,
+    taskId = branch && taskIdFromBranch(branch),
   ) {
-    const taskId =
-      (path && adopted.get(path)) ??
-      (branch && taskIdFromBranch(branch)) ??
-      (path && taskIdFromWorktreeDir(path));
-    if (taskId && branch && path) byTask.set(taskId, { branch, head, worktreePath: path });
     const local = !ref || ref.startsWith(LOCAL);
     const origin = branch && heads.has(ORIGIN + branch) ? ORIGIN + branch : null;
     const tracking = ref && upstream.get(ref);
@@ -107,10 +138,9 @@ export async function readResumeGit(
     });
   }
   for (const tree of checkouts) {
-    const branch = tree.branch === 'HEAD' ? null : tree.branch;
-    const ref = branch && LOCAL + branch;
+    const ref = tree.branch && LOCAL + tree.branch;
     if (ref) checked.add(ref);
-    add(ref, branch, tree.head, tree.path);
+    add(ref, tree.branch, tree.head, tree.path, tree.taskId);
   }
   for (const [ref, sha] of heads) {
     if (!checked.has(ref))
@@ -136,91 +166,153 @@ export async function readResumeGit(
       .map((row) => row.id),
   );
 
-  // Exclude fresh branches pointing at main itself or its first-parent history (T14236).
-  const [merged, line] = base
-    ? await Promise.all([
-        git(['for-each-ref', '--merged=' + base, '--format=%(refname)', ...namespaces]),
-        git(['rev-list', '--first-parent', base]),
-      ])
-    : [null, null];
-  const reachable = new Set(merged?.split('\n'));
-  const mainline = new Set(line?.split('\n'));
-  const anomalies: ResumeGitState['anomalies'] = [];
-  const comparisons = new Map<string, Promise<string | null>>();
-  await runWithConcurrency(branches, 6, async (row) => {
-    const { taskId, head, worktreePath, comparisonRef } = row;
-    if (raw === null) row.unassessed.push('ref inventory unavailable');
-    if (row.ref && (line === null || merged === null))
-      row.unassessed.push('merge base or history unavailable');
-    row.ownerLive = !!taskId && live.has(taskId);
-    if (worktreePath) {
-      const rawStatus = await git(
-        ['status', '--porcelain=v2', '-z', '--untracked-files=all'],
-        worktreePath,
+  function page(
+    rows: ResumeGitBranch[],
+    pageLimit: number,
+    anomalies: ResumeGitState['anomalies'],
+  ): ResumeGitState {
+    const last = rows.at(-1);
+    const truncated = remaining.length > rows.length;
+    // A failed ref inventory leaves rows unknown, so it counts as unassessed even with no rows.
+    const unassessed = rows.filter((row) => row.unassessed.length).length + (raw === null ? 1 : 0);
+    const reasons = [...new Set(rows.flatMap((row) => row.unassessed))];
+    if (raw === null && !reasons.includes('ref inventory unavailable'))
+      reasons.unshift('ref inventory unavailable');
+    return {
+      branches: rows,
+      anomalies,
+      coverage: {
+        total: all.length,
+        returned: rows.length,
+        limit: pageLimit,
+        truncated,
+        nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
+        assessed: rows.filter((row) => !row.unassessed.length).length,
+        unassessed,
+        reasons,
+      },
+    };
+  }
+
+  // T15294: history and ref failures affect the entire inventory, but a
+  // comparison (even a shared rev-list) and a status probe belong to rows.
+  let refsFailed = raw === null;
+  let historyFailed = false;
+  const comparisonFailures = new Set<ResumeGitBranch>();
+  let priorWarning: string | undefined;
+  function refreshWarnings(state: ResumeGitState) {
+    const failures: string[] = [];
+    if (refsFailed) failures.push('for-each-ref');
+    if (historyFailed || state.branches.some((row) => comparisonFailures.has(row)))
+      failures.push('rev-list');
+    const paths = new Set(
+      state.branches
+        .filter((row) => row.unassessed.includes('worktree status unavailable'))
+        .map((row) => row.worktreePath),
+    );
+    if (paths.size)
+      failures.push(
+        paths.size === 1 && paths.has(root)
+          ? 'status'
+          : `status (${paths.size} ${paths.size === 1 ? 'checkout' : 'checkouts'})`,
       );
-      if (rawStatus !== null) {
-        const status = parsePorcelainV2Status(rawStatus);
-        row.dirtyFiles = status.dirtyCount + status.untrackedCount;
-      } else row.unassessed.push('worktree status unavailable');
-    }
-    if (comparisonRef && head) {
-      const other = heads.get(comparisonRef);
-      if (head === other) {
-        row.ahead = 0;
-        row.behind = 0;
-      } else if (other) {
-        const range = head + '...' + other;
-        const counts =
-          comparisons.get(range) ?? git(['rev-list', '--left-right', '--count', range]);
-        comparisons.set(range, counts);
-        const result = await counts;
-        if (result) {
-          const [ahead, behind] = result.trim().split(/\s+/).map(Number);
-          row.ahead = ahead ?? null;
-          row.behind = behind ?? null;
+    const next = failures.length ? `git probes unavailable: ${failures.join(', ')}` : undefined;
+    if (priorWarning === next) return;
+    const index = priorWarning ? warnings.indexOf(priorWarning) : -1;
+    if (index >= 0) warnings.splice(index, 1, ...(next ? [next] : []));
+    else if (next && !warnings.includes(next)) warnings.push(next);
+    priorWarning = next;
+  }
+
+  // T15293: fit against the ordered refs before starting per-checkout processes.
+  // Give the preview its own rows because PR joins mutate the branch records.
+  if (deferProbes && branches.some((row, index) => index > 0 && row.worktreePath)) {
+    const preview = branches.map((row) => ({ ...row, prs: [], unassessed: ['pending'] }));
+    return { git: page(preview, limit, []), byTask, assess, refreshWarnings };
+  }
+  return { git: await assess(limit), byTask, refreshWarnings };
+
+  async function assess(pageLimit: number) {
+    const branches = remaining.slice(0, pageLimit);
+    // Exclude fresh branches pointing at main itself or its first-parent history (T14236).
+    const history = base
+      ? Promise.all([
+          git(['for-each-ref', '--merged=' + base, '--format=%(refname)', ...namespaces]),
+          git(['rev-list', '--first-parent', base]),
+        ])
+      : Promise.resolve([null, null]);
+    const anomalies: ResumeGitState['anomalies'] = [];
+    const comparisons = new Map<string, Promise<string | null>>();
+    await runWithConcurrency(branches, 12, async (row) => {
+      const { taskId, head, worktreePath, comparisonRef } = row;
+      if (raw === null) row.unassessed.push('ref inventory unavailable');
+      row.ownerLive = !!taskId && live.has(taskId);
+      if (worktreePath) {
+        const rawStatus = await git(
+          ['status', '--porcelain=v2', '-z', '--untracked-files=all'],
+          worktreePath,
+        );
+        if (rawStatus !== null) {
+          const status = parsePorcelainV2Status(rawStatus);
+          row.dirtyFiles = status.dirtyCount + status.untrackedCount;
+        } else row.unassessed.push('worktree status unavailable');
+      }
+      if (comparisonRef && head) {
+        const other = heads.get(comparisonRef);
+        if (head === other) {
+          row.ahead = 0;
+          row.behind = 0;
+        } else if (other) {
+          const range = head + '...' + other;
+          const counts =
+            comparisons.get(range) ?? git(['rev-list', '--left-right', '--count', range]);
+          comparisons.set(range, counts);
+          const result = await counts;
+          if (result === null) comparisonFailures.add(row);
+          if (result) {
+            const [ahead, behind] = result.trim().split(/\s+/).map(Number);
+            row.ahead = ahead ?? null;
+            row.behind = behind ?? null;
+          }
         }
       }
-    }
-    if ((!row.ref || row.ref.startsWith(LOCAL)) && (row.ahead === null || row.behind === null))
-      row.unassessed.push(comparisonRef ? 'divergence unavailable' : 'no origin comparison ref');
-  });
-  for (const { taskId, branch, ref, head, worktreePath, dirtyFiles, ownerLive } of branches) {
-    if (worktreePath && dirtyFiles && !ownerLive)
-      anomalies.push({ kind: 'ownerless-dirty-worktree', path: worktreePath });
-    if (!ref || !branch || branch === defaultName) continue;
-    if (!taskId && !PROTECTED_BRANCHES.has(branch) && !branch.startsWith('release/'))
-      anomalies.push({ kind: 'unbound-branch', ref });
-    const set = taskId && names.get(taskId);
-    if (taskId && set && set.size > 1 && set.values().next().value === branch) {
-      anomalies.push({ kind: 'multi-branch-task', taskId, branches: [...set] });
-      names.delete(taskId);
-    }
-    if (line && head && reachable.has(ref) && !mainline.has(head))
-      anomalies.push({ kind: 'merged-undeleted', ref });
-  }
-  const last = branches.at(-1);
-  const truncated = remaining.length > branches.length;
-  // A failed ref inventory leaves rows unknown, so it counts as unassessed even with no rows.
-  const unassessed =
-    branches.filter((row) => row.unassessed.length).length + (raw === null ? 1 : 0);
-  const reasons = [...new Set(branches.flatMap((row) => row.unassessed))];
-  if (raw === null && !reasons.includes('ref inventory unavailable'))
-    reasons.unshift('ref inventory unavailable');
-  const gitPage: ResumeGitState = {
-    branches,
-    anomalies,
-    coverage: {
-      total: all.length,
-      returned: branches.length,
-      limit,
-      truncated,
-      nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
-      assessed: branches.filter((row) => !row.unassessed.length).length,
+      if ((!row.ref || row.ref.startsWith(LOCAL)) && (row.ahead === null || row.behind === null))
+        row.unassessed.push(comparisonRef ? 'divergence unavailable' : 'no origin comparison ref');
+    });
+    const [merged, line] = await history;
+    refsFailed ||= !!base && merged === null;
+    historyFailed = !!base && line === null;
+    const reachable = new Set(merged?.split('\n'));
+    const mainline = new Set(line?.split('\n'));
+    for (const {
+      taskId,
+      branch,
+      ref,
+      head,
+      worktreePath,
+      dirtyFiles,
+      ownerLive,
       unassessed,
-      reasons,
-    },
-  };
-  return { git: gitPage, byTask };
+    } of branches) {
+      if (ref && (line === null || merged === null))
+        unassessed.push('merge base or history unavailable');
+      if (worktreePath && dirtyFiles && !ownerLive)
+        anomalies.push({ kind: 'ownerless-dirty-worktree', path: worktreePath });
+      if (!ref || !branch || branch === defaultName) continue;
+      if (!taskId && !PROTECTED_BRANCHES.has(branch) && !branch.startsWith('release/'))
+        anomalies.push({ kind: 'unbound-branch', ref });
+      const set = taskId && names.get(taskId);
+      if (taskId && set && set.size > 1 && set.values().next().value === branch) {
+        anomalies.push({ kind: 'multi-branch-task', taskId, branches: [...set] });
+        names.delete(taskId);
+      }
+      if (line && head && reachable.has(ref) && !mainline.has(head))
+        anomalies.push({ kind: 'merged-undeleted', ref });
+    }
+    const assessed = page(branches, pageLimit, anomalies);
+    refreshWarnings(assessed);
+    return assessed;
+  }
 }
 
 /**
@@ -278,9 +370,10 @@ export function resizeResumeGitPage(state: ResumeGitState, limit: number): Resum
       nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
       assessed: branches.filter((row) => !row.unassessed.length).length,
       unassessed: branches.filter((row) => row.unassessed.length).length + inventoryFailures,
-      reasons: inventoryFailures
-        ? state.coverage.reasons
-        : [...new Set(branches.flatMap((row) => row.unassessed))],
+      reasons:
+        inventoryFailures && !state.branches.length
+          ? state.coverage.reasons
+          : [...new Set(branches.flatMap((row) => row.unassessed))],
     },
   };
 }

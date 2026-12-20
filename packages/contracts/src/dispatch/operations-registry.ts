@@ -578,12 +578,94 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'query',
     domain: 'tasks',
     operation: 'find',
-    description: 'tasks.find (query)',
+    description:
+      'Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).',
     tier: 0,
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Search text or a full task ID',
+        cli: { positional: true },
+      },
+      {
+        name: 'id',
+        type: 'string',
+        required: false,
+        description: 'Case-insensitive ID fragment',
+      },
+      {
+        name: 'exact',
+        type: 'boolean',
+        required: false,
+        description: 'Exact, case-sensitive title. Excludes fuzzy and non-title fields.',
+      },
+      {
+        name: 'fuzzy',
+        type: 'boolean',
+        required: false,
+        description: 'Also match character subsequences',
+      },
+      {
+        name: 'field',
+        type: 'string',
+        required: false,
+        description: 'Search one field (default title and description)',
+        enum: ['title', 'description', 'notes', 'id'],
+        cli: { flag: 'in' },
+      },
+      { name: 'status', type: 'string', required: false, description: 'Filter by task status' },
+      { name: 'kind', type: 'string', required: false, description: 'Filter by task kind' },
+      { name: 'label', type: 'string', required: false, description: 'Require this label' },
+      {
+        name: 'parent',
+        type: 'string',
+        required: false,
+        description: 'Direct children of a task or saga ID',
+      },
+      {
+        name: 'urgent',
+        type: 'boolean',
+        required: false,
+        description: 'Critical/high priority or P0/P1 severity',
+      },
+      {
+        name: 'openOnly',
+        type: 'boolean',
+        required: false,
+        description:
+          'Hide terminal tasks unless matching ID, exact title or status. CLI default unless --all.',
+      },
+      {
+        name: 'includeArchive',
+        type: 'boolean',
+        required: false,
+        description: 'Include archived tasks even with openOnly',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Maximum matches (default 20, 0 for all)',
+      },
+      { name: 'offset', type: 'number', required: false, description: 'Skip this many matches' },
+      {
+        name: 'fields',
+        type: 'string',
+        required: false,
+        description: 'Return only these comma-separated row fields',
+      },
+      {
+        name: 'verbose',
+        type: 'boolean',
+        required: false,
+        description: 'Request full task records',
+      },
+    ],
     mcpExposed: true,
   },
   {
@@ -1112,6 +1194,65 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'board',
+    description:
+      'Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'state',
+        type: 'string',
+        required: false,
+        enum: ['active', 'paused', 'waiting-on-owner', 'blocked', 'ready', 'proposed'],
+        description: 'Filter the task page by board state',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description:
+          'Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor',
+      },
+      {
+        name: 'jobs',
+        type: 'boolean',
+        required: false,
+        description:
+          'Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.',
+      },
+      {
+        name: 'gitCursor',
+        type: 'string',
+        required: false,
+        description: 'Continue Git rows separately with git.coverage.nextCursor',
+      },
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Read the live GitHub merge queue by default. Set false to skip.',
+      },
+      {
+        name: 'mbx',
+        type: 'boolean',
+        required: false,
+        description: 'Read project mailbox task context by default. Set false to skip.',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'briefing.show',
     description: 'session.briefing.show - Composite session-start context (query)',
     tier: 0,
@@ -1404,6 +1545,14 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: '--agent <name>' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
+      {
+        name: 'includePartial',
+        type: 'boolean',
+        required: false,
+        description:
+          'Include project full-text fallback matches after stronger matches, marked partial',
+        cli: { flag: '--include-partial' },
+      },
       {
         name: 'compact',
         type: 'boolean',
@@ -4685,6 +4834,38 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'mutate',
     domain: 'memory',
+    operation: 'usage.report',
+    description: 'Record explicit use or non-use of an existing memory for a project task',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['memoryId', 'taskId', 'used'],
+    params: [
+      {
+        name: 'memoryId',
+        type: 'string',
+        required: true,
+        description: 'Existing memory ID',
+        cli: { positional: true },
+      },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Existing task in the current project',
+      },
+      {
+        name: 'used',
+        type: 'boolean',
+        required: true,
+        description: 'True if applied, false if explicitly unused',
+      },
+      { name: 'scope', type: 'string', required: false, description: 'project or global' },
+    ] satisfies ParamDef[],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
     operation: 'observe',
     description: 'memory.observe (mutate) — save observation to brain.db',
     tier: 0,
@@ -4849,7 +5030,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'project or global for owner memory use in this project',
+      },
+    ] satisfies ParamDef[],
   },
   {
     gateway: 'query',
@@ -6555,7 +6743,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'command',
         type: 'string',
         required: false,
-        description: 'Keep only this top-level CLI command and the operations it dispatches to',
+        description:
+          "Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly.",
         cli: { flag: 'command' },
       },
       {

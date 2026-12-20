@@ -417,6 +417,7 @@ const RESERVED = new Set([
 
 /** Short `--class` names for the classes {@link resolveRunClass} infers. */
 const CLASS_ALIAS: Readonly<Partial<Record<ResourceClass, string>>> = {
+  light: 'light',
   'test-run': 'test',
   'scoped-build': 'build',
   'full-build': 'full-build',

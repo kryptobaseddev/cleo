@@ -54,6 +54,7 @@ import type {
   ProjectReleaseContext,
   RequiredCheckPin,
 } from '@cleocode/contracts/project-context.js';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import {
   ghPrViewSchema,
   PR_REQUIRED_WORKFLOWS,
@@ -68,6 +69,13 @@ import {
   isGitWorkTree,
 } from '../git/work-tree.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
+import {
+  ciScopeGatePinKey,
+  type ResolveCiScopeManifestDeps,
+  readCiScopeGateDetailed,
+  resolveCiScopeManifest,
+  scopeManifestMatchesPin,
+} from './ci-scope-manifest.js';
 import {
   extractRepoOwnerAndName,
   ghQueryTimeoutMs,
@@ -125,6 +133,11 @@ export type PrAtomResolution =
        * `changedPaths`; contextual validation refuses such a result.
        */
       changedFilesError?: string;
+      /**
+       * Verified signed-by-run CI scope-gate manifest receipt (D11295, T15241),
+       * shared with `ci:` evidence so both persist the same run id and SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
     }
   | {
       ok: false;
@@ -262,13 +275,33 @@ interface PrCacheEntry {
   readonly successCount: number;
   readonly totalChecks: number;
   readonly capturedAt: string;
+  /** Verified signed-by-run CI scope-gate manifest receipt (D11295, T15241). */
+  readonly scopeManifest?: CiScopeManifestRef;
+  /**
+   * Pin fingerprint of `evidence.ciScopeGate` active when this entry was cached
+   * (T15241 AC4). Any change to `name`, `app`, `workflow`, `artifact`,
+   * `codeRoots`, or `allowBackfill` invalidates the entry and forces
+   * re-verification.
+   */
+  readonly scopeGatePinKey?: string;
 }
 
-function buildCacheKey(repo: string, prNumber: number, mergedAt: string): string {
-  return `pr-${repo}#${prNumber}@${mergedAt}`;
+function buildCacheKey(
+  repo: string,
+  prNumber: number,
+  mergedAt: string,
+  scopeGatePinKey?: string,
+): string {
+  const base = `pr-${repo}#${prNumber}@${mergedAt}`;
+  return scopeGatePinKey !== undefined ? `${base}#scope:${scopeGatePinKey}` : base;
 }
 
-function readCacheEntry(projectRoot: string, prNumber: number, repo: string): PrCacheEntry | null {
+function readCacheEntry(
+  projectRoot: string,
+  prNumber: number,
+  repo: string,
+  expectedScopeGatePinKey?: string,
+): PrCacheEntry | null {
   const path = prCacheEntryPath(projectRoot, prNumber, repo);
   if (!existsSync(path)) return null;
   try {
@@ -296,7 +329,17 @@ function readCacheEntry(projectRoot: string, prNumber: number, repo: string): Pr
     if (typeof parsed.key !== 'string') return null;
     // T13912: an entry of another repository (or a repo-less legacy one) is a miss.
     if (parsed.repo !== repo) return null;
-    if (parsed.key !== buildCacheKey(repo, prNumber, parsed.mergedAt)) return null;
+    // T15241 (AC4): cache key & stored pin fingerprint MUST match every pin
+    // field of the active `evidence.ciScopeGate` config. Removing `ciScopeGate`
+    // also invalidates any entry previously cached with a scope manifest so a
+    // stale N/A decision can never outlive tightened or removed pins.
+    const storedPinKey =
+      typeof parsed.scopeGatePinKey === 'string' ? parsed.scopeGatePinKey : undefined;
+    if (storedPinKey !== expectedScopeGatePinKey) return null;
+    if (expectedScopeGatePinKey === undefined && parsed.scopeManifest !== undefined) return null;
+    if (parsed.key !== buildCacheKey(repo, prNumber, parsed.mergedAt, expectedScopeGatePinKey)) {
+      return null;
+    }
     return parsed as PrCacheEntry;
   } catch {
     return null;
@@ -1270,9 +1313,10 @@ export function evaluateRollup(
     if (check.conclusion === 'SUCCESS') successCount++;
     const workflow = check.workflowName ?? '';
     const name = check.name ?? '';
+    const qualifiedName = workflow && name ? `${workflow} / ${name}` : '';
 
     for (const req of requiredWorkflows) {
-      const nameMatch = req === name;
+      const nameMatch = req === name || (qualifiedName !== '' && req === qualifiedName);
       const workflowMatch = req === workflow;
       if (!nameMatch && !workflowMatch) continue;
       const entry = status.get(req);
@@ -1281,7 +1325,7 @@ export function evaluateRollup(
       const isPending =
         check.status !== undefined && check.status !== 'COMPLETED' && check.status !== 'NEUTRAL';
       if (isPending) {
-        entry.pending.push(name || '(unnamed)');
+        entry.pending.push(qualifiedName || name || '(unnamed)');
         continue;
       }
       // SUCCESS or SKIPPED (conditional skip) both count as satisfying
@@ -1291,11 +1335,18 @@ export function evaluateRollup(
       if (check.conclusion === 'SUCCESS' || check.conclusion === 'SKIPPED') {
         entry.success = true;
       }
-      if (nameMatch && (check.conclusion === 'FAILURE' || check.conclusion === 'CANCELLED')) {
-        // Exact-name match with FAILURE/CANCELLED is fatal — the named
-        // gate explicitly failed and cannot be excused by a sibling
+      if (
+        nameMatch &&
+        check.conclusion !== undefined &&
+        check.conclusion !== null &&
+        check.conclusion !== 'SUCCESS' &&
+        check.conclusion !== 'SKIPPED' &&
+        check.conclusion !== 'NEUTRAL'
+      ) {
+        // Exact-name or workflow-qualified job match with FAILURE/CANCELLED/TIMED_OUT/etc.
+        // is fatal — the named gate explicitly failed and cannot be excused by a sibling
         // workflow success.
-        entry.nameMatchFailure.push(name);
+        entry.nameMatchFailure.push(req === qualifiedName ? qualifiedName : name);
       }
     }
   }
@@ -1320,6 +1371,30 @@ export function evaluateRollup(
         failures.push(`${req} (no SUCCESS check found)`);
       }
     }
+  }
+
+  // T15241 (AC3): failures ALWAYS win over pending and missing, and pending
+  // wins over missing. A PR with one failed/cancelled/pending required check
+  // plus one absent required check MUST NOT report `checksStatus: 'missing'`,
+  // which would otherwise allow a docs-only scope gate to treat it as N/A.
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      checksStatus: 'failed',
+      reason:
+        `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
+        `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
+    };
+  }
+
+  if (pending.length > 0) {
+    return {
+      ok: false,
+      checksStatus: 'pending',
+      reason:
+        `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
+        `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
+    };
   }
 
   if (missing.length > 0) {
@@ -1355,26 +1430,6 @@ export function evaluateRollup(
     };
   }
 
-  if (pending.length > 0) {
-    return {
-      ok: false,
-      checksStatus: 'pending',
-      reason:
-        `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
-        `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
-    };
-  }
-
-  if (failures.length > 0) {
-    return {
-      ok: false,
-      checksStatus: 'failed',
-      reason:
-        `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
-        `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
-    };
-  }
-
   return { ok: true, successCount, totalChecks };
 }
 
@@ -1396,11 +1451,54 @@ export type FetchGhCommitCheckRuns = (
 >;
 
 /**
+ * Whether any latest check in `rollup` matching one of `requiredWorkflows`
+ * (by exact job name, workflow name, or workflow-qualified `"<workflow> / <name>"`)
+ * is still pending or concluded without `SUCCESS`/`SKIPPED`/`NEUTRAL` (T15241 AC3).
+ *
+ * Guards the docs-only `not-applicable` rescue so a failed or pending job under
+ * a required workflow never turns into `not-applicable`, even if another job in
+ * the workflow succeeded alongside a missing sibling check.
+ */
+function findBadRequiredCheck(
+  rollup: GhPrViewPayload['statusCheckRollup'],
+  requiredWorkflows: readonly string[],
+): { status: 'failed' | 'pending'; label: string } | null {
+  let pendingLabel: string | null = null;
+  for (const check of latestCompletedRuns(rollup)) {
+    const workflow = check.workflowName ?? '';
+    const name = check.name ?? '';
+    const qualifiedName = workflow && name ? `${workflow} / ${name}` : '';
+    const matched = requiredWorkflows.some(
+      (req) => req === name || req === workflow || (qualifiedName !== '' && req === qualifiedName),
+    );
+    if (!matched) continue;
+    const label = qualifiedName || name || workflow || '(unnamed)';
+    const isPending =
+      check.status !== undefined && check.status !== 'COMPLETED' && check.status !== 'NEUTRAL';
+    if (isPending) {
+      pendingLabel ??= label;
+      continue;
+    }
+    if (
+      check.conclusion !== 'SUCCESS' &&
+      check.conclusion !== 'SKIPPED' &&
+      check.conclusion !== 'NEUTRAL'
+    ) {
+      return { status: 'failed', label };
+    }
+  }
+  return pendingLabel !== null ? { status: 'pending', label: pendingLabel } : null;
+}
+
+/**
  * Default {@link FetchGhCommitCheckRuns}: `gh api
- * repos/{owner}/{repo}/commits/<sha>/check-runs`, run in `cwd` so `gh`
- * resolves the repository the same way `gh pr view` does.
+ * repos/{owner}/{repo}/commits/<sha>/check-runs` joined with `actions/runs`
+ * so each merge-commit job keeps both its job `name` and its parent
+ * `workflowName`, and zero-job queued/failed workflow runs remain visible
+ * (T13611, T15241).
  *
  * @task T13611
+ * @task T15241
  */
 export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha, cwd) => {
   if (!isGitWorkTree(cwd) || !isGhCliAvailable()) {
@@ -1409,6 +1507,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
       reason: `gh cannot query check runs from ${cwd} (no work tree or gh CLI).`,
     };
   }
+  const repo = ghRepo(cwd) ?? '{owner}/{repo}';
   let stdout: string;
   try {
     stdout = execFileSync(
@@ -1416,9 +1515,9 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
       [
         'api',
         '--paginate',
-        `repos/${ghRepo(cwd) ?? '{owner}/{repo}'}/commits/${sha}/check-runs?per_page=100`,
+        `repos/${repo}/commits/${sha}/check-runs?per_page=100`,
         '--jq',
-        '.check_runs[] | {name, status, conclusion, started_at, completed_at}',
+        '.check_runs[] | {name, status, conclusion, started_at, completed_at, details_url, check_suite_id: .check_suite.id, workflow_name}',
       ],
       boundedExecOptions({
         encoding: 'utf-8',
@@ -1431,27 +1530,152 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
     if (isGhTimeout(err)) return { ok: false, reason: ghTimeoutReason(`gh api ${sha} check-runs`) };
     return { ok: false, reason: `gh api check-runs for ${sha.slice(0, 12)} failed` };
   }
-  const upper = (v: unknown): string | null => (typeof v === 'string' ? v.toUpperCase() : null);
-  const checks: GhPrViewPayload['statusCheckRollup'] = [];
+  const rawCheckRuns: Record<string, unknown>[] = [];
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
-    let run: Record<string, unknown>;
     try {
-      run = JSON.parse(line) as Record<string, unknown>;
+      rawCheckRuns.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
       return {
         ok: false,
         reason: `gh api check-runs for ${sha.slice(0, 12)} returned malformed JSON`,
       };
     }
+  }
+
+  // Join check-runs against GitHub Actions workflow runs for `sha` so every
+  // job preserves its `workflowName` (matching required workflow names like
+  // "CI" and workflow-qualified names like "CI / Unit Tests"), and so workflow
+  // runs with zero materialized jobs (queued, startup_failure, cancelled) can
+  // never appear as missing (T15241 AC3).
+  let wfStdout: string;
+  try {
+    wfStdout = execFileSync(
+      'gh',
+      [
+        'api',
+        '--paginate',
+        `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`,
+        '--jq',
+        '.workflow_runs[] | {id, name, check_suite_id, status, conclusion, run_started_at, updated_at}',
+      ],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
+        timeout: ghQueryTimeoutMs(),
+      }),
+    );
+  } catch (err) {
+    if (isGhTimeout(err)) {
+      return { ok: false, reason: ghTimeoutReason(`gh api ${sha} actions/runs`) };
+    }
+    return { ok: false, reason: `gh api actions/runs for ${sha.slice(0, 12)} failed` };
+  }
+
+  interface RawWorkflowRun {
+    id: number;
+    name: string;
+    checkSuiteId?: number;
+    status: string | null;
+    conclusion: string | null;
+    startedAt: string | null;
+    completedAt: string | null;
+  }
+  const workflowRuns: RawWorkflowRun[] = [];
+  const wfByRunId = new Map<number, string>();
+  const wfBySuiteId = new Map<number, { id: number; name: string }>();
+  for (const line of wfStdout.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return {
+        ok: false,
+        reason: `gh api actions/runs for ${sha.slice(0, 12)} returned malformed JSON`,
+      };
+    }
+    const items = Array.isArray(parsed['workflow_runs'])
+      ? (parsed['workflow_runs'] as Record<string, unknown>[])
+      : [parsed];
+    for (const w of items) {
+      if (typeof w !== 'object' || w === null) continue;
+      const id = typeof w['id'] === 'number' ? w['id'] : 0;
+      const name = typeof w['name'] === 'string' ? w['name'] : '';
+      const checkSuiteId =
+        typeof w['check_suite_id'] === 'number' ? w['check_suite_id'] : undefined;
+      if (id > 0 && name) wfByRunId.set(id, name);
+      if (checkSuiteId !== undefined && name) {
+        const prev = wfBySuiteId.get(checkSuiteId);
+        if (!prev || id >= prev.id) wfBySuiteId.set(checkSuiteId, { id, name });
+      }
+      if (name) {
+        workflowRuns.push({
+          id,
+          name,
+          ...(checkSuiteId !== undefined ? { checkSuiteId } : {}),
+          status: typeof w['status'] === 'string' ? w['status'] : null,
+          conclusion: typeof w['conclusion'] === 'string' ? w['conclusion'] : null,
+          startedAt: typeof w['run_started_at'] === 'string' ? w['run_started_at'] : null,
+          completedAt: typeof w['updated_at'] === 'string' ? w['updated_at'] : null,
+        });
+      }
+    }
+  }
+
+  const upper = (v: unknown): string | null => (typeof v === 'string' ? v.toUpperCase() : null);
+  const checks: GhPrViewPayload['statusCheckRollup'] = [];
+  const matchedRunIds = new Set<number>();
+  const matchedSuiteIds = new Set<number>();
+
+  for (const run of rawCheckRuns) {
+    const detailsMatch =
+      typeof run['details_url'] === 'string'
+        ? /\/actions\/runs\/(\d+)/.exec(run['details_url'])
+        : null;
+    const detailsRunId = detailsMatch ? Number(detailsMatch[1]) : undefined;
+    const suiteId = typeof run['check_suite_id'] === 'number' ? run['check_suite_id'] : undefined;
+    let workflowName: string | undefined;
+    if (detailsRunId !== undefined && wfByRunId.has(detailsRunId)) {
+      workflowName = wfByRunId.get(detailsRunId);
+      matchedRunIds.add(detailsRunId);
+    } else if (suiteId !== undefined && wfBySuiteId.has(suiteId)) {
+      const wf = wfBySuiteId.get(suiteId);
+      workflowName = wf?.name;
+      if (wf && wf.id > 0) matchedRunIds.add(wf.id);
+      matchedSuiteIds.add(suiteId);
+    } else if (typeof run['workflow_name'] === 'string' && run['workflow_name'].length > 0) {
+      workflowName = run['workflow_name'];
+    }
     checks.push({
       ...(typeof run['name'] === 'string' ? { name: run['name'] } : {}),
+      ...(workflowName ? { workflowName } : {}),
       status: upper(run['status']) ?? 'COMPLETED',
       conclusion: upper(run['conclusion']),
       startedAt: typeof run['started_at'] === 'string' ? run['started_at'] : null,
       completedAt: typeof run['completed_at'] === 'string' ? run['completed_at'] : null,
     });
   }
+
+  // Emit workflow-level entries for workflow runs that had no check-run jobs
+  // materialized (e.g. queued, startup_failure, or cancelled before any job
+  // started) so they are judged as pending/failed rather than missing.
+  for (const wf of workflowRuns) {
+    const alreadyMatched =
+      (wf.id > 0 && matchedRunIds.has(wf.id)) ||
+      (wf.checkSuiteId !== undefined && matchedSuiteIds.has(wf.checkSuiteId));
+    if (alreadyMatched) continue;
+    checks.push({
+      name: wf.name,
+      workflowName: wf.name,
+      status: upper(wf.status) ?? 'COMPLETED',
+      conclusion: upper(wf.conclusion),
+      startedAt: wf.startedAt,
+      completedAt: wf.completedAt,
+    });
+  }
+
   return { ok: true, checks };
 };
 
@@ -1504,6 +1728,11 @@ export interface ResolvePrEvidenceAtomOptions {
    * rollup is not green. @task T13611
    */
   readonly fetchGhCommitCheckRuns?: FetchGhCommitCheckRuns;
+  /**
+   * Injectable scope-manifest fetchers for `evidence.ciScopeGate` (D11295,
+   * T15241). Defaults to GitHub Actions API + `gh run download`.
+   */
+  readonly scopeManifestDeps?: ResolveCiScopeManifestDeps;
 }
 
 /**
@@ -1559,10 +1788,33 @@ export async function resolvePrEvidenceAtom(
   }
 
   // Cache lookup, per repository (T13912): PR numbers are only unique per repo.
+  // T15241 (AC4): validate `evidence.ciScopeGate` BEFORE consulting the cache
+  // so a malformed config fails closed immediately and every pin field
+  // (`name`, `app`, `workflow`, `artifact`, `codeRoots`, `allowBackfill`) keys
+  // the cache lookup.
   const repo = prRepoIdentity(executionRoot);
+  const scopeGateSpec = readCiScopeGateDetailed(opts.projectContext);
+  if (scopeGateSpec.configured && !scopeGateSpec.ok) {
+    return {
+      ok: false,
+      reason: `PR #${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
+      // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any cache read or write
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  }
+  const activeScopeGateConfig =
+    scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
+  const expectedScopeGatePinKey = activeScopeGateConfig
+    ? ciScopeGatePinKey(activeScopeGateConfig)
+    : undefined;
   if (!opts.bypassCache) {
-    const cached = readCacheEntry(projectRoot, prNumber, repo);
-    if (cached) {
+    const cached = readCacheEntry(projectRoot, prNumber, repo, expectedScopeGatePinKey);
+    const pinOk =
+      cached !== null &&
+      (activeScopeGateConfig === null ||
+        cached.scopeManifest === undefined ||
+        scopeManifestMatchesPin(cached.scopeManifest, activeScopeGateConfig));
+    if (cached && pinOk) {
       return {
         ok: true,
         prNumber: cached.prNumber,
@@ -1577,6 +1829,7 @@ export async function resolvePrEvidenceAtom(
         ...(typeof cached.headRefOid === 'string' ? { headRefOid: cached.headRefOid } : {}),
         changedPaths: cached.changedPaths,
         changedFileCount: cached.changedFileCount,
+        ...(cached.scopeManifest !== undefined ? { scopeManifest: cached.scopeManifest } : {}),
       };
     }
   }
@@ -1681,9 +1934,11 @@ export async function resolvePrEvidenceAtom(
   // the merged change itself passed. Every required check green on the merge
   // commit's own (default-branch push) run proves the merged code; red or
   // missing there, the refusal stands.
+  let mergeChecks: GhPrViewPayload['statusCheckRollup'] = [];
   if (!rollupResult.ok && mergeCommitSha && /^[0-9a-f]{40}$/i.test(mergeCommitSha)) {
     const fetchMerge = opts.fetchGhCommitCheckRuns ?? defaultFetchGhCommitCheckRuns;
     const merged = await fetchMerge(mergeCommitSha, executionRoot);
+    if (merged.ok) mergeChecks = merged.checks;
     const onMerge = merged.ok
       ? evaluateRollup(merged.checks, prRequired, rollupOptions)
       : // Unreadable merge-commit checks prove nothing either way: not "missing".
@@ -1697,6 +1952,123 @@ export async function resolvePrEvidenceAtom(
           reason: `${rollupResult.reason} The merge commit ${mergeCommitSha.slice(0, 12)} does not prove it either: ${onMerge.reason}`,
         };
   }
+  const changedFileCount = payload.changedFiles ?? -1;
+  let changedPaths = payload.files?.map((file) => file.path) ?? [];
+  let changedFilesError: string | undefined;
+  let changedPathsCollected = false;
+  const ensureChangedPaths = async (): Promise<void> => {
+    if (changedPathsCollected) return;
+    changedPathsCollected = true;
+    // T12358: `gh pr view --json files` stops at the first 100 files. When the
+    // PR reports more, read the full inventory from the paginated REST API; a
+    // failure keeps the larger partial list and its reason so contextual
+    // validation refuses the incomplete coverage instead of guessing.
+    if (changedFileCount > changedPaths.length) {
+      const collected = await collectPrChangedFiles(
+        prNumber,
+        changedFileCount,
+        executionRoot,
+        opts.fetchGhPrFilesPage ?? defaultFetchGhPrFilesPage,
+      );
+      if (collected.ok) {
+        changedPaths = collected.paths;
+      } else {
+        if (collected.paths.length > changedPaths.length) changedPaths = collected.paths;
+        changedFilesError = collected.reason;
+      }
+    }
+  };
+
+  // D11295 (T15241): pinned always-running scope gate + signed-by-run manifest.
+  // Only an explicit verified `not-applicable` manifest can satisfy a docs-only
+  // PR whose heavy required checks were absent; failed, cancelled, pending,
+  // unreadable, classifier-error, code, mixed, code-root, and workflow-edit
+  // results remain strictly fail-closed.
+  let scopeManifest: CiScopeManifestRef | undefined;
+  if (activeScopeGateConfig !== null) {
+    if (mergeCommitSha && /^[0-9a-f]{40}$/i.test(mergeCommitSha)) {
+      await ensureChangedPaths();
+      const pinnedWorkflows = new Set<string>([activeScopeGateConfig.workflow]);
+      for (const name of required.workflows) {
+        const wf = pins[name]?.workflow;
+        if (wf) pinnedWorkflows.add(wf);
+      }
+      const mainOnly = changedPaths.some((p) => {
+        const norm = p.replace(/^\.\//, '');
+        return (
+          norm.startsWith('.github/workflows/') ||
+          [...pinnedWorkflows].some((wf) => {
+            const file = requiredWorkflowFile(wf);
+            return file ? norm === file : false;
+          })
+        );
+      });
+      const scopeRes = await resolveCiScopeManifest(
+        {
+          config: activeScopeGateConfig,
+          executionRoot,
+          repository: originRepoSlug(executionRoot),
+          prNumber,
+          ...(payload.headRefOid ? { headSha: payload.headRefOid } : {}),
+          mergeCommitSha,
+          changedPaths,
+          ...(changedFilesError !== undefined ? { changedFilesError } : {}),
+          mainOnly,
+        },
+        opts.scopeManifestDeps,
+      );
+      if (!rollupResult.ok) {
+        const onlyMissing =
+          checksStatus.length > 0 && checksStatus.every((status) => status === 'missing');
+        const badObserved =
+          findBadRequiredCheck(payload.statusCheckRollup, prRequired) ??
+          findBadRequiredCheck(mergeChecks, prRequired);
+        if (scopeRes.ok && scopeRes.notApplicable && onlyMissing && badObserved === null) {
+          scopeManifest = scopeRes.ref;
+          rollupResult = {
+            ok: true,
+            successCount: Math.max(1, payload.statusCheckRollup.length),
+            totalChecks: Math.max(1, payload.statusCheckRollup.length),
+          };
+        } else {
+          const scopeDetail =
+            badObserved !== null
+              ? `Observed ${badObserved.status} required check "${badObserved.label}" — bad or pending CI never becomes not-applicable.`
+              : scopeRes.ok
+                ? `Pinned scope gate "${activeScopeGateConfig.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
+                : `Pinned scope gate "${activeScopeGateConfig.name}": ${scopeRes.reason}`;
+          const scopeStatus: RequiredChecksStatus | null =
+            badObserved !== null
+              ? badObserved.status
+              : !scopeRes.ok
+                ? scopeRes.status === 'pending'
+                  ? 'pending'
+                  : scopeRes.status === 'missing'
+                    ? 'missing'
+                    : 'failed'
+                : null;
+          return {
+            ok: false,
+            reason: `${rollupResult.reason}\n  ${scopeDetail}`,
+            // @sync-invariant none:input-shape unverified or non-applicable-ineligible scope gate fails closed before write
+            codeName: 'E_EVIDENCE_TESTS_FAILED',
+            checksStatus: scopeStatus ? [...checksStatus, scopeStatus] : checksStatus,
+          };
+        }
+      } else if (scopeRes.ok) {
+        scopeManifest = scopeRes.ref;
+      } else if (scopeRes.status !== 'missing') {
+        return {
+          ok: false,
+          reason: `PR #${prNumber} scope gate "${activeScopeGateConfig.name}" failed verification: ${scopeRes.reason}`,
+          // @sync-invariant none:input-shape failed/mismatched/classifier-error scope gate refuses PR evidence before write
+          codeName: 'E_EVIDENCE_TESTS_FAILED',
+          checksStatus: [scopeRes.status === 'pending' ? 'pending' : 'failed'],
+        };
+      }
+    }
+  }
+
   if (!rollupResult.ok) {
     return {
       ok: false,
@@ -1713,27 +2085,7 @@ export async function resolvePrEvidenceAtom(
       reason: `PR #${prNumber} has no verified merge commit identity; its head commit cannot substitute.`,
     };
   }
-  const changedFileCount = payload.changedFiles ?? -1;
-  let changedPaths = payload.files?.map((file) => file.path) ?? [];
-  let changedFilesError: string | undefined;
-  // T12358: `gh pr view --json files` stops at the first 100 files. When the
-  // PR reports more, read the full inventory from the paginated REST API; a
-  // failure keeps the larger partial list and its reason so contextual
-  // validation refuses the incomplete coverage instead of guessing.
-  if (changedFileCount > changedPaths.length) {
-    const collected = await collectPrChangedFiles(
-      prNumber,
-      changedFileCount,
-      executionRoot,
-      opts.fetchGhPrFilesPage ?? defaultFetchGhPrFilesPage,
-    );
-    if (collected.ok) {
-      changedPaths = collected.paths;
-    } else {
-      if (collected.paths.length > changedPaths.length) changedPaths = collected.paths;
-      changedFilesError = collected.reason;
-    }
-  }
+  await ensureChangedPaths();
   const changes = {
     title: payload.title ?? '',
     body: payload.body ?? '',
@@ -1741,11 +2093,12 @@ export async function resolvePrEvidenceAtom(
     ...(payload.headRefOid ? { headRefOid: payload.headRefOid } : {}),
     changedPaths,
     changedFileCount,
+    ...(scopeManifest !== undefined ? { scopeManifest } : {}),
   };
   const entry: PrCacheEntry = {
     schemaVersion: 2,
     ...changes,
-    key: buildCacheKey(repo, prNumber, payload.mergedAt),
+    key: buildCacheKey(repo, prNumber, payload.mergedAt, expectedScopeGatePinKey),
     repo,
     prNumber,
     mergeCommitSha,
@@ -1753,6 +2106,7 @@ export async function resolvePrEvidenceAtom(
     successCount: rollupResult.successCount,
     totalChecks: rollupResult.totalChecks,
     capturedAt: new Date().toISOString(),
+    ...(expectedScopeGatePinKey !== undefined ? { scopeGatePinKey: expectedScopeGatePinKey } : {}),
   };
 
   // Best-effort cache write — never fail the resolution because the cache

@@ -29,7 +29,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
-import { getTaskAccessor } from '../store/data-accessor.js';
+import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
 import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
@@ -340,7 +340,11 @@ function readSessionHandoff(session: Session): HandoffData | null {
       // Skip invalid handoff data
     }
   }
-  // T4959: debriefJson is a superset containing handoff as a nested field
+  return readDebriefHandoff(session);
+}
+
+/** The nested handoff in a legacy debrief (T4959), if readable. @internal */
+export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
     try {
       const debrief = JSON.parse(session.debriefJson);
@@ -404,12 +408,67 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
 }
 
 /**
+ * Fill a bounded handoff from newest-first rows. Keep concrete work ahead of
+ * anonymous snapshots of the same suggestions and blockers. Preserve time
+ * order among the selected rows and never fold distinct tasks or authors' notes.
+ *
+ * @param rows - The newest handoff per workstream, newest first.
+ * @param limit - Maximum rows to retain.
+ * @param view - The full section fills spare slots with original snapshots.
+ * @returns Original, unmodified rows in chronological order, newest first.
+ * @internal
+ */
+export function selectHandoffWorkstreams(
+  rows: ProjectHandoffWorkstream[],
+  limit: number,
+  view: 'full' | 'resume',
+): ProjectHandoffWorkstream[] {
+  if (view === 'full' && rows.length <= limit) return rows;
+  const work: ProjectHandoffWorkstream[] = [];
+  const snapshots: ProjectHandoffWorkstream[] = [];
+  for (const row of rows) {
+    if (
+      row.key.startsWith('session:') &&
+      !row.note?.trim() &&
+      !row.nextAction?.trim() &&
+      !row.tasksCompleted.length
+    ) {
+      snapshots.push(row);
+    } else {
+      work.push(row);
+    }
+  }
+  const selected = new Set(work.slice(0, limit));
+  if (selected.size < limit && snapshots.length) {
+    // Order matters: [T1, T2] and [T2, T1] suggest different starting points.
+    const signature = (row: ProjectHandoffWorkstream) =>
+      JSON.stringify([row.nextSuggested, row.openBlockers]);
+    const seen = new Set(work.map(signature));
+    for (const row of snapshots) {
+      const key = signature(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      selected.add(row);
+      if (selected.size === limit) break;
+    }
+    if (view === 'full') {
+      for (const row of snapshots) {
+        if (selected.size === limit) break;
+        selected.add(row);
+      }
+    }
+  }
+  return rows.filter((row) => selected.has(row));
+}
+
+/**
  * The project handoff aggregated across sessions (T14958).
  *
  * Reads the newest {@link PROJECT_HANDOFF_SESSION_WINDOW} ended sessions that
  * carry a handoff, in one bounded keyset page, and keeps the newest handoff
  * of each workstream. Ending a worker replaces only its own workstream's
- * entry, so the main project map and every other workstream stay visible.
+ * entry. At the workstream cap, scoped work, notes, next actions and completions
+ * take precedence over repeated unscoped snapshots. The retained rows stay newest first.
  * No session id, agent name or scope is needed to read it.
  *
  * @param projectRoot - Project root.
@@ -421,23 +480,46 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
  */
 export async function getProjectHandoff(projectRoot: string): Promise<ProjectHandoff> {
   const accessor = await getTaskAccessor(projectRoot);
+  return aggregateProjectHandoff(accessor, await readHandoffWindow(accessor));
+}
+
+/**
+ * Read the recent handoffs once for the project map and the resume note preview.
+ * @internal
+ */
+export async function readHandoffWindow(accessor: DataAccessor) {
   const page = await accessor.loadSessions({
     status: 'ended',
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
-  const window = page
+  const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
       (a, b) =>
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
+  return {
+    full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
+    rows: sessions.map((session) => ({ session, handoff: readSessionHandoff(session) })),
+  };
+}
+
+/**
+ * Group the shared window by workstream. A failed overflow probe must not
+ * discard the note preview, which only needs the first page.
+ * @internal
+ */
+export async function aggregateProjectHandoff(
+  accessor: DataAccessor,
+  { full, rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+): Promise<ProjectHandoff> {
   // A full window probes one row past it (keyset), so no read exceeds the
   // window (T14453 bounded slices) and truncation is still exact.
-  const oldest = window.at(-1);
+  const oldest = rows.at(-1)?.session;
   const truncated =
-    page.length >= PROJECT_HANDOFF_SESSION_WINDOW && oldest?.endedAt
+    full && oldest?.endedAt
       ? (
           await accessor.loadSessions({
             status: 'ended',
@@ -448,8 +530,7 @@ export async function getProjectHandoff(projectRoot: string): Promise<ProjectHan
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   let sessionsRead = 0;
-  for (const session of window) {
-    const handoff = readSessionHandoff(session);
+  for (const { session, handoff } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     const key = workstreamKey(session, handoff);
@@ -460,14 +541,21 @@ export async function getProjectHandoff(projectRoot: string): Promise<ProjectHan
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
-      note: handoff.note ?? null,
-      nextAction: handoff.nextAction ?? null,
+      note: typeof handoff.note === 'string' ? handoff.note : null,
+      nextAction:
+        typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
+          ? handoff.nextAction
+          : (normalizeContinuation(handoff.continuation)?.nextActions[0] ?? null),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],
     });
   }
-  const workstreams = [...byKey.values()].slice(0, PROJECT_HANDOFF_MAX_WORKSTREAMS);
+  const workstreams = selectHandoffWorkstreams(
+    [...byKey.values()],
+    PROJECT_HANDOFF_MAX_WORKSTREAMS,
+    'full',
+  );
   const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
     ...new Set(workstreams.flatMap(pick)),
   ];

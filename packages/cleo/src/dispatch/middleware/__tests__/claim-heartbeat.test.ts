@@ -118,6 +118,22 @@ describe('pure-read claim ops skip the heartbeat (T14863)', () => {
     expect(renew).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    2, 0,
+  ])('never renews a bound session before a board read with limit %i', async (limit) => {
+    const renew = vi.fn(async () => undefined);
+    const board: DispatchRequest = {
+      ...request('query', 'ses-a'),
+      source: 'mcp',
+      domain: 'session',
+      operation: 'board',
+      params: { limit },
+    };
+    const result = await createClaimHeartbeat(renew)(board, async () => response(limit > 0));
+    expect(result.success).toBe(limit > 0);
+    expect(renew).not.toHaveBeenCalled();
+  });
+
   it('isPureReadClaimOp matches only the query form', () => {
     expect(isPureReadClaimOp({ gateway: 'query', domain: 'tasks', operation: 'claim.show' })).toBe(
       true,

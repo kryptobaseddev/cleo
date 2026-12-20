@@ -229,6 +229,10 @@ describe('buildVerboseOperations', () => {
 // ---------------------------------------------------------------------------
 
 describe('getCostHint', () => {
+  it('marks the project board with its GitHub and mailbox reads as heavy', () => {
+    expect(getCostHint('session', 'board')).toBe('heavy');
+  });
+
   it('returns minimal for tasks.add-batch (not in HEAVY or MODERATE sets)', () => {
     expect(getCostHint('tasks', 'add-batch')).toBe('minimal');
   });

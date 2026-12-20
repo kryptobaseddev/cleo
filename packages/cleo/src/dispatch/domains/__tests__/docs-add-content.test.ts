@@ -21,7 +21,8 @@ import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
 import { generateProjectHash } from '@cleocode/core/nexus/hash';
 import { worktreeScope } from '@cleocode/core/paths.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
-import { closeAllDatabases } from '@cleocode/core/store/sqlite';
+import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
+import { closeAllDatabases, getDb } from '@cleocode/core/store/sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DocsHandler } from '../docs.js';
 
@@ -156,6 +157,16 @@ describe('docs.add --content inline authoring (T10965)', () => {
     'contradictory',
     'changed-after-start',
   ] as const)('captures A before asynchronous work when root settings are %s', async (mode) => {
+    // Warm project A's SQLite schema before starting the 2 s foreground
+    // projection budget so cold migration time on a loaded CI runner never
+    // turns a completed projection into pending (#3317).
+    await worktreeScope.run(
+      { worktreeRoot: tempDir, projectHash: generateProjectHash(tempDir) },
+      async () => {
+        await getDb(tempDir);
+        await getBrainAccessor(tempDir);
+      },
+    );
     const other = join(tempDir, 'project-B');
     if (mode === 'contradictory') vi.stubEnv('CLEO_DIR', join(other, '.cleo'));
     const body = 'Captured A: π | "A | B"\n';

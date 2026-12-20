@@ -17,8 +17,8 @@
  * it: the filer recorded in the task's provenance is not an author while any
  * claimant or trailer is, so a lead that files a task can still record a
  * verdict on it. Only when nothing proves who delivered it (no claim, no
- * trailer) does the verdict path presume the task's assignee, else its filer
- * (T14850), and the verdict records that presumption in `authors.fallback`.
+ * trailer) does the verdict path flag the assignee or filer in `authors.fallback`
+ * (T14850). This refuses the verdict without attributing delivery to either.
  * Git identity cannot serve, since every agent pushes under one GitHub
  * account. A reviewer whose session or agent id is among them is refused, and
  * a task with no author at all (not even a filer) refuses every verdict.
@@ -75,10 +75,7 @@ export const REVIEW_SHADOW_VERDICT_ACTION = 'review.shadow-verdict';
 /** The audit action a reviewer dispatch is recorded under (T14372). */
 export const REVIEW_DISPATCH_ACTION = 'review.dispatch';
 
-/**
- * The agent-id prefix of a dispatched reviewer worker (T14372). A verdict
- * under such an id is accepted only from the session its dispatch created.
- */
+/** Prefix for generated reviewer ids. The prefix alone carries no dispatch authority. */
 export const REVIEWER_AGENT_PREFIX = 'reviewer-';
 
 /**
@@ -157,14 +154,6 @@ export async function reviewDispatchesFor(
     }
   }
   return out;
-}
-
-/** Whether a verdict came from a dispatched reviewer worker rather than the lead (T14372). */
-function isWorkerVerdict(v: ReviewVerdict, workerSessions: ReadonlySet<string>): boolean {
-  return (
-    workerSessions.has(v.reviewer.sessionId) ||
-    (v.reviewer.agentId?.startsWith(REVIEWER_AGENT_PREFIX) ?? false)
-  );
 }
 
 /**
@@ -1019,7 +1008,7 @@ export async function recordReviewVerdict(
     );
   }
   // T14850: a task filed with `cleo add` and delivered without `cleo claim` or commit
-  // trailers falls back to its assignee, then its filer, rather than refusing every reviewer.
+  // trailers has only a presumed assignee or filer, insufficient to prove independence.
   // T15055: a dispatch marker counts only when every PR commit descends from its recorded head.
   const clearedHeads = await clearedDispatchHeads(projectRoot, input.prNumber, claimRows, deps);
   const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows }, clearedHeads);
@@ -1033,17 +1022,8 @@ export async function recordReviewVerdict(
       // refuses). It must run in the author's session: the reviewer who ran it
       // would become an author and be refused.
       {
+        codeName: 'E_AUTHOR_UNPROVEN',
         fix: `No claim, commit trailer, assignee or filer names an author of ${input.taskId}. The session that delivers it (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim, and \`cleo add\` run under a bound session records its filer, which this check falls back to.)`,
-      },
-    );
-  }
-  if (reviewerIsAuthor(authors, reviewer)) {
-    // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `The reviewer (session ${reviewer.sessionId}${reviewer.agentId ? `, agent ${reviewer.agentId}` : ''}) is an author of ${input.taskId}; a verdict must come from someone else`,
-      {
-        fix: 'Hand the packet to a reviewer agent that runs under its own CLEO session and agent id.',
       },
     );
   }
@@ -1057,7 +1037,19 @@ export async function recordReviewVerdict(
       ExitCode.VALIDATION_ERROR,
       `${input.taskId} has no proven author: no claim and no Cleo-Session/Cleo-Agent commit trailer names who delivered it, only its presumed ${authors.fallback === 'assignee' ? 'assignee and filer' : 'filer'}, so an independent review cannot be proven`,
       {
+        codeName: 'E_AUTHOR_UNPROVEN',
         fix: `The session that delivered ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session.`,
+      },
+    );
+  }
+
+  if (reviewerIsAuthor(authors, reviewer)) {
+    // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The reviewer (session ${reviewer.sessionId}${reviewer.agentId ? `, agent ${reviewer.agentId}` : ''}) is an author of ${input.taskId}; a verdict must come from someone else`,
+      {
+        fix: 'Hand the packet to a reviewer agent that runs under its own CLEO session and agent id.',
       },
     );
   }
@@ -1066,31 +1058,19 @@ export async function recordReviewVerdict(
   // the session the dispatch created, this head and the dispatch's mode. A
   // `reviewer-*` id or a dispatched session alone proves nothing.
   const dispatches = await reviewDispatchesFor(projectRoot, input.taskId, input.prNumber);
-  const dispatchedSession = dispatches.some((d) => d.reviewerSessionId === reviewer.sessionId);
+  // Reserve the generated dispatch ids, including when the dispatch row is missing.
+  // An ordinary name like reviewer-design says nothing about how the agent started.
   const workerClaimed =
     input.shadow === true ||
-    (reviewer.agentId?.startsWith(REVIEWER_AGENT_PREFIX) ?? false) ||
-    dispatchedSession;
-  // T15055: a reviewer named for this task and PR with `cleo review request` records counted
-  // verdicts under its own session without a dispatch (a lead-reserved PR is never dispatched).
-  // The author check above still applies; a dispatched session, a dispatched agent id or a
-  // shadow verdict stays bound to its dispatch, so a request cannot launder a dispatch identity.
-  const namedState =
-    workerClaimed && input.shadow !== true && !dispatchedSession
-      ? await namedReviewerVerdict(projectRoot, input, reviewer.agentId, dispatches, authors)
-      : 'not-named';
-  if (namedState === 'author') {
-    // @sync-invariant none:input-shape a named reviewer whose agent ran an author session is refused before the verdict row is written
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `The named reviewer ${reviewer.agentId} ran a session that authored ${input.taskId}; a verdict must come from someone else`,
-      {
-        fix: 'Hand the packet to a reviewer agent that never claimed or committed to the task, under its own CLEO session and agent id.',
-      },
+    /^reviewer-(?:shadow|counted)-pr[0-9]+-[a-f0-9]{7}$/i.test(reviewer.agentId) ||
+    dispatches.some(
+      (d) =>
+        d.reviewerSessionId === reviewer.sessionId ||
+        identityKey(d.reviewerAgentId) === identityKey(reviewer.agentId),
     );
-  }
-  const named = namedState === 'named';
-  if (workerClaimed && !named) {
+  if (!workerClaimed) {
+    await assertIndependentReviewer(projectRoot, input, reviewer.agentId, authors);
+  } else {
     const bound = dispatches.find(
       (d) =>
         d.reviewerAgentId === reviewer.agentId &&
@@ -1198,23 +1178,17 @@ export async function recordReviewVerdict(
 }
 
 /**
- * Whether `agentId` may record as a reviewer named for the task on the PR (T15055):
- * `named` when no dispatch names that agent id and its newest request row is a
- * `cleo review request` run by a bound session that is not an author (a withdrawal, a PR
- * body line or an unbound request grants nothing, and none revives an older request); `author` when any author session
- * ran under that agent; otherwise `not-named`. Names compare by `reviewerKey`.
+ * A named review still needs a current, bound non-author request (T15055).
+ * With no request, an independent reviewer can use its own session directly.
  */
-async function namedReviewerVerdict(
+async function assertIndependentReviewer(
   projectRoot: string,
   input: Pick<ReviewVerdictInput, 'taskId' | 'prNumber'>,
   agentId: string,
-  dispatches: readonly ReviewDispatch[],
   authors: ReviewAuthors,
-): Promise<'named' | 'author' | 'not-named'> {
+): Promise<void> {
   const { reviewRequestRowsFor, reviewerKey } = await import('./review-request.js');
   const key = reviewerKey(agentId);
-  if (key === '' || dispatches.some((d) => reviewerKey(d.reviewerAgentId) === key))
-    return 'not-named';
   const rows = (await reviewRequestRowsFor(projectRoot, [input.taskId], input.prNumber)).filter(
     (r) => reviewerKey(r.reviewer) === key,
   );
@@ -1231,14 +1205,31 @@ async function namedReviewerVerdict(
       sessionId: newest.requesterSessionId,
       agentId: newest.requesterAgentId ?? null,
     });
-  if (!vouched) return 'not-named';
+  if (newest && !vouched) {
+    // @sync-invariant none:input-shape an unsigned or withdrawn request cannot vouch for a named reviewer
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `No current independent review request names ${agentId} for ${input.taskId} on PR #${input.prNumber}`,
+      {
+        fix: `A non-author can request this review with \`cleo review request ${input.prNumber} --task ${input.taskId} --reviewer <agent>\` under their own session.`,
+      },
+    );
+  }
   const { getSession } = await import('../store/session-store.js');
   for (const sessionId of authors.sessionIds) {
     const s = await getSession(sessionId, projectRoot).catch(() => null);
     const handle = s?.agentHandle || s?.agentIdentifier || '';
-    if (handle !== '' && identityKey(handle) === identityKey(agentId)) return 'author';
+    if (handle !== '' && identityKey(handle) === identityKey(agentId)) {
+      // @sync-invariant none:input-shape a reviewer whose agent ran an author session cannot record a verdict
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `The reviewer ${agentId} ran a session that authored ${input.taskId}. A verdict must come from someone else.`,
+        {
+          fix: 'Hand the packet to a reviewer agent that never claimed or committed to the task, under its own CLEO session and agent id.',
+        },
+      );
+    }
   }
-  return 'named';
 }
 
 /**
@@ -1510,7 +1501,7 @@ export function judgeReviewVerdicts(
  * Each criterion's latest shadow verdict on a head next to the lead's latest
  * counted one (T14372), so the lead can see whether a reviewer worker decides
  * as it does before routine PRs are handed over. A counted verdict from a
- * worker (a dispatched session or a `reviewer-*` agent id) is never the lead's,
+ * dispatched session is never the lead's,
  * so a worker is never compared with itself.
  *
  * @param verdicts - Counted verdicts ({@link reviewVerdictsFor}).
@@ -1527,7 +1518,7 @@ export function compareShadowVerdicts(
   headSha: string,
   workerSessions: ReadonlySet<string> = new Set(),
 ): ReviewShadowComparison[] {
-  const leads = verdicts.filter((v) => !isWorkerVerdict(v, workerSessions));
+  const leads = verdicts.filter((v) => !workerSessions.has(v.reviewer.sessionId));
   const latest = (rows: readonly ReviewVerdict[], ac: string): 'met' | 'unmet' | null =>
     rows
       .filter((v) => v.ac === ac && v.headSha === headSha)

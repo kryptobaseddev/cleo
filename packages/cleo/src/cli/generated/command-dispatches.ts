@@ -779,12 +779,6 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/dynamic.js')).dynamicCommand as CommandDef,
   },
   {
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-    dispatches: [],
-    load: async () => (await import('../commands/event.js')).orchestratorCommand as CommandDef,
-  },
-  {
     name: 'event',
     description: 'CLEO Observability event bus: append lifecycle events and tail agent logs',
     dispatches: [],
@@ -1123,6 +1117,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.reason.why',
       'memory.search.hybrid',
       'memory.timeline',
+      'memory.usage.report',
       'memory.verify',
       'memory.watch',
     ],
@@ -1272,6 +1267,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'orchestrate.worktree.prune',
     ],
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
+  },
+  {
+    name: 'orchestrator',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/orchestrator.js')).systemOrchestratorCommand as CommandDef,
   },
   {
     name: 'otel',
@@ -1769,5 +1772,42 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'worktree.sweepMerged',
     ],
     load: async () => (await import('../commands/worktree.js')).worktreeCommand as CommandDef,
+  },
+  {
+    name: 'rm',
+    description: 'Delete a task (soft delete to archive)',
+    dispatches: ['tasks.delete'],
+    load: async () => (await import('../commands/delete.js')).deleteCommand as CommandDef,
+  },
+  {
+    name: 'ls',
+    description: 'List tasks with optional filters',
+    dispatches: ['tasks.list'],
+    load: async () => (await import('../commands/list.js')).listCommand as CommandDef,
+  },
+  {
+    name: 'tags',
+    description: 'List all labels (no args), or show tasks for a label (cleo labels <name>)',
+    dispatches: ['tasks.label.list', 'tasks.list'],
+    load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
+  },
+  {
+    name: 'pipeline',
+    description: 'Project-level phase lifecycle management',
+    dispatches: [
+      'pipeline.phase.advance',
+      'pipeline.phase.delete',
+      'pipeline.phase.list',
+      'pipeline.phase.rename',
+      'pipeline.phase.set',
+      'pipeline.phase.show',
+    ],
+    load: async () => (await import('../commands/phase.js')).phaseCommand as CommandDef,
+  },
+  {
+    name: 'version',
+    description: 'Display CLEO version',
+    dispatches: [],
+    load: async () => ({ meta: { name: 'version' } }),
   },
 ] as const;

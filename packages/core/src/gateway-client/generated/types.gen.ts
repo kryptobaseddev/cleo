@@ -812,7 +812,72 @@ export type QueryTasksListResponses = {
 export type QueryTasksListResponse = QueryTasksListResponses[keyof QueryTasksListResponses];
 
 export type QueryTasksFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text or a full task ID
+         */
+        query?: string;
+        /**
+         * Case-insensitive ID fragment
+         */
+        id?: string;
+        /**
+         * Exact, case-sensitive title. Excludes fuzzy and non-title fields.
+         */
+        exact?: boolean;
+        /**
+         * Also match character subsequences
+         */
+        fuzzy?: boolean;
+        /**
+         * Search one field (default title and description)
+         */
+        field?: 'title' | 'description' | 'notes' | 'id';
+        /**
+         * Filter by task status
+         */
+        status?: string;
+        /**
+         * Filter by task kind
+         */
+        kind?: string;
+        /**
+         * Require this label
+         */
+        label?: string;
+        /**
+         * Direct children of a task or saga ID
+         */
+        parent?: string;
+        /**
+         * Critical/high priority or P0/P1 severity
+         */
+        urgent?: boolean;
+        /**
+         * Hide terminal tasks unless matching ID, exact title or status. CLI default unless --all.
+         */
+        openOnly?: boolean;
+        /**
+         * Include archived tasks even with openOnly
+         */
+        includeArchive?: boolean;
+        /**
+         * Maximum matches (default 20, 0 for all)
+         */
+        limit?: number;
+        /**
+         * Skip this many matches
+         */
+        offset?: number;
+        /**
+         * Return only these comma-separated row fields
+         */
+        fields?: string;
+        /**
+         * Request full task records
+         */
+        verbose?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/find';
@@ -1734,6 +1799,63 @@ export type QuerySessionHandoffShowResponses = {
 
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
+export type QuerySessionBoardData = {
+    body?: {
+        /**
+         * Filter the task page by board state
+         */
+        state?: 'active' | 'paused' | 'waiting-on-owner' | 'blocked' | 'ready' | 'proposed';
+        /**
+         * Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50
+         */
+        limit?: number;
+        /**
+         * Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor
+         */
+        cursor?: string;
+        /**
+         * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
+         */
+        jobs?: boolean;
+        /**
+         * Continue Git rows separately with git.coverage.nextCursor
+         */
+        gitCursor?: string;
+        /**
+         * Read the live GitHub merge queue by default. Set false to skip.
+         */
+        prs?: boolean;
+        /**
+         * Read project mailbox task context by default. Set false to skip.
+         */
+        mbx?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/board';
+};
+
+export type QuerySessionBoardResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionBoardResponse = QuerySessionBoardResponses[keyof QuerySessionBoardResponses];
+
 export type QuerySessionBriefingShowData = {
     body?: {
         /**
@@ -2247,6 +2369,10 @@ export type QueryMemoryFindData = {
          * Lessons only
          */
         lessons?: boolean;
+        /**
+         * Include project full-text fallback matches after stronger matches, marked partial
+         */
+        includePartial?: boolean;
         /**
          * Return each hit as id, type, title, date and its fetch command only
          */
@@ -7372,6 +7498,51 @@ export type MutateOrchestrateParallelResponses = {
 
 export type MutateOrchestrateParallelResponse = MutateOrchestrateParallelResponses[keyof MutateOrchestrateParallelResponses];
 
+export type MutateMemoryUsageReportData = {
+    body: {
+        /**
+         * Existing memory ID
+         */
+        memoryId: string;
+        /**
+         * Existing task in the current project
+         */
+        taskId: string;
+        /**
+         * True if applied, false if explicitly unused
+         */
+        used: boolean;
+        /**
+         * project or global
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/usage.report';
+};
+
+export type MutateMemoryUsageReportResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryUsageReportResponse = MutateMemoryUsageReportResponses[keyof MutateMemoryUsageReportResponses];
+
 export type MutateMemoryObserveData = {
     body: {
         /**
@@ -7618,7 +7789,12 @@ export type MutateMemoryGraphRemoveResponses = {
 export type MutateMemoryGraphRemoveResponse = MutateMemoryGraphRemoveResponses[keyof MutateMemoryGraphRemoveResponses];
 
 export type QueryMemoryQualityData = {
-    body?: never;
+    body?: {
+        /**
+         * project or global for owner memory use in this project
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/quality';
@@ -10605,7 +10781,7 @@ export type QueryAdminToolTreeData = {
          */
         domain?: string;
         /**
-         * Keep only this top-level CLI command and the operations it dispatches to
+         * Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly.
          */
         command?: string;
         /**

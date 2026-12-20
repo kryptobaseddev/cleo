@@ -15,7 +15,8 @@
  * The open pass rebinds when:
  * - `file-identity`: the inode differs, or both birthtimes are known and
  *   differ (a copy, `VACUUM INTO` output, a restore to a new file);
- * - `foreign-device`: the store was bound on another device;
+ * - `foreign-device`: the store was bound on another device. A different
+ *   CLEO home alone cannot establish that on an ordinary open (T15236);
  * - `nonce-mismatch`: this device registered the replica id with another
  *   nonce;
  * - `rollback`: for some stream the store's persisted `replicaSeq` is below
@@ -40,9 +41,18 @@
  * @module store/sync/replica
  */
 
-import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { createDecipheriv, createHmac, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
+import {
+  canonicalizePath,
+  getCleoHome,
+  getDefaultCleoHome,
+  resolveLegacyCleoDir,
+  resolveSyncReplicaRegistryPath,
+} from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
@@ -50,8 +60,12 @@ import { healClock, loadClock, storeClock, withImmediateTransaction } from './cl
 import { anySyncFlagOn } from './flags.js';
 import { encodeHlc } from './hlc.js';
 import { markInheritedRows } from './inherit.js';
-import { ReplicaRegistry, type ReplicaRegistryEntry } from './replica-registry.js';
-import { ensureSyncSchema, hasTable } from './schema.js';
+import {
+  ReplicaRegistry,
+  type ReplicaRegistryEntry,
+  readDeviceRegistry,
+} from './replica-registry.js';
+import { ensureSyncSchema, hasTable, putSyncMeta } from './schema.js';
 
 /** Which store a replica is. */
 export type ReplicaScope = 'project' | 'global';
@@ -245,10 +259,11 @@ export interface RetireDue {
 }
 
 /**
- * `_sync_meta` key of the copy reconcile an open-pass rebind owes (§1.5 N7,
+ * `_sync_meta` key of the copy reconcile a rebind owes (§1.5 N7,
  * T13335): every rebind the open pass makes (a copy, a move, a rollback,
- * another device's store) records `{from, to, at}` here in the rebind's own
- * transaction, discards the inherited pull cursor, and pauses push. The
+ * another device's store) and any device re-enrolment with outstanding
+ * edits record `{from, to, at}` in the same transaction, discard the
+ * inherited pull cursor and pause push. The
  * reconcile against a restored checkpoint pulled to head
  * (`store/sync/reconcile-copy.ts`) clears it.
  */
@@ -397,6 +412,231 @@ export function rebindReasons(
   return out;
 }
 
+const HOME_PREFIX = 'sync.binding_home:';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function registryHasProject(registryPath: string, row: ReplicaRow, realpath: string): boolean {
+  const { replicas } = new ReplicaRegistry(registryPath, row.deviceId).read();
+  const project = Object.hasOwn(replicas, row.replicaId) ? replicas[row.replicaId] : undefined;
+  return (
+    project?.scope === 'project' &&
+    !project.retiredAt &&
+    project.nonce === row.nonce &&
+    project.dbRealpath === realpath
+  );
+}
+
+function linkedDevicesForReplica(
+  dbRealpath: string,
+  replicaId: string,
+): Array<{ origin: string; nexusDeviceId: string }> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(dirname(dbRealpath), 'nexus-link.json'), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!isPlainRecord(raw) || raw.version !== 1 || !isPlainRecord(raw.links)) return [];
+  const out: Array<{ origin: string; nexusDeviceId: string }> = [];
+  for (const [originKey, entry] of Object.entries(raw.links)) {
+    if (
+      !isPlainRecord(entry) ||
+      entry.replicaId !== replicaId ||
+      typeof entry.nexusDeviceId !== 'string' ||
+      entry.nexusDeviceId.length === 0
+    ) {
+      continue;
+    }
+    try {
+      out.push({ origin: new URL(originKey).origin, nexusDeviceId: entry.nexusDeviceId });
+    } catch {
+      /* ignore malformed origin keys */
+    }
+  }
+  return out;
+}
+
+function readSecretKeyFile(filePath: string): Buffer | null {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size !== 32) return null;
+    if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) return null;
+    const bytes = readFileSync(filePath);
+    return bytes.length === 32 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function readHomeHmacKey(realHome: string): Buffer | null {
+  const machineKey = readSecretKeyFile(join(realHome, 'machine-key'));
+  const globalSalt = readSecretKeyFile(join(realHome, 'global-salt'));
+  return machineKey && globalSalt ? Buffer.concat([machineKey, globalSalt]) : null;
+}
+
+function openSealedLeaf(ciphertext: string, key: Buffer, associatedData: string): boolean {
+  const packed = Buffer.from(ciphertext, 'base64');
+  // Global ciphertext framing (crypto/credentials.ts): version(1)=0x01 || iv(12) || ct || tag(16).
+  if (packed.length < 29 || packed[0] !== 0x01) return false;
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, packed.subarray(1, 13), {
+      authTagLength: 16,
+    });
+    decipher.setAAD(Buffer.from(associatedData, 'utf8'));
+    decipher.setAuthTag(packed.subarray(packed.length - 16));
+    decipher.update(packed.subarray(13, packed.length - 16));
+    decipher.final();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function entryOpensWithMaterial(
+  origin: string,
+  userId: string,
+  entry: Record<string, unknown>,
+  hmacKey: Buffer,
+): boolean {
+  const leaves: Array<[string, string]> = [];
+  const add = (val: unknown, fieldPath: string): void => {
+    if (typeof val === 'string') leaves.push([val, fieldPath]);
+  };
+  if (isPlainRecord(entry.keys)) {
+    if (isPlainRecord(entry.keys.encryption)) {
+      add(entry.keys.encryption.privateKey, 'keys.encryption.privateKey');
+    }
+    if (isPlainRecord(entry.keys.signing)) {
+      add(entry.keys.signing.privateKey, 'keys.signing.privateKey');
+    }
+  }
+  if (isPlainRecord(entry.current)) add(entry.current.token, 'current.token');
+  if (isPlainRecord(entry.pending)) add(entry.pending.token, 'pending.token');
+  if (isPlainRecord(entry.raceCandidate)) add(entry.raceCandidate.token, 'raceCandidate.token');
+  for (const slot of ['pendingSignOut', 'pendingRevoke'] as const) {
+    const pendingEnd = entry[slot];
+    if (isPlainRecord(pendingEnd) && Array.isArray(pendingEnd.credentials)) {
+      for (let i = 0; i < pendingEnd.credentials.length; i++) {
+        const cred = pendingEnd.credentials[i];
+        if (isPlainRecord(cred)) add(cred.token, `${slot}.credentials.${i}.token`);
+      }
+    }
+  }
+  if (leaves.length === 0) return false;
+  const key = createHmac('sha256', hmacKey)
+    .update(`nexus-device:${JSON.stringify([origin, userId])}`)
+    .digest();
+  return leaves.every(([cipher, fieldPath]) => openSealedLeaf(cipher, key, fieldPath));
+}
+
+function homeOwnsNexusDevice(
+  realHome: string,
+  linked: ReadonlyArray<{ origin: string; nexusDeviceId: string }>,
+): boolean {
+  const devicePath = join(realHome, 'nexus-device.json');
+  if (storeOutsideTestIsolation(devicePath)) return false;
+  let parsed: unknown;
+  try {
+    if (!lstatSync(devicePath).isFile()) return false;
+    parsed = JSON.parse(readFileSync(devicePath, 'utf8'));
+  } catch {
+    return false;
+  }
+  const hmacKey = readHomeHmacKey(realHome);
+  if (
+    hmacKey === null ||
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.devices)
+  ) {
+    return false;
+  }
+  for (const { origin, nexusDeviceId } of linked) {
+    const users = Object.hasOwn(parsed.devices, origin) ? parsed.devices[origin] : undefined;
+    if (!isPlainRecord(users)) continue;
+    for (const [userId, entry] of Object.entries(users)) {
+      if (
+        isPlainRecord(entry) &&
+        entry.deviceId === nexusDeviceId &&
+        entryOpensWithMaterial(origin, userId, entry, hmacKey)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Before binding_home, only local project-to-home evidence can attribute a
+ * legacy replica. Off Linux the registry itself is per-home; in shared XDG
+ * state the registry must witness the project replica and the project's link
+ * must match a sealed Nexus device owned by one known home (never a global
+ * replica entry in shared state, which another home can register after copying
+ * device-id).
+ */
+function legacyBindingHome(row: ReplicaRow, realpath: string, currentHome: string): string | null {
+  const candidates = [currentHome, resolveLegacyCleoDir(), getDefaultCleoHome()];
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const owners = new Set<string>();
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      const path = resolveSyncReplicaRegistryPath(row.deviceId, candidate);
+      if (seen.has(path) || storeOutsideTestIsolation(path)) continue;
+      seen.add(path);
+      if (registryHasProject(path, row, realpath)) {
+        owners.add(canonicalizePath(candidate));
+      }
+    }
+    return owners.size === 1 ? ([...owners][0] ?? null) : null;
+  }
+  const registryPath = resolveSyncReplicaRegistryPath(row.deviceId);
+  if (storeOutsideTestIsolation(registryPath) || !registryHasProject(registryPath, row, realpath)) {
+    return null;
+  }
+  const linked = linkedDevicesForReplica(realpath, row.replicaId);
+  if (linked.length === 0) return null;
+  const owners = new Set<string>();
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const realHome = canonicalizePath(candidate);
+    if (seen.has(realHome)) continue;
+    seen.add(realHome);
+    if (homeOwnsNexusDevice(realHome, linked)) owners.add(realHome);
+  }
+  return owners.size === 1 ? ([...owners][0] ?? null) : null;
+}
+
+/** Compare a project replica with the caller's persisted local identity without minting one. */
+export function projectReplicaBinding(
+  db: DatabaseSync,
+  row: ReplicaRow,
+  dbPath: string,
+): ProjectReplicaBinding {
+  const currentDeviceId = readDeviceRegistry()?.deviceId ?? null;
+  const currentHome = canonicalizePath(getCleoHome());
+  const recorded = hasTable(db, '_sync_meta')
+    ? db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(HOME_PREFIX + row.replicaId)
+        ?.value
+    : null;
+  const sameDevice = row.deviceId === currentDeviceId;
+  const boundHome =
+    typeof recorded === 'string'
+      ? recorded
+      : legacyBindingHome(row, realpathSync(dbPath), currentHome);
+  return {
+    boundDeviceId: row.deviceId,
+    boundHome,
+    currentDeviceId,
+    currentHome,
+    matches: sameDevice && boundHome === currentHome,
+  };
+}
+
 function insertReplica(db: DatabaseSync, row: ReplicaRow): void {
   db.prepare(
     'INSERT INTO _sync_replica (replica_id, scope, nonce, device_id, file_ino, file_birth, bound_at, bound_why) ' +
@@ -411,6 +651,9 @@ function insertReplica(db: DatabaseSync, row: ReplicaRow): void {
     row.boundAt,
     row.boundWhy,
   );
+  if (row.scope === 'project' && readDeviceRegistry()?.deviceId === row.deviceId) {
+    putSyncMeta(db, HOME_PREFIX + row.replicaId, realpathSync(getCleoHome()), row.boundAt);
+  }
 }
 
 function mintRow(
@@ -448,6 +691,7 @@ function rebindInTransaction(
   deviceId: string,
   reasons: readonly RebindReason[],
   now: Date,
+  source: 'open' | 'explicit',
 ): ReplicaRow {
   const current = mintRow(previous.scope, identity, deviceId, `rebind:${reasons.join(',')}`, now);
   db.prepare('UPDATE _sync_replica SET retired_at = ?, successor = ? WHERE replica_id = ?').run(
@@ -459,6 +703,20 @@ function rebindInTransaction(
   const old = healClock(db, previous.replicaId);
   storeClock(db, { phys: old.phys, ctr: old.ctr, replica: current.replicaId });
   const inherited = markInheritedRows(db);
+  // A re-enrolment also retires the outbox. Keep push paused until the new id
+  // replays those edits, even if a second retry inherits no additional rows.
+  const reenrolled = reasons.includes('device-reenrolled');
+  const unsent = inherited.captures + inherited.txns + inherited.segments > 0;
+  if (source === 'open' || (reenrolled && (unsent || reconcileDue(db) !== null))) {
+    const due: ReconcileDue = {
+      from: previous.replicaId,
+      to: current.replicaId,
+      scope: current.scope,
+      at: current.boundAt,
+    };
+    putSyncMeta(db, RECONCILE_DUE_KEY, JSON.stringify(due), due.at);
+    if (hasTable(db, '_sync_cursor')) db.prepare('DELETE FROM _sync_cursor').run();
+  }
   db.prepare(
     'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
       'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
@@ -486,6 +744,8 @@ export interface SyncOpenOptions {
   readonly deviceId?: string;
   /** The device registry. Required in `test` mode; defaults to the device's in `live` mode. */
   readonly registry?: ReplicaRegistry;
+  /** Project link checks the active binding again under the write lock, before any rebind. */
+  readonly checkProjectBinding?: (binding: ProjectReplicaBinding) => void;
   readonly stat?: StatFn;
   readonly now?: () => Date;
   /** Sync schema folder override (tests). */
@@ -511,8 +771,12 @@ function resolveContext(opts: SyncOpenOptions): { deviceId: string; registry: Re
     // @sync-invariant none:local-only test-mode guard: a test open never touches the device registry
     throw new Error("sync open mode 'test' needs an explicit registry; it never uses the device's");
   }
-  const deviceId = opts.deviceId ?? opts.registry?.deviceId ?? getStableDeviceId();
-  const registry = opts.registry ?? ReplicaRegistry.forDevice(deviceId);
+  // Use the same on-disk id as the ownership check, even if a long-lived process cached an older id.
+  const registry =
+    opts.registry ??
+    (opts.deviceId === undefined ? readDeviceRegistry() : null) ??
+    ReplicaRegistry.forDevice(opts.deviceId ?? getStableDeviceId());
+  const deviceId = opts.deviceId ?? registry.deviceId;
   if (registry.deviceId !== deviceId) {
     // @sync-invariant none:local-only the registry passed in is another device's; machine-local bookkeeping
     throw new Error(`registry belongs to device ${registry.deviceId}, not ${deviceId}`);
@@ -540,15 +804,19 @@ function register(
  * With `mode: 'off'`, or with every `sync.*` flag off on the store, it reads
  * nothing beyond the flags and writes nothing. Otherwise, under
  * `BEGIN IMMEDIATE`: it binds an unbound store, rebinds a copy, a rolled-back
- * or a foreign store, and heals the clock. Then it brings the device registry
- * up to date (re-registering a store the registry lost, recording a rename).
+ * or a foreign store, and heals the clock. A device id inferred from CLEO_HOME
+ * alone cannot take over an unchanged file. Heal the clock and let the caller
+ * settle pending retirements without registering that replica here. An explicit
+ * device still runs the foreign-device check. Successful binds refresh the registry
+ * (re-registering a store the registry lost, recording a rename).
  *
  * Called by every canonical `live` chokepoint open (`openDualScopeDbAtPath`, T13336).
  */
 export function syncOpenPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
   if (opts.mode === 'off' || storeOutsideTestIsolation(opts.dbPath)) return { status: 'off' };
   if (!anySyncFlagOn(db)) return { status: 'disabled' };
-  return bindPass(db, opts);
+  const explicitDevice = opts.deviceId !== undefined || opts.registry !== undefined;
+  return bindPass(db, opts, explicitDevice);
 }
 
 /**
@@ -632,7 +900,11 @@ function assertBindable(dbPath: string): void {
 }
 
 /** The bind half of {@link syncOpenPass}: everything after the flag check. */
-function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
+function bindPass(
+  db: DatabaseSync,
+  opts: SyncOpenOptions,
+  allowDeviceOnlyRebind = true,
+): SyncOpenResult {
   assertBindable(opts.dbPath);
   const now = opts.now?.() ?? new Date();
   const { deviceId, registry } = resolveContext(opts);
@@ -649,27 +921,38 @@ function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
       healClock(db, minted.replicaId);
       return { row: minted, previous: undefined, reasons: [] as RebindReason[] };
     }
+    const inferred =
+      opts.mode === 'live' &&
+      opts.scope === 'project' &&
+      !opts.registry &&
+      opts.deviceId === undefined;
+    const binding =
+      opts.checkProjectBinding || (inferred && row.deviceId === deviceId)
+        ? projectReplicaBinding(db, row, realpath)
+        : undefined;
+    if (binding) opts.checkProjectBinding?.(binding);
     const entry = Object.hasOwn(known, row.replicaId) ? known[row.replicaId] : undefined;
     const persisted = storeHwm(db, row.replicaId);
     const reasons = rebindReasons(row, identity, deviceId, entry, persisted);
-    if (reasons.length === 0) {
+    // A worker with its own CLEO_HOME can open the very same file (T15236).
+    const shared =
+      !allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device';
+    if (shared || reasons.length === 0) {
+      // A verified link makes even a custom legacy home discoverable from other homes.
+      // Status and unproven opens must never manufacture their own ownership evidence.
+      if (opts.checkProjectBinding && binding?.matches) {
+        putSyncMeta(db, HOME_PREFIX + row.replicaId, binding.currentHome, row.boundAt);
+      }
       healClock(db, row.replicaId);
-      return { row, previous: undefined, reasons, retires: false };
+      return {
+        row,
+        previous: undefined,
+        reasons,
+        retires: false,
+        shared: shared || binding?.matches === false,
+      };
     }
-    const current = rebindInTransaction(db, row, identity, deviceId, reasons, now);
-    // §1.5 (T13335): the new replica reconciles against the stream before it
-    // pushes. The inherited pull position is the old replica's: discarded.
-    const due: ReconcileDue = {
-      from: row.replicaId,
-      to: current.replicaId,
-      scope: opts.scope,
-      at: now.toISOString(),
-    };
-    db.prepare(
-      'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-        'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-    ).run(RECONCILE_DUE_KEY, JSON.stringify(due), due.at);
-    if (hasTable(db, '_sync_cursor')) db.prepare('DELETE FROM _sync_cursor').run();
+    const current = rebindInTransaction(db, row, identity, deviceId, reasons, now, 'open');
     // T13337: a rollback or a cross-filesystem move retires the old id. What
     // it owes the stream commits with the rebind; the retire transaction
     // itself is queued by settleRetireDue.
@@ -715,7 +998,8 @@ function bindPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenResult {
         ) || registryWritten;
     }
   }
-  registryWritten = register(registry, db, outcome.row, realpath, now) || registryWritten;
+  if (!outcome.shared)
+    registryWritten = register(registry, db, outcome.row, realpath, now) || registryWritten;
 
   return {
     status: outcome.previous ? 'rebound' : 'bound',
@@ -794,8 +1078,9 @@ export function rebindReplicaWith<T>(
     const row = activeReplica(db, opts.scope);
     // @sync-invariant none:local-only no active replica to rebind; machine-local bookkeeping
     if (!row) throw new Error(`no active ${opts.scope} replica to rebind`);
+    opts.checkProjectBinding?.(projectReplicaBinding(db, row, realpath));
     const persisted = storeHwm(db, row.replicaId);
-    const next = rebindInTransaction(db, row, identity, deviceId, [reason], now);
+    const next = rebindInTransaction(db, row, identity, deviceId, [reason], now, 'explicit');
     const retired: ReplicaRow = { ...row, retiredAt: now.toISOString(), successor: next.replicaId };
     return {
       previous: row,

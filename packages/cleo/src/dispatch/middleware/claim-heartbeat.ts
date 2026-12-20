@@ -41,9 +41,13 @@ export const CLAIM_HEARTBEAT_BUDGET_MS = 250;
 /**
  * Pure-read claim operations the read-side heartbeat must skip (T14863 review).
  * A lease view is how a holder learns its lease lapsed; renewing first would
- * extend a stale lease or revive an expired one and report it live.
+ * extend a stale lease or revive an expired one and report it live. The project
+ * board must also observe leases unchanged, even on invalid input (T15277).
  */
-export const HEARTBEAT_EXEMPT_READS: ReadonlySet<string> = new Set(['tasks.claim.show']);
+export const HEARTBEAT_EXEMPT_READS: ReadonlySet<string> = new Set([
+  'tasks.claim.show',
+  'session.board',
+]);
 
 /**
  * Whether a request is a pure-read claim operation: no heartbeat, no write.

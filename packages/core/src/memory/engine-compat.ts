@@ -17,6 +17,7 @@ import type { BrainEntrySummary, ContradictionDetail, SupersededEntry } from '@c
 import type {
   BrainCompactHit,
   MemoryFindTruncation,
+  MemoryScope,
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { EngineResult } from '../engine-result.js';
@@ -42,6 +43,7 @@ import { storeDecision } from './decisions.js';
 import {
   fetchGlobalBrain,
   findGlobalBrain,
+  globalEntryType,
   observeGlobalBrain,
   storeGlobalDecision,
 } from './global-brain.js';
@@ -63,6 +65,9 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
+import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
+import { applyPartialMatchPolicy } from './retrieval/search.js';
+import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
 
 // ============================================================================
 // Internal helpers
@@ -82,9 +87,9 @@ function invalidScope(scope: string | undefined): EngineResult | null {
 
 /**
  * Read the main brain for a project memory read. An unreadable global store
- * warns and adds nothing, so project results still return (T13720).
+ * warns and returns undefined so a failed lookup stays distinct from zero hits.
  */
-async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[]> {
+async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[] | undefined> {
   try {
     return await read();
   } catch (error) {
@@ -94,7 +99,7 @@ async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[]> {
       severity: 'warn',
       message: `Global (main brain) memory skipped: ${error instanceof Error ? error.message : String(error)}`,
     });
-    return [];
+    return undefined;
   }
 }
 
@@ -661,7 +666,7 @@ export function memoryFindLimit(limit: number | undefined): number | undefined {
  *
  * The project brain, the docs store, the main brain and lessons each return up
  * to `limit` hits, so a broad term came back several limits long, in source
- * order. Hits are ranked by how many query words their title holds (a stable
+ * order. Titles with the complete phrase win, followed by word coverage (a stable
  * sort, so each source's own relevance order breaks ties, and a main-brain hit
  * that names the query still outranks a project hit that does not), then cut
  * to `limit` with a notice saying how to see the rest.
@@ -680,14 +685,37 @@ export function rankAndCapFindHits(
   const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u))].filter(
     (w) => w.length > 1,
   );
+  const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const score = (hit: BrainCompactHit): number => {
     const title = hit.title.toLowerCase();
+    if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };
   const ranked = hits
     .map((hit, index) => ({ hit, index, score: score(hit) }))
-    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .sort(
+      (a, b) =>
+        Number(!!a.hit.partial) - Number(!!b.hit.partial) || b.score - a.score || a.index - b.index,
+    )
     .map((r) => r.hit);
+  // T15296: a long run of project documents can bury a current owner rule
+  // matching every query word in its body. Break only a multiword, zero-title
+  // tie. Keep the best document and all preceding project memory in place.
+  // Rank before slicing so larger limits preserve the same leading results.
+  const owner = ranked.findIndex((hit) => hit.scope === 'global');
+  const hit = ranked[owner];
+  if (words.length > 1 && hit && !hit.partial && score(hit) === 0) {
+    let firstDoc = owner;
+    while (firstDoc > 0) {
+      const prev = ranked[firstDoc - 1];
+      if (!prev || prev.type !== 'doc' || score(prev) !== 0) break;
+      firstDoc--;
+    }
+    if (owner > firstDoc + 1) {
+      ranked.splice(owner, 1);
+      ranked.splice(firstDoc + 1, 0, hit);
+    }
+  }
   if (ranked.length <= limit) return { results: ranked };
   return {
     results: ranked.slice(0, limit),
@@ -707,7 +735,9 @@ export function rankAndCapFindHits(
  * @returns The same hits, compacted.
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
-  return hits.map(({ id, type, title, date, _next }) => ({
+  return hits.map(({ id, type, title, date, _next, scope, partial }) => ({
+    ...(scope === 'global' ? { scope } : {}),
+    ...(partial ? { partial } : {}),
     id,
     type,
     title,
@@ -729,6 +759,7 @@ const LESSON_WORD = /^lessons?$/i;
  * @param query - The find query.
  * @param only - `--type lesson`: lessons are the whole result.
  * @param limit - The most to return.
+ * @param unavailable - Per-request record of failed memory stores.
  * @returns The lesson hits, newest first.
  * @task T14321
  */
@@ -737,6 +768,7 @@ async function lessonHits(
   query: string,
   only: boolean,
   limit: number,
+  unavailable: Set<MemoryScope>,
 ): Promise<BrainCompactHit[]> {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!only && !words.some((w) => LESSON_WORD.test(w))) return [];
@@ -744,8 +776,12 @@ async function lessonHits(
   const lessons = await listLessons(root, {
     scope: 'all',
     limit: MEMORY_FIND_ALL_LIMIT,
-    onStoreError: () => undefined,
-  }).catch(() => []);
+    onStoreError: (scope) => unavailable.add(scope),
+  }).catch(() => {
+    // Under scope 'all', listLessons throws only if both readers failed.
+    unavailable.add('project').add('global');
+    return [];
+  });
   return lessons
     .filter((l) => {
       const text = `${l.rule} ${l.why}`.toLowerCase();
@@ -789,6 +825,8 @@ export async function memoryFind(
     dateEnd?: string;
     /** T418: filter results to observations produced by a specific agent. */
     agent?: string;
+    /** Opt into partial project FTS matches after fully supported hits. */
+    includePartial?: boolean;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
     /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
@@ -799,17 +837,16 @@ export async function memoryFind(
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
+    const unavailable = new Set<MemoryScope>();
     if (params.lessons === true) {
-      const hits = await lessonHits(
-        resolveRoot(projectRoot),
-        params.query,
-        true,
-        params.limit ?? 10,
-      );
+      const root = resolveRoot(projectRoot);
+      const hits = await lessonHits(root, params.query, true, params.limit ?? 10, unavailable);
       return {
         success: true,
         data: {
           results: params.compact ? compactFindHits(hits) : hits,
+          ...(unavailable.size ? { unavailableScopes: [...unavailable] } : {}),
+          ...(await logGlobalRetrieval(root, 'find', hits)),
           total: hits.length,
           tokensEstimated: hits.length * 50,
         },
@@ -842,15 +879,21 @@ export async function memoryFind(
     const pool = limit + 1;
     const result: SearchBrainCompactResult = docsOnly
       ? { results: [], total: 0, tokensEstimated: 0 }
-      : await searchBrainCompact(root, {
-          query: params.query,
-          limit: pool,
-          tables: brainTables,
-          dateStart: params.dateStart,
-          dateEnd: params.dateEnd,
-          agent: params.agent,
-          includeHistory: params.includeHistory,
-        });
+      : await searchBrainCompact(
+          root,
+          {
+            query: params.query,
+            limit: pool,
+            tables: brainTables,
+            dateStart: params.dateStart,
+            dateEnd: params.dateEnd,
+            agent: params.agent,
+            // Pool document and BRAIN candidates before counting partial hits.
+            includePartial: withDocs || params.includePartial,
+            includeHistory: params.includeHistory,
+          },
+          'defer',
+        );
     if (withDocs) {
       // T14197: docs are best-effort on a read; a docs store that cannot be
       // read or indexed leaves the BRAIN hits standing alone.
@@ -860,6 +903,7 @@ export async function memoryFind(
       result.results = rankDocHitsWithBrain(result.results, docs);
       result.total += docs.length;
       result.tokensEstimated += docs.length * 50;
+      applyPartialMatchPolicy(result, params.includePartial);
     }
     // T13720: main-brain hits follow the project's, under their own limit, so a
     // busy project never hides them. Agent provenance and date windows are
@@ -872,20 +916,25 @@ export async function memoryFind(
           includeHistory: params.includeHistory,
         }),
       );
-      result.results.push(...global);
-      result.total += global.length;
-      result.tokensEstimated += global.length * 50;
+      if (global) {
+        result.results.push(...global);
+        result.total += global.length;
+        result.tokensEstimated += global.length * 50;
+      } else {
+        unavailable.add('global');
+      }
     }
     // T14321: a query naming the lesson type lists the lessons it matches.
     if (!docsOnly && params.agent === undefined) {
       const seen = new Set(result.results.map((h) => h.id));
-      const lessons = (await lessonHits(root, params.query, false, pool)).filter(
+      const lessons = (await lessonHits(root, params.query, false, pool, unavailable)).filter(
         (h) => !seen.has(h.id),
       );
       result.results.push(...lessons);
       result.total += lessons.length;
       result.tokensEstimated += lessons.length * 50;
     }
+    if (unavailable.size) result.unavailableScopes = [...unavailable];
     // T14930: every source above returns up to the limit; rank the merged hits
     // and cut them to it, so a broad term never returns several limits.
     const capped = rankAndCapFindHits(result.results, params.query, limit);
@@ -895,18 +944,35 @@ export async function memoryFind(
       result.truncated = capped.truncated;
       result.total = capped.truncated.matched;
     }
-    // T14110: surface each decision's and task's CURRENT docs, never superseded
-    // ones. Loaded only when there is something to enrich (startup graph, gate 39).
-    if (/\bT\d{2,}\b/.test(params.query) || result.results.some((h) => h.type === 'decision')) {
+    // Record only the local memory IDs that survived the cross-source limit.
+    const projectHits = result.results.filter(
+      (hit) => hit.scope !== 'global' && hit.type !== 'doc',
+    );
+    if (projectHits.length) {
+      await scheduleRetrievalTelemetry(
+        root,
+        params.query,
+        projectHits.map((hit) => hit.id),
+        projectHits.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
+        projectHits.length * 50,
+      );
+    }
+    // Compact hits retain ranked docs but never carry attachments. Resolving
+    // discarded attachments also emits a warning for every legacy document.
+    if (params.compact) {
+      result.results = compactFindHits(result.results);
+    } else if (
+      /\bT\d{2,}\b/.test(params.query) ||
+      result.results.some((h) => h.type === 'decision')
+    ) {
+      // T14110: surface only current documents for decisions and named tasks.
       const { attachCurrentDocs } = await import('../docs/lineage.js');
       await attachCurrentDocs(root, params.query, result);
     }
-    if (params.compact) {
-      // T15046: --compact keeps what picks a hit and the command that opens it.
-      result.results = compactFindHits(result.results);
-      delete result.taskDocs;
-    }
-    return { success: true, data: result };
+    return {
+      success: true,
+      data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
+    };
   } catch (error) {
     return {
       success: false,
@@ -983,11 +1049,23 @@ export async function memoryFetch(
     // T13720: ids also resolve in the main brain; a project and a global row
     // may share an id (D001), so both are returned, each with its scope.
     const global = await readGlobalBrain(() => fetchGlobalBrain(params.ids));
+    if (!global) {
+      result.unavailableScopes = ['global'];
+      const unresolved = result.notFound.filter(globalEntryType);
+      if (unresolved.length) {
+        result.unresolved = unresolved;
+        result.notFound = result.notFound.filter((id) => !globalEntryType(id));
+      }
+      return { success: true, data: result };
+    }
     result.results.push(...global);
     const found = new Set(global.map((entry) => entry.id));
     result.notFound = result.notFound.filter((id) => !found.has(id));
     result.tokensEstimated += global.length * 500;
-    return { success: true, data: result };
+    return {
+      success: true,
+      data: { ...result, ...(await logGlobalRetrieval(root, 'fetch', global)) },
+    };
   } catch (error) {
     return {
       success: false,
@@ -2437,7 +2515,8 @@ export async function memoryGraphRemove(
  * quality score distribution, and noise ratio.
  *
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult containing a MemoryQualityReport object
+ * @param scope - The project store (default) or the owner store for this project.
+ * @returns EngineResult containing the selected quality metrics.
  *
  * @example
  * ```typescript
@@ -2445,11 +2524,17 @@ export async function memoryGraphRemove(
  * if (result.success) console.log(result.data.noiseRatio);
  * ```
  */
-export async function memoryQualityReport(projectRoot?: string): Promise<EngineResult> {
+export async function memoryQualityReport(
+  projectRoot?: string,
+  scope?: string,
+): Promise<EngineResult> {
+  const scopeError = invalidScope(scope);
+  if (scopeError) return scopeError;
   try {
     const root = resolveRoot(projectRoot);
-    const { getMemoryQualityReport } = await import('./quality-feedback.js');
-    const report = await getMemoryQualityReport(root);
+    const { getMemoryQualityReport, getGlobalMemoryUsage } = await import('./quality-feedback.js');
+    const report =
+      scope === 'global' ? await getGlobalMemoryUsage(root) : await getMemoryQualityReport(root);
     return { success: true, data: report };
   } catch (error) {
     return {

@@ -730,12 +730,6 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/dynamic.js')).dynamicCommand as CommandDef,
   },
   {
-    exportName: 'orchestratorCommand',
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-    load: async () => (await import('../commands/event.js')).orchestratorCommand as CommandDef,
-  },
-  {
     exportName: 'eventCommand',
     name: 'event',
     description: 'CLEO Observability event bus: append lifecycle events and tail agent logs',
@@ -1060,6 +1054,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
   },
   {
+    exportName: 'systemOrchestratorCommand',
+    name: 'orchestrator',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
+    load: async () =>
+      (await import('../commands/orchestrator.js')).systemOrchestratorCommand as CommandDef,
+  },
+  {
     exportName: 'otelCommand',
     name: 'otel',
     description:
@@ -1229,7 +1231,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'runCommand',
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
   {

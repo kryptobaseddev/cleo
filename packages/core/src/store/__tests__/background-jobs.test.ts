@@ -296,6 +296,33 @@ describe('persisted job ownership', () => {
     ).toThrow('differs from the store scope');
   });
 
+  it('scopes stalled reads, excludes large payloads and does not guess a shared operation', () => {
+    const store = new DurableJobStore(db, { projectId: 'project-A' });
+    const insert = native.prepare(`INSERT INTO background_jobs
+      (id, operation, project_id, status, started_at, heartbeat_at, owner_id, lease_expires_at, result, checkpoint_json)
+      VALUES (?, ?, ?, 'running', 100, 100, 'writer', 200, '42', 'checkpoint')`);
+    insert.run('one', 'a', 'project-A');
+    insert.run('two', 'b', 'project-A');
+    insert.run('other', 'b', 'project-B');
+    insert.run('legacy', 'b', null);
+    expect(store.readStalledPage(1, true)).toEqual({ total: 2, stale: 2, more: false, jobs: [] });
+    const page = store.readStalledPage(1, false);
+    expect(page).toMatchObject({
+      total: 2,
+      stale: 2,
+      more: true,
+      jobs: [{ id: 'one', checkpointJson: null }],
+    });
+    expect(page.jobs[0]?.result).toBeUndefined();
+    expect(store.readStalledPage(1, false, 'one')).toMatchObject({
+      more: false,
+      jobs: [{ id: 'two' }],
+    });
+    expect(store.get('one')).toMatchObject({ result: 42, checkpointJson: 'checkpoint' });
+    for (const limit of [0, 1.5, 51])
+      expect(() => store.readStalledPage(limit, false)).toThrow('limit');
+  });
+
   it('rejects unsupported lifecycle filters instead of reporting an empty healthy population', () => {
     expect(() => new DurableJobStore(db).list('unsupported')).toThrow('Unsupported job status');
   });

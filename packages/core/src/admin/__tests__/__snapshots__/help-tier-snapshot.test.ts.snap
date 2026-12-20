@@ -46,6 +46,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "query": [
       "status",
       "handoff.show",
+      "board",
       "briefing.show",
     ],
   },
@@ -89,7 +90,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `46`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `47`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — verbose operations snapshot (cost-hint surface) > tier-0-verboseOperations 1`] = `
 [
@@ -102,7 +103,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
-    "description": "tasks.find (query)",
+    "description": "Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).",
     "domain": "tasks",
     "gateway": "query",
     "operation": "find",
@@ -141,6 +142,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "domain": "session",
     "gateway": "query",
     "operation": "handoff.show",
+  },
+  {
+    "costHint": "heavy",
+    "description": "Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.",
+    "domain": "session",
+    "gateway": "query",
+    "operation": "board",
   },
   {
     "costHint": "minimal",
@@ -575,6 +583,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "memory": {
     "mutate": [
+      "usage.report",
       "observe",
       "decision.store",
       "pattern.store",
@@ -765,6 +774,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "decision.log",
       "context.drift",
       "handoff.show",
+      "board",
       "briefing.show",
       "find",
       "lint",
@@ -901,7 +911,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `346`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `348`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1086,6 +1096,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "memory": {
     "mutate": [
+      "usage.report",
       "observe",
       "decision.store",
       "pattern.store",
@@ -1389,6 +1400,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "decision.log",
       "context.drift",
       "handoff.show",
+      "board",
       "briefing.show",
       "find",
       "lint",
@@ -1544,4 +1556,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `471`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `473`;

@@ -880,7 +880,8 @@ describe('TasksHandler', () => {
 
       expect(result.success).toBe(true);
       await awaitBackgroundOps();
-      expect(trackTaskMemoryOutcome).toHaveBeenCalledWith('/mock/project', 'T001', 'success');
+      // The core completion path owns correlation, including merge-close. Do not enqueue it twice.
+      expect(trackTaskMemoryOutcome).not.toHaveBeenCalled();
       // T832/ADR-051: completeTaskStrict no longer accepts the force parameter.
       // T1632: notes/overrideReason/acknowledgeRisk passed as options object.
       // T10509: waiveAc/waiveReason (AC-coverage gate waiver).

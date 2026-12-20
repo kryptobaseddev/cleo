@@ -102,6 +102,7 @@ import {
   isHeavyTool,
   isMemoryBoundTool,
   planHeavyToolEnv,
+  planLightToolEnv,
   projectSettingOverrides,
   vitestWorkerCeiling,
 } from '../tasks/heavy-tool-env.js';
@@ -124,7 +125,10 @@ import {
   checkMemoryGate,
   EXTERNAL_PRESSURE_AFTER_MS,
   isCriticalMemory,
+  isCriticalMemoryForLight,
+  LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES,
   MEMORY_GATE_RETRY_AFTER_MS,
+  type MemoryGateQueuePosition,
   type MemoryGateReporter,
 } from './pressure-gate.js';
 import {
@@ -140,12 +144,14 @@ import {
   heavyScriptReason,
   lightCommandReason,
   namedTestFileCount,
+  nativeLightToolOf,
   runFootprint,
   scriptRunOf,
 } from './run-class.js';
 import { ownProcessStartedAt, type PidProbe, systemPidProbe } from './slot-holder.js';
 import { followToolGroups, isProbeableId } from './tool-groups.js';
 import {
+  aggregateMemoryConsumers,
   type CwdLookup,
   memoryPressureCause,
   processCwds,
@@ -240,8 +246,119 @@ export function nextCharge(o: ChargeObservation): number | null {
   return o.rssBytes > o.chargedBytes && o.chargedBytes < plan ? plan : null;
 }
 
-/** What a light run (audit, security scan) or a config probe is charged. */
+/** What a light run (audit, security scan, single-file test under `--class light`) or a config probe is charged. */
 export const LIGHT_FOOTPRINT_BYTES = GIB;
+
+/** Static charge for a native linter/formatter under `--class light` (512 MiB, T15243, D11296 Q9). */
+export const LIGHT_NATIVE_FOOTPRINT_BYTES = 512 * 1024 ** 2;
+
+/**
+ * Hard process-tree physical footprint ceiling enforced on bounded `--class light`
+ * runs (1.5 GiB, T15243, D11296 Q9). Any `--class light` child tree exceeding
+ * this ceiling is stopped by the watchdog.
+ */
+export const LIGHT_TREE_CEILING_BYTES = 1536 * 1024 ** 2;
+
+/** Minimum calibrated charge for a measured `--class light` command (4 MiB, D11296 Q9). */
+export const LIGHT_CALIBRATED_MIN_BYTES = 4 * 1024 ** 2;
+
+/** Margin multiplier for a calibrated `--class light` command peak (`ceil(peak * 1.5)`, D11296 Q9). */
+export const LIGHT_CALIBRATED_MARGIN = 1.5;
+
+/**
+ * Continuous non-held duration required before cumulative external-pressure
+ * hold time resets to zero (T15243). Shorter flickers preserve accumulated
+ * hold time so heavy waiters fail fast instead of stalling 10-20 minutes.
+ */
+export const EXTERNAL_HOLD_DECAY_MS = 30_000;
+
+/** Cumulative external-pressure hold tracker (T15243). */
+export interface ExternalHoldState {
+  /** Total accumulated milliseconds held by external pressure. */
+  readonly accumulatedMs: number;
+  /** Timestamp of the previous tick, or `null` before the first tick. */
+  readonly lastTickAtMs: number | null;
+  /** Whether the previous tick was externally held. */
+  readonly wasHeld: boolean;
+  /** When continuous non-held began, or `null` while held (or before ever held). */
+  readonly nonHeldSinceMs: number | null;
+}
+
+/** Initial state for {@link updateExternalHold}. */
+export const INITIAL_EXTERNAL_HOLD: ExternalHoldState = Object.freeze({
+  accumulatedMs: 0,
+  lastTickAtMs: null,
+  wasHeld: false,
+  nonHeldSinceMs: null,
+});
+
+/**
+ * Advance the cumulative external-pressure hold tracker by one tick (T15243).
+ *
+ * - While `held` stays `true`, elapsed time since the previous tick accumulates.
+ * - When `held` dips to `false` briefly (less than `decayMs`), accumulated time
+ *   is preserved and resumes once `held` returns to `true`.
+ * - Once `held` stays `false` continuously for at least `decayMs`, accumulated
+ *   time resets to `0`.
+ *
+ * @param state - Previous tracker state.
+ * @param held - Whether the current tick is externally held ({@link isExternallyHeld}).
+ * @param nowMs - Current timestamp in epoch ms.
+ * @param decayMs - Continuous non-held duration before resetting. @defaultValue {@link EXTERNAL_HOLD_DECAY_MS}
+ * @returns Next tracker state.
+ */
+export function updateExternalHold(
+  state: ExternalHoldState,
+  held: boolean,
+  nowMs: number,
+  decayMs: number = EXTERNAL_HOLD_DECAY_MS,
+): ExternalHoldState {
+  if (held) {
+    if (state.nonHeldSinceMs !== null && nowMs - state.nonHeldSinceMs >= decayMs) {
+      return {
+        accumulatedMs: 0,
+        lastTickAtMs: nowMs,
+        wasHeld: true,
+        nonHeldSinceMs: null,
+      };
+    }
+    const delta =
+      state.wasHeld && state.lastTickAtMs !== null ? Math.max(0, nowMs - state.lastTickAtMs) : 0;
+    return {
+      accumulatedMs: state.accumulatedMs + delta,
+      lastTickAtMs: nowMs,
+      wasHeld: true,
+      nonHeldSinceMs: null,
+    };
+  }
+  const carried =
+    state.wasHeld && state.lastTickAtMs !== null
+      ? state.accumulatedMs + Math.max(0, nowMs - state.lastTickAtMs)
+      : state.accumulatedMs;
+  if (carried === 0) {
+    return {
+      accumulatedMs: 0,
+      lastTickAtMs: nowMs,
+      wasHeld: false,
+      nonHeldSinceMs: null,
+    };
+  }
+  const nonHeldSinceMs = state.nonHeldSinceMs ?? nowMs;
+  if (nowMs - nonHeldSinceMs >= decayMs) {
+    return {
+      accumulatedMs: 0,
+      lastTickAtMs: nowMs,
+      wasHeld: false,
+      nonHeldSinceMs: null,
+    };
+  }
+  return {
+    accumulatedMs: carried,
+    lastTickAtMs: nowMs,
+    wasHeld: false,
+    nonHeldSinceMs,
+  };
+}
 
 /**
  * Resident memory one Node process holds beyond its V8 heap ceiling, in MiB:
@@ -391,6 +508,11 @@ export interface RunFootprintPlan {
   readonly hookKey?: string;
   /** The class plan, when a measured peak lowered the charge below it (T14281). */
   readonly planBytes?: number;
+  /**
+   * Hard process-tree physical footprint ceiling enforced by the runner
+   * watchdog, in bytes (T15243: 1.5 GiB for `--class light`).
+   */
+  readonly treeCeilingBytes?: number;
 }
 
 /** A hook's content key and its measured peak, when measured (T13921). */
@@ -517,6 +639,41 @@ export function planRunFootprint(
   },
   options: RunFootprintOptions = {},
 ): RunFootprintPlan {
+  // T15243 + D11296 Q9: bounded `--class light` (aliases `lint`, `check`):
+  // 512 MiB static budget for native linters or 1 GiB for single-file unit
+  // tests / Node linters, calibrating to max(4 MiB, ceil(peak * 1.5)) once
+  // measured, with 1 GiB V8 heap, 1 worker, and 1.5 GiB tree ceiling.
+  if (cls === 'light') {
+    const nativeTool = nativeLightToolOf(argv);
+    const staticBytes = nativeTool !== null ? LIGHT_NATIVE_FOOTPRINT_BYTES : LIGHT_FOOTPRINT_BYTES;
+    const baseReason =
+      nativeTool !== null
+        ? `light plan (${nativeTool} native linter)`
+        : 'light plan (bounded 1 GiB heap, 1 worker, 1.5 GiB tree ceiling)';
+    const commandKey = commandChargeKey(options.projectRoot ?? cwd, argv);
+    const commandPeak =
+      commandKey === null ? null : (options.commandPeak ?? ((k) => readCountedPeak(k)))(commandKey);
+    const charged =
+      commandPeak !== null
+        ? Math.min(
+            staticBytes,
+            Math.max(LIGHT_CALIBRATED_MIN_BYTES, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)),
+          )
+        : staticBytes;
+    const { overlay, resources } = planLightToolEnv(env, totalRamGib);
+    return {
+      overlay,
+      resources: withProjectOverrides(resources, overlay, cwd),
+      footprintBytes: charged,
+      footprintReason:
+        commandPeak !== null && charged !== staticBytes
+          ? `${baseReason}, calibrated peak ${gib(commandPeak)} × ${LIGHT_CALIBRATED_MARGIN}`
+          : baseReason,
+      namedFiles: null,
+      treeCeilingBytes: LIGHT_TREE_CEILING_BYTES,
+      ...(commandKey !== null ? { hookKey: commandKey } : {}),
+    };
+  }
   const aliasOf: GitAliasLookup =
     options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
   let scope = cls === 'full-build' ? null : runFootprint(argv, aliasOf);
@@ -668,6 +825,7 @@ function withProjectOverrides(
 
 /** Governor classes whose admission is the ledger's. */
 export const LEDGER_CLASSES: ReadonlySet<ResourceClass> = new Set<ResourceClass>([
+  'light',
   'test-run',
   'scoped-build',
   'full-build',
@@ -689,6 +847,7 @@ export function isLedgerClass(cls: ResourceClass): boolean {
  * @param totalBytes - physical RAM. @defaultValue os.totalmem()
  */
 export function footprintForClass(cls: ResourceClass, totalBytes: number = totalmem()): number {
+  if (cls === 'light') return LIGHT_FOOTPRINT_BYTES;
   return isLedgerClass(cls) ? heavyRunFootprintBytes(totalBytes) : LIGHT_FOOTPRINT_BYTES;
 }
 
@@ -780,6 +939,11 @@ export interface LedgerEntry {
   readonly chargedBytes?: number;
   /** The largest tree RSS measured while admitted (T14116). */
   readonly measuredPeakBytes?: number;
+  /**
+   * True for a bounded `--class light` run with enforced heap, single-worker,
+   * and 1.5 GiB tree ceiling (T15243, D11296 Q9 Option C).
+   */
+  readonly boundedLight?: boolean;
 }
 
 /** A holder's child process: its pid and start time (`null` when `ps` could not say). */
@@ -855,7 +1019,9 @@ function isEntry(v: unknown): v is LedgerEntry {
     Array.isArray(e.toolGroups) &&
     (e.chargedBytes === undefined ||
       (typeof e.chargedBytes === 'number' && Number.isFinite(e.chargedBytes))) &&
-    (e.planBytes === undefined || (typeof e.planBytes === 'number' && Number.isFinite(e.planBytes)))
+    (e.planBytes === undefined ||
+      (typeof e.planBytes === 'number' && Number.isFinite(e.planBytes))) &&
+    (e.boundedLight === undefined || typeof e.boundedLight === 'boolean')
   );
 }
 
@@ -875,6 +1041,11 @@ interface CachedPressure {
   readonly memAvailableBytes?: number | null;
   /** Memory was critical ({@link isCriticalMemory}, T14206). Absent in caches written before it. */
   readonly critical?: boolean;
+  /**
+   * Memory was critical for bounded `--class light` ({@link isCriticalMemoryForLight},
+   * T15243, D11296 Q9 Option C). Absent in caches written before it.
+   */
+  readonly criticalForLight?: boolean;
 }
 
 /** The ledger file, read. */
@@ -902,6 +1073,7 @@ function isCachedPressure(v: unknown): v is CachedPressure {
     typeof c.sampledAtMs === 'number' &&
     (c.backoff === undefined || typeof c.backoff === 'boolean') &&
     (c.critical === undefined || typeof c.critical === 'boolean') &&
+    (c.criticalForLight === undefined || typeof c.criticalForLight === 'boolean') &&
     (c.memAvailableBytes === undefined ||
       c.memAvailableBytes === null ||
       typeof c.memAvailableBytes === 'number') &&
@@ -1382,6 +1554,11 @@ export interface PassContext {
    * refuses, not even a small run starts through the latch.
    */
   readonly criticalMemory?: boolean;
+  /**
+   * Memory is critical for bounded `--class light` ({@link isCriticalMemoryForLight},
+   * T15243, D11296 Q9 Option C). Defaults to {@link criticalMemory} when absent.
+   */
+  readonly criticalMemoryForLight?: boolean;
 }
 
 /**
@@ -1453,31 +1630,49 @@ function admitOneWhenIdle(
 }
 
 /**
- * The progress guarantee while the memory gate refuses (T14206): one small
- * run at a time passes the latch, in queue order, when its charge fits the
- * reclaimable memory.
+ * The progress guarantee while the memory gate refuses (T14206, T15243): one
+ * small run at a time passes the latch, in queue order, when its charge fits
+ * the reclaimable memory.
  *
+ * - A bounded `--class light` run (`boundedLight === true`, T15243, D11296 Q9
+ *   Option C) passes whenever `criticalMemoryForLight !== true` and
+ *   `reclaimableBytes >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES` (2 GiB), even
+ *   when macOS dynamic swap >= 90% at `warning` level with >= 4 GiB reclaimable.
  * - A light run (charged {@link LIGHT_FOOTPRINT_BYTES} or less, not lowered
  *   from a heavier plan: a git push with no heavy hook, a global install,
- *   biome on named paths) passes whatever else CLEO runs.
- * - A run whose measured charge (T14281) is under {@link LIGHT_FOOTPRINT_BYTES}
- *   passes only while CLEO holds nothing: the pressure is someone else's.
+ *   biome on named paths) passes while `criticalMemory !== true`.
+ * - A run whose measured charge (T14281) is at or below
+ *   {@link LIGHT_FOOTPRINT_BYTES} (`<= LIGHT_FOOTPRINT_BYTES`, fixed in T15243)
+ *   passes while CLEO holds nothing and `criticalMemory !== true`.
  *
  * Larger waiters keep waiting, and get the external-pressure verdict (T14282).
- * The caller leaves this out while memory is critical.
  *
  * @param entries - the ledger.
  * @param ctx - the pass context (capacity, clock, reclaimable memory).
  */
 function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContext): LedgerEntry[] {
   if (entries.some((e) => e.state === 'admitted' && e.admittedBy === 'latch')) return [...entries];
+  const criticalGeneral = ctx.criticalMemory === true;
+  const criticalLight = ctx.criticalMemoryForLight ?? criticalGeneral;
+  if (criticalGeneral && criticalLight) return [...entries];
   const idle = (ctx.foreign?.count ?? 0) === 0 && !entries.some((e) => e.state === 'admitted');
+  const reclaimable = ctx.reclaimableBytes;
+  const lightReclaimableOk =
+    typeof reclaimable === 'number' && reclaimable >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES;
+  const boundedLight = (e: LedgerEntry): boolean =>
+    e.boundedLight === true &&
+    !criticalLight &&
+    lightReclaimableOk &&
+    e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const light = (e: LedgerEntry): boolean =>
-    e.planBytes === undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+    !criticalGeneral &&
+    e.boundedLight !== true &&
+    e.planBytes === undefined &&
+    e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const measuredSmall = (e: LedgerEntry): boolean =>
-    e.planBytes !== undefined && e.footprintBytes < LIGHT_FOOTPRINT_BYTES;
+    !criticalGeneral && e.planBytes !== undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const candidates = entries.filter(
-    (e) => e.state === 'waiting' && (light(e) || (idle && measuredSmall(e))),
+    (e) => e.state === 'waiting' && (boundedLight(e) || light(e) || (idle && measuredSmall(e))),
   );
   const fitting = firstFittingWaiter(
     candidates,
@@ -1694,9 +1889,9 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       const idle = admitOneWhenIdle(entries, ctx, entries);
       if (idle.some((e, i) => e !== entries[i])) return idle;
     }
-    // T14206: a small run passes the latch, one at a time, unless memory is
-    // critical; above the refuse line that is all that starts.
-    return ctx.criticalMemory === true ? [...entries] : admitSmallThroughLatch(entries, ctx);
+    // T14206 + T15243: a small or bounded `--class light` run passes the latch,
+    // one at a time, unless memory is critical for its tier.
+    return admitSmallThroughLatch(entries, ctx);
   }
   if (ctx.backoff === true) {
     // T14098: pressure cannot pause a never-paused run later, so at backoff it
@@ -2317,6 +2512,8 @@ export interface AdmissionRequest {
   readonly urgent?: boolean;
   /** Never paused once running: at backoff it starts only by the idle rule (T14098). */
   readonly neverPause?: boolean;
+  /** Bounded `--class light` run (T15243, D11296 Q9 Option C). */
+  readonly boundedLight?: boolean;
 }
 
 /** How to wait, and where to report. */
@@ -2359,6 +2556,11 @@ export interface AdmitOptions {
   readonly facts?: ProcessFacts;
   /** Pid probe for liveness (tests). */
   readonly probe?: PidProbe;
+  /**
+   * Process-table reader for wait-cycle detection in holder reports (tests, T15301).
+   * @defaultValue reads the host process table via `ps`
+   */
+  readonly processTable?: () => ReadonlyMap<number, { ppid: number; command: string }> | null;
   /** The requesting pid (tests). @defaultValue process.pid */
   readonly pid?: number;
   /** Clock (tests). @defaultValue Date.now */
@@ -2576,19 +2778,21 @@ async function sampleShare(
       reading,
       sampledAtMs: nowMs,
       backoff,
-      memAvailableBytes: sample.memAvailableBytes,
+      memAvailableBytes: sample.darwinMemory?.reclaimableBytes ?? sample.memAvailableBytes,
       critical: isCriticalMemory(sample),
+      criticalForLight: isCriticalMemoryForLight(sample),
     },
   };
 }
 
 /**
- * A refusing reading with the host's largest memory users (T13914), reusing
- * the last probe for {@link TOP_MEMORY_REUSE_MS} (a failed one for
+ * A refusing reading with the host's largest memory users (T13914, T15243),
+ * reusing the last probe for {@link TOP_MEMORY_REUSE_MS} (a failed one for
  * {@link TOP_MEMORY_FAILED_REUSE_MS}) so a long refusal costs one probe per
- * window, not one per pass. Only a waiting admission probes (`probe`);
- * release, reap and remove carry the last list forward and never run the
- * probe (T13964).
+ * window, not one per pass. Multi-process apps (e.g. multiple Roblox Studio
+ * windows) are aggregated after filtering out CLEO's own processes. Only a
+ * waiting admission probes (`probe`); release, reap and remove carry the last
+ * list forward and never run the probe (T13964).
  */
 function withTopConsumers(
   reading: MemoryPressureReading,
@@ -2608,12 +2812,18 @@ function withTopConsumers(
   if (cleoEntries === null) {
     return last !== undefined ? { ...reading, topConsumers: last } : reading;
   }
-  // Ask for more than are named: CLEO's own runs are left out (T13965).
-  const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 3)))();
+  // Ask for enough raw rows so multi-process apps aggregate accurately after
+  // leaving out CLEO's own runs (T13965, T15243).
+  const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 10)))();
   const outside = probed === null ? null : outsideCleo(probed, cleoEntries, opts);
   const cwdOf = opts.cwdOf ?? (opts.topMemory === undefined ? processCwds : undefined);
-  const processes =
-    outside === null || cwdOf === undefined ? outside : withProjects(outside, cwdOf);
+  const named =
+    outside === null
+      ? null
+      : cwdOf === undefined
+        ? outside
+        : withProjects(outside.slice(0, TOP_MEMORY_COUNT * 5), cwdOf);
+  const processes = named === null ? null : aggregateMemoryConsumers(named, TOP_MEMORY_COUNT);
   return {
     ...reading,
     topConsumers:
@@ -2626,7 +2836,9 @@ function withTopConsumers(
 /**
  * The memory users outside CLEO's own runs (T13965): a ledger entry's pid,
  * a process in one of its tool groups, and this process are CLEO's, so a
- * wait names what else took the memory. At most {@link TOP_MEMORY_COUNT}.
+ * wait names what else took the memory. Returned un-truncated so callers can
+ * aggregate multi-process apps before taking the top {@link TOP_MEMORY_COUNT}
+ * (T15243).
  */
 function outsideCleo(
   processes: readonly MemoryConsumer[],
@@ -2636,18 +2848,16 @@ function outsideCleo(
   const pids = new Set([opts.pid ?? process.pid, ...entries.map((e) => e.pid)]);
   const left = processes.filter((p) => !pids.has(p.pid));
   const groups = new Set(entries.flatMap((e) => e.toolGroups));
-  if (groups.size === 0) return left.slice(0, TOP_MEMORY_COUNT);
+  if (groups.size === 0) return left;
   // One `ps` for every candidate's group, never one per process (T13965).
   const injected = opts.facts?.groupOf;
   const batch = injected === undefined ? processGroupsOf(left.map((p) => p.pid)) : null;
   const groupOf = (pid: number): number | undefined =>
     batch !== null ? batch.get(pid) : (injected?.(pid) ?? undefined);
-  return left
-    .filter((p) => {
-      const g = groupOf(p.pid);
-      return g === undefined || !groups.has(g);
-    })
-    .slice(0, TOP_MEMORY_COUNT);
+  return left.filter((p) => {
+    const g = groupOf(p.pid);
+    return g === undefined || !groups.has(g);
+  });
 }
 
 function isFresh(cached: CachedPressure, nowMs: number): boolean {
@@ -2710,6 +2920,7 @@ function reapAndSchedule(
       reclaimableBytes: reading?.memAvailableBytes ?? cached?.memAvailableBytes ?? null,
       backoff: cached?.backoff === true,
       criticalMemory: cached?.critical === true,
+      criticalMemoryForLight: cached?.criticalForLight ?? cached?.critical === true,
     }),
     foreign,
     pressure: sampled ?? doc.pressure,
@@ -2812,7 +3023,12 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     nonce: randomBytes(12).toString('hex'),
     pid,
     host: hostname(),
-    startedAt: pid === process.pid ? ownProcessStartedAt() : probe.startedAt(pid),
+    startedAt:
+      opts.probe !== undefined
+        ? opts.probe.startedAt(pid)
+        : pid === process.pid
+          ? ownProcessStartedAt()
+          : probe.startedAt(pid),
     label: req.label,
     // T14208: never persist an environment assignment or a secret.
     command: redactCommandLine(req.command ?? process.argv.slice(1).join(' ')),
@@ -2833,6 +3049,7 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     ...(req.exclusive === true ? { exclusive: true } : {}),
     ...(req.urgent === true ? { priority: 'urgent' as const } : {}),
     ...(req.neverPause === true ? { neverPause: true } : {}),
+    ...(req.boundedLight === true ? { boundedLight: true } : {}),
   };
 
   const deadline = t0 + timeoutMs;
@@ -2988,13 +3205,23 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     let lastKeepAliveAt = Number.NEGATIVE_INFINITY;
     let reading = first.reading;
     let seenDoc = first.doc;
-    // T14282: since when the gate has refused above its refuse line while CLEO
-    // held nothing. The pressure is then another program's: say so and stop.
-    let externalSince: number | null = null;
+    // T14282 + T15243: cumulative time held by external memory pressure
+    // (ignores latch-admitted light runs and tolerates brief <30s flickers).
+    let externalHold = INITIAL_EXTERNAL_HOLD;
     const externalAfterMs = opts.externalPressureAfterMs ?? EXTERNAL_PRESSURE_AFTER_MS;
     for (;;) {
-      externalSince = externallyHeld(reading, seenDoc) ? (externalSince ?? now()) : null;
-      if (reading !== null && externalSince !== null && now() - externalSince >= externalAfterMs) {
+      const tickNow = now();
+      const liveReading = reading !== null ? (seenDoc.pressure?.reading ?? reading) : null;
+      externalHold = updateExternalHold(
+        externalHold,
+        isExternallyHeld(liveReading, seenDoc.entries, seenDoc.foreign.length),
+        tickNow,
+      );
+      if (
+        liveReading !== null &&
+        externalHold.wasHeld &&
+        externalHold.accumulatedMs >= externalAfterMs
+      ) {
         const raced = await leave();
         checkQueue();
         if (raced !== null)
@@ -3002,8 +3229,8 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
         return {
           admitted: false,
           refusal: {
-            ...refusal(seenDoc, reading),
-            externalPressure: externalPressureDetails(reading, now() - t0),
+            ...refusal(seenDoc, liveReading),
+            externalPressure: externalPressureDetails(liveReading, now() - t0),
           },
         };
       }
@@ -3012,14 +3239,30 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
         await opts.keepAlive().catch(() => undefined);
         checkQueue();
       }
-      // T13965: the first waiting line already says when the wait gives up.
-      if (reading !== null) {
-        opts.memoryPressure?.waiting(reading, now() - t0, timeoutMs - (now() - t0));
+      // T13965 + T15243: report queue position (position N of M) and live
+      // aggregated external holders immediately on t=0 and each notice interval.
+      if (liveReading !== null) {
+        opts.memoryPressure?.waiting(
+          liveReading,
+          now() - t0,
+          timeoutMs - (now() - t0),
+          queuePositionOf(seenDoc.entries, entry, now()),
+        );
       }
       if (now() - lastReportAt >= LEDGER_HOLDER_REPORT_MS && opts.notice) {
         lastReportAt = now();
         opts.notice(
-          holderReport(first.doc, entry, pid, now() - t0, capacityBytes, now(), timeoutMs, probe),
+          holderReport(
+            seenDoc,
+            entry,
+            pid,
+            now() - t0,
+            capacityBytes,
+            now(),
+            timeoutMs,
+            probe,
+            opts.processTable,
+          ),
         );
       }
       const remaining = timeoutMs - (now() - t0);
@@ -3112,14 +3355,42 @@ function passDue(
   return opts.sample !== undefined || pressure === null || !isFresh(pressure, nowMs);
 }
 
+/** Compute 1-based queue position and total waiting count for `mine` from `entries` (T15243). */
+function queuePositionOf(
+  entries: readonly LedgerEntry[],
+  mine: LedgerEntry,
+  nowMs: number,
+): MemoryGateQueuePosition {
+  const ahead = waitingAhead(entries, mine, nowMs);
+  const waitingCount = entries.filter((e) => e.state === 'waiting').length;
+  const includesMine = entries.some((e) => e.id === mine.id && e.state === 'waiting');
+  return {
+    position: ahead + 1,
+    total: Math.max(ahead + 1, includesMine ? waitingCount : waitingCount + 1),
+  };
+}
+
 /**
  * Whether the memory gate holds the queue for a program outside CLEO
- * (T14282): it refuses above its refuse line (not merely latched below it),
- * and CLEO holds nothing — no admitted run, no entry of another CLEO version.
+ * (T14282, T15243): it refuses above its refuse line (not merely latched below
+ * it), and CLEO holds no blocking run — ignoring small/bounded light runs
+ * admitted through the latch (`admittedBy === 'latch'`) so light checks cannot
+ * reset a heavy waiter's external-pressure fail-fast timer.
+ *
+ * @param reading - Current memory gate reading, or `null` when admitting.
+ * @param entries - Current ledger entries.
+ * @param foreignCount - Count of entries from another CLEO version.
+ * @returns `true` when external memory pressure holds heavy waiters.
  */
-function externallyHeld(reading: MemoryPressureReading | null, doc: LedgerDoc): boolean {
+export function isExternallyHeld(
+  reading: MemoryPressureReading | null,
+  entries: readonly LedgerEntry[],
+  foreignCount = 0,
+): boolean {
   if (reading === null || isLatchedBelowRefuse(reading)) return false;
-  return doc.foreign.length === 0 && !doc.entries.some((e) => e.state === 'admitted');
+  return (
+    foreignCount === 0 && !entries.some((e) => e.state === 'admitted' && e.admittedBy !== 'latch')
+  );
 }
 
 /**
@@ -3141,6 +3412,8 @@ export function externalPressureDetails(
       rssBytes: p.footprintBytes,
       // Read back from the shared ledger file: only a string is a project.
       ...(typeof p.project === 'string' && p.project !== '' ? { project: p.project } : {}),
+      ...(typeof p.count === 'number' && p.count > 1 ? { count: p.count } : {}),
+      ...(Array.isArray(p.pids) && p.pids.length > 1 ? { pids: p.pids } : {}),
     })),
     expectedAdmitAt: null,
     waitedMs,
@@ -3203,6 +3476,10 @@ function holderReport(
   nowMs: number,
   timeoutMs: number,
   probe: PidProbe,
+  readProcessTable: () => ReadonlyMap<
+    number,
+    { ppid: number; command: string }
+  > | null = processTable,
 ): string {
   const holders = doc.entries.filter((e) => e.state === 'admitted');
   const used = budgetLoad(doc, capacityBytes).bytes;
@@ -3220,7 +3497,7 @@ function holderReport(
         `gives up in ${age(Math.max(0, timeoutMs - waitedMs))}.`,
     );
   }
-  const table = holders.length > 0 ? processTable() : null;
+  const table = holders.length > 0 ? readProcessTable() : null;
   const cycle = table ? suspectCycle(pid, holders, table) : null;
   if (cycle) lines.push(cycle);
   return lines.join(' ');

@@ -23,6 +23,11 @@ const INPUT_SCHEMA: JsonSchema = {
       properties: {
         query: { type: 'string', description: 'Free-text search query.' },
         limit: { type: 'number', description: 'Maximum hits to return.' },
+        includePartial: {
+          type: 'boolean',
+          description:
+            'Include labeled partial lexical matches after complete hits. Defaults to false.',
+        },
         tables: {
           type: 'array',
           items: { type: 'string' },
@@ -43,7 +48,8 @@ const OUTPUT_SCHEMA: JsonSchema = {
       type: 'object',
       properties: {
         results: { type: 'array', description: 'Compact BRAIN hits.' },
-        total: { type: 'number', description: 'Total matches before limit.' },
+        total: { type: 'number', description: 'Number of returned matches.' },
+        partialMatches: { type: 'object', description: 'Coverage and opt-in for partial hits.' },
         tokensEstimated: { type: 'number', description: 'Approximate token cost.' },
       },
     },

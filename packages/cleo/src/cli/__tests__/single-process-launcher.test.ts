@@ -21,7 +21,12 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { installLauncher, NODE_SHEBANG, SH_SHEBANG } from '../../../bin/install-launcher.js';
+import {
+  DASH_SHEBANG,
+  installLauncher,
+  NODE_SHEBANG,
+  SH_SHEBANG,
+} from '../../../bin/install-launcher.js';
 
 const BIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../bin');
 const posix = process.platform !== 'win32';
@@ -38,7 +43,13 @@ function installedPkg(cliSource: string, heapMb = 512): string {
   const pkg = join(dir, 'node_modules', '@cleocode', 'cleo');
   mkdirSync(join(pkg, 'bin'), { recursive: true });
   mkdirSync(join(pkg, 'dist', 'cli'), { recursive: true });
-  for (const f of ['cleo.js', 'heap-cap.js', 'launcher.sh', 'install-launcher.js']) {
+  for (const f of [
+    'cleo.js',
+    'heap-cap.js',
+    'launcher.sh',
+    'install-launcher.js',
+    'warm-commands.js',
+  ]) {
     copyFileSync(join(BIN_DIR, f), join(pkg, 'bin', f));
   }
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
@@ -74,6 +85,30 @@ const REPORT_PROCESS =
   'process.stdout.write(JSON.stringify({ execArgv: process.execArgv, parent }));\n';
 
 describe.runIf(posix)('installed launcher (T15072)', () => {
+  it('installs a matching bundled client and drops it if the binary disappears', () => {
+    const bin = installedPkg("process.stdout.write('node');");
+    const pkg = dirname(dirname(bin));
+    copyFileSync(join(BIN_DIR, 'warm-client.js'), join(pkg, 'bin', 'warm-client.js'));
+    const native = join(pkg, 'bin', 'native', `warm-linux-${process.arch}`);
+    mkdirSync(native, { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module', version: '1' }));
+    writeFileSync(
+      join(native, 'cleo-warm'),
+      `#!/bin/sh
+if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native; fi
+`,
+    );
+    installLauncher(pkg, { platform: 'linux' });
+    expect(exec(bin, ['list'], { CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' }).stdout).toBe(
+      'native\n',
+    );
+    expect(exec(bin, ['list'], { CLEO_WARM: '0' }).stdout).toBe('node');
+    expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
+    rmSync(join(native, 'cleo-warm'));
+    installLauncher(pkg, { platform: 'linux' });
+    expect(exec(bin, ['list'], { CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' }).stdout).toBe('node');
+  });
+
   it('runs a store command in exactly one node process, under the install-time cap', () => {
     const run = exec(installedPkg(REPORT_PROCESS), ['show', 'T1']);
     expect(run.status).toBe(0);
@@ -242,6 +277,13 @@ describe('installLauncher (T15072)', () => {
     const twice = readFileSync(bin, 'utf8').split('\n');
     expect(twice[1]).toContain('CLEO_LAUNCH_HEAP_MB=2048;');
     expect(twice.slice(2)).toEqual(original.slice(1));
+    if (process.platform === 'darwin') {
+      installLauncher(dirname(dirname(bin)), { platform: 'darwin', heapMb: 1024 });
+      const mac = readFileSync(bin, 'utf8').split('\n');
+      expect(mac[0]).toBe(DASH_SHEBANG);
+      expect(mac[1]).toContain('CLEO_LAUNCH_HEAP_MB=1024;');
+      expect(mac.slice(2)).toEqual(original.slice(1));
+    }
   });
 
   it('never runs on Windows, in a source checkout, or over an unknown shim', () => {

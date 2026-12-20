@@ -241,7 +241,9 @@ function main() {
   for (const e of entries) {
     if (e.isSubCommand) continue;
     const prev = topLevelByName.get(e.name);
-    if (prev && prev.exportName !== e.exportName) {
+    // Same export name in two files is a collision too (T15166: two
+    // `orchestratorCommand` exports both claimed `orchestrator`).
+    if (prev && (prev.exportName !== e.exportName || prev.importPath !== e.importPath)) {
       console.error(
         `generate-command-manifest: duplicate command name "${e.name}" — ` +
           `${prev.exportName} (${prev.importPath}) and ${e.exportName} (${e.importPath})`,
@@ -310,12 +312,24 @@ export interface CommandManifestEntry {
 
   // T14857: the dispatch table lives in its own module that only the tool tree
   // imports, so the startup manifest (and index.js) stays as small as before.
+  // cli/index.ts also installs root aliases and an eager version command.
+  // Discover them here without importing the CLI entrypoint or changing startup.
+  const cli = readFileSync(join(PKG_ROOT, 'src/cli/index.ts'), 'utf8');
+  const toolEntries = [...entries];
+  for (const [, name, primary] of cli.matchAll(/^alias\(['"]([^'"]+)['"],\s*['"](\w+)['"]\);/gm)) {
+    const target = entries.find((entry) => entry.exportName === primary);
+    if (!target) throw new Error('Unknown root alias target ' + primary);
+    toolEntries.push({ ...target, name });
+  }
+  const inline = /subCommands\[['"]version['"]\]\s*=\s*defineCommand\(\{\s*meta:\s*\{([^}]+)\}/.exec(cli);
+  const versionDescription = inline && DESC_RE.exec(inline[1])?.[2];
+  if (!versionDescription) throw new Error('Missing inline version command metadata in cli/index.ts');
   const index = [
     TOOL_INDEX_BANNER,
     '',
     'export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [',
   ];
-  for (const e of entries) {
+  for (const e of toolEntries) {
     const desc = e.description.replace(/'/g, "\\'");
     index.push(
       '  {',
@@ -326,8 +340,12 @@ export interface CommandManifestEntry {
       '  },',
     );
   }
-  index.push('] as const;', '');
-  writeOrCheck(TOOL_INDEX_FILE, formatSource(index.join('\n')), entries.length);
+  index.push(
+    "  { name: 'version', description: " + JSON.stringify(versionDescription) + ', dispatches: [],',
+    "    load: async () => ({ meta: { name: 'version' } }) },",
+    '] as const;', '',
+  );
+  writeOrCheck(TOOL_INDEX_FILE, formatSource(index.join('\n')), toolEntries.length + 1);
 }
 
 const TOOL_INDEX_BANNER = ['/**',

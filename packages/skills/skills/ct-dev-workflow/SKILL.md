@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.20.0
+version: 3.24.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.20.0
+  version: 3.24.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-16
+  lastReviewed: 2026-12-20
   stability: stable
 ---
 
@@ -420,12 +420,35 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
-`cleo resume` matches open PRs to local branches by same-repository head ref.
-Check the PR head SHA before using its review verdict. Local commits may still
-be unpushed. The Git inventory flags mismatched Closes lines separately from Refs.
+For mailbox context, `cleo resume` reads up to ten in-flight task IDs in one
+project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
+warning means coverage is incomplete. Check the installed AgentMBX version and
+the active identity before concluding that no mail exists. Read the referenced
+message before acting on its subject. Legacy AgentMBX text searches cannot
+verify project scope and produce a warning. Mailbox results are never cached.
 
-`cleo merge train` does the merging (dry run by default; `--execute` acts). It
-merges an open PR only on the exact head that was reviewed (pinned with
+Check `mergeQueue.listing` before counting PRs. A `live` result comes from GitHub
+and `cached` reuses a snapshot for up to 30 seconds. If `mergeQueue.available` is false, use any listed heads for navigation
+only. Check `mergeQueue.reason` before retrying. An unavailable or disabled
+listing leaves the number of open PRs unknown. If `possiblyTruncated` is
+true, check the remaining PRs on GitHub before planning merge order. For
+cached task links, use `cleo review links` and verify heads independently.
+
+`cleo resume` matches open PRs to local branches by same-repository head ref.
+It reads Git, GitHub, mailbox intent and orphan reconciliation concurrently,
+each with its own deadline. PR snapshots can be up to 30 seconds old. Each Git
+probe gets its own deadline, and failed Git probes collapse into one summary
+warning. Check `warnings` and use `cleo merge train` for a fresh check before
+relying on the reviewed head. Local commits may still be unpushed. The Git
+inventory flags mismatched Closes lines separately from Refs.
+
+`cleo merge train` previews up to three PRs concurrently and returns decisions
+in PR number order. Detailed resume uses the same preview. It can read migration
+files from the exact local commit for a same-repository PR. Branch tips and
+unavailable files still come from GitHub.
+
+`cleo merge train --execute` handles one PR at a time and checks the lock
+before each PR. It merges only the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each
 run's latest attempt, the review check passes and `done --from-merge --dry-run`
 says nothing waits, is refused or is unmapped (a task id this store does not hold). An infra-only red (runner shutdown, cancel)

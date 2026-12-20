@@ -13,8 +13,9 @@
  * @task T14997
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { delimiter, join, resolve } from 'node:path';
 import type {
   LinkedPr,
   ResumeBranch,
@@ -25,8 +26,41 @@ import type {
   ResumeWait,
   TaskWaitingOn,
 } from '@cleocode/contracts';
+import { getCleoPlatformPaths } from '@cleocode/paths';
+import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
+import type { MbxRunResult } from '../orchestrate/agentmbx.js';
+import { atomicWrite } from '../store/atomic.js';
 
-const execFileAsync = promisify(execFile);
+/** One short-lived, private PR snapshot per project. Mailbox access must be checked live. */
+export function resumePrCache(projectRoot: string, scope: readonly (string | undefined)[]) {
+  const digest = (keys: readonly (string | undefined)[]) =>
+    createHash('sha256').update(JSON.stringify(keys)).digest('hex');
+  const file = join(getCleoPlatformPaths().cache, 'resume', digest([projectRoot, 'prs']) + '.json');
+  const key = digest(scope);
+  let capturedAt: number | undefined;
+  return {
+    async read<T>(decode: (data: string) => T): Promise<T | undefined> {
+      try {
+        const { at, value, identity } = JSON.parse(await readFile(file, 'utf8'));
+        const age = Date.now() - at;
+        if (identity === key && age >= 0 && age < 30_000 && typeof value === 'string') {
+          const decoded = decode(value);
+          if (decoded !== undefined) capturedAt = at;
+          return decoded;
+        }
+      } catch {
+        // A missing or damaged cache is a live read.
+      }
+      return undefined;
+    },
+    async write(value: string) {
+      capturedAt ??= Date.now();
+      await atomicWrite(file, JSON.stringify({ at: capturedAt, identity: key, value }), {
+        mode: 0o600,
+      }).catch(() => undefined);
+    },
+  };
+}
 
 /** Longest intent line kept. */
 export const INTENT_TEXT_MAX = 240;
@@ -34,7 +68,7 @@ export const INTENT_TEXT_MAX = 240;
 /** Decisions kept per task. */
 const DECISIONS_PER_TASK = 5;
 
-/** Tasks the mbx reader searches per board page (one agentmbx call each). */
+/** Tasks the mbx reader searches per board page in one lease. */
 export const MBX_TASKS_MAX = 10;
 
 /** One line, collapsed and cut to {@link INTENT_TEXT_MAX}. */
@@ -115,17 +149,71 @@ export interface HeadCommit {
  * @returns The commit, or null when git cannot read it.
  */
 export async function readHeadCommit(branch: ResumeBranch): Promise<HeadCommit | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', branch.worktreePath, 'log', '-1', '--format=%h%x1f%cI%x1f%s', branch.head || 'HEAD'],
-      { timeout: 3_000 },
+  const result = await runBoundedGit(
+    ['log', '-1', '--format=%h%x1f%cI%x1f%s', branch.head || 'HEAD'],
+    {
+      cwd: branch.worktreePath,
+      deadline: Date.now() + 2000,
+    },
+  );
+  if (result.code !== 0 || result.overflowed || result.timedOut) return null;
+  const [sha, at, subject] = result.stdout.trim().split('\x1f');
+  return sha && subject ? { sha, at: isoOf(at), subject } : null;
+}
+
+/**
+ * Read head commits for all in-flight task branches in one batched `git show`
+ * call when SHAs are already known from the worktree listing, falling back to
+ * {@link readHeadCommit} only for branches without a known SHA or missing from
+ * the batch (T15265).
+ *
+ * @param projectRoot - Repository root sharing the worktree object database.
+ * @param entries - Task ids with their resolved worktree branches.
+ * @returns Resolved head commits by task id and whether any branch read failed.
+ */
+export async function readHeadCommits(
+  projectRoot: string,
+  entries: ReadonlyArray<{ id: string; branch: ResumeBranch }>,
+): Promise<{ commits: Map<string, HeadCommit>; unavailable: boolean }> {
+  const commits = new Map<string, HeadCommit>();
+  if (entries.length === 0) return { commits, unavailable: false };
+  const shas = [
+    ...new Set(
+      entries
+        .map((e) => e.branch.head)
+        .filter((sha): sha is string => typeof sha === 'string' && /^[0-9a-f]{7,40}$/i.test(sha)),
+    ),
+  ];
+  const byFullSha = new Map<string, HeadCommit>();
+  if (shas.length > 0) {
+    const res = await runBoundedGit(
+      ['show', '--no-patch', '--format=%H%x1f%h%x1f%cI%x1f%s', ...shas],
+      { cwd: projectRoot, deadline: Date.now() + 2000 },
     );
-    const [sha, at, subject] = stdout.trim().split('\x1f');
-    return sha && subject ? { sha, at: isoOf(at), subject } : null;
-  } catch {
-    return null;
+    if (res.code === 0 && !res.overflowed && !res.timedOut) {
+      for (const row of res.stdout.split('\n')) {
+        if (!row) continue;
+        const [full, short, at, subject] = row.split('\x1f');
+        if (full && short && subject) byFullSha.set(full, { sha: short, at: isoOf(at), subject });
+      }
+    }
   }
+  const missing: Array<{ id: string; branch: ResumeBranch }> = [];
+  for (const entry of entries) {
+    const hit = entry.branch.head ? byFullSha.get(entry.branch.head) : undefined;
+    if (hit) commits.set(entry.id, hit);
+    else missing.push(entry);
+  }
+  let unavailable = false;
+  if (missing.length > 0) {
+    const { runWithConcurrency } = await import('../lib/concurrency.js');
+    await runWithConcurrency(missing, 6, async ({ id, branch }) => {
+      const commit = await readHeadCommit(branch);
+      if (commit) commits.set(id, commit);
+      else unavailable = true;
+    });
+  }
+  return { commits, unavailable };
 }
 
 /** Everything the intent of one task is built from. */
@@ -298,7 +386,16 @@ export function mbxIntentFromSearch(stdout: string): ResumeIntentEntry | null {
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return null;
+    // 0.5.83 prints summaryLine even with --json. Only accept complete CLI headers.
+    parsed = stdout.split(/\r?\n/).flatMap((row) => {
+      const match =
+        /^([0-9A-HJKMNP-TV-Z]{26}) {2}(\d{4}-\d\d-\d\dT\d\d:\d\dZ) {2}(\S+@\S+)(?: on behalf of \S+)? → \S+ {2}\[[^\]]+\] {2}(.+)$/.exec(
+          row,
+        );
+      if (!match || !isoOf(match[2])) return [];
+      const [, id, ts, from, subject] = match;
+      return [{ id, ts, from, subject }];
+    });
   }
   const container = parsed as { messages?: unknown; results?: unknown } | null;
   const list = Array.isArray(parsed)
@@ -317,7 +414,9 @@ export function mbxIntentFromSearch(stdout: string): ResumeIntentEntry | null {
       subject: field(h, ['subject', 'snippet', 'title']),
     }))
     .filter((h) => h.subject !== null)
-    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
+    .sort(
+      (a, b) => (b.at ?? '').localeCompare(a.at ?? '') || (b.id ?? '').localeCompare(a.id ?? ''),
+    );
   const top = hits[0];
   if (!top?.subject) return null;
   return {
@@ -328,47 +427,237 @@ export function mbxIntentFromSearch(stdout: string): ResumeIntentEntry | null {
   };
 }
 
+/** Decode the leased task page as one unit. A missing row is not an explicit no-match. */
+function decodeTaskSearch(
+  stdout: string,
+  tasks: readonly string[],
+): Map<string, ResumeIntentEntry> | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    !('schema' in payload) ||
+    payload.schema !== 'mbx.task-search/v1' ||
+    !('results' in payload) ||
+    !Array.isArray(payload.results) ||
+    payload.results.length !== tasks.length
+  )
+    return null;
+  const entries = new Map<string, ResumeIntentEntry>();
+  for (const [index, task] of tasks.entries()) {
+    const row: unknown = payload.results[index];
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      !('task' in row) ||
+      row.task !== task ||
+      !('message' in row)
+    )
+      return null;
+    const hit = row.message;
+    if (hit === null) continue;
+    if (
+      !hit ||
+      typeof hit !== 'object' ||
+      !('id' in hit) ||
+      typeof hit.id !== 'string' ||
+      !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(hit.id) ||
+      !('ts' in hit) ||
+      typeof hit.ts !== 'string' ||
+      !('subject' in hit) ||
+      typeof hit.subject !== 'string' ||
+      !hit.subject.trim() ||
+      !('from' in hit) ||
+      typeof hit.from !== 'string' ||
+      !hit.from.trim()
+    )
+      return null;
+    const at = isoOf(hit.ts);
+    if (!at) return null;
+    entries.set(task, {
+      source: 'mbx',
+      at,
+      text: line(`${hit.from}: ${hit.subject}`),
+      ref: hit.id,
+    });
+  }
+  return entries;
+}
+
+/** Do not expose raw mailbox errors, which can include private details. */
+function mailboxFailure(result: MbxRunResult): string {
+  if (result.missing) return 'agentmbx unavailable';
+  if (result.exitCode === null) return 'agentmbx search timed out';
+  if (
+    result.exitCode === 1 &&
+    /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr)
+  )
+    return 'no current mailbox lease. Run agentmbx identity list and resume in the provider session holding the lease';
+  if (result.exitCode === 5)
+    return 'AgentMBX store busy. Retry cleo resume after contention clears';
+  if (result.exitCode === 6)
+    return 'owner grant missing or insufficient. Use the provider session holding the mailbox lease for search';
+  return `agentmbx search exited ${result.exitCode}`;
+}
+
+/**
+ * Short-lived (60 s) cache of whether the installed `agentmbx` binary lacks
+ * `--tasks` (static CLI flag capability only; leases and messages are NEVER
+ * cached and are always checked live on every resume).
+ */
+async function mbxBinaryIdentity(configured: string): Promise<string> {
+  const pathEnv = process.env['PATH'] ?? '';
+  let resolvedPath = configured;
+  if (!configured.includes('/') && !configured.includes('\\')) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = join(dir, configured);
+      try {
+        const info = await stat(candidate);
+        if (info.isFile()) {
+          resolvedPath = candidate;
+          break;
+        }
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  let real = resolvedPath;
+  let mtimeMs = 0;
+  let size = 0;
+  try {
+    real = await realpath(resolvedPath);
+    const info = await stat(real);
+    mtimeMs = info.mtimeMs;
+    size = info.size;
+  } catch {
+    // Keep configured path digest if binary cannot be stat'd.
+  }
+  return createHash('sha256')
+    .update(JSON.stringify([configured, pathEnv, real, mtimeMs, size]))
+    .digest('hex');
+}
+
+async function readMbxNoTasksCache(identity: string): Promise<boolean> {
+  const file = join(getCleoPlatformPaths().cache, 'resume', 'mbx-tasks-cap.json');
+  try {
+    const { at, key, supportsTasks } = JSON.parse(await readFile(file, 'utf8'));
+    const age = Date.now() - at;
+    return key === identity && supportsTasks === false && age >= 0 && age < 60_000;
+  } catch {
+    return false;
+  }
+}
+
+async function writeMbxNoTasksCache(identity: string): Promise<void> {
+  const file = join(getCleoPlatformPaths().cache, 'resume', 'mbx-tasks-cap.json');
+  await atomicWrite(file, JSON.stringify({ at: Date.now(), key: identity, supportsTasks: false }), {
+    mode: 0o600,
+  }).catch(() => undefined);
+}
+
+/** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
+async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
+  const unavailable = (why: string) => ({
+    byTask: new Map<string, ResumeIntentEntry>(),
+    warning: `mbx threads: not read (${why})`,
+    unavailable: true,
+  });
+  try {
+    const { resolveAgentMbxBin, runAgentMbx, runnerOf } = await import(
+      '../orchestrate/agentmbx.js'
+    );
+    // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
+    const run = runnerOf();
+    const isRealRunner = run === runAgentMbx;
+    const root = resolve(projectRoot);
+    const runLegacySearch = async () => {
+      // Legacy searches are lease-checked but cannot attest to project scope.
+      // Probe one first so an unbound mailbox never starts nine more processes.
+      if (!tasks.every((id) => /^T[0-9]{1,10}$/.test(id)))
+        return unavailable('invalid task ID for legacy search');
+      const search = (id: string) => run(['search', id, '--project', root, '--json']);
+      const first = await search(tasks[0]!);
+      if (first.exitCode !== 0) return unavailable(mailboxFailure(first));
+      const byTask = new Map<string, ResumeIntentEntry>();
+      const replies = [first, ...(await Promise.all(tasks.slice(1).map(search)))];
+      const denied = replies.find((reply) => reply.exitCode === 1 || reply.exitCode === 6);
+      if (denied) return unavailable(mailboxFailure(denied));
+      for (const [i, reply] of replies.entries()) {
+        if (reply.exitCode !== 0) continue;
+        const entry = mbxIntentFromSearch(reply.stdout);
+        if (entry) byTask.set(tasks[i]!, entry);
+      }
+      return {
+        byTask,
+        warning:
+          'mbx threads: legacy search may be incomplete and cannot verify project scope. Upgrade AgentMBX for mbx.task-search/v1',
+        unavailable: false,
+      };
+    };
+    const identity = isRealRunner ? await mbxBinaryIdentity(resolveAgentMbxBin()) : null;
+    if (identity && (await readMbxNoTasksCache(identity))) {
+      return await runLegacySearch();
+    }
+    const result = await run(['search', '--tasks', tasks.join(','), '--project', root, '--json']);
+    if (result.exitCode === 2 && /unknown (?:option|argument).*--tasks/i.test(result.stderr)) {
+      if (identity) await writeMbxNoTasksCache(identity);
+      return await runLegacySearch();
+    }
+    if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
+    const byTask = decodeTaskSearch(result.stdout, tasks);
+    return byTask
+      ? { byTask, warning: null, unavailable: false }
+      : unavailable('invalid mbx.task-search/v1 response, check AgentMBX version');
+  } catch {
+    return unavailable('agentmbx search unavailable');
+  }
+}
+
 /** Reads the newest mbx message citing a task; injected in tests. */
 export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | null>;
 
 /**
- * Read the newest AgentMBX message citing each task, through the caller's own
- * mailbox (`agentmbx search <id> --json`). Mailbox reads need the caller's
- * lease: the first failure stops the reads and is returned as a warning, so a
- * caller with no mailbox pays one call, not one per task.
+ * Read newest visible project mail once for the in-flight tasks on this page.
+ * The injected per-task reader remains available for custom integrations.
  *
- * @param ids - In-flight task ids, at most {@link MBX_TASKS_MAX} are read.
- * @param reader - Replaces the agentmbx call (tests).
- * @returns The entries by task, and a warning when mbx could not be read.
+ * @param ids - In-flight task ids in page order.
+ * @param reader - Optional per-task reader.
+ * @param projectRoot - Root of the board being resumed.
+ * @returns Visible entries keyed by task, any warning, and whether the mailbox itself was unavailable.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
-): Promise<{ byTask: Map<string, ResumeIntentEntry>; warning: string | null }> {
+  projectRoot?: string,
+): Promise<{
+  byTask: Map<string, ResumeIntentEntry>;
+  warning: string | null;
+  unavailable: boolean;
+}> {
   const byTask = new Map<string, ResumeIntentEntry>();
-  const read: MbxIntentReader =
-    reader ??
-    (async (taskId) => {
-      const { runnerOf } = await import('../orchestrate/agentmbx.js');
-      const result = await runnerOf()(['search', taskId, '--json']);
-      if (result.missing) return null; // no agentmbx here: nothing to read
-      if (result.exitCode !== 0)
-        // @sync-invariant none:local-only a failed read of the caller's mailbox writes nothing
-        throw new Error(
-          (result.stderr || result.stdout).split('\n')[0]?.trim() || 'agentmbx search failed',
-        );
-      return mbxIntentFromSearch(result.stdout);
-    });
-  for (const id of ids.slice(0, MBX_TASKS_MAX)) {
-    try {
-      const entry = await read(id);
-      if (entry) byTask.set(id, entry);
-    } catch (error) {
-      return {
-        byTask,
-        warning: `mbx threads: not read (${error instanceof Error ? error.message : String(error)})`,
-      };
-    }
+  const tasks = [...new Set(ids)].slice(0, MBX_TASKS_MAX);
+  if (!tasks.length) return { byTask, warning: null, unavailable: false };
+  if (!reader)
+    return projectRoot
+      ? searchTaskMail(tasks, projectRoot)
+      : { byTask, warning: 'mbx threads: project root unavailable', unavailable: true };
+  const deadline = Date.now() + 2000;
+  const results = await Promise.allSettled(
+    tasks.map(async (id) => withDeadline(reader(id), deadline)),
+  );
+  let warning: string | null = null;
+  for (const [i, result] of results.entries()) {
+    if (result.status === 'rejected' || result.value === DEADLINE_EXCEEDED) {
+      const error = result.status === 'rejected' ? result.reason : 'deadline exceeded';
+      warning ??= `mbx threads: not read (${error instanceof Error ? error.message : String(error)})`;
+    } else if (result.value) byTask.set(tasks[i]!, result.value);
   }
-  return { byTask, warning: null };
+  return { byTask, warning, unavailable: false };
 }
