@@ -42,8 +42,10 @@ import type {
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { resolveOriginDefault } from '../git/base-ref.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
+import { createTaskCommandContext } from './command-context.js';
 import {
   type ComponentLandingDeps,
   componentLandedChanges,
@@ -1454,7 +1456,9 @@ async function deriveOnePr(
         gitRoot ? 'git-root' : 'pr-unverified',
         `PR #${prNumber} cannot serve as evidence: ${pr.reason}`,
         gitRoot
-          ? `CLEO_EVIDENCE_GIT_ROOT=<path to the repository> cleo done ${task.id} --plan`
+          ? createTaskCommandContext(roots.storeRoot, '<path to the repository>').cleoHere(
+              `cleo done ${task.id} --plan`,
+            )
           : pr.codeName === 'E_EVIDENCE_TESTS_FAILED'
             ? `gh pr checks ${prNumber}`
             : `gh pr view ${prNumber} --json state,baseRefName,mergeCommit`,
@@ -1483,7 +1487,7 @@ async function deriveOnePr(
       blocker(
         'merge-commit-missing',
         `Merge commit ${pr.mergeCommitSha.slice(0, 12)} of PR #${prNumber} is not in the local object store even after \`git fetch origin\`, so its files cannot be read.`,
-        `git -C '${root}' fetch origin`,
+        `git -C ${shellQuote(root)} fetch origin`,
         'Evidence bytes are read from the merge commit, never from the working tree.',
       ),
     );
@@ -1573,13 +1577,13 @@ export function dirtyTreeBlocker(root: string, landed = false): DonePlanBlocker 
     return blocker(
       'dirty-tree',
       message,
-      `git -C '${root}' stash push -m "unreviewed edits"`,
+      `git -C ${shellQuote(root)} stash push -m "unreviewed edits"`,
       'Stash (or git restore) the edits: the evidence cites reviewed, landed work, and a local commit on top would let the tools measure unreviewed edits.',
     );
   return blocker(
     'dirty-tree',
     message,
-    `git -C '${root}' commit -am "<message>"`,
+    `git -C ${shellQuote(root)} commit -am "<message>"`,
     'Commit (or stash) the changes so the recorded commit is the code under test.',
   );
 }

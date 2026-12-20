@@ -201,6 +201,12 @@ export interface OrphanProbeOptions {
   onlySessionId?: string;
   /** An explicit request: a session proven gone is closed without the grace window. */
   explicit?: boolean;
+  /** Absolute epoch ms deadline bounding git probes and orphan closes (T15265). */
+  deadline?: number;
+  /** Pre-started async worktree list shared with resume to avoid a second registry read. */
+  checkouts?: Promise<readonly { path: string; branch: string | null }[] | null>;
+  /** Called when reconciliation stops early because {@link deadline} elapsed. */
+  onDeadlineExceeded?: () => void;
 }
 
 /** Note prefix recording that an orphan was offered and adopted once (`[orphan-adopted-by:<id>]`). */
@@ -214,6 +220,8 @@ interface CloseOutcome {
   kept: ResumeKeptSession[];
   /** Closes that failed: the session stays active and keeps its claims. */
   failed: ResumeFailedClose[];
+  /** True when the pass stopped early because its deadline elapsed. */
+  timedOut?: boolean;
 }
 
 /** An active session found orphaned. */
@@ -363,6 +371,22 @@ async function soft<T>(read: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+/** Read registered non-bare worktrees asynchronously within `deadline` (T15265). */
+async function readWorktreesAsync(
+  projectRoot: string,
+  deadline: number,
+): Promise<Array<{ path: string; branch: string | null }> | null> {
+  const [{ runBoundedGit }, { parseWorktreePorcelain, WORKTREE_LIST_ARGS }] = await Promise.all([
+    import('../git/bounded-git.js'),
+    import('@cleocode/worktree/worktree-locate.js'),
+  ]);
+  const res = await runBoundedGit(WORKTREE_LIST_ARGS, { cwd: projectRoot, deadline });
+  if (res.code !== 0 || res.overflowed || res.timedOut) return null;
+  return parseWorktreePorcelain(res.stdout)
+    .filter((entry) => entry.bare !== true)
+    .map((entry) => ({ path: entry.path, branch: entry.branch }));
+}
+
 /**
  * Derive a session's continuation from what it left behind (T14996): the
  * tasks it touched and how (audit log), the tasks it held (claims), their
@@ -372,6 +396,7 @@ async function soft<T>(read: () => Promise<T>, fallback: T): Promise<T> {
  * @param projectRoot - Project root.
  * @param session - The session.
  * @param held - Open tasks it held.
+ * @param opts - Optional deadline and shared async worktree list.
  * @returns The continuation, or `null` when it left nothing behind.
  * @task T14996
  */
@@ -379,6 +404,10 @@ export async function deriveSessionContinuation(
   projectRoot: string,
   session: Pick<Session, 'id' | 'startedAt'>,
   held: readonly HeldTask[],
+  opts: {
+    deadline?: number;
+    checkouts?: Promise<readonly { path: string; branch: string | null }[] | null>;
+  } = {},
 ): Promise<SessionContinuation | null> {
   const { desc, eq } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
@@ -411,24 +440,35 @@ export async function deriveSessionContinuation(
   const branches: string[] = [];
   const worktrees: string[] = [];
   const refs: string[] = [];
-  await soft(async () => {
-    const { enumerateWorktrees, taskIdFromBranch } = await import('../worktree/list.js');
-    const { runGit } = await import('../tools/shell.js');
-    for (const entry of enumerateWorktrees(projectRoot)) {
-      const taskId = taskIdFromBranch(entry.branch);
-      if (!taskId || !taskIds.includes(taskId)) continue;
-      branches.push(entry.branch);
-      worktrees.push(entry.path);
-      const log = await runGit({
-        args: ['log', '--format=%h', `--since=${session.startedAt}`, '-n', '5', entry.branch],
-        cwd: projectRoot,
-        timeoutMs: 5000,
-      });
-      if (log.code === 0) {
-        for (const sha of log.stdout.split('\n').filter(Boolean)) refs.push(`commit:${sha}`);
+  if (taskIds.length > 0 && (opts.deadline === undefined || Date.now() < opts.deadline)) {
+    await soft(async () => {
+      const [{ taskIdFromBranch }, { runBoundedGit }] = await Promise.all([
+        import('../worktree/sentinel-index.js'),
+        import('../git/bounded-git.js'),
+      ]);
+      const gitDeadline = () =>
+        opts.deadline !== undefined
+          ? Math.min(opts.deadline, Date.now() + 2000)
+          : Date.now() + 2000;
+      const listed = await (opts.checkouts ?? readWorktreesAsync(projectRoot, gitDeadline()));
+      if (!listed) return;
+      for (const entry of listed) {
+        if (opts.deadline !== undefined && Date.now() >= opts.deadline) break;
+        const branch = entry.branch ?? 'HEAD';
+        const taskId = taskIdFromBranch(branch);
+        if (!taskId || !taskIds.includes(taskId)) continue;
+        branches.push(branch);
+        worktrees.push(entry.path);
+        const log = await runBoundedGit(
+          ['log', '--format=%h', `--since=${session.startedAt}`, '-n', '5', branch],
+          { cwd: projectRoot, deadline: gitDeadline() },
+        );
+        if (log.code === 0 && !log.overflowed && !log.timedOut) {
+          for (const sha of log.stdout.split('\n').filter(Boolean)) refs.push(`commit:${sha}`);
+        }
       }
-    }
-  }, undefined);
+    }, undefined);
+  }
   const prHeads = await soft(async () => {
     if (taskIds.length === 0) return [];
     const { linkedPrsFor } = await import('../tasks/pr-link.js');
@@ -498,15 +538,34 @@ async function closeOrphans(
   const { candidates, kept } = await findOrphanedSessions(projectRoot, opts, caller);
   const outcome: CloseOutcome = { closed: [], kept, failed: [] };
   if (candidates.length === 0) return outcome;
-  const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
-  const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');
+  const { releaseSessionWorktreeLocksAsync } = await import('../spawn/worktree-lock-holder.js');
+  const { findUnsavedTaskWorkAsync } = await import('../worktree/unsaved-gate.js');
+  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  const gitDeadline = () =>
+    opts.deadline !== undefined ? Math.min(opts.deadline, Date.now() + 2000) : Date.now() + 2000;
+  let sharedWorktrees:
+    | Promise<readonly { path: string; branch: string | null }[] | null>
+    | undefined;
+  const getWorktrees = () =>
+    (sharedWorktrees ??= opts.checkouts ?? readWorktreesAsync(projectRoot, gitDeadline()));
   const closedAt = new Date(opts.now ?? Date.now()).toISOString();
   for (const { session, reason, keys } of candidates) {
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     const held = await heldTasks(projectRoot, session.id);
     const claims = held.map((t) => t.id);
     const leases = await leaseSnapshot(projectRoot, session.id);
     let marker: OrphanMarker = { reason, closedAt, claims, signature: harnessSignature(keys) };
-    let continuation = await deriveSessionContinuation(projectRoot, session, held);
+    let continuation = await deriveSessionContinuation(projectRoot, session, held, {
+      ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}),
+      checkouts: getWorktrees(),
+    });
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     let handoffJson: string | null = null;
     let handoffError: string | null = null;
     try {
@@ -526,8 +585,16 @@ async function closeOrphans(
     } catch (err) {
       handoffError = err instanceof Error ? err.message : String(err);
     }
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     // Judged before the slow reads above: re-check right before the first write.
     if (!(await stillOrphaned(projectRoot, session, leases, opts))) continue;
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     if (handoffJson !== null) {
       try {
         await insertHandoffEntry(session.id, handoffJson, projectRoot);
@@ -571,8 +638,20 @@ async function closeOrphans(
       continue;
     }
     await soft(() => unbindSessionTerminals(session.id, projectRoot), 0);
-    releaseSessionWorktreeLocks(projectRoot, session.id, {
-      keepUnsaved: (taskId) => findUnsavedTaskWork(projectRoot, taskId),
+    await releaseSessionWorktreeLocksAsync(projectRoot, session.id, {
+      keepUnsaved: async (taskId) => {
+        const trees = await getWorktrees();
+        const locatedPath = trees
+          ? (trees.find((entry) => {
+              const segs = entry.path.split(/[/\\]/).filter((s) => s !== '');
+              return segs[segs.length - 1] === taskId;
+            })?.path ?? null)
+          : undefined;
+        return findUnsavedTaskWorkAsync(projectRoot, taskId, {
+          deadline: gitDeadline(),
+          locatedPath,
+        });
+      },
     });
     outcome.closed.push({
       signature: marker.signature,
@@ -1136,6 +1215,11 @@ export async function reconcileOnResume(
   projectRoot: string,
   opts: OrphanProbeOptions = {},
 ): Promise<ResumeRecovery> {
+  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  if (isExpired()) {
+    opts.onDeadlineExceeded?.();
+    return { closed: [], kept: [], failed: [], continued: null, released: [] };
+  }
   const bound = opts.callerSessionId
     ? null
     : await soft(() => resolveBoundSession(projectRoot), null);
@@ -1143,8 +1227,20 @@ export async function reconcileOnResume(
   const caller = harnessSignature(opts.keys ?? resolveTerminalKeys());
   const outcome = await closeOrphans(projectRoot, { ...opts, callerSessionId }, caller);
   let continued: ResumeRecovery['continued'] = null;
+  const expire = (keptList: ResumeRecovery['kept'] = outcome.kept): ResumeRecovery => {
+    opts.onDeadlineExceeded?.();
+    return {
+      closed: outcome.closed.map((r) => r.view),
+      kept: keptList,
+      failed: outcome.failed,
+      continued,
+      released: [],
+    };
+  };
+  if (outcome.timedOut || isExpired()) return expire();
   if (callerSessionId && caller.harness !== null) {
     const match = await continuableOrphan(projectRoot, caller, outcome.closed);
+    if (isExpired()) return expire();
     if (match) {
       const agentId = bound?.session.agentIdentifier ?? process.env['CLEO_AGENT_ID'] ?? null;
       const { adopted } = await adoptOrphanClaims(projectRoot, match.view.sessionId, {
@@ -1154,6 +1250,7 @@ export async function reconcileOnResume(
       continued = { sessionId: match.view.sessionId, adopted };
     }
   }
+  if (isExpired()) return expire();
   const { listUnownedClaims, releaseUnownedClaims } = await import(
     '../task-work/unowned-claims.js'
   );
@@ -1167,17 +1264,21 @@ export async function reconcileOnResume(
   const unowned = (await listUnownedClaims(projectRoot, window)).items.filter(
     (c) => c.sessionId !== callerSessionId && !failedHolders.has(c.sessionId),
   );
+  if (isExpired()) return expire();
   const holders = [...new Set(unowned.map((c) => c.sessionId))];
   const { sessionsHeldByAgents } = await import('./index.js');
   const byAgent = await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive);
+  if (isExpired()) return expire();
   const gone = new Set<string>();
   const kept = [...outcome.kept];
   for (const holder of holders) {
+    if (isExpired()) return expire(kept);
     if (byAgent.has(holder)) continue;
     if (await isSessionProvenGone(holder, projectRoot, opts.isHarnessLive)) {
       gone.add(holder);
       continue;
     }
+    if (isExpired()) return expire(kept);
     const verdict = (
       await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive, {
         judgeWorktreeByProcess: true,
@@ -1188,6 +1289,7 @@ export async function reconcileOnResume(
       kept.push({ sessionId: holder, reason: 'liveness-unknown', claims });
     }
   }
+  if (isExpired()) return expire(kept);
   const taskIds = unowned.filter((c) => gone.has(c.sessionId)).map((c) => c.taskId);
   const released =
     taskIds.length > 0

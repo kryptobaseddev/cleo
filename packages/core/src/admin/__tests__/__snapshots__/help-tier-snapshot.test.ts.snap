@@ -103,7 +103,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
-    "description": "tasks.find (query)",
+    "description": "Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).",
     "domain": "tasks",
     "gateway": "query",
     "operation": "find",

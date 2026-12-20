@@ -166,6 +166,8 @@ export interface SearchBrainCompactResult {
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */
   total: number;
+  /** Attempted memory stores that could not be read. An empty page can be inconclusive. */
+  unavailableScopes?: MemoryScope[];
   /** Approximate token cost of the returned payload (~chars/4). */
   tokensEstimated: number;
   /**

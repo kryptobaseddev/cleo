@@ -62,6 +62,7 @@ import {
   formatTruncationWarning,
   renderOutputMode,
   renderSummary,
+  taskPopulationFacts,
 } from './output-mode.js';
 
 export type { RenderWavesMode, RenderWavesOptions } from '@cleocode/core/render/index';
@@ -692,7 +693,17 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
         stub as Parameters<typeof applyFieldFilter>[0],
         fieldCtx.fields,
       );
-      filteredData = filtered.result;
+      // The generic wrapper filter treats pagination as another task row.
+      // Restore its six facts only if the selection kept the wrapper (T15287).
+      const facts =
+        opts.operation === 'tasks.find' || opts.operation === 'tasks.list'
+          ? taskPopulationFacts(data)
+          : undefined;
+      const result = filtered.result;
+      filteredData =
+        facts && result && typeof result === 'object' && 'population' in result
+          ? { ...result, population: facts }
+          : result;
     } catch {
       // applyFieldFilter limitation: mixed-type arrays (strings inside arrays) are not
       // supported. Fall through to emit the full unfiltered result.

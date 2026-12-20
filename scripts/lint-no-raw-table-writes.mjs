@@ -472,7 +472,7 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/replica.ts': {
     _sync_meta: {
-      count: 4,
+      count: 3,
       reason: `${SYNC_BOOKKEEPING}; a rollback or move rebind records the retirement it owes, sync.retire_due (§1.5, T13337); every open-pass rebind records the copy reconcile it owes, sync.reconcile_due (§1.5 N7, T13335)`,
     },
     _sync_replica: { count: 2, reason: SYNC_BOOKKEEPING },
