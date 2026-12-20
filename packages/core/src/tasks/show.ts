@@ -349,6 +349,7 @@ export async function taskShowOperation(
     recentNotes > 20 ||
     (beforeNote !== undefined && (!Number.isSafeInteger(beforeNote) || beforeNote < 1))
   ) {
+    // @sync-invariant none:input-shape page size and position are query arguments
     return engineError('E_VALIDATION', 'Invalid task note page', {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: 'Use recentNotes from 1 to 20 and optionally pass nextBeforeNote as beforeNote.',
@@ -361,6 +362,7 @@ export async function taskShowOperation(
   const notes = task.notes ?? [];
   const end = beforeNote ?? notes.length;
   if (end > notes.length) {
+    // @sync-invariant none:local-only read cursor beyond this snapshot, no state change
     return engineError('E_VALIDATION', 'beforeNote exceeds the current note count', {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: 'Restart with recentNotes and omit beforeNote.',
