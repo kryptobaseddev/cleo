@@ -980,6 +980,26 @@ describe('pages (§3.5 Rule 3)', () => {
     expect(new Set(last3.map((x) => x.f)).size, 'the rewind used up the page budget').toBe(1);
   });
 
+  it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
+    const [a, b, c] = await threeReplicas();
+    const first = write(
+      a,
+      "UPDATE tasks_tasks SET title = 'one' WHERE uid = 'x'",
+      JSON.stringify({ op: 'tasks.update' }),
+    );
+    const second = write(a, "UPDATE tasks_tasks SET title = 'two' WHERE uid = 'x'");
+    publish(a, first, second);
+    expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({
+      applied: 2,
+      rebased: 2,
+    });
+    const last = frames(a).slice(-2);
+    expect(last[0]?.f).not.toBe(last[1]?.f);
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
   it('a page breaks on an actor change and keeps a larger transaction whole', async () => {
     const [a, b] = await threeReplicas();
     publish(

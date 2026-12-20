@@ -91,6 +91,7 @@ import {
   genesisPending,
   readGenesisCut,
 } from '../../store/sync/genesis.js';
+import * as journalPull from '../../store/sync/pull.js';
 import { readStreamCursor } from '../../store/sync/pull.js';
 import {
   activeReplica,
@@ -6456,6 +6457,28 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
+  });
+
+  it('caps checkpoint apply and refuses to snapshot past deferred transactions (T15193)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    await on(m, async () => {
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true });
+    });
+    const pull = journalPull.pullStream;
+    const spy = vi.spyOn(journalPull, 'pullStream').mockImplementationOnce(async (db, opts) => {
+      const report = await pull(db, opts);
+      if (!report.apply) throw new Error('expected an apply report');
+      return { ...report, apply: { ...report.apply, deferred: 1 } };
+    });
+    try {
+      const err = await failure(on(m, () => pushNexusVault(vopts(m))));
+      expect(spy.mock.calls[0]?.[1].apply?.budgetMs).toBe(30_000);
+      expect(err.code).toBe('E_NEXUS_SYNC_REFUSED');
+      expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {

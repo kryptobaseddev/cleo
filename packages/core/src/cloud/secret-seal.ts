@@ -27,7 +27,7 @@ import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { decryptGlobal, encryptGlobal } from '../crypto/credentials.js';
 import { openedSecretKey } from '../store/sync/apply/applier.js';
 import { captureTableDef } from '../store/sync/capture.js';
-import { stagedTxns } from '../store/sync/inbox.js';
+import { stagedWindows } from '../store/sync/inbox.js';
 import {
   canonicalJson,
   pendingSecretRows,
@@ -174,31 +174,33 @@ export async function prepareSecretOpens(
   opts: SecretSealOptions = {},
 ): Promise<ReadonlyMap<string, LedgerWireValue>> {
   const out = new Map<string, LedgerWireValue>();
-  for (const st of stagedTxns(db, stream)) {
-    for (const op of st.txn.ops) {
-      if (!op.a || !SEALED_SECRET_TABLES.has(op.t)) continue;
-      const def = captureTableDef(db, scope, op.t);
-      if (!def) continue;
-      for (const [col, v] of Object.entries(op.a)) {
-        if (typeof v !== 'string' || !def.secret.has(col)) continue;
-        let plaintext: string;
-        try {
-          plaintext = open(
-            secretKey,
-            Buffer.from(v, 'base64'),
-            SECRET_SEAL_PURPOSE,
-            secretSealKey(op.t, op.u, col),
-          ).toString('utf8');
-        } catch {
-          continue;
+  for (const window of stagedWindows(db, stream, SEALED_SECRET_TABLES)) {
+    for (const st of window.read()) {
+      for (const op of st.txn.ops) {
+        if (!op.a || !SEALED_SECRET_TABLES.has(op.t)) continue;
+        const def = captureTableDef(db, scope, op.t);
+        if (!def) continue;
+        for (const [col, v] of Object.entries(op.a)) {
+          if (typeof v !== 'string' || !def.secret.has(col)) continue;
+          let plaintext: string;
+          try {
+            plaintext = open(
+              secretKey,
+              Buffer.from(v, 'base64'),
+              SECRET_SEAL_PURPOSE,
+              secretSealKey(op.t, op.u, col),
+            ).toString('utf8');
+          } catch {
+            continue;
+          }
+          const key = { ...op.a, ...(op.k ?? {}) };
+          const id = CREDENTIAL_IDS[op.t]?.[col]?.(key);
+          const local: LedgerWireValue =
+            id !== undefined
+              ? await encryptGlobal(plaintext, id, { cleoHome: opts.cleoHome })
+              : (JSON.parse(plaintext) as LedgerWireValue);
+          out.set(openedSecretKey(op.t, op.u, col, v), local);
         }
-        const key = { ...op.a, ...(op.k ?? {}) };
-        const id = CREDENTIAL_IDS[op.t]?.[col]?.(key);
-        const local: LedgerWireValue =
-          id !== undefined
-            ? await encryptGlobal(plaintext, id, { cleoHome: opts.cleoHome })
-            : (JSON.parse(plaintext) as LedgerWireValue);
-        out.set(openedSecretKey(op.t, op.u, col, v), local);
       }
     }
   }
