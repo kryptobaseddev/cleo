@@ -131,8 +131,7 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         host: hostname(),
         startedAt: null,
         label: 'run:full-build',
-        // Exceed even a large pipe buffer without needing host memory pressure.
-        command: 'turbo run build ' + 'x'.repeat(384 * 1024),
+        command: 'turbo run build',
         cwd: dir,
         footprintBytes: 1024 ** 5,
         state: 'admitted',
@@ -145,13 +144,17 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         join(ledgerDir, 'ledger.json'),
         `${JSON.stringify({ version: 1, entries: [entry] })}\n`,
       );
-      const cmd = ['--class', 'full-build', '--', 'sh', '-c', 'touch ran'];
+      // Ledger commands are shortened for display. Enlarge the shell-quoted
+      // retry alternatives with a harmless positional argument to the child.
+      const padding = "'".repeat(32 * 1024);
+      const cmd = ['--class', 'full-build', '--', 'sh', '-c', 'touch ran', padding];
       for (const flags of [[], ['--passthrough'], ['--wait', '--timeout', '0.1']]) {
         const r = cleo(['run', ...flags, ...cmd]);
         expect(r.status).toBe(75);
         const passthrough = flags.includes('--passthrough');
         if (passthrough) expect(r.stdout.length).toBe(0);
         const report = passthrough ? r.stderr : r.stdout.toString('utf-8');
+        expect(report.length).toBeGreaterThan(256 * 1024);
         expect(report.endsWith('\n')).toBe(true);
         const lines = report.split('\n').filter((line) => line.startsWith('{'));
         expect(lines).toHaveLength(1);
