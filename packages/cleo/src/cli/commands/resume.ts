@@ -72,6 +72,11 @@ export const resumeCommand = defineCommand({
       type: 'string',
       description: 'Page Git rows independently with data.git.coverage.nextCursor',
     },
+    'no-git-page': {
+      type: 'boolean',
+      description:
+        'Skip the separate Git page and checkout status probes. Keep task branch evidence.',
+    },
     'no-prs': {
       type: 'boolean',
       description: 'Skip the GitHub merge-queue read (offline)',
@@ -86,6 +91,23 @@ export const resumeCommand = defineCommand({
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
     const gitCursor = args['git-cursor'] as string | undefined;
+    const skipGitPage = negatedFlag(args, 'git-page');
+    if (args.jobs && args['git-page'] === true) {
+      cliError('--git-page cannot be used with --jobs', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo resume --jobs',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    if (skipGitPage && gitCursor !== undefined) {
+      cliError('--git-cursor cannot be used with --no-git-page', 6, {
+        name: 'E_VALIDATION',
+        fix: 'Omit --no-git-page to continue the Git page.',
+      });
+      process.exitCode = 6;
+      return;
+    }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
     const { computeFittedResumeBoard, readResumeJobs } = await import(
       '@cleocode/core/sessions/resume-board.js'
@@ -137,6 +159,7 @@ export const resumeCommand = defineCommand({
       ...(limit !== undefined ? { limit } : {}),
       ...(cursor !== undefined ? { cursor } : {}),
       ...(gitCursor !== undefined ? { gitCursor } : {}),
+      ...(skipGitPage ? { gitPage: false } : {}),
       prs: !negatedFlag(args, 'prs'),
       mbx: !negatedFlag(args, 'mbx'),
       reconcile: true,

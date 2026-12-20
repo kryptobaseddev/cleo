@@ -160,6 +160,30 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledWith('/local-project', { ...params, reconcile: false });
   });
 
+  it('skips the Git page on task continuation on both transports (T15329)', async () => {
+    await runCommand(resumeCommand, { rawArgs: ['--cursor', 'next', '--no-git-page'] });
+    const params = { cursor: 'next', gitPage: false };
+    expect((await handler.query('board', params)).success).toBe(true);
+    for (const [index, reconcile] of [true, false].entries()) {
+      expect(read).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.any(String),
+        expect.objectContaining({ ...params, reconcile }),
+      );
+    }
+    await runCommand(resumeCommand, { rawArgs: ['--no-git-page', '--git-cursor', 'git'] });
+    expect(process.exitCode).toBe(6);
+    process.exitCode = undefined;
+    await runCommand(resumeCommand, { rawArgs: ['--jobs', '--git-page'] });
+    expect(process.exitCode).toBe(6);
+    expect(cliError).toHaveBeenLastCalledWith(
+      expect.stringContaining('--git-page'),
+      6,
+      expect.objectContaining({ name: 'E_VALIDATION' }),
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [{ jobs: 'true' }, 'prs, mbx and jobs must be booleans'],
     [
@@ -196,6 +220,9 @@ describe('session.board is a read-only project query (T15277)', () => {
     { limit: 1.5 },
     { cursor: 3 },
     { gitCursor: '' },
+    { gitPage: 'false' },
+    { gitCursor: 'git', gitPage: false },
+    { jobs: true, gitPage: true },
     { mbx: 'true' },
     { compact: 'true' },
     { prs: null },

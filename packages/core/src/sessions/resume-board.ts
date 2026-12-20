@@ -117,6 +117,8 @@ export interface ResumeBoardOptions {
   cursor?: string;
   /** Independent keyset cursor from git.coverage.nextCursor. */
   gitCursor?: string;
+  /** Set false to skip the independent Git page while keeping task branch evidence. */
+  gitPage?: boolean;
   /** Read the merge queue from GitHub (default true). */
   prs?: boolean;
   /**
@@ -1363,6 +1365,10 @@ async function readResumeBoardSnapshot(
 ) {
   const warnings: string[] = [];
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  if (options.gitPage === false && options.gitCursor !== undefined) {
+    // @sync-invariant none:input-shape incompatible page options fail before recovery
+    throw new Error('A Git cursor requires the Git page');
+  }
   const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
   if (
     options.gitCursor &&
@@ -1397,10 +1403,13 @@ async function readResumeBoardSnapshot(
         });
   const gitModPromise = import('./resume-git.js');
   const checkouts = gitModPromise.then((m) => m.readResumeCheckouts(projectRoot));
-  const refsPending = gitModPromise.then((m) => m.readResumeRefs(projectRoot));
+  const refsPending =
+    options.gitPage === false
+      ? undefined
+      : gitModPromise.then((m) => m.readResumeRefs(projectRoot));
   // Prevent unhandled rejections if store open or an earlier step aborts before Git is awaited.
   void checkouts.catch(() => undefined);
-  void refsPending.catch(() => undefined);
+  void refsPending?.catch(() => undefined);
 
   const [
     accessor,
@@ -1522,23 +1531,27 @@ async function readResumeBoardSnapshot(
     linked = await initialLinkedPending;
   }
 
-  const inventoryRead = guarded(
-    warnings,
-    'worktrees',
-    () =>
-      readResumeGit(
-        projectRoot,
-        db,
-        now,
+  // Task rows use the checkout map independently. Defer status and history until
+  // the budget has selected the Git prefix, including on cursor reads (T15329).
+  const inventoryRead = refsPending
+    ? guarded(
         warnings,
-        limit,
-        gitAfter,
-        checkouts,
-        refsPending,
-        prioritizeRecovery,
-      ),
-    null,
-  );
+        'worktrees',
+        () =>
+          readResumeGit(
+            projectRoot,
+            db,
+            now,
+            warnings,
+            limit,
+            gitAfter,
+            checkouts,
+            refsPending,
+            budget !== undefined,
+          ),
+        null,
+      )
+    : null;
   // Overlap all local SQLite board queries with the already-running external reads.
   const decisionsRead = guarded(
     warnings,
@@ -1619,6 +1632,8 @@ async function readResumeBoardSnapshot(
     ({ byTask }) => ({ byTask, available: true }),
     () => ({ byTask: new Map<string, ResumeBranch>(), available: false }),
   );
+  if (!checkoutsAvailable && options.gitPage === false)
+    warnings.push('Task branches unavailable: git worktree list failed');
   const linkedSet = new Set(linked.map((pr) => pr.taskId));
   const inFlight = page.rows
     .filter((row) => hasWork(row) || branches.has(row.id) || linkedSet.has(row.id))
@@ -1692,7 +1707,12 @@ async function readResumeBoardSnapshot(
   const mergeQueue = queueRead.queue;
   const git =
     inventory?.git ??
-    unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
+    unassessedResumeGit(
+      limit,
+      options.gitPage === false
+        ? 'Git page skipped (--no-git-page)'
+        : (warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees'),
+    );
   const prBodiesOf = (taskId: string): Array<{ number: number; body: string; at: string | null }> =>
     mergeQueue.prs
       .filter(

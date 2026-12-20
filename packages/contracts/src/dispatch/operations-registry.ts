@@ -1258,6 +1258,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Continue Git rows separately with git.coverage.nextCursor',
       },
       {
+        name: 'gitPage',
+        type: 'boolean',
+        required: false,
+        description:
+          'Set false to skip the separate Git page and checkout status probes. Task branch evidence remains. Omit gitCursor when false.',
+      },
+      {
         name: 'prs',
         type: 'boolean',
         required: false,

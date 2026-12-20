@@ -1839,6 +1839,10 @@ export type QuerySessionBoardData = {
          */
         gitCursor?: string;
         /**
+         * Set false to skip the separate Git page and checkout status probes. Task branch evidence remains. Omit gitCursor when false.
+         */
+        gitPage?: boolean;
+        /**
          * Read the live GitHub merge queue by default. Set false to skip.
          */
         prs?: boolean;

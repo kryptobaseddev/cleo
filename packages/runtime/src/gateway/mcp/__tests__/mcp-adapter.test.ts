@@ -148,6 +148,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'compact',
       'cursor',
       'gitCursor',
+      'gitPage',
       'jobs',
       'limit',
       'mbx',
@@ -319,6 +320,7 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
       {},
       params,
       { ...params, compact: true },
+      { cursor: 'task', gitPage: false },
       { jobs: true, limit: 5, cursor: 'jobs-page' },
     ];
     for (const args of queries) {

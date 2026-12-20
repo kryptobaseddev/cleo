@@ -1797,12 +1797,89 @@ it('collapses per-path git probe failures into one warning so a nearly full page
   const { sections, summary, tasks, epics } = clean;
   const tightBudget =
     estimateTokens({ sections, summary, tasks, epics, warnings: clean.warnings }) + 400;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
   const fit = await computeFittedResumeBoard(root, { prs: false, mbx: false }, tightBudget);
   expect(fit.withinBudget).toBe(true);
   expect(fit.board.tasks?.items).toHaveLength(50);
-  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([
-    'git probes unavailable: status (42 checkouts)',
-  ]);
+  expect(fit.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
+  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([]);
+  // Explicit continuation must also defer probes when the Git section won't fit.
+  const cursor = fit.board.tasks?.coverage.nextCursor;
+  expect(cursor).toBeTruthy();
+  const next = await computeFittedResumeBoard(
+    root,
+    { prs: false, mbx: false, limit: 50, cursor: cursor ?? '' },
+    tightBudget,
+  );
+  expect(next.withinBudget).toBe(true);
+  expect(next.board.tasks?.items).toHaveLength(50);
+  expect(next.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
+});
+
+it('walks 500 task rows without repeating checkout probes for hidden Git pages (T15329)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const head = 'a'.repeat(40);
+  // Long synthetic paths force the separate Git page over budget on every read.
+  const trees = Array.from({ length: 50 }, (_, i) => {
+    const path = join(root, 'nested/'.repeat(300), 'tree-' + i);
+    return `worktree ${path}\nHEAD ${head}\nbranch refs/heads/task/T${80000 + i}\n\n`;
+  }).join('');
+  let probes = 0;
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+    if (verb === 'status') probes++;
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + head
+          : '';
+    return { code: 0, stdout, stderr: '', timedOut: false, overflowed: false, spawnError: null };
+  });
+
+  async function walk(mode: 'eager' | 'fitted' | 'skip') {
+    probes = 0;
+    const hash = createHash('sha256');
+    const ids = new Set<string>();
+    const times: number[] = [];
+    let bytes = 0;
+    let cursor: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const options = { state: 'ready' as const, limit: 50, cursor, prs: false, mbx: false };
+      const start = performance.now();
+      // The eager reference assesses the entire requested page before fitting it.
+      const fit =
+        mode === 'eager'
+          ? await fitResumeBoard(await computeResumeBoard(root, options))
+          : await computeFittedResumeBoard(root, { ...options, gitPage: mode !== 'skip' });
+      const payload = JSON.stringify(fit.board);
+      times.push(performance.now() - start);
+      bytes += Buffer.byteLength(payload);
+      expect(fit.withinBudget).toBe(true);
+      if (mode !== 'skip') expect(fit.board.git).toBeUndefined();
+      const tasks = fit.board.tasks;
+      if (!tasks?.coverage.nextCursor) throw new Error('expected a full task page with a cursor');
+      cursor = tasks.coverage.nextCursor;
+      hash.update(JSON.stringify(tasks));
+      for (const row of tasks.items) ids.add(row.id);
+    }
+    expect(ids.size).toBe(500);
+    times.sort((a, b) => a - b);
+    const totalMs = times.reduce((sum, ms) => sum + ms, 0);
+    // Timing is descriptive only. Mock status calls are free on this fixture.
+    console.info(
+      'T15329 synthetic',
+      JSON.stringify({ mode, totalMs, p50Ms: times[4], p95Ms: times[9], bytes, probes }),
+    );
+    return { digest: hash.digest('hex'), probes };
+  }
+  const eager = await walk('eager');
+  expect(eager.probes).toBe(500);
+  for (const mode of ['fitted', 'skip'] as const) {
+    expect(await walk(mode)).toEqual({ digest: eager.digest, probes: 0 });
+  }
 });
 
 it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX emits a scope warning', async () => {
@@ -2037,7 +2114,7 @@ it('probes just the fitted checkout page and returns the same records as an expl
   probes.length = 0;
   const accessor = await getTaskAccessor(root);
   for (let i = 0; i < 50; i++) {
-    const id = 'T' + (62000 + i);
+    const id = 'T' + (61000 + i);
     await accessor.upsertSingleTask(
       task(id, { status: 'blocked', position: -100 + i, title: id + ' ' + 'x'.repeat(1300) }),
     );
@@ -2068,6 +2145,57 @@ it('probes just the fitted checkout page and returns the same records as an expl
   });
   expect(next.git.branches[0]?.worktreePath).toBe(paths[25]);
   expect(probes.sort()).toEqual(paths.slice(25, 50));
+  probes.length = 0;
+  const cursor = board.tasks?.coverage.nextCursor ?? '';
+  const query = { ...options, cursor, limit: 25 };
+  const continuation = await computeFittedResumeBoard(root, query);
+  expect(probes.length).toBe(continuation.board.git?.coverage.returned ?? 0);
+  probes.length = 0;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
+  const skipped = await computeFittedResumeBoard(root, { ...query, gitPage: false });
+  expect(skipped.board.tasks).toEqual(continuation.board.tasks);
+  expect(skipped.board.tasks?.items.find((task) => task.id === 'T61025')?.branch).toEqual({
+    branch: 'task/T61025',
+    head,
+    worktreePath: paths[25],
+  });
+  expect(skipped.board.git?.coverage).toMatchObject({
+    returned: 0,
+    unassessed: 1,
+    reasons: ['Git page skipped (--no-git-page)'],
+  });
+  expect(spy.mock.calls.map(([[verb]]) => verb)).toContain('worktree');
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'for-each-ref')).toBe(false);
+  expect(probes).toEqual([]);
+  await expect(
+    computeFittedResumeBoard(root, { ...query, gitPage: false, gitCursor: 'invalid' }),
+  ).rejects.toThrow('A Git cursor requires the Git page');
+});
+
+it('skips history reads when a ref-only Git page is withheld (T15329)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const head = 'a'.repeat(40);
+  const refs = Array.from(
+    { length: 50 },
+    (_, i) => `refs/heads/${'long-name/'.repeat(240)}${i} ${head}`,
+  );
+  refs.push('refs/remotes/origin/main ' + head);
+  const run = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout: verb === 'for-each-ref' ? refs.join('\n') : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const result = await computeFittedResumeBoard(root, { limit: 50, prs: false, mbx: false });
+  expect(result.withinBudget).toBe(true);
+  expect(result.board.git).toBeUndefined();
+  const verbs = run.mock.calls.map(([[verb]]) => verb);
+  expect(verbs.filter((v) => v === 'for-each-ref')).toHaveLength(1);
+  expect(verbs).not.toContain('rev-list');
+  expect(verbs).not.toContain('status');
 });
 
 for (const [failure, warning] of [

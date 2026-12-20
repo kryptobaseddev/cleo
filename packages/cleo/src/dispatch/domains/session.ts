@@ -150,7 +150,10 @@ async function sessionHandoffShowOp(params: SessionHandoffShowParams) {
 
 /** Query only. CLI resume separately opts into reconciling orphaned sessions. */
 async function sessionBoardOp(
-  params: Pick<ResumeBoardOptions, 'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'> & {
+  params: Pick<
+    ResumeBoardOptions,
+    'state' | 'limit' | 'cursor' | 'gitCursor' | 'gitPage' | 'prs' | 'mbx'
+  > & {
     jobs?: boolean;
     compact?: boolean;
   },
@@ -164,10 +167,25 @@ async function sessionBoardOp(
   });
   const extra = Object.keys(params).find(
     (key) =>
-      !['state', 'limit', 'cursor', 'gitCursor', 'prs', 'mbx', 'jobs', 'compact'].includes(key),
+      ![
+        'state',
+        'limit',
+        'cursor',
+        'gitCursor',
+        'gitPage',
+        'prs',
+        'mbx',
+        'jobs',
+        'compact',
+      ].includes(key),
   );
   if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
-  const { state, limit, cursor, gitCursor, prs, mbx } = params;
+  const { state, limit, cursor, gitCursor, gitPage, prs, mbx } = params;
+  if (gitPage !== undefined && typeof gitPage !== 'boolean')
+    return invalid('gitPage must be a boolean');
+  if (gitPage === false && gitCursor !== undefined)
+    return invalid('A Git cursor requires the Git page');
+  if (params.jobs && gitPage) return invalid('Job inspection cannot request a Git page');
   if (state !== undefined && !RESUME_STATE_ORDER.includes(state))
     return invalid(`state must be one of ${RESUME_STATE_ORDER.join(', ')}`);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > RESUME_MAX_LIMIT))
@@ -196,6 +214,7 @@ async function sessionBoardOp(
       limit,
       cursor,
       gitCursor,
+      gitPage,
       prs,
       mbx,
       reconcile: false,
