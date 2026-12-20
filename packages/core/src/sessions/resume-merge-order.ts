@@ -25,6 +25,7 @@ import type {
   ResumePr,
   ResumePrMigration,
 } from '@cleocode/contracts';
+import { runBoundedGit } from '../git/bounded-git.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 
 /** One changed file of a PR, with GitHub's change type in lower case (`added`, `modified`, `deleted`, ...). */
@@ -248,9 +249,32 @@ export async function readPrMigrations(
   };
 }
 
+/** Read only a regular tracked file at an immutable PR head. Never follow
+ * symlinks, replacement refs or the working copy. A miss falls back to gh. */
+async function localMigrationFile(cwd: string, sha: string, path: string) {
+  const deadline = Date.now() + 500;
+  const read = async (args: string[]) => {
+    const r = await runBoundedGit(['--no-replace-objects', ...args], { cwd, deadline });
+    return r.code === 0 && !r.timedOut && !r.overflowed && !r.stderr ? r.stdout : null;
+  };
+  const entry = await read([
+    '--literal-pathspecs',
+    'ls-tree',
+    '--full-tree',
+    '-z',
+    sha,
+    '--',
+    path,
+  ]);
+  const match = /^100(?:644|755) blob ([0-9a-f]{40})\t/.exec(entry ?? '');
+  if (!match || entry !== match[0] + path + '\0') return null;
+  return read(['cat-file', 'blob', match[1]!]);
+}
+
 /**
  * {@link MigrationSource} over `gh`, run in `cwd`: one `gh pr list` for every
- * open PR's paths, then file reads only for the migrations found.
+ * open PR's paths, then file reads only for the migrations found. Same-repo
+ * heads can use the local object store. Branch tips always come from GitHub.
  *
  * @param cwd - A work tree of the repository.
  * @param snapshot - Reuse the board's PR heads and files when supplied.
@@ -262,6 +286,11 @@ export async function ghMigrationSource(
 ): Promise<MigrationSource> {
   const { ghMergeTrainGitHub, MergeTrainApiError } = await import('../tasks/merge-train.js');
   const github = ghMergeTrainGitHub(cwd);
+  const heads = new Set(
+    snapshot
+      ?.filter((pr) => pr.headRef && /^[0-9a-f]{40}$/.test(pr.headSha))
+      .map((pr) => pr.headSha),
+  );
   return {
     async prFiles() {
       const prs = snapshot ?? (await github.openPrs({ includeFiles: true }));
@@ -275,7 +304,13 @@ export async function ghMigrationSource(
         }),
       );
     },
-    fileAt: (ref, path) => github.fileAt(ref, path),
+    async fileAt(ref, path) {
+      if (heads.has(ref)) {
+        const local = await localMigrationFile(cwd, ref, path).catch(() => null);
+        if (local !== null) return local;
+      }
+      return github.fileAt(ref, path);
+    },
     listDir: github.listDir,
   };
 }

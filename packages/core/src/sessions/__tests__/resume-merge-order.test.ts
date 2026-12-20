@@ -6,11 +6,14 @@
  * @task T14998
  */
 
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ResumeMergeQueue, ResumePr } from '@cleocode/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { hardenedGitEnv } from '../../git/bounded-git.js';
+import { allocateScratch, releaseScratch } from '../../paths.js';
+import type { TrainPr } from '../../tasks/merge-train.js';
 import {
   deriveMergeOrder,
   ghMigrationSource,
@@ -281,14 +284,67 @@ describe('review fixes on #3204 (T14998)', () => {
 
 describe('ghMigrationSource (T14998)', () => {
   let bin: string | null = null;
-  afterEach(async () => {
+  afterEach(() => {
     vi.unstubAllEnvs();
-    if (bin) await rm(bin, { recursive: true, force: true });
+    if (bin) releaseScratch(bin);
     bin = null;
   });
 
+  it('reads exact same-repo blobs, ignoring dirty files and replacement refs, with GitHub fallback', async () => {
+    const cwd = allocateScratch({ owner: 'resume-merge-order', purpose: 'local-head' });
+    bin = cwd;
+    const env = hardenedGitEnv([
+      ['user.name', 'Fixture'],
+      ['user.email', 'test@example.invalid'],
+      ['commit.gpgsign', 'false'],
+    ]);
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    const journal = 'drizzle/meta/_journal.json';
+    const snap = 'drizzle/meta/0709_snapshot.json';
+    const link = 'drizzle/meta/0710_snapshot.json';
+    await mkdir(join(cwd, 'drizzle/meta'), { recursive: true });
+    await writeFile(join(cwd, journal), 'committed journal\n');
+    await writeFile(join(cwd, snap), 'committed snapshot\n');
+    await symlink('_journal.json', join(cwd, link));
+    git('add', 'drizzle');
+    git('commit', '-qm', 'head');
+    const headSha = git('rev-parse', 'HEAD');
+    await writeFile(join(cwd, journal), 'other commit');
+    git('commit', '-qam', 'replacement');
+    git('replace', headSha, 'HEAD');
+    await writeFile(join(cwd, snap), 'dirty');
+    await writeFile(join(cwd, 'gh'), '#!/bin/sh\nprintf remote\n', { mode: 0o755 });
+    vi.stubEnv('PATH', `${cwd}:${process.env.PATH ?? ''}`);
+    const pr: TrainPr = {
+      number: 7,
+      headSha,
+      baseRef: 'main',
+      body: '',
+      labels: [],
+      isDraft: false,
+    };
+    const missing = 'f'.repeat(40);
+    const source = await ghMigrationSource(cwd, [
+      { ...pr, headRef: 'topic' },
+      { ...pr, number: 8, headRef: 'new', headSha: missing },
+    ]);
+    expect(await source.fileAt(headSha, journal)).toBe('committed journal\n');
+    expect(await source.fileAt(headSha, snap)).toBe('committed snapshot\n');
+    expect(await source.fileAt(headSha, link)).toBe('remote');
+    expect(await source.fileAt(headSha, 'drizzle/meta/missing')).toBe('remote');
+    expect(await source.fileAt('main', journal)).toBe('remote');
+    expect(await source.fileAt(missing, journal)).toBe('remote');
+    expect(await source.fileAt(git('rev-parse', 'HEAD'), journal)).toBe('remote');
+    const fork = await ghMigrationSource(cwd, [pr]);
+    expect(await fork.fileAt(headSha, journal)).toBe('remote');
+    await writeFile(join(cwd, 'gh'), '#!/bin/sh\necho "provider unavailable" >&2\nexit 1\n');
+    await expect(source.fileAt(missing, journal)).rejects.toThrow('provider unavailable');
+  });
+
   it('lets Git finish while gh is still waiting for its own deadline', async () => {
-    bin = await mkdtemp(join(tmpdir(), 'cleo-gh-deadline-'));
+    bin = allocateScratch({ owner: 'resume-merge-order', purpose: 'deadline' });
     // An event-loop callback must make progress while gh is alive.
     await writeFile(
       join(bin, 'gh'),
@@ -310,7 +366,7 @@ echo '[]'
   });
 
   it('reads change types from gh pr list and treats a missing directory as empty', async () => {
-    bin = await mkdtemp(join(tmpdir(), 'cleo-t14998-gh-'));
+    bin = allocateScratch({ owner: 'resume-merge-order', purpose: 'github' });
     const list = JSON.stringify([
       {
         number: 5,
