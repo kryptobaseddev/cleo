@@ -96,7 +96,28 @@ function commandAfterDashes(rawArgs: readonly string[]): string[] {
   return idx === -1 ? [] : rawArgs.slice(idx + 1);
 }
 
-function invalid(message: string, fix: string, stderr: boolean): never {
+/**
+ * A pipe write can still be pending even when write() returned true. Wait for
+ * a zero-byte write behind it on each busy stream, including passthrough stderr.
+ * Bound the wait if the reader stops consuming output (T15326).
+ */
+async function exitAfterOutput(code: number): Promise<never> {
+  await Promise.all(
+    [process.stdout, process.stderr].map((stream) => {
+      if (!stream.writableLength || !stream.writable) return;
+      return new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2000);
+        stream.write('', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }),
+  );
+  process.exit(code);
+}
+
+function invalid(message: string, fix: string, stderr: boolean): Promise<never> {
   cliError(
     message,
     'E_VALIDATION',
@@ -104,7 +125,7 @@ function invalid(message: string, fix: string, stderr: boolean): never {
     { operation: 'resources.run' },
     { stderr },
   );
-  process.exit(6);
+  return exitAfterOutput(6);
 }
 
 /** Map a child outcome to the runner's exit code. */
@@ -128,7 +149,7 @@ function exitFailed(
   code: number,
   passthrough: boolean,
   resources: HeavyToolResourcePlan | null,
-): never {
+): Promise<never> {
   const { kind: _kind, ...rest } = result;
   const data = resources === null ? rest : { ...rest, resources };
   const message =
@@ -146,7 +167,7 @@ function exitFailed(
       { stderr: passthrough },
     );
   }
-  process.exit(code);
+  return exitAfterOutput(code);
 }
 
 /** cleo run — admit a heavy command through the machine-wide governor. */
@@ -226,7 +247,7 @@ export const runCommand = defineCommand({
     const passthrough = args.passthrough === true;
     const argv = commandAfterDashes(rawArgs ?? []);
     if (argv.length === 0) {
-      invalid(
+      return invalid(
         'cleo run needs a command after --',
         'cleo run --class test -- npx vitest run path/to/file.test.ts',
         passthrough,
@@ -259,7 +280,7 @@ export const runCommand = defineCommand({
     // turbo/nx, the single machine-wide full-build slot) forever. An explicit
     // --class asserts a bounded job and skips the check (R7-2).
     if (args.class === undefined && isWatchCommand(argv)) {
-      invalid(
+      return invalid(
         `cleo run refuses watch/dev/serve commands, which never exit and would hold a resource slot forever: ${argv.join(' ')}`,
         'Start a server or watcher supervised: cleo run --class server -- <cmd>. If it is a bounded job, say so with --class (cleo run --class test -- <cmd>)',
         passthrough,
@@ -270,7 +291,7 @@ export const runCommand = defineCommand({
     // package `test` script that runs vitest, is the whole suite. Twice an
     // empty generated file list did exactly that by accident.
     if (args['whole-suite'] !== true && isWholeSuiteTestRun(argv, process.cwd())) {
-      invalid(
+      return invalid(
         `cleo run refuses a test run that names no test file, directory, --project or -t filter: it would run the whole suite (${argv.join(' ')}). An empty generated file list is the usual cause`,
         'Name what to run: cleo run -- pnpm exec vitest run path/to/a.test.ts (check a generated list is not empty), or pass test files to the script (pnpm test path/to/a.test.ts). For a deliberate whole-suite run: cleo run --whole-suite -- <cmd>',
         passthrough,
@@ -279,11 +300,16 @@ export const runCommand = defineCommand({
 
     let timeoutMs = 1_800_000;
     if (args.timeout !== undefined) {
-      if (!args.wait)
-        invalid('--timeout requires --wait', 'cleo run --wait --timeout 600 -- <cmd>', passthrough);
+      if (!args.wait) {
+        return invalid(
+          '--timeout requires --wait',
+          'cleo run --wait --timeout 600 -- <cmd>',
+          passthrough,
+        );
+      }
       const seconds = Number(args.timeout);
       if (!Number.isFinite(seconds) || seconds <= 0) {
-        invalid(
+        return invalid(
           `--timeout must be a positive number of seconds (got '${args.timeout}')`,
           '--timeout 600',
           passthrough,
@@ -296,7 +322,7 @@ export const runCommand = defineCommand({
     try {
       cls = resolveRunClass(args.class as string | undefined, argv, process.cwd());
     } catch (err) {
-      invalid(
+      return invalid(
         err instanceof Error ? err.message : String(err),
         'cleo run --class test -- <cmd>',
         passthrough,
@@ -336,7 +362,7 @@ export const runCommand = defineCommand({
           { operation: 'resources.run' },
           { stderr: passthrough },
         );
-        process.exit(err.code);
+        return exitAfterOutput(err.code);
       }
       // Warnings go to stderr (notice), never into --passthrough's stdout.
       for (const warning of report === null
@@ -437,7 +463,7 @@ export const runCommand = defineCommand({
           { operation: 'resources.run' },
           { stderr: passthrough },
         );
-        process.exit(err.code);
+        return exitAfterOutput(err.code);
       }
       cliError(
         `cleo run failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -446,7 +472,7 @@ export const runCommand = defineCommand({
         { operation: 'resources.run' },
         { stderr: passthrough },
       );
-      process.exit(1);
+      return exitAfterOutput(1);
     }
 
     if (result.kind === 'deferred') {
@@ -462,7 +488,7 @@ export const runCommand = defineCommand({
         { operation: 'resources.run' },
         { stderr: passthrough },
       );
-      process.exit(RUN_DEFERRED_EXIT_CODE);
+      return exitAfterOutput(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'external-pressure') {
@@ -475,7 +501,7 @@ export const runCommand = defineCommand({
         { operation: 'resources.run' },
         { stderr: passthrough },
       );
-      process.exit(RUN_DEFERRED_EXIT_CODE);
+      return exitAfterOutput(RUN_DEFERRED_EXIT_CODE);
     }
 
     if (result.kind === 'interrupted') {
@@ -488,11 +514,11 @@ export const runCommand = defineCommand({
         { operation: 'resources.run' },
         { stderr: passthrough },
       );
-      process.exit(128 + (constants.signals[result.signal] ?? 0));
+      return exitAfterOutput(128 + (constants.signals[result.signal] ?? 0));
     }
 
     const code = runExitCode(result);
-    if (code !== 0) exitFailed(result, code, passthrough, resources);
+    if (code !== 0) return exitFailed(result, code, passthrough, resources);
     if (passthrough) {
       // T13681: a run that said "admitted after" ends with one line too, so a
       // finished queued run never looks like a no-op; the two always come as a

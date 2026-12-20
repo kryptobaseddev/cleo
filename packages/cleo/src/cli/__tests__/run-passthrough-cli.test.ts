@@ -115,7 +115,7 @@ describe('cleo run --passthrough (compiled CLI)', () => {
     },
   );
 
-  live('a deferral exits 75 with E_RESOURCE_DEFERRED on stderr and nothing on stdout', () => {
+  live('T15326 drains large deferrals on stdout and passthrough stderr before exit 75', () => {
     // A live process that is not an ancestor of the CLI (a sibling, so the run
     // cannot ride its admission) holds the whole machine budget: a newcomer
     // without --wait defers without running.
@@ -131,7 +131,8 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         host: hostname(),
         startedAt: null,
         label: 'run:full-build',
-        command: 'turbo run build',
+        // Exceed even a large pipe buffer without needing host memory pressure.
+        command: 'turbo run build ' + 'x'.repeat(384 * 1024),
         cwd: dir,
         footprintBytes: 1024 ** 5,
         state: 'admitted',
@@ -144,19 +145,22 @@ describe('cleo run --passthrough (compiled CLI)', () => {
         join(ledgerDir, 'ledger.json'),
         `${JSON.stringify({ version: 1, entries: [entry] })}\n`,
       );
-      const r = cleo([
-        'run',
-        '--passthrough',
-        '--class',
-        'full-build',
-        '--',
-        'sh',
-        '-c',
-        'touch ran',
-      ]);
-      expect(r.status).toBe(75);
-      expect(r.stdout.length).toBe(0);
-      expect(r.stderr).toContain('E_RESOURCE_DEFERRED');
+      const cmd = ['--class', 'full-build', '--', 'sh', '-c', 'touch ran'];
+      for (const flags of [[], ['--passthrough'], ['--wait', '--timeout', '0.1']]) {
+        const r = cleo(['run', ...flags, ...cmd]);
+        expect(r.status).toBe(75);
+        const passthrough = flags.includes('--passthrough');
+        if (passthrough) expect(r.stdout.length).toBe(0);
+        const report = passthrough ? r.stderr : r.stdout.toString('utf-8');
+        expect(report.endsWith('\n')).toBe(true);
+        const lines = report.split('\n').filter((line) => line.startsWith('{'));
+        expect(lines).toHaveLength(1);
+        const envelope = JSON.parse(passthrough ? lines[0] : report);
+        expect(envelope.success).toBe(false);
+        expect(envelope.error.code).toBe('E_RESOURCE_DEFERRED');
+        expect(envelope.error.fix).toBeTruthy();
+        expect(envelope.error.details.running[0].command).toBe(entry.command);
+      }
       // The child never ran (the envelope's alternatives quote the command, so
       // only a side effect can prove it).
       expect(existsSync(join(dir, 'ran'))).toBe(false);
