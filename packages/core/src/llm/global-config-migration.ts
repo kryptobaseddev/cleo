@@ -42,7 +42,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { getCleoHome, getCleoPlatformPaths } from '@cleocode/paths';
+import { getCleoHome, getCleoPlatformPaths, getGlobalConfigPath } from '@cleocode/paths';
 
 /**
  * Filename used by `legacyGlobalConfigPath()` / `configDirGlobalConfigPath()`.
@@ -97,7 +97,7 @@ const BACKUP_SUFFIX = '.pre-e1-bak';
  * @public
  */
 export function configDirGlobalConfigPath(): string {
-  return join(getCleoPlatformPaths().config, GLOBAL_CONFIG_FILENAME);
+  return getGlobalConfigPath();
 }
 
 /**
@@ -280,24 +280,26 @@ function backupSourceQuiet(source: string): void {
 // First-invocation latch
 // ---------------------------------------------------------------------------
 
-let hasRunInProcess = false;
+const migratedPairsInProcess = new Set<string>();
 
 /**
- * Run the migration at most once per Node process.
+ * Run the migration at most once per `(legacySource, canonicalTarget)` pair in
+ * this Node process.
  *
- * Called from the credentials resolver before reading `globalConfigPath()` so
- * a stale install is upgraded in-place on first credentials read. The latch
- * keeps the steady-state cost at one boolean check after the first call —
- * essential because `resolveCredentials()` is on the hot path of every LLM
- * call.
+ * Called before reading or writing the global config so a pre-migration
+ * `<cleoHome>/config.json` is upgraded in-place to the canonical OS config dir.
+ * Keying the latch on the resolved path pair keeps production cost at one
+ * `Set.has` check per call while letting tests switch `CLEO_HOME` /
+ * `CLEO_CONFIG_HOME` cleanly within a single worker process.
  *
  * Use {@link _resetGlobalConfigMigrationLatch} in tests to re-arm the latch.
  *
  * @public
  */
 export function ensureGlobalConfigMigrated(): void {
-  if (hasRunInProcess) return;
-  hasRunInProcess = true;
+  const pairKey = `${legacyGlobalConfigPath()}\0${configDirGlobalConfigPath()}`;
+  if (migratedPairsInProcess.has(pairKey)) return;
+  migratedPairsInProcess.add(pairKey);
   migrateGlobalConfigToConfigDir();
 }
 
@@ -309,7 +311,7 @@ export function ensureGlobalConfigMigrated(): void {
  * @internal
  */
 export function _resetGlobalConfigMigrationLatch(): void {
-  hasRunInProcess = false;
+  migratedPairsInProcess.clear();
 }
 
 /** One global `config.json` checked by {@link auditGlobalConfigModes}. */

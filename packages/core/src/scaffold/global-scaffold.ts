@@ -6,10 +6,14 @@
 
 import type { Dirent } from 'node:fs';
 import { existsSync, readFileSync } from 'node:fs';
-import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { copyFile, mkdir, readdir, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
-import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
+import { canonicalizePath, getGlobalConfigPath } from '@cleocode/paths';
+import {
+  ensureGlobalConfigMigrated,
+  GLOBAL_CONFIG_FILE_MODE,
+} from '../llm/global-config-migration.js';
 import { pushWarning } from '../output.js';
 import {
   getCleoCantWorkflowsDir,
@@ -34,24 +38,68 @@ export const REQUIRED_GLOBAL_SUBDIRS = [
 ] as const;
 
 /**
- * Stale entries that must NOT exist at the global ~/.cleo/ level.
+ * Subdirectory inside `<cleoHome>` where legacy entries are archived instead
+ * of deleted (T15309).
+ */
+export const LEGACY_ARCHIVE_SUBDIR = '.archive';
+
+/**
+ * Legacy entries that must NOT live at the global `~/.cleo/` root because they
+ * belong to project-tier `.cleo/` directories or retired CLEO subsystems.
+ *
+ * Every entry here MUST have zero live global-home writers (verified by tests).
+ * Live global write targets (`backups`, `VERSION`, `schemas`) are NEVER listed
+ * here, and any legacy entry found on disk is moved into
+ * `<cleoHome>/.archive/legacy-<iso>/` with a `receipt.json` rather than deleted.
  */
 export const STALE_GLOBAL_ENTRIES = [
   'adrs',
   'rcasd',
   'agent-outputs',
-  'backups',
   'sandbox',
   'tasks.db',
   'tasks.db-shm',
   'tasks.db-wal',
   'brain-worker.pid',
-  'VERSION',
-  'schemas',
   'bin',
   '.install-state',
   'templates/templates',
 ] as const;
+
+/**
+ * One legacy entry moved out of a global CLEO home into an archive directory.
+ *
+ * @task T15309
+ */
+export interface LegacyArchivedEntry {
+  /** Legacy entry name from {@link STALE_GLOBAL_ENTRIES}. */
+  entry: string;
+  /** Original absolute path before archival. */
+  from: string;
+  /** Archived absolute path inside the archive directory. */
+  to: string;
+  /** Source home directory that contained the entry. */
+  sourceHome: string;
+}
+
+/**
+ * JSON receipt written alongside archived legacy entries inside
+ * `<cleoHome>/.archive/legacy-<iso>/receipt.json`.
+ *
+ * @task T15309
+ */
+export interface LegacyArchiveReceipt {
+  /** Schema version of the archive receipt format. */
+  schemaVersion: 1;
+  /** ISO-8601 timestamp when the archive run occurred. */
+  archivedAt: string;
+  /** Canonical global CLEO home directory. */
+  cleoHome: string;
+  /** Absolute path to the archive directory holding the moved entries. */
+  archiveDir: string;
+  /** Entries moved into the archive directory during this run. */
+  entries: LegacyArchivedEntry[];
+}
 
 /**
  * Result of scaffolding the CleoOS Hub.
@@ -65,6 +113,12 @@ export interface ScaffoldHubData {
   path: string;
   /** Optional detail message. */
   details?: string;
+}
+
+/** Emit a non-fatal local scaffold warning. */
+function warnScaffoldPartial(message: string): void {
+  // @sync-invariant none:local-only global home scaffolding touches local filesystem only, never synced tables
+  pushWarning({ code: 'W_SCAFFOLD_PARTIAL', message });
 }
 
 /**
@@ -90,10 +144,9 @@ async function copyTemplateTree(
   try {
     entries = await readdir(srcDir, { withFileTypes: true });
   } catch (err) {
-    pushWarning({
-      code: 'W_SCAFFOLD_PARTIAL',
-      message: `Could not read template dir ${srcDir}: ${err instanceof Error ? err.message : String(err)}`,
-    });
+    warnScaffoldPartial(
+      `Could not read template dir ${srcDir}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return { copied: 0, kept: 0 };
   }
 
@@ -121,10 +174,9 @@ async function copyTemplateTree(
       await copyFile(srcPath, dstPath);
       copied += 1;
     } catch (err) {
-      pushWarning({
-        code: 'W_SCAFFOLD_PARTIAL',
-        message: `Could not copy template file ${srcPath} -> ${dstPath}: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      warnScaffoldPartial(
+        `Could not copy template file ${srcPath} -> ${dstPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -163,12 +215,17 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
     await mkdir(join(cleoHome, subdir), { recursive: true });
   }
 
-  const globalConfigPath = join(cleoHome, 'config.json');
+  // Migrate any legacy `<cleoHome>/config.json` forward before checking or
+  // scaffolding the canonical config file (T15309).
+  ensureGlobalConfigMigrated();
+
+  const globalConfigPath = getGlobalConfigPath();
   if (!existsSync(globalConfigPath)) {
     const templatePath = join(getPackageRoot(), 'templates', 'global-config.template.json');
     if (existsSync(templatePath)) {
       const template = readFileSync(templatePath, 'utf-8');
       const resolved = template.replace('{{SCHEMA_VERSION_GLOBAL_CONFIG}}', '1.0.0');
+      await mkdir(dirname(globalConfigPath), { recursive: true });
       // The global config can hold provider keys: owner-only (T14221).
       await writeFile(globalConfigPath, resolved, { mode: GLOBAL_CONFIG_FILE_MODE });
     }
@@ -176,28 +233,83 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
 
   const homedir = (await import('node:os')).homedir();
   const legacyCleoHome = join(homedir, '.cleo');
+  const canonicalCleoHome = canonicalizePath(cleoHome);
   const cleanupPaths = [cleoHome];
-  if (legacyCleoHome !== cleoHome && existsSync(legacyCleoHome)) {
+  if (
+    legacyCleoHome !== cleoHome &&
+    existsSync(legacyCleoHome) &&
+    canonicalizePath(legacyCleoHome) !== canonicalCleoHome
+  ) {
     cleanupPaths.push(legacyCleoHome);
   }
 
+  const archivedAt = new Date().toISOString();
+  const archiveStamp = archivedAt.replace(/[:.]/g, '-');
+  const primaryArchiveDir = join(cleoHome, LEGACY_ARCHIVE_SUBDIR, `legacy-${archiveStamp}`);
+  const receiptsByDir = new Map<string, LegacyArchivedEntry[]>();
+
   for (const homeDir of cleanupPaths) {
+    const isLegacyHome = homeDir !== cleoHome;
     for (const stale of STALE_GLOBAL_ENTRIES) {
       const stalePath = join(homeDir, stale);
-      if (existsSync(stalePath)) {
-        try {
-          await rm(stalePath, { recursive: true, force: true });
-          pushWarning({
-            code: 'W_SCAFFOLD_PARTIAL',
-            message: `Removed stale global entry: ${stalePath}`,
-          });
-        } catch (err) {
-          pushWarning({
-            code: 'W_SCAFFOLD_PARTIAL',
-            message: `Could not remove stale global entry ${stalePath}: ${err instanceof Error ? err.message : String(err)}`,
-          });
+      if (!existsSync(stalePath)) continue;
+
+      const relDest = isLegacyHome ? join('legacy-home', stale) : stale;
+      let targetArchiveDir = primaryArchiveDir;
+      let destPath = join(targetArchiveDir, relDest);
+      try {
+        await mkdir(dirname(destPath), { recursive: true });
+        await rename(stalePath, destPath);
+      } catch (err) {
+        // Cross-device move (e.g. legacy `~/.cleo` on a different volume):
+        // archive inside the source home itself so the move stays atomic and
+        // never deletes anything recursively.
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EXDEV' && isLegacyHome) {
+          targetArchiveDir = join(homeDir, LEGACY_ARCHIVE_SUBDIR, `legacy-${archiveStamp}`);
+          destPath = join(targetArchiveDir, stale);
+          try {
+            await mkdir(dirname(destPath), { recursive: true });
+            await rename(stalePath, destPath);
+          } catch (fallbackErr) {
+            warnScaffoldPartial(
+              `Could not archive legacy global entry ${stalePath}: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`,
+            );
+            continue;
+          }
+        } else {
+          warnScaffoldPartial(
+            `Could not archive legacy global entry ${stalePath}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue;
         }
       }
+
+      const bucket = receiptsByDir.get(targetArchiveDir) ?? [];
+      bucket.push({ entry: stale, from: stalePath, to: destPath, sourceHome: homeDir });
+      receiptsByDir.set(targetArchiveDir, bucket);
+      warnScaffoldPartial(`Archived legacy global entry: ${stalePath} -> ${destPath}`);
+    }
+  }
+
+  for (const [archiveDir, entries] of receiptsByDir) {
+    const receipt: LegacyArchiveReceipt = {
+      schemaVersion: 1,
+      archivedAt,
+      cleoHome,
+      archiveDir,
+      entries,
+    };
+    try {
+      await writeFile(
+        join(archiveDir, 'receipt.json'),
+        `${JSON.stringify(receipt, null, 2)}\n`,
+        'utf-8',
+      );
+    } catch (err) {
+      warnScaffoldPartial(
+        `Could not write legacy archive receipt in ${archiveDir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 

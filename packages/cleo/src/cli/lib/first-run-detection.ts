@@ -27,7 +27,6 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 
 /**
  * Detect whether the current install looks like a fresh, unconfigured
@@ -54,8 +53,8 @@ export async function detectFirstRun(): Promise<boolean> {
   if (typeof envKey === 'string' && envKey.length > 0) return false;
 
   // Global-config file check via the XDG/env-paths SSoT.
-  const { getCleoPlatformPaths } = await import('@cleocode/paths');
-  const configPath = join(getCleoPlatformPaths().config, 'config.json');
+  const { getGlobalConfigPath } = await import('@cleocode/paths');
+  const configPath = getGlobalConfigPath();
   if (existsSync(configPath)) return false;
 
   // Credential-pool check — last because it imports the LLM dependency

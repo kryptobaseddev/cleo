@@ -15,8 +15,7 @@
  * @saga T9560
  */
 
-import { join } from 'node:path';
-import { getCleoHome } from '@cleocode/paths';
+import { getGlobalConfigPath } from '@cleocode/paths';
 import { defineCommand } from 'citty';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -68,7 +67,7 @@ const runCommand = defineCommand({
     try {
       const { runCuratorTick } = await loadCurator();
       const { readCuratorConfig } = await loadDaemon();
-      const configPath = join(getCleoHome(), 'config.json');
+      const configPath = getGlobalConfigPath();
       const cfg = await readCuratorConfig(configPath);
 
       const result = await runCuratorTick({
@@ -130,7 +129,7 @@ const statusCommand = defineCommand({
   async run() {
     try {
       const { readCuratorConfig, curatorCronExpression } = await loadDaemon();
-      const configPath = join(getCleoHome(), 'config.json');
+      const configPath = getGlobalConfigPath();
       const cfg = await readCuratorConfig(configPath);
 
       cliOutput(

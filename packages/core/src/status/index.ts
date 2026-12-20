@@ -27,6 +27,7 @@ import { getCleoIdentityPath } from '../identity/cleo-identity.js';
 import { getCredentialPool } from '../llm/credential-pool.js';
 import type { SeederSourceId } from '../llm/credential-seeders/index.js';
 import type { StoredAuthType, StoredCredential } from '../llm/credentials-store.js';
+import { ensureGlobalConfigMigrated } from '../llm/global-config-migration.js';
 import type { ModelTransport } from '../llm/types-config.js';
 import { getConfigPath, getGlobalConfigPath, getProjectRoot } from '../paths.js';
 import { getDaemonStatus } from '../sentient/daemon-api.js';
@@ -206,6 +207,7 @@ async function detectHarness(): Promise<CleoStatus['harness']> {
 
   // Layer 3: user-pinned value from global config (`cleo setup --section harness`).
   try {
+    ensureGlobalConfigMigrated();
     const globalCfg = await readJson<Record<string, unknown>>(getGlobalConfigPath());
     if (globalCfg !== null) {
       const harnessSection = globalCfg['harness'];
@@ -252,6 +254,7 @@ function isoToEpoch(iso: string | null): number | null {
 async function buildIdentityBlock(projectRoot: string): Promise<CleoStatus['identity']> {
   let agentId: string | null = null;
   try {
+    ensureGlobalConfigMigrated();
     const global = await readJson<Record<string, unknown>>(getGlobalConfigPath());
     if (global !== null) {
       const top = global['agentId'];

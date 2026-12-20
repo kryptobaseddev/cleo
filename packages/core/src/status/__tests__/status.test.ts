@@ -66,13 +66,16 @@ beforeEach(() => {
   );
   mkdirSync(join(testRoot, '.cleo'), { recursive: true });
   const cleoHome = join(testRoot, 'cleo-home');
+  const cleoConfigHome = join(testRoot, 'cleo-config');
   mkdirSync(cleoHome, { recursive: true });
+  mkdirSync(cleoConfigHome, { recursive: true });
 
   for (const k of [
     'HOME',
     'XDG_DATA_HOME',
     'XDG_CONFIG_HOME',
     'CLEO_HOME',
+    'CLEO_CONFIG_HOME',
     'CLEO_ROOT',
     'CLEO_DIR',
     'CLEO_HARNESS',
@@ -85,6 +88,7 @@ beforeEach(() => {
   process.env['CLEO_ROOT'] = testRoot;
   process.env['CLEO_DIR'] = join(testRoot, '.cleo');
   process.env['CLEO_HOME'] = cleoHome;
+  process.env['CLEO_CONFIG_HOME'] = cleoConfigHome;
   delete process.env['CLEO_HARNESS'];
   delete process.env['CLAUDECODE'];
   delete process.env['CLEO_PI'];
@@ -149,8 +153,8 @@ describe('getCleoStatus.identity', () => {
   });
 
   it('reads top-level agentId from global config and reports loggedIn=true', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
-    writeFileSync(join(cleoHome, 'config.json'), JSON.stringify({ agentId: 'cleo-prime' }));
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
+    writeFileSync(join(cleoConfig, 'config.json'), JSON.stringify({ agentId: 'cleo-prime' }));
 
     const status = await getCleoStatus();
     expect(status.identity.agentId).toBe('cleo-prime');
@@ -158,9 +162,9 @@ describe('getCleoStatus.identity', () => {
   });
 
   it('reads nested identity.agentId from global config', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
     writeFileSync(
-      join(cleoHome, 'config.json'),
+      join(cleoConfig, 'config.json'),
       JSON.stringify({ identity: { agentId: 'nested-agent' } }),
     );
 
@@ -511,17 +515,17 @@ describe('getCleoStatus.harness', () => {
   // --- Layer 3: global config harness.active ---
 
   it('reads harness.active from global config when no env vars are set', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
-    writeFileSync(join(cleoHome, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
+    writeFileSync(join(cleoConfig, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
 
     const status = await getCleoStatus();
     expect(status.harness.active).toBe('pi');
   });
 
   it('reads harness.active=claude-code from global config', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
     writeFileSync(
-      join(cleoHome, 'config.json'),
+      join(cleoConfig, 'config.json'),
       JSON.stringify({ harness: { active: 'claude-code' } }),
     );
 
@@ -530,9 +534,9 @@ describe('getCleoStatus.harness', () => {
   });
 
   it('ignores unrecognised harness.active values in global config (falls back to unknown)', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
     writeFileSync(
-      join(cleoHome, 'config.json'),
+      join(cleoConfig, 'config.json'),
       JSON.stringify({ harness: { active: 'bogus-value' } }),
     );
 
@@ -541,8 +545,8 @@ describe('getCleoStatus.harness', () => {
   });
 
   it('CLEO_HARNESS env wins over global config (layer 1 beats layer 3)', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
-    writeFileSync(join(cleoHome, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
+    writeFileSync(join(cleoConfig, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
     process.env['CLEO_HARNESS'] = 'claude-code';
 
     const status = await getCleoStatus();
@@ -550,8 +554,8 @@ describe('getCleoStatus.harness', () => {
   });
 
   it('CLAUDECODE=1 wins over global config (layer 2 beats layer 3)', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
-    writeFileSync(join(cleoHome, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
+    writeFileSync(join(cleoConfig, 'config.json'), JSON.stringify({ harness: { active: 'pi' } }));
     process.env['CLAUDECODE'] = '1';
 
     const status = await getCleoStatus();
@@ -559,8 +563,8 @@ describe('getCleoStatus.harness', () => {
   });
 
   it('degrades to unknown when global config is corrupt', async () => {
-    const cleoHome = process.env['CLEO_HOME'] ?? '';
-    writeFileSync(join(cleoHome, 'config.json'), '{ invalid json >>>');
+    const cleoConfig = process.env['CLEO_CONFIG_HOME'] ?? '';
+    writeFileSync(join(cleoConfig, 'config.json'), '{ invalid json >>>');
 
     const status = await getCleoStatus();
     expect(status.harness.active).toBe('unknown');

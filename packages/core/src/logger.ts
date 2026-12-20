@@ -25,7 +25,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { LoggerConfig, LoggingConfig } from '@cleocode/contracts';
-import { getCleoHome } from '@cleocode/paths';
+import { getGlobalConfigPath } from '@cleocode/paths';
 import pino from 'pino';
 
 // T9766 — `LoggerConfig` lives in `@cleocode/contracts`. Re-export here so
@@ -323,7 +323,7 @@ function readConfigFile(path: string): Record<string, unknown> {
  * @returns The merged logger configuration.
  */
 export function resolveLoggerConfig(cleoDir: string): LoggerConfig {
-  const globalConfig = readConfigFile(join(getCleoHome(), 'config.json'));
+  const globalConfig = readConfigFile(getGlobalConfigPath());
   const projectConfig = readConfigFile(join(cleoDir, 'config.json'));
   const config: LoggerConfig = {
     ...LOGGER_CONFIG_DEFAULTS,

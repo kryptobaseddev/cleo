@@ -1108,7 +1108,6 @@
     "packages/core/src/sagas/repair.ts :: E_NOT_FOUND": 1,
     "packages/core/src/scaffold/ensure-skills.ts :: W_SCAFFOLD_PARTIAL": 1,
     "packages/core/src/scaffold/ensure-templates.ts :: Error": 1,
-    "packages/core/src/scaffold/global-scaffold.ts :: W_SCAFFOLD_PARTIAL": 4,
     "packages/core/src/scaffold/project-identity.ts :: ExitCode.CONFIG_ERROR": 3,
     "packages/core/src/scaffold/project-identity.ts :: ExitCode.VALIDATION_ERROR": 1,
     "packages/core/src/security/input-sanitization.ts :: E_CONTENT_TOO_LARGE": 1,
