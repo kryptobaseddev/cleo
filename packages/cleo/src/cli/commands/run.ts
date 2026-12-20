@@ -89,7 +89,7 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliError, type CliErrorDetails, cliOutput } from '../renderers/index.js';
+import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
   const idx = rawArgs.indexOf('--');
