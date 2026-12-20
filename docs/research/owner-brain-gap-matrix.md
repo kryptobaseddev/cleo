@@ -8,7 +8,7 @@ Which clauses of D11287 are already built in CleoCode, which are covered by exis
 
 ## Summary
 
-The owner brain substrate exists but is not reachable or used: the owner profile table (`nexus_user_profile`) already stores, scopes and supersedes traits, and the global store already holds owner-wide observations, decisions and lessons. What is missing is the agent path to them (no CLI verb for the profile operations, almost nothing over MCP), the move of knowledge between project and owner scope (no promote, no read-down from outside a project), default delivery of the profile into agent context, and an agent-delegated learning loop. Seven tasks were filed (T15196 to T15202); everything else maps to existing tasks. Build order puts the local owner brain first.
+The owner brain substrate exists but is not reachable or used: the owner profile table (`nexus_user_profile`) already stores, scopes and supersedes traits, and the global store already holds owner-wide observations, decisions and lessons. What is missing is the agent path to them (no CLI verb for the profile operations, almost nothing over MCP), the move of knowledge between project and owner scope (no promote, no read-down from outside a project), default delivery of the profile into agent context, and an agent-delegated learning loop. Seven tasks were filed (T15196 to T15202), and two more after the owner answered (T15226 remote cloud MCP parity, T15227 owner decisions default to global); everything else maps to existing tasks. Build order puts the local owner brain first. The owner answered the four questions in D11288 (section Owner decisions).
 
 Evidence base: main at 8f3eaf80d (2026-12-19), installed CLI 2026.12.13, task store read through the CLI.
 
@@ -23,10 +23,10 @@ Status key: **built** (in main), **partial** (substrate in main, agent path or b
 | Sub-clause | Current code | Existing task | Gap | Status |
 |---|---|---|---|---|
 | System-tier store beside settings | Global `cleo.db` opened by `openDualScopeDb('global')` (packages/core/src/memory/global-brain.ts:31-34); CLEO home per spec cleo-orchestrator section 3 | T15166 (PR #3288 open: orchestrator record and `cleo orchestrator status`) | Orchestrator record not yet in main | PR |
-| Owner preferences and traits | `nexus_user_profile` with source, confidence, scope, projectId and supersededBy (packages/core/src/store/schema/cleo-global/nexus.ts:478-530); upsert, reinforce, supersede, scope (packages/core/src/nexus/user-profile.ts:186, :290, :380, :261) | T15155, T15171, T11567, T11564 | T15171 designs a new `owner_profile_fact` table that would duplicate this one (owner question Q1) | partial |
+| Owner preferences and traits | `nexus_user_profile` with source, confidence, scope, projectId and supersededBy (packages/core/src/store/schema/cleo-global/nexus.ts:478-530); upsert, reinforce, supersede, scope (packages/core/src/nexus/user-profile.ts:186, :290, :380, :261) | T15155, T15171, T11567, T11564 | D11288 item 1: T15171 grows this table (kind, observedAt); no second store | partial |
 | Agents can read and grow the profile | Registry ops nexus.profile.view/get/import/export/reinforce/upsert/supersede (packages/contracts/src/dispatch/operations-registry.ts:7419-7551) dispatched by packages/cleo/src/dispatch/domains/nexus.ts | none | No CLI verb (`cleo nexus profile` returns E_UNKNOWN_COMMAND on 2026.12.13); none mcpExposed. Only `memory prune-traits` and `memory set-trait-scope` touch traits (packages/cleo/src/cli/commands/memory.ts:1692, :1743) | **new T15196** |
 | Tech stack and environment | none | T15170 (environment table) | Not built | open |
-| Owner-wide decisions stored owner-wide | `decision-store --scope global` (packages/cleo/src/cli/commands/memory.ts:636-663) writes `storeGlobalDecision` (global-brain.ts:124); accepted global decisions reach every briefing (packages/core/src/sessions/briefing.ts:561-569) | T15183 (owner authority must be proven) | Default scope is project: D11287 itself is a project-scope row in the cleocode store (peerScope project), so no other project sees it (owner question Q2) | partial |
+| Owner-wide decisions stored owner-wide | `decision-store --scope global` (packages/cleo/src/cli/commands/memory.ts:636-663) writes `storeGlobalDecision` (global-brain.ts:124); accepted global decisions reach every briefing (packages/core/src/sessions/briefing.ts:561-569) | T15183 (owner authority must be proven) | Default scope is project: D11287 itself is a project-scope row in the cleocode store (peerScope project), so no other project sees it. D11288 item 2: owner-receipted decisions default to global (new T15227, after T15183) | partial |
 | Works fully local | Global store is local SQLite; no network needed for find/fetch (packages/core/src/memory/engine-compat.ts:868, :985) | T15201 proof | No test proves continuity with networking and credentials absent | **new T15201** |
 
 ### Clause 2: cross-project awareness, read down and pull up; provider-agnostic orchestrator over all projects
@@ -52,14 +52,14 @@ Status key: **built** (in main), **partial** (substrate in main, agent path or b
 
 ### Clause 4: agent-first, strict MCP and CLI parity
 
-See the parity section. New task T15202; the profile surface is T15196; the remote cleo-rpc allowlist is T14847.
+See the parity section. D11288 item 4 sets full parity on all three surfaces (CLI, local stdio MCP, remote cloud MCP over cleo-rpc). T15202 delivers stdio MCP and the three-surface parity test; T15226 delivers remote parity with grants and owner-certified callers; the profile surface is T15196; T14847 is the tasks-side remote parity already in flight.
 
 ### Clause 5: learns its owner like a brain; profile as with Honcho; supersedes past knowledge
 
 | Sub-clause | Current code | Existing task | Gap | Status |
 |---|---|---|---|---|
 | Supersede, never overwrite | Traits: supersededBy (nexus.ts:504-505), `supersedeTrait` (user-profile.ts:380); decisions: --supersedes/--superseded-by on decision-store; observations: packages/core/src/memory/observation-supersede.ts, temporal-supersession.ts | T15171, T15155 | Built for traits and decisions | built |
-| Learn from observed work | Dialectic evaluator writes global traits (packages/core/src/memory/dialectic-evaluator.ts:611) but needs a model backend | T11621 (local model fallback), T15164 (agent-delegated) | T11621 and T15164 conflict (owner question Q3); no agent-delegated trait path | **new T15200** |
+| Learn from observed work | Dialectic evaluator writes global traits (packages/core/src/memory/dialectic-evaluator.ts:611) but needs a model backend | T11621 (local model fallback), T15164 (agent-delegated) | D11288 item 3: T15164 governs, T11621 only for no-agent BYOK; no agent-delegated trait path yet | **new T15200** |
 | Profile used in every session | Briefing includes traits only with --with-profile (packages/core/src/sessions/briefing.ts:767; packages/cleo/src/cli/commands/briefing.ts:231); spawn builds the bundle only at tier >= 1 with a session (packages/core/src/orchestration/spawn.ts:755) | T15109 (tier 0 memory hits, not profile), T15112 | Default agents never see the owner profile | **new T15199** |
 | Memory of everything, kept useful | BRAIN quality audit (doc brain-quality-audit) found heavy junk | T15100 children T15105-T15112, T15103 | Covered | open |
 | Consolidation (Honcho dreams) | Two dream cycles: packages/core/src/memory/dream-cycle.ts and packages/core/src/sentient/dream-cycle.ts | T15124 (merge), T11637 (consolidation mutex) | Covered | open |
@@ -96,33 +96,36 @@ Gaps:
 4. 5 registry memory ops have no CLI verb: quality, code.link, bridge, promote-explain, backfill.list (T15202 AC3).
 5. No scope or project parameter on the MCP memory tools (T15198 AC4, T15202 AC1).
 6. Orchestrator status and project registry list are not over MCP, so an MCP-only agent cannot traverse projects (T15202 AC2 covers orchestrator ops).
-7. Remote (cleo-rpc) memory access is denied by allowlist; widening it is an owner decision (Q4), tracked with T14847.
+7. Remote (cleo-rpc) memory, profile and orchestrator access is denied by the allowlist. D11288 item 4 requires it, with grants and owner-certified callers on every remote write path (T15226).
 
 ## Build order (local owner brain first)
 
 1. T15183: bind owner authority to a verifiable receipt (prerequisite for owner facts).
 2. T15166 (PR #3288): orchestrator record and status in the system tier.
 3. **T15196**: owner profile CLI and MCP surface over the existing operations.
-4. T15171: owner-profile facts with supersede, after Q1 is answered (recommended: evolve `nexus_user_profile`).
+4. T15171: owner-profile facts with supersede, grown in `nexus_user_profile` (D11288 item 1).
 5. T11624: close the cross-project leak in the cold pass.
 6. **T15199**: profile in every agent context by default (depends T11624, T15196).
 7. **T15197**: promote project memory to the owner brain (pull-up).
 8. **T15198**: read down into any registered project from outside it.
-9. **T15202**: MCP parity for memory, profile and orchestrator ops, with a parity test.
+9. **T15202**: stdio MCP parity for memory, profile and orchestrator ops, with the three-surface parity test.
+9a. **T15227**: owner-receipted decisions default to global (after T15183 and T15197).
+9b. **T15226**: remote cloud MCP (cleo-rpc) parity with grants and owner-certified callers (after T15202, T14847, T15183).
 10. T15164 then **T15200**: agent-delegated owner-profile learning.
 11. **T15201**: local-only continuity proof (the acceptance test for steps 1-10).
 12. T15170, T15172, T15173: environment, offices and caretaker, acknowledged alerts.
 13. Cloud: T12916 (profile row identity), T15146 (global genesis), T15186 (sync at sign-in), T15174 and T15154 (lease and cross-device directory).
 
-## Owner questions
+## Owner decisions (D11288)
 
-Q1. Owner profile store. Options: (a, recommended) T15171 evolves `nexus_user_profile`, which already has source, confidence, scope and supersededBy, adding kind and observedAt; no second store, no migration of data. Trade-off: keeps the legacy nexus_ table name until T15121 renames. (b) New `owner_profile_fact` table as T15171 says, seeded from `nexus_user_profile`. Trade-off: two stores until the old one is retired, and a data migration.
+The owner answered Q1-Q4 on 2026-12-19 (decision D11288).
 
-Q2. Where owner-wide decisions live. Options: (a, recommended) an owner-receipted decision (T15183) defaults to the global store; project decisions stay project; existing owner decisions such as D11287 are promoted with T15197, originals kept. Trade-off: needs T15183 first. (b) Keep project as the default and promote by hand. Trade-off: owner decisions stay invisible to other projects unless an agent remembers to promote.
-
-Q3. Model backend for profile learning. Options: (a, recommended) T15164 governs: the calling agent does the model work, rule-based fallback otherwise; rescope T11621 to the no-agent BYOK case only. Trade-off: learning happens only while an agent runs. (b) Keep T11621 local model fallback (Ollama or transformers.js) as a background learner. Trade-off: local compute and install weight, and it contradicts no background LLM spend.
-
-Q4. Meaning of strict MCP and CLI parity. Options: (a, recommended) every memory, profile and orchestrator op is on both surfaces locally (stdio MCP), with a parity test; remote cleo-rpc stays allowlisted and widens only by owner decision. Trade-off: remote agents still cannot write memory. (b) Full parity on stdio and remote. Trade-off: memory writes from the cloud need grants and owner-certified callers on every write path.
+| Question | Answer | Effect on tasks |
+|---|---|---|
+| Q1 owner profile store | Grow `nexus_user_profile` (add kind and observedAt); no second store; rename later with T15121 | T15171 acceptance changed to grow the existing table |
+| Q2 where owner decisions live | Owner-receipted decisions default to the global owner store; project decisions stay; existing owner decisions such as D11287 are promoted with originals kept, after T15183 | New T15227; T15197 noted |
+| Q3 model backend for learning | The calling agent does the model work (T15164) with a rule-based fallback; T11621 only for the no-agent BYOK case; no background AI spend | T15200 and T11621 noted |
+| Q4 meaning of strict parity | Not the recommended option: full parity everywhere. Every memory, profile and orchestrator op is on the CLI, the local stdio MCP and the remote cloud MCP (cleo-rpc), with a parity test; remote memory writes need grants and owner-certified callers on every write path | T15202 changed to a three-surface parity test; new T15226 for remote parity |
 
 ## Sources
 
