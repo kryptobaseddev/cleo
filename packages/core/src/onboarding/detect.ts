@@ -513,7 +513,8 @@ function inspectProjectReadOnly(
 ): { ref: OnboardingProjectRef; supersededCount: number } {
   const cleoDir = join(projectRoot, '.cleo');
   const initialized = existsSync(cleoDir);
-  const consolidatedDbPath = resolveDualScopeDbPath('project', projectRoot);
+  // Probe the named project's store directly; never let CLEO_DIR redirect a per-project scan.
+  const consolidatedDbPath = join(cleoDir, 'cleo.db');
   const hasConsolidatedDb = existsSync(consolidatedDbPath);
   const presentLegacyDbs = LEGACY_PROJECT_DB_FILES.filter((f) => existsSync(join(cleoDir, f)));
   const hasLegacyStores = presentLegacyDbs.length > 0;

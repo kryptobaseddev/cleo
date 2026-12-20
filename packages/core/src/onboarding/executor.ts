@@ -20,15 +20,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import type {
-  OnboardingBackupReceipt,
-  OnboardingDetectReport,
-  OnboardingEntitlementState,
-  OnboardingErrorRecord,
-  OnboardingEvent,
-  OnboardingMigrationReceipt,
-  OnboardingRunRecord,
-  OnboardingSyncVerificationReceipt,
+import {
+  isOnboardingTerminalState,
+  type OnboardingBackupReceipt,
+  type OnboardingDetectReport,
+  type OnboardingEntitlementState,
+  type OnboardingErrorRecord,
+  type OnboardingEvent,
+  type OnboardingMigrationReceipt,
+  type OnboardingRunRecord,
+  type OnboardingSyncVerificationReceipt,
 } from '@cleocode/contracts/onboarding.js';
 import type { PortableExportResult } from '@cleocode/contracts/portable-bundle.js';
 import { getCleoHome } from '../paths.js';
@@ -44,7 +45,11 @@ import {
   type CreateOnboardingRunInput,
   createInitialRunRecord,
   findSecretInPayload,
+  hasVerifiedLocalInRun,
+  hasVerifiedRecovery,
   type OnboardingTransitionResult,
+  requiresVerifiedLocal,
+  requiresVerifiedRecovery,
   resolveVisualStage,
   transitionOnboardingRun,
 } from './state-machine.js';
@@ -778,7 +783,30 @@ export function createOnboardingExecutor(
 
   async function executeStep(runId: string): Promise<OnboardingRunRecord> {
     const current = await requireRun(runId);
+    if (isOnboardingTerminalState(current.state)) {
+      return current;
+    }
     const ts = clock();
+
+    // Safe-by-default entry gate: never invoke any post-backup adapter unless
+    // a verified recovery backup exists, and never invoke post-VERIFY_LOCAL
+    // adapters unless VERIFY_LOCAL passed in this run.
+    if (requiresVerifiedRecovery(current.state) && !hasVerifiedRecovery(current)) {
+      return failIntoRecovery(
+        runId,
+        'E_RECOVERY_GATE_UNMET',
+        `Blocked executing ${current.state}: verified recovery backup is required`,
+        'Complete BACKUP and VERIFY_RECOVERY before resuming (`cleo launchpad resume`)',
+      );
+    }
+    if (requiresVerifiedLocal(current.state) && !hasVerifiedLocalInRun(current)) {
+      return failIntoRecovery(
+        runId,
+        'E_RECOVERY_GATE_UNMET',
+        `Blocked executing ${current.state}: VERIFY_LOCAL must pass in this run first`,
+        'Complete local verification before continuing (`cleo launchpad resume`)',
+      );
+    }
 
     switch (current.state) {
       case 'DETECT':

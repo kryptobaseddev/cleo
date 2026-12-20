@@ -24,11 +24,14 @@ import { join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import type { DetectionResult } from '@cleocode/caamp';
 import {
+  ONBOARDING_STATES,
   ONBOARDING_VISUAL_STAGES,
   type OnboardingBackupReceipt,
   type OnboardingDetectReport,
+  type OnboardingEvent,
   type OnboardingMigrationReceipt,
   type OnboardingRunRecord,
+  type OnboardingState,
 } from '@cleocode/contracts/onboarding.js';
 import type { PortableExportResult } from '@cleocode/contracts/portable-bundle.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -46,6 +49,8 @@ import {
   assertNoSecretsInRunRecord,
   createInitialRunRecord,
   findSecretInPayload,
+  PRE_RECOVERY_ALLOWLIST_STATES,
+  requiresVerifiedRecovery,
   transitionOnboardingRun,
 } from '../state-machine.js';
 
@@ -507,6 +512,11 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
         .run('proj_real_opaque_42', 'Existing App', projectRoot);
       gdb.close();
 
+      // Simulate vitest.setup.ts / user env setting CLEO_DIR to an unrelated directory!
+      const unrelatedCleoDir = join(sandboxDir, 'unrelated-cleo-dir');
+      mkdirSync(unrelatedCleoDir, { recursive: true });
+      vi.stubEnv('CLEO_DIR', unrelatedCleoDir);
+
       // Remove any -wal/-shm sidecars so we prove DETECT does NOT recreate them!
       rmSync(`${globalDbPath}-wal`, { force: true });
       rmSync(`${globalDbPath}-shm`, { force: true });
@@ -523,6 +533,7 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
 
       const beforeHome = snapshotTree(cleoHome);
       const beforeProject = snapshotTree(projectRoot);
+      const beforeUnrelated = snapshotTree(unrelatedCleoDir);
       const before = snapshotTree(sandboxDir);
       const report = await runOnboardingDetect({
         cleoHome,
@@ -535,9 +546,10 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       });
       const after = snapshotTree(sandboxDir);
 
-      // Strictly zero byte/mtime/sidecar mutations in cleoHome, projectRoot, or sandbox!
+      // Strictly zero byte/mtime/sidecar mutations in cleoHome, projectRoot, unrelated CLEO_DIR, or sandbox!
       expect(snapshotTree(cleoHome)).toEqual(beforeHome);
       expect(snapshotTree(projectRoot)).toEqual(beforeProject);
+      expect(snapshotTree(unrelatedCleoDir)).toEqual(beforeUnrelated);
       expect(after).toEqual(before);
       expect(existsSync(`${globalDbPath}-wal`)).toBe(false);
       expect(existsSync(`${globalDbPath}-shm`)).toBe(false);
@@ -1661,6 +1673,281 @@ describe('CLEO Launchpad onboarding engine (T15313)', () => {
       expect(stopped.resumeState).toBe('VERIFY_LOCAL');
       expect(stopped.lastError?.code).toBe('E_VERIFY_LOCAL_FAILED');
       expect(stopped.lastError?.message).toContain('EACCES');
+    });
+
+    it('Re-review Finding 2: exhaustive transition + executor walk after failed BACKUP blocks every post-backup state and calls zero mutating adapters', async () => {
+      const clock = makeClock();
+      const store = createOnboardingRunStore({ cleoHome });
+
+      // Spy on every post-backup / mutating adapter to guarantee NONE are ever invoked!
+      const updateCliSpy = vi.fn(async () => ({
+        kind: 'completed' as const,
+        newVersion: '2026.12.13',
+      }));
+      const migrateSpy = vi.fn(async () => [makeReceipt()]);
+      const organizeSpy = vi.fn(async () => [makeReceipt({ kind: 'organize' })]);
+      const verifyLocalSpy = vi.fn(async () => ({ healthy: true, details: 'OK' }));
+      const accountDeviceSpy = vi.fn(async () => ({
+        organizationId: 'org_01',
+        handoffSessionId: 'handoff_01',
+        requiresTrialCheckout: false,
+      }));
+      const trialCheckoutSpy = vi.fn(async () => ({
+        kind: 'completed' as const,
+        entitlement: {
+          status: 'trial_active' as const,
+          organizationId: 'org_01',
+          planTier: 'pro',
+          trialEndsAt: null,
+          verifiedAt: clock(),
+          handoffSessionId: 'handoff_01',
+        },
+      }));
+      const linkRestoreOrUploadSpy = vi.fn(async () => ({ details: 'Uploaded' }));
+      const syncVerifySpy = vi.fn(async () => ({
+        verified: true,
+        verifiedAt: clock(),
+        remoteHead: 'head_1',
+        conflictCount: 0,
+        recoveryKeyReady: true,
+        details: 'Verified',
+      }));
+
+      const executor = createOnboardingExecutor({
+        store,
+        cleoHome,
+        now: clock,
+        adapters: {
+          detect: async () => makeLegacyDetectReport(),
+          createBackup: async () => makeBackupReceipt({ captureErrorCount: 1, verified: false }),
+          updateCli: updateCliSpy,
+          migrate: migrateSpy,
+          organize: organizeSpy,
+          verifyLocal: verifyLocalSpy,
+          accountDevice: accountDeviceSpy,
+          trialCheckout: trialCheckoutSpy,
+          linkRestoreOrUpload: linkRestoreOrUploadSpy,
+          syncVerify: syncVerifySpy,
+        },
+      });
+
+      const runId = 'onb_exhaustive_gate';
+      await executor.startRun({ runId, installedVersion: '2026.12.10' });
+      await executor.executeDetect(runId);
+      await executor.dispatch(runId, { type: 'ACCEPT_ONBOARDING' });
+      await executor.dispatch(runId, { type: 'SELECT_AVENUE', avenue: 'launchpad' });
+      await executor.executePlan(runId, { updateCli: true });
+      await executor.dispatch(runId, { type: 'CONFIRM_PLAN', updateCli: true });
+      const failedBackup = await executor.runUntilInteractive(runId);
+      expect(failedBackup.state).toBe('RECOVERY_REQUIRED');
+      expect(failedBackup.backupReceipt?.verified).toBe(false);
+
+      // 1. Walk EVERY state in ONBOARDING_STATES via RETRY_FROM_RECOVERY:
+      //    No state outside PRE_RECOVERY_ALLOWLIST_STATES may be entered!
+      const postBackupStates = ONBOARDING_STATES.filter((s) => requiresVerifiedRecovery(s));
+      expect(postBackupStates).toEqual(
+        expect.arrayContaining([
+          'UPDATE_CLI',
+          'MIGRATE',
+          'ORGANIZE',
+          'VERIFY_LOCAL',
+          'SYNC_CHOICE',
+          'LOCAL_READY',
+          'ACCOUNT_DEVICE',
+          'TRIAL_CHECKOUT',
+          'LINK_RESTORE_OR_UPLOAD',
+          'SYNC_VERIFY',
+          'INTRO',
+          'COMPLETE',
+        ]),
+      );
+
+      for (const targetState of ONBOARDING_STATES) {
+        const retry = transitionOnboardingRun(
+          failedBackup,
+          { type: 'RETRY_FROM_RECOVERY', targetState },
+          clock(),
+        );
+        if (requiresVerifiedRecovery(targetState)) {
+          expect(retry.ok).toBe(false);
+          if (!retry.ok) {
+            expect(['E_RECOVERY_GATE_UNMET', 'E_INVALID_TRANSITION']).toContain(retry.code);
+          }
+        }
+      }
+
+      // 2. Walk EVERY state and EVERY event after a failed BACKUP (no verified backup):
+      //    No transition may ever land in any post-backup state!
+      const sampleEvents: readonly OnboardingEvent[] = [
+        { type: 'BEGIN_DETECT' },
+        { type: 'DETECT_COMPLETED', report: makeLegacyDetectReport() },
+        { type: 'DECLINE_ONBOARDING' },
+        { type: 'ACCEPT_ONBOARDING' },
+        { type: 'SELECT_AVENUE', avenue: 'launchpad' },
+        { type: 'PLAN_READY', plan: buildOnboardingPlan(makeLegacyDetectReport()) },
+        { type: 'CONFIRM_PLAN', updateCli: true },
+        { type: 'BACKUP_COMPLETED', receipt: makeBackupReceipt({ captureErrorCount: 1 }) },
+        { type: 'VERIFY_RECOVERY_PASSED', verifiedAt: clock() },
+        { type: 'UPDATE_CLI_STARTED', targetVersion: '2026.12.13' },
+        { type: 'UPDATE_CLI_COMPLETED', newVersion: '2026.12.13' },
+        { type: 'UPDATE_CLI_SKIPPED', reason: 'skip' },
+        { type: 'MIGRATE_COMPLETED', receipts: [makeReceipt()] },
+        { type: 'ORGANIZE_COMPLETED', receipts: [makeReceipt({ kind: 'organize' })] },
+        { type: 'VERIFY_LOCAL_PASSED', details: 'ok' },
+        { type: 'CHOOSE_SYNC', mode: 'local_only' },
+        { type: 'CHOOSE_SYNC', mode: 'cloud_sync', uploadConsent: true },
+        { type: 'LOCAL_READY_CONFIRMED' },
+        { type: 'ACCOUNT_DEVICE_LINKED', requiresTrialCheckout: false },
+        {
+          type: 'TRIAL_CHECKOUT_COMPLETED',
+          entitlement: {
+            status: 'trial_active',
+            organizationId: 'org_1',
+            planTier: 'pro',
+            trialEndsAt: null,
+            verifiedAt: clock(),
+            handoffSessionId: 'h_1',
+          },
+        },
+        { type: 'TRIAL_CHECKOUT_DECLINED' },
+        { type: 'LINK_RESTORE_OR_UPLOAD_COMPLETED', details: 'done' },
+        {
+          type: 'SYNC_VERIFY_PASSED',
+          receipt: {
+            verified: true,
+            verifiedAt: clock(),
+            remoteHead: 'head_1',
+            conflictCount: 0,
+            recoveryKeyReady: true,
+            details: 'ok',
+          },
+        },
+        { type: 'INTRO_COMPLETED' },
+        { type: 'RESUME' },
+        { type: 'RETRY_FROM_RECOVERY', targetState: 'ACCOUNT_DEVICE' },
+        { type: 'RETRY_FROM_RECOVERY', targetState: 'SYNC_CHOICE' },
+      ];
+
+      for (const state of ONBOARDING_STATES) {
+        const synthetic: OnboardingRunRecord = {
+          ...failedBackup,
+          state,
+          resumeState: state === 'PAUSED' || state === 'PAUSED_SAFE' ? 'ACCOUNT_DEVICE' : null,
+          backupReceipt: makeBackupReceipt({ captureErrorCount: 1, verified: false }),
+        };
+        for (const ev of sampleEvents) {
+          const res = transitionOnboardingRun(synthetic, ev, clock());
+          if (res.ok) {
+            expect(PRE_RECOVERY_ALLOWLIST_STATES.has(res.record.state)).toBe(true);
+          }
+        }
+      }
+
+      // 3. Walk EVERY non-terminal post-backup state through executor.executeStep without verified recovery:
+      //    Every single one must enter RECOVERY_REQUIRED with E_RECOVERY_GATE_UNMET and call ZERO mutating adapters!
+      for (const state of postBackupStates.filter((s) => s !== 'COMPLETE')) {
+        const forcedRunId = `onb_forced_${state.toLowerCase()}`;
+        const forced: OnboardingRunRecord = {
+          ...failedBackup,
+          runId: forcedRunId,
+          state: state as OnboardingState,
+          backupReceipt: makeBackupReceipt({ captureErrorCount: 1, verified: false }),
+        };
+        await store.saveRun(forced);
+        const out = await executor.executeStep(forcedRunId);
+        expect(out.state).toBe('RECOVERY_REQUIRED');
+        expect(out.lastError?.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+
+      expect(updateCliSpy).not.toHaveBeenCalled();
+      expect(migrateSpy).not.toHaveBeenCalled();
+      expect(organizeSpy).not.toHaveBeenCalled();
+      expect(verifyLocalSpy).not.toHaveBeenCalled();
+      expect(accountDeviceSpy).not.toHaveBeenCalled();
+      expect(trialCheckoutSpy).not.toHaveBeenCalled();
+      expect(linkRestoreOrUploadSpy).not.toHaveBeenCalled();
+      expect(syncVerifySpy).not.toHaveBeenCalled();
+
+      // 4. Even WITH a verified backup, COMPLETE and post-VERIFY_LOCAL states require VERIFY_LOCAL_PASSED
+      //    in this run, and cloud_sync COMPLETE requires SYNC_VERIFY_PASSED in this run!
+      const verifiedNoLocal: OnboardingRunRecord = {
+        ...failedBackup,
+        state: 'RECOVERY_REQUIRED',
+        backupReceipt: makeBackupReceipt({
+          captureErrorCount: 0,
+          verified: true,
+          verifiedAt: clock(),
+        }),
+      };
+      for (const postLocalState of [
+        'SYNC_CHOICE',
+        'ACCOUNT_DEVICE',
+        'TRIAL_CHECKOUT',
+        'LINK_RESTORE_OR_UPLOAD',
+        'SYNC_VERIFY',
+      ] as const) {
+        const jump = transitionOnboardingRun(
+          verifiedNoLocal,
+          { type: 'RETRY_FROM_RECOVERY', targetState: postLocalState },
+          clock(),
+        );
+        expect(jump.ok).toBe(false);
+        if (!jump.ok) expect(jump.code).toBe('E_RECOVERY_GATE_UNMET');
+      }
+
+      // INTRO -> COMPLETE without VERIFY_LOCAL_PASSED in this run is rejected.
+      const forgedIntroLocal: OnboardingRunRecord = {
+        ...verifiedNoLocal,
+        state: 'INTRO',
+        syncChoice: {
+          mode: 'local_only',
+          decidedAt: clock(),
+          uploadConsent: false,
+          restoreConsent: false,
+        },
+      };
+      const completeNoVerifyLocal = transitionOnboardingRun(
+        forgedIntroLocal,
+        { type: 'INTRO_COMPLETED' },
+        clock(),
+      );
+      expect(completeNoVerifyLocal.ok).toBe(false);
+      if (!completeNoVerifyLocal.ok)
+        expect(completeNoVerifyLocal.code).toBe('E_RECOVERY_GATE_UNMET');
+
+      // INTRO -> COMPLETE in cloud_sync mode without SYNC_VERIFY_PASSED in this run is rejected.
+      const forgedIntroCloud: OnboardingRunRecord = {
+        ...verifiedNoLocal,
+        state: 'INTRO',
+        syncChoice: {
+          mode: 'cloud_sync',
+          decidedAt: clock(),
+          uploadConsent: true,
+          restoreConsent: false,
+        },
+        events: [
+          ...verifiedNoLocal.events,
+          {
+            seq: verifiedNoLocal.events.length + 1,
+            at: clock(),
+            eventType: 'VERIFY_LOCAL_PASSED',
+            fromState: 'VERIFY_LOCAL',
+            toState: 'SYNC_CHOICE',
+            stage: 'sync_choice',
+            mutated: true,
+            summary: 'Local verified',
+            errorCode: null,
+            remedy: null,
+          },
+        ],
+      };
+      const completeNoSyncVerify = transitionOnboardingRun(
+        forgedIntroCloud,
+        { type: 'INTRO_COMPLETED' },
+        clock(),
+      );
+      expect(completeNoSyncVerify.ok).toBe(false);
+      if (!completeNoSyncVerify.ok) expect(completeNoSyncVerify.code).toBe('E_RECOVERY_GATE_UNMET');
     });
   });
 });

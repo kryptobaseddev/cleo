@@ -252,13 +252,42 @@ export function createInitialRunRecord(input: CreateOnboardingRunInput): Onboard
   };
 }
 
-/** States that require a verified recovery backup artifact before entry or mutation. */
-const STATES_REQUIRING_VERIFIED_RECOVERY: ReadonlySet<OnboardingState> = new Set([
+/**
+ * Explicit, reviewed allowlist of pre-recovery states that never mutate user
+ * data and may be entered without a verified recovery backup artifact.
+ *
+ * Safe-by-default invariant: EVERY state not in this allowlist requires a
+ * verified, capture-error-free recovery receipt before entry, retry, resume,
+ * or completion.
+ */
+export const PRE_RECOVERY_ALLOWLIST_STATES: ReadonlySet<OnboardingState> = new Set([
+  'START',
+  'DETECT',
+  'OFFER_ONBOARDING',
+  'LOCAL_UNCHANGED',
+  'CHOOSE_AVENUE',
+  'PLAN',
+  'CONFIRM_PLAN',
+  'BACKUP',
+  'VERIFY_RECOVERY',
+  'PAUSED',
+  'RECOVERY_REQUIRED',
+  'CANCELLED',
+  'PAUSED_SAFE',
+]);
+
+/**
+ * Explicit allowlist of states reachable before `VERIFY_LOCAL` has passed in
+ * the current run. Every state outside this set (`SYNC_CHOICE`, `LOCAL_READY`,
+ * `ACCOUNT_DEVICE`, `TRIAL_CHECKOUT`, `LINK_RESTORE_OR_UPLOAD`, `SYNC_VERIFY`,
+ * `INTRO`, `COMPLETE`) requires `VERIFY_LOCAL_PASSED` to have occurred in this run.
+ */
+export const PRE_VERIFY_LOCAL_ALLOWLIST_STATES: ReadonlySet<OnboardingState> = new Set([
+  ...PRE_RECOVERY_ALLOWLIST_STATES,
   'UPDATE_CLI',
   'MIGRATE',
   'ORGANIZE',
   'VERIFY_LOCAL',
-  'LINK_RESTORE_OR_UPLOAD',
 ]);
 
 /** States that may safely be retried from `RECOVERY_REQUIRED`. */
@@ -278,9 +307,64 @@ const SAFE_RECOVERY_RETRY_STATES: ReadonlySet<OnboardingState> = new Set([
   'SYNC_VERIFY',
 ]);
 
-/** Verify that a verified, capture-error-free recovery receipt exists before mutating. */
-function hasVerifiedRecovery(record: OnboardingRunRecord): boolean {
+/**
+ * Return `true` when entering or executing `state` requires a verified
+ * recovery backup artifact (inverted safe-by-default allowlist).
+ *
+ * @param state - Onboarding state to check.
+ * @returns `true` for every state not in {@link PRE_RECOVERY_ALLOWLIST_STATES}.
+ */
+export function requiresVerifiedRecovery(state: OnboardingState): boolean {
+  return !PRE_RECOVERY_ALLOWLIST_STATES.has(state);
+}
+
+/**
+ * Return `true` when entering or executing `state` requires `VERIFY_LOCAL`
+ * to have already passed in this run.
+ *
+ * @param state - Onboarding state to check.
+ * @returns `true` for every state not in {@link PRE_VERIFY_LOCAL_ALLOWLIST_STATES}.
+ */
+export function requiresVerifiedLocal(state: OnboardingState): boolean {
+  return !PRE_VERIFY_LOCAL_ALLOWLIST_STATES.has(state);
+}
+
+/**
+ * Verify that a verified, capture-error-free recovery receipt exists on `record`.
+ *
+ * @param record - Onboarding run record to check.
+ * @returns `true` when `backupReceipt.verified === true` and `captureErrorCount === 0`.
+ */
+export function hasVerifiedRecovery(record: OnboardingRunRecord): boolean {
   return record.backupReceipt?.verified === true && record.backupReceipt.captureErrorCount === 0;
+}
+
+/**
+ * Verify that `VERIFY_LOCAL_PASSED` has already succeeded in this run.
+ *
+ * @param record - Onboarding run record to check.
+ * @returns `true` when this run's event trace contains a `VERIFY_LOCAL_PASSED -> SYNC_CHOICE` entry.
+ */
+export function hasVerifiedLocalInRun(record: OnboardingRunRecord): boolean {
+  return record.events.some(
+    (entry) => entry.eventType === 'VERIFY_LOCAL_PASSED' && entry.toState === 'SYNC_CHOICE',
+  );
+}
+
+/**
+ * Verify that `SYNC_VERIFY_PASSED` has succeeded in this run with zero conflicts.
+ *
+ * @param record - Onboarding run record to check.
+ * @returns `true` when sync verification passed in this run with `conflictCount === 0`.
+ */
+export function hasVerifiedSyncInRun(record: OnboardingRunRecord): boolean {
+  return (
+    record.syncVerification?.verified === true &&
+    record.syncVerification.conflictCount === 0 &&
+    record.events.some(
+      (entry) => entry.eventType === 'SYNC_VERIFY_PASSED' && entry.toState === 'INTRO',
+    )
+  );
 }
 
 /** Build a rejected transition result without mutating `record`. */
@@ -292,7 +376,7 @@ function reject(
   return { ok: false, code, message, record };
 }
 
-/** Finalize a valid transition, checking secret safety and appending the trace entry. */
+/** Finalize a valid transition, enforcing recovery/verification invariants and secret safety. */
 function commit(
   previous: OnboardingRunRecord,
   nextDraft: Omit<OnboardingRunRecord, 'updatedAt' | 'events'>,
@@ -319,6 +403,56 @@ function commit(
     updatedAt: now,
     events: [...previous.events, trace],
   };
+
+  // Safe-by-default recovery gate: every state outside PRE_RECOVERY_ALLOWLIST_STATES
+  // requires a verified, capture-error-free recovery receipt.
+  if (requiresVerifiedRecovery(nextRecord.state) && !hasVerifiedRecovery(nextRecord)) {
+    return reject(
+      previous,
+      'E_RECOVERY_GATE_UNMET',
+      `Transition ${eventType} -> ${nextRecord.state} blocked: verified recovery backup is required`,
+    );
+  }
+
+  // Post-VERIFY_LOCAL gate: no state after VERIFY_LOCAL may be entered unless
+  // VERIFY_LOCAL_PASSED occurred in this run (or is occurring right now).
+  if (
+    requiresVerifiedLocal(nextRecord.state) &&
+    eventType !== 'VERIFY_LOCAL_PASSED' &&
+    !hasVerifiedLocalInRun(previous)
+  ) {
+    return reject(
+      previous,
+      'E_RECOVERY_GATE_UNMET',
+      `Transition ${eventType} -> ${nextRecord.state} blocked: VERIFY_LOCAL must pass in this run first`,
+    );
+  }
+
+  // Completion gate: COMPLETE requires VERIFY_LOCAL (and SYNC_VERIFY when cloud_sync).
+  if (nextRecord.state === 'COMPLETE') {
+    if (!hasVerifiedLocalInRun(previous)) {
+      return reject(
+        previous,
+        'E_RECOVERY_GATE_UNMET',
+        'COMPLETE blocked: VERIFY_LOCAL must pass in this run before completion',
+      );
+    }
+    if (nextRecord.syncChoice.mode === 'cloud_sync' && !hasVerifiedSyncInRun(previous)) {
+      return reject(
+        previous,
+        'E_RECOVERY_GATE_UNMET',
+        'COMPLETE blocked: SYNC_VERIFY must pass in this run before cloud sync completion',
+      );
+    }
+    if (nextRecord.syncChoice.mode === 'undecided') {
+      return reject(
+        previous,
+        'E_RECOVERY_GATE_UNMET',
+        'COMPLETE blocked: explicit sync choice (local_only or cloud_sync) is required',
+      );
+    }
+  }
+
   const secretHit = findSecretInPayload(nextRecord);
   if (secretHit !== null) {
     return reject(
@@ -462,11 +596,18 @@ export function transitionOnboardingRun(
         );
       }
       const target = record.resumeState;
-      if (STATES_REQUIRING_VERIFIED_RECOVERY.has(target) && !hasVerifiedRecovery(record)) {
+      if (requiresVerifiedRecovery(target) && !hasVerifiedRecovery(record)) {
         return reject(
           record,
           'E_RECOVERY_GATE_UNMET',
-          `Cannot RESUME into mutating state ${target}: verified recovery backup is required`,
+          `Cannot RESUME into ${target}: verified recovery backup is required`,
+        );
+      }
+      if (requiresVerifiedLocal(target) && !hasVerifiedLocalInRun(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          `Cannot RESUME into ${target}: VERIFY_LOCAL must pass in this run first`,
         );
       }
       const stage = resolveVisualStage(target);
@@ -516,11 +657,18 @@ export function transitionOnboardingRun(
           `Cannot retry recovery into unsafe or missing state ${String(target)}`,
         );
       }
-      if (STATES_REQUIRING_VERIFIED_RECOVERY.has(target) && !hasVerifiedRecovery(record)) {
+      if (requiresVerifiedRecovery(target) && !hasVerifiedRecovery(record)) {
         return reject(
           record,
           'E_RECOVERY_GATE_UNMET',
           `Cannot RETRY_FROM_RECOVERY into ${target}: verified recovery backup is required`,
+        );
+      }
+      if (requiresVerifiedLocal(target) && !hasVerifiedLocalInRun(record)) {
+        return reject(
+          record,
+          'E_RECOVERY_GATE_UNMET',
+          `Cannot RETRY_FROM_RECOVERY into ${target}: VERIFY_LOCAL must pass in this run first`,
         );
       }
       const stage = resolveVisualStage(target);
