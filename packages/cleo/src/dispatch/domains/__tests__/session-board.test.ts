@@ -45,6 +45,24 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it('serves job details from the local store without a board read', async () => {
+    const jobs = await import('@cleocode/core/sessions/resume-board.js');
+    const page = {
+      backgroundJobs: [],
+      stale: 0,
+      coverage: { total: 0, returned: 0, limit: 5, truncated: false, nextCursor: null },
+    };
+    const inspect = vi.spyOn(jobs, 'readResumeJobs').mockResolvedValueOnce(page);
+    try {
+      const result = await handler.query('board', { jobs: true, limit: 5 });
+      expect(result).toMatchObject({ success: true, data: page });
+      expect(inspect).toHaveBeenCalledWith('/local-project', expect.objectContaining({ limit: 5 }));
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      inspect.mockRestore();
+    }
+  });
+
   it('keeps task and git pagination independent and forwards source controls', async () => {
     const params = {
       limit: 10,
@@ -56,6 +74,35 @@ describe('session.board is a read-only project query (T15277)', () => {
     };
     expect((await handler.query('board', params)).success).toBe(true);
     expect(read).toHaveBeenCalledWith('/local-project', { ...params, reconcile: false });
+  });
+
+  it.each([
+    [{ jobs: 'true' }, 'prs, mbx and jobs must be booleans'],
+    [
+      { jobs: true, state: 'ready' },
+      'Job inspection accepts only limit, cursor and source opt-outs',
+    ],
+    [
+      { jobs: true, gitCursor: 'git' },
+      'Job inspection accepts only limit, cursor and source opt-outs',
+    ],
+    [{ jobs: true, prs: true }, 'Job inspection accepts only limit, cursor and source opt-outs'],
+    [{ jobs: true, mbx: true }, 'Job inspection accepts only limit, cursor and source opt-outs'],
+    [{ jobs: true, limit: 51 }, 'Job limit must be a whole number from 1 to 50'],
+    ...[
+      'invalid',
+      Buffer.from('[0,1,2,"task","T17"]').toString('base64url'),
+      Buffer.from('["jobs","x"]').toString('base64url') + '!!',
+    ].map(
+      (cursor) =>
+        [{ jobs: true, cursor }, 'Pass coverage.nextCursor from a previous jobs page'] as const,
+    ),
+  ] as const)('reports the job-specific validation failure for %j', async (params, message) => {
+    expect(await handler.query('board', params)).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION', message },
+    });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it.each([

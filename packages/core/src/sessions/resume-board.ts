@@ -1150,27 +1150,93 @@ async function readQueueSource(
   };
 }
 
-/** Non-terminal background jobs no live executor holds. */
-async function readStalledJobs(projectRoot: string): Promise<ResumeBackgroundJob[]> {
+/** Read only the local job store. No Git, session, mailbox or executor work. */
+async function readStalledJobs(
+  projectRoot: string,
+  limit: number,
+  preview: boolean,
+  afterId?: string,
+) {
   const { getDb } = await import('../store/sqlite.js');
   const { DurableJobStore } = await import('../store/background-jobs.js');
   const store = new DurableJobStore(await getDb(projectRoot));
-  const taskIdOf = (proposal: string | null): string | null => {
-    const match = proposal ? /"taskId"\s*:\s*"(T\d+)"/.exec(proposal) : null;
-    return match?.[1] ?? null;
+  const { jobs, ...stats } = store.readStalledPage(limit, preview, afterId);
+  const backgroundJobs: ResumeBackgroundJob[] = jobs.map((job) => ({
+    id: job.id,
+    operation: job.operation,
+    ...(job.ownership === 'expired'
+      ? { status: 'stale', storedStatus: job.status }
+      : { status: job.status }),
+    ownership: job.ownership,
+    claimedBy: job.claimedBy ?? null,
+    startedAt: job.startedAt,
+    taskId: job.proposalJson
+      ? (/"taskId"\s*:\s*"(T\d+)"/.exec(job.proposalJson)?.[1] ?? null)
+      : null,
+  }));
+  return { ...stats, backgroundJobs };
+}
+
+function jobsCursor(id: string) {
+  return Buffer.from(JSON.stringify(['jobs', id])).toString('base64url');
+}
+
+/**
+ * Inspect every unowned, orphaned or expired durable job using independent keyset pages.
+ * @param projectRoot - The current local project.
+ * @param options - Only limit, cursor and redundant source opt-outs are compatible.
+ * @returns The job page or a validation error before opening the store.
+ * @example
+ * ```ts
+ * const page = await readResumeJobs(root, {limit: 10});
+ * ```
+ */
+export async function readResumeJobs(
+  projectRoot: string,
+  options: Pick<
+    ResumeBoardOptions,
+    'state' | 'limit' | 'cursor' | 'gitCursor' | 'prs' | 'mbx'
+  > = {},
+): Promise<
+  | { error: string }
+  | { backgroundJobs: ResumeBackgroundJob[]; stale: number; coverage: ResumeCoverage }
+> {
+  const { limit = 50, cursor } = options;
+  if (options.state !== undefined || options.gitCursor !== undefined || options.prs || options.mbx)
+    return { error: 'Job inspection accepts only limit, cursor and source opt-outs' };
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50)
+    return { error: 'Job limit must be a whole number from 1 to 50' };
+  let afterId: string | undefined;
+  if (cursor !== undefined) {
+    try {
+      const key: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+      if (
+        Array.isArray(key) &&
+        typeof key[1] === 'string' &&
+        key[1] &&
+        jobsCursor(key[1]) === cursor
+      )
+        afterId = key[1];
+    } catch {
+      // Malformed cursors must never restart at the first page.
+    }
+    if (!afterId) return { error: 'Pass coverage.nextCursor from a previous jobs page' };
+  }
+  const { backgroundJobs, stale, total, more } = await readStalledJobs(
+    projectRoot,
+    limit,
+    false,
+    afterId,
+  );
+  const last = backgroundJobs.at(-1);
+  const coverage: ResumeCoverage = {
+    total,
+    returned: backgroundJobs.length,
+    limit,
+    truncated: more,
+    nextCursor: more && last ? jobsCursor(last.id) : null,
   };
-  return (['pending', 'running', 'orphaned'] as const)
-    .flatMap((status) => store.list(status))
-    .filter((job) => job.ownership !== 'current')
-    .map((job) => ({
-      id: job.id,
-      operation: job.operation,
-      status: job.status,
-      ownership: job.ownership,
-      claimedBy: job.claimedBy ?? null,
-      startedAt: job.startedAt,
-      taskId: taskIdOf(job.proposalJson),
-    }));
+  return { backgroundJobs, stale, coverage };
 }
 
 /** The newest ended sessions with their handoff notes and structured continuations. */
@@ -1466,8 +1532,8 @@ async function readResumeBoardSnapshot(
   const backgroundJobsRead = guarded(
     warnings,
     'background jobs',
-    () => readStalledJobs(projectRoot),
-    [],
+    () => readStalledJobs(projectRoot, RESUME_SECTION_LIMIT, true),
+    null,
   );
   const continuityRead = guarded(warnings, 'sessions', () => readContinuity(accessor), []);
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
@@ -1591,8 +1657,8 @@ async function readResumeBoardSnapshot(
     return { byTask, warnings: mbxWarnings };
   })();
 
-  const [inventory, queueRead, backgroundJobs, continuity, commits, decisions, mbx] =
-    await Promise.all([
+  const [inventory, queueRead, jobPreview, continuity, commits, decisions, mbx] = await Promise.all(
+    [
       inventoryRead,
       queuePending,
       backgroundJobsRead,
@@ -1600,7 +1666,8 @@ async function readResumeBoardSnapshot(
       commitsRead,
       decisionsRead,
       mbxRead,
-    ]);
+    ],
+  );
   for (const warning of mbx.warnings) warnings.push(warning);
   const mergeQueue = queueRead.queue;
   const git =
@@ -1690,6 +1757,16 @@ async function readResumeBoardSnapshot(
     'resume',
   );
   const sections: ResumeBoard['sections'] = {
+    ...(jobPreview?.total
+      ? {
+          backgroundJobs: {
+            ...cap(jobPreview.total, jobPreview.backgroundJobs.length, 'cleo resume --jobs'),
+            stale: jobPreview.stale,
+            ...(jobPreview.staleOperation ? { staleOperation: jobPreview.staleOperation } : {}),
+            mcp: 'cleo_session_board {"jobs":true}',
+          },
+        }
+      : {}),
     epics: cap(
       epicRollups.coverage.total,
       epicRollups.items.length,
@@ -1722,7 +1799,7 @@ async function readResumeBoardSnapshot(
     git,
     mergeQueue,
     ownerInput: owner,
-    backgroundJobs,
+    backgroundJobs: jobPreview?.backgroundJobs ?? [],
     stoppedJobs,
     orphans,
     ...(recovery ? { recovery } : {}),

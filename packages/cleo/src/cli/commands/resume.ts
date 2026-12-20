@@ -44,6 +44,11 @@ export const resumeCommand = defineCommand({
       'merge queue, owner questions, jobs and agents to respawn, with spawn commands',
   },
   args: {
+    jobs: {
+      type: 'boolean',
+      description:
+        'Inspect unowned, orphaned and stale jobs only. Read-only, 1 to 50 per page (default 50). Continue with --cursor from data.coverage.nextCursor.',
+    },
     state: {
       type: 'string',
       description: `Only one state class: ${STATES.join(', ')}`,
@@ -55,7 +60,7 @@ export const resumeCommand = defineCommand({
     cursor: {
       type: 'string',
       description:
-        'The nextCursor of the previous page (data.tasks.coverage.nextCursor); pages tasks only, Git rows stay on their first page unless --git-cursor is given',
+        'The nextCursor of the previous page (data.tasks.coverage.nextCursor); with --jobs use data.coverage.nextCursor instead. Git rows stay on their first page unless --git-cursor is given',
     },
     'git-cursor': {
       type: 'string',
@@ -75,6 +80,27 @@ export const resumeCommand = defineCommand({
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
     const gitCursor = args['git-cursor'] as string | undefined;
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const { computeFittedResumeBoard, readResumeJobs } = await import(
+      '@cleocode/core/sessions/resume-board.js'
+    );
+    if (args.jobs) {
+      const page = await readResumeJobs(getProjectRoot(), {
+        state: state as ResumeStateClass | undefined,
+        limit,
+        cursor,
+        gitCursor,
+        prs: args.prs === true,
+        mbx: args.mbx === true,
+      });
+      if ('error' in page) {
+        cliError(page.error, 6, { name: 'E_VALIDATION', fix: 'cleo resume --jobs --limit 10' });
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(page, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+      return;
+    }
     const badNumber =
       limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 500);
     if ((state !== undefined && !STATES.includes(state as ResumeStateClass)) || badNumber) {
@@ -86,8 +112,6 @@ export const resumeCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    const { getProjectRoot } = await import('@cleocode/core/paths.js');
-    const { computeFittedResumeBoard } = await import('@cleocode/core/sessions/resume-board.js');
     // This root command calls core directly, bypassing dispatch middleware, so it fits
     // its own ceiling. Never import dispatch/lib here: sharing those modules with the
     // dispatcher splits them into chunks every dispatched command loads (gate 39).

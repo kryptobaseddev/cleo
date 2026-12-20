@@ -1806,13 +1806,17 @@ export type QuerySessionBoardData = {
          */
         state?: 'active' | 'paused' | 'waiting-on-owner' | 'blocked' | 'ready' | 'proposed';
         /**
-         * Task and Git page size, 1 to 500, default 50
+         * Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50
          */
         limit?: number;
         /**
-         * Continue tasks with tasks.coverage.nextCursor
+         * Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor
          */
         cursor?: string;
+        /**
+         * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
+         */
+        jobs?: boolean;
         /**
          * Continue Git rows separately with git.coverage.nextCursor
          */
