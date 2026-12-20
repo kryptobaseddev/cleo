@@ -812,7 +812,72 @@ export type QueryTasksListResponses = {
 export type QueryTasksListResponse = QueryTasksListResponses[keyof QueryTasksListResponses];
 
 export type QueryTasksFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text or a full task ID
+         */
+        query?: string;
+        /**
+         * Case-insensitive ID fragment
+         */
+        id?: string;
+        /**
+         * Exact, case-sensitive title. Excludes fuzzy and non-title fields.
+         */
+        exact?: boolean;
+        /**
+         * Also match character subsequences
+         */
+        fuzzy?: boolean;
+        /**
+         * Search one field (default title and description)
+         */
+        field?: 'title' | 'description' | 'notes' | 'id';
+        /**
+         * Filter by task status
+         */
+        status?: string;
+        /**
+         * Filter by task kind
+         */
+        kind?: string;
+        /**
+         * Require this label
+         */
+        label?: string;
+        /**
+         * Direct children of a task or saga ID
+         */
+        parent?: string;
+        /**
+         * Critical/high priority or P0/P1 severity
+         */
+        urgent?: boolean;
+        /**
+         * Hide terminal tasks unless matching ID, exact title or status. CLI default unless --all.
+         */
+        openOnly?: boolean;
+        /**
+         * Include archived tasks even with openOnly
+         */
+        includeArchive?: boolean;
+        /**
+         * Maximum matches (default 20, 0 for all)
+         */
+        limit?: number;
+        /**
+         * Skip this many matches
+         */
+        offset?: number;
+        /**
+         * Return only these comma-separated row fields
+         */
+        fields?: string;
+        /**
+         * Request full task records
+         */
+        verbose?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/find';

@@ -756,8 +756,7 @@ describe('Parity Group 4: Dispatch routing correctness', () => {
 
 describe('Parity Group 5: Schema utils', () => {
   it('getOperationSchema for op with no params returns permissive schema', () => {
-    // tasks.find has no params[] in the current registry (pre-T4897 migration entry)
-    const schema = getOperationSchema('tasks', 'find', 'query');
+    const schema = getOperationSchema('tasks', 'current', 'query');
 
     expect(schema.type).toBe('object');
     // Permissive schema: empty properties, no required fields

@@ -15,9 +15,11 @@
  * @task T5099
  */
 
+import type { TasksFindParams } from '@cleocode/contracts';
+import { buildToolsList } from '@cleocode/runtime/gateway/mcp';
 import { describe, expect, it } from 'vitest';
-
 import { type EngineResult, engineError, engineSuccess } from '../../dispatch/engines/_error.js';
+import { getOperationSchema } from '../../dispatch/lib/schema-utils.js';
 
 import { getActiveDomains, getByDomain, OPERATIONS, resolve } from '../../dispatch/registry.js';
 
@@ -81,6 +83,38 @@ describe('Integration: EngineResult shape contracts', () => {
 // ===========================================================================
 
 describe('Integration: Operation resolution for key operations', () => {
+  it('advertises every tasks.find selector and modifier consistently on CLI and MCP', () => {
+    const schema = getOperationSchema('tasks', 'find', 'query');
+    const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_find');
+    const expected = {
+      query: 'string',
+      id: 'string',
+      exact: 'boolean',
+      fuzzy: 'boolean',
+      field: 'string',
+      status: 'string',
+      kind: 'string',
+      label: 'string',
+      parent: 'string',
+      urgent: 'boolean',
+      openOnly: 'boolean',
+      includeArchive: 'boolean',
+      limit: 'number',
+      offset: 'number',
+      fields: 'string',
+      verbose: 'boolean',
+    } satisfies Record<keyof TasksFindParams, string>;
+
+    expect(
+      Object.fromEntries(Object.entries(schema.properties).map(([k, v]) => [k, v.type])),
+    ).toEqual(expected);
+    expect(schema.properties.field?.enum).toEqual(['title', 'description', 'notes', 'id']);
+    expect(schema.required).toEqual([]);
+    expect(tool?.inputSchema.properties).toEqual(schema.properties);
+    expect(tool?.inputSchema.required ?? []).toEqual([]);
+    expect(tool?.description).toContain('query, id');
+  });
+
   it('tasks.find resolves correctly via registry', () => {
     const result = resolve('query', 'tasks', 'find');
 
