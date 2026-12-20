@@ -60,6 +60,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
+import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -120,9 +121,7 @@ export interface ResumeBoardOptions {
   /** Probes and clock for the reconcile (tests). */
   reconcileOptions?: OrphanProbeOptions;
   /** Replaces the GitHub merge-queue read (tests); may carry PR bodies by number (T14997). */
-  readMergeQueue?: (
-    projectRoot: string,
-  ) => Promise<ResumeMergeQueue | { queue: ResumeMergeQueue; bodies: Map<number, string> }>;
+  readMergeQueue?: (projectRoot: string) => Promise<ResumeMergeQueue | QueueSnapshot>;
   /** Read AgentMBX threads for task intent (default true; T14997). */
   mbx?: boolean;
   /** Replaces the AgentMBX search (tests; T14997). */
@@ -781,55 +780,146 @@ export async function readMergeQueue(
   return (await readMergeQueueWithBodies(projectRoot, options)).queue;
 }
 
+interface CachedPrs {
+  open: TrainPr[];
+  queue?: ResumeMergeQueue;
+}
+
+interface QueueSnapshot {
+  /** Read review, CI and migration detail only for a page which can display it. */
+  finish?: (needed: boolean) => Promise<ResumeMergeQueue>;
+  queue: ResumeMergeQueue;
+  bodies: Map<number, string>;
+}
+
 /** Options for {@link readMergeQueue}. */
 interface MergeQueueReadOptions {
+  /** Keep PR intent even if the subsequent review or CI reads time out. */
+  onListed?: (snapshot: QueueSnapshot) => Promise<boolean>;
+  /** Pre-listed open PRs supplied by the parent process to skip a duplicate `gh pr list`. */
+  prelisted?: TrainPr[];
   /** Replaces the `gh` reads of each PR's migrations (tests, T14998). */
   migrationSource?: (cwd: string) => Promise<MigrationSource>;
+}
+
+/** Scope keys for the private PR cache so credentials or repo overrides never collide. */
+function prCacheScope(): readonly (string | undefined)[] {
+  const env = process.env;
+  return [
+    process.cwd(), // CWD-OK: GitHub resolves the repository from the invoking worktree.
+    env.CLEO_EVIDENCE_GIT_ROOT,
+    env.GH_HOST,
+    env.GH_REPO,
+    env.GH_CONFIG_DIR,
+    env.GH_TOKEN,
+    env.GITHUB_TOKEN,
+    env.GH_ENTERPRISE_TOKEN,
+    env.GITHUB_ENTERPRISE_TOKEN,
+  ];
+}
+
+/** Decode a cached PR snapshot, rejecting malformed entries. */
+function decodeCachedPrs(data: string): CachedPrs | undefined {
+  const entry: CachedPrs = JSON.parse(data);
+  return Array.isArray(entry.open) &&
+    entry.open.every(
+      (pr) =>
+        typeof pr?.body === 'string' &&
+        typeof pr.number === 'number' &&
+        typeof pr.headSha === 'string' &&
+        Array.isArray(pr.labels),
+    )
+    ? entry
+    : undefined;
+}
+
+/** Build the partial queue snapshot and PR bodies map from listed open PRs. */
+function buildListedQueue(
+  open: TrainPr[],
+  parseMergeDirectives: (body: string) => {
+    directives: Array<{ kind: string; taskId: string }>;
+  },
+): {
+  bodies: Map<number, string>;
+  listed: ResumeMergeQueue['prs'];
+  partial: QueueSnapshot;
+} {
+  const bodies = new Map(open.map((pr) => [pr.number, pr.body]));
+  const listed = [...open]
+    .sort((a, b) => a.number - b.number)
+    .map((pr) => {
+      const { directives } = parseMergeDirectives(pr.body);
+      return {
+        number: pr.number,
+        headSha: pr.headSha,
+        ...(pr.headRef ? { headRef: pr.headRef } : {}),
+        tasks: directives.map((d) => d.taskId),
+        closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
+        review: null,
+        action: 'retry',
+        reason: 'merge checks unavailable',
+      };
+    });
+  return { bodies, listed, partial: { queue: { available: false, prs: listed }, bodies } };
 }
 
 /** {@link readMergeQueue}, keeping each open PR's body for task intent (T14997). */
 async function readMergeQueueWithBodies(
   projectRoot: string,
   options: MergeQueueReadOptions = {},
-): Promise<{ queue: ResumeMergeQueue; bodies: Map<number, string> }> {
+): Promise<QueueSnapshot> {
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
-  const sources = new Map<
-    number,
-    Pick<ResumeMergeQueue['prs'][number], 'tasks' | 'closes' | 'headRef'>
-  >();
-  const bodies = new Map<number, string>();
+  const { resumePrCache } = await import('./resume-intent.js');
+  const useCache = Boolean(options.onListed || options.prelisted);
+  const cache = useCache ? resumePrCache(projectRoot, prCacheScope()) : undefined;
+  const cached = options.prelisted ? undefined : await cache?.read(decodeCachedPrs);
+  let open: TrainPr[];
+  if (options.prelisted) {
+    open = options.prelisted;
+  } else {
+    try {
+      open = cached?.open ?? (await deps.github.openPrs());
+    } catch (error) {
+      return {
+        queue: {
+          available: false,
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 240),
+          prs: [],
+        },
+        bodies: new Map(),
+      };
+    }
+    if (!cached) await cache?.write(JSON.stringify({ open }));
+  }
+  const { bodies, listed, partial } = buildListedQueue(open, parseMergeDirectives);
+  if (
+    cached?.queue?.available &&
+    Array.isArray(cached.queue.prs) &&
+    cached.queue.prs.every((p) => Array.isArray(p.tasks) && bodies.has(p.number))
+  )
+    return { queue: cached.queue, bodies };
+  if (options.onListed && !(await options.onListed(partial))) return partial;
+  let branch: Promise<string> | undefined;
   const github = {
     ...deps.github,
-    async openPrs() {
-      const prs = await deps.github.openPrs();
-      for (const pr of prs) {
-        bodies.set(pr.number, pr.body);
-        const { directives } = parseMergeDirectives(pr.body);
-        sources.set(pr.number, {
-          ...(pr.headRef ? { headRef: pr.headRef } : {}),
-          tasks: directives.map((d) => d.taskId),
-          closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
-        });
-      }
-      return prs;
-    },
+    defaultBranch: () => (branch ??= deps.github.defaultBranch()),
+    openPrs: async () => open,
   };
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
     return {
-      queue: { available: false, reason: result.skippedReason ?? result.stopped, prs: [] },
+      queue: { ...partial.queue, reason: result.skippedReason ?? result.stopped },
       bodies,
     };
-  const prs = result.decisions.map((decision) => ({
-    number: decision.prNumber,
-    headSha: decision.headSha,
-    review: decision.review ?? null,
-    action: decision.action,
-    reason: decision.reason,
-    ...(sources.get(decision.prNumber) ?? { tasks: [] }),
-  }));
+  const decisions = new Map(result.decisions.map((d) => [d.prNumber, d]));
+  const prs = listed.map((pr) => {
+    const decision = decisions.get(pr.number);
+    return decision
+      ? { ...pr, review: decision.review ?? null, action: decision.action, reason: decision.reason }
+      : pr;
+  });
   // T14998: the migrations each PR adds, read from its diff, for the derived merge order.
   const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
   let migrations: PrMigrationReadout = {
@@ -842,7 +932,7 @@ async function readMergeQueueWithBodies(
   try {
     migrations = await readPrMigrations(
       prs,
-      await deps.github.defaultBranch(),
+      await github.defaultBranch(),
       await (options.migrationSource ?? ghMigrationSource)(projectRoot),
     );
   } catch (error) {
@@ -865,7 +955,142 @@ async function readMergeQueueWithBodies(
     ...(migrations.tips.length > 0 ? { migrationTips: migrations.tips } : {}),
     ...(migrationsUnread ? { migrationsUnread } : {}),
   };
+  if (
+    !queue.migrationsUnread &&
+    !queue.prs.some((pr) => pr.action === 'retry' || pr.migrationsUnread)
+  )
+    await cache?.write(JSON.stringify({ open, queue }));
   return { queue, bodies };
+}
+
+// Review and closure checks can themselves run synchronous git and gh. Keep the
+// read-only train in its own process group, including those nested calls.
+if (import.meta.main && process.send && process.argv[2]) {
+  const send = process.send.bind(process);
+  const timer = setTimeout(() => process.exit(1), 15_000);
+  process.once('disconnect', () => process.exit(1));
+  process.once('message', (msg: { open?: TrainPr[] }) => {
+    clearTimeout(timer);
+    readMergeQueueWithBodies(process.argv[2]!, {
+      ...(Array.isArray(msg?.open) ? { prelisted: msg.open } : {}),
+    }).then(
+      (snapshot) => send({ snapshot }, () => process.exit(0)),
+      (error) =>
+        send({ error: error instanceof Error ? error.message : String(error) }, () =>
+          process.exit(1),
+        ),
+    );
+  });
+  send({ ready: true });
+}
+
+interface QueueMessage {
+  ready?: boolean;
+  snapshot?: QueueSnapshot;
+  error?: string;
+}
+
+async function readQueueSource(
+  root: string,
+  reader: ResumeBoardOptions['readMergeQueue'],
+): Promise<QueueSnapshot> {
+  const { withDeadline, killTree } = await import('../git/bounded-git.js');
+  if (reader) {
+    const result = await withDeadline(reader(root), Date.now() + 2000);
+    if (typeof result === 'symbol') {
+      // @sync-invariant none:local-only optional source expired
+      throw new Error('GitHub deadline exceeded');
+    }
+    return 'queue' in result ? result : { queue: result, bodies: new Map() };
+  }
+  // Check the 30 s PR cache and run the async `gh pr list` directly in the parent
+  // so truncated boards and cache hits never pay for a forked Node process.
+  const [{ resumePrCache }, { parseMergeDirectives }, { ghQueryTimeoutMs }] = await Promise.all([
+    import('./resume-intent.js'),
+    import('../tasks/merge-close.js'),
+    import('../release/github-pr.js'),
+  ]);
+  const cache = resumePrCache(root, prCacheScope());
+  const cached = await cache.read(decodeCachedPrs);
+  let open: TrainPr[];
+  if (cached?.open) {
+    open = cached.open;
+  } else {
+    const [{ ghMergeTrainGitHub }, { resolveEvidenceExecutionRoot }] = await Promise.all([
+      import('../tasks/merge-train.js'),
+      import('../tasks/evidence.js'),
+    ]);
+    const timeoutMs = Math.min(2000, ghQueryTimeoutMs());
+    const abort = new AbortController();
+    const github = ghMergeTrainGitHub(resolveEvidenceExecutionRoot(root), {
+      timeoutMs,
+      signal: abort.signal,
+    });
+    try {
+      const result = await withDeadline(github.openPrs(), Date.now() + timeoutMs);
+      if (typeof result === 'symbol') {
+        abort.abort();
+        // @sync-invariant none:local-only optional source expired
+        throw new Error('GitHub deadline exceeded');
+      }
+      open = result;
+    } catch (error) {
+      abort.abort();
+      if (error instanceof Error && error.message === 'GitHub deadline exceeded') throw error;
+      return {
+        queue: {
+          available: false,
+          reason: (error instanceof Error ? error.message : String(error)).slice(0, 240),
+          prs: [],
+        },
+        bodies: new Map(),
+      };
+    }
+    await cache.write(JSON.stringify({ open }));
+  }
+  const { bodies, partial } = buildListedQueue(open, parseMergeDirectives);
+  if (
+    cached?.queue?.available &&
+    Array.isArray(cached.queue.prs) &&
+    cached.queue.prs.every((p) => Array.isArray(p.tasks) && bodies.has(p.number))
+  ) {
+    return { queue: cached.queue, bodies };
+  }
+  return {
+    ...partial,
+    async finish(needed) {
+      if (!needed) return partial.queue;
+      const { fork } = await import('node:child_process');
+      const child = fork(new URL(import.meta.url), [root], {
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        serialization: 'advanced',
+        env: { ...process.env, CLEO_GH_TIMEOUT_MS: String(Math.min(2000, ghQueryTimeoutMs())) },
+      });
+      const next = async (timeout: number) => {
+        const pending = new Promise<QueueMessage>((resolve, reject) => {
+          child.once('message', resolve);
+          child.once('error', reject);
+          child.once('exit', () => reject(new Error('GitHub reader stopped')));
+        });
+        const result = await withDeadline(pending, Date.now() + timeout);
+        if (typeof result === 'symbol') {
+          killTree(child, false);
+          // @sync-invariant none:local-only optional source expired
+          throw new Error('GitHub deadline exceeded');
+        }
+        if (result.error) {
+          // @sync-invariant none:local-only optional source failed
+          throw new Error(result.error);
+        }
+        return result;
+      };
+      await next(3000);
+      const response = next(15_000);
+      child.send({ open });
+      return (await response).snapshot?.queue ?? partial.queue;
+    },
+  };
 }
 
 /** Non-terminal background jobs no live executor holds. */
@@ -990,23 +1215,12 @@ export async function computeResumeBoard(
 }
 
 /** Read one consistent board and retain the task keys needed to resize its page. */
-async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoardOptions) {
+async function readResumeBoardSnapshot(
+  projectRoot: string,
+  options: ResumeBoardOptions,
+  budget?: number,
+) {
   const warnings: string[] = [];
-  const accessor = await getTaskAccessor(projectRoot);
-  const db = nativeDb(projectRoot);
-  // T14996: close orphans and settle dangling claims first, so the board reads the result.
-  const recovery = options.reconcile
-    ? await guarded<ResumeRecovery | undefined>(
-        warnings,
-        'session recovery',
-        async () => {
-          const { reconcileOnResume } = await import('./orphan-recovery.js');
-          return reconcileOnResume(projectRoot, options.reconcileOptions);
-        },
-        undefined,
-      )
-    : undefined;
-  const now = claimClockNow();
   const after = options.cursor ? decodeCursor(options.cursor) : undefined;
   const gitAfter = options.gitCursor ? Buffer.from(options.gitCursor, 'base64url').toString() : '';
   if (
@@ -1018,154 +1232,306 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     throw new Error('not a Git cursor; pass git.coverage.nextCursor as --git-cursor');
   }
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
-  const summary = await summarize(projectRoot, db, now);
-  const page = readPage(db, now, {
-    ...(options.state ? { state: options.state } : {}),
-    ...(after ? { after } : {}),
-    limit,
-    evidence: true,
-  });
-  const ids = page.rows.map((row) => row.id);
 
-  const owner = await guarded<ResumeOwnerItem[]>(
-    warnings,
-    'owner questions',
-    async () => {
-      const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
-      return listOpenOwnerQuestions(projectRoot);
-    },
-    [],
-  );
-  const decisionOf = new Map(
-    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
-  );
-  const { readResumeGit, attachResumePrs, unassessedResumeGit } = await import('./resume-git.js');
-  const [inventory, queueRead, backgroundJobs, continuity, linked] = await Promise.all([
-    guarded(
-      warnings,
-      'worktrees',
-      () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter),
-      null,
-    ),
+  // Launch GitHub and Git reads immediately, overlapping with store open and module imports (T15265).
+  const queuePending =
     options.prs !== false
-      ? guarded<{ queue: ResumeMergeQueue; bodies: Map<number, string> }>(
+      ? guarded<QueueSnapshot>(
           warnings,
           'merge queue',
-          async () => {
-            if (!options.readMergeQueue) return readMergeQueueWithBodies(projectRoot);
-            const read = await options.readMergeQueue(projectRoot);
-            return 'queue' in read ? read : { queue: read, bodies: new Map<number, string>() };
-          },
+          () => readQueueSource(projectRoot, options.readMergeQueue),
           {
             queue: { available: false, reason: 'GitHub could not be read', prs: [] },
             bodies: new Map(),
           },
         )
-      : Promise.resolve({
-          queue: {
-            available: false,
-            reason: 'not read (--no-prs)',
-            prs: [],
-          } satisfies ResumeMergeQueue,
-          bodies: new Map<number, string>(),
-        }),
-    guarded(warnings, 'background jobs', () => readStalledJobs(projectRoot), []),
-    guarded(warnings, 'sessions', () => readContinuity(accessor), []),
-    // T14922: each page task's linked PRs (head, CI, verdicts with stale flags).
+      : Promise.resolve<QueueSnapshot>({
+          queue: { available: false, reason: 'not read (--no-prs)', prs: [] },
+          bodies: new Map(),
+        });
+  const gitModPromise = import('./resume-git.js');
+  const checkouts = gitModPromise.then((m) => m.readResumeCheckouts(projectRoot));
+  const refsPending = gitModPromise.then((m) => m.readResumeRefs(projectRoot));
+  // Prevent unhandled rejections if store open or an earlier step aborts before Git is awaited.
+  void checkouts.catch(() => undefined);
+  void refsPending.catch(() => undefined);
+
+  const [
+    accessor,
+    { readResumeGit, attachResumePrs, unassessedResumeGit },
+    { buildIntent, readHeadCommits, readMbxIntents, readTaskDecisions, waitOf, MBX_TASKS_MAX },
+  ] = await Promise.all([
+    getTaskAccessor(projectRoot),
+    gitModPromise,
+    import('./resume-intent.js'),
+  ]);
+  const db = nativeDb(projectRoot);
+
+  const readLinkedPrs = (targetIds: readonly string[]) =>
     guarded<LinkedPr[]>(
       warnings,
       'linked PRs',
       async () => {
-        if (ids.length === 0) return [];
+        if (targetIds.length === 0) return [];
         const { linkedPrsFor } = await import('../tasks/pr-link.js');
-        return linkedPrsFor(projectRoot, ids);
+        return linkedPrsFor(projectRoot, targetIds);
       },
       [],
-    ),
-  ]);
+    );
+  const hasWork = (row: PageRow) =>
+    (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
+  const readMailbox = (targetIds: string[]) =>
+    options.mbx === false
+      ? Promise.resolve({
+          byTask: new Map<string, ResumeIntentEntry>(),
+          warning: null,
+          unavailable: false,
+        })
+      : guarded(
+          warnings,
+          'mbx threads',
+          () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot),
+          { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: true },
+        );
+
+  // Read the first page keyset from SQLite so AgentMBX, linked PRs and orphan
+  // recovery launch immediately alongside the already-running GitHub and Git reads.
+  let now = claimClockNow();
+  let page = readPage(db, now, {
+    ...(options.state ? { state: options.state } : {}),
+    ...(after ? { after } : {}),
+    limit,
+    evidence: true,
+  });
+  let ids = page.rows.map((row) => row.id);
+
+  // Start active/in-flight task mail immediately, independent of Git, linked PRs and
+  // recovery, even when ready or proposed rows without a wait appear in the first ten.
+  const earlyMbxIds = page.rows
+    .filter(hasWork)
+    .map((row) => row.id)
+    .slice(0, MBX_TASKS_MAX);
+  const earlyMailbox =
+    earlyMbxIds.length > 0 && options.mbx !== false ? readMailbox(earlyMbxIds) : undefined;
+  const initialLinkedPending = readLinkedPrs(ids);
+
+  // T14996 / T15265: run orphan reconciliation asynchronously with its own deadline
+  // and shared async worktree list so one slow orphan can never stall resume.
+  let reconcileTimedOut = false;
+  const reconcileDeadline = options.reconcileOptions?.deadline ?? Date.now() + 2000;
+  const reconcilePending = options.reconcile
+    ? guarded<ResumeRecovery | undefined>(
+        warnings,
+        'session recovery',
+        async () => {
+          const [{ reconcileOnResume }, { withDeadline }] = await Promise.all([
+            import('./orphan-recovery.js'),
+            import('../git/bounded-git.js'),
+          ]);
+          const result = await withDeadline(
+            reconcileOnResume(projectRoot, {
+              ...options.reconcileOptions,
+              deadline: reconcileDeadline,
+              checkouts: checkouts.then(
+                (c) => c.checkouts,
+                () => null,
+              ),
+              onDeadlineExceeded: () => {
+                reconcileTimedOut = true;
+              },
+            }),
+            reconcileDeadline,
+          );
+          if (typeof result === 'symbol') {
+            // @sync-invariant none:local-only bounded recovery timeout degrades with a warning
+            throw new Error('deadline exceeded');
+          }
+          return result;
+        },
+        undefined,
+      )
+    : Promise.resolve(undefined);
+
+  const recovery = await reconcilePending;
+  if (reconcileTimedOut && !warnings.includes('session recovery: deadline exceeded')) {
+    warnings.push('session recovery: deadline exceeded');
+  }
+  const recoveryMutated =
+    !!recovery &&
+    (recovery.closed.length > 0 ||
+      recovery.released.length > 0 ||
+      (recovery.continued?.adopted.length ?? 0) > 0);
+  let linked: LinkedPr[];
+  if (recoveryMutated) {
+    now = claimClockNow();
+    page = readPage(db, now, {
+      ...(options.state ? { state: options.state } : {}),
+      ...(after ? { after } : {}),
+      limit,
+      evidence: true,
+    });
+    ids = page.rows.map((row) => row.id);
+    linked = await readLinkedPrs(ids);
+  } else {
+    linked = await initialLinkedPending;
+  }
+
+  const inventoryRead = guarded(
+    warnings,
+    'worktrees',
+    () => readResumeGit(projectRoot, db, now, warnings, limit, gitAfter, checkouts, refsPending),
+    null,
+  );
+  // Overlap all local SQLite board queries with the already-running external reads.
+  const decisionsRead = guarded(
+    warnings,
+    'decisions',
+    () => readTaskDecisions(projectRoot, ids),
+    new Map(),
+  );
+  const backgroundJobsRead = guarded(
+    warnings,
+    'background jobs',
+    () => readStalledJobs(projectRoot),
+    [],
+  );
+  const continuityRead = guarded(warnings, 'sessions', () => readContinuity(accessor), []);
+  const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
+    await Promise.all([
+      summarize(projectRoot, db, now),
+      guarded<ResumeOwnerItem[]>(
+        warnings,
+        'owner questions',
+        async () => {
+          const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
+          return listOpenOwnerQuestions(projectRoot);
+        },
+        [],
+      ),
+      // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
+      guarded<ProjectHandoff>(
+        warnings,
+        'project handoff',
+        async () => {
+          const { getProjectHandoff } = await import('./handoff.js');
+          return getProjectHandoff(projectRoot);
+        },
+        { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
+      ),
+      // T14996: orphaned sessions whose claims can still be adopted, and stopped registered jobs.
+      guarded<ResumeOrphanSession[]>(
+        warnings,
+        'orphaned sessions',
+        async () => {
+          const { listOrphanSessions } = await import('./orphan-recovery.js');
+          return listOrphanSessions(projectRoot);
+        },
+        [],
+      ),
+      guarded<SessionBackgroundJobStatus[]>(
+        warnings,
+        'registered jobs',
+        async () => {
+          const { listGoneBackgroundJobs } = await import('./background-jobs.js');
+          return listGoneBackgroundJobs(projectRoot);
+        },
+        [],
+      ),
+      // T14926: claims whose agent went offline past the threshold, with the one release command.
+      guarded(
+        warnings,
+        'unowned claims',
+        async () => {
+          const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
+          return listUnownedClaims(projectRoot);
+        },
+        { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
+      ),
+      rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT),
+    ]);
+  const blockers = pageBlockers(db, ids);
+  const epics = pageEpics(db, ids);
+  const decisionOf = new Map(
+    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
+  );
+
+  const { byTask: branches, available: checkoutsAvailable } = await checkouts.then(
+    ({ byTask }) => ({ byTask, available: true }),
+    () => ({ byTask: new Map<string, ResumeBranch>(), available: false }),
+  );
+  const linkedSet = new Set(linked.map((pr) => pr.taskId));
+  const inFlight = page.rows
+    .filter((row) => hasWork(row) || branches.has(row.id) || linkedSet.has(row.id))
+    .map((row) => row.id);
+  const inFlightSet = new Set(inFlight);
+  const inFlightBranches = inFlight.flatMap((id) => {
+    const branch = branches.get(id);
+    return branch ? [{ id, branch }] : [];
+  });
+  const commitsRead = guarded(
+    warnings,
+    'branch commits',
+    async () => {
+      const { commits, unavailable } = await readHeadCommits(projectRoot, inFlightBranches);
+      if (unavailable && !warnings.includes('git log unavailable for some task branches')) {
+        warnings.push('git log unavailable for some task branches');
+      }
+      return commits;
+    },
+    new Map<string, HeadCommit>(),
+  );
+  const mbxRead = (async () => {
+    if (options.mbx === false) {
+      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
+    }
+    const targetIds = inFlight.slice(0, MBX_TASKS_MAX);
+    if (targetIds.length === 0) {
+      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
+    }
+    const earlySet = new Set(earlyMbxIds);
+    const missingIds = targetIds.filter((id) => !earlySet.has(id));
+    const base = earlyMailbox
+      ? await earlyMailbox
+      : { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: false };
+    const byTask = new Map<string, ResumeIntentEntry>();
+    for (const id of targetIds) {
+      const hit = base.byTask.get(id);
+      if (hit) byTask.set(id, hit);
+    }
+    const mbxWarnings: string[] = [];
+    const pushWarning = (w: string | null) => {
+      if (w && !mbxWarnings.includes(w)) mbxWarnings.push(w);
+    };
+    pushWarning(base.warning);
+    // Only skip the follow-up fetch on a global mailbox outage; a non-fatal
+    // warning (such as legacy AgentMBX scope limitations) must still read mail
+    // for branch- or PR-backed ready and proposed tasks (T15265).
+    const shouldFetchMissing =
+      missingIds.length > 0 &&
+      (!earlyMailbox || !base.unavailable || options.readMbxIntent !== undefined);
+    if (shouldFetchMissing) {
+      const extra = await readMailbox(missingIds);
+      for (const [id, hit] of extra.byTask) byTask.set(id, hit);
+      pushWarning(extra.warning);
+    }
+    return { byTask, warnings: mbxWarnings };
+  })();
+
+  const [inventory, queueRead, backgroundJobs, continuity, commits, decisions, mbx] =
+    await Promise.all([
+      inventoryRead,
+      queuePending,
+      backgroundJobsRead,
+      continuityRead,
+      commitsRead,
+      decisionsRead,
+      mbxRead,
+    ]);
+  for (const warning of mbx.warnings) warnings.push(warning);
   const mergeQueue = queueRead.queue;
   const git =
     inventory?.git ??
     unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
-  const branches = inventory?.byTask ?? new Map<string, ResumeBranch>();
-  attachResumePrs(git, mergeQueue);
-  // T14998: the merge order, derived from the PRs' migrations and their tasks' depends edges.
-  const { deriveMergeOrder } = await import('./resume-merge-order.js');
-  const queue: ResumeMergeQueue = mergeQueue.available
-    ? {
-        ...mergeQueue,
-        order: deriveMergeOrder(
-          mergeQueue,
-          pageBlockers(db, [...new Set(mergeQueue.prs.flatMap((pr) => pr.tasks))]),
-        ),
-      }
-    : mergeQueue;
-  // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
-  const projectHandoff = await guarded<ProjectHandoff>(
-    warnings,
-    'project handoff',
-    async () => {
-      const { getProjectHandoff } = await import('./handoff.js');
-      return getProjectHandoff(projectRoot);
-    },
-    { workstreams: [], nextSuggested: [], openBlockers: [], sessionsRead: 0, truncated: false },
-  );
-  const blockers = pageBlockers(db, ids);
-  const epics = pageEpics(db, ids);
-  // T14996: orphaned sessions whose claims can still be adopted, and stopped registered jobs.
-  const orphans = await guarded<ResumeOrphanSession[]>(
-    warnings,
-    'orphaned sessions',
-    async () => {
-      const { listOrphanSessions } = await import('./orphan-recovery.js');
-      return listOrphanSessions(projectRoot);
-    },
-    [],
-  );
-  const stoppedJobs = await guarded<SessionBackgroundJobStatus[]>(
-    warnings,
-    'registered jobs',
-    async () => {
-      const { listGoneBackgroundJobs } = await import('./background-jobs.js');
-      return listGoneBackgroundJobs(projectRoot);
-    },
-    [],
-  );
-  // T14997: intent from normal work for every in-flight task on the page (loaded
-  // here, not at module load, so briefing's startup graph stays in budget: gate 39).
-  const { buildIntent, readHeadCommit, readMbxIntents, readTaskDecisions, waitOf } = await import(
-    './resume-intent.js'
-  );
-  const inFlight = page.rows
-    .filter(
-      (row) =>
-        (row.state !== 'ready' && row.state !== 'proposed') ||
-        row.waiting_on !== null ||
-        branches.has(row.id) ||
-        linked.some((pr) => pr.taskId === row.id),
-    )
-    .map((row) => row.id);
-  const [commits, decisions, mbx] = await Promise.all([
-    guarded(
-      warnings,
-      'branch commits',
-      async () => {
-        const out = new Map<string, HeadCommit>();
-        for (const id of inFlight) {
-          const branch = branches.get(id);
-          const commit = branch ? await readHeadCommit(branch) : null;
-          if (commit) out.set(id, commit);
-        }
-        return out;
-      },
-      new Map<string, HeadCommit>(),
-    ),
-    guarded(warnings, 'decisions', () => readTaskDecisions(projectRoot, ids), new Map()),
-    options.mbx === false
-      ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
-      : readMbxIntents(inFlight, options.readMbxIntent, projectRoot),
-  ]);
-  if (mbx.warning) warnings.push(mbx.warning);
   const prBodiesOf = (taskId: string): Array<{ number: number; body: string; at: string | null }> =>
     mergeQueue.prs
       .filter(
@@ -1181,57 +1547,55 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
   const ownerQuestionOf = new Map(
     owner.flatMap((q): Array<[string, ResumeOwnerItem]> => (q.taskId ? [[q.taskId, q]] : [])),
   );
-  // T14926: claims whose agent went offline past the threshold, with the one release command.
-  const unowned = await guarded(
-    warnings,
-    'unowned claims',
-    async () => {
-      const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
-      return listUnownedClaims(projectRoot);
-    },
-    { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
-  );
 
-  const items: ResumeTask[] = page.rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    type: row.type,
-    priority: row.priority,
-    status: row.status,
-    stateClass: row.state,
-    parentId: row.parent_id,
-    epicId: epics.get(row.id) ?? null,
-    blockingDependencies: blockers.get(row.id) ?? [],
-    blockedReason: row.blocked_by,
-    waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
-    ownerDecisionId: decisionOf.get(row.id) ?? null,
-    waitingOn: row.waiting_on,
-    wait: waitOf(row.waiting_on, row.waiting_for, row.waiting_until, now),
-    intent: inFlight.includes(row.id)
-      ? buildIntent({
-          notesJson: row.notes_json,
-          commit: commits.get(row.id) ?? null,
-          linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-          prBodies: prBodiesOf(row.id),
-          ownerQuestion: ownerQuestionOf.get(row.id) ?? null,
-          decisions: decisions.get(row.id) ?? [],
-          mbx: mbx.byTask.get(row.id) ?? null,
-        })
-      : null,
-    decisions: decisions.get(row.id) ?? [],
-    claim: row.claimed_by_session
-      ? {
-          agentId: row.claimed_by_agent,
-          sessionId: row.claimed_by_session,
-          leaseExpiresAt: row.lease_expires_at ?? '',
-          live: row.state === 'active',
-        }
-      : null,
-    lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
-    branch: branches.get(row.id) ?? null,
-    linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-    spawn: row.state === 'ready' || row.state === 'paused' ? spawnCommand(row.id) : null,
-  }));
+  const items: ResumeTask[] = page.rows.map((row) => {
+    const isInFlight = inFlightSet.has(row.id);
+    let intent: ResumeTask['intent'] = null;
+    if (isInFlight || !checkoutsAvailable) {
+      const built = buildIntent({
+        notesJson: row.notes_json,
+        commit: commits.get(row.id) ?? null,
+        linkedPrs: linked.filter((pr) => pr.taskId === row.id),
+        prBodies: prBodiesOf(row.id),
+        ownerQuestion: ownerQuestionOf.get(row.id) ?? null,
+        decisions: decisions.get(row.id) ?? [],
+        mbx: mbx.byTask.get(row.id) ?? null,
+      });
+      // When the checkout listing failed we cannot tell which ready/proposed tasks
+      // have a branch; keep any existing notes/intent instead of hiding them (T15265).
+      intent = isInFlight || built.sources.length > 0 ? built : null;
+    }
+    return {
+      id: row.id,
+      title: row.title,
+      type: row.type,
+      priority: row.priority,
+      status: row.status,
+      stateClass: row.state,
+      parentId: row.parent_id,
+      epicId: epics.get(row.id) ?? null,
+      blockingDependencies: blockers.get(row.id) ?? [],
+      blockedReason: row.blocked_by,
+      waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
+      ownerDecisionId: decisionOf.get(row.id) ?? null,
+      waitingOn: row.waiting_on,
+      wait: waitOf(row.waiting_on, row.waiting_for, row.waiting_until, now),
+      intent,
+      decisions: decisions.get(row.id) ?? [],
+      claim: row.claimed_by_session
+        ? {
+            agentId: row.claimed_by_agent,
+            sessionId: row.claimed_by_session,
+            leaseExpiresAt: row.lease_expires_at ?? '',
+            live: row.state === 'active',
+          }
+        : null,
+      lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
+      branch: branches.get(row.id) ?? null,
+      linkedPrs: linked.filter((pr) => pr.taskId === row.id),
+      spawn: row.state === 'ready' || row.state === 'paused' ? spawnCommand(row.id) : null,
+    };
+  });
 
   // Respawns: the first paused tasks (their count is summary.open.paused).
   const respawn = readPage(db, now, {
@@ -1239,7 +1603,6 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     limit: RESUME_SECTION_LIMIT,
     evidence: false,
   }).rows.map(respawnOf);
-  const epicRollups = await rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT);
   const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
     total,
     returned,
@@ -1277,7 +1640,7 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit), items },
     epics: epicRollups,
     git,
-    mergeQueue: queue,
+    mergeQueue,
     ownerInput: owner,
     backgroundJobs,
     stoppedJobs,
@@ -1296,6 +1659,36 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
     },
     warnings,
   };
+  if (queueRead.finish) {
+    // Only the open PR list contributes to task intent. If even the unjoined Git
+    // page and queue are withheld, detailed review, CI and migration reads cannot appear.
+    const preview = budget === undefined ? undefined : await fitResumeBoard(board, budget);
+    const needed = !preview?.withinBudget || !!preview.board.git || !!preview.board.mergeQueue;
+    const finish = queueRead.finish;
+    board.mergeQueue = await guarded(warnings, 'merge queue', () => finish(needed), mergeQueue);
+    if (!needed) return { board, rows: page.rows, more: page.more };
+  }
+  if (
+    options.prs !== false &&
+    !board.mergeQueue.available &&
+    !warnings.some((w) => w.startsWith('merge queue:'))
+  )
+    warnings.push(`merge queue: ${board.mergeQueue.reason ?? 'GitHub unavailable'}`);
+  if (board.mergeQueue.available && board.mergeQueue.prs.some((pr) => pr.action === 'retry'))
+    warnings.push('merge queue: some PR checks unavailable');
+  if (board.mergeQueue.migrationsUnread || board.mergeQueue.prs.some((pr) => pr.migrationsUnread))
+    warnings.push('merge queue: GitHub migration data unavailable');
+  attachResumePrs(git, board.mergeQueue);
+  if (board.mergeQueue.available) {
+    const { deriveMergeOrder } = await import('./resume-merge-order.js');
+    board.mergeQueue = {
+      ...board.mergeQueue,
+      order: deriveMergeOrder(
+        board.mergeQueue,
+        pageBlockers(db, [...new Set(board.mergeQueue.prs.flatMap((pr) => pr.tasks))]),
+      ),
+    };
+  }
   return { board, rows: page.rows, more: page.more };
 }
 
@@ -1314,7 +1707,7 @@ export async function computeFittedResumeBoard(
   options: ResumeBoardOptions = {},
   budget: number = RESUME_TOKEN_CEILING,
 ): Promise<ResumeBudgetFit> {
-  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options);
+  const { board, rows, more } = await readResumeBoardSnapshot(projectRoot, options, budget);
   const { resizeResumeGitPage } = await import('./resume-git.js');
   let limit = board.tasks.coverage.limit;
   let result = await fitResumeBoard(board, budget);
@@ -1381,7 +1774,11 @@ export async function fitResumeBoard(
       result: { ...board },
     },
     budget,
-    { truncateOnExceed: true, requiredFields: MVI_TRUTH_FIELDS },
+    // Resize the task page before dropping epic rows advertised by sections.epics.
+    {
+      truncateOnExceed: true,
+      requiredFields: [...MVI_TRUTH_FIELDS, 'sections', 'summary', 'epics'],
+    },
   );
   return {
     board: (result.envelope.result ?? board) as ResumeBudgetFit['board'],

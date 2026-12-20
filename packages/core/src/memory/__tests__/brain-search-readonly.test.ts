@@ -15,13 +15,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleBackgroundOps } from '../../store/background-ops.js';
 import { closeBrainDb, getBrainDbPath, getBrainNativeDb } from '../../store/memory-sqlite.js';
 import { closeAllDatabases, closeDb, getDb } from '../../store/sqlite.js';
 import { resetFts5Cache, searchBrain, staleFts5Tables } from '../brain-search.js';
 
-/** A statement slower than this waited on the held lock (the read path's own timeout is 250 ms). */
+/** Flag a statement that waited on the held lock, including background telemetry. */
 const SLOW_STATEMENT_MS = 1_000;
 
 describe('T14202 — read-only BRAIN search', () => {
@@ -135,6 +135,32 @@ describe('T14202 — read-only BRAIN search', () => {
     if (!db) throw new Error('no brain store');
     return db;
   }
+
+  it('T15271: project telemetry never waits for a writer and restores the connection timeout', async () => {
+    const { logRetrieval } = await import('../retrieval/log-retrieval.js');
+    const db = await nativeDb();
+    const policy = db.prepare('PRAGMA busy_timeout');
+    const prior = policy.get()?.timeout;
+    expect(prior).toBeGreaterThan(0);
+    const prepare = db.prepare.bind(db);
+    const observed: unknown[] = [];
+    const spy = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      if (sql.startsWith('INSERT INTO brain_retrieval_log')) observed.push(policy.get()?.timeout);
+      return prepare(sql);
+    });
+    try {
+      const log = () => logRetrieval(projectRoot, 'writer contention', ['O-example'], 'find');
+      await underWriteLock(log);
+      expect(policy.get()?.timeout).toBe(prior);
+      expect(retrievalLogRows('writer contention')).toBe(0);
+      await log();
+      expect(policy.get()?.timeout).toBe(prior);
+      expect(retrievalLogRows('writer contention')).toBe(1);
+      expect(observed).toEqual([0, 0]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it('AC1/AC3: with the index in step, a new process searches under a held write lock without writing or waiting', async () => {
     // A first search builds the index, as an earlier process would have.

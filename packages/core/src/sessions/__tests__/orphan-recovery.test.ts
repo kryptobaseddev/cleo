@@ -1064,4 +1064,81 @@ describe('crash-safe sessions (T14996)', () => {
       await env.accessor.unclaimTask('T001', { sessionId: null, force: true, expect: read }),
     ).toBe(true);
   });
+
+  it('T15265: reconcileOnResume checks deadline expiry before claim adoption and unowned release mutations', async () => {
+    const caller = 'ses_20261216110000_caller';
+    await env.accessor.upsertSingleSession(session(caller, now));
+
+    // Part A: deadline expires after continuableOrphan, immediately before adoptOrphanClaims.
+    await crash(env, now - 10 * MINUTE);
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys: [] });
+    const deadline = now + 500;
+    let nowCalls = 0;
+    let expiredNotified = false;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+      nowCalls += 1;
+      // Call 1: entry check, Call 2: post-closeOrphans check, Call 3+: expired before adoptOrphanClaims.
+      return nowCalls <= 2 ? now : deadline + 100;
+    });
+    try {
+      const recovery = await reconcileOnResume(env.tempDir, {
+        now,
+        deadline,
+        keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 12345, '/w/T1'),
+        callerSessionId: caller,
+        onDeadlineExceeded: () => {
+          expiredNotified = true;
+        },
+      });
+      expect(expiredNotified).toBe(true);
+      expect(recovery.continued).toBeNull();
+      expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+      expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toContain(CRASHED);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Part B: deadline expires after listUnownedClaims, before releaseUnownedClaims.
+    const endedHolder = 'ses_20261216060000_ended';
+    await env.accessor.upsertSingleSession({
+      ...session(endedHolder, now - 3 * 60 * MINUTE),
+      status: 'ended',
+      endedAt: new Date(now - 2 * 60 * MINUTE).toISOString(),
+    });
+    const db = await getDb(env.tempDir);
+    db.run(
+      sql.raw(
+        `UPDATE tasks_tasks SET status = 'active', claimed_by_session = '${endedHolder}', claimed_by_agent = 'agent-ended', claimed_at = '${new Date(now - 3 * 60 * MINUTE).toISOString()}', lease_expires_at = '${new Date(now - 2 * 60 * MINUTE).toISOString()}' WHERE id = 'T002'`,
+      ),
+    );
+    const unownedMod = await import('../../task-work/unowned-claims.js');
+    const realList = unownedMod.listUnownedClaims;
+    let fakeNow = now;
+    expiredNotified = false;
+    const nowSpyB = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const listSpy = vi
+      .spyOn(unownedMod, 'listUnownedClaims')
+      .mockImplementation(async (...args) => {
+        const result = await realList(...args);
+        fakeNow = deadline + 100;
+        return result;
+      });
+    try {
+      const recovery = await reconcileOnResume(env.tempDir, {
+        now,
+        deadline,
+        keys: [],
+        callerSessionId: caller,
+        onDeadlineExceeded: () => {
+          expiredNotified = true;
+        },
+      });
+      expect(expiredNotified).toBe(true);
+      expect(recovery.released).toEqual([]);
+      expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(endedHolder);
+    } finally {
+      listSpy.mockRestore();
+      nowSpyB.mockRestore();
+    }
+  });
 });

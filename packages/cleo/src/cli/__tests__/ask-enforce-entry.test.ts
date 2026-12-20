@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  type ASK_ENFORCE_PROVIDERS,
+  ASK_ENFORCE_PROVIDERS,
   type AskToolLookup,
   askEnforceHook,
   askEnforceMode,
@@ -92,6 +92,25 @@ describe('readTranscriptTail (T13420)', () => {
 describe('askEnforceHook per provider (T13420)', () => {
   const run = (provider: (typeof ASK_ENFORCE_PROVIDERS)[number], payload: object, env = {}) =>
     askEnforceHook(provider, JSON.stringify(payload), env, LOOKUP);
+
+  it.each(
+    ASK_ENFORCE_PROVIDERS,
+  )('checks requests after a negated status for %s (T15272)', async (provider) => {
+    const payload = (text: string) =>
+      provider === 'gemini-cli' ? { prompt_response: text } : { last_assistant_message: text };
+    const silent = { stdout: '', stderr: '', exitCode: 0 };
+    expect(
+      await run(provider, payload('No decision needed from you; three things moved:')),
+    ).toEqual(silent);
+    for (const request of [
+      'but please choose a deployment target.',
+      'decision needed on release.',
+      'Should I merge it?',
+    ]) {
+      const answer = await run(provider, payload(`No decision needed on the patch, ${request}`));
+      expect(answer.stdout + answer.stderr).toContain('ask-enforce');
+    }
+  });
 
   it('blocks a prose question with each harness protocol', async () => {
     const msg = { last_assistant_message: QUESTION };

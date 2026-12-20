@@ -24,7 +24,7 @@ import {
 import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
 import { createSession, updateSession } from '../../store/session-store.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
-import { memoryObserve, memoryShow } from '../engine-compat.js';
+import { memoryFetch, memoryFind, memoryObserve, memoryShow } from '../engine-compat.js';
 import { mentalModelQueue } from '../mental-model-queue.js';
 import {
   pipelineManifestAppend,
@@ -109,6 +109,126 @@ describe('Memory Engine Compat', () => {
     if (existsSync(testRoot)) {
       rmSync(testRoot, { recursive: true, force: true });
     }
+  });
+
+  describe('owner memory coverage (T15288)', () => {
+    const ownerId = 'O-owner';
+    const localId = 'O-local';
+    let home: string;
+    beforeEach(async () => {
+      home = join(testRoot, 'home');
+      mkdirSync(home);
+      vi.stubEnv('CLEO_HOME', home);
+      vi.stubEnv('CLEO_DIR', join(testRoot, '.cleo'));
+      vi.stubEnv('CLEO_ROOT', testRoot);
+      _resetDualScopeDbCache();
+      const lesson = {
+        type: 'lesson' as const,
+        title: 'Check mailbox binding',
+        narrative: 'Confirm the current provider session.',
+        sourceType: 'manual' as const,
+      };
+      await (await getBrainAccessor(testRoot)).addObservation({ ...lesson, id: localId });
+      await addGlobalObservation({
+        ...lesson,
+        id: ownerId,
+        contentHash: 'owner-lesson',
+        agent: 'fixture',
+        sourceConfidence: 'agent',
+        verified: false,
+        qualityScore: 0.8,
+        createdAt: '2026-12-01 00:00:00',
+      });
+      _resetDualScopeDbCache();
+      // A file at the owner home prevents opening that store without changing its contents.
+      const blocked = join(testRoot, 'unavailable');
+      writeFileSync(blocked, '');
+      vi.stubEnv('CLEO_HOME', blocked);
+      drainWarnings();
+    });
+    afterEach(() => {
+      _resetDualScopeDbCache();
+      drainWarnings();
+    });
+
+    it('distinguishes an unresolved owner ID from a project-only miss and recovers on retry', async () => {
+      const ids = [localId, ownerId, 'P-missing', 'D999'];
+      const partial = await memoryFetch({ ids }, testRoot);
+      expect(partial).toMatchObject({
+        success: true,
+        data: {
+          results: [{ id: localId }],
+          unavailableScopes: ['global'],
+          notFound: ['P-missing'],
+          unresolved: expect.arrayContaining([ownerId, 'D999']),
+        },
+      });
+      expect(JSON.stringify(partial)).not.toContain(testRoot);
+      expect(drainWarnings()).toContainEqual(
+        expect.objectContaining({ code: 'W_GLOBAL_BRAIN_UNAVAILABLE' }),
+      );
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const complete = await memoryFetch({ ids }, testRoot);
+      expect(complete).toMatchObject({
+        success: true,
+        data: {
+          results: [{ id: localId }, { id: ownerId, scope: 'global' }],
+          notFound: expect.arrayContaining(['D999', 'P-missing']),
+        },
+      });
+      expect(complete).not.toHaveProperty('data.unresolved');
+      expect(complete).not.toHaveProperty('data.unavailableScopes');
+    });
+
+    it('marks partial coverage even for a project hit and leaves project-only IDs conclusive', async () => {
+      expect(await memoryFetch({ ids: [localId] }, testRoot)).toMatchObject({
+        data: { results: [{ id: localId }], notFound: [], unavailableScopes: ['global'] },
+      });
+      const local = await memoryFetch({ ids: ['L-missing'] }, testRoot);
+      expect(local).toMatchObject({ data: { results: [], notFound: ['L-missing'] } });
+      expect(local).not.toHaveProperty('data.unavailableScopes');
+    });
+
+    it.each([
+      { query: 'mailbox', compact: true },
+      { query: 'mailbox', lessons: true },
+      { query: 'mailbox lessons' },
+    ])('preserves available hits and discloses the failed scope once for %o', async (args) => {
+      const found = await memoryFind(args, testRoot);
+      expect(found).toMatchObject({
+        success: true,
+        data: { results: [{ id: localId }], unavailableScopes: ['global'] },
+      });
+      expect(JSON.stringify(found)).not.toContain(testRoot);
+    });
+
+    it('reports both unavailable stores on lesson search and keeps surviving owner lessons', async () => {
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      closeBrainDb();
+      vi.stubEnv('CLEO_DIR', join(testRoot, 'unavailable'));
+      const read = () => memoryFind({ query: 'mailbox', lessons: true }, join(testRoot, 'nowhere'));
+      expect(await read()).toMatchObject({
+        data: { results: [], unavailableScopes: ['project', 'global'] },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      expect(await read()).toMatchObject({
+        data: { results: [{ id: ownerId, scope: 'global' }], unavailableScopes: ['project'] },
+      });
+    });
+
+    it('keeps a zero-hit search distinct from a conclusive miss', async () => {
+      const args = { query: 'absentterm', compact: true };
+      expect(await memoryFind(args, testRoot)).toMatchObject({
+        data: { results: [], unavailableScopes: ['global'] },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const healthy = await memoryFind(args, testRoot);
+      expect(healthy).toMatchObject({ data: { results: [], total: 0 } });
+      expect(healthy).not.toHaveProperty('data.unavailableScopes');
+    });
   });
 
   describe('memoryShow', () => {

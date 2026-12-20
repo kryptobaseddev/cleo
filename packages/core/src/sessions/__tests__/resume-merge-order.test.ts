@@ -287,6 +287,28 @@ describe('ghMigrationSource (T14998)', () => {
     bin = null;
   });
 
+  it('lets Git finish while gh is still waiting for its own deadline', async () => {
+    bin = await mkdtemp(join(tmpdir(), 'cleo-gh-deadline-'));
+    // An event-loop callback must make progress while gh is alive.
+    await writeFile(
+      join(bin, 'gh'),
+      `#!/bin/sh
+while [ ! -e git-finished ]; do sleep 0.01; done
+echo '[]'
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    vi.stubEnv('CLEO_GH_TIMEOUT_MS', '2000');
+    const source = await ghMigrationSource(bin);
+    const read = source.prFiles();
+    const { runBoundedGit } = await import('../../git/bounded-git.js');
+    const git = await runBoundedGit(['--version'], { cwd: bin, deadline: Date.now() + 1000 });
+    expect(git.code).toBe(0);
+    await writeFile(join(bin, 'git-finished'), '');
+    expect(await read).toEqual(new Map());
+  });
+
   it('reads change types from gh pr list and treats a missing directory as empty', async () => {
     bin = await mkdtemp(join(tmpdir(), 'cleo-t14998-gh-'));
     const list = JSON.stringify([

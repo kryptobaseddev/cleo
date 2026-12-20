@@ -1454,7 +1454,7 @@ export interface AdminSmokeProviderResult {
 export interface AdminToolTreeParams {
   /** Keep only operations of this domain (and the CLI commands that dispatch to it). */
   domain?: string;
-  /** Keep only this top-level CLI command and the operations it dispatches to. */
+  /** Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly. */
   command?: string;
   /** Keep only MCP-exposed operations and drop the CLI tree. */
   mcpOnly?: boolean;

@@ -29,6 +29,7 @@ import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
 import type { ChangeSetDeps } from '../change-set.js';
 import { recordClosureWaiver, waivedPrOf } from '../closure-waiver.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { completeTask } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import {
@@ -47,6 +48,10 @@ useRealToolRunner();
 
 function git(dir: string, args: string[]): string {
   return execFileSync('git', args, { cwd: dir, encoding: 'utf-8' }).trim();
+}
+
+function plannedCleo(executionRoot: string, ...commands: string[]): string {
+  return createTaskCommandContext(root, executionRoot).cleo(...commands);
 }
 
 const deps: ChangeSetDeps = {
@@ -363,7 +368,9 @@ describe('slow work finishes before the write (AC2)', () => {
     // T13655: the plan already sees the uncached typed gate (as completion
     // would refuse it), so cleo done stops before any write.
     expect(details.blocker).toBe('typed-gate-not-run');
-    expect(details.next.command).toBe(`cleo verify ${id} --run && cleo done ${id} --satisfies all`);
+    expect(details.next.command).toBe(
+      plannedCleo(root, `cleo verify ${id} --run`, `cleo done ${id} --satisfies all`),
+    );
   });
 
   it('a failing tool stops before test and before any write', async () => {
@@ -397,7 +404,7 @@ describe('slow work finishes before the write (AC2)', () => {
     const details = r.error.details as DoneBlockedDetails;
     expect(details.blocker).toBe('tool-failed');
     expect(details.cause).toBe('E_EVIDENCE_TOOL_FAILED');
-    expect(details.next.command).toContain('node -e 0');
+    expect(details.next.command).toBe(createTaskCommandContext(root, root).tool('node -e 0'));
     expect(log).not.toContain('test');
     expect(log).not.toContain('write');
   });
@@ -455,7 +462,7 @@ describe('blockers and the validators decide (AC3, AC4)', () => {
     if (r.success) return;
     const details = r.error.details as DoneBlockedDetails;
     expect(details.blocker).toBe('ac-mapping-needed');
-    expect(details.next.command).toBe(`cleo done ${id} --plan --satisfies AC2`);
+    expect(details.next.command).toBe(plannedCleo(root, `cleo done ${id} --plan --satisfies AC2`));
     expect(r.error.fix).toBe(details.next.command);
   });
 
@@ -729,8 +736,9 @@ describe('the tool tree must contain the change (T12625 review HIGH)', () => {
       // T14850: the merge commit was fetched by cleo done itself, so the remedy no longer fetches.
       expect(git(root, ['cat-file', '-t', merge])).toBe('commit');
       expect(details.next.command).not.toContain('fetch origin');
-      expect(details.next.command).toMatch(
-        new RegExp(`^git -C .* switch --detach ${merge} && cleo done ${id}`),
+      expect(details.next.command).toContain(`switch --detach ${merge}`);
+      expect(details.next.command).toContain(
+        plannedCleo(root, `cleo done ${id} --run-typed --satisfies all`),
       );
       expect(r.error.message).not.toMatch(/not fetched into this checkout yet/);
     } finally {
@@ -894,7 +902,10 @@ describe('typed results verified in a worktree complete from main after merge (T
     const error = (await completeFromMain(id)) as { message?: string; fix?: string } | null;
     expect(error?.message).toMatch(/not in .*HEAD/);
     expect(error?.fix).toBe(
-      `cd '${root}' && cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC1;satisfies:${id}#AC2'`,
+      plannedCleo(
+        root,
+        `cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC1;satisfies:${id}#AC2'`,
+      ),
     );
     expect((await env.accessor.loadSingleTask(id))?.status).not.toBe('done');
     git(root, ['worktree', 'remove', '--force', wt]);
@@ -1730,7 +1741,7 @@ describe('a closure waiver on a task two merged PRs cite (T14821; VidaPeps T242,
     const after = await plan();
     expect(after.blockers.map((b) => b.code)).not.toContain('pr-ambiguous');
     expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
-    expect(after.commands.at(-1)).toBe('cleo done ' + id + ' --pr 41');
-    expect(after.commands.some((c) => c === 'cleo complete ' + id)).toBe(false);
+    expect(after.commands.at(-1)).toBe(plannedCleo(root, `cleo done ${id} --pr 41`));
+    expect(after.commands.some((c) => c.includes(`cleo complete ${id}`))).toBe(false);
   });
 });
