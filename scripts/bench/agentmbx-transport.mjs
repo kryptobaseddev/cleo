@@ -9,6 +9,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  copyFileSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,7 +21,7 @@ import {
 } from 'node:fs';
 import { createConnection } from 'node:net';
 import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
@@ -209,35 +211,46 @@ function runProcess(command, args, options = {}) {
   });
 }
 
-async function installedAgentMbx() {
-  const result = await runProcess('agentmbx', ['version', '--json']);
-  const report = JSON.parse(result.stdout);
-  if (typeof report.bin !== 'string' || !report.bin) {
-    throw new Error('AgentMBX version did not name its binary');
-  }
+/** Copy the declared AgentMBX package into the isolated sandbox without invoking its CLI. */
+export async function prepareAgentMbx(sandbox) {
   const checkout = process.env.AGENTMBX_CHECKOUT;
-  const root = checkout ? resolve(checkout) : dirname(dirname(realpathSync(report.bin)));
-  const bin = checkout ? join(root, 'bin', 'agentmbx.js') : realpathSync(report.bin);
-  const pkgText = readFileSync(join(root, 'package.json'), 'utf8');
+  const sandboxHome = join(sandbox, 'home');
+  mkdirSync(sandboxHome, { recursive: true });
+  const env = { ...process.env, HOME: sandboxHome, NPM_CONFIG_CACHE: join(sandbox, 'npm-cache') };
+  const sourceRoot = checkout
+    ? resolve(checkout)
+    : join(
+        (await runProcess('npm', ['root', '-g'], { env })).stdout.trim(),
+        'agentmbx',
+      );
+  const pkgText = readFileSync(join(sourceRoot, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgText);
   if (pkg.version !== FIXTURE_AGENTMBX_VERSION) {
     throw new Error(
       `private fixture setup requires AgentMBX ${FIXTURE_AGENTMBX_VERSION}; found ${pkg.version}`,
     );
   }
+  const root = join(sandbox, 'agentmbx');
+  mkdirSync(root, { recursive: true });
+  copyFileSync(join(sourceRoot, 'package.json'), join(root, 'package.json'));
+  for (const directory of ['bin', 'dist', 'src']) {
+    cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
+  }
   let registry = { integrity: null, shasum: null };
   if (!checkout) {
     registry = await runProcess(
       'npm',
       ['view', `agentmbx@${pkg.version}`, 'dist.integrity', 'dist.shasum', '--json'],
-      { timeoutMs: 15000 },
-    )
-      .then((answer) => JSON.parse(answer.stdout))
-      .catch(() => ({ integrity: null, shasum: null }));
+      { env, timeoutMs: 15000 },
+    ).then((answer) => JSON.parse(answer.stdout));
+    if (!registry.integrity && !registry.shasum) {
+      throw new Error(`npm returned no package integrity for agentmbx@${pkg.version}`);
+    }
   }
   return {
     root,
-    bin,
+    sourceRoot,
+    bin: join(root, 'bin', 'agentmbx.js'),
     version: pkg.version,
     packageJsonSha256: createHash('sha256').update(pkgText).digest('hex'),
     registryIntegrity: registry.integrity ?? null,
@@ -350,13 +363,12 @@ function promptNotification(home, session) {
 }
 
 async function runBaseline(options) {
-  const agentmbx = await installedAgentMbx();
-  const modules = await loadFixtureModules(agentmbx.root);
   const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-agentmbx-baseline-')));
+  const agentmbx = await prepareAgentMbx(sandbox);
+  const modules = await loadFixtureModules(agentmbx.root);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(home, { recursive: true });
-  mkdirSync(sandboxHome, { recursive: true });
   const env = {
     ...process.env,
     HOME: sandboxHome,
@@ -373,9 +385,12 @@ async function runBaseline(options) {
   const cleoSha = (
     await runProcess('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '../..') })
   ).stdout.trim();
-  const agentMbxSha = await runProcess('git', ['rev-parse', 'HEAD'], { cwd: agentmbx.root })
+  const agentMbxSha = await runProcess('git', ['rev-parse', 'HEAD'], { cwd: agentmbx.sourceRoot })
     .then((result) => result.stdout.trim())
     .catch(() => null);
+  if (process.env.AGENTMBX_CHECKOUT && !agentMbxSha) {
+    throw new Error('AGENTMBX_CHECKOUT must be a git checkout with a readable HEAD');
+  }
   const tokenEncoding = await import('js-tiktoken').then((module) =>
     module.getEncoding('cl100k_base'),
   );

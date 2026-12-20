@@ -1,8 +1,12 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   auditReplay,
   compareScenarios,
   percentile,
+  prepareAgentMbx,
   summarize,
 } from '../bench/agentmbx-transport.mjs';
 
@@ -41,6 +45,39 @@ const report = (p95 = 100) => ({
   scenarios: {
     direct: { latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 } },
   },
+});
+
+describe('AgentMBX sandbox preparation', () => {
+  it('copies the pinned checkout without invoking the CLI or changing the real HOME', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentmbx-baseline-isolation-'));
+    const checkout = join(root, 'checkout');
+    const realHome = join(root, 'real-home');
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(realHome, { recursive: true });
+    writeFileSync(
+      join(checkout, 'package.json'),
+      JSON.stringify({ name: 'agentmbx', version: '0.5.92' }),
+    );
+    for (const directory of ['bin', 'dist', 'src']) mkdirSync(join(checkout, directory));
+    const sentinel = join(realHome, 'mailbox-sentinel');
+    writeFileSync(sentinel, 'unchanged');
+    const prior = { HOME: process.env.HOME, AGENTMBX_CHECKOUT: process.env.AGENTMBX_CHECKOUT };
+    try {
+      process.env.HOME = realHome;
+      process.env.AGENTMBX_CHECKOUT = checkout;
+      const prepared = await prepareAgentMbx(join(root, 'sandbox'));
+      expect(prepared.root).toBe(join(root, 'sandbox', 'agentmbx'));
+      expect(prepared.version).toBe('0.5.92');
+      expect(readFileSync(join(prepared.root, 'package.json'), 'utf8')).toContain('0.5.92');
+      expect(readFileSync(sentinel, 'utf8')).toBe('unchanged');
+    } finally {
+      if (prior.HOME === undefined) delete process.env.HOME;
+      else process.env.HOME = prior.HOME;
+      if (prior.AGENTMBX_CHECKOUT === undefined) delete process.env.AGENTMBX_CHECKOUT;
+      else process.env.AGENTMBX_CHECKOUT = prior.AGENTMBX_CHECKOUT;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('AgentMBX replay audit', () => {
