@@ -920,10 +920,38 @@ async function readMergeQueueWithBodies(
     return { queue: { ...cached.queue, listing: 'cached' }, bodies };
   if (options.onListed && !(await options.onListed(partial))) return partial;
   let branch: Promise<string> | undefined;
+  const defaultBranch = () => (branch ??= deps.github.defaultBranch());
+  let migrations: PrMigrationReadout = {
+    byPr: new Map(),
+    edits: new Map(),
+    unread: new Map(),
+    tips: [],
+  };
+  let migrationsUnread: string | undefined;
+  let readingMigrations: Promise<void> | undefined;
+  async function inspectMigrations(): Promise<void> {
+    try {
+      const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
+      migrations = await readPrMigrations(
+        listed,
+        await defaultBranch(),
+        options.migrationSource
+          ? await options.migrationSource(projectRoot)
+          : await ghMigrationSource(projectRoot, open),
+      );
+    } catch (error) {
+      migrationsUnread = error instanceof Error ? error.message : String(error);
+    }
+  }
   const github = {
     ...deps.github,
-    defaultBranch: () => (branch ??= deps.github.defaultBranch()),
-    openPrs: async () => open,
+    defaultBranch,
+    openPrs: async () => {
+      // T15297: the train has passed the main checks. Read migrations from
+      // these same heads alongside per-PR checks, within the same deadline.
+      readingMigrations ??= inspectMigrations();
+      return open;
+    },
   };
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
   if (!result.ran)
@@ -944,26 +972,7 @@ async function readMergeQueueWithBodies(
       ? { ...pr, review: decision.review ?? null, action: decision.action, reason: decision.reason }
       : pr;
   });
-  // T14998: the migrations each PR adds, read from its diff, for the derived merge order.
-  const { ghMigrationSource, readPrMigrations } = await import('./resume-merge-order.js');
-  let migrations: PrMigrationReadout = {
-    byPr: new Map(),
-    edits: new Map(),
-    unread: new Map(),
-    tips: [],
-  };
-  let migrationsUnread: string | undefined;
-  try {
-    migrations = await readPrMigrations(
-      prs,
-      await github.defaultBranch(),
-      options.migrationSource
-        ? await options.migrationSource(projectRoot)
-        : await ghMigrationSource(projectRoot, open),
-    );
-  } catch (error) {
-    migrationsUnread = error instanceof Error ? error.message : String(error);
-  }
+  await readingMigrations;
   const queue: ResumeMergeQueue = {
     ...partial.queue,
     available: true,

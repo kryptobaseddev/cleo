@@ -2025,8 +2025,43 @@ process.send({ready:true});
     }
   });
 
+  it('starts migration reads during PR checks and keeps decisions on a read failure (T15297)', async () => {
+    const train = await import('../../tasks/merge-train.js');
+    const order = await import('../resume-merge-order.js');
+    const source = vi
+      .spyOn(order, 'ghMigrationSource')
+      .mockRejectedValueOnce(new Error('migration outage'));
+    const evaluate = train.runMergeTrain;
+    vi.spyOn(train, 'runMergeTrain').mockImplementationOnce(async (project, opts, deps) => {
+      if (!deps) throw new Error('missing merge queue dependencies');
+      const openPrs = deps.github.openPrs;
+      return evaluate(project, opts, {
+        ...deps,
+        github: {
+          ...deps.github,
+          openPrs: async () => {
+            const open = await openPrs();
+            // The old serial implementation cannot reach the reader until this call returns.
+            await vi.waitFor(() => expect(source).toHaveBeenCalledWith(project, open));
+            return open;
+          },
+        },
+      });
+    });
+    const { queue } = await snapshot('live');
+    expect(queue).toMatchObject({
+      available: true,
+      prs: [{ ...navigation, action: 'skip', reason: 'draft' }],
+      migrationsUnread: 'migration outage',
+    });
+    expect(source).toHaveBeenCalledTimes(1);
+  });
+
   it('retains live navigation without authority after an Actions outage', async () => {
+    const order = await import('../resume-merge-order.js');
+    const source = vi.spyOn(order, 'ghMigrationSource');
     const { queue, warnings } = await snapshot('actions');
+    expect(source).not.toHaveBeenCalled();
     expect(queue).toMatchObject({
       available: false,
       listing: 'live',
@@ -2113,7 +2148,10 @@ printf '%s' '${json}'
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const order = await import('../resume-merge-order.js');
+    const source = vi.spyOn(order, 'ghMigrationSource');
     const listed = await readMergeQueue(root, { onListed: async () => false });
+    expect(source).not.toHaveBeenCalled();
     expect(listed.prs).toHaveLength(2);
     expect(listed.listing).toBe('live');
     expect(spy).not.toHaveBeenCalled();
