@@ -43,9 +43,16 @@
 
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
-import { getCleoHome } from '@cleocode/paths';
+import {
+  canonicalizePath,
+  getCleoHome,
+  getDefaultCleoHome,
+  resolveLegacyCleoDir,
+  resolveSyncReplicaRegistryPath,
+} from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
@@ -252,10 +259,11 @@ export interface RetireDue {
 }
 
 /**
- * `_sync_meta` key of the copy reconcile an open-pass rebind owes (§1.5 N7,
+ * `_sync_meta` key of the copy reconcile a rebind owes (§1.5 N7,
  * T13335): every rebind the open pass makes (a copy, a move, a rollback,
- * another device's store) records `{from, to, at}` here in the rebind's own
- * transaction, discards the inherited pull cursor, and pauses push. The
+ * another device's store) and any device re-enrolment with outstanding
+ * edits record `{from, to, at}` in the same transaction, discard the
+ * inherited pull cursor and pause push. The
  * reconcile against a restored checkpoint pulled to head
  * (`store/sync/reconcile-copy.ts`) clears it.
  */
@@ -406,17 +414,64 @@ export function rebindReasons(
 
 const HOME_PREFIX = 'sync.binding_home:';
 
+/**
+ * Before binding_home, only the machine's registry witnessed the bind. Use
+ * known local homes, never a path supplied by the project. In shared XDG
+ * state only a global store registration identifies the home.
+ */
+function legacyBindingHome(row: ReplicaRow, realpath: string, currentHome: string): string | null {
+  const owners = new Set<string>();
+  const seen = new Set<string>();
+  for (const candidate of [currentHome, resolveLegacyCleoDir(), getDefaultCleoHome()]) {
+    const path = resolveSyncReplicaRegistryPath(row.deviceId, candidate);
+    if (seen.has(path) || storeOutsideTestIsolation(path)) continue;
+    seen.add(path);
+    const { replicas } = new ReplicaRegistry(path, row.deviceId).read();
+    const project = Object.hasOwn(replicas, row.replicaId) ? replicas[row.replicaId] : undefined;
+    if (
+      project?.scope !== 'project' ||
+      project.retiredAt ||
+      project.nonce !== row.nonce ||
+      project.dbRealpath !== realpath
+    )
+      continue;
+    const globals = Object.values(replicas).filter(
+      (entry) => entry?.scope === 'global' && !entry.retiredAt,
+    );
+    if (globals.length === 0 && (process.platform === 'darwin' || process.platform === 'win32')) {
+      // The registry itself is per-home on these platforms.
+      owners.add(realpathSync(candidate));
+    }
+    for (const { dbRealpath } of globals) {
+      if (
+        typeof dbRealpath !== 'string' ||
+        !isAbsolute(dbRealpath) ||
+        basename(dbRealpath) !== 'cleo.db'
+      )
+        return null;
+      owners.add(dirname(dbRealpath));
+    }
+  }
+  return owners.size === 1 ? ([...owners][0] ?? null) : null;
+}
+
 /** Compare a project replica with the caller's persisted local identity without minting one. */
-export function projectReplicaBinding(db: DatabaseSync, row: ReplicaRow): ProjectReplicaBinding {
+export function projectReplicaBinding(
+  db: DatabaseSync,
+  row: ReplicaRow,
+  dbPath: string,
+): ProjectReplicaBinding {
   const currentDeviceId = readDeviceRegistry()?.deviceId ?? null;
-  const currentHome = currentDeviceId ? realpathSync(getCleoHome()) : getCleoHome();
+  const currentHome = canonicalizePath(getCleoHome());
   const recorded = hasTable(db, '_sync_meta')
     ? db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(HOME_PREFIX + row.replicaId)
         ?.value
     : null;
   const sameDevice = row.deviceId === currentDeviceId;
-  // Older stores recorded only the stable id. Never guess a foreign path or open one from a store.
-  const boundHome = typeof recorded === 'string' ? recorded : sameDevice ? currentHome : null;
+  const boundHome =
+    typeof recorded === 'string'
+      ? recorded
+      : legacyBindingHome(row, realpathSync(dbPath), currentHome);
   return {
     boundDeviceId: row.deviceId,
     boundHome,
@@ -480,6 +535,7 @@ function rebindInTransaction(
   deviceId: string,
   reasons: readonly RebindReason[],
   now: Date,
+  source: 'open' | 'explicit',
 ): ReplicaRow {
   const current = mintRow(previous.scope, identity, deviceId, `rebind:${reasons.join(',')}`, now);
   db.prepare('UPDATE _sync_replica SET retired_at = ?, successor = ? WHERE replica_id = ?').run(
@@ -491,6 +547,20 @@ function rebindInTransaction(
   const old = healClock(db, previous.replicaId);
   storeClock(db, { phys: old.phys, ctr: old.ctr, replica: current.replicaId });
   const inherited = markInheritedRows(db);
+  // A re-enrolment also retires the outbox. Keep push paused until the new id
+  // replays those edits, even if a second retry inherits no additional rows.
+  const reenrolled = reasons.includes('device-reenrolled');
+  const unsent = inherited.captures + inherited.txns + inherited.segments > 0;
+  if (source === 'open' || (reenrolled && (unsent || reconcileDue(db) !== null))) {
+    const due: ReconcileDue = {
+      from: previous.replicaId,
+      to: current.replicaId,
+      scope: current.scope,
+      at: current.boundAt,
+    };
+    putSyncMeta(db, RECONCILE_DUE_KEY, JSON.stringify(due), due.at);
+    if (hasTable(db, '_sync_cursor')) db.prepare('DELETE FROM _sync_cursor').run();
+  }
   db.prepare(
     'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
       'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
@@ -695,7 +765,16 @@ function bindPass(
       healClock(db, minted.replicaId);
       return { row: minted, previous: undefined, reasons: [] as RebindReason[] };
     }
-    opts.checkProjectBinding?.(projectReplicaBinding(db, row));
+    const inferred =
+      opts.mode === 'live' &&
+      opts.scope === 'project' &&
+      !opts.registry &&
+      opts.deviceId === undefined;
+    const binding =
+      opts.checkProjectBinding || (inferred && row.deviceId === deviceId)
+        ? projectReplicaBinding(db, row, realpath)
+        : undefined;
+    if (binding) opts.checkProjectBinding?.(binding);
     const entry = Object.hasOwn(known, row.replicaId) ? known[row.replicaId] : undefined;
     const persisted = storeHwm(db, row.replicaId);
     const reasons = rebindReasons(row, identity, deviceId, entry, persisted);
@@ -703,23 +782,21 @@ function bindPass(
     const shared =
       !allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device';
     if (shared || reasons.length === 0) {
+      // A verified link makes even a custom legacy home discoverable from other homes.
+      // Status and unproven opens must never manufacture their own ownership evidence.
+      if (opts.checkProjectBinding && binding?.matches) {
+        putSyncMeta(db, HOME_PREFIX + row.replicaId, binding.currentHome, row.boundAt);
+      }
       healClock(db, row.replicaId);
-      return { row, previous: undefined, reasons, retires: false, shared };
+      return {
+        row,
+        previous: undefined,
+        reasons,
+        retires: false,
+        shared: shared || binding?.matches === false,
+      };
     }
-    const current = rebindInTransaction(db, row, identity, deviceId, reasons, now);
-    // §1.5 (T13335): the new replica reconciles against the stream before it
-    // pushes. The inherited pull position is the old replica's: discarded.
-    const due: ReconcileDue = {
-      from: row.replicaId,
-      to: current.replicaId,
-      scope: opts.scope,
-      at: now.toISOString(),
-    };
-    db.prepare(
-      'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-        'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-    ).run(RECONCILE_DUE_KEY, JSON.stringify(due), due.at);
-    if (hasTable(db, '_sync_cursor')) db.prepare('DELETE FROM _sync_cursor').run();
+    const current = rebindInTransaction(db, row, identity, deviceId, reasons, now, 'open');
     // T13337: a rollback or a cross-filesystem move retires the old id. What
     // it owes the stream commits with the rebind; the retire transaction
     // itself is queued by settleRetireDue.
@@ -845,9 +922,9 @@ export function rebindReplicaWith<T>(
     const row = activeReplica(db, opts.scope);
     // @sync-invariant none:local-only no active replica to rebind; machine-local bookkeeping
     if (!row) throw new Error(`no active ${opts.scope} replica to rebind`);
-    opts.checkProjectBinding?.(projectReplicaBinding(db, row));
+    opts.checkProjectBinding?.(projectReplicaBinding(db, row, realpath));
     const persisted = storeHwm(db, row.replicaId);
-    const next = rebindInTransaction(db, row, identity, deviceId, [reason], now);
+    const next = rebindInTransaction(db, row, identity, deviceId, [reason], now, 'explicit');
     const retired: ReplicaRow = { ...row, retiredAt: now.toISOString(), successor: next.replicaId };
     return {
       previous: row,

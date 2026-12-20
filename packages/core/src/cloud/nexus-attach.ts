@@ -26,12 +26,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { NexusFleetLocation, NexusReplicaAttachment } from '@cleocode/contracts';
 import { ReplicaPresence } from '@cleocode/contracts/cloud';
 import type { ProjectReplicaBinding } from '@cleocode/contracts/nexus-cloud.js';
+import { resolveStableDeviceIdPath } from '@cleocode/paths';
 import { z } from 'zod';
 import { shellQuote } from '../lib/shell-quote.js';
 import { probeGitState } from '../nexus/git-state.js';
 import type { SyncOpenOptions } from '../store/sync/replica.js';
 import { type FetchLike, Http, NexusError } from './http.js';
-import { NexusAccountError } from './nexus-auth.js';
+import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import { toReplicaPresence } from './presence.js';
 
 /** Timeout of each attach or presence call. */
@@ -80,19 +81,25 @@ const attachAnswer = z.looseObject({ replicaId: z.string() });
 const presenceAnswer = z.looseObject({ presenceAt: z.string() });
 
 /** Refuse to replace another home's replica during an ordinary project link. */
-export function requireProjectReplicaHome(binding: ProjectReplicaBinding): void {
+export function requireProjectReplicaHome(binding: ProjectReplicaBinding, apiUrl: string): void {
   if (binding.matches) return;
-  const retry =
-    binding.boundHome &&
-    binding.boundHome !== binding.currentHome &&
-    !/\p{Cc}/u.test(binding.boundHome)
-      ? `run \`CLEO_HOME=${shellQuote(binding.boundHome)} cleo project link\` to keep the replica`
-      : `set CLEO_HOME to the home whose device-id is ${binding.boundDeviceId}, verify with \`cleo cloud status\`, then run \`cleo project link\``;
+  const origin = `--api-url ${shellQuote(apiUrl)}`;
+  const home = binding.boundHome;
+  let retry: string;
+  if (home && !/\p{Cc}/u.test(home)) {
+    const restore =
+      home === binding.currentHome
+        ? `restore ${shellQuote(resolveStableDeviceIdPath())} from backup or recreate the missing file with the single line ${binding.boundDeviceId}, then `
+        : '';
+    retry = `${restore}run \`CLEO_HOME=${shellQuote(home)} cleo project link ${origin}\` to keep the replica`;
+  } else {
+    retry = `restore the original CLEO home, including device-id (${binding.boundDeviceId}) and its sync registry, set CLEO_HOME to it and verify a match with \`cleo cloud status ${origin}\` before running \`cleo project link ${origin}\``;
+  }
   // @sync-invariant none:local-only a different home may not take over a local project replica
   throw new NexusAccountError(
     'E_NEXUS_REPLICA_HOME',
-    `the project replica belongs to local device ${binding.boundDeviceId}, but ${binding.currentHome} has ${binding.currentDeviceId ?? 'no readable device-id'}`,
-    `${retry}. Only run \`cleo project link --rebind\` to deliberately create a new replica in this home`,
+    `cannot confirm that ${binding.currentHome} (${binding.currentDeviceId ?? 'no readable device-id'}) owns the project replica bound to local device ${binding.boundDeviceId}`,
+    `${retry}. Only run \`cleo project link --rebind ${origin}\` to deliberately create a new replica in this home`,
   );
 }
 
@@ -102,9 +109,14 @@ export function requireProjectReplicaHome(binding: ProjectReplicaBinding): void 
  *
  * @param projectRoot - Project root whose `.cleo/cleo.db` holds the replica.
  * @param rebind - Explicit permission to replace a foreign binding.
+ * @param apiUrl - Nexus origin to preserve in the retry command.
  * @returns A binder for {@link attachProjectReplica}.
  */
-export function canonicalReplicaBinder(projectRoot: string, rebind = false): ProjectReplicaBinder {
+export function canonicalReplicaBinder(
+  projectRoot: string,
+  rebind = false,
+  apiUrl = resolveNexusApiUrl(),
+): ProjectReplicaBinder {
   const withStore = async <T>(bind: (db: DatabaseSync, opts: SyncOpenOptions) => T): Promise<T> => {
     const { openDualScopeDb, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
     // A live open could rebind a copy before the guarded bind sees it.
@@ -114,7 +126,12 @@ export function canonicalReplicaBinder(projectRoot: string, rebind = false): Pro
         dbPath: handle.dbPath,
         scope: 'project',
         mode: 'live',
-        ...(!rebind ? { checkProjectBinding: requireProjectReplicaHome } : {}),
+        ...(!rebind
+          ? {
+              checkProjectBinding: (binding: ProjectReplicaBinding) =>
+                requireProjectReplicaHome(binding, apiUrl),
+            }
+          : {}),
       });
     } finally {
       handle.close();
@@ -241,9 +258,10 @@ export async function attachProjectReplica(
   return attachReplicaAt(
     {
       ...opts,
-      binder: opts.binder ?? canonicalReplicaBinder(opts.projectRoot, opts.rebind === true),
+      binder:
+        opts.binder ?? canonicalReplicaBinder(opts.projectRoot, opts.rebind === true, opts.apiUrl),
       what: "this project's store",
-      relink: '`cleo project link`',
+      relink: `\`cleo project link --api-url ${shellQuote(opts.apiUrl)}\``,
       kind: 'project',
     },
     `/v1/projects/${encodeURIComponent(opts.projectId)}/replicas`,
@@ -400,7 +418,7 @@ async function attachReplicaAt(
           'E_NEXUS_REPLICA_COPIED',
           `${opts.what} (replica ${replicaId}) is already attached from another Nexus device: either this machine was re-enrolled as a new device (after a revoke), or the store was copied from another machine`,
           opts.kind === 'project'
-            ? 'run `cleo project link --rebind` to give this copy a new replica id and attach it; if another machine holds the original, it keeps its own'
+            ? `run \`cleo project link --rebind --api-url ${shellQuote(opts.apiUrl)}\` to give this copy a new replica id and attach it. The original machine keeps its own`
             : 'revoke the stale device on cleocode.dev, then run `cleo login nexus` again',
         );
       }

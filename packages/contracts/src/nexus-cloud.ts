@@ -533,7 +533,7 @@ export interface CloudStatusSummary {
 export interface ProjectReplicaBinding {
   /** Stable device id on the active replica row. */
   readonly boundDeviceId: string;
-  /** Binding home, unknown for older stores read from a different device. */
+  /** Binding home, or null when legacy registry evidence is missing or ambiguous. */
   readonly boundHome: string | null;
   /** Stable device id in the calling home, if readable without creating one. */
   readonly currentDeviceId: string | null;

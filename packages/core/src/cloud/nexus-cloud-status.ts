@@ -246,7 +246,7 @@ export async function readNexusLocalReplicaId(projectRoot: string): Promise<Nexu
   const read = await readStoreSnapshot(path, (db) => {
     const row = activeReplica(db, 'project');
     return row
-      ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row) }
+      ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
       : { replicaId: null };
   });
   if (read.kind === 'absent') return { replicaId: null, unreadable: false, warning: null };

@@ -55,6 +55,7 @@ import {
 } from '@cleocode/contracts/nexus-cloud.js';
 import { type DeclaredProjectIdentity, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
+import { shellQuote } from '../lib/shell-quote.js';
 import { resolveOrCwd, resolveStoreCleoDir } from '../paths.js';
 import { getProjectDisplayName } from '../project-info.js';
 import { withLock } from '../store/file-utils.js';
@@ -330,7 +331,7 @@ export async function recordNexusProjectReplica(
       throw new NexusAccountError(
         'E_NEXUS_VAULT_NOT_LINKED',
         `${linkPath} holds no link to ${origin} this CLEO can update`,
-        'run `cleo project link`',
+        `run \`cleo project link --api-url ${shellQuote(origin)}\``,
       );
     }
     return {
@@ -571,10 +572,10 @@ export async function linkProjectToNexus(
       throw new NexusAccountError(
         'E_NEXUS_REPLICA_HOME',
         'cannot verify the project replica binding',
-        'run `cleo cloud status`, restore read access to the project store and retry `cleo project link`',
+        `run \`cleo cloud status --api-url ${shellQuote(apiUrl)}\`, restore read access to the project store and retry \`cleo project link --api-url ${shellQuote(apiUrl)}\``,
       );
     }
-    if (local.replicaBinding) requireProjectReplicaHome(local.replicaBinding);
+    if (local.replicaBinding) requireProjectReplicaHome(local.replicaBinding, apiUrl);
   }
   // With device credentials (the default) the device credential is used, upgrading a 9.24
   // session first (contract §3.4); otherwise the 9.24 session, as before.
@@ -673,7 +674,7 @@ export async function linkProjectToNexus(
       const fix =
         mapped instanceof NexusAccountError && mapped.fix
           ? mapped.fix
-          : 're-run `cleo project link`';
+          : `re-run \`cleo project link --api-url ${shellQuote(apiUrl)}\``;
       attachError = {
         code,
         message: mapped.message,
@@ -718,7 +719,7 @@ export async function linkProjectToNexus(
       throw new NexusAccountError(
         'E_NEXUS_LINK_FILE_UNSUPPORTED',
         `${linkPath} is not a version 1 link file this CLEO can update`,
-        'upgrade CLEO, or move the file aside and run `cleo project link` again',
+        `upgrade CLEO, or move the file aside and run \`cleo project link --api-url ${shellQuote(apiUrl)}\` again`,
       );
     }
     const links = parsed.data.links;
