@@ -17,6 +17,7 @@ import type { BrainEntrySummary, ContradictionDetail, SupersededEntry } from '@c
 import type {
   BrainCompactHit,
   MemoryFindTruncation,
+  MemoryScope,
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { EngineResult } from '../engine-result.js';
@@ -42,6 +43,7 @@ import { storeDecision } from './decisions.js';
 import {
   fetchGlobalBrain,
   findGlobalBrain,
+  globalEntryType,
   observeGlobalBrain,
   storeGlobalDecision,
 } from './global-brain.js';
@@ -83,9 +85,9 @@ function invalidScope(scope: string | undefined): EngineResult | null {
 
 /**
  * Read the main brain for a project memory read. An unreadable global store
- * warns and adds nothing, so project results still return (T13720).
+ * warns and returns undefined so a failed lookup stays distinct from zero hits.
  */
-async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[]> {
+async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[] | undefined> {
   try {
     return await read();
   } catch (error) {
@@ -95,7 +97,7 @@ async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[]> {
       severity: 'warn',
       message: `Global (main brain) memory skipped: ${error instanceof Error ? error.message : String(error)}`,
     });
-    return [];
+    return undefined;
   }
 }
 
@@ -733,6 +735,7 @@ const LESSON_WORD = /^lessons?$/i;
  * @param query - The find query.
  * @param only - `--type lesson`: lessons are the whole result.
  * @param limit - The most to return.
+ * @param unavailable - Per-request record of failed memory stores.
  * @returns The lesson hits, newest first.
  * @task T14321
  */
@@ -741,6 +744,7 @@ async function lessonHits(
   query: string,
   only: boolean,
   limit: number,
+  unavailable: Set<MemoryScope>,
 ): Promise<BrainCompactHit[]> {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!only && !words.some((w) => LESSON_WORD.test(w))) return [];
@@ -748,8 +752,12 @@ async function lessonHits(
   const lessons = await listLessons(root, {
     scope: 'all',
     limit: MEMORY_FIND_ALL_LIMIT,
-    onStoreError: () => undefined,
-  }).catch(() => []);
+    onStoreError: (scope) => unavailable.add(scope),
+  }).catch(() => {
+    // Under scope 'all', listLessons throws only if both readers failed.
+    unavailable.add('project').add('global');
+    return [];
+  });
   return lessons
     .filter((l) => {
       const text = `${l.rule} ${l.why}`.toLowerCase();
@@ -803,13 +811,15 @@ export async function memoryFind(
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
+    const unavailable = new Set<MemoryScope>();
     if (params.lessons === true) {
       const root = resolveRoot(projectRoot);
-      const hits = await lessonHits(root, params.query, true, params.limit ?? 10);
+      const hits = await lessonHits(root, params.query, true, params.limit ?? 10, unavailable);
       return {
         success: true,
         data: {
           results: params.compact ? compactFindHits(hits) : hits,
+          ...(unavailable.size ? { unavailableScopes: [...unavailable] } : {}),
           ...(await logGlobalRetrieval(root, 'find', hits)),
           total: hits.length,
           tokensEstimated: hits.length * 50,
@@ -873,20 +883,25 @@ export async function memoryFind(
           includeHistory: params.includeHistory,
         }),
       );
-      result.results.push(...global);
-      result.total += global.length;
-      result.tokensEstimated += global.length * 50;
+      if (global) {
+        result.results.push(...global);
+        result.total += global.length;
+        result.tokensEstimated += global.length * 50;
+      } else {
+        unavailable.add('global');
+      }
     }
     // T14321: a query naming the lesson type lists the lessons it matches.
     if (!docsOnly && params.agent === undefined) {
       const seen = new Set(result.results.map((h) => h.id));
-      const lessons = (await lessonHits(root, params.query, false, pool)).filter(
+      const lessons = (await lessonHits(root, params.query, false, pool, unavailable)).filter(
         (h) => !seen.has(h.id),
       );
       result.results.push(...lessons);
       result.total += lessons.length;
       result.tokensEstimated += lessons.length * 50;
     }
+    if (unavailable.size) result.unavailableScopes = [...unavailable];
     // T14930: every source above returns up to the limit; rank the merged hits
     // and cut them to it, so a broad term never returns several limits.
     const capped = rankAndCapFindHits(result.results, params.query, limit);
@@ -988,6 +1003,15 @@ export async function memoryFetch(
     // T13720: ids also resolve in the main brain; a project and a global row
     // may share an id (D001), so both are returned, each with its scope.
     const global = await readGlobalBrain(() => fetchGlobalBrain(params.ids));
+    if (!global) {
+      result.unavailableScopes = ['global'];
+      const unresolved = result.notFound.filter(globalEntryType);
+      if (unresolved.length) {
+        result.unresolved = unresolved;
+        result.notFound = result.notFound.filter((id) => !globalEntryType(id));
+      }
+      return { success: true, data: result };
+    }
     result.results.push(...global);
     const found = new Set(global.map((entry) => entry.id));
     result.notFound = result.notFound.filter((id) => !found.has(id));

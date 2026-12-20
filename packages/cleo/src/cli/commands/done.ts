@@ -329,16 +329,25 @@ export const doneCommand = defineCommand({
       ),
     );
     if (!completed.success) {
+      const { createTaskCommandContext } = await import('@cleocode/core/tasks/command-context.js');
+      const executionRoot =
+        recorded.data.plan?.changeSet?.executionRoot ??
+        recorded.data.plan?.runFrom ??
+        options.projectRoot;
+      const context = createTaskCommandContext(options.projectRoot, executionRoot);
+      const fallback =
+        args.pr === undefined
+          ? `cleo complete ${args.taskId}`
+          : `cleo done ${args.taskId} --pr ${args.pr}`;
+      const command = completed.error?.fix
+        ? context.remedy(completed.error.fix)
+        : context.cleo(fallback);
       const details: Omit<DoneBlockedDetails, 'plan'> = {
         blocker: 'completion-refused',
         cause: completed.error?.code,
         next: {
           // T13648: keep the explicit PR carrier; `cleo complete` has no --pr.
-          command:
-            completed.error?.fix ??
-            (args.pr === undefined
-              ? `cleo complete ${args.taskId}`
-              : `cleo done ${args.taskId} --pr ${args.pr}`),
+          command,
           why: 'Every gate is recorded; completion itself was refused.',
         },
         recordedGates: recorded.data.recordedGates,
