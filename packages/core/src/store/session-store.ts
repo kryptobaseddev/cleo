@@ -22,6 +22,7 @@ import {
   bindingProcess,
   isBindingProcessLive,
   isResumableProviderKey,
+  parentTerminalKeys,
   resolveTerminalKeys,
   type TerminalKey,
   type TerminalKeyKind,
@@ -1441,13 +1442,9 @@ async function assertProviderUnambiguous(
  * (T14269 · decision D11234), or refuse an unqualified caller that is
  * ambiguous ({@link assertProviderUnambiguous}).
  *
- * Runs for a MUTATION only (reads never create a session). When the caller
- * carries an agent key ({@link resolveTerminalKeys}: a provider key qualified
- * by `CLEO_AGENT_ID`), is not governed by a connection or an env-named
- * session, and the agent key is unbound, this creates an active session for
- * the agent and binds the agent key to it. The new session's
- * `parentSessionId` is the shared harness session (the one the plain
- * provider key names), when there is one, and it inherits that scope.
+ * Mutations and SubagentStart create an agent session once. A subagent
+ * inherits its parent's scope, never its claims. An explicit session remains
+ * authoritative unless the hook or a shared binding identifies it as the parent.
  *
  * Two processes of the same agent racing: the binding insert keeps the
  * first row, and the loser's unused session is ended.
@@ -1455,6 +1452,7 @@ async function assertProviderUnambiguous(
  * @param cwd - Project root.
  * @param keys - Identity keys, most specific first (defaults to the live terminal's).
  * @param env - Environment naming the caller (defaults to `process.env`).
+ * @param parentSessionId - Parent resolved by the harness's SubagentStart hook.
  * @returns The agent's session id, or `null` when the caller has no agent key or is governed elsewhere.
  * @task T14269
  */
@@ -1462,18 +1460,25 @@ export async function ensureAgentSession(
   cwd?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
   env: Readonly<Record<string, string | undefined>> = process.env,
+  parentSessionId?: string | null,
 ): Promise<string | null> {
-  const { agent, worktree, provider } = splitTerminalKeys(keys);
-  const agentId = env['CLEO_AGENT_ID'];
-  if (!provider) return null;
+  const { agent: named, worktree, provider, pane } = splitTerminalKeys(keys);
+  const agentId = env['CLEO_AGENT_ID']?.trim();
+  const agent =
+    named ??
+    (agentId && pane?.kind === 'harness' && pane.key.includes(`#agent=${agentId}`)
+      ? pane
+      : undefined);
+  if (!provider && !agent) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     if (!existsSync(getDbPath(scope.worktreeRoot))) return null;
     if (getCurrentConnectionSessionId()) return null;
     const envId = resolveSessionIdFromEnv(env);
-    if (envId && (await getSession(envId, scope.worktreeRoot))?.status === 'active') return null;
+    const explicit = envId ? await getSession(envId, scope.worktreeRoot) : null;
     const db = await getDb(scope.worktreeRoot);
     if (!agent || !agentId) {
+      if (!provider || explicit?.status === 'active') return null;
       // T14869: a caller whose worktree names a live session is not ambiguous.
       if (worktree) {
         const row = await readBinding(db, worktree).catch(() => undefined);
@@ -1491,15 +1496,29 @@ export async function ensureAgentSession(
       return null;
     }
     const existing = await readBinding(db, agent);
-    if (
-      existing &&
-      (await getSession(existing.sessionId, scope.worktreeRoot))?.status === 'active'
-    ) {
-      return existing.sessionId;
+    const own = existing ? await getSession(existing.sessionId, scope.worktreeRoot) : null;
+    if (own?.status === 'active') {
+      if (explicit && own.parentSessionId !== explicit.id) return null;
+      return own.id;
     }
-    const sharedRow = provider ? await readBinding(db, provider) : undefined;
-    const shared = sharedRow ? await getSession(sharedRow.sessionId, scope.worktreeRoot) : null;
-    const parent = shared?.status === 'active' ? shared : null;
+    const parent = parentSessionId
+      ? await getSession(parentSessionId, scope.worktreeRoot).then((s) =>
+          s?.status === 'active' ? s : null,
+        )
+      : ((
+          await resolveTerminalBinding(scope.worktreeRoot, parentTerminalKeys(keys), {
+            readOnly: true,
+          })
+        )?.session ?? null);
+    if (
+      explicit?.status === 'active' &&
+      (parent?.id !== explicit.id || (explicit.agentHandle || explicit.agentIdentifier) === agentId)
+    )
+      return null;
+    // Without a harness provider key, require a live parent session so an
+    // unbound caller with CLEO_AGENT_ID never auto-mints an unparented session
+    // and bypasses E_SESSION_UNBOUND (T15242).
+    if (!provider && !parent) return null;
     const now = new Date().toISOString();
     const id = generateSessionId();
     await createSession(
@@ -2042,7 +2061,21 @@ export async function resolveBoundSession(
     const envId = resolveSessionIdFromEnv(env);
     if (envId) {
       const byEnv = await getSession(envId, scope.worktreeRoot);
-      if (byEnv) return { session: byEnv, via: 'env' as const };
+      if (byEnv) {
+        // Only a live agent binding with a recorded parent edge can supersede the
+        // inherited id. An arbitrary CLEO_AGENT_ID cannot redirect an explicit session.
+        const agentId = (env ?? process.env)['CLEO_AGENT_ID']?.trim();
+        if (agentId && agentId !== (byEnv.agentHandle || byEnv.agentIdentifier)) {
+          const own = await resolveTerminalBinding(
+            scope.worktreeRoot,
+            env === undefined ? undefined : resolveTerminalKeys({ env }),
+            options,
+          );
+          if (own?.session.parentSessionId === envId && own.session.agentHandle === agentId)
+            return { session: own.session, via: 'terminal' as const };
+        }
+        return { session: byEnv, via: 'env' as const };
+      }
       // env id named a session that does not exist — fall through to the binding.
     }
     // T12499: the session this terminal started / resumed.

@@ -28,7 +28,8 @@
  * project. The hook command decides cheaply before it starts `cleo` (a tool name must appear as a whole
  * word), guards against a missing or older `cleo`, and always exits 0. Only
  * CLEO's own hook object is ever added, replaced or removed: a user hook that
- * shares its matcher group stays. Mode `off` removes it again.
+ * shares its matcher group stays. Claude Code keeps its subagent identity hook
+ * when heavy command handling is disabled.
  *
  * @task T12983
  * @epic T12978
@@ -252,7 +253,7 @@ function shellWord(text: string): string {
  * exits 0 (exit 2 would block the agent's command):
  *
  * 1. no `cleo` on PATH: print nothing (harmless on a machine without CLEO);
- * 2. no {@link HEAVY_TOOL_WORDS} word anywhere in the payload: print nothing
+ * 2. no {@link HEAVY_TOOL_WORDS} or Claude Code identity trigger: print nothing
  *    without starting `cleo`. This is what most shell calls cost: one `sed`;
  * 3. this `cleo` is known to lack `cleo hook`: print
  *    {@link OLDER_CLEO_HOOK_ANSWER} without starting `cleo`. The marker lives
@@ -270,7 +271,10 @@ function shellWord(text: string): string {
  *    next call.
  */
 function heavyCommandGuardScript(provider: 'claude-code' | 'codex'): string {
-  const words = HEAVY_TOOL_WORDS.join('|');
+  const words =
+    provider === 'claude-code'
+      ? [...HEAVY_TOOL_WORDS, 'cleo', 'agent_id'].join('|')
+      : HEAVY_TOOL_WORDS.join('|');
   const old = `printf '%s\\n' '${OLDER_CLEO_HOOK_ANSWER}'`;
   return [
     'command -v cleo >/dev/null 2>&1 || exit 0',
@@ -1386,10 +1390,11 @@ export async function syncClaudeCodeHeavyCommandHook(
   const result = await syncJsonHeavyCommandHook(
     join(projectDir, CLAUDE_LOCAL_SETTINGS),
     'claude-code',
-    mode,
+    // PreToolUse also supplies subagent identity. The hook reads the heavy mode at runtime.
+    mode === 'off' ? 'rewrite' : mode,
   );
-  if (mode === 'off') unexcludeLocalSettingsFromGit(projectDir);
-  else excludeLocalSettingsFromGit(projectDir);
+  excludeLocalSettingsFromGit(projectDir);
+  await syncJsonSubagentStartHook(join(projectDir, CLAUDE_LOCAL_SETTINGS), true);
   try {
     await syncJsonHeavyCommandHook(
       join(projectDir, '.claude', 'settings.json'),
