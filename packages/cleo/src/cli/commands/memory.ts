@@ -469,7 +469,7 @@ const usageReportCommand = defineCommand({
       throw new CleoError(
         response.error?.exitCode ?? ExitCode.VALIDATION_ERROR,
         response.error?.message ?? 'Memory report failed.',
-        { codeName: response.error?.code, fix: response.error?.fix },
+        { codeName: response.error?.code, fix: response.error?.fix ?? undefined },
       );
     }
     cliOutput(response.data, { command: 'memory usage-report', operation: 'memory.usage.report' });
