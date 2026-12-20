@@ -51,20 +51,32 @@ jobs:
     strategy:
       matrix:
         include:
-          - { platform: darwin-arm64, runner: macos-15 }
-          - { platform: darwin-x64, runner: macos-15-intel }
-          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
-          - { platform: linux-x64, runner: ubuntu-latest }
-          - { platform: win32-x64, runner: windows-latest }
+          - { platform: darwin-arm64, target: aarch64-apple-darwin, runner: macos-15 }
+          - { platform: darwin-x64, target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { platform: linux-arm64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { platform: linux-x64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
+          - { platform: win32-x64, target: x86_64-pc-windows-msvc, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
-      - run: cargo build --locked --release -p cleo-warm-client
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p cleo-warm-client
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+          CARGO_PROFILE_RELEASE_PANIC: abort
+      - name: Check static Linux client
+        if: runner.os == 'Linux'
+        run: |
+          file target/${{ matrix.target }}/release/cleo-warm | grep -E 'static(-pie)? linked|statically linked'
       - uses: actions/upload-artifact@v4
         with:
           name: warm-${{ matrix.platform }}
-          path: target/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: target/${{ matrix.target }}/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   # Everything that does NOT need a native binary, off the critical path: it
@@ -799,22 +811,32 @@ jobs:
           git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
           node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
 
+      - name: Measure CLI package before adding native clients
+        working-directory: packages/cleo
+        run: npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-before.json"
+
       - name: Download native CLI clients
         timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           pattern: warm-*
-          path: packages
-      - name: Verify native clients and render offline root help
+          path: packages/cleo/bin/native
+      - name: Verify bundled clients and render offline root help
         run: |
-          for dir in packages/warm-*; do
+          cd packages/cleo
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
             exe=cleo-warm
-            if [[ "$dir" == *win32* ]]; then exe=cleo-warm.exe; fi
-            test -s "$dir/$exe"
-            chmod +x "$dir/$exe"
+            if [[ "$platform" == win32-* ]]; then exe=cleo-warm.exe; fi
+            test -s "bin/native/warm-$platform/$exe"
           done
-          NO_COLOR=1 node packages/cleo/dist/cli/index.js --help > packages/cleo/bin/help.txt
-          grep -q 'USAGE cleo' packages/cleo/bin/help.txt
+          NO_COLOR=1 node dist/cli/index.js --help > bin/help.txt
+          env -u CI -u NO_COLOR -u TEST TERM=xterm FORCE_COLOR=1 node dist/cli/index.js --help > bin/help-color.txt
+          grep -q 'USAGE cleo' bin/help.txt
+          grep -q $'\033' bin/help-color.txt
+          npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-after.json"
+          jq -e '[.[0].files[].path | select(startswith("bin/native/warm-"))] | length == 5' "$RUNNER_TEMP/cli-after.json"
+          jq -rs '"Native clients and offline help add \(.[1][0].size - .[0][0].size) bytes packed and \(.[1][0].unpackedSize - .[0][0].unpackedSize) bytes unpacked."' \
+            "$RUNNER_TEMP/cli-before.json" "$RUNNER_TEMP/cli-after.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Download GitHub Release assets
         timeout-minutes: 5
@@ -1169,11 +1191,6 @@ jobs:
             #
             # Wave 1 — no @cleocode/* dependency at all.
             start_publish_window "$SMALL_WAVES_BUDGET_S"
-            publish_pkg warm-darwin-arm64
-            publish_pkg warm-darwin-x64
-            publish_pkg warm-linux-arm64
-            publish_pkg warm-linux-x64
-            publish_pkg warm-win32-x64
             publish_pkg paths
             publish_pkg lafs
             publish_pkg agents

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 kryptobaseddev
 //
 //! The native warm client runs the direct path (`node <dir>/cleo.js <args>`
-//! with `CLEO_WARM=0`) whenever the daemon cannot answer before any
+//! with retries disabled on refusal or timeout) whenever the daemon cannot answer before any
 //! output: no daemon, a refusal, or no first frame in time; and relays the
 //! daemon's bytes and exit code when it does answer (T15090).
 //!
@@ -113,9 +113,22 @@ fn assert_direct(out: &Output, cleo_js: &Path) {
 }
 
 #[test]
-fn falls_back_when_no_daemon_runs() {
+fn stale_token_and_dead_listener_allow_guarded_autostart() {
     let f = Fixture::new();
-    assert_direct(&f.run(&["show", "T1"]), &f.root.join("pkg-bin/cleo.js"));
+    for stale_socket in [false, true] {
+        if stale_socket {
+            drop(UnixListener::bind(f.socket()).unwrap());
+        }
+        let out = f.run(&["show", "T1"]);
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "direct {} show T1\nCLEO_WARM=1\n",
+                f.root.join("pkg-bin/cleo.js").display()
+            )
+        );
+    }
 }
 
 #[test]
@@ -192,6 +205,11 @@ fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
             .env("CLEO_PKG_DIR", &f.root)
             .env("PATH", f.root.join("bin"))
             .env("CI", "true")
+            .env("CLEO_SESSION_ID", "session")
+            .env("CLEO_EXECUTION_SESSION_ID", "execution")
+            .env("CLEO_ORIGIN_SESSION_ID", "origin")
+            .env("CLEO_WORKTREE_ROOT", f.root.join("worktree"))
+            .env("HOME", &f.root)
             .env("CLEO_WARM", enabled)
             .env_remove("CLEO_WARM_AUTOSTART")
             .args(["../../packages/cleo/bin/launcher.sh", verb])
@@ -201,7 +219,15 @@ fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
     let version = run("--version", "");
     assert!(version.status.success());
     let envelope: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
-    assert_eq!(envelope["data"]["version"], "1.0.0");
+    let meta = &envelope["meta"];
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap(),
+        format!(
+            r#"{{"success":true,"data":{{"version":"1.0.0"}},"meta":{{"operation":"cli.output","requestId":{},"duration_ms":0,"timestamp":{},"sessionId":"session","originSessionId":"origin","executionSessionId":"execution","projectRoot":"~/worktree"}}}}
+"#,
+            meta["requestId"], meta["timestamp"]
+        )
+    );
     assert!(run("--help", "").stdout.ends_with(b"USAGE cleo\n"));
     assert_eq!(run("list", "").status.code(), Some(7));
     let mut frames = frame(1, b"ok");
@@ -211,4 +237,29 @@ fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
     assert_eq!(out.stdout, b"ok");
     assert!(out.status.success());
     daemon.join().unwrap();
+}
+
+#[test]
+fn help_matches_colour_policy() {
+    let f = Fixture::new();
+    for (name, prefix) in [("help.txt", ""), ("help-color.txt", "\x1b[90m")] {
+        std::fs::write(
+            f.root.join("pkg-bin").join(name),
+            format!("{prefix}CLEO (cleo v0)\n"),
+        )
+        .unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+    cmd.arg("--help")
+        .env_clear()
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"));
+    assert_eq!(cmd.output().unwrap().stdout, b"CLEO (cleo v1.0.0)\n");
+    assert_eq!(
+        cmd.env("FORCE_COLOR", "1").output().unwrap().stdout,
+        b"\x1b[90mCLEO (cleo v1.0.0)\n"
+    );
+    assert_eq!(
+        cmd.env("NO_COLOR", "yes").output().unwrap().stdout,
+        b"CLEO (cleo v1.0.0)\n"
+    );
 }

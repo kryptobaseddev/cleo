@@ -135,16 +135,12 @@ function enumerateCrates() {
 function enumeratePackages() {
   const pkgDir = join(REPO_ROOT, 'packages');
   if (!existsSync(pkgDir)) return [];
-  return (
-    readdirSync(pkgDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .filter((name) => existsSync(join(pkgDir, name, 'package.json')))
-      .filter((name) => !isNapiPlatformPackage(name))
-      // Binary-only artifacts of the registered cleo-warm-client crate.
-      .filter((name) => !/^warm-((darwin|linux)-(arm64|x64)|win32-x64)$/.test(name))
-      .sort()
-  );
+  return readdirSync(pkgDir, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .filter((name) => existsSync(join(pkgDir, name, 'package.json')))
+    .filter((name) => !isNapiPlatformPackage(name))
+    .sort();
 }
 
 /**

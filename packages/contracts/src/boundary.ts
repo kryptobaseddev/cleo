@@ -333,7 +333,7 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
     },
     amendments: ['adr-078-boundary-registry'],
     rationale:
-      'Native thin client of the warm CLI daemon (T15232, spec cli-warm-daemon): optional per-platform executable that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; the installed POSIX launcher selects the matching binary.',
+      'Native thin client of the warm CLI daemon (T15232, spec cli-warm-daemon): bundled per-platform executable that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; the installed POSIX launcher selects the matching binary.',
   },
   {
     module: 'integration-tests',

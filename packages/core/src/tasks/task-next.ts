@@ -72,8 +72,8 @@ export async function coreTaskNext(
   const { tasks: allTasks } = await accessor.queryTasks({ summary: true });
   const { ranked, totalCandidates } = await rankReadyTasks(accessor, allTasks, {
     currentPhase: await resolveRankingPhase(accessor, projectRoot),
-    // T12689: a one-line hint (`brain: false`) opens no brain store.
-    ...(params?.brain !== false && { projectRoot }),
+    // Pattern factors have zero weight and are only printed by --explain.
+    ...(params?.explain && params.brain !== false && { projectRoot }),
   });
 
   const count = Math.min(params?.count || 1, ranked.length);

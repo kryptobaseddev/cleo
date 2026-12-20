@@ -44,12 +44,12 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
- * Committed expected publish-surface size. T15232 adds five optional native clients.
+ * Committed expected publish-surface size. Post-E1 (T11399) this is 18.
  * FORWARD-ONLY: decrement this as R8/R10 internalize packages toward the
  * owner's single-artifact target of 1. Never increase it — a larger surface is
  * a regression this gate exists to catch.
  */
-export const EXPECTED_PUBLISH_COUNT = 23;
+export const EXPECTED_PUBLISH_COUNT = 18;
 
 /** The owner's END-STATE publish-surface target (owner decision 1, 2026-05-30). */
 export const TARGET_PUBLISH_COUNT = 1;

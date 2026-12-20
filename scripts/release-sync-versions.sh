@@ -25,7 +25,6 @@ MANIFESTS=(
   packages/cant packages/nexus packages/brain packages/runtime packages/adapters
   packages/cleo packages/cleo-os packages/agents packages/skills packages/playbooks
   packages/worktree packages/git-shim packages/studio packages/animations
-  packages/warm-*
   crates/worktree-napi
 )
 for entry in "${MANIFESTS[@]}"; do

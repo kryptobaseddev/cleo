@@ -12,7 +12,7 @@
 //! Whenever the warm path cannot answer before the first output byte (no
 //! daemon, no token, a refusal, an unbindable socket path, no first frame in
 //! time, a non-UTF-8 argument or variable) it `exec`s the direct path,
-//! `node <dir>/cleo.js <args>` with daemon retries disabled, so the caller sees
+//! `node <dir>/cleo.js <args>` (only dead listeners allow autostart). The caller sees
 //! the same bytes and exit code either way. `<dir>` is this binary's own
 //! directory (it is installed beside `bin/cleo.js`), or `CLEO_WARM_DIRECT`.
 //!
@@ -51,39 +51,149 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| a.into_string().ok())
         .collect();
+    let mut prime = false;
     if let Some(args) = &args {
         if args.len() == 1
             && let Some(output) = offline(&args[0])
         {
             return ExitCode::from(std::io::stdout().write_all(output.as_bytes()).is_err() as u8);
         }
-        if let Some(code) = warm(args, started_ms) {
+        if let Some(code) = warm(args, started_ms, &mut prime) {
             return ExitCode::from(code);
         }
     }
-    direct()
+    direct(prime)
+}
+
+/// Mirror createCliMeta's project disclosure without opening a store.
+fn project_root() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut root = ["CLEO_WORKTREE_ROOT", "CLEO_ROOT", "CLEO_PROJECT_ROOT"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let mut dir = PathBuf::from(std::env::var_os("CLEO_DIR")?);
+            if dir.ends_with(".cleo") {
+                dir.pop();
+            }
+            dir.is_absolute().then_some(dir)
+        });
+    if root.is_none() {
+        for dir in std::env::current_dir().ok()?.ancestors() {
+            if dir.parent().is_none() || Some(dir) == home.as_deref() {
+                break;
+            }
+            let git = dir.join(".git");
+            if git.is_file() {
+                let marker = std::fs::read_to_string(git).ok()?;
+                let link = dir.join(marker.strip_prefix("gitdir:")?.trim());
+                let worktrees = link.parent()?;
+                if worktrees.ends_with("worktrees") {
+                    let main = worktrees.parent()?.parent()?;
+                    if main.join(".cleo").is_dir() {
+                        root = Some(main.canonicalize().ok()?);
+                        break;
+                    }
+                }
+            } else if git.is_dir() {
+                root = dir.join(".cleo").is_dir().then(|| dir.to_owned());
+                break;
+            } else if let Ok(info) = std::fs::read(dir.join(".cleo/project-info.json"))
+                && serde_json::from_slice::<serde_json::Value>(&info)
+                    .ok()
+                    .and_then(|v| v["projectId"].as_str().map(|s| !s.is_empty()))
+                    == Some(true)
+            {
+                root = Some(dir.to_owned());
+                break;
+            }
+        }
+    }
+    let root = root?;
+    if let Some(home) = home
+        && !home.as_os_str().is_empty()
+        && root != home
+        && let Ok(rest) = root.strip_prefix(home)
+    {
+        return Some(format!("~/{}", rest.to_str()?));
+    }
+    root.into_os_string().into_string().ok()
+}
+
+/// Serialize in the same field order as core/output.ts, including optional session metadata.
+fn version_line() -> Option<String> {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta {
+        operation: &'static str,
+        request_id: String,
+        #[serde(rename = "duration_ms")]
+        duration_ms: u32,
+        timestamp: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        origin_session_id: String,
+        execution_session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+    }
+    #[derive(Serialize)]
+    struct Envelope {
+        success: bool,
+        data: serde_json::Value,
+        meta: Meta,
+    }
+    let session_id = [
+        "CLEO_SESSION_ID",
+        "CLEO_SESSION",
+        "CLAUDE_SESSION_ID",
+        "AIDER_SESSION_ID",
+    ]
+    .into_iter()
+    .find_map(|key| std::env::var(key).ok().filter(|s| !s.is_empty()));
+    let execution_session_id = std::env::var("CLEO_EXECUTION_SESSION_ID")
+        .or_else(|_| std::env::var("CLEO_SESSION_EXECUTION_ID"))
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+    let origin_session_id = std::env::var("CLEO_ORIGIN_SESSION_ID")
+        .or_else(|_| std::env::var("CLEO_SESSION_ORIGIN_ID"))
+        .unwrap_or_else(|_| {
+            session_id
+                .clone()
+                .unwrap_or_else(|| execution_session_id.clone())
+        });
+    let envelope = Envelope {
+        success: true,
+        data: serde_json::json!({"version": package_version()?}),
+        meta: Meta {
+            operation: "cli.output",
+            request_id: uuid::Uuid::new_v4().to_string(),
+            duration_ms: 0,
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            session_id,
+            origin_session_id,
+            execution_session_id,
+            project_root: project_root(),
+        },
+    };
+    Some(serde_json::to_string(&envelope).ok()? + "\n")
 }
 
 /// Root probes need neither a listening daemon nor Node.
 fn offline(arg: &str) -> Option<String> {
     match arg {
-        "--version" => {
-            let mut meta = serde_json::json!({
-                "operation": "cli.output",
-                "requestId": uuid::Uuid::new_v4().to_string(),
-                "duration_ms": 0,
-                "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            });
-            if let Ok(session) = std::env::var("CLEO_SESSION_ID") {
-                meta["sessionId"] = session.into();
-            }
-            let version = package_version()?;
-            let envelope =
-                serde_json::json!({"success": true, "data": {"version": version}, "meta": meta});
-            Some(format!("{envelope}\n"))
-        }
+        "--version" => version_line(),
         "--help" => {
-            let help = std::fs::read_to_string(bin_dir()?.join("help.txt")).ok()?;
+            let enabled = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
+            let colour = (std::io::IsTerminal::is_terminal(&std::io::stdout())
+                || std::env::var("FORCE_COLOR").as_deref() == Ok("1"))
+                && !enabled("NO_COLOR")
+                && !enabled("TEST")
+                && !enabled("CI")
+                && std::env::var("TERM").as_deref() != Ok("dumb");
+            let file = if colour { "help-color.txt" } else { "help.txt" };
+            let help = std::fs::read_to_string(bin_dir()?.join(file)).ok()?;
             // The same release build serves the candidate and stable npm versions.
             let (title, rest) = help.split_once("(cleo v")?;
             let (_, rest) = rest.split_once(')')?;
@@ -95,7 +205,7 @@ fn offline(arg: &str) -> Option<String> {
 
 /// Run the command through the daemon; None means "use the direct path".
 #[cfg(unix)]
-fn warm(args: &[String], started_ms: u128) -> Option<u8> {
+fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
@@ -112,6 +222,7 @@ fn warm(args: &[String], started_ms: u128) -> Option<u8> {
     }
     let token_path = run_dir.join("warm.token");
     if !token_path.is_file() {
+        *prime = !token_path.exists();
         return None;
     }
     let token = std::fs::read_to_string(token_path).ok()?;
@@ -152,15 +263,24 @@ fn warm(args: &[String], started_ms: u128) -> Option<u8> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .spawn(move || {
-            let Ok(mut stream) = UnixStream::connect(socket_path) else {
-                return;
+            let mut stream = match UnixStream::connect(socket_path) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) {
+                        let _ = tx.send(None);
+                    }
+                    return;
+                }
             };
             if stream.write_all(request.as_bytes()).is_err() {
                 return;
             }
             while let Some(frame) = read_frame(&mut stream) {
                 let done = frame.0 >= 3;
-                if tx.send(frame).is_err() || done {
+                if tx.send(Some(frame)).is_err() || done {
                     break;
                 }
             }
@@ -175,8 +295,13 @@ fn warm(args: &[String], started_ms: u128) -> Option<u8> {
         } else {
             timeout
         };
-        let Ok((kind, payload)) = rx.recv_timeout(wait) else {
-            return lost(started, &mut err);
+        let (kind, payload) = match rx.recv_timeout(wait) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                *prime = true;
+                return None;
+            }
+            Err(_) => return lost(started, &mut err),
         };
         match kind {
             1 | 2 => {
@@ -213,7 +338,7 @@ fn read_frame(stream: &mut impl Read) -> Option<(u8, Vec<u8>)> {
 }
 
 #[cfg(not(unix))]
-fn warm(_args: &[String], _started_ms: u128) -> Option<u8> {
+fn warm(_args: &[String], _started_ms: u128, _prime: &mut bool) -> Option<u8> {
     None
 }
 
@@ -233,7 +358,7 @@ fn bin_dir() -> Option<PathBuf> {
 }
 
 /// Preserve the launcher's heap cap and skip a second socket attempt.
-fn direct() -> ExitCode {
+fn direct(prime: bool) -> ExitCode {
     let dir = bin_dir();
     let Some(dir) = dir else {
         eprintln!("[cleo] cannot locate the cleo package for the direct path");
@@ -248,8 +373,8 @@ fn direct() -> ExitCode {
         .args(std::env::args_os().skip(1))
         .env_remove("CLEO_WARM_DIRECT")
         .env_remove("CLEO_WARM_HEAP_MB");
-    // Only a missing token should reach the JS client's guarded autostart.
-    if cleo_home().is_none_or(|home| home.join("run/warm.token").try_exists().unwrap_or(true)) {
+    // Only a missing token or dead listener may reach the JS client's guarded autostart.
+    if !prime {
         cmd.env("CLEO_WARM", "0");
     }
     #[cfg(unix)]
