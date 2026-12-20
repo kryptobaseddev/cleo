@@ -34,11 +34,11 @@ import {
   describeCharge,
   describeHolders,
   describeScope,
+  EXTERNAL_HOLD_DECAY_MS,
   enclosingGrant,
   entryCharge,
   entryLiveness,
   entryVerdict,
-  EXTERNAL_HOLD_DECAY_MS,
   footprintForClass,
   footprintForTool,
   GIB,
@@ -73,8 +73,8 @@ import {
   suspectCycle,
   TINY_LANE_SLOTS,
   TINY_LANE_WINDOWS,
-  updateExternalHold,
   URGENT_AGING_MS,
+  updateExternalHold,
 } from '../admission-ledger.js';
 import type { ResourceSample } from '../backend.js';
 import {

@@ -1670,9 +1670,7 @@ function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContex
     e.planBytes === undefined &&
     e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const measuredSmall = (e: LedgerEntry): boolean =>
-    !criticalGeneral &&
-    e.planBytes !== undefined &&
-    e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+    !criticalGeneral && e.planBytes !== undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const candidates = entries.filter(
     (e) => e.state === 'waiting' && (boundedLight(e) || light(e) || (idle && measuredSmall(e))),
   );

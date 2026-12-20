@@ -496,9 +496,9 @@ describe('memoryGateReporter', () => {
     ).toBe(true);
 
     // Kernel critical (level 4) or full stall ALWAYS blocks even --class light.
-    expect(
-      isCriticalMemoryForLight(sampleAt(40, { darwin: darwin({ pressureLevel: 4 }) })),
-    ).toBe(true);
+    expect(isCriticalMemoryForLight(sampleAt(40, { darwin: darwin({ pressureLevel: 4 }) }))).toBe(
+      true,
+    );
     expect(isCriticalMemoryForLight(sampleAt(40, { full: 12, darwin: darwin({}) }))).toBe(true);
     // Unknown kernel pressure level stays fail-closed.
     expect(
