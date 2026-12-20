@@ -6,13 +6,20 @@
  * graph is walked, and how a probe is judged against its budgets.
  */
 
-import { describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildPrecondition,
+  cleanupSandbox,
   FORBIDDEN_STATIC_EXTERNALS,
   judgeProbe,
+  main,
   PROBES,
   SKIPPED_EXIT_CODE,
+  sandboxEnv,
   staticImportSpecifiers,
   topPackages,
   walkStaticGraph,
@@ -76,6 +83,154 @@ describe('walkStaticGraph', () => {
     expect(graph.externals.filter((spec) => FORBIDDEN_STATIC_EXTERNALS.includes(spec))).toEqual([
       '@cleocode/core',
     ]);
+  });
+});
+
+describe('sandboxEnv', () => {
+  it('preserves the snapshot behavior measured by the probes', () => {
+    const env = sandboxEnv('/tmp/startup-graph-home', '/tmp/startup-graph-trace.json');
+    expect(env.CLEO_SESSION_END_SNAPSHOT).toBeUndefined();
+  });
+});
+
+describe('cleanupSandbox', () => {
+  it('removes the sandbox recursively with retries', () => {
+    const removals = [];
+    const warnings = [];
+    cleanupSandbox(
+      '/tmp/startup-graph-probe',
+      (path, options) => removals.push({ path, options }),
+      (message) => warnings.push(message),
+    );
+    expect(removals).toEqual([
+      {
+        path: '/tmp/startup-graph-probe',
+        options: { recursive: true, force: true, maxRetries: 5, retryDelay: 100 },
+      },
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'waits for a real detached writer before removing the sandbox',
+    () => {
+      const sandbox = mkdtempSync(join(tmpdir(), 'cleo-startup-graph-writer-'));
+      const source = `
+        const { appendFileSync } = require('node:fs');
+        const { join } = require('node:path');
+        const sandbox = process.argv[2];
+        let writes = 0;
+        const timer = setInterval(() => {
+          try {
+            appendFileSync(join(sandbox, 'late-' + writes++ + '.txt'), 'x');
+          } catch {
+            clearInterval(timer);
+          }
+        }, 25);
+        setTimeout(() => clearInterval(timer), 1000);
+      `;
+      const child = spawn(
+        process.execPath,
+        ['-e', source, 'session-end-snapshot-entry.js', sandbox],
+        { detached: true, stdio: 'ignore' },
+      );
+      child.unref();
+      const warnings = [];
+      const started = Date.now();
+      cleanupSandbox(sandbox, undefined, (message) => warnings.push(message));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(750);
+      expect(warnings).toEqual([]);
+      expect(existsSync(sandbox)).toBe(false);
+    },
+  );
+
+  it('warns without failing when cleanup still races a late writer', () => {
+    const warnings = [];
+    expect(() =>
+      cleanupSandbox(
+        '/tmp/startup-graph-probe',
+        () => {
+          throw new Error('ENOTEMPTY: directory not empty');
+        },
+        (message) => warnings.push(message),
+      ),
+    ).not.toThrow();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(warnings[0]).toContain('ENOTEMPTY');
+  });
+});
+
+describe('main', () => {
+  it('cleans up and still exits 1 for a graph violation when cleanup warns', () => {
+    const warnings = [];
+    const exits = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: ['@cleocode/core'] },
+        probes: [],
+        cleanup: (sandbox) => {
+          cleanupSandbox(
+            sandbox,
+            () => {
+              throw new Error('ENOTEMPTY: directory not empty');
+            },
+            (message) => warnings.push(message),
+          );
+          cleanupSandbox(sandbox);
+        },
+        exit: (code) => exits.push(code),
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(exits).toEqual([1]);
+  });
+
+  it('keeps exit 0 when every probe passes and cleanup warns', () => {
+    const version = PROBES.find((probe) => probe.name === 'version');
+    const warnings = [];
+    const exits = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: [] },
+        probes: [version],
+        probeRunner: (probe) => ({
+          name: probe.name,
+          exitCode: 0,
+          modules: 1,
+          maxRssMb: 60,
+          urls: [],
+          stderr: '',
+        }),
+        cleanup: (sandbox) => {
+          cleanupSandbox(
+            sandbox,
+            () => {
+              throw new Error('ENOTEMPTY: directory not empty');
+            },
+            (message) => warnings.push(message),
+          );
+          cleanupSandbox(sandbox);
+        },
+        exit: (code) => exits.push(code),
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ENOTEMPTY');
+    expect(exits).toEqual([]);
   });
 });
 
