@@ -16,10 +16,9 @@
  */
 
 import type { ResumeStateClass } from '@cleocode/contracts';
-import { getFieldContext } from '../field-context.js';
+import { allowsCompactProjection } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { getProjectionOptOut } from '../projection-context.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /**
@@ -151,14 +150,7 @@ export const resumeCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    // A field on its own cannot carry the target of a board-relative pointer.
-    const field = getFieldContext();
-    const compact =
-      args.compact &&
-      !getProjectionOptOut() &&
-      !field.field &&
-      !field.fields &&
-      field.mvi !== 'full';
+    const compact = args.compact && allowsCompactProjection();
     const { board, ...budget } = compact
       ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
       : result;
