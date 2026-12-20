@@ -241,7 +241,9 @@ function main() {
   for (const e of entries) {
     if (e.isSubCommand) continue;
     const prev = topLevelByName.get(e.name);
-    if (prev && prev.exportName !== e.exportName) {
+    // Same export name in two files is a collision too (T15166: two
+    // `orchestratorCommand` exports both claimed `orchestrator`).
+    if (prev && (prev.exportName !== e.exportName || prev.importPath !== e.importPath)) {
       console.error(
         `generate-command-manifest: duplicate command name "${e.name}" — ` +
           `${prev.exportName} (${prev.importPath}) and ${e.exportName} (${e.importPath})`,

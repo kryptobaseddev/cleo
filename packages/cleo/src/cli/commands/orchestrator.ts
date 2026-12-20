@@ -5,6 +5,8 @@
  *               sessions on this device; works from any directory.
  * - `register` create the record if missing (install and upgrade do this
  *               already); `--name` records the owner's chosen name.
+ * - `tail`     stream worker lifecycle events for an epic (ADR-071 event
+ *               bus, T1652; defined in `./event.ts`).
  *
  * Logic lives in `@cleocode/core/system/orchestrator.js`; this file only
  * dispatches. Spec: `cleo docs fetch cleo-orchestrator`.
@@ -15,6 +17,7 @@
 import { asCleoErrorLike } from '../cleo-error-like.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+import { orchestratorTailSub } from './event.js';
 
 const outputArgs = {
   json: { type: 'boolean', description: 'Output as JSON' },
@@ -86,14 +89,15 @@ const registerSubcommand = defineCommand({
  *
  * @task T15166
  */
-export const orchestratorCommand = defineCommand({
+export const systemOrchestratorCommand = defineCommand({
   meta: {
     name: 'orchestrator',
     description:
-      'The system-tier Cleo orchestrator above every project: status (any directory) and register.',
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
   },
   subCommands: {
     status: statusSubcommand,
     register: registerSubcommand,
+    tail: orchestratorTailSub,
   },
 });

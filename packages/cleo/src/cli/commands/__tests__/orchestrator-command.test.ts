@@ -13,7 +13,8 @@ import type {
 } from '@cleocode/contracts/orchestrator.js';
 import type { CommandDef } from 'citty';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { orchestratorCommand } from '../orchestrator.js';
+import { orchestratorTailSub } from '../event.js';
+import { systemOrchestratorCommand } from '../orchestrator.js';
 
 const mockCliOutput = vi.fn();
 
@@ -42,7 +43,7 @@ async function invoke(
   sub: 'status' | 'register',
   args: Record<string, unknown> = {},
 ): Promise<void> {
-  const subs = orchestratorCommand.subCommands as Record<string, CommandDef>;
+  const subs = systemOrchestratorCommand.subCommands as Record<string, CommandDef>;
   const cmd = subs[sub];
   await cmd?.run?.({ args: { _: [], ...args }, rawArgs: [], cmd } as Parameters<
     NonNullable<CommandDef['run']>
@@ -79,5 +80,14 @@ describe('cleo orchestrator (T15166)', () => {
     expect(mockCliOutput).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(6);
     process.exitCode = 0;
+  });
+
+  it('keeps cleo orchestrator tail (ADR-071 event bus) under the same group', () => {
+    const subs = systemOrchestratorCommand.subCommands as Record<string, CommandDef>;
+    expect(Object.keys(subs).sort()).toEqual(['register', 'status', 'tail']);
+    expect(subs['tail']).toBe(orchestratorTailSub);
+    expect(Object.keys(orchestratorTailSub.args ?? {})).toEqual(
+      expect.arrayContaining(['project', 'json', 'epic', 'follow', 'lines']),
+    );
   });
 });
