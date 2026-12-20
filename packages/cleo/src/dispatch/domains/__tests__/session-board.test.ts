@@ -173,6 +173,14 @@ describe('session.board is a read-only project query (T15277)', () => {
     }
     await runCommand(resumeCommand, { rawArgs: ['--no-git-page', '--git-cursor', 'git'] });
     expect(process.exitCode).toBe(6);
+    process.exitCode = undefined;
+    await runCommand(resumeCommand, { rawArgs: ['--jobs', '--git-page'] });
+    expect(process.exitCode).toBe(6);
+    expect(cliError).toHaveBeenLastCalledWith(
+      expect.stringContaining('--git-page'),
+      6,
+      expect.objectContaining({ name: 'E_VALIDATION' }),
+    );
     expect(read).toHaveBeenCalledTimes(2);
   });
 

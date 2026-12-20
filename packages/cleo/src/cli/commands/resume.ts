@@ -92,6 +92,14 @@ export const resumeCommand = defineCommand({
     const cursor = args.cursor as string | undefined;
     const gitCursor = args['git-cursor'] as string | undefined;
     const skipGitPage = negatedFlag(args, 'git-page');
+    if (args.jobs && args['git-page'] === true) {
+      cliError('--git-page cannot be used with --jobs', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo resume --jobs',
+      });
+      process.exitCode = 6;
+      return;
+    }
     if (skipGitPage && gitCursor !== undefined) {
       cliError('--git-cursor cannot be used with --no-git-page', 6, {
         name: 'E_VALIDATION',

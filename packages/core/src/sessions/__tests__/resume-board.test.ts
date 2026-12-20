@@ -2114,7 +2114,7 @@ it('probes just the fitted checkout page and returns the same records as an expl
   probes.length = 0;
   const accessor = await getTaskAccessor(root);
   for (let i = 0; i < 50; i++) {
-    const id = 'T' + (62000 + i);
+    const id = 'T' + (61000 + i);
     await accessor.upsertSingleTask(
       task(id, { status: 'blocked', position: -100 + i, title: id + ' ' + 'x'.repeat(1300) }),
     );
@@ -2155,6 +2155,11 @@ it('probes just the fitted checkout page and returns the same records as an expl
   spy.mockClear();
   const skipped = await computeFittedResumeBoard(root, { ...query, gitPage: false });
   expect(skipped.board.tasks).toEqual(continuation.board.tasks);
+  expect(skipped.board.tasks?.items.find((task) => task.id === 'T61025')?.branch).toEqual({
+    branch: 'task/T61025',
+    head,
+    worktreePath: paths[25],
+  });
   expect(skipped.board.git?.coverage).toMatchObject({
     returned: 0,
     unassessed: 1,
@@ -2166,6 +2171,31 @@ it('probes just the fitted checkout page and returns the same records as an expl
   await expect(
     computeFittedResumeBoard(root, { ...query, gitPage: false, gitCursor: 'invalid' }),
   ).rejects.toThrow('A Git cursor requires the Git page');
+});
+
+it('skips history reads when a ref-only Git page is withheld (T15329)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const head = 'a'.repeat(40);
+  const refs = Array.from(
+    { length: 50 },
+    (_, i) => `refs/heads/${'long-name/'.repeat(240)}${i} ${head}`,
+  );
+  refs.push('refs/remotes/origin/main ' + head);
+  const run = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout: verb === 'for-each-ref' ? refs.join('\n') : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const result = await computeFittedResumeBoard(root, { limit: 50, prs: false, mbx: false });
+  expect(result.withinBudget).toBe(true);
+  expect(result.board.git).toBeUndefined();
+  const verbs = run.mock.calls.map(([[verb]]) => verb);
+  expect(verbs.filter((v) => v === 'for-each-ref')).toHaveLength(1);
+  expect(verbs).not.toContain('rev-list');
+  expect(verbs).not.toContain('status');
 });
 
 for (const [failure, warning] of [
