@@ -889,8 +889,20 @@ export async function runMergeTrain(
 
 const execFileAsync = promisify(execFile);
 
+/** Optional timeout and cancellation controls for {@link runMergeTrainGh}. */
+export interface MergeTrainGhOptions {
+  /** Per-call timeout override in ms (defaults to `ghQueryTimeoutMs()`). */
+  timeoutMs?: number;
+  /** Optional abort signal to cancel an in-flight `gh` child. */
+  signal?: AbortSignal;
+}
+
 /** Run `gh` without blocking other probes. Failures retain the train's retry semantics. */
-export async function runMergeTrainGh(args: string[], cwd: string): Promise<string> {
+export async function runMergeTrainGh(
+  args: string[],
+  cwd: string,
+  options: MergeTrainGhOptions = {},
+): Promise<string> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
     const { stdout } = await execFileAsync(
@@ -899,7 +911,8 @@ export async function runMergeTrainGh(args: string[], cwd: string): Promise<stri
       boundedExecOptions({
         cwd,
         maxBuffer: 64 * 1024 * 1024,
-        timeout: ghQueryTimeoutMs(),
+        timeout: options.timeoutMs ?? ghQueryTimeoutMs(),
+        ...(options.signal ? { signal: options.signal } : {}),
       }),
     );
     return stdout;
@@ -924,10 +937,14 @@ function jsonLines(out: string): Array<Record<string, unknown>> {
  * repository from its remote.
  *
  * @param cwd - A work tree of the repository.
+ * @param options - Optional timeout/cancellation applied to `gh` calls.
  * @returns The client.
  */
-export function ghMergeTrainGitHub(cwd: string): MergeTrainGitHub {
-  const gh = runMergeTrainGh;
+export function ghMergeTrainGitHub(
+  cwd: string,
+  options: MergeTrainGhOptions = {},
+): MergeTrainGitHub {
+  const gh = (args: string[], dir: string) => runMergeTrainGh(args, dir, options);
   const repo = 'repos/{owner}/{repo}';
   return {
     async defaultBranch() {

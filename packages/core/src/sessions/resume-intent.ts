@@ -14,8 +14,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { delimiter, join, resolve } from 'node:path';
 import type {
   LinkedPr,
   ResumeBranch,
@@ -159,6 +159,61 @@ export async function readHeadCommit(branch: ResumeBranch): Promise<HeadCommit |
   if (result.code !== 0 || result.overflowed || result.timedOut) return null;
   const [sha, at, subject] = result.stdout.trim().split('\x1f');
   return sha && subject ? { sha, at: isoOf(at), subject } : null;
+}
+
+/**
+ * Read head commits for all in-flight task branches in one batched `git show`
+ * call when SHAs are already known from the worktree listing, falling back to
+ * {@link readHeadCommit} only for branches without a known SHA or missing from
+ * the batch (T15265).
+ *
+ * @param projectRoot - Repository root sharing the worktree object database.
+ * @param entries - Task ids with their resolved worktree branches.
+ * @returns Resolved head commits by task id and whether any branch read failed.
+ */
+export async function readHeadCommits(
+  projectRoot: string,
+  entries: ReadonlyArray<{ id: string; branch: ResumeBranch }>,
+): Promise<{ commits: Map<string, HeadCommit>; unavailable: boolean }> {
+  const commits = new Map<string, HeadCommit>();
+  if (entries.length === 0) return { commits, unavailable: false };
+  const shas = [
+    ...new Set(
+      entries
+        .map((e) => e.branch.head)
+        .filter((sha): sha is string => typeof sha === 'string' && /^[0-9a-f]{7,40}$/i.test(sha)),
+    ),
+  ];
+  const byFullSha = new Map<string, HeadCommit>();
+  if (shas.length > 0) {
+    const res = await runBoundedGit(
+      ['show', '--no-patch', '--format=%H%x1f%h%x1f%cI%x1f%s', ...shas],
+      { cwd: projectRoot, deadline: Date.now() + 2000 },
+    );
+    if (res.code === 0 && !res.overflowed && !res.timedOut) {
+      for (const row of res.stdout.split('\n')) {
+        if (!row) continue;
+        const [full, short, at, subject] = row.split('\x1f');
+        if (full && short && subject) byFullSha.set(full, { sha: short, at: isoOf(at), subject });
+      }
+    }
+  }
+  const missing: Array<{ id: string; branch: ResumeBranch }> = [];
+  for (const entry of entries) {
+    const hit = entry.branch.head ? byFullSha.get(entry.branch.head) : undefined;
+    if (hit) commits.set(entry.id, hit);
+    else missing.push(entry);
+  }
+  let unavailable = false;
+  if (missing.length > 0) {
+    const { runWithConcurrency } = await import('../lib/concurrency.js');
+    await runWithConcurrency(missing, 6, async ({ id, branch }) => {
+      const commit = await readHeadCommit(branch);
+      if (commit) commits.set(id, commit);
+      else unavailable = true;
+    });
+  }
+  return { commits, unavailable };
 }
 
 /** Everything the intent of one task is built from. */
@@ -450,6 +505,62 @@ function mailboxFailure(result: MbxRunResult): string {
   return `agentmbx search exited ${result.exitCode}`;
 }
 
+/**
+ * Short-lived (60 s) cache of whether the installed `agentmbx` binary lacks
+ * `--tasks` (static CLI flag capability only; leases and messages are NEVER
+ * cached and are always checked live on every resume).
+ */
+async function mbxBinaryIdentity(): Promise<string> {
+  const configured = process.env['CLEO_AGENTMBX_BIN']?.trim() || 'agentmbx';
+  const pathEnv = process.env['PATH'] ?? '';
+  let resolvedPath = configured;
+  if (!configured.includes('/') && !configured.includes('\\')) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = join(dir, configured);
+      try {
+        await stat(candidate);
+        resolvedPath = candidate;
+        break;
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  let real = resolvedPath;
+  let mtimeMs = 0;
+  let size = 0;
+  try {
+    real = await realpath(resolvedPath);
+    const info = await stat(real);
+    mtimeMs = info.mtimeMs;
+    size = info.size;
+  } catch {
+    // Keep configured path digest if binary cannot be stat'd.
+  }
+  return createHash('sha256')
+    .update(JSON.stringify([configured, pathEnv, real, mtimeMs, size]))
+    .digest('hex');
+}
+
+async function readMbxNoTasksCache(identity: string): Promise<boolean> {
+  const file = join(getCleoPlatformPaths().cache, 'resume', 'mbx-tasks-cap.json');
+  try {
+    const { at, key, supportsTasks } = JSON.parse(await readFile(file, 'utf8'));
+    const age = Date.now() - at;
+    return key === identity && supportsTasks === false && age >= 0 && age < 60_000;
+  } catch {
+    return false;
+  }
+}
+
+async function writeMbxNoTasksCache(identity: string): Promise<void> {
+  const file = join(getCleoPlatformPaths().cache, 'resume', 'mbx-tasks-cap.json');
+  await atomicWrite(file, JSON.stringify({ at: Date.now(), key: identity, supportsTasks: false }), {
+    mode: 0o600,
+  }).catch(() => undefined);
+}
+
 /** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
 async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
   const unavailable = (why: string) => ({
@@ -457,12 +568,12 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
     warning: `mbx threads: not read (${why})`,
   });
   try {
-    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const { runAgentMbx, runnerOf } = await import('../orchestrate/agentmbx.js');
     // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
     const run = runnerOf();
+    const isRealRunner = run === runAgentMbx;
     const root = resolve(projectRoot);
-    const result = await run(['search', '--tasks', tasks.join(','), '--project', root, '--json']);
-    if (result.exitCode === 2 && /unknown (?:option|argument).*--tasks/i.test(result.stderr)) {
+    const runLegacySearch = async () => {
       // Legacy searches are lease-checked but cannot attest to project scope.
       // Probe one first so an unbound mailbox never starts nine more processes.
       if (!tasks.every((id) => /^T[0-9]{1,10}$/.test(id)))
@@ -484,6 +595,15 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
         warning:
           'mbx threads: legacy search may be incomplete and cannot verify project scope. Upgrade AgentMBX for mbx.task-search/v1',
       };
+    };
+    const identity = isRealRunner ? await mbxBinaryIdentity() : null;
+    if (identity && (await readMbxNoTasksCache(identity))) {
+      return await runLegacySearch();
+    }
+    const result = await run(['search', '--tasks', tasks.join(','), '--project', root, '--json']);
+    if (result.exitCode === 2 && /unknown (?:option|argument).*--tasks/i.test(result.stderr)) {
+      if (identity) await writeMbxNoTasksCache(identity);
+      return await runLegacySearch();
     }
     if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
     const byTask = decodeTaskSearch(result.stdout, tasks);

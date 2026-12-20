@@ -1052,6 +1052,221 @@ it('bounds a stalled queue without suppressing the other intent sources', async 
   expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
 });
 
+it.skipIf(process.platform === 'win32')(
+  'starts active-task mail while worktree listing and real gh are stalled, even with ready rows in the first ten',
+  async () => {
+    const bounded = await import('../../git/bounded-git.js');
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const ghMarker = join(root, 'gh-started');
+    await writeFile(
+      join(root, 'gh'),
+      `#!/bin/sh
+printf 'started' > ${JSON.stringify(ghMarker)}
+sleep 5
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+    vi.stubEnv('CLEO_GH_TIMEOUT_MS', '250');
+
+    const worktreeGate = Promise.withResolvers<void>();
+    const mailboxStarted = Promise.withResolvers<void>();
+    const mbxIds: string[] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+      if (verb === 'worktree' || verb === 'for-each-ref') await worktreeGate.promise;
+      return {
+        code: 128,
+        stdout: '',
+        stderr: 'stalled',
+        timedOut: true,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+
+    const pending = computeFittedResumeBoard(root, {
+      reconcile: true,
+      readMbxIntent: async (id) => {
+        mbxIds.push(id);
+        mailboxStarted.resolve();
+        return { source: 'mbx', text: `mail for ${id}`, ref: null, at: AT };
+      },
+    });
+    // Ready tasks without a wait (T9005, T20000...) appear in the first ten rows,
+    // yet active-task mail must start before worktree listing settles.
+    await mailboxStarted.promise;
+    expect(mbxIds).toContain('T9001');
+    worktreeGate.resolve();
+    const { board } = await pending;
+    expect(await readFile(ghMarker, 'utf8')).toBe('started');
+    expect(board.tasks?.items.find((t) => t.id === 'T9001')?.intent?.latest?.text).toBe(
+      'mail for T9001',
+    );
+    expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
+  },
+);
+
+it('runs orphan reconciliation asynchronously with its own deadline without blocking mail or calling gitSync', async () => {
+  const accessor = await getTaskAccessor(root);
+  const { bindTerminalToSession } = await import('../../store/session-store.js');
+  const worktreeLocate = await import('@cleocode/worktree/worktree-locate.js');
+  const bounded = await import('../../git/bounded-git.js');
+  const syncSpy = vi.spyOn(worktreeLocate, 'readWorktreePorcelain');
+  const orphanId = 'ses_20261216100000_stall1';
+  const past = Date.now() - 10 * 60_000;
+  await accessor.upsertSingleSession({
+    id: orphanId,
+    name: 'stalled-orphan',
+    status: 'active',
+    scope: { type: 'global' },
+    taskWork: { taskId: 'T20001', setAt: new Date(past).toISOString() },
+    startedAt: new Date(past).toISOString(),
+    notes: [],
+    tasksCompleted: [],
+    tasksCreated: [],
+  } as Session);
+  await accessor.claimTask('T20001', {
+    sessionId: orphanId,
+    agentId: 'orphan-agent',
+    mode: 'acquire',
+  });
+  await bindTerminalToSession(orphanId, root, [
+    { key: 'worktree:/w/T20001', source: 'cwd', kind: 'worktree' },
+    {
+      key: 'harness:claude:1@1|env:CLAUDE_CODE_SESSION_ID=dead',
+      source: 'process',
+      kind: 'harness',
+    },
+  ]);
+
+  const gitGate = Promise.withResolvers<void>();
+  const mailStarted = Promise.withResolvers<void>();
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+    if (verb === 'worktree') await gitGate.promise;
+    return {
+      code: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+
+  const pending = computeResumeBoard(root, {
+    prs: false,
+    reconcile: true,
+    reconcileOptions: {
+      now: Date.now(),
+      deadline: Date.now() + 120,
+      isHarnessLive: () => false,
+      keys: [],
+      callerSessionId: 'ses_live',
+    },
+    readMbxIntent: async (id) => {
+      mailStarted.resolve();
+      return { source: 'mbx', text: id, ref: null, at: AT };
+    },
+  });
+  await mailStarted.promise;
+  // Release after the reconcile deadline so the board's own checkout read completes.
+  const release = setTimeout(() => gitGate.resolve(), 180);
+  try {
+    const board = await pending;
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(board.warnings).toContain('session recovery: deadline exceeded');
+    expect(board.tasks.items).toHaveLength(50);
+    expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
+  } finally {
+    clearTimeout(release);
+    gitGate.resolve();
+  }
+});
+
+it('preserves existing notes on ready tasks with a branch when checkout listing fails', async () => {
+  const accessor = await getTaskAccessor(root);
+  const existing = await accessor.loadSingleTask('T9005');
+  if (!existing) throw new Error('missing T9005');
+  await accessor.upsertSingleTask({
+    ...existing,
+    notes: ['2026-12-16 20:00:00 UTC: ready task note to keep'],
+  });
+  const bounded = await import('../../git/bounded-git.js');
+  const headSha = 'c'.repeat(40);
+  const branchSpy = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout:
+      verb === 'worktree'
+        ? `worktree ${join(root, 'wt-T9005')}\nHEAD ${headSha}\nbranch refs/heads/task/T9005\n\n`
+        : verb === 'for-each-ref'
+          ? `refs/heads/task/T9005 ${headSha}\nrefs/remotes/origin/main ${headSha}`
+          : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(baseline.tasks.items.find((t) => t.id === 'T9005')?.branch?.branch).toBe('task/T9005');
+  expect(baseline.tasks.items.find((t) => t.id === 'T9005')?.intent?.latest?.text).toBe(
+    'ready task note to keep',
+  );
+  expect(baseline.tasks.items.find((t) => t.id === 'T20000')?.intent).toBeNull();
+
+  branchSpy.mockResolvedValue({
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: worktree list failed',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  });
+  const degraded = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(degraded.warnings).toContain('worktrees: git worktree list unavailable');
+  expect(degraded.tasks.items.find((t) => t.id === 'T9005')?.intent?.latest?.text).toBe(
+    'ready task note to keep',
+  );
+  expect(degraded.tasks.items.find((t) => t.id === 'T20000')?.intent).toBeNull();
+});
+
+it('collapses per-path git probe failures into one warning so a nearly full page is not halved', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const trees = Array.from(
+    { length: 42 },
+    (_, i) =>
+      `worktree ${join(root, 'very-long-worktree-directory-name-for-budget-pressure', 'checkout-' + i, 'T' + i)}\nHEAD ${'a'.repeat(40)}\nbranch refs/heads/task/T${i}\n\n`,
+  ).join('');
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: verb === 'status' ? 128 : 0,
+    stdout:
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + 'b'.repeat(40)
+          : verb === 'rev-list'
+            ? '1 0'
+            : '',
+    stderr: verb === 'status' ? 'fatal: status failed' : '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const clean = await computeResumeBoard(root, { prs: false, mbx: false });
+  const gitWarnings = clean.warnings.filter((w) => w.startsWith('git '));
+  expect(gitWarnings).toEqual(['git probes unavailable: status (42 checkouts)']);
+  const { sections, summary, tasks, epics } = clean;
+  const tightBudget =
+    estimateTokens({ sections, summary, tasks, epics, warnings: clean.warnings }) + 400;
+  const fit = await computeFittedResumeBoard(root, { prs: false, mbx: false }, tightBudget);
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.tasks?.items).toHaveLength(50);
+  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([
+    'git probes unavailable: status (42 checkouts)',
+  ]);
+});
+
 it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const { readResumeGit } = await import('../resume-git.js');

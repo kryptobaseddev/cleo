@@ -48,6 +48,17 @@ export async function readResumeCheckouts(root: string) {
   return { checkouts, byTask };
 }
 
+const REF_NAMESPACES = ['refs/heads', 'refs/remotes'] as const;
+
+/** Read local and remote branch refs independently so callers can overlap it with store queries. */
+export async function readResumeRefs(root: string): Promise<string | null> {
+  const result = await runBoundedGit(
+    ['for-each-ref', '--format=%(refname) %(objectname) %(symref) %(upstream)', ...REF_NAMESPACES],
+    { cwd: root, deadline: Date.now() + 2000 },
+  );
+  return result.code === 0 && !result.overflowed && !result.timedOut ? result.stdout : null;
+}
+
 /** Read the full ref index but probe only the requested page, with a fresh deadline per call. */
 export async function readResumeGit(
   root: string,
@@ -57,18 +68,33 @@ export async function readResumeGit(
   limit: number,
   afterKey: string,
   checkoutRead = readResumeCheckouts(root),
+  refsRead?: Promise<string | null>,
 ) {
+  const failedProbes = new Map<string, Set<string>>();
+  function recordFailure(verb: string, cwd: string) {
+    const paths = failedProbes.get(verb) ?? new Set<string>();
+    paths.add(cwd);
+    failedProbes.set(verb, paths);
+  }
   async function git(args: string[], cwd = root) {
     const result = await runBoundedGit(args, { cwd, deadline: Date.now() + 2000 });
     if (result.code === 0 && !result.overflowed && !result.timedOut) return result.stdout;
-    const warning = `git ${args[0]} unavailable in ${cwd}`;
-    if (!warnings.includes(warning)) warnings.push(warning);
+    recordFailure(args[0] ?? 'command', cwd);
     return null;
   }
-  const namespaces = ['refs/heads', 'refs/remotes'];
+  const namespaces = [...REF_NAMESPACES];
   const [{ checkouts, byTask }, raw] = await Promise.all([
     checkoutRead,
-    git(['for-each-ref', '--format=%(refname) %(objectname) %(symref) %(upstream)', ...namespaces]),
+    refsRead
+      ? refsRead.then((stdout) => {
+          if (stdout === null) recordFailure('for-each-ref', root);
+          return stdout;
+        })
+      : git([
+          'for-each-ref',
+          '--format=%(refname) %(objectname) %(symref) %(upstream)',
+          ...namespaces,
+        ]),
   ]);
   const heads = new Map<string, string>();
   const upstream = new Map<string, string>();
@@ -159,7 +185,7 @@ export async function readResumeGit(
     : Promise.resolve([null, null]);
   const anomalies: ResumeGitState['anomalies'] = [];
   const comparisons = new Map<string, Promise<string | null>>();
-  await runWithConcurrency(branches, 6, async (row) => {
+  await runWithConcurrency(branches, 12, async (row) => {
     const { taskId, head, worktreePath, comparisonRef } = row;
     if (raw === null) row.unassessed.push('ref inventory unavailable');
     row.ownerLive = !!taskId && live.has(taskId);
@@ -244,6 +270,17 @@ export async function readResumeGit(
       reasons,
     },
   };
+  if (failedProbes.size > 0) {
+    const summary = [...failedProbes]
+      .map(([verb, paths]) =>
+        paths.size === 1 && paths.has(root)
+          ? verb
+          : `${verb} (${paths.size} ${paths.size === 1 ? 'checkout' : 'checkouts'})`,
+      )
+      .join(', ');
+    const warning = `git probes unavailable: ${summary}`;
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
   return { git: gitPage, byTask };
 }
 

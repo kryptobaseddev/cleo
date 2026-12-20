@@ -24,6 +24,7 @@ import {
   mbxIntentFromSearch,
   noteIntent,
   prBodySummary,
+  readHeadCommits,
   readMbxIntents,
   waitOf,
 } from '../resume-intent.js';
@@ -596,4 +597,117 @@ describe('a fresh session resumes an in-flight PR train with no handoff (T14997)
     expect(cleared?.waitingOn ?? null).toBeNull();
     expect(cleared?.waitingFor ?? null).toBeNull();
   });
+
+  it('batches known branch SHAs into one git show call and falls back when head is missing', async () => {
+    const bounded = await import('../../git/bounded-git.js');
+    const sha1 = 'a'.repeat(40);
+    const sha2 = 'b'.repeat(40);
+    const calls: string[][] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args) => {
+      calls.push([...args]);
+      if (args[0] === 'show') {
+        return {
+          code: 0,
+          stdout: [
+            `${sha1}\x1faaaaaaa\x1f2026-12-16T10:00:00Z\x1ffix(T1): batched one`,
+            `${sha2}\x1fbbbbbbb\x1f2026-12-16T11:00:00Z\x1ffix(T2): batched two`,
+          ].join('\n'),
+          stderr: '',
+          timedOut: false,
+          overflowed: false,
+          spawnError: null,
+        };
+      }
+      return {
+        code: 0,
+        stdout: 'ccccccc\x1f2026-12-16T12:00:00Z\x1ffix(T3): fallback',
+        stderr: '',
+        timedOut: false,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+    const { commits, unavailable } = await readHeadCommits(root, [
+      { id: 'T1', branch: { branch: 'task/T1', head: sha1, worktreePath: join(root, 'w1') } },
+      { id: 'T2', branch: { branch: 'task/T2', head: sha2, worktreePath: join(root, 'w2') } },
+      { id: 'T3', branch: { branch: 'task/T3', head: null, worktreePath: join(root, 'w3') } },
+    ]);
+    expect(unavailable).toBe(false);
+    expect(calls.filter((c) => c[0] === 'show')).toHaveLength(1);
+    expect(calls.filter((c) => c[0] === 'log')).toHaveLength(1);
+    expect(commits.get('T1')?.subject).toBe('fix(T1): batched one');
+    expect(commits.get('T2')?.subject).toBe('fix(T2): batched two');
+    expect(commits.get('T3')?.subject).toBe('fix(T3): fallback');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'caches only static --tasks absence per binary while still rechecking leases live',
+    async () => {
+      const paths = await import('@cleocode/paths');
+      const platform = paths.getCleoPlatformPaths();
+      vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+      const logFile = join(root, 'mbx-calls.log');
+      const bin = join(root, 'agentmbx-legacy');
+      await writeFile(
+        bin,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv.includes('--tasks')) {
+  process.stderr.write("agentmbx: Unknown option '--tasks'\\n");
+  process.exit(2);
+}
+process.stderr.write('agentmbx: no current identity lease belongs to this caller.\\n');
+process.exit(1);
+`,
+        { mode: 0o700 },
+      );
+      vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+
+      const first = await readMbxIntents(['T100'], undefined, root);
+      expect(first.warning).toMatch(/lease/);
+      const second = await readMbxIntents(['T100'], undefined, root);
+      expect(second.warning).toMatch(/lease/);
+      const logged = (await readFile(logFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((r) => JSON.parse(r) as string[]);
+      // First call probes --tasks then live legacy search; second skips --tasks but still checks lease live.
+      expect(logged).toEqual([
+        ['search', '--tasks', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+      ]);
+
+      // Upgrading the binary invalidates the static capability cache immediately.
+      const capture = JSON.stringify({
+        schema: 'mbx.task-search/v1',
+        results: [{ task: 'T100', message: null }],
+      });
+      await writeFile(
+        bin,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(${JSON.stringify(capture)});
+`,
+        { mode: 0o700 },
+      );
+      const upgraded = await readMbxIntents(['T100'], undefined, root);
+      expect(upgraded.warning).toBeNull();
+      const afterUpgrade = (await readFile(logFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((r) => JSON.parse(r) as string[]);
+      expect(afterUpgrade.at(-1)).toEqual([
+        'search',
+        '--tasks',
+        'T100',
+        '--project',
+        root,
+        '--json',
+      ]);
+    },
+  );
 });
