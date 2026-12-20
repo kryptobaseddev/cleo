@@ -13,11 +13,22 @@
  * @returns `true` when the process exists (EPERM counts: it exists, not ours).
  */
 export function isPidAlive(pid: number): boolean {
+  return probePidLiveness(pid) === 'alive';
+}
+
+/**
+ * Probe with signal zero. Callers reclaiming a lock need confirmed absence,
+ * whereas the boolean API above only reports confirmed presence.
+ * @param pid - A validated process id on this machine.
+ * @returns Only ESRCH establishes exit. EPERM confirms a live process.
+ */
+export function probePidLiveness(pid: number): 'alive' | 'gone' | 'unknown' {
   try {
     process.kill(pid, 0);
-    return true;
+    return 'alive';
   } catch (err) {
-    // ESRCH => no such process (dead). EPERM => process exists, not ours (alive).
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return 'gone';
+    return code === 'EPERM' ? 'alive' : 'unknown';
   }
 }

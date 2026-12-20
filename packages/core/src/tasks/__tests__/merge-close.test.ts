@@ -2945,6 +2945,26 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(readFileSync(lockPath(), 'utf8')).toBe(held);
   });
 
+  it.each([
+    'EPERM',
+    'EIO',
+  ])('T15300: a system probe reporting %s does not release a sweep', (code) => {
+    const held = sweepToken(912348);
+    writeFileSync(lockPath(), held);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      expect(
+        acquireMergeSweepLock(root, () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS),
+      ).toBeNull();
+      expect(kill).toHaveBeenCalledWith(912348, 0);
+      expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it('T15300: an inconclusive liveness check cannot displace the current sweep', () => {
     const held = sweepToken(process.pid);
     writeFileSync(lockPath(), held);

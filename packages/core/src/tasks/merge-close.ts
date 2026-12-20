@@ -67,8 +67,8 @@ import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
-import { type PidProbe, systemPidProbe } from '../resources/slot-holder.js';
 import { withLockSync } from '../store/lock.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
@@ -836,7 +836,7 @@ export function acquireMergeSweepLock(
     join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
     MERGE_SWEEP_LOCK_STALE_MS,
     now,
-    systemPidProbe.liveness,
+    probePidLiveness,
   );
 }
 
@@ -877,7 +877,7 @@ export function acquireHeartbeatLock(
   lock: string,
   staleMs: number,
   now: () => number = Date.now,
-  probe?: PidProbe['liveness'],
+  probe?: typeof probePidLiveness,
 ): (() => void) | null {
   const scope = probe ? sweepPidScope() : null;
   let judged: string | null = null;
