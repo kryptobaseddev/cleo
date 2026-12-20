@@ -58,7 +58,7 @@
  * printed except the matched word.
  *
  * `bin/cleo.js` imports this module directly for `cleo hook …`, skipping the
- * CLI bootstrap; keep its static imports to types and Node built-ins.
+ * CLI bootstrap. Keep all core imports lazy, including in the subagent entry.
  *
  * @task T12983
  * @task T13124
@@ -79,6 +79,11 @@ import type {
   PreToolUseHookOutput,
   ShellToolInput,
 } from '@cleocode/contracts';
+import {
+  AGENT_ID_SHAPE,
+  SUBAGENT_START_PROVIDERS,
+  subagentStartHook,
+} from './subagent-start-entry.js';
 
 /** What {@link runHookCli} reads from and writes to (injectable for tests). */
 export interface HookIo {
@@ -891,11 +896,9 @@ export function insideCleoProject(projectRoot: string): boolean {
   return existsSync(join(projectRoot, '.cleo'));
 }
 
-/** An `agent_id` safe to name in a shell command (Claude Code ids are short tokens). */
-const AGENT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
-
-/** A command line that runs `cleo` as a command word. */
-const NAMES_CLEO = /(^|[\s;&|(])cleo(\s|$)/;
+/** A bare or path-qualified CLEO executable, including shell-quoted paths. */
+const NAMES_CLEO =
+  /(^|[\s;&|(])(?:[^\s;&|()'"]*\/cleo|cleo|'(?:[^'\n]*\/)?cleo'|"(?:[^"\n]*\/)?cleo")(?=[\s;&|)]|$)/;
 
 /** A command line that already names its CLEO identity. */
 const SETS_IDENTITY = /\bCLEO_(AGENT|SESSION)_ID=/;
@@ -1046,9 +1049,10 @@ export async function heavyCommandHook(
   deps: HeavyHookDeps = {},
 ): Promise<string> {
   const envMode = io.env.CLEO_HEAVY_COMMAND_HOOK?.trim().toLowerCase();
-  if (envMode === 'off') return '';
   const input = parseHookInput(stdin);
   if (input?.tool_input === undefined) return '';
+  const agentId = subagentIdentity(provider, input);
+  if (envMode === 'off' && agentId === null) return '';
   const core = await import('@cleocode/core/resources/heavy-command.js');
   const cwd = input.cwd ?? io.cwd;
   const budget = heavyHookWaitBudget(provider, input.tool_input, io.env);
@@ -1056,8 +1060,6 @@ export async function heavyCommandHook(
     cwd,
     ...(budget.waitTimeoutSec === undefined ? {} : { waitTimeoutSec: budget.waitTimeoutSec }),
   });
-  // T14341: a subagent's cleo command may also need its CLEO identity.
-  const agentId = subagentIdentity(provider, input);
   if (plan.action === 'none' && agentId === null) return '';
 
   const projectRoot = providerProjectDir(provider, io.env) ?? core.heavyHookProjectRoot(cwd);
@@ -1070,7 +1072,10 @@ export async function heavyCommandHook(
       ? undefined
       : await core.configuredHeavyHookMode(projectRoot),
   );
-  if (mode === 'off') return '';
+  if (mode === 'off') {
+    if (agentId === null) return '';
+    plan = { action: 'none' };
+  }
   if (mode === 'warn') {
     plan = demote(
       plan,
@@ -1144,7 +1149,10 @@ export async function heavyCommandHook(
       );
     }
   }
-  let context = heavyHookContext(plan, await core.heavyPressureNotice(), provider);
+  let context =
+    plan.action === 'none'
+      ? ''
+      : heavyHookContext(plan, await core.heavyPressureNotice(), provider);
   if (agentId === null) {
     return renderHeavyHookAnswer(
       provider,
@@ -1250,13 +1258,12 @@ const USAGE =
  * with nothing on stdout.
  */
 async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<number> {
-  const entry = await import('./subagent-start-entry.js');
-  if (!entry.SUBAGENT_START_PROVIDERS.some((p) => p === providerArg(rest))) {
+  if (!SUBAGENT_START_PROVIDERS.some((p) => p === providerArg(rest))) {
     io.writeStderr(USAGE);
     return 1;
   }
   try {
-    const answer = await entry.subagentStartHook(await io.readStdin(), io.env, io.cwd);
+    const answer = await subagentStartHook(await io.readStdin(), io.env, io.cwd);
     if (answer !== '') io.writeStdout(answer);
   } catch (err) {
     io.writeStderr(

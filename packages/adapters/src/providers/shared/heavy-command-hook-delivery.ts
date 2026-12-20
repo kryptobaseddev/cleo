@@ -69,7 +69,6 @@ import {
   syncCodexHeavyCommandHook,
   syncJsonSessionEndHook,
   syncJsonStopDispatchHook,
-  syncJsonSubagentStartHook,
   syncOpencodeHeavyCommandPlugin,
 } from './heavy-command-hook-install.js';
 import { isPlainObject } from './hook-config.js';
@@ -214,10 +213,9 @@ function errorText(err: unknown): string {
  * CLEO session when the harness session really ends (T13913; a turn's Stop
  * never does). Codex's Stop dispatcher rides its user-global heavy-command
  * delivery (T14999). Ask-enforce inside it honours `CLEO_ASK_ENFORCE` at run
- * time. It also installs the SubagentStart lean hook (T13667), removed when
- * the heavy-command mode is `off`. Never fails the heavy-command outcome.
+ * time. Never fails the heavy-command outcome.
  */
-async function syncStopDispatch(target: string, mode: HeavyCommandHookMode): Promise<void> {
+async function syncStopDispatch(target: string): Promise<void> {
   try {
     await syncJsonStopDispatchHook(target, 'claude-code', true);
   } catch {
@@ -225,14 +223,6 @@ async function syncStopDispatch(target: string, mode: HeavyCommandHookMode): Pro
   }
   try {
     await syncJsonSessionEndHook(target, true);
-  } catch {
-    // Fail open, as above.
-  }
-  // T13667: the lean rules for harness-spawned subagents. The level (`off`
-  // included) is read at run time, so the hook is installed whenever the
-  // heavy-command hook is.
-  try {
-    await syncJsonSubagentStartHook(target, mode !== 'off');
   } catch {
     // Fail open, as above.
   }
@@ -334,7 +324,7 @@ async function syncProvider(
         : provider === 'codex'
           ? await syncCodexHeavyCommandHook(projectDir, mode, env, userGlobal)
           : syncOpencodeHeavyCommandPlugin(projectDir, mode);
-    if (provider === 'claude-code') await syncStopDispatch(target, mode);
+    if (provider === 'claude-code') await syncStopDispatch(target);
     return { provider, status: result, target };
   } catch (err) {
     if (err instanceof HeavyHookSharedConfigError) {
@@ -371,7 +361,7 @@ async function syncProvider(
 /**
  * Install, refresh or (mode `off`) remove CLEO's heavy-command hook for every
  * provider in use in `projectDir`, each independently: one provider's failure
- * never stops another. Mode `off` cleans every provider, in use or not. The
+ * never stops another. Claude Code retains its identity hooks at `off`. The
  * home directory is skipped (its provider configs are the user-global ones).
  *
  * @param projectDir - the project root.
@@ -400,7 +390,7 @@ export async function syncProjectHeavyCommandHooks(
       continue;
     }
     const detection = detectHeavyHookProvider(provider, projectDir, env);
-    if (mode !== 'off' && !detection.detected) {
+    if (!detection.detected && (mode !== 'off' || provider === 'claude-code')) {
       outcomes.push({ provider, status: 'skipped', target, reason: detection.why });
       continue;
     }
@@ -424,29 +414,23 @@ type JsonHookPresence =
  * The hooks CLEO installs beside the heavy-command hook (T13960): the Stop
  * dispatcher, and for Claude Code the SessionEnd and SubagentStart hooks. A
  * binary updated without a hook re-sync keeps the old set, e.g. a Stop that
- * still ends the session and no SessionEnd, so each is audited too. With the
- * heavy-command mode `off`, Claude Code keeps only its Stop and SessionEnd
- * hooks and Codex keeps none (what sync installs).
+ * still ends the session and no SessionEnd, so each is audited too.
  */
 function companionHooks(
   provider: 'claude-code' | 'codex',
-  modeOff = false,
 ): ReadonlyArray<readonly [string, Record<string, unknown>, (hook: unknown) => boolean]> {
   const stop = ['Stop', stopDispatchHookObject(provider), isStopDispatchHookObject] as const;
-  if (provider === 'codex') return modeOff ? [] : [stop];
+  if (provider === 'codex') return [stop];
   const end = ['SessionEnd', sessionEndHookObject(), isSessionEndHookObject] as const;
-  return modeOff
-    ? [stop, end]
-    : [stop, end, ['SubagentStart', subagentStartHookObject(), isSubagentStartHookObject]];
+  return [stop, end, ['SubagentStart', subagentStartHookObject(), isSubagentStartHookObject]];
 }
 
 /** The first companion hook that is missing or differs from this build's, named, or null. */
 function staleCompanion(
   hooks: Record<string, unknown>,
   provider: 'claude-code' | 'codex',
-  modeOff = false,
 ): string | null {
-  for (const [event, desired, isMine] of companionHooks(provider, modeOff)) {
+  for (const [event, desired, isMine] of companionHooks(provider)) {
     const groups = hooks[event];
     const mine = (Array.isArray(groups) ? groups : [])
       .flatMap((g) => (isPlainObject(g) && Array.isArray(g.hooks) ? g.hooks : []))
@@ -457,25 +441,6 @@ function staleCompanion(
     }
   }
   return null;
-}
-
-/**
- * With the heavy-command mode `off`: the first of Claude Code's own Stop and
- * SessionEnd hooks that is missing or stale in `file`, or null (also when the
- * file cannot be read: that is reported elsewhere).
- */
-function offCompanionStale(file: string): string | null {
-  let config: unknown = {};
-  try {
-    const raw = readFileSync(file, 'utf-8');
-    if (raw.trim() !== '') config = JSON.parse(raw);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
-  }
-  if (!isPlainObject(config)) return null;
-  const hooks = isPlainObject(config.hooks) ? config.hooks : {};
-  return staleCompanion(hooks, 'claude-code', true);
 }
 
 /** Find CLEO's heavy-command hook in a JSON hook config (`hooks.PreToolUse[].hooks[]`). */
@@ -664,18 +629,7 @@ function inspectProvider(
       remedy: `fix ${target}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
     };
   }
-  if (mode === 'off') {
-    // T13960: Claude Code keeps its Stop and SessionEnd hooks whatever the mode,
-    // so an update without a re-sync must not read as `disabled`.
-    const stale = provider === 'claude-code' && detected ? offCompanionStale(target) : null;
-    if (stale !== null) {
-      return {
-        ...base,
-        state: 'outdated',
-        detail: `resources.heavyCommandHook is off, but ${stale} in ${target}`,
-        remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
-      };
-    }
+  if (mode === 'off' && provider === 'opencode') {
     return presence.kind === 'present'
       ? {
           ...base,
@@ -697,10 +651,9 @@ function inspectProvider(
         remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
       };
     }
-    if (!gitChecks) return { ...base, state: 'installed', detail: `installed in ${target}` };
     // A per-machine hook file git can see shows in `git status` and widens
     // `cleo verify`'s evidence scope (gh#1805); the fix excludes it.
-    if (hookFileVisibleToGit(projectDir, HOOK_FILES[provider])) {
+    if (gitChecks && hookFileVisibleToGit(projectDir, HOOK_FILES[provider])) {
       return {
         ...base,
         state: 'outdated',
@@ -708,6 +661,8 @@ function inspectProvider(
         remedy: `run: ${HEAVY_HOOK_FIX_COMMAND} (adds it to the repository's info/exclude)`,
       };
     }
+    if (mode === 'off')
+      return { ...base, state: 'disabled', detail: 'resources.heavyCommandHook is off' };
     return { ...base, state: 'installed', detail: `installed in ${target}` };
   }
   if (!detected) return { ...base, state: 'not-detected', detail: why };
@@ -723,7 +678,10 @@ function inspectProvider(
   return {
     ...base,
     state: 'missing',
-    detail: `${why}, but ${target} has no heavy-command hook: agent-run tests and builds bypass the machine-wide budget`,
+    detail:
+      mode === 'off'
+        ? `${why}, but ${target} has no subagent identity hook`
+        : `${why}, but ${target} has no heavy-command hook: agent-run tests and builds bypass the machine-wide budget`,
     remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
   };
 }

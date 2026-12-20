@@ -977,10 +977,17 @@ export function resolveTerminalKeys(options: ResolveTerminalKeysOptions = {}): T
   const keys = resolveEnvAndAncestorKeys(options);
   const dir = options.cwd === undefined ? callerDirectory : options.cwd;
   const worktree = dir === null ? null : worktreeKeyFor(dir);
-  if (!worktree) return keys;
   // T14869: below an explicit agent key, above the shared provider key.
-  const at = keys[0]?.kind === 'agent' ? 1 : 0;
-  return [...keys.slice(0, at), worktree, ...keys.slice(at)];
+  if (worktree) keys.splice(keys[0]?.kind === 'agent' ? 1 : 0, 0, worktree);
+  // Without a provider, the process anchor already includes the agent name.
+  // A shared worktree or a pane/tab without an anchor needs its own qualifier.
+  const agentId = envValue(options.env ?? process.env, 'CLEO_AGENT_ID');
+  if (agentId && !keys.some((k) => k.kind === 'agent')) {
+    const shared = worktree ?? (keys.some((k) => k.kind === 'harness') ? undefined : keys[0]);
+    if (shared)
+      keys.unshift({ key: `${shared.key}|agent:${agentId}`, source: shared.source, kind: 'agent' });
+  }
+  return keys;
 }
 
 /** {@link resolveTerminalKeys} without the worktree key: env keys and the ancestor anchor. */

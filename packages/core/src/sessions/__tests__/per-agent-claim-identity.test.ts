@@ -19,6 +19,7 @@ import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/t
 import {
   bindTerminalToSession,
   createSession,
+  ensureAgentSession,
   getSession,
   resolveBoundSession,
   unbindSessionTerminals,
@@ -29,6 +30,7 @@ import {
   buildReviewPacket,
   type ReviewDeps,
   recordReviewVerdict,
+  reviewVerdictsFor,
 } from '../../tasks/review-verdict.js';
 import { resolveTerminalKeys } from '../terminal-identity.js';
 
@@ -166,7 +168,25 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     expect((await resolveBoundSession(env.tempDir))?.session.id).toBe(LEAD);
   });
 
-  it('a review verdict from one agent on the other’s task is accepted', async () => {
+  it('uses a scoped agent key without a provider and keeps the parent binding', async () => {
+    const pane = { TERM_SESSION_ID: 'tab-1' };
+    const child = { ...pane, CLEO_AGENT_ID: 'reviewer-one', CLEO_SESSION_ID: LEAD };
+    const keys = resolveTerminalKeys({ env: child, ppid: 1 });
+    await bindTerminalToSession(LEAD, env.tempDir, resolveTerminalKeys({ env: pane, ppid: 1 }));
+    const id = await ensureAgentSession(env.tempDir, keys, child);
+    expect(id).toBeTruthy();
+    expect(await getSession(id ?? '', env.tempDir)).toMatchObject({
+      parentSessionId: LEAD,
+      agentHandle: child.CLEO_AGENT_ID,
+    });
+    expect(await ensureAgentSession(env.tempDir, keys, child)).toBe(id);
+    expect((await resolveBoundSession(env.tempDir, pane))?.session.id).toBe(LEAD);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('records an independent verdict and parent provenance with an inherited session %s', async (inherited) => {
     await env.accessor.transaction(async (tx) => {
       await tx.insertAcRows([
         {
@@ -181,10 +201,15 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
         },
       ]);
     });
-    as('lane-a');
-    await startTask('T001', env.tempDir, env.accessor);
-    as('lane-b');
-    await startTask('T002', env.tempDir, env.accessor);
+    if (inherited) {
+      // The inherited id itself names the author. Its claim must stay with the parent.
+      await env.accessor.claimTask('T001', { sessionId: LEAD, agentId: 'lane-a', mode: 'acquire' });
+      vi.stubEnv('CLEO_SESSION_ID', LEAD);
+    } else {
+      as('lane-a');
+      await startTask('T001', env.tempDir, env.accessor);
+    }
+    as('reviewer-lane-b');
 
     const head = 'a'.repeat(40);
     const deps: ReviewDeps = {
@@ -214,8 +239,16 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
       },
       { deps },
     );
-    expect(verdict.reviewer.agentId).toBe('lane-b');
+    expect(verdict.reviewer.agentId).toBe('reviewer-lane-b');
+    expect(verdict.reviewer.sessionId).not.toBe(LEAD);
+    expect(await getSession(verdict.reviewer.sessionId, env.tempDir)).toMatchObject({
+      parentSessionId: LEAD,
+      agentHandle: 'reviewer-lane-b',
+    });
+    expect((await resolveBoundSession(env.tempDir))?.session.id).toBe(verdict.reviewer.sessionId);
     expect(verdict.authors.agentIds).toEqual(['lane-a']);
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([verdict]);
+    if (inherited) expect((await claimOf('T001'))?.sessionId).toBe(LEAD);
   });
 });
 
