@@ -6,6 +6,6 @@ summary: "Read Git, GitHub and mailbox intent concurrently in cleo resume"
 ---
 
 `cleo resume` keeps Git and AgentMBX responsive while GitHub checks run.
-It reuses PR and mailbox results for up to 30 seconds, checks the current
-mailbox identity before reuse, and names unavailable sources in `warnings`.
-The task page still comes from the current project store.
+Each Git probe gets a fresh deadline. Resume keeps the epic rows it counts
+and names unavailable sources in `warnings`. It reuses PR results for up
+to 30 seconds and reads mailbox deliveries and task state on every call.

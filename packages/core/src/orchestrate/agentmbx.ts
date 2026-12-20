@@ -332,7 +332,7 @@ function str(rec: Record<string, unknown> | null, key: string): string {
 }
 
 /** Identity status from `status`/`claim` JSON (`{identity:{name,state}, unread}` or flat). */
-export function parseIdentity(stdout: string): MbxIdentityStatus {
+function parseIdentity(stdout: string): MbxIdentityStatus {
   const root = asRecord(parseJson(stdout));
   const identity = asRecord(root?.['identity']) ?? root;
   const unread = root?.['unread'];

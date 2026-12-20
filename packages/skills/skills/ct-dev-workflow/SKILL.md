@@ -420,9 +420,16 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
+For mailbox context, `cleo resume` reads up to ten in-flight task IDs in one
+project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
+warning means coverage is incomplete. Check the installed AgentMBX version and
+the active identity before concluding that no mail exists. Read the referenced
+message before acting on its subject. Legacy AgentMBX text searches cannot
+verify project scope and produce a warning. Mailbox results are never cached.
+
 `cleo resume` matches open PRs to local branches by same-repository head ref.
-It reads Git, GitHub and mailbox intent concurrently. PR and mailbox snapshots
-can be up to 30 seconds old. Check `warnings` for unavailable sources and use
+It reads Git, GitHub and mailbox intent concurrently. PR snapshots can be up
+to 30 seconds old. Each Git probe gets its own deadline. Check `warnings` and use
 `cleo merge train` for a fresh check before relying on the reviewed head. Local commits may still
 be unpushed. The Git inventory flags mismatched Closes lines separately from Refs.
 

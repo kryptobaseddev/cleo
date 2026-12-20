@@ -808,11 +808,11 @@ async function readMergeQueueWithBodies(
   const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
-  const { resumeSourceCache } = await import('./resume-intent.js');
+  const { resumePrCache } = await import('./resume-intent.js');
   const env = process.env;
   const cache =
     options.onListed &&
-    resumeSourceCache(projectRoot, 'prs', [
+    resumePrCache(projectRoot, [
       process.cwd(), // CWD-OK: GitHub resolves the repository from the invoking worktree.
       env.CLEO_EVIDENCE_GIT_ROOT,
       env.GH_HOST,
@@ -971,10 +971,10 @@ async function readQueueSource(
   root: string,
   reader: ResumeBoardOptions['readMergeQueue'],
 ): Promise<QueueSnapshot> {
-  const { withDeadline, DEADLINE_EXCEEDED, killTree } = await import('../git/bounded-git.js');
+  const { withDeadline, killTree } = await import('../git/bounded-git.js');
   if (reader) {
     const result = await withDeadline(reader(root), Date.now() + 2000);
-    if (result === DEADLINE_EXCEEDED) {
+    if (typeof result === 'symbol') {
       // @sync-invariant none:local-only optional source expired
       throw new Error('GitHub deadline exceeded');
     }
@@ -995,7 +995,7 @@ async function readQueueSource(
       child.once('exit', () => reject(new Error('GitHub reader stopped')));
     });
     const result = await withDeadline(pending, Date.now() + timeout);
-    if (result === DEADLINE_EXCEEDED) {
+    if (typeof result === 'symbol') {
       killTree(child, false);
       // @sync-invariant none:local-only optional source expired
       throw new Error('GitHub deadline exceeded');
@@ -1268,11 +1268,10 @@ async function readResumeBoardSnapshot(
       'branch commits',
       async () => {
         const out = new Map<string, HeadCommit>();
-        const deadline = Date.now() + 2000;
         await runWithConcurrency(inFlight, 6, async (id) => {
           const branch = branches.get(id);
           if (!branch) return;
-          const commit = await readHeadCommit(branch, deadline);
+          const commit = await readHeadCommit(branch);
           if (commit) out.set(id, commit);
           else if (!warnings.includes('git log unavailable for some task branches'))
             warnings.push('git log unavailable for some task branches');
@@ -1585,7 +1584,11 @@ export async function fitResumeBoard(
       result: { ...board },
     },
     budget,
-    { truncateOnExceed: true, requiredFields: MVI_TRUTH_FIELDS },
+    // Resize the task page before dropping epic rows advertised by sections.epics.
+    {
+      truncateOnExceed: true,
+      requiredFields: [...MVI_TRUTH_FIELDS, 'sections', 'summary', 'epics'],
+    },
   );
   return {
     board: (result.envelope.result ?? board) as ResumeBudgetFit['board'],

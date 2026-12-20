@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import type { LinkedPr, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { storeDecision } from '../../memory/decisions.js';
+import * as mbx from '../../orchestrate/agentmbx.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
@@ -201,41 +202,138 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
-it('reuses mailbox intent only for the same bound identity, project and page', async () => {
-  const mbx = await import('../../orchestrate/agentmbx.js');
-  const paths = await import('@cleocode/paths');
-  const platform = paths.getCleoPlatformPaths();
-  const location = vi
-    .spyOn(paths, 'getCleoPlatformPaths')
-    .mockReturnValue({ ...platform, cache: root });
-  let name = 'alice';
-  const search = vi.fn();
-  const runner = vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args) => {
-    if (args[0] === 'search') search();
-    const stdout = JSON.stringify(
-      args[0] === 'status'
-        ? { identity: { name, state: name ? 'bound' : 'unbound' } }
-        : [{ subject: name }],
-    );
-    return { stdout, stderr: '', exitCode: 0, missing: false };
+describe('project task search on resume (T15267)', () => {
+  const message = {
+    id: '01MA8TXKMD2FHB58SV8ABYAGJ4',
+    ts: '2026-12-20T04:21:22.189Z',
+    from: 'peer@host',
+    subject: 'ready\nfor review',
+  };
+  const batch = (results: object[]) => JSON.stringify({ schema: 'mbx.task-search/v1', results });
+  const ok = (stdout: string) => ({ missing: false, exitCode: 0, stdout, stderr: '' });
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
-  try {
-    const read = async (id = 'T1', project = root) =>
-      (await readMbxIntents([id], undefined, project)).byTask.get(id)?.text;
-    expect(await read()).toBe('alice');
-    expect(await read()).toBe('alice');
-    expect(search).toHaveBeenCalledTimes(1);
-    name = 'bob';
-    expect(await read()).toBe('bob');
-    await read('T2');
-    await read('T2', join(root, 'other'));
-    expect(search).toHaveBeenCalledTimes(4);
-    name = '';
-    expect(await read('T2')).toBeUndefined();
-  } finally {
-    runner.mockRestore();
-    location.mockRestore();
-  }
+
+  it('uses one scoped call, pairs only matching tasks and rechecks every lease', async () => {
+    const tasks = Array.from({ length: 11 }, (_, i) => 'T' + (100 + i));
+    const results = tasks
+      .slice(0, 10)
+      .map((task, i) => ({ task, message: i === 2 ? message : null }));
+    const run = vi
+      .fn<mbx.MbxRunner>()
+      .mockResolvedValueOnce(ok(batch(results)))
+      .mockResolvedValueOnce(
+        ok(
+          batch(
+            results.map((r) =>
+              r.message ? { ...r, message: { ...message, subject: 'changed' } } : r,
+            ),
+          ),
+        ),
+      )
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 6, stderr: 'identity lease expired' });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const read = () => readMbxIntents(tasks, undefined, root);
+    const first = await read();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith([
+      'search',
+      '--tasks',
+      tasks.slice(0, 10).join(','),
+      '--project',
+      root,
+      '--json',
+    ]);
+    expect(first.warning).toBeNull();
+    expect([...first.byTask]).toEqual([
+      [
+        'T102',
+        { source: 'mbx', at: message.ts, text: 'peer@host: ready for review', ref: message.id },
+      ],
+    ]);
+    expect((await read()).byTask.get('T102')?.text).toBe('peer@host: changed');
+    const refused = await read();
+    expect(refused.byTask.size).toBe(0);
+    expect(refused.warning).toMatch(/lease/);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it('parses legacy text only after an unsupported batch and names the scope limitation', async () => {
+    const run = vi
+      .fn<mbx.MbxRunner>()
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" })
+      .mockResolvedValueOnce(
+        ok(
+          [
+            '01MA8TXKMD2FHB58SV8ABYAGJ3  2026-12-19T04:21Z  peer@host → me@host  [message]  Old',
+            '01MA8TXKMD2FHB58SV8ABYAGJ4  2026-12-20T04:21Z  peer@host on behalf of lead → me@host  [reply, needs reply]  Ready for review',
+          ].join('\n'),
+        ),
+      )
+      .mockResolvedValueOnce(ok('malformed summary'));
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const result = await readMbxIntents(['T123', 'T124'], undefined, root);
+    expect(run.mock.calls.map(([args]) => args)).toEqual([
+      ['search', '--tasks', 'T123,T124', '--project', root, '--json'],
+      ['search', 'T123', '--project', root, '--json'],
+      ['search', 'T124', '--project', root, '--json'],
+    ]);
+    expect([...result.byTask]).toEqual([
+      [
+        'T123',
+        {
+          source: 'mbx',
+          at: '2026-12-20T04:21:00.000Z',
+          text: 'peer@host: Ready for review',
+          ref: message.id,
+        },
+      ],
+    ]);
+    expect(result.warning).toContain('cannot verify project scope');
+    run.mockClear();
+    run
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" })
+      .mockResolvedValueOnce({ ...ok(''), exitCode: 1, stderr: 'no current identity lease' });
+    const revoked = await readMbxIntents(['T123', 'T124'], undefined, root);
+    expect(revoked.byTask.size).toBe(0);
+    expect(revoked.warning).toContain('lease');
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('distinguishes no mentions from incomplete, malformed and legacy replies', async () => {
+    const hit = { task: 'T123', message };
+    const run = vi.fn<mbx.MbxRunner>();
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    expect((await readMbxIntents([], undefined, root)).warning).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+    run.mockResolvedValueOnce(ok(batch([{ task: 'T123', message: null }])));
+    expect((await readMbxIntents(['T123'], undefined, root)).warning).toBeNull();
+    for (const payload of [
+      'legacy summary line',
+      '[]',
+      batch([]),
+      batch([hit, hit]),
+      batch([{ ...hit, task: 'T999' }]),
+      batch([{ ...hit, message: { ...message, ts: 'bad' } }]),
+      batch([{ ...hit, message: { ...message, id: '' } }]),
+      batch([{ task: 'T123' }]),
+    ]) {
+      run.mockResolvedValueOnce(ok(payload));
+      const read = await readMbxIntents(['T123'], undefined, root);
+      expect(read.byTask.size).toBe(0);
+      expect(read.warning).toMatch(/mbx threads:.*task-search/);
+    }
+    for (const failure of [
+      { missing: true, exitCode: null },
+      { missing: false, exitCode: null },
+    ]) {
+      run.mockResolvedValueOnce({ ...ok(''), ...failure });
+      const read = await readMbxIntents(['T123'], undefined, root);
+      expect(read.byTask.size).toBe(0);
+      expect(read.warning).toMatch(/mbx threads:.*(unavailable|time|upgrade)/i);
+    }
+  });
 });
 
 describe('a fresh session resumes an in-flight PR train with no handoff (T14997)', () => {
@@ -364,6 +462,25 @@ describe('a fresh session resumes an in-flight PR train with no handoff (T14997)
     expect(board.respawn.map((r) => r.taskId).sort()).toEqual(['T9101', 'T9102']);
     // Nothing came from a handoff: no session ended, so continuity holds none.
     expect(board.continuity).toEqual([]);
+
+    // The installed legacy CLI exited zero with plain text. Preserve PR and task evidence.
+    const runner = vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+      missing: false,
+      exitCode: 0,
+      stdout: 'an old text summary',
+      stderr: '',
+    }));
+    try {
+      const degraded = await computeResumeBoard(root, {
+        readMergeQueue: async () => ({ queue, bodies }),
+      });
+      expect(degraded.warnings.some((w) => w.includes('mbx.task-search/v1'))).toBe(true);
+      expect(degraded.tasks.items.map((item) => [item.id, item.intent, item.linkedPrs])).toEqual(
+        board.tasks.items.map((item) => [item.id, item.intent, item.linkedPrs]),
+      );
+    } finally {
+      runner.mockRestore();
+    }
   });
 
   it('refuses a wait trigger on a task that waits on nothing, and clears it with the wait', async () => {

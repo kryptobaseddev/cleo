@@ -6,7 +6,7 @@ import type {
   ResumeGitState,
   ResumeMergeQueue,
 } from '@cleocode/contracts';
-import { parseWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
+import { parseWorktreePorcelain, WORKTREE_LIST_ARGS } from '@cleocode/worktree/worktree-locate.js';
 import { runBoundedGit } from '../git/bounded-git.js';
 import { runWithConcurrency } from '../lib/concurrency.js';
 import { parsePorcelainV2Status } from '../nexus/git-state.js';
@@ -28,7 +28,7 @@ function key(row: ResumeGitBranch): string {
 
 /** Resolve task branches independently of ref history, status and divergence probes. */
 export async function readResumeCheckouts(root: string) {
-  const result = await runBoundedGit(['worktree', 'list', '--porcelain'], {
+  const result = await runBoundedGit(WORKTREE_LIST_ARGS, {
     cwd: root,
     deadline: Date.now() + 2000,
   });
@@ -58,10 +58,8 @@ export async function readResumeGit(
   afterKey: string,
   checkoutRead = readResumeCheckouts(root),
 ) {
-  // Cap later waves as well: each of the six lanes can serve hundreds of rows.
-  const stop = Date.now() + 3000;
   async function git(args: string[], cwd = root) {
-    const result = await runBoundedGit(args, { cwd, deadline: Math.min(stop, Date.now() + 2000) });
+    const result = await runBoundedGit(args, { cwd, deadline: Date.now() + 2000 });
     if (result.code === 0 && !result.overflowed && !result.timedOut) return result.stdout;
     const warning = `git ${args[0]} unavailable in ${cwd}`;
     if (!warnings.includes(warning)) warnings.push(warning);

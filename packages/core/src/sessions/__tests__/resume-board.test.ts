@@ -875,12 +875,23 @@ it('fits a default board on a store as large as cleocode, capping sections with 
     }),
   };
   const { sections, summary, tasks } = board;
+  // Under pressure prefer a smaller consistent page over a count with no epic rows.
+  const pressure = await computeFittedResumeBoard(
+    root,
+    options,
+    estimateTokens({ sections, summary, tasks }) + 500,
+  );
+  expect(pressure.withinBudget).toBe(true);
+  expect(pressure.board.epics?.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(pressure.board.sections?.epics.returned).toBe(pressure.board.epics?.items.length);
   const small = await computeFittedResumeBoard(
     root,
     options,
-    estimateTokens({ sections, summary, tasks }) + 1000,
+    estimateTokens({ sections, summary, tasks, epics: board.epics }) + 1000,
   );
-  expect(finish).toHaveBeenCalledWith(false);
+  expect(finish).toHaveBeenLastCalledWith(false);
+  expect(small.board.tasks?.items).toHaveLength(50);
+  expect(small.board.epics).toEqual(board.epics);
   expect(small.board.mergeQueue).toBeUndefined();
   expect(small.board.git).toBeUndefined();
   expect(small.board.tasks?.items.find((row) => row.id === 'T41000')?.intent?.latest?.text).toBe(
@@ -1039,6 +1050,51 @@ it('bounds a stalled queue without suppressing the other intent sources', async 
   expect(board.tasks.items.map((t) => t.id)).toEqual(baseline.tasks.items.map((t) => t.id));
   expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
   expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
+});
+
+it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const { readResumeGit } = await import('../resume-git.js');
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const trees = Array.from(
+    { length: 42 },
+    (_, i) =>
+      `worktree ${join(root, 'tree' + i)}\nHEAD ${'a'.repeat(40)}\nbranch refs/heads/task/T${i}\n\n`,
+  ).join('');
+  let now = Date.now();
+  let probes = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb], { deadline }) => {
+    // Six checkouts per wave. None of the individual reads takes over 600 ms.
+    if (verb === 'status' && ++probes % 6 === 0) now += 600;
+    const timedOut = now >= deadline;
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + 'b'.repeat(40)
+          : verb === 'rev-list'
+            ? '1 0'
+            : '';
+    return {
+      code: timedOut ? null : 0,
+      stdout,
+      stderr: '',
+      timedOut,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+  const warnings: string[] = [];
+  const { git } = await readResumeGit(root, db, AT, warnings, 50, '');
+  expect(probes).toBe(42);
+  expect(warnings).toEqual([]);
+  expect(
+    git.branches
+      .filter((row) => row.worktreePath)
+      .every((row) => row.dirtyFiles === 0 && row.ahead === 1),
+  ).toBe(true);
 });
 
 it('reports a Git read that failed completely as unassessed (T14994)', async () => {
