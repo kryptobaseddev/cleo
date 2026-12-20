@@ -148,6 +148,40 @@ describe('extractFromTranscript (LLM gate)', () => {
     expect(storeLearning).not.toHaveBeenCalled();
   });
 
+  it('T15308 counts normalized duplicates as merges for both typed stores', async () => {
+    const { client } = makeClient([
+      {
+        type: 'learning',
+        content: 'Project focus can omit explicitly linked records',
+        importance: 0.8,
+        entities: [],
+        justification: 'Observed on a fresh read',
+      },
+      {
+        type: 'pattern',
+        content: 'Compare the board and linked records before resuming',
+        importance: 0.8,
+        entities: [],
+        justification: 'Avoid missing a decision',
+      },
+    ]);
+    vi.mocked(verifyAndStore)
+      .mockResolvedValueOnce({ action: 'merged', id: 'L-old', reason: 'normalized-duplicate' })
+      .mockResolvedValueOnce({ action: 'merged', id: 'P-old', reason: 'normalized-duplicate' });
+    const report = await extractFromTranscript({
+      projectRoot: '/mock/root',
+      sessionId: 'S-repeat',
+      transcript: 'assistant: Review project recovery guidance',
+      client,
+    });
+    expect(report).toMatchObject({
+      extractedCount: 2,
+      storedCount: 0,
+      mergedCount: 2,
+      rejectedCount: 0,
+    });
+  });
+
   it('routes a learning extraction through verifyAndStore (T736)', async () => {
     const { client } = makeClient([
       {

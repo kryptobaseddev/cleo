@@ -52,7 +52,7 @@ export interface MemoryCandidate {
   tier: BrainMemoryTier;
   /**
    * Confidence 0.0–1.0.
-   * Below MINIMUM_CONFIDENCE (0.40) sends entry to pending queue.
+   * Below MINIMUM_CONFIDENCE (0.40) returns pending without persisting an entry.
    */
   confidence: number;
   /** Source pipeline that produced this candidate. */
@@ -517,12 +517,21 @@ export async function verifyBatch(
  *
  * @param projectRoot - Project root for brain.db access
  * @param candidate - Verified candidate to store
- * @returns ID of the newly created entry
+ * @returns ID of the new entry or the actual normalized duplicate
  */
 export async function storeVerifiedCandidate(
   projectRoot: string,
   candidate: MemoryCandidate,
 ): Promise<string> {
+  return (await writeVerifiedCandidate(projectRoot, candidate)).id;
+}
+
+// Keep the public ID-only contract. Legacy entries can lack a hash, so the
+// typed writer can still find a normalized duplicate after gate admission.
+async function writeVerifiedCandidate(
+  projectRoot: string,
+  candidate: MemoryCandidate,
+): Promise<{ id: string; stored: boolean; gateReason?: string }> {
   const title = candidate.title ?? candidate.text.slice(0, 120);
 
   switch (candidate.memoryType) {
@@ -536,7 +545,7 @@ export async function storeVerifiedCandidate(
         actionable: candidate.source === 'task-completion',
         _skipGate: true,
       });
-      return row.id;
+      return row;
     }
 
     case 'episodic': {
@@ -549,7 +558,7 @@ export async function storeVerifiedCandidate(
         sourceType: candidate.source === 'manual' ? 'manual' : 'agent',
         _skipGate: true,
       });
-      return result.id;
+      return { id: result.id, stored: true };
     }
 
     case 'procedural': {
@@ -561,7 +570,7 @@ export async function storeVerifiedCandidate(
         context: title,
         _skipGate: true,
       });
-      return row.id;
+      return row;
     }
 
     default: {
@@ -575,7 +584,7 @@ export async function storeVerifiedCandidate(
         sourceType: candidate.source === 'manual' ? 'manual' : 'agent',
         _skipGate: true,
       });
-      return result.id;
+      return { id: result.id, stored: true };
     }
   }
 }
@@ -583,8 +592,8 @@ export async function storeVerifiedCandidate(
 /**
  * Full gate-and-store pipeline for a single candidate.
  *
- * Runs verifyCandidate then calls storeVerifiedCandidate when action='stored'.
- * For 'merged', increments the existing entry's citation_count (already done inside verifyCandidate).
+ * Runs verifyCandidate then checks the final storage outcome when action='stored'.
+ * Exact hash matches record a citation in verifyCandidate. Normalized matches use the typed writer.
  * For 'pending' and 'rejected', returns the GateResult with no storage.
  *
  * Similarity findings remain review candidates and never create supersession edges.
@@ -613,9 +622,11 @@ export async function verifyAndStore(
 
     try {
       scope.execution?.assertActive();
-      const newId = await storeVerifiedCandidate(scope.worktreeRoot, candidate);
-
-      return { ...gateResult, id: newId };
+      const row = await writeVerifiedCandidate(scope.worktreeRoot, candidate);
+      if (!row.stored) {
+        return { action: 'merged', id: row.id, reason: row.gateReason ?? 'normalized-duplicate' };
+      }
+      return { ...gateResult, id: row.id };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {

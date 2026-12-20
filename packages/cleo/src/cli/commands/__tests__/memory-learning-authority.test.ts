@@ -1,4 +1,5 @@
 /** Capture labels are provenance, not owner authority (T15149). */
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,6 +37,28 @@ let db: DatabaseSync;
 
 function scoped<T>(run: () => Promise<T>) {
   return worktreeScope.run(captureProjectScope(project, undefined), run);
+}
+
+// Resolve the public store API from the CLI package and open only this synthetic project.
+function freshTypedRows() {
+  const script = `
+    import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
+    import { closeAllDatabases } from '@cleocode/core/store/sqlite';
+    const store = await getBrainAccessor(process.argv[1]);
+    try {
+      const rows = [...await store.findLearnings(), ...await store.findPatterns()];
+      process.stdout.write(JSON.stringify(rows.map(({ id, citationCount }) => ({ id, citationCount }))));
+    } finally {
+      await closeAllDatabases();
+    }
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, project], {
+    cwd: import.meta.dirname,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  expect(child.status, child.stderr).toBe(0);
+  return JSON.parse(child.stdout);
 }
 
 function rawLearning(id: string) {
@@ -260,11 +283,13 @@ describe('native learning CLI', () => {
         success: false,
         error: {
           code: 'E_PATTERN_STORE',
+          fix: expect.stringContaining('meaningful context'),
           details: { stored: false, gateAction: 'rejected', gateReason: 'noise-prefix' },
         },
       });
       await reopenStore();
       expect(await (await getBrainAccessor(project)).findPatterns()).toEqual([]);
+      expect(freshTypedRows()).toEqual([]);
     });
   });
 
@@ -290,12 +315,60 @@ describe('native learning CLI', () => {
       expect(await saveLearning()).toMatchObject({ stored: false, gateAction: 'merged', id: l.id });
       expect(await savePattern()).toMatchObject({ stored: false, gateAction: 'merged', id: p.id });
       await reopenStore();
+      expect(freshTypedRows()).toEqual([
+        { id: l.id, citationCount: 1 },
+        { id: p.id, citationCount: 1 },
+      ]);
       const accessor = await getBrainAccessor(project);
       expect(await accessor.findLearnings()).toMatchObject([
         { id: l.id, citationCount: 1, verified: false, source: 'manual' },
       ]);
       expect(await accessor.findPatterns()).toMatchObject([
         { id: p.id, citationCount: 1, verified: false },
+      ]);
+    });
+  });
+
+  it('T15308 reports normalized matches on historical rows without hashes as merges', async () => {
+    await scoped(async () => {
+      const { insight } = await seedHistorical();
+      const pattern = 'Read task links before relying on matching words';
+      const row = await storePattern(project, {
+        type: 'workflow',
+        pattern,
+        context: 'Before resuming work',
+      });
+      const accessor = await getBrainAccessor(project);
+      await accessor.updateLearning('L-historical', { contentHash: null });
+      await accessor.updatePattern(row.id, { contentHash: null });
+      await reopenStore();
+      const candidates = [
+        {
+          text: insight.toUpperCase(),
+          memoryType: 'semantic',
+          tier: 'short',
+          confidence: 0.61,
+          source: 'transcript',
+        },
+        {
+          text: pattern.toUpperCase(),
+          memoryType: 'procedural',
+          tier: 'medium',
+          confidence: 0.7,
+          source: 'transcript',
+        },
+      ] satisfies admission.MemoryCandidate[];
+      expect(await admission.verifyAndStoreBatch(project, candidates)).toMatchObject([
+        { action: 'merged', id: 'L-historical', reason: 'normalized-duplicate' },
+        { action: 'merged', id: row.id, reason: 'normalized-duplicate' },
+      ]);
+      expect(await admission.storeVerifiedCandidate(project, candidates[0])).toBe('L-historical');
+      expect(await reopen('L-historical')).toMatchObject({
+        source: 'historical-owner-directive',
+        verified: true,
+      });
+      expect(await (await getBrainAccessor(project)).findPatterns()).toMatchObject([
+        { id: row.id, frequency: 2 },
       ]);
     });
   });
@@ -313,7 +386,10 @@ describe('native learning CLI', () => {
       );
       expect(result).toMatchObject({
         success: false,
-        error: { details: { id: 'L-missing', stored: false, gateAction: 'merged' } },
+        error: {
+          fix: expect.stringContaining('L-missing'),
+          details: { id: 'L-missing', stored: false, gateAction: 'merged' },
+        },
       });
       expect(result).not.toHaveProperty('data');
     });
@@ -358,6 +434,7 @@ describe('native learning CLI', () => {
         success: false,
         error: {
           codeName: 'E_LEARNING_STORE',
+          fix: expect.stringContaining('source evidence'),
           details: {
             stored: false,
             gateAction: 'pending',
@@ -368,6 +445,7 @@ describe('native learning CLI', () => {
       expect(envelope).not.toHaveProperty('data');
       await reopenStore();
       expect(db.prepare('SELECT * FROM main.brain_learnings').all()).toEqual([]);
+      expect(freshTypedRows()).toEqual([]);
       expect(comparison).not.toHaveBeenCalled();
     });
   });
