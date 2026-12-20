@@ -49,6 +49,7 @@ import { listRunJobs, type RunJob, runAdmissionEntries, writeRunJob } from '../r
 import {
   type GovernedChild,
   governedStdio,
+  LIGHT_CEILING_KILL_GRACE_MS,
   type RunGovernedDeps,
   runGoverned,
 } from '../run-governed.js';
@@ -1497,6 +1498,15 @@ describe('runGoverned', () => {
     expect(h.released).toBe(1);
     expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
   });
+
+  it('a spawn failure on bounded --class light releases the grant without ceilingExceeded', async () => {
+    const h = harness({ spawnThrows: true });
+    const r = await runGoverned(base(h, { cls: 'light', argv: ['stylua', '--check', '.'] }));
+    expect(r).toMatchObject({ kind: 'exited', exitCode: null, spawnError: 'ENOENT: no such file' });
+    if (r.kind === 'exited') expect(r.ceilingExceeded).toBeUndefined();
+    expect(h.released).toBe(1);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
 });
 
 describe('inside a test runner nothing starts without an injected spawn (T13236)', () => {
@@ -2069,5 +2079,122 @@ describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
     expect(h.spawned[0]?.detached).toBe(false);
     expect(h.clock.t - 1_000_000).toBeLessThan(600_000);
     expect(h.acquires).toBe(1);
+  });
+
+  it('T15243 AC1: cleo run --wait under memory pressure immediately emits queue position (position N of M) and aggregated holders', async () => {
+    const notices: string[] = [];
+    const h = harness({ onSample: (n, hh) => n >= 2 && hh.exit(0) });
+    const reading: MemoryPressureReading = {
+      score: 40,
+      fullStall: 0,
+      refuseAbove: 25,
+      resumeAtOrBelow: 15,
+      latched: false,
+      memAvailableBytes: 4 * 1024 ** 3,
+      summary: 'kernel level warning',
+      refusalReason: 'memory pressure 40 is above 25',
+      topConsumers: {
+        sampledAtMs: h.clock.t,
+        processes: [
+          {
+            pid: 83406,
+            command: 'RobloxStudio',
+            footprintBytes: Math.round(9.4 * 1024 ** 3),
+            count: 3,
+            pids: [83406, 91990, 87392],
+          },
+        ],
+      },
+    };
+    h.deps = {
+      ...h.deps,
+      admit: async (_req, opts) => {
+        opts.memoryPressure?.waiting(reading, 0, 1_800_000, { position: 2, total: 5 });
+        return {
+          admitted: true,
+          grant: {
+            id: 'g-1',
+            token: 't',
+            nested: false,
+            ungoverned: null,
+            waitedMs: 2_000,
+            footprintBytes: 6 * 1024 ** 3,
+            release: async () => {},
+          },
+        };
+      },
+    };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'test-run',
+        wait: true,
+        notice: (line) => notices.push(line),
+      }),
+    );
+    expect(r).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(notices[0]).toContain('position 2 of 5');
+    expect(notices[0]).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+  });
+
+  it('T15243 AC4: bounded --class light tree phys_footprint watchdog sends SIGTERM then SIGKILL on excess, and ignores null/within-ceiling', async () => {
+    const GIB = 1024 ** 3;
+    const notices: string[] = [];
+    const seenReqs: AdmissionRequest[] = [];
+    let tick = 0;
+    const h = harness({
+      onSample: (_n, hh) => {
+        // Exit only after SIGKILL arrives.
+        if (h.signals.some(([, s]) => s === 'SIGKILL')) hh.exit(null, 'SIGKILL');
+        else if (tick > 20) hh.exit(0);
+      },
+    });
+    h.deps = {
+      ...h.deps,
+      admit: async (req) => {
+        seenReqs.push(req);
+        return {
+          admitted: true,
+          grant: {
+            id: 'light-1',
+            token: 't',
+            nested: false,
+            ungoverned: null,
+            waitedMs: 0,
+            footprintBytes: req.footprintBytes,
+            release: async () => {},
+          },
+        };
+      },
+      treeFootprint: () => {
+        tick++;
+        if (tick === 1) return null; // unknown: never kills
+        if (tick === 2) return Math.round(1.2 * GIB); // under 1.5 GiB ceiling
+        return Math.round(1.7 * GIB); // over 1.5 GiB ceiling -> SIGTERM then SIGKILL
+      },
+    };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'light',
+        argv: ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+        pollMs: LIGHT_CEILING_KILL_GRACE_MS,
+        notice: (line) => notices.push(line),
+      }),
+    );
+    expect(seenReqs[0]?.boundedLight).toBe(true);
+    expect(seenReqs[0]?.neverPause).toBeUndefined();
+    expect(h.signals).toEqual([
+      [500, 'SIGCONT'],
+      [500, 'SIGTERM'],
+      [500, 'SIGKILL'],
+    ]);
+    expect(notices.some((n) => n.includes('memory ceiling exceeded'))).toBe(true);
+    expect(r).toMatchObject({
+      kind: 'exited',
+      signal: 'SIGKILL',
+      ceilingExceeded: {
+        observedBytes: Math.round(1.7 * GIB),
+        ceilingBytes: 1536 * 1024 ** 2,
+      },
+    });
   });
 });

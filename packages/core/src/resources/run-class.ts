@@ -25,6 +25,9 @@ import type { CanonicalTool } from '../tasks/tool-resolver.js';
 
 /** Short class names accepted by `cleo run --class`. */
 export const RUN_CLASS_ALIASES: Readonly<Record<string, ResourceClass>> = Object.freeze({
+  light: 'light',
+  lint: 'light',
+  check: 'light',
   test: 'test-run',
   'test-run': 'test-run',
   build: 'scoped-build',
@@ -1303,6 +1306,24 @@ export interface RunFootprint {
 
 /** Native (non-Node) formatters/linters: a run on named paths is light. */
 const NATIVE_FILE_TOOLS = /^(biome)$/;
+/**
+ * Native (non-Node) linters and formatters that run under a 512 MiB static
+ * budget when invoked with `--class light` (T15243, D11296 Q9).
+ */
+export const NATIVE_LIGHT_TOOLS =
+  /^(stylua|selene|biome|ruff|oxlint|gofmt|rustfmt|shellcheck|shfmt|hadolint|luacheck)$/;
+
+/**
+ * Whether `argv` invokes a native (non-Node) linter or formatter (T15243).
+ *
+ * @param argv - The command.
+ * @returns The matched native tool name, or `null` when it is not one.
+ */
+export function nativeLightToolOf(argv: readonly string[]): string | null {
+  const t = commandTarget(argv);
+  const tool = t.script !== null && NATIVE_LIGHT_TOOLS.test(t.script) ? t.script : t.tool;
+  return NATIVE_LIGHT_TOOLS.test(tool) ? tool : null;
+}
 /** Single-process Node formatters/linters. */
 const NODE_FILE_TOOLS = /^(eslint|prettier)$/;
 /** biome subcommands that read files. */
