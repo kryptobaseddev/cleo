@@ -343,6 +343,40 @@ describe('ghMigrationSource (T14998)', () => {
     await expect(source.fileAt(missing, journal)).rejects.toThrow('provider unavailable');
   });
 
+  it.each([
+    'timedOut',
+    'overflowed',
+  ] as const)('discards partial local output on %s', async (flag) => {
+    bin = allocateScratch({ owner: 'resume-merge-order', purpose: 'partial' });
+    await writeFile(join(bin, 'gh'), '#!/bin/sh\nprintf remote\n', { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    const headSha = 'a'.repeat(40);
+    const path = 'drizzle/meta/_journal.json';
+    const source = await ghMigrationSource(bin, [
+      {
+        number: 7,
+        headSha,
+        headRef: 'topic',
+        baseRef: 'main',
+        body: '',
+        labels: [],
+        isDraft: false,
+      },
+    ]);
+    const bounded = await import('../../git/bounded-git.js');
+    const ok = { code: 0, stderr: '', timedOut: false, overflowed: false, spawnError: null };
+    const git = vi
+      .spyOn(bounded, 'runBoundedGit')
+      .mockResolvedValueOnce({ ...ok, stdout: `100644 blob ${'b'.repeat(40)}\t${path}\0` })
+      .mockResolvedValueOnce({ ...ok, stdout: 'partial', [flag]: true });
+    try {
+      expect(await source.fileAt(headSha, path)).toBe('remote');
+      expect(git).toHaveBeenCalledTimes(2);
+    } finally {
+      git.mockRestore();
+    }
+  });
+
   it('lets Git finish while gh is still waiting for its own deadline', async () => {
     bin = allocateScratch({ owner: 'resume-merge-order', purpose: 'deadline' });
     // An event-loop callback must make progress while gh is alive.
