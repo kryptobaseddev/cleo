@@ -1387,7 +1387,7 @@ describe('an external task worktree keeps its store and execution roots (T15244)
         unboundCall!.projectRoot,
         unboundCall!.evidenceRoot,
         async () => {
-          expect(getProjectRoot()).toBe(externalCode);
+          expect(() => getProjectRoot()).toThrow(/Not inside a CLEO project/);
           const failed = await planTaskDone(id, { satisfies: 'all', deps: noNetDeps });
           expect(failed.success).toBe(false);
           if (!failed.success) {
@@ -1396,8 +1396,6 @@ describe('an external task worktree keeps its store and execution roots (T15244)
           }
         },
       );
-      resetDbState();
-      rmSync(join(externalCode, '.cleo'), { recursive: true, force: true });
 
       // 6. AC4 AFTER: hub `done --plan` (using real getProjectRoot) emits a bound remedy
       //    that succeeds from hub, raw worktree, and managed worktree while keeping executionRoot.
