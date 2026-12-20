@@ -3698,6 +3698,7 @@ async function validatePrAtom(
       ...(componentPrNumber !== undefined ? { componentPrNumber } : {}),
       ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
       ...(restoredPaths.length > 0 ? { restoredPaths } : {}),
+      ...(result.scopeManifest !== undefined ? { scopeManifest: result.scopeManifest } : {}),
     },
   };
 }

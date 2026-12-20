@@ -1,0 +1,296 @@
+# Always-running pinned CI scope gate + historical-SHA backfill (D11295, T15241).
+#
+# Never apply top-level `paths-ignore` to this workflow: absence of a check run
+# is fail-closed in CLEO. Instead, this lightweight job runs on EVERY pull_request
+# and default-branch push, classifies the exact diff, uploads a signed-by-run
+# `ci-scope-manifest.json` artifact binding repository, PR, base/head/merge SHAs,
+# workflow definition SHA, changed paths, selected jobs, gate verdicts, and
+# reasons, and gates heavy CI jobs on `outputs.run_heavy == 'true'`.
+#
+# For already-merged pre-scope-gate PRs (e.g. historical docs-only PRs), dispatch
+# `workflow_dispatch` on the default branch with `pr_number` and `merge_sha` to
+# emit a verified backfill manifest bound to that exact merge commit.
+#
+# Configure in `.cleo/project-context.json`:
+#   "evidence": {
+#     "ciSatisfies": true,
+#     "ciChecks": { "tests": ["{{HEAVY_CHECK_NAME}}"], "qa": ["{{HEAVY_CHECK_NAME}}"] },
+#     "ciScopeGate": {
+#       "name": "CI Scope Gate",
+#       "app": "github-actions",
+#       "workflow": ".github/workflows/ci-scope-gate.yml",
+#       "artifact": "ci-scope-manifest"
+#     }
+#   }
+name: CI Scope Gate
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+    && format('CI Scope Backfill PR #{0} ({1})', inputs.pr_number, inputs.merge_sha)
+    || format('CI Scope Gate ({0})', github.event_name) }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Already-merged pull request number to backfill'
+        required: true
+        type: string
+      merge_sha:
+        description: '40-character merge commit SHA on the default branch'
+        required: true
+        type: string
+      head_sha:
+        description: 'Optional 40-character PR head commit SHA (defaults to merge_sha)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  scope-gate:
+    name: CI Scope Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      run_heavy: ${{ steps.classify.outputs.run_heavy }}
+      manifest_sha256: ${{ steps.classify.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify diff and emit ci-scope-manifest.json
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          PR_NUMBER_EVENT: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_MERGE_SHA: ${{ inputs.merge_sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          WORKFLOW_PATH: .github/workflows/ci-scope-gate.yml
+          HEAVY_JOBS_JSON: '["{{HEAVY_CHECK_NAME}}"]'
+          EXTRA_CODE_ROOTS_JSON: '[]'
+        run: |
+          node <<'EOF'
+          const { execFileSync } = require('node:child_process');
+          const { createHash } = require('node:crypto');
+          const { appendFileSync, writeFileSync } = require('node:fs');
+
+          const BUILTIN_CODE_ROOTS = ['packages/', 'crates/', 'scripts/', '.github/'];
+          const DOC_EXT_RE = /\.(md|mdx|rst|adoc)$/i;
+          const DOC_NAME_RE = /(?:^|\/)(README|LICENSE|CHANGELOG)(?:\.(md|mdx|rst|adoc|txt))?$/i;
+          const SHA_RE = /^[0-9a-f]{40}$/i;
+
+          function git(args) {
+            return execFileSync('git', args, { encoding: 'utf-8' }).trim();
+          }
+
+          function isDocPath(p, extraRoots) {
+            const norm = p.trim().replace(/^\.\//, '');
+            if (!norm) return false;
+            if (!DOC_EXT_RE.test(norm) && !DOC_NAME_RE.test(norm)) return false;
+            if (BUILTIN_CODE_ROOTS.some((r) => norm.startsWith(r))) return false;
+            if (extraRoots.some((r) => norm.startsWith(r.endsWith('/') ? r : `${r}/`))) return false;
+            return true;
+          }
+
+          function resolvePrNumberForPush(repo, sha) {
+            try {
+              const out = execFileSync(
+                'gh',
+                ['api', `repos/${repo}/commits/${sha}/pulls`, '--jq', '.[0].number // empty'],
+                { encoding: 'utf-8' },
+              ).trim();
+              const num = Number(out);
+              return Number.isInteger(num) && num > 0 ? num : null;
+            } catch {
+              return null;
+            }
+          }
+
+          function setOutput(key, value) {
+            if (process.env.GITHUB_OUTPUT) {
+              appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+            }
+          }
+
+          const eventName = process.env.EVENT_NAME;
+          const repository = (process.env.REPOSITORY || '').toLowerCase();
+          const workflowPath = process.env.WORKFLOW_PATH || '.github/workflows/ci-scope-gate.yml';
+          const defaultBranch = process.env.DEFAULT_BRANCH || 'main';
+          const refName = process.env.GITHUB_REF_NAME || '';
+          const heavyJobs = JSON.parse(process.env.HEAVY_JOBS_JSON || '["check"]');
+          const extraCodeRoots = JSON.parse(process.env.EXTRA_CODE_ROOTS_JSON || '[]');
+
+          try {
+            let prNumber = null;
+            let baseSha = '';
+            let headSha = '';
+            let mergeSha = null;
+            let backfill = false;
+
+            if (eventName === 'pull_request') {
+              prNumber = Number(process.env.PR_NUMBER_EVENT);
+              baseSha = process.env.PR_BASE_SHA || '';
+              headSha = process.env.PR_HEAD_SHA || '';
+              mergeSha = null;
+            } else if (eventName === 'push') {
+              mergeSha = process.env.PUSH_SHA || '';
+              baseSha = git(['rev-parse', `${mergeSha}^1`]);
+              headSha = mergeSha;
+              prNumber = resolvePrNumberForPush(repository, mergeSha);
+            } else if (eventName === 'workflow_dispatch') {
+              if (refName !== defaultBranch) {
+                throw new Error(
+                  `Historical backfill must run on default branch "${defaultBranch}", got "${refName}".`,
+                );
+              }
+              prNumber = Number(process.env.INPUT_PR_NUMBER);
+              mergeSha = (process.env.INPUT_MERGE_SHA || '').trim();
+              headSha = (process.env.INPUT_HEAD_SHA || '').trim() || mergeSha;
+              if (!Number.isInteger(prNumber) || prNumber <= 0) {
+                throw new Error(`Invalid pr_number input: "${process.env.INPUT_PR_NUMBER}".`);
+              }
+              if (!SHA_RE.test(mergeSha)) {
+                throw new Error(`Invalid merge_sha input: "${mergeSha}".`);
+              }
+              if (!SHA_RE.test(headSha)) {
+                throw new Error(`Invalid head_sha input: "${headSha}".`);
+              }
+              // Confirm the historical merge commit is landed on the default branch.
+              execFileSync('git', ['merge-base', '--is-ancestor', mergeSha, 'HEAD']);
+              baseSha = git(['rev-parse', `${mergeSha}^1`]);
+              backfill = true;
+            } else {
+              throw new Error(`Unsupported triggering event "${eventName}".`);
+            }
+
+            if (!SHA_RE.test(baseSha) || !SHA_RE.test(headSha)) {
+              throw new Error(`Resolved invalid SHAs: base=${baseSha} head=${headSha}`);
+            }
+            const workflowDefinitionSha = git(['rev-parse', `HEAD:${workflowPath}`]);
+            if (!SHA_RE.test(workflowDefinitionSha)) {
+              throw new Error(`Could not resolve workflow definition SHA for ${workflowPath}.`);
+            }
+
+            const diffTarget = mergeSha || headSha;
+            const rawDiff = git(['diff', '--name-only', `${baseSha}..${diffTarget}`]);
+            const changedPaths = [...new Set(rawDiff.split('\n').map((l) => l.trim()).filter(Boolean))].sort();
+            if (changedPaths.length === 0) {
+              throw new Error(`Diff ${baseSha}..${diffTarget} produced zero changed paths.`);
+            }
+
+            const docPaths = [];
+            const codePaths = [];
+            for (const p of changedPaths) {
+              if (isDocPath(p, extraCodeRoots)) docPaths.push(p);
+              else codePaths.push(p);
+            }
+
+            const docsOnly = codePaths.length === 0;
+            const classification = docsOnly ? 'docs-only' : docPaths.length > 0 ? 'mixed' : 'code';
+            const selectedJobs = docsOnly ? [] : heavyJobs;
+            const manifest = {
+              schemaVersion: '1',
+              repository,
+              prNumber,
+              event: eventName,
+              baseSha,
+              headSha,
+              mergeSha,
+              workflowPath,
+              workflowDefinitionSha,
+              changedPaths,
+              classification,
+              selectedJobs,
+              gateVerdicts: {
+                implemented: 'required',
+                testsPassed: docsOnly ? 'not-applicable' : 'required',
+                qaPassed: docsOnly ? 'not-applicable' : 'required',
+              },
+              reasons: [
+                docsOnly
+                  ? `All ${docPaths.length} changed path(s) are documentation outside protected code and workflow roots; heavy jobs are not applicable.`
+                  : `${classification} diff (${codePaths.length} code/config/workflow path(s), ${docPaths.length} doc path(s)); declared heavy jobs are required.`,
+              ],
+              classifierError: null,
+              ...(backfill ? { backfill: true } : {}),
+            };
+
+            const json = `${JSON.stringify(manifest, null, 2)}\n`;
+            const sha256 = createHash('sha256').update(json).digest('hex');
+            writeFileSync('ci-scope-manifest.json', json, 'utf-8');
+            setOutput('classification', classification);
+            setOutput('run_heavy', docsOnly ? 'false' : 'true');
+            setOutput('manifest_sha256', sha256);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const failedManifest = {
+              schemaVersion: '1',
+              repository,
+              prNumber: null,
+              event: eventName === 'pull_request' || eventName === 'push' || eventName === 'workflow_dispatch'
+                ? eventName
+                : 'push',
+              baseSha: '0'.repeat(40),
+              headSha: '0'.repeat(40),
+              mergeSha: null,
+              workflowPath,
+              workflowDefinitionSha: '0'.repeat(40),
+              changedPaths: [],
+              classification: 'unknown',
+              selectedJobs: heavyJobs,
+              gateVerdicts: {
+                implemented: 'unknown',
+                testsPassed: 'unknown',
+                qaPassed: 'unknown',
+              },
+              reasons: [`Classifier error: ${msg}`],
+              classifierError: msg,
+            };
+            writeFileSync('ci-scope-manifest.json', `${JSON.stringify(failedManifest, null, 2)}\n`, 'utf-8');
+            setOutput('classification', 'unknown');
+            setOutput('run_heavy', 'true');
+            console.error(`CI Scope Gate failed closed: ${msg}`);
+            process.exit(1);
+          }
+          EOF
+
+      - name: Upload signed-by-run scope manifest
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-scope-manifest
+          path: ci-scope-manifest.json
+          retention-days: 90
+          if-no-files-found: error
+
+  # Optional: wire your heavy job(s) to depend on `scope-gate` and skip when
+  # `needs.scope-gate.outputs.run_heavy != 'true'` (or keep them in a separate
+  # workflow while keeping `CI Scope Gate` pinned in `evidence.ciScopeGate`).
+  heavy-check:
+    name: '{{HEAVY_CHECK_NAME}}'
+    needs: [scope-gate]
+    if: github.event_name != 'workflow_dispatch' && needs.scope-gate.outputs.run_heavy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run project verification
+        run: '{{TEST_CMD}}'

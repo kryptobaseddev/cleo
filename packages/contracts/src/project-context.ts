@@ -78,6 +78,32 @@ export interface CiChecksConfig {
 }
 
 /**
+ * Pinned always-running CI scope gate configuration (D11295, T15241).
+ *
+ * Only a completed `success` run posted by the pinned app and workflow file
+ * whose uploaded manifest binds the repository, PR, SHAs, workflow definition
+ * SHA, and exact changed paths may emit an explicit `not-applicable` verdict
+ * for docs-only diffs outside every code root. Missing, failed, cancelled,
+ * pending, unreadable, or classifier-error results stay fail-closed.
+ *
+ * @task T15241
+ */
+export interface CiScopeGateConfig {
+  /** Check-run (job) name of the always-running scope gate. */
+  name: string;
+  /** GitHub App slug (e.g. `github-actions`) or numeric app id that MUST post it. */
+  app: string | number;
+  /** Workflow file path (e.g. `.github/workflows/ci-scope-gate.yml`). */
+  workflow: string;
+  /** Uploaded artifact name holding `ci-scope-manifest.json` (defaults to `ci-scope-manifest`). */
+  artifact?: string;
+  /** Optional extra code-root path prefixes (beyond built-in code roots) that never count as docs-only. */
+  codeRoots?: string[];
+  /** Allow pinned default-branch `workflow_dispatch` historical-SHA backfill runs (defaults to `true`). */
+  allowBackfill?: boolean;
+}
+
+/**
  * Evidence execution configured per project.
  *
  * @task T12308
@@ -115,6 +141,13 @@ export interface ProjectEvidenceContext {
    * @task T12634
    */
   ciChecks?: CiChecksConfig;
+  /**
+   * Pinned always-running CI scope gate whose signed-by-run manifest issues
+   * explicit `not-applicable` verdicts for docs-only PRs (D11295, T15241).
+   *
+   * @task T15241
+   */
+  ciScopeGate?: CiScopeGateConfig;
   /**
    * Repo-relative paths or globs (`path.matchesGlob`, `**` crosses directories)
    * that never count as part of a change when evidence decides its scope —
