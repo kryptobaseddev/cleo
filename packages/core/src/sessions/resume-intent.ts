@@ -345,10 +345,15 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
   });
   try {
     const { runnerOf } = await import('../orchestrate/agentmbx.js');
-    const result = await runnerOf()(
-      ['search', '--tasks', tasks.join(','), '--project', projectRoot, '--json'],
-      { timeoutMs: 2000 },
-    );
+    // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
+    const result = await runnerOf()([
+      'search',
+      '--tasks',
+      tasks.join(','),
+      '--project',
+      projectRoot,
+      '--json',
+    ]);
     if (result.missing) return unavailable('agentmbx unavailable');
     if (result.exitCode === null) return unavailable('agentmbx search timed out');
     if (result.exitCode !== 0) {

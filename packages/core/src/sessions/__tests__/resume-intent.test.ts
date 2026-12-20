@@ -166,7 +166,7 @@ describe('project task search on resume (T15267)', () => {
     const read = () => readMbxIntents(tasks, undefined, root);
     const first = await read();
     expect(run).toHaveBeenCalledTimes(1);
-    expect(run.mock.calls[0]?.[0]).toEqual([
+    expect(run).toHaveBeenCalledWith([
       'search',
       '--tasks',
       tasks.slice(0, 10).join(','),
