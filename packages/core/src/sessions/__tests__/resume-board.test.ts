@@ -1689,6 +1689,88 @@ exit 1
   },
 );
 
+it('probes just the fitted checkout page and returns the same records as an explicit page (T15293)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const paths = Array.from({ length: 58 }, (_, i) =>
+    join(root, 'tree-' + String(i).padStart(2, '0')),
+  );
+  const head = 'a'.repeat(40);
+  const trees = paths
+    .map((path, i) => `worktree ${path}\nHEAD ${head}\nbranch refs/heads/task/T${61000 + i}\n\n`)
+    .reverse()
+    .join('');
+  const probes: string[] = [];
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb], { cwd }) => {
+    if (verb === 'status') probes.push(cwd);
+    const timedOut = verb === 'status' && (cwd === paths[2] || cwd === paths[49]);
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + head
+          : verb === 'status' && cwd === paths[0]
+            ? '? draft.txt\0'
+            : '';
+    return {
+      code: timedOut ? null : 0,
+      stdout,
+      stderr: '',
+      timedOut,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+  const options = {
+    mbx: false,
+    readMergeQueue: async () => ({
+      available: true,
+      prs: queue.prs
+        .slice(0, 1)
+        .map((pr) => ({ ...pr, headRef: 'task/T61000', closes: ['T9001'] })),
+    }),
+  };
+  // An unpressured page keeps the normal default. PR joins belong to the final records once.
+  const small = await computeFittedResumeBoard(root, { ...options, state: 'active' });
+  expect(small.board.git?.coverage.returned).toBe(50);
+  expect(probes.sort()).toEqual(paths.slice(0, 50));
+  expect(small.board.git?.branches[0]?.prs).toHaveLength(1);
+  expect(small.board.git?.anomalies.filter((a) => a.kind === 'closes-mismatch')).toHaveLength(1);
+  probes.length = 0;
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 50; i++) {
+    const id = 'T' + (62000 + i);
+    await accessor.upsertSingleTask(
+      task(id, { status: 'blocked', position: -100 + i, title: id + ' ' + 'x'.repeat(1300) }),
+    );
+  }
+  const { board, withinBudget } = await computeFittedResumeBoard(root, options);
+  expect(withinBudget).toBe(true);
+  const limit = board.tasks?.coverage.limit;
+  expect(limit).toBe(25);
+  expect(probes.sort()).toEqual(paths.slice(0, limit));
+  expect(board.git?.branches[0]?.dirtyFiles).toBe(1);
+  expect(board.git?.coverage).toMatchObject({
+    returned: limit,
+    assessed: 24,
+    unassessed: 1,
+    truncated: true,
+  });
+  expect(board.warnings).toContain('git probes unavailable: status (1 checkout)');
+  probes.length = 0;
+  const explicit = await computeResumeBoard(root, { ...options, limit: 25 });
+  expect(board.tasks).toEqual(explicit.tasks);
+  expect(board.git).toEqual(explicit.git);
+  expect(probes.sort()).toEqual(paths.slice(0, 25));
+  probes.length = 0;
+  const next = await computeResumeBoard(root, {
+    ...options,
+    limit: 25,
+    gitCursor: board.git?.coverage.nextCursor ?? '',
+  });
+  expect(next.git.branches[0]?.worktreePath).toBe(paths[25]);
+  expect(probes.sort()).toEqual(paths.slice(25, 50));
+});
+
 it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const { readResumeGit } = await import('../resume-git.js');
