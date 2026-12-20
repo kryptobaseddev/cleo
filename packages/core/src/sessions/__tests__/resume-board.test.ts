@@ -1267,6 +1267,189 @@ it('collapses per-path git probe failures into one warning so a nearly full page
   ]);
 });
 
+it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX emits a scope warning', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const mbx = await import('../../orchestrate/agentmbx.js');
+  const headSha = 'd'.repeat(40);
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout:
+      verb === 'worktree'
+        ? `worktree ${join(root, 'wt-T9005')}\nHEAD ${headSha}\nbranch refs/heads/task/T9005\n\n`
+        : verb === 'for-each-ref'
+          ? `refs/heads/task/T9005 ${headSha}\nrefs/remotes/origin/main ${headSha}`
+          : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  await linkTaskPr(
+    root,
+    { taskId: 'T20000', prNumber: 77 },
+    { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+    { CLEO_AGENT_ID: 'agent-live' },
+  );
+
+  const searched: string[] = [];
+  const legacyRun: mbx.MbxRunner = async (args) => {
+    if (args.includes('--tasks')) {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
+    }
+    const taskId = args[1] ?? '';
+    searched.push(taskId);
+    if (taskId === 'T9001') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ1  2026-12-20T04:20Z  peer@host → me@host  [message]  Active T9001 mail',
+        stderr: '',
+      };
+    }
+    if (taskId === 'T9005') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ2  2026-12-20T04:21Z  peer@host → me@host  [message]  Branch-backed ready T9005 mail',
+        stderr: '',
+      };
+    }
+    if (taskId === 'T20000') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ3  2026-12-20T04:22Z  peer@host → me@host  [message]  PR-backed ready T20000 mail',
+        stderr: '',
+      };
+    }
+    return { missing: false, exitCode: 0, stdout: '[]', stderr: '' };
+  };
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(legacyRun);
+
+  const board = await computeResumeBoard(root, { prs: false });
+  expect(searched).toContain('T9001');
+  expect(searched).toContain('T9005');
+  expect(searched).toContain('T20000');
+  expect(board.tasks.items.find((t) => t.id === 'T9001')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: Active T9001 mail' }),
+  );
+  expect(board.tasks.items.find((t) => t.id === 'T9005')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: Branch-backed ready T9005 mail' }),
+  );
+  expect(board.tasks.items.find((t) => t.id === 'T20000')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: PR-backed ready T20000 mail' }),
+  );
+  const scopeWarnings = board.warnings.filter((w) => w.includes('cannot verify project scope'));
+  expect(scopeWarnings).toHaveLength(1);
+
+  // Contrast: a fatal global outage (e.g. unbound lease) still skips the follow-up fetch.
+  searched.length = 0;
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args) => {
+    if (args.includes('--tasks')) {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
+    }
+    searched.push(args[1] ?? '');
+    return {
+      missing: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'agentmbx: no current identity lease belongs to this caller.',
+    };
+  });
+  const outage = await computeResumeBoard(root, { prs: false });
+  expect(searched).toEqual(['T9001']);
+  expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
+});
+
+it.skipIf(process.platform === 'win32')(
+  'runs gh pr list in resolveEvidenceExecutionRoot for CLEO_EVIDENCE_GIT_ROOT, evidence.gitRoot, and nested repos',
+  async () => {
+    const { realpath } = await import('node:fs/promises');
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    const bounded = await import('../../git/bounded-git.js');
+    vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      overflowed: false,
+      spawnError: null,
+    });
+
+    const binDir = join(root, 'fake-gh-bin');
+    const cwdLog = join(root, 'gh-cwd.log');
+    await mkdir(binDir, { recursive: true });
+    const prPayload = JSON.stringify([
+      {
+        number: 88,
+        headRefOid: 'e'.repeat(40),
+        headRefName: 'task/T9001',
+        isCrossRepository: false,
+        body: 'Closes: T9001 AC1',
+        labels: [],
+      },
+    ]);
+    await writeFile(
+      join(binDir, 'gh'),
+      `#!/bin/sh
+if [ "$1 $2" = "pr list" ]; then
+  pwd -P >> ${JSON.stringify(cwdLog)}
+  printf '%s' ${JSON.stringify(prPayload)}
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', `${binDir}:${process.env.PATH ?? ''}`);
+
+    const makeRepo = async (dir: string) => {
+      await mkdir(dir, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      return realpath(dir);
+    };
+
+    // 1. Nested single child git repository under a non-git CLEO root.
+    const nestedDir = await makeRepo(join(root, 'nested-repo'));
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-nested'),
+    });
+    const nestedBoard = await computeResumeBoard(root, { mbx: false });
+    expect(nestedBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    // 2. Declared evidence.gitRoot in .cleo/project-context.json.
+    const configuredDir = await makeRepo(join(root, 'configured-repo'));
+    await writeFile(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { gitRoot: 'configured-repo' } }),
+    );
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-config'),
+    });
+    const configBoard = await computeResumeBoard(root, { mbx: false });
+    expect(configBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    // 3. Explicit CLEO_EVIDENCE_GIT_ROOT env override.
+    const envDir = await makeRepo(join(root, 'env-repo'));
+    vi.stubEnv('CLEO_EVIDENCE_GIT_ROOT', envDir);
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-env'),
+    });
+    const envBoard = await computeResumeBoard(root, { mbx: false });
+    expect(envBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    const recordedCwds = (await readFile(cwdLog, 'utf8')).trim().split('\n');
+    expect(recordedCwds).toEqual([nestedDir, configuredDir, envDir]);
+  },
+);
+
 it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
   const bounded = await import('../../git/bounded-git.js');
   const { readResumeGit } = await import('../resume-git.js');

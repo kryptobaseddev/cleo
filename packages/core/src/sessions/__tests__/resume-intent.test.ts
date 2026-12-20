@@ -710,4 +710,82 @@ process.stdout.write(${JSON.stringify(capture)});
       ]);
     },
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'hashes the resolveAgentMbxBin launcher so upgrading ~/.local/share/agentmbx/bin/agentmbx invalidates the cache',
+    async () => {
+      const paths = await import('@cleocode/paths');
+      const platform = paths.getCleoPlatformPaths();
+      vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+
+      const fakeHome = join(root, 'home');
+      const launcherDir = join(fakeHome, '.local', 'share', 'agentmbx', 'bin');
+      const pathDir = join(root, 'path-bin');
+      await mkdir(launcherDir, { recursive: true });
+      await mkdir(pathDir, { recursive: true });
+
+      const launcher = join(launcherDir, 'agentmbx');
+      const decoy = join(pathDir, 'agentmbx');
+      const logFile = join(root, 'launcher-calls.log');
+
+      // Decoy on PATH stays untouched across the upgrade to prove identity hashes the real launcher.
+      await writeFile(decoy, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+      await writeFile(
+        launcher,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv.includes('--tasks')) {
+  process.stderr.write("agentmbx: Unknown option '--tasks'\\n");
+  process.exit(2);
+}
+process.stderr.write('agentmbx: no current identity lease belongs to this caller.\\n');
+process.exit(1);
+`,
+        { mode: 0o700 },
+      );
+
+      vi.stubEnv('HOME', fakeHome);
+      vi.stubEnv('CLEO_AGENTMBX_BIN', '');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+      vi.stubEnv('PATH', `${pathDir}:${process.env['PATH'] ?? ''}`);
+
+      expect((await readMbxIntents(['T100'], undefined, root)).warning).toMatch(/lease/);
+      expect((await readMbxIntents(['T100'], undefined, root)).warning).toMatch(/lease/);
+      expect(
+        (await readFile(logFile, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((r) => JSON.parse(r) as string[]),
+      ).toEqual([
+        ['search', '--tasks', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+        ['search', 'T100', '--project', root, '--json'],
+      ]);
+
+      // Upgrade ONLY the ~/.local/share/agentmbx/bin/agentmbx launcher (decoy on PATH unchanged).
+      const capture = JSON.stringify({
+        schema: 'mbx.task-search/v1',
+        results: [{ task: 'T100', message: null }],
+      });
+      await writeFile(
+        launcher,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(${JSON.stringify(capture)});
+`,
+        { mode: 0o700 },
+      );
+      const upgraded = await readMbxIntents(['T100'], undefined, root);
+      expect(upgraded.warning).toBeNull();
+      expect(
+        (await readFile(logFile, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((r) => JSON.parse(r) as string[])
+          .at(-1),
+      ).toEqual(['search', '--tasks', 'T100', '--project', root, '--json']);
+    },
+  );
 });

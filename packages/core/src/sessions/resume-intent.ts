@@ -510,8 +510,7 @@ function mailboxFailure(result: MbxRunResult): string {
  * `--tasks` (static CLI flag capability only; leases and messages are NEVER
  * cached and are always checked live on every resume).
  */
-async function mbxBinaryIdentity(): Promise<string> {
-  const configured = process.env['CLEO_AGENTMBX_BIN']?.trim() || 'agentmbx';
+async function mbxBinaryIdentity(configured: string): Promise<string> {
   const pathEnv = process.env['PATH'] ?? '';
   let resolvedPath = configured;
   if (!configured.includes('/') && !configured.includes('\\')) {
@@ -519,9 +518,11 @@ async function mbxBinaryIdentity(): Promise<string> {
       if (!dir) continue;
       const candidate = join(dir, configured);
       try {
-        await stat(candidate);
-        resolvedPath = candidate;
-        break;
+        const info = await stat(candidate);
+        if (info.isFile()) {
+          resolvedPath = candidate;
+          break;
+        }
       } catch {
         // continue searching PATH
       }
@@ -566,9 +567,12 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
   const unavailable = (why: string) => ({
     byTask: new Map<string, ResumeIntentEntry>(),
     warning: `mbx threads: not read (${why})`,
+    unavailable: true,
   });
   try {
-    const { runAgentMbx, runnerOf } = await import('../orchestrate/agentmbx.js');
+    const { resolveAgentMbxBin, runAgentMbx, runnerOf } = await import(
+      '../orchestrate/agentmbx.js'
+    );
     // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
     const run = runnerOf();
     const isRealRunner = run === runAgentMbx;
@@ -594,9 +598,10 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
         byTask,
         warning:
           'mbx threads: legacy search may be incomplete and cannot verify project scope. Upgrade AgentMBX for mbx.task-search/v1',
+        unavailable: false,
       };
     };
-    const identity = isRealRunner ? await mbxBinaryIdentity() : null;
+    const identity = isRealRunner ? await mbxBinaryIdentity(resolveAgentMbxBin()) : null;
     if (identity && (await readMbxNoTasksCache(identity))) {
       return await runLegacySearch();
     }
@@ -608,7 +613,7 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
     if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
     const byTask = decodeTaskSearch(result.stdout, tasks);
     return byTask
-      ? { byTask, warning: null }
+      ? { byTask, warning: null, unavailable: false }
       : unavailable('invalid mbx.task-search/v1 response, check AgentMBX version');
   } catch {
     return unavailable('agentmbx search unavailable');
@@ -625,20 +630,24 @@ export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | nu
  * @param ids - In-flight task ids in page order.
  * @param reader - Optional per-task reader.
  * @param projectRoot - Root of the board being resumed.
- * @returns Visible entries keyed by task and a warning for an unavailable source.
+ * @returns Visible entries keyed by task, any warning, and whether the mailbox itself was unavailable.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
   projectRoot?: string,
-): Promise<{ byTask: Map<string, ResumeIntentEntry>; warning: string | null }> {
+): Promise<{
+  byTask: Map<string, ResumeIntentEntry>;
+  warning: string | null;
+  unavailable: boolean;
+}> {
   const byTask = new Map<string, ResumeIntentEntry>();
   const tasks = [...new Set(ids)].slice(0, MBX_TASKS_MAX);
-  if (!tasks.length) return { byTask, warning: null };
+  if (!tasks.length) return { byTask, warning: null, unavailable: false };
   if (!reader)
     return projectRoot
       ? searchTaskMail(tasks, projectRoot)
-      : { byTask, warning: 'mbx threads: project root unavailable' };
+      : { byTask, warning: 'mbx threads: project root unavailable', unavailable: true };
   const deadline = Date.now() + 2000;
   const results = await Promise.allSettled(
     tasks.map(async (id) => withDeadline(reader(id), deadline)),
@@ -650,5 +659,5 @@ export async function readMbxIntents(
       warning ??= `mbx threads: not read (${error instanceof Error ? error.message : String(error)})`;
     } else if (result.value) byTask.set(tasks[i]!, result.value);
   }
-  return { byTask, warning };
+  return { byTask, warning, unavailable: false };
 }

@@ -591,6 +591,10 @@ async function closeOrphans(
     }
     // Judged before the slow reads above: re-check right before the first write.
     if (!(await stillOrphaned(projectRoot, session, leases, opts))) continue;
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     if (handoffJson !== null) {
       try {
         await insertHandoffEntry(session.id, handoffJson, projectRoot);
@@ -1211,26 +1215,32 @@ export async function reconcileOnResume(
   projectRoot: string,
   opts: OrphanProbeOptions = {},
 ): Promise<ResumeRecovery> {
+  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  if (isExpired()) {
+    opts.onDeadlineExceeded?.();
+    return { closed: [], kept: [], failed: [], continued: null, released: [] };
+  }
   const bound = opts.callerSessionId
     ? null
     : await soft(() => resolveBoundSession(projectRoot), null);
   const callerSessionId = opts.callerSessionId ?? bound?.session.id ?? null;
   const caller = harnessSignature(opts.keys ?? resolveTerminalKeys());
   const outcome = await closeOrphans(projectRoot, { ...opts, callerSessionId }, caller);
-  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
-  if (outcome.timedOut || isExpired()) {
+  let continued: ResumeRecovery['continued'] = null;
+  const expire = (keptList: ResumeRecovery['kept'] = outcome.kept): ResumeRecovery => {
     opts.onDeadlineExceeded?.();
     return {
       closed: outcome.closed.map((r) => r.view),
-      kept: outcome.kept,
+      kept: keptList,
       failed: outcome.failed,
-      continued: null,
+      continued,
       released: [],
     };
-  }
-  let continued: ResumeRecovery['continued'] = null;
+  };
+  if (outcome.timedOut || isExpired()) return expire();
   if (callerSessionId && caller.harness !== null) {
     const match = await continuableOrphan(projectRoot, caller, outcome.closed);
+    if (isExpired()) return expire();
     if (match) {
       const agentId = bound?.session.agentIdentifier ?? process.env['CLEO_AGENT_ID'] ?? null;
       const { adopted } = await adoptOrphanClaims(projectRoot, match.view.sessionId, {
@@ -1240,6 +1250,7 @@ export async function reconcileOnResume(
       continued = { sessionId: match.view.sessionId, adopted };
     }
   }
+  if (isExpired()) return expire();
   const { listUnownedClaims, releaseUnownedClaims } = await import(
     '../task-work/unowned-claims.js'
   );
@@ -1253,17 +1264,21 @@ export async function reconcileOnResume(
   const unowned = (await listUnownedClaims(projectRoot, window)).items.filter(
     (c) => c.sessionId !== callerSessionId && !failedHolders.has(c.sessionId),
   );
+  if (isExpired()) return expire();
   const holders = [...new Set(unowned.map((c) => c.sessionId))];
   const { sessionsHeldByAgents } = await import('./index.js');
   const byAgent = await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive);
+  if (isExpired()) return expire();
   const gone = new Set<string>();
   const kept = [...outcome.kept];
   for (const holder of holders) {
+    if (isExpired()) return expire(kept);
     if (byAgent.has(holder)) continue;
     if (await isSessionProvenGone(holder, projectRoot, opts.isHarnessLive)) {
       gone.add(holder);
       continue;
     }
+    if (isExpired()) return expire(kept);
     const verdict = (
       await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive, {
         judgeWorktreeByProcess: true,
@@ -1274,6 +1289,7 @@ export async function reconcileOnResume(
       kept.push({ sessionId: holder, reason: 'liveness-unknown', claims });
     }
   }
+  if (isExpired()) return expire(kept);
   const taskIds = unowned.filter((c) => gone.has(c.sessionId)).map((c) => c.taskId);
   const released =
     taskIds.length > 0

@@ -1005,15 +1005,9 @@ async function readQueueSource(
   }
   // Check the 30 s PR cache and run the async `gh pr list` directly in the parent
   // so truncated boards and cache hits never pay for a forked Node process.
-  const [
-    { resumePrCache },
-    { parseMergeDirectives },
-    { ghMergeTrainGitHub },
-    { ghQueryTimeoutMs },
-  ] = await Promise.all([
+  const [{ resumePrCache }, { parseMergeDirectives }, { ghQueryTimeoutMs }] = await Promise.all([
     import('./resume-intent.js'),
     import('../tasks/merge-close.js'),
-    import('../tasks/merge-train.js'),
     import('../release/github-pr.js'),
   ]);
   const cache = resumePrCache(root, prCacheScope());
@@ -1022,9 +1016,16 @@ async function readQueueSource(
   if (cached?.open) {
     open = cached.open;
   } else {
+    const [{ ghMergeTrainGitHub }, { resolveEvidenceExecutionRoot }] = await Promise.all([
+      import('../tasks/merge-train.js'),
+      import('../tasks/evidence.js'),
+    ]);
     const timeoutMs = Math.min(2000, ghQueryTimeoutMs());
     const abort = new AbortController();
-    const github = ghMergeTrainGitHub(root, { timeoutMs, signal: abort.signal });
+    const github = ghMergeTrainGitHub(resolveEvidenceExecutionRoot(root), {
+      timeoutMs,
+      signal: abort.signal,
+    });
     try {
       const result = await withDeadline(github.openPrs(), Date.now() + timeoutMs);
       if (typeof result === 'symbol') {
@@ -1281,12 +1282,16 @@ async function readResumeBoardSnapshot(
     (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
   const readMailbox = (targetIds: string[]) =>
     options.mbx === false
-      ? Promise.resolve({ byTask: new Map<string, ResumeIntentEntry>(), warning: null })
+      ? Promise.resolve({
+          byTask: new Map<string, ResumeIntentEntry>(),
+          warning: null,
+          unavailable: false,
+        })
       : guarded(
           warnings,
           'mbx threads',
           () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot),
-          { byTask: new Map<string, ResumeIntentEntry>(), warning: null },
+          { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: true },
         );
 
   // Read the first page keyset from SQLite so AgentMBX, linked PRs and orphan
@@ -1477,32 +1482,39 @@ async function readResumeBoardSnapshot(
   );
   const mbxRead = (async () => {
     if (options.mbx === false) {
-      return { byTask: new Map<string, ResumeIntentEntry>(), warning: null };
+      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
     }
     const targetIds = inFlight.slice(0, MBX_TASKS_MAX);
     if (targetIds.length === 0) {
-      return { byTask: new Map<string, ResumeIntentEntry>(), warning: null };
+      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
     }
     const earlySet = new Set(earlyMbxIds);
     const missingIds = targetIds.filter((id) => !earlySet.has(id));
     const base = earlyMailbox
       ? await earlyMailbox
-      : { byTask: new Map<string, ResumeIntentEntry>(), warning: null };
+      : { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: false };
     const byTask = new Map<string, ResumeIntentEntry>();
     for (const id of targetIds) {
       const hit = base.byTask.get(id);
       if (hit) byTask.set(id, hit);
     }
-    let warning = base.warning;
+    const mbxWarnings: string[] = [];
+    const pushWarning = (w: string | null) => {
+      if (w && !mbxWarnings.includes(w)) mbxWarnings.push(w);
+    };
+    pushWarning(base.warning);
+    // Only skip the follow-up fetch on a global mailbox outage; a non-fatal
+    // warning (such as legacy AgentMBX scope limitations) must still read mail
+    // for branch- or PR-backed ready and proposed tasks (T15265).
     const shouldFetchMissing =
       missingIds.length > 0 &&
-      (!earlyMailbox || warning === null || options.readMbxIntent !== undefined);
+      (!earlyMailbox || !base.unavailable || options.readMbxIntent !== undefined);
     if (shouldFetchMissing) {
       const extra = await readMailbox(missingIds);
       for (const [id, hit] of extra.byTask) byTask.set(id, hit);
-      warning ??= extra.warning;
+      pushWarning(extra.warning);
     }
-    return { byTask, warning };
+    return { byTask, warnings: mbxWarnings };
   })();
 
   const [inventory, queueRead, backgroundJobs, continuity, commits, decisions, mbx] =
@@ -1515,7 +1527,7 @@ async function readResumeBoardSnapshot(
       decisionsRead,
       mbxRead,
     ]);
-  if (mbx.warning) warnings.push(mbx.warning);
+  for (const warning of mbx.warnings) warnings.push(warning);
   const mergeQueue = queueRead.queue;
   const git =
     inventory?.git ??
