@@ -1,45 +1,51 @@
 /**
  * Integration tests for pinned CI scope-gate manifests across `pr:` evidence,
- * `ci:` evidence, and the `merge-close` sweep (D11295, T15241).
+ * `ci:` evidence, and the real `merge-close` sweep (D11295, T15241).
  *
  * Covers:
  * - AC2: a docs-only PR whose heavy jobs are not applicable closes its task
- *   through the sweep using the verified scope manifest.
+ *   through the real sweep (`defaultMergeCloseDeps.record` + `complete`) using
+ *   the verified scope manifest.
  * - AC3: code and mixed diffs still require their declared jobs; missing,
- *   failed, cancelled, pending, unreadable, or classifier-error results never
- *   become not-applicable.
- * - AC4: pr and ci evidence consume the same scope result and persist its run
- *   id and manifest SHA without weakening existing code-root and workflow-edit
- *   rules.
- * - AC5: faithful reproduction of hub T129 (PR #224) and T179 (PR #226)
- *   closing through the normal sweep without running heavy docs CI and without
- *   an owner override (including historical `workflow_dispatch` backfill).
+ *   failed, cancelled, pending, unreadable, or classifier-error results — and
+ *   every combination of failed/cancelled/pending with missing required checks
+ *   — never become not-applicable.
+ * - AC4: pr and ci evidence consume the same scope result, key cache entries
+ *   on every pin field (`name`, `app`, `workflow`, `artifact`, `codeRoots`,
+ *   `allowBackfill`), re-verify when any pin changes, and persist identical
+ *   run id and manifest SHA without weakening code-root or workflow-edit rules.
+ * - AC5: faithful end-to-end reproduction of hub T129 (PR #224) and T179
+ *   (PR #226, historical `workflow_dispatch` backfill) closing through the
+ *   real merge sweep with no heavy docs CI and no owner override.
  *
  * @task T15241
  * @epic T15238
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EvidenceValidationContext, ReviewVerdict, Task } from '@cleocode/contracts';
+import type { CiScopeGateConfig } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifest } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../../tasks/add.js';
 import {
-  type MergeCloseDeps,
+  defaultMergeCloseDeps,
   type MergedPrRecord,
   sweepMergedClosures,
 } from '../../tasks/merge-close.js';
+import { acTextSha256, REVIEW_VERDICT_ACTION } from '../../tasks/review-verdict.js';
 import { type CommitCheck, resolveCiEvidenceAtom } from '../ci-evidence.js';
 import {
+  ciScopeGatePinKey,
   computeScopeManifestSha256,
   type ResolveCiScopeManifestDeps,
-  type ScopeRunRecord,
 } from '../ci-scope-manifest.js';
-import { resolvePrEvidenceAtom } from '../pr-evidence.js';
+import { evaluateRollup, resolvePrEvidenceAtom } from '../pr-evidence.js';
 
 const SCOPE_WORKFLOW = '.github/workflows/ci-scope-gate.yml';
 const HEAVY_WORKFLOW = '.github/workflows/ci.yml';
@@ -50,41 +56,51 @@ const HEAD_226 = 'd'.repeat(40);
 const MERGE_226 = 'e'.repeat(40);
 const WF_DEF_SHA = 'f'.repeat(40);
 
-/** Matches `/Users/keatonhoskins/projects/roblox-studio-games/.cleo/project-context.json` + pinned scope gate. */
-const ROBLOX_CONTEXT: Record<string, unknown> = {
-  schemaVersion: '1.0.0',
-  detectedAt: '2026-12-20T00:00:00Z',
-  projectTypes: ['unknown'],
-  monorepo: false,
-  evidence: {
-    ciSatisfies: true,
-    ciChecks: {
-      tests: ['check'],
-      qa: ['check'],
-      jobs: {
-        tests: ['check'],
-        qa: ['check'],
-      },
-    },
-    ciScopeGate: {
-      name: 'CI Scope Gate',
-      app: 'github-actions',
-      workflow: SCOPE_WORKFLOW,
-      artifact: 'ci-scope-manifest',
-      codeRoots: ['src/'],
-      allowBackfill: true,
-    },
-  },
-  release: {
-    prRequiredWorkflows: [
-      {
-        name: 'check',
-        app: 'github-actions',
-        workflow: HEAVY_WORKFLOW,
-      },
-    ],
-  },
+const BASE_SCOPE_GATE: CiScopeGateConfig = {
+  name: 'CI Scope Gate',
+  app: 'github-actions',
+  workflow: SCOPE_WORKFLOW,
+  artifact: 'ci-scope-manifest',
+  codeRoots: ['src/'],
+  allowBackfill: true,
 };
+
+/** Matches `/Users/keatonhoskins/projects/roblox-studio-games/.cleo/project-context.json` + pinned scope gate. */
+function makeRobloxContext(
+  scopeGate: Record<string, unknown> | null = { ...BASE_SCOPE_GATE },
+  requiredWorkflows: Array<Record<string, unknown>> = [
+    {
+      name: 'check',
+      app: 'github-actions',
+      workflow: HEAVY_WORKFLOW,
+    },
+  ],
+): Record<string, unknown> {
+  const requiredNames = requiredWorkflows.map((w) => String(w.name));
+  return {
+    schemaVersion: '1.0.0',
+    detectedAt: '2026-12-20T00:00:00Z',
+    projectTypes: ['unknown'],
+    monorepo: false,
+    evidence: {
+      ciSatisfies: true,
+      ciChecks: {
+        tests: requiredNames,
+        qa: requiredNames,
+        jobs: {
+          tests: requiredNames,
+          qa: requiredNames,
+        },
+      },
+      ...(scopeGate !== null ? { ciScopeGate: scopeGate } : {}),
+    },
+    release: {
+      prRequiredWorkflows: requiredWorkflows,
+    },
+  };
+}
+
+const ROBLOX_CONTEXT = makeRobloxContext();
 
 function makeTask(id: string, files: string[], labels: string[] = ['docs']): Task {
   return {
@@ -161,6 +177,93 @@ function toBytes(manifest: CiScopeManifest): Buffer {
   return Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf-8');
 }
 
+describe('evaluateRollup precedence — failure and pending always beat missing (AC3)', () => {
+  const required = ['check', 'lint'];
+
+  it.each([
+    {
+      label: 'failed + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }],
+      expected: 'failed',
+    },
+    {
+      label: 'cancelled + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' }],
+      expected: 'failed',
+    },
+    {
+      label: 'timed_out + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'TIMED_OUT' }],
+      expected: 'failed',
+    },
+    {
+      label: 'action_required + missing',
+      rollup: [
+        { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'ACTION_REQUIRED' },
+      ],
+      expected: 'failed',
+    },
+    {
+      label: 'pending (in_progress) + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: null }],
+      expected: 'pending',
+    },
+    {
+      label: 'pending (queued) + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'QUEUED', conclusion: null }],
+      expected: 'pending',
+    },
+    {
+      label: 'failed + pending',
+      rollup: [
+        { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+        { name: 'lint', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: null },
+      ],
+      expected: 'failed',
+    },
+    {
+      label: 'cancelled + pending',
+      rollup: [
+        { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' },
+        { name: 'lint', workflowName: 'ci', status: 'QUEUED', conclusion: null },
+      ],
+      expected: 'failed',
+    },
+    {
+      label: 'failed + pending + missing (3 required)',
+      rollup: [
+        { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+        { name: 'lint', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: null },
+      ],
+      requiredOverride: ['check', 'lint', 'typecheck'],
+      expected: 'failed',
+    },
+    {
+      label: 'cancelled + pending + missing (3 required)',
+      rollup: [
+        { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' },
+        { name: 'lint', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: null },
+      ],
+      requiredOverride: ['check', 'lint', 'typecheck'],
+      expected: 'failed',
+    },
+    {
+      label: 'completed with null conclusion (unreadable) + missing',
+      rollup: [{ name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: null }],
+      expected: 'failed',
+    },
+    {
+      label: 'only missing (no failures, no pending)',
+      rollup: [],
+      expected: 'missing',
+    },
+  ])('$label => checksStatus=$expected', ({ rollup, requiredOverride, expected }) => {
+    const res = evaluateRollup(rollup, requiredOverride ?? required, { prNumber: 224 });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.checksStatus).toBe(expected);
+  });
+});
+
 describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () => {
   let root: string;
 
@@ -235,6 +338,7 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
     expect(prRes.scopeManifest).toEqual({
       runId,
       manifestSha256: expectedSha256,
+      name: BASE_SCOPE_GATE.name,
       workflow: SCOPE_WORKFLOW,
       app: 'github-actions',
       event: 'push',
@@ -244,6 +348,7 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
         qaPassed: 'not-applicable',
       },
       workflowDefinitionSha: WF_DEF_SHA,
+      pinKey: ciScopeGatePinKey(BASE_SCOPE_GATE),
     });
 
     // Now resolve ci:224 — hits PR cache, reuses the exact same scopeManifest with ZERO extra downloads!
@@ -505,6 +610,28 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
         expectedPattern: /artifact expired/i,
       },
       {
+        label: 'unreadable corrupt JSON',
+        deps: {
+          fetchCommitScopeRuns: async () => ({
+            ok: true,
+            runs: [
+              {
+                runId: 16,
+                checkName: 'CI Scope Gate',
+                appSlug: 'github-actions',
+                workflowPath: SCOPE_WORKFLOW,
+                event: 'push',
+                headSha: MERGE_224,
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ],
+          }),
+          fetchManifestBytes: async () => ({ ok: true, rawBytes: Buffer.from('{bad-json') }),
+        },
+        expectedPattern: /not valid JSON/i,
+      },
+      {
         label: 'classifier error',
         deps: {
           fetchCommitScopeRuns: async () => ({
@@ -557,10 +684,14 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
     }
   });
 
-  it('refuses a docs-only PR when a required heavy check actually ran and FAILED (AC3)', async () => {
+  it('refuses failed, cancelled, pending, or unreadable required checks paired with absent sibling checks — failure always wins (AC3)', async () => {
+    const twoRequiredContext = makeRobloxContext({ ...BASE_SCOPE_GATE }, [
+      { name: 'check', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+      { name: 'lint', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+    ]);
     const manifest = makeManifest();
     const rawBytes = toBytes(manifest);
-    const scopeDeps: ResolveCiScopeManifestDeps = {
+    const validScopeDeps: ResolveCiScopeManifestDeps = {
       fetchCommitScopeRuns: async () => ({
         ok: true,
         runs: [
@@ -580,12 +711,91 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
       readWorkflowDefinitionSha: () => WF_DEF_SHA,
       readFirstParentSha: () => BASE_SHA,
     };
-    const res = await resolvePrEvidenceAtom(
-      224,
-      { storeRoot: root, executionRoot: root },
+    const roots = { storeRoot: root, executionRoot: root };
+
+    const badCombinations: Array<{
+      label: string;
+      headRollup: Array<Record<string, unknown>>;
+      mergeChecks:
+        | { ok: true; checks: Array<Record<string, unknown>> }
+        | { ok: false; reason: string };
+      expectedStatus: 'failed' | 'pending';
+    }> = [
       {
+        label: 'head: 1 failed + 1 missing; merge: all missing',
+        headRollup: [
+          { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+        ],
+        mergeChecks: { ok: true, checks: [] },
+        expectedStatus: 'failed',
+      },
+      {
+        label: 'head: 1 cancelled + 1 missing; merge: all missing',
+        headRollup: [
+          { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' },
+        ],
+        mergeChecks: { ok: true, checks: [] },
+        expectedStatus: 'failed',
+      },
+      {
+        label: 'head: 1 timed_out + 1 missing; merge: all missing',
+        headRollup: [
+          { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'TIMED_OUT' },
+        ],
+        mergeChecks: { ok: true, checks: [] },
+        expectedStatus: 'failed',
+      },
+      {
+        label: 'head: 1 pending + 1 missing; merge: all missing',
+        headRollup: [
+          { name: 'check', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: null },
+        ],
+        mergeChecks: { ok: true, checks: [] },
+        expectedStatus: 'pending',
+      },
+      {
+        label: 'head: all missing; merge: 1 failed + 1 missing',
+        headRollup: [],
+        mergeChecks: {
+          ok: true,
+          checks: [
+            { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+          ],
+        },
+        expectedStatus: 'failed',
+      },
+      {
+        label: 'head: all missing; merge: 1 cancelled + 1 missing',
+        headRollup: [],
+        mergeChecks: {
+          ok: true,
+          checks: [
+            { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'CANCELLED' },
+          ],
+        },
+        expectedStatus: 'failed',
+      },
+      {
+        label: 'head: all missing; merge: 1 pending + 1 missing',
+        headRollup: [],
+        mergeChecks: {
+          ok: true,
+          checks: [{ name: 'check', workflowName: 'ci', status: 'QUEUED', conclusion: null }],
+        },
+        expectedStatus: 'pending',
+      },
+      {
+        label: 'head: all missing; merge: unreadable API error',
+        headRollup: [],
+        mergeChecks: { ok: false, reason: 'gh api check-runs returned HTTP 502' },
+        expectedStatus: 'failed',
+      },
+    ];
+
+    for (const combo of badCombinations) {
+      const prRes = await resolvePrEvidenceAtom(224, roots, {
         bypassCache: true,
-        projectContext: ROBLOX_CONTEXT,
+        projectContext: twoRequiredContext,
         fetchGhPrPayload: async () => ({
           ok: true,
           payload: makePrPayload({
@@ -595,21 +805,367 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
             title: 'docs(T129): docs',
             body: 'Closes: T129 AC1',
             changedPaths: ['docs/architecture/ohio-extraction.md'],
-            rollup: [
-              { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
-            ],
+            rollup: combo.headRollup,
           }),
         }),
-        fetchGhCommitCheckRuns: async () => ({
-          ok: true,
-          checks: [
-            { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
-          ],
-        }),
-        scopeManifestDeps: scopeDeps,
+        fetchGhCommitCheckRuns: async () => combo.mergeChecks,
+        scopeManifestDeps: validScopeDeps,
+      });
+      expect(prRes.ok, `pr: combo "${combo.label}" must NEVER become N/A`).toBe(false);
+      if (!prRes.ok) {
+        expect(prRes.checksStatus).toContain(combo.expectedStatus);
+      }
+    }
+
+    // Also prove ci-evidence refuses failed / cancelled / pending (even with unknown app/workflow) + missing sibling, AND unreadable head checks!
+    const task = makeTask('T129', ['docs/architecture/ohio-extraction.md']);
+    const validPr: Awaited<ReturnType<typeof resolvePrEvidenceAtom>> = {
+      ok: true,
+      prNumber: 224,
+      mergeCommitSha: MERGE_224,
+      mergedAt: '2030-01-01T12:00:00Z',
+      successCount: 1,
+      totalChecks: 1,
+      cacheHit: false,
+      title: 'docs(T129): docs',
+      body: 'Closes: T129 AC1',
+      headRefName: 'docs/pr-224',
+      headRefOid: HEAD_224,
+      changedPaths: ['docs/architecture/ohio-extraction.md'],
+      changedFileCount: 1,
+      scopeManifest: {
+        runId: 21,
+        manifestSha256: computeScopeManifestSha256(rawBytes),
+        name: BASE_SCOPE_GATE.name,
+        workflow: SCOPE_WORKFLOW,
+        app: 'github-actions',
+        event: 'push',
+        classification: 'docs-only',
+        gateVerdicts: { testsPassed: 'not-applicable', qaPassed: 'not-applicable' },
+        workflowDefinitionSha: WF_DEF_SHA,
+        pinKey: ciScopeGatePinKey(BASE_SCOPE_GATE),
       },
-    );
-    expect(res.ok).toBe(false);
+    };
+
+    const ciBadChecks: Array<{ label: string; merge: CommitCheck[]; headFail?: boolean }> = [
+      {
+        label: 'ci: 1 failed + 1 missing',
+        merge: [
+          {
+            name: 'check',
+            source: 'check-run',
+            status: 'completed',
+            conclusion: 'failure',
+            headSha: MERGE_224,
+            id: 1,
+            appSlug: 'github-actions',
+            workflowPath: HEAVY_WORKFLOW,
+            event: 'push',
+          },
+        ],
+      },
+      {
+        label: 'ci: 1 cancelled + 1 missing',
+        merge: [
+          {
+            name: 'check',
+            source: 'check-run',
+            status: 'completed',
+            conclusion: 'cancelled',
+            headSha: MERGE_224,
+            id: 2,
+            appSlug: 'github-actions',
+            workflowPath: HEAVY_WORKFLOW,
+            event: 'push',
+          },
+        ],
+      },
+      {
+        label: 'ci: 1 pending (unknown app/workflow) + 1 missing',
+        merge: [
+          {
+            name: 'check',
+            source: 'check-run',
+            status: 'in_progress',
+            conclusion: null,
+            headSha: MERGE_224,
+            id: 3,
+          },
+        ],
+      },
+      {
+        label: 'ci: unreadable PR head checks',
+        merge: [],
+        headFail: true,
+      },
+    ];
+
+    for (const c of ciBadChecks) {
+      const ciRes = await resolveCiEvidenceAtom(224, roots, {
+        context: makeContext(task, ['testsPassed', 'qaPassed']),
+        projectContext: twoRequiredContext,
+        resolvePr: async () => validPr,
+        fetchChecks: async (sha) => {
+          if (sha === HEAD_224 && c.headFail) {
+            return { ok: false, reason: 'gh api head checks failed' };
+          }
+          return { ok: true, checks: sha === MERGE_224 ? c.merge : [] };
+        },
+        treeOf: (sha) => (sha === MERGE_224 || sha === HEAD_224 ? '1'.repeat(40) : null),
+        firstParentOf: () => BASE_SHA,
+        isAncestor: () => true,
+        onDefaultBranch: () => ({ ref: 'origin/main', landed: true }),
+        scopeManifestDeps: validScopeDeps,
+      });
+      expect(ciRes.ok, `ci: case "${c.label}" must NEVER become N/A`).toBe(false);
+    }
+  });
+
+  it('keys PR cache on every evidence.ciScopeGate pin field and re-verifies in both pr: and ci: when any pin changes (AC4)', async () => {
+    const roots = { storeRoot: root, executionRoot: root };
+    const manifest224 = makeManifest();
+    const bytes224 = toBytes(manifest224);
+    const manifest226 = makeManifest({
+      prNumber: 226,
+      event: 'workflow_dispatch',
+      headSha: HEAD_226,
+      mergeSha: MERGE_226,
+      changedPaths: ['docs/design/economy.md'],
+      backfill: true,
+    });
+    const bytes226 = toBytes(manifest226);
+
+    let downloads224 = 0;
+    const scopeDeps: ResolveCiScopeManifestDeps = {
+      fetchCommitScopeRuns: async (sha) => ({
+        ok: true,
+        runs:
+          sha === MERGE_224
+            ? [
+                {
+                  runId: 224100,
+                  checkName: 'CI Scope Gate',
+                  appSlug: 'github-actions',
+                  appId: 15368,
+                  workflowPath: SCOPE_WORKFLOW,
+                  event: 'push',
+                  headBranch: 'main',
+                  defaultBranch: 'main',
+                  headSha: MERGE_224,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ]
+            : [],
+      }),
+      fetchBackfillRuns: async () => ({
+        ok: true,
+        runs: [
+          {
+            runId: 226100,
+            checkName: 'CI Scope Gate',
+            appSlug: 'github-actions',
+            appId: 15368,
+            workflowPath: SCOPE_WORKFLOW,
+            event: 'workflow_dispatch',
+            headBranch: 'main',
+            defaultBranch: 'main',
+            headSha: '9'.repeat(40),
+            status: 'completed',
+            conclusion: 'success',
+            displayTitle: `CI Scope Backfill PR #226 (${MERGE_226})`,
+          },
+        ],
+      }),
+      fetchManifestBytes: async (runId, artifactName) => {
+        if (artifactName !== 'ci-scope-manifest') {
+          return { ok: false, reason: `artifact "${artifactName}" not found on run ${runId}` };
+        }
+        if (runId === 224100) {
+          downloads224++;
+          return { ok: true, rawBytes: bytes224 };
+        }
+        if (runId === 226100) return { ok: true, rawBytes: bytes226 };
+        return { ok: false, reason: `no manifest for run ${runId}` };
+      },
+      readWorkflowDefinitionSha: () => WF_DEF_SHA,
+      readFirstParentSha: () => BASE_SHA,
+    };
+
+    const payload224 = makePrPayload({
+      prNumber: 224,
+      headSha: HEAD_224,
+      mergeSha: MERGE_224,
+      title: 'docs(T129): architecture',
+      body: 'Closes: T129 AC1',
+      changedPaths: ['docs/architecture/ohio-extraction.md'],
+      rollup: [],
+    });
+    const payload226 = makePrPayload({
+      prNumber: 226,
+      headSha: HEAD_226,
+      mergeSha: MERGE_226,
+      title: 'docs(T179): economy',
+      body: 'Closes: T179 AC1',
+      changedPaths: ['docs/design/economy.md'],
+      rollup: [],
+    });
+
+    // Warm caches for both PR #224 (push) and PR #226 (workflow_dispatch backfill).
+    const warm224 = await resolvePrEvidenceAtom(224, roots, {
+      projectContext: ROBLOX_CONTEXT,
+      fetchGhPrPayload: async () => ({ ok: true, payload: payload224 }),
+      fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
+      scopeManifestDeps: scopeDeps,
+    });
+    expect(warm224.ok).toBe(true);
+    if (!warm224.ok) return;
+    expect(downloads224).toBe(1);
+
+    // Same pins => cache hit with zero extra downloads.
+    const hit224 = await resolvePrEvidenceAtom(224, roots, {
+      projectContext: ROBLOX_CONTEXT,
+      fetchGhPrPayload: async () => {
+        throw new Error('should hit cache when pins are unchanged');
+      },
+      fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
+      scopeManifestDeps: scopeDeps,
+    });
+    expect(hit224.ok && hit224.cacheHit).toBe(true);
+    expect(downloads224).toBe(1);
+
+    const warm226 = await resolvePrEvidenceAtom(226, roots, {
+      projectContext: ROBLOX_CONTEXT,
+      fetchGhPrPayload: async () => ({ ok: true, payload: payload226 }),
+      fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
+      scopeManifestDeps: scopeDeps,
+    });
+    expect(warm226.ok).toBe(true);
+    if (!warm226.ok) return;
+
+    const task224 = makeTask('T129', ['docs/architecture/ohio-extraction.md']);
+    const task226 = makeTask('T179', ['docs/design/economy.md']);
+
+    // Mutate EVERY SINGLE pin field and verify NEITHER pr: NOR ci: reuses the cached N/A!
+    const tightenedCases: Array<{
+      label: string;
+      prNumber: number;
+      payload: Record<string, unknown>;
+      task: Task;
+      stalePr: typeof warm224;
+      nextContext: Record<string, unknown>;
+    }> = [
+      {
+        label: 'changed name',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({ ...BASE_SCOPE_GATE, name: 'Strict Scope Gate' }),
+      },
+      {
+        label: 'changed app slug',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({ ...BASE_SCOPE_GATE, app: 'strict-trusted-app' }),
+      },
+      {
+        label: 'changed app numeric id (mismatch)',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({ ...BASE_SCOPE_GATE, app: 999999 }),
+      },
+      {
+        label: 'changed workflow',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({
+          ...BASE_SCOPE_GATE,
+          workflow: '.github/workflows/strict-scope.yml',
+        }),
+      },
+      {
+        label: 'changed artifact',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({ ...BASE_SCOPE_GATE, artifact: 'strict-scope-manifest' }),
+      },
+      {
+        label: 'tightened codeRoots covering docs/architecture/',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({
+          ...BASE_SCOPE_GATE,
+          codeRoots: ['src/', 'docs/architecture/'],
+        }),
+      },
+      {
+        label: 'tightened allowBackfill=false on cached backfill PR #226',
+        prNumber: 226,
+        payload: payload226,
+        task: task226,
+        stalePr: warm226,
+        nextContext: makeRobloxContext({ ...BASE_SCOPE_GATE, allowBackfill: false }),
+      },
+      {
+        label: 'removed ciScopeGate completely',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext(null),
+      },
+      {
+        label: 'malformed ciScopeGate (missing app)',
+        prNumber: 224,
+        payload: payload224,
+        task: task224,
+        stalePr: warm224,
+        nextContext: makeRobloxContext({ name: 'CI Scope Gate', workflow: SCOPE_WORKFLOW }),
+      },
+    ];
+
+    for (const tc of tightenedCases) {
+      // 1. pr: MUST miss cache, re-verify under tightened pins, and refuse!
+      let prFetched = false;
+      const prRes = await resolvePrEvidenceAtom(tc.prNumber, roots, {
+        projectContext: tc.nextContext,
+        fetchGhPrPayload: async () => {
+          prFetched = true;
+          return { ok: true, payload: tc.payload };
+        },
+        fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
+        scopeManifestDeps: scopeDeps,
+      });
+      expect(prRes.ok, `pr: "${tc.label}" must refuse stale cached N/A`).toBe(false);
+      if (tc.label !== 'malformed ciScopeGate (missing app)') {
+        expect(prFetched, `pr: "${tc.label}" must miss cache and re-fetch`).toBe(true);
+      }
+
+      // 2. ci: MUST NOT reuse stale N/A even when an injected resolvePr returns the old pre-change scopeManifest!
+      const ciRes = await resolveCiEvidenceAtom(tc.prNumber, roots, {
+        context: makeContext(tc.task, ['testsPassed', 'qaPassed']),
+        projectContext: tc.nextContext,
+        resolvePr: async () => tc.stalePr,
+        fetchChecks: async () => ({ ok: true, checks: [] }),
+        treeOf: () => null,
+        firstParentOf: () => BASE_SHA,
+        isAncestor: () => false,
+        onDefaultBranch: () => ({ ref: 'origin/main', landed: true }),
+        scopeManifestDeps: scopeDeps,
+      });
+      expect(ciRes.ok, `ci: "${tc.label}" must refuse stale N/A`).toBe(false);
+    }
   });
 
   it('preserves code-root Markdown and workflow-edit rules even with a forged not-applicable manifest (AC4)', async () => {
@@ -712,341 +1268,666 @@ describe('pr: and ci: evidence with pinned CI scope gate (AC2, AC3, AC4)', () =>
   });
 });
 
-describe('faithful hub T129/PR#224 and T179/PR#226 merge-close sweep reproduction (AC2, AC5)', () => {
+// ---------------------------------------------------------------------------
+// Real end-to-end merge-close sweep (defaultMergeCloseDeps — zero faked
+// record/complete/verifyScopeNotApplicable/reviewVerdicts)
+// ---------------------------------------------------------------------------
+
+interface FakeGhFixture {
+  readonly repo: string;
+  readonly mergedPrs: readonly MergedPrRecord[];
+  readonly prPayloads: Record<string, Record<string, unknown>>;
+  readonly checkRunsBySha: Record<string, Array<Record<string, unknown>>>;
+  readonly workflowRunsBySha: Record<string, Array<Record<string, unknown>>>;
+  readonly backfillRuns: Array<Record<string, unknown>>;
+  readonly artifactsByRunId: Record<string, { artifact: string; content: string }>;
+}
+
+/**
+ * Install a minimal `gh` executable shim in a throwaway directory so the REAL
+ * `defaultMergeCloseDeps` (recordTaskDone, taskComplete, verifyScopeNotApplicable,
+ * reviewVerdicts, pr-evidence, ci-evidence, ci-scope-manifest) execute end-to-end
+ * against deterministic GitHub API responses without touching the network.
+ */
+function installGhShim(fixture: FakeGhFixture): { binDir: string; fixturePath: string } {
+  const binDir = mkdtempSync(join(tmpdir(), 'cleo-gh-shim-'));
+  const fixturePath = join(binDir, 'fixture.json');
+  writeFileSync(fixturePath, JSON.stringify(fixture, null, 2), 'utf-8');
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(fixturePath)}, 'utf-8'));
+const args = process.argv.slice(2);
+
+if (args[0] === '--version') {
+  console.log('gh version 2.60.0-test');
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'status') {
+  console.log('Logged in to github.com');
+  process.exit(0);
+}
+if (args[0] === 'repo' && args[1] === 'view') {
+  console.log(JSON.stringify({ nameWithOwner: fixture.repo, defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'issue' && args[1] === 'list') {
+  console.log('[]');
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'comment') {
+  console.log('https://github.com/' + fixture.repo + '/pull/' + args[2] + '#issuecomment-1');
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  const stateIdx = args.indexOf('--state');
+  const state = stateIdx >= 0 ? args[stateIdx + 1] : '';
+  if (state === 'open') {
+    console.log('[]');
+    process.exit(0);
+  }
+  const searchIdx = args.indexOf('--search');
+  const search = searchIdx >= 0 ? args[searchIdx + 1] : '';
+  const headIdx = args.indexOf('--head');
+  const head = headIdx >= 0 ? args[headIdx + 1] : '';
+  const rows = fixture.mergedPrs
+    .map((p) => {
+      const full = fixture.prPayloads[String(p.number)] ?? {};
+      return {
+        number: p.number,
+        title: full.title ?? '',
+        body: p.body,
+        headRefName: full.headRefName ?? '',
+        mergedAt: p.mergedAt,
+        headRefOid: p.headRefOid,
+        mergeCommit: p.mergeCommitSha ? { oid: p.mergeCommitSha } : null,
+        statusCheckRollup: p.statusCheckRollup ?? [],
+      };
+    })
+    .filter((row) => {
+      if (head && row.headRefName !== head) return false;
+      if (search && !search.startsWith('merged:')) {
+        return row.title.includes(search) || row.body.includes(search);
+      }
+      return true;
+    });
+  console.log(JSON.stringify(rows));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const num = String(args[2]);
+  const payload = fixture.prPayloads[num];
+  if (!payload) {
+    console.error('Could not resolve to a PullRequest with the number of ' + num);
+    process.exit(1);
+  }
+  console.log(JSON.stringify(payload));
+  process.exit(0);
+}
+if (args[0] === 'run' && args[1] === 'list') {
+  console.log('[]');
+  process.exit(0);
+}
+if (args[0] === 'run' && args[1] === 'download') {
+  const runId = String(args[2]);
+  const nIdx = args.indexOf('-n');
+  const dIdx = args.indexOf('-D');
+  const name = nIdx >= 0 ? args[nIdx + 1] : '';
+  const dir = dIdx >= 0 ? args[dIdx + 1] : '.';
+  const art = fixture.artifactsByRunId[runId];
+  if (!art || art.artifact !== name) {
+    console.error('no artifact ' + name + ' for run ' + runId);
+    process.exit(1);
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'ci-scope-manifest.json'), art.content, 'utf-8');
+  process.exit(0);
+}
+if (args[0] === 'api') {
+  const endpoint = args.find((a) => a.startsWith('repos/')) ?? '';
+  const jqIdx = args.indexOf('--jq');
+  const jq = jqIdx >= 0 ? args[jqIdx + 1] : '';
+  const checkRunsMatch = /commits\\/([0-9a-f]{40})\\/check-runs/i.exec(endpoint);
+  if (checkRunsMatch) {
+    const sha = checkRunsMatch[1];
+    const runs = fixture.checkRunsBySha[sha] ?? [];
+    if (jq.includes('.check_runs[]')) {
+      for (const r of runs) {
+        console.log(JSON.stringify({
+          name: r.name,
+          status: r.status,
+          conclusion: r.conclusion,
+          started_at: r.started_at ?? null,
+          completed_at: r.completed_at ?? null,
+        }));
+      }
+      process.exit(0);
+    }
+    console.log(JSON.stringify({ total_count: runs.length, check_runs: runs }));
+    process.exit(0);
+  }
+  const actionsRunsMatch = /actions\\/runs\\?head_sha=([0-9a-f]{40})/i.exec(endpoint);
+  if (actionsRunsMatch) {
+    const sha = actionsRunsMatch[1];
+    const runs = fixture.workflowRunsBySha[sha] ?? [];
+    console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
+    process.exit(0);
+  }
+  if (endpoint.includes('event=workflow_dispatch')) {
+    console.log(JSON.stringify({ total_count: fixture.backfillRuns.length, workflow_runs: fixture.backfillRuns }));
+    process.exit(0);
+  }
+  console.log('{}');
+  process.exit(0);
+}
+console.error('Unhandled gh args: ' + JSON.stringify(args));
+process.exit(1);
+`;
+  writeFileSync(join(binDir, 'gh'), script, { mode: 0o755 });
+  return { binDir, fixturePath };
+}
+
+function git(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+      HOME: process.env['HOME'] ?? tmpdir(),
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'author@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'author@example.com',
+    },
+  }).trim();
+}
+
+describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179/PR#226 reproduction (AC2, AC3, AC4, AC5)', () => {
   let env: TestDbEnv;
   let root: string;
+  let origPath: string | undefined;
+  let origSessionId: string | undefined;
+  let origOwnerOverride: string | undefined;
+  let origSweepCleanup: string | undefined;
+  let origPrRequired: string | undefined;
+  let origCleoDir: string | undefined;
+  let shimBins: string[] = [];
 
   beforeEach(async () => {
+    origPath = process.env['PATH'];
+    origSessionId = process.env['CLEO_SESSION_ID'];
+    origOwnerOverride = process.env['CLEO_OWNER_OVERRIDE'];
+    origSweepCleanup = process.env['CLEO_MERGE_SWEEP_CLEANUP'];
+    origPrRequired = process.env['CLEO_PR_REQUIRED_WORKFLOWS'];
+    origCleoDir = process.env['CLEO_DIR'];
+    delete process.env['CLEO_SESSION_ID'];
+    delete process.env['CLEO_OWNER_OVERRIDE'];
+    delete process.env['CLEO_PR_REQUIRED_WORKFLOWS'];
+    process.env['CLEO_MERGE_SWEEP_CLEANUP'] = '0';
+    shimBins = [];
+
     env = await createTestDb();
     root = env.tempDir;
     process.env['CLEO_DIR'] = env.cleoDir;
-    writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(ROBLOX_CONTEXT));
   });
 
   afterEach(async () => {
-    delete process.env['CLEO_DIR'];
+    for (const bin of shimBins) rmSync(bin, { recursive: true, force: true });
+    if (origPath === undefined) delete process.env['PATH'];
+    else process.env['PATH'] = origPath;
+    if (origSessionId === undefined) delete process.env['CLEO_SESSION_ID'];
+    else process.env['CLEO_SESSION_ID'] = origSessionId;
+    if (origOwnerOverride === undefined) delete process.env['CLEO_OWNER_OVERRIDE'];
+    else process.env['CLEO_OWNER_OVERRIDE'] = origOwnerOverride;
+    if (origSweepCleanup === undefined) delete process.env['CLEO_MERGE_SWEEP_CLEANUP'];
+    else process.env['CLEO_MERGE_SWEEP_CLEANUP'] = origSweepCleanup;
+    if (origPrRequired === undefined) delete process.env['CLEO_PR_REQUIRED_WORKFLOWS'];
+    else process.env['CLEO_PR_REQUIRED_WORKFLOWS'] = origPrRequired;
+    if (origCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = origCleoDir;
     resetDbState();
     await env.cleanup();
   });
 
-  async function seedDocsTask(title: string, docPath: string): Promise<string> {
+  function initHubGitRepo(): {
+    wfDefSha: string;
+    pr224: { base: string; head: string; merge: string };
+    pr226: { base: string; head: string; merge: string };
+    pr227: { base: string; head: string; merge: string };
+    pr228: { base: string; head: string; merge: string };
+    mainHead: string;
+  } {
+    git(root, ['init', '-b', 'main']);
+    git(root, ['remote', 'add', 'origin', 'https://github.com/kryptobaseddev/ohio-extraction.git']);
+    mkdirSync(join(root, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(root, '.gitignore'), '.cleo/\n');
+    writeFileSync(join(root, 'README.md'), '# ohio-extraction\n');
+    writeFileSync(
+      join(root, SCOPE_WORKFLOW),
+      'name: CI Scope Gate\non:\n  pull_request:\n  push:\n  workflow_dispatch:\n',
+    );
+    git(root, ['add', '.gitignore', 'README.md', SCOPE_WORKFLOW]);
+    git(root, ['commit', '-m', 'chore: initial scope gate workflow']);
+    const wfDefSha = git(root, ['rev-parse', `HEAD:${SCOPE_WORKFLOW}`]);
+
+    const landDocsPr = (branch: string, filePath: string, prNum: number) => {
+      const base = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['checkout', '-b', branch]);
+      mkdirSync(join(root, filePath, '..'), { recursive: true });
+      writeFileSync(join(root, filePath), `# Doc for PR #${prNum}\n`);
+      git(root, ['add', filePath]);
+      git(root, ['commit', '-m', `docs: add ${filePath}`]);
+      const head = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['checkout', 'main']);
+      git(root, ['merge', '--no-ff', branch, '-m', `Merge pull request #${prNum} from ${branch}`]);
+      const merge = git(root, ['rev-parse', 'HEAD']);
+      return { base, head, merge };
+    };
+
+    const pr224 = landDocsPr('docs/pr-224', 'docs/architecture/ohio-extraction.md', 224);
+    const pr226 = landDocsPr('docs/pr-226', 'docs/design/economy.md', 226);
+    const pr227 = landDocsPr('docs/pr-227', 'docs/unverified.md', 227);
+    const pr228 = landDocsPr('docs/pr-228', 'docs/failed-check.md', 228);
+    const mainHead = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['update-ref', 'refs/remotes/origin/main', mainHead]);
+    git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+    return { wfDefSha, pr224, pr226, pr227, pr228, mainHead };
+  }
+
+  async function seedDocsTaskAndVerdict(opts: {
+    title: string;
+    docPath: string;
+    prNumber: number;
+    headSha: string;
+  }): Promise<string> {
+    const acText = `Publish ${opts.docPath}`;
     const added = await addTask(
       {
-        title,
-        description: `Docs deliverable at ${docPath}`,
+        title: opts.title,
+        description: `Docs deliverable at ${opts.docPath}`,
         labels: ['docs'],
-        files: [docPath],
-        acceptance: [`Publish ${docPath}`],
+        files: [opts.docPath],
+        acceptance: [acText],
         forceDuplicate: true,
         skipContainmentInvariant: true,
       },
       root,
       env.accessor,
     );
-    return added.task.id;
-  }
-
-  function metVerdict(taskId: string, prNumber: number, headSha: string): ReviewVerdict {
-    return {
-      id: `verdict-${taskId}-${prNumber}`,
+    const taskId = added.task.id;
+    const acRows = await env.accessor.getAcRows(taskId);
+    const acRow = acRows[0];
+    const verdict: ReviewVerdict = {
+      id: `verdict-${taskId}-${opts.prNumber}`,
       taskId,
       ac: 'AC1',
-      acId: `ac-${taskId}-1`,
-      prNumber,
-      headSha,
+      acId: acRow?.id ?? `ac-${taskId}-1`,
+      acTextSha256: acTextSha256(acRow?.text ?? acText),
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
       verdict: 'met',
-      reason: 'Reviewed docs accuracy',
-      reviewer: { sessionId: 'ses-reviewer', agentId: 'independent-reviewer' },
+      reason: 'Independent non-author review verified documentation accuracy.',
+      reviewer: { sessionId: 'ses-independent-reviewer', agentId: 'independent-reviewer' },
       authors: { sessionIds: ['ses-author'], agentIds: ['author-agent'] },
       packetSha256: '1'.repeat(64),
       createdAt: '2026-12-19T11:30:00Z',
     };
+    await env.accessor.appendLog({
+      action: REVIEW_VERDICT_ACTION,
+      taskId,
+      actor: 'independent-reviewer',
+      sessionId: 'ses-independent-reviewer',
+      timestamp: verdict.createdAt,
+      details: verdict,
+    });
+    return taskId;
   }
 
-  it('closes T129 (new docs-only PR #224) and T179 (historical workflow_dispatch backfill PR #226) through normal sweep without heavy docs CI or owner override, while keeping missing-scope PR #227 refused', async () => {
-    const t129 = await seedDocsTask(
-      'Document ohio-extraction architecture (T129 repro)',
-      'docs/architecture/ohio-extraction.md',
-    );
-    const t179 = await seedDocsTask(
-      'Document economy progression (T179 repro)',
-      'docs/design/economy.md',
-    );
-    const tControl = await seedDocsTask(
-      'Unverified docs PR without scope gate',
-      'docs/unverified.md',
+  it('closes T129 (PR #224) and T179 (PR #226 backfill) through the REAL sweep (defaultMergeCloseDeps record + complete) persisting identical scopeManifest on pr: and ci:, while refusing missing-scope #227 and failed+missing #228', async () => {
+    const repo = initHubGitRepo();
+
+    // Configure real project-context.json (2 required checks so #228 exercises 1 failed + 1 missing!)
+    // and real config.json requiring all 3 gates (implemented, testsPassed, qaPassed) so BOTH
+    // pr: AND ci: are derived, validated, persisted to SQLite, and revalidated on completion!
+    const projectContext = makeRobloxContext({ ...BASE_SCOPE_GATE }, [
+      { name: 'check', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+      { name: 'lint', app: 'github-actions', workflow: HEAVY_WORKFLOW },
+    ]);
+    writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(projectContext));
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({
+        version: '2.11.0',
+        verification: {
+          enabled: true,
+          requiredGates: ['implemented', 'testsPassed', 'qaPassed'],
+          requiredGatesByKind: {
+            code: ['implemented', 'testsPassed', 'qaPassed'],
+            documentation: ['implemented', 'testsPassed', 'qaPassed'],
+            research: ['implemented'],
+          },
+        },
+        lifecycle: { mode: 'advisory' },
+        enforcement: { acceptance: { mode: 'warn' } },
+        session: { autoStart: false, multiSession: false },
+      }),
     );
 
-    const head227 = '7'.repeat(40);
-    const merge227 = '8'.repeat(40);
+    const t129 = await seedDocsTaskAndVerdict({
+      title: 'Document ohio-extraction architecture (T129 repro)',
+      docPath: 'docs/architecture/ohio-extraction.md',
+      prNumber: 224,
+      headSha: repo.pr224.head,
+    });
+    const t179 = await seedDocsTaskAndVerdict({
+      title: 'Document economy progression (T179 repro)',
+      docPath: 'docs/design/economy.md',
+      prNumber: 226,
+      headSha: repo.pr226.head,
+    });
+    const tControl = await seedDocsTaskAndVerdict({
+      title: 'Unverified docs PR without scope gate',
+      docPath: 'docs/unverified.md',
+      prNumber: 227,
+      headSha: repo.pr227.head,
+    });
+    const tFailedPlusMissing = await seedDocsTaskAndVerdict({
+      title: 'Docs PR with one failed and one missing required check',
+      docPath: 'docs/failed-check.md',
+      prNumber: 228,
+      headSha: repo.pr228.head,
+    });
 
     const manifest224 = makeManifest({
       prNumber: 224,
       event: 'push',
-      headSha: HEAD_224,
-      mergeSha: MERGE_224,
+      baseSha: repo.pr224.base,
+      headSha: repo.pr224.head,
+      mergeSha: repo.pr224.merge,
+      workflowDefinitionSha: repo.wfDefSha,
       changedPaths: ['docs/architecture/ohio-extraction.md'],
     });
     const bytes224 = toBytes(manifest224);
+    const sha224 = computeScopeManifestSha256(bytes224);
 
     const manifest226 = makeManifest({
       prNumber: 226,
       event: 'workflow_dispatch',
-      headSha: HEAD_226,
-      mergeSha: MERGE_226,
+      baseSha: repo.pr226.base,
+      headSha: repo.pr226.head,
+      mergeSha: repo.pr226.merge,
+      workflowDefinitionSha: repo.wfDefSha,
       changedPaths: ['docs/design/economy.md'],
       backfill: true,
     });
     const bytes226 = toBytes(manifest226);
+    const sha226 = computeScopeManifestSha256(bytes226);
 
-    const scopeDeps: ResolveCiScopeManifestDeps = {
-      fetchCommitScopeRuns: async (sha) => ({
-        ok: true,
-        runs:
-          sha === MERGE_224
-            ? [
-                {
-                  runId: 224001,
-                  checkName: 'CI Scope Gate',
-                  appSlug: 'github-actions',
-                  workflowPath: SCOPE_WORKFLOW,
-                  event: 'push',
-                  headBranch: 'main',
-                  defaultBranch: 'main',
-                  headSha: MERGE_224,
-                  status: 'completed',
-                  conclusion: 'success',
-                },
-              ]
-            : [],
-      }),
-      fetchBackfillRuns: async () => ({
-        ok: true,
-        runs: [
-          {
-            runId: 226001,
-            checkName: 'CI Scope Gate',
-            appSlug: 'github-actions',
-            workflowPath: SCOPE_WORKFLOW,
-            event: 'workflow_dispatch',
-            headBranch: 'main',
-            defaultBranch: 'main',
-            headSha: '9'.repeat(40),
-            status: 'completed',
-            conclusion: 'success',
-            displayTitle: `CI Scope Backfill PR #226 (${MERGE_226})`,
-          } satisfies ScopeRunRecord,
-        ],
-      }),
-      fetchManifestBytes: async (runId) => {
-        if (runId === 224001) return { ok: true, rawBytes: bytes224 };
-        if (runId === 226001) return { ok: true, rawBytes: bytes226 };
-        return { ok: false, reason: `no manifest for run ${runId}` };
-      },
-      readWorkflowDefinitionSha: () => WF_DEF_SHA,
-      readFirstParentSha: () => BASE_SHA,
-    };
-
-    const payloads = new Map<number, Record<string, unknown>>([
-      [
-        224,
-        makePrPayload({
-          prNumber: 224,
-          headSha: HEAD_224,
-          mergeSha: MERGE_224,
-          title: `docs(${t129}): architecture`,
-          body: `Closes: ${t129} AC1`,
-          changedPaths: ['docs/architecture/ohio-extraction.md'],
-          rollup: [], // Heavy `check` never ran!
-        }),
-      ],
-      [
-        226,
-        makePrPayload({
-          prNumber: 226,
-          headSha: HEAD_226,
-          mergeSha: MERGE_226,
-          title: `docs(${t179}): economy`,
-          body: `Closes: ${t179} AC1`,
-          changedPaths: ['docs/design/economy.md'],
-          rollup: [], // Merged pre-scope-gate — zero checks on PR head or merge commit!
-        }),
-      ],
-      [
-        227,
-        makePrPayload({
-          prNumber: 227,
-          headSha: head227,
-          mergeSha: merge227,
-          title: `docs(${tControl}): unverified`,
-          body: `Closes: ${tControl} AC1`,
-          changedPaths: ['docs/unverified.md'],
-          rollup: [],
-        }),
-      ],
-    ]);
+    const manifest228 = makeManifest({
+      prNumber: 228,
+      event: 'push',
+      baseSha: repo.pr228.base,
+      headSha: repo.pr228.head,
+      mergeSha: repo.pr228.merge,
+      workflowDefinitionSha: repo.wfDefSha,
+      changedPaths: ['docs/failed-check.md'],
+    });
+    const bytes228 = toBytes(manifest228);
 
     const mergedPrs: MergedPrRecord[] = [
       {
         number: 224,
         body: `Closes: ${t129} AC1`,
         mergedAt: '2030-01-01T12:00:00Z',
-        headRefOid: HEAD_224,
-        mergeCommitSha: MERGE_224,
-        statusCheckRollup: [],
+        headRefOid: repo.pr224.head,
+        mergeCommitSha: repo.pr224.merge,
+        statusCheckRollup: [], // Zero heavy CI runs!
       },
       {
         number: 226,
         body: `Closes: ${t179} AC1`,
         mergedAt: '2030-01-01T12:05:00Z',
-        headRefOid: HEAD_226,
-        mergeCommitSha: MERGE_226,
-        statusCheckRollup: [],
+        headRefOid: repo.pr226.head,
+        mergeCommitSha: repo.pr226.merge,
+        statusCheckRollup: [], // Pre-scope-gate merged PR — zero check runs!
       },
       {
         number: 227,
         body: `Closes: ${tControl} AC1`,
         mergedAt: '2030-01-01T12:10:00Z',
-        headRefOid: head227,
-        mergeCommitSha: merge227,
+        headRefOid: repo.pr227.head,
+        mergeCommitSha: repo.pr227.merge,
         statusCheckRollup: [],
+      },
+      {
+        number: 228,
+        body: `Closes: ${tFailedPlusMissing} AC1`,
+        mergedAt: '2030-01-01T12:15:00Z',
+        headRefOid: repo.pr228.head,
+        mergeCommitSha: repo.pr228.merge,
+        // 1 FAILED required check (`check`) + 1 MISSING required check (`lint`):
+        // MUST stay refused even though PR #228 also has a valid docs-only scope manifest!
+        statusCheckRollup: [
+          { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+        ],
       },
     ];
 
-    // Track recorded evidence per task to prove both pr: and ci: persist identical scopeManifest!
-    const recordedEvidence = new Map<
-      string,
-      { prRunId?: number; prSha?: string; ciRunId?: number; ciSha?: string; backfill?: boolean }
-    >();
-
-    const deps: MergeCloseDeps = {
-      ghAvailable: async () => true,
-      requiredChecks: async () => ['check'],
-      listMergedPrs: async () => mergedPrs,
-      viewPr: async (_r, num) => mergedPrs.find((p) => p.number === num) ?? null,
-      listOpenPrs: async () => [],
-      listLabelledIssues: async () => [],
-      closeIssue: async () => true,
-      comment: async () => true,
-      getStatus: async () => null,
-      setStatus: async () => true,
-      repoTargets: async () => ({
-        gh: 'kryptobaseddev/ohio-extraction',
-        store: 'kryptobaseddev/ohio-extraction',
-      }),
-      mergeCiRun: async () => null,
-      canRerun: () => false,
-      rerunRun: async () => false,
-      reviewVerdicts: async (_storeRoot, taskId, prNumber, headSha) => [
-        metVerdict(taskId, prNumber, headSha ?? ''),
+    const { binDir } = installGhShim({
+      repo: 'kryptobaseddev/ohio-extraction',
+      mergedPrs,
+      prPayloads: {
+        '224': makePrPayload({
+          prNumber: 224,
+          headSha: repo.pr224.head,
+          mergeSha: repo.pr224.merge,
+          title: `docs(${t129}): architecture`,
+          body: `Closes: ${t129} AC1`,
+          changedPaths: ['docs/architecture/ohio-extraction.md'],
+          rollup: [],
+        }),
+        '226': makePrPayload({
+          prNumber: 226,
+          headSha: repo.pr226.head,
+          mergeSha: repo.pr226.merge,
+          title: `docs(${t179}): economy`,
+          body: `Closes: ${t179} AC1`,
+          changedPaths: ['docs/design/economy.md'],
+          rollup: [],
+        }),
+        '227': makePrPayload({
+          prNumber: 227,
+          headSha: repo.pr227.head,
+          mergeSha: repo.pr227.merge,
+          title: `docs(${tControl}): unverified`,
+          body: `Closes: ${tControl} AC1`,
+          changedPaths: ['docs/unverified.md'],
+          rollup: [],
+        }),
+        '228': makePrPayload({
+          prNumber: 228,
+          headSha: repo.pr228.head,
+          mergeSha: repo.pr228.merge,
+          title: `docs(${tFailedPlusMissing}): failed check`,
+          body: `Closes: ${tFailedPlusMissing} AC1`,
+          changedPaths: ['docs/failed-check.md'],
+          rollup: [
+            { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' },
+          ],
+        }),
+      },
+      checkRunsBySha: {
+        [repo.pr224.merge]: [
+          {
+            id: 9001,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr224.merge,
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 50224 },
+          },
+        ],
+        [repo.pr226.merge]: [],
+        [repo.pr227.merge]: [],
+        [repo.pr228.merge]: [
+          {
+            id: 9002,
+            name: 'CI Scope Gate',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: repo.pr228.merge,
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 50228 },
+          },
+          {
+            id: 9003,
+            name: 'check',
+            status: 'completed',
+            conclusion: 'failure',
+            head_sha: repo.pr228.merge,
+            app: { slug: 'github-actions', id: 15368 },
+            check_suite: { id: 50229 },
+          },
+        ],
+      },
+      workflowRunsBySha: {
+        [repo.pr224.merge]: [
+          {
+            id: 224001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr224.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 50224,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+        [repo.pr226.merge]: [],
+        [repo.pr227.merge]: [],
+        [repo.pr228.merge]: [
+          {
+            id: 228001,
+            name: 'CI Scope Gate',
+            path: SCOPE_WORKFLOW,
+            event: 'push',
+            head_branch: 'main',
+            head_sha: repo.pr228.merge,
+            status: 'completed',
+            conclusion: 'success',
+            check_suite_id: 50228,
+            run_attempt: 1,
+            repository: { default_branch: 'main' },
+          },
+        ],
+      },
+      backfillRuns: [
+        {
+          id: 226001,
+          name: 'CI Scope Gate',
+          path: SCOPE_WORKFLOW,
+          event: 'workflow_dispatch',
+          head_branch: 'main',
+          head_sha: repo.mainHead,
+          status: 'completed',
+          conclusion: 'success',
+          run_attempt: 1,
+          display_title: `CI Scope Backfill PR #226 (${repo.pr226.merge})`,
+          repository: { default_branch: 'main' },
+        },
       ],
-      verifyScopeNotApplicable: async (storeRoot, execRoot, pr, dryRun) => {
-        const res = await resolvePrEvidenceAtom(
-          pr.number,
-          { storeRoot, executionRoot: execRoot },
-          {
-            projectContext: ROBLOX_CONTEXT,
-            readOnly: dryRun,
-            fetchGhPrPayload: async (n) => {
-              const payload = payloads.get(n);
-              return payload ? { ok: true, payload } : { ok: false, reason: 'not found' };
-            },
-            fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
-            scopeManifestDeps: scopeDeps,
-          },
-        );
-        if (!res.ok || !res.scopeManifest) return null;
-        return res.scopeManifest;
+      artifactsByRunId: {
+        '224001': { artifact: 'ci-scope-manifest', content: bytes224.toString('utf-8') },
+        '226001': { artifact: 'ci-scope-manifest', content: bytes226.toString('utf-8') },
+        '228001': { artifact: 'ci-scope-manifest', content: bytes228.toString('utf-8') },
       },
-      record: async (storeRoot, taskId, prNumber) => {
-        const task = await env.accessor.loadSingleTask(taskId);
-        if (!task) return { ok: false, reason: 'task missing' };
-        const prRes = await resolvePrEvidenceAtom(
-          prNumber,
-          { storeRoot, executionRoot: root },
-          {
-            projectContext: ROBLOX_CONTEXT,
-            fetchGhPrPayload: async (n) => {
-              const payload = payloads.get(n);
-              return payload ? { ok: true, payload } : { ok: false, reason: 'not found' };
-            },
-            fetchGhCommitCheckRuns: async () => ({ ok: true, checks: [] }),
-            scopeManifestDeps: scopeDeps,
-          },
-        );
-        if (!prRes.ok) return { ok: false, reason: prRes.reason };
-        const ciRes = await resolveCiEvidenceAtom(
-          prNumber,
-          { storeRoot, executionRoot: root },
-          {
-            context: makeContext(task, ['testsPassed', 'qaPassed']),
-            projectContext: ROBLOX_CONTEXT,
-            resolvePr: async () => prRes,
-            fetchChecks: async () => ({ ok: true, checks: [] }),
-            treeOf: () => null,
-            firstParentOf: () => BASE_SHA,
-            isAncestor: () => false,
-            onDefaultBranch: () => ({ ref: 'origin/main', landed: true }),
-            scopeManifestDeps: scopeDeps,
-          },
-        );
-        if (!ciRes.ok) return { ok: false, reason: ciRes.reason };
-        recordedEvidence.set(taskId, {
-          prRunId: prRes.scopeManifest?.runId,
-          prSha: prRes.scopeManifest?.manifestSha256,
-          ciRunId: ciRes.atom.scopeManifest?.runId,
-          ciSha: ciRes.atom.scopeManifest?.manifestSha256,
-          backfill: ciRes.atom.scopeManifest?.backfill,
-        });
-        return { ok: true };
-      },
-      complete: async (_storeRoot, taskId) => {
-        const task = await env.accessor.loadSingleTask(taskId);
-        if (!task) return { ok: false, reason: 'task missing' };
-        await env.accessor.upsertSingleTask({
-          ...task,
-          status: 'done',
-          pipelineStage: 'contribution',
-        });
-        return { ok: true };
-      },
-    };
+    });
+    shimBins.push(binDir);
+    process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`;
 
-    const result = await sweepMergedClosures(root, { force: true }, deps);
+    // Drive the REAL sweep end-to-end with defaultMergeCloseDeps — NO faked record or complete!
+    const result = await sweepMergedClosures(root, { force: true }, defaultMergeCloseDeps);
 
     expect(result.skippedReason).toBeUndefined();
-    // T129 (PR #224) and T179 (PR #226) both closed through normal sweep with zero heavy CI & zero overrides!
     expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(
       expect.arrayContaining([t129, t179]),
     );
     expect(result.closed).not.toContain(tControl);
+    expect(result.closed).not.toContain(tFailedPlusMissing);
 
-    // Control PR #227 (missing scope gate & missing heavy checks) stays refused fail-closed!
     expect(result.refused).toEqual(
-      expect.arrayContaining([expect.objectContaining({ taskId: tControl, prNumber: 227 })]),
+      expect.arrayContaining([
+        expect.objectContaining({ taskId: tControl, prNumber: 227 }),
+        expect.objectContaining({ taskId: tFailedPlusMissing, prNumber: 228 }),
+      ]),
     );
 
-    // Verify task store state and persisted shared runId + manifestSha256 on both pr: and ci:
-    expect((await env.accessor.loadSingleTask(t129))?.status).toBe('done');
-    expect((await env.accessor.loadSingleTask(t179))?.status).toBe('done');
-    expect((await env.accessor.loadSingleTask(tControl))?.status).not.toBe('done');
+    // Inspect REAL persisted SQLite task records and evidence atoms!
+    const saved129 = await env.accessor.loadSingleTask(t129);
+    const saved179 = await env.accessor.loadSingleTask(t179);
+    const savedControl = await env.accessor.loadSingleTask(tControl);
+    const savedFailed = await env.accessor.loadSingleTask(tFailedPlusMissing);
 
-    const ev129 = recordedEvidence.get(t129);
-    expect(ev129).toEqual({
-      prRunId: 224001,
-      prSha: computeScopeManifestSha256(bytes224),
-      ciRunId: 224001,
-      ciSha: computeScopeManifestSha256(bytes224),
-      backfill: undefined,
+    expect(saved129?.status).toBe('done');
+    expect(saved179?.status).toBe('done');
+    expect(savedControl?.status).not.toBe('done');
+    expect(savedFailed?.status).not.toBe('done');
+
+    // Verify all 3 gates passed and BOTH pr: and ci: persisted the exact same scopeManifest!
+    expect(saved129?.verification?.gates).toMatchObject({
+      implemented: true,
+      testsPassed: true,
+      qaPassed: true,
     });
+    const impl129Pr = saved129?.verification?.evidence?.implemented?.atoms.find(
+      (a) => a.kind === 'pr',
+    );
+    const test129Ci = saved129?.verification?.evidence?.testsPassed?.atoms.find(
+      (a) => a.kind === 'ci',
+    );
+    const qa129Ci = saved129?.verification?.evidence?.qaPassed?.atoms.find((a) => a.kind === 'ci');
+    expect(impl129Pr?.kind === 'pr' && impl129Pr.scopeManifest).toMatchObject({
+      runId: 224001,
+      manifestSha256: sha224,
+      classification: 'docs-only',
+      event: 'push',
+    });
+    expect(test129Ci?.kind === 'ci' && test129Ci.scopeManifest).toEqual(
+      impl129Pr?.kind === 'pr' ? impl129Pr.scopeManifest : null,
+    );
+    expect(qa129Ci?.kind === 'ci' && qa129Ci.scopeManifest).toEqual(
+      impl129Pr?.kind === 'pr' ? impl129Pr.scopeManifest : null,
+    );
 
-    const ev179 = recordedEvidence.get(t179);
-    expect(ev179).toEqual({
-      prRunId: 226001,
-      prSha: computeScopeManifestSha256(bytes226),
-      ciRunId: 226001,
-      ciSha: computeScopeManifestSha256(bytes226),
+    expect(saved179?.verification?.gates).toMatchObject({
+      implemented: true,
+      testsPassed: true,
+      qaPassed: true,
+    });
+    const impl179Pr = saved179?.verification?.evidence?.implemented?.atoms.find(
+      (a) => a.kind === 'pr',
+    );
+    const test179Ci = saved179?.verification?.evidence?.testsPassed?.atoms.find(
+      (a) => a.kind === 'ci',
+    );
+    const qa179Ci = saved179?.verification?.evidence?.qaPassed?.atoms.find((a) => a.kind === 'ci');
+    expect(impl179Pr?.kind === 'pr' && impl179Pr.scopeManifest).toMatchObject({
+      runId: 226001,
+      manifestSha256: sha226,
+      classification: 'docs-only',
+      event: 'workflow_dispatch',
       backfill: true,
     });
-  });
+    expect(test179Ci?.kind === 'ci' && test179Ci.scopeManifest).toEqual(
+      impl179Pr?.kind === 'pr' ? impl179Pr.scopeManifest : null,
+    );
+    expect(qa179Ci?.kind === 'ci' && qa179Ci.scopeManifest).toEqual(
+      impl179Pr?.kind === 'pr' ? impl179Pr.scopeManifest : null,
+    );
+  }, 60_000);
 });

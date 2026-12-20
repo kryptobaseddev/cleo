@@ -454,6 +454,55 @@ export function computeScopeManifestSha256(rawBytes: Buffer | string): string {
 }
 
 /**
+ * Compute a deterministic SHA-256 fingerprint of every pin field in
+ * {@link CiScopeGateConfig} (`name`, `app`, `workflow`, `artifact`,
+ * `codeRoots`, `allowBackfill`).
+ *
+ * Keying PR evidence cache entries and verified {@link CiScopeManifestRef}
+ * receipts on this fingerprint guarantees that tightening or altering ANY pin
+ * field forces re-verification instead of reusing a stale `not-applicable`
+ * decision (T15241 AC4).
+ *
+ * @param config - Validated scope-gate configuration.
+ * @returns Lowercase SHA-256 hex digest of the canonical pin tuple.
+ * @task T15241
+ */
+export function ciScopeGatePinKey(config: CiScopeGateConfig): string {
+  const codeRoots = [...new Set((config.codeRoots ?? []).map(normalizePrefix))].sort();
+  const canonical = JSON.stringify({
+    name: config.name.trim(),
+    app: typeof config.app === 'number' ? { id: config.app } : { slug: config.app.trim() },
+    workflow: config.workflow.trim(),
+    artifact: (config.artifact ?? CI_SCOPE_MANIFEST_DEFAULT_ARTIFACT).trim(),
+    codeRoots,
+    allowBackfill: config.allowBackfill !== false,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Whether a previously verified {@link CiScopeManifestRef} still matches every
+ * pin field of `config` (`name`, `app`, `workflow`, `artifact`, `codeRoots`,
+ * `allowBackfill`). A receipt missing `pinKey` or failing any pin check
+ * returns `false` so callers re-verify under the current config (T15241 AC4).
+ *
+ * @param ref - Previously verified scope manifest receipt.
+ * @param config - Current validated scope-gate configuration.
+ * @returns True only when every pin matches.
+ * @task T15241
+ */
+export function scopeManifestMatchesPin(
+  ref: CiScopeManifestRef,
+  config: CiScopeGateConfig,
+): boolean {
+  if (ref.pinKey !== ciScopeGatePinKey(config)) return false;
+  if (ref.workflow !== config.workflow) return false;
+  if (ref.name !== undefined && ref.name !== config.name) return false;
+  if (ref.backfill === true && config.allowBackfill === false) return false;
+  return true;
+}
+
+/**
  * Pure verification of a pinned scope-gate run and its uploaded manifest bytes
  * against authoritative PR and commit facts (D11295, T15241).
  *
@@ -824,6 +873,7 @@ export function verifyCiScopeManifest(
   const ref: CiScopeManifestRef = {
     runId: run.runId,
     manifestSha256,
+    name: config.name,
     workflow: config.workflow,
     app: formatRunApp(run, config.app),
     event: refEvent,
@@ -834,6 +884,7 @@ export function verifyCiScopeManifest(
     },
     workflowDefinitionSha: manifest.workflowDefinitionSha,
     ...(expected.isBackfill ? { backfill: true } : {}),
+    pinKey: ciScopeGatePinKey(config),
   };
 
   return { ok: true, manifest, ref, notApplicable };

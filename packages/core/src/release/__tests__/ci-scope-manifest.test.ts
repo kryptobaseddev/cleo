@@ -24,12 +24,14 @@ import type { CiScopeManifest } from '@cleocode/contracts/release/ci-scope-manif
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import {
+  ciScopeGatePinKey,
   classifyScopePaths,
   computeScopeManifestSha256,
   isScopeDocsPath,
   readCiScopeGateDetailed,
   resolveCiScopeManifest,
   type ScopeRunRecord,
+  scopeManifestMatchesPin,
   verifyCiScopeManifest,
 } from '../ci-scope-manifest.js';
 
@@ -196,6 +198,7 @@ describe('verifyCiScopeManifest', () => {
     expect(res.ref).toEqual({
       runId: RUN_ID,
       manifestSha256: computeScopeManifestSha256(bytes),
+      name: PINNED_CONFIG.name,
       workflow: WORKFLOW,
       app: 'github-actions',
       event: 'push',
@@ -205,7 +208,29 @@ describe('verifyCiScopeManifest', () => {
         qaPassed: 'not-applicable',
       },
       workflowDefinitionSha: WF_DEF_SHA,
+      pinKey: ciScopeGatePinKey(PINNED_CONFIG),
     });
+    expect(scopeManifestMatchesPin(res.ref, PINNED_CONFIG)).toBe(true);
+    expect(scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, name: 'Different Gate' })).toBe(
+      false,
+    );
+    expect(scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, app: 'other-app' })).toBe(false);
+    expect(scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, app: 15368 })).toBe(false);
+    expect(
+      scopeManifestMatchesPin(res.ref, {
+        ...PINNED_CONFIG,
+        workflow: '.github/workflows/other.yml',
+      }),
+    ).toBe(false);
+    expect(scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, artifact: 'other-artifact' })).toBe(
+      false,
+    );
+    expect(
+      scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, codeRoots: ['src/', 'docs/spec/'] }),
+    ).toBe(false);
+    expect(scopeManifestMatchesPin(res.ref, { ...PINNED_CONFIG, allowBackfill: false })).toBe(
+      false,
+    );
   });
 
   it('refuses failed, cancelled, pending, unreadable, and classifier-error results (AC3)', () => {

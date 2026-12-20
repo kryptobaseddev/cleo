@@ -88,6 +88,7 @@ import {
   type ResolveCiScopeManifestDeps,
   readCiScopeGateDetailed,
   resolveCiScopeManifest,
+  scopeManifestMatchesPin,
 } from './ci-scope-manifest.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from './github-pr.js';
 import {
@@ -4169,6 +4170,7 @@ export async function resolveCiEvidenceAtom(
     const jobs = ciChecks.jobs?.[g.key];
     return jobs && !Array.isArray(jobs) ? [`evidence.ciChecks.jobs.${g.key}`] : [];
   });
+  let headChecksUnreadable = false;
   if (
     !mainOnly &&
     head &&
@@ -4177,11 +4179,20 @@ export async function resolveCiEvidenceAtom(
   ) {
     const onHead = await fetchChecks(head, cwd);
     if (onHead.ok) checks = [...checks, ...onHead.checks];
+    else headChecksUnreadable = true;
   }
 
-  // D11295 (T15241): reuse the verified scope manifest already resolved by pr:;
-  // fall back to resolving once only when a caller injected resolvePr without it.
-  let scopeManifest: CiScopeManifestRef | undefined = pr.scopeManifest;
+  // D11295 (T15241): reuse the verified scope manifest already resolved by pr:
+  // ONLY when its pin fingerprint still matches every pin field (`name`, `app`,
+  // `workflow`, `artifact`, `codeRoots`, `allowBackfill`) of the current
+  // `evidence.ciScopeGate` config; otherwise re-verify so tightened pins cannot
+  // be bypassed by a stale cached or injected N/A receipt (AC4).
+  let scopeManifest: CiScopeManifestRef | undefined =
+    scopeGateConfig !== null &&
+    pr.scopeManifest !== undefined &&
+    scopeManifestMatchesPin(pr.scopeManifest, scopeGateConfig)
+      ? pr.scopeManifest
+      : undefined;
   if (scopeGateConfig && !scopeManifest) {
     const scopeRes = await resolveCiScopeManifest(
       {
@@ -4233,9 +4244,10 @@ export async function resolveCiEvidenceAtom(
 
   // D11295 (T15241): explicit `not-applicable` verdict from the verified
   // pinned scope gate for docs-only diffs outside every code root (never for
-  // code, mixed, code-root, workflow-editing, or failed/cancelled/pending runs).
+  // code, mixed, code-root, workflow-editing, or failed/cancelled/pending/unreadable runs).
   if (
     !judgedChecks.ok &&
+    !headChecksUnreadable &&
     scopeGateConfig &&
     scopeManifest &&
     scopeManifest.classification === 'docs-only' &&
@@ -4244,7 +4256,8 @@ export async function resolveCiEvidenceAtom(
     gateLists.every((g) => scopeManifest.gateVerdicts[g.gate] === 'not-applicable')
   ) {
     const observedBadRequired = checks.some((c) => {
-      if (!judgedRequired.includes(c.name) || !pinMatches(c, pins[c.name])) return false;
+      if (!judgedRequired.includes(c.name)) return false;
+      if (pinMatch(c, pins[c.name]) === 'mismatch') return false;
       if (c.headSha !== pr.mergeCommitSha && c.headSha !== head) return false;
       if (c.status.toLowerCase() !== 'completed') return true;
       const conc = (c.conclusion ?? '').toLowerCase();

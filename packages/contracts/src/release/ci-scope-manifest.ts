@@ -162,6 +162,8 @@ export interface CiScopeManifestRef {
   readonly runId: number;
   /** Lowercase SHA-256 hex digest of the raw manifest payload bytes. */
   readonly manifestSha256: string;
+  /** Pinned check-run name of the scope gate that produced the manifest. */
+  readonly name?: string;
   /** Pinned workflow file path that produced the run. */
   readonly workflow: string;
   /** Pinned GitHub App (slug or numeric id string) that posted the check. */
@@ -179,4 +181,10 @@ export interface CiScopeManifestRef {
   readonly workflowDefinitionSha: string;
   /** True when the manifest was produced by a historical-SHA `workflow_dispatch` backfill. */
   readonly backfill?: boolean;
+  /**
+   * SHA-256 fingerprint of the full {@link CiScopeGateConfig} pin tuple
+   * (`name`, `app`, `workflow`, `artifact`, `codeRoots`, `allowBackfill`)
+   * verified when producing this receipt (T15241 AC4).
+   */
+  readonly pinKey?: string;
 }

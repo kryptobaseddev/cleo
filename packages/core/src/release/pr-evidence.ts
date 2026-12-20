@@ -70,9 +70,11 @@ import {
 } from '../git/work-tree.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
 import {
+  ciScopeGatePinKey,
   type ResolveCiScopeManifestDeps,
   readCiScopeGateDetailed,
   resolveCiScopeManifest,
+  scopeManifestMatchesPin,
 } from './ci-scope-manifest.js';
 import {
   extractRepoOwnerAndName,
@@ -275,13 +277,31 @@ interface PrCacheEntry {
   readonly capturedAt: string;
   /** Verified signed-by-run CI scope-gate manifest receipt (D11295, T15241). */
   readonly scopeManifest?: CiScopeManifestRef;
+  /**
+   * Pin fingerprint of `evidence.ciScopeGate` active when this entry was cached
+   * (T15241 AC4). Any change to `name`, `app`, `workflow`, `artifact`,
+   * `codeRoots`, or `allowBackfill` invalidates the entry and forces
+   * re-verification.
+   */
+  readonly scopeGatePinKey?: string;
 }
 
-function buildCacheKey(repo: string, prNumber: number, mergedAt: string): string {
-  return `pr-${repo}#${prNumber}@${mergedAt}`;
+function buildCacheKey(
+  repo: string,
+  prNumber: number,
+  mergedAt: string,
+  scopeGatePinKey?: string,
+): string {
+  const base = `pr-${repo}#${prNumber}@${mergedAt}`;
+  return scopeGatePinKey !== undefined ? `${base}#scope:${scopeGatePinKey}` : base;
 }
 
-function readCacheEntry(projectRoot: string, prNumber: number, repo: string): PrCacheEntry | null {
+function readCacheEntry(
+  projectRoot: string,
+  prNumber: number,
+  repo: string,
+  expectedScopeGatePinKey?: string,
+): PrCacheEntry | null {
   const path = prCacheEntryPath(projectRoot, prNumber, repo);
   if (!existsSync(path)) return null;
   try {
@@ -309,7 +329,17 @@ function readCacheEntry(projectRoot: string, prNumber: number, repo: string): Pr
     if (typeof parsed.key !== 'string') return null;
     // T13912: an entry of another repository (or a repo-less legacy one) is a miss.
     if (parsed.repo !== repo) return null;
-    if (parsed.key !== buildCacheKey(repo, prNumber, parsed.mergedAt)) return null;
+    // T15241 (AC4): cache key & stored pin fingerprint MUST match every pin
+    // field of the active `evidence.ciScopeGate` config. Removing `ciScopeGate`
+    // also invalidates any entry previously cached with a scope manifest so a
+    // stale N/A decision can never outlive tightened or removed pins.
+    const storedPinKey =
+      typeof parsed.scopeGatePinKey === 'string' ? parsed.scopeGatePinKey : undefined;
+    if (storedPinKey !== expectedScopeGatePinKey) return null;
+    if (expectedScopeGatePinKey === undefined && parsed.scopeManifest !== undefined) return null;
+    if (parsed.key !== buildCacheKey(repo, prNumber, parsed.mergedAt, expectedScopeGatePinKey)) {
+      return null;
+    }
     return parsed as PrCacheEntry;
   } catch {
     return null;
@@ -1304,9 +1334,16 @@ export function evaluateRollup(
       if (check.conclusion === 'SUCCESS' || check.conclusion === 'SKIPPED') {
         entry.success = true;
       }
-      if (nameMatch && (check.conclusion === 'FAILURE' || check.conclusion === 'CANCELLED')) {
-        // Exact-name match with FAILURE/CANCELLED is fatal — the named
-        // gate explicitly failed and cannot be excused by a sibling
+      if (
+        nameMatch &&
+        check.conclusion !== undefined &&
+        check.conclusion !== null &&
+        check.conclusion !== 'SUCCESS' &&
+        check.conclusion !== 'SKIPPED' &&
+        check.conclusion !== 'NEUTRAL'
+      ) {
+        // Exact-name match with FAILURE/CANCELLED/TIMED_OUT/etc. is fatal —
+        // the named gate explicitly failed and cannot be excused by a sibling
         // workflow success.
         entry.nameMatchFailure.push(name);
       }
@@ -1333,6 +1370,30 @@ export function evaluateRollup(
         failures.push(`${req} (no SUCCESS check found)`);
       }
     }
+  }
+
+  // T15241 (AC3): failures ALWAYS win over pending and missing, and pending
+  // wins over missing. A PR with one failed/cancelled/pending required check
+  // plus one absent required check MUST NOT report `checksStatus: 'missing'`,
+  // which would otherwise allow a docs-only scope gate to treat it as N/A.
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      checksStatus: 'failed',
+      reason:
+        `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
+        `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
+    };
+  }
+
+  if (pending.length > 0) {
+    return {
+      ok: false,
+      checksStatus: 'pending',
+      reason:
+        `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
+        `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
+    };
   }
 
   if (missing.length > 0) {
@@ -1365,26 +1426,6 @@ export function evaluateRollup(
         `  match this project. Override via the ${PR_REQUIRED_WORKFLOWS_ENV_VAR} env var\n` +
         `  (comma-separated) or the \`${PR_REQUIRED_WORKFLOWS_CONTEXT_KEY}\` key in\n` +
         `  \`.cleo/project-context.json\` (an empty array means no required workflows).`,
-    };
-  }
-
-  if (pending.length > 0) {
-    return {
-      ok: false,
-      checksStatus: 'pending',
-      reason:
-        `Required PR checks are still pending: ${pending.slice(0, 5).join(', ')}` +
-        `${pending.length > 5 ? '…' : ''}. Re-run verify after CI completes.`,
-    };
-  }
-
-  if (failures.length > 0) {
-    return {
-      ok: false,
-      checksStatus: 'failed',
-      reason:
-        `Required PR checks failed: ${failures.slice(0, 5).join(', ')}` +
-        `${failures.length > 5 ? '…' : ''}. Cannot accept pr atom — CI was not green.`,
     };
   }
 
@@ -1577,14 +1618,33 @@ export async function resolvePrEvidenceAtom(
   }
 
   // Cache lookup, per repository (T13912): PR numbers are only unique per repo.
+  // T15241 (AC4): validate `evidence.ciScopeGate` BEFORE consulting the cache
+  // so a malformed config fails closed immediately and every pin field
+  // (`name`, `app`, `workflow`, `artifact`, `codeRoots`, `allowBackfill`) keys
+  // the cache lookup.
   const repo = prRepoIdentity(executionRoot);
   const scopeGateSpec = readCiScopeGateDetailed(opts.projectContext);
+  if (scopeGateSpec.configured && !scopeGateSpec.ok) {
+    return {
+      ok: false,
+      reason: `PR #${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
+      // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any cache read or write
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+    };
+  }
+  const activeScopeGateConfig =
+    scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
+  const expectedScopeGatePinKey = activeScopeGateConfig
+    ? ciScopeGatePinKey(activeScopeGateConfig)
+    : undefined;
   if (!opts.bypassCache) {
-    const cached = readCacheEntry(projectRoot, prNumber, repo);
-    // T15241: if ciScopeGate is now configured and the cached entry predates
-    // scope-manifest capture, treat it as a miss so both pr: and ci: pick up
-    // the verified scope manifest.
-    if (cached && (!scopeGateSpec.configured || cached.scopeManifest !== undefined)) {
+    const cached = readCacheEntry(projectRoot, prNumber, repo, expectedScopeGatePinKey);
+    const pinOk =
+      cached !== null &&
+      (activeScopeGateConfig === null ||
+        cached.scopeManifest === undefined ||
+        scopeManifestMatchesPin(cached.scopeManifest, activeScopeGateConfig));
+    if (cached && pinOk) {
       return {
         ok: true,
         prNumber: cached.prNumber,
@@ -1753,18 +1813,10 @@ export async function resolvePrEvidenceAtom(
   // unreadable, classifier-error, code, mixed, code-root, and workflow-edit
   // results remain strictly fail-closed.
   let scopeManifest: CiScopeManifestRef | undefined;
-  if (scopeGateSpec.configured) {
-    if (!scopeGateSpec.ok) {
-      return {
-        ok: false,
-        reason: `PR #${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
-        // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any write
-        codeName: 'E_EVIDENCE_INSUFFICIENT',
-      };
-    }
+  if (activeScopeGateConfig !== null) {
     if (mergeCommitSha && /^[0-9a-f]{40}$/i.test(mergeCommitSha)) {
       await ensureChangedPaths();
-      const pinnedWorkflows = new Set<string>([scopeGateSpec.config.workflow]);
+      const pinnedWorkflows = new Set<string>([activeScopeGateConfig.workflow]);
       for (const name of required.workflows) {
         const wf = pins[name]?.workflow;
         if (wf) pinnedWorkflows.add(wf);
@@ -1781,7 +1833,7 @@ export async function resolvePrEvidenceAtom(
       });
       const scopeRes = await resolveCiScopeManifest(
         {
-          config: scopeGateSpec.config,
+          config: activeScopeGateConfig,
           executionRoot,
           repository: originRepoSlug(executionRoot),
           prNumber,
@@ -1805,8 +1857,8 @@ export async function resolvePrEvidenceAtom(
           };
         } else {
           const scopeDetail = scopeRes.ok
-            ? `Pinned scope gate "${scopeGateSpec.config.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
-            : `Pinned scope gate "${scopeGateSpec.config.name}": ${scopeRes.reason}`;
+            ? `Pinned scope gate "${activeScopeGateConfig.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
+            : `Pinned scope gate "${activeScopeGateConfig.name}": ${scopeRes.reason}`;
           const scopeStatus: RequiredChecksStatus | null = !scopeRes.ok
             ? scopeRes.status === 'pending'
               ? 'pending'
@@ -1827,7 +1879,7 @@ export async function resolvePrEvidenceAtom(
       } else if (scopeRes.status !== 'missing') {
         return {
           ok: false,
-          reason: `PR #${prNumber} scope gate "${scopeGateSpec.config.name}" failed verification: ${scopeRes.reason}`,
+          reason: `PR #${prNumber} scope gate "${activeScopeGateConfig.name}" failed verification: ${scopeRes.reason}`,
           // @sync-invariant none:input-shape failed/mismatched/classifier-error scope gate refuses PR evidence before write
           codeName: 'E_EVIDENCE_TESTS_FAILED',
           checksStatus: [scopeRes.status === 'pending' ? 'pending' : 'failed'],
@@ -1865,7 +1917,7 @@ export async function resolvePrEvidenceAtom(
   const entry: PrCacheEntry = {
     schemaVersion: 2,
     ...changes,
-    key: buildCacheKey(repo, prNumber, payload.mergedAt),
+    key: buildCacheKey(repo, prNumber, payload.mergedAt, expectedScopeGatePinKey),
     repo,
     prNumber,
     mergeCommitSha,
@@ -1873,6 +1925,7 @@ export async function resolvePrEvidenceAtom(
     successCount: rollupResult.successCount,
     totalChecks: rollupResult.totalChecks,
     capturedAt: new Date().toISOString(),
+    ...(expectedScopeGatePinKey !== undefined ? { scopeGatePinKey: expectedScopeGatePinKey } : {}),
   };
 
   // Best-effort cache write — never fail the resolution because the cache
