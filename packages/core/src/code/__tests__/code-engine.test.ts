@@ -12,10 +12,12 @@
  * @task T1583 — ENG-MIG-16
  */
 
+import { copyFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codeOutline, codeParse, codeSearch, codeUnfold } from '@cleocode/core/internal';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { allocateScratch, releaseScratch } from '../../paths.js';
 
 describe('Code Engine', () => {
   // Use a real test file from the codebase. Derive the monorepo root from
@@ -96,14 +98,28 @@ describe('Code Engine', () => {
   });
 
   describe('codeSearch', () => {
+    // Each query parses its entire root. Keep the real command file, and
+    // enough matches to exercise both caps without scanning the monorepo.
+    let searchRoot: string;
+    beforeAll(() => {
+      searchRoot = allocateScratch({ owner: 'code-engine', purpose: 'search-fixture' });
+      copyFileSync(absPath, join(searchRoot, 'code.ts'));
+      writeFileSync(
+        join(searchRoot, 'helpers.ts'),
+        Array.from({ length: 25 }, (_, i) => `function searchHelper${i}() {}`).join('\n'),
+      );
+      writeFileSync(join(searchRoot, 'other.js'), 'function searchHelperJs() {}');
+      return () => releaseScratch(searchRoot);
+    });
+
     it('should return success=true with query parameter', async () => {
-      const result = await codeSearch(projectRoot, { query: 'codeCommand' });
+      const result = await codeSearch(searchRoot, { query: 'codeCommand' });
       expect(result.success).toBe(true);
       expect(Array.isArray(result.data)).toBe(true);
     });
 
     it('should find known symbols by exact query', async () => {
-      const result = await codeSearch(projectRoot, { query: 'codeCommand' });
+      const result = await codeSearch(searchRoot, { query: 'codeCommand' });
       expect(result.success).toBe(true);
       const results = result.data as Array<{ symbol: { name: string } }>;
       expect(results.length).toBeGreaterThan(0);
@@ -112,35 +128,33 @@ describe('Code Engine', () => {
     });
 
     it('should include match type and score in results', async () => {
-      const result = await codeSearch(projectRoot, { query: 'requireTreeSitter' });
+      const result = await codeSearch(searchRoot, { query: 'requireTreeSitter' });
       const results = result.data as Array<{ score: number; matchType: string }>;
-      if (results.length > 0) {
-        const r = results[0]!;
-        expect(r.score).toBeGreaterThan(0);
-        expect(['exact', 'substring', 'fuzzy', 'path']).toContain(r.matchType);
-      }
+      expect(results[0]?.matchType).toBe('exact');
+      expect(results[0]?.score).toBeGreaterThan(0);
     });
 
     it('should respect maxResults parameter', async () => {
-      const result = await codeSearch(projectRoot, { query: 'export', max: 5 });
-      const results = result.data as unknown[];
-      expect(results.length).toBeLessThanOrEqual(5);
+      const result = await codeSearch(searchRoot, { query: 'searchHelper', max: 5 });
+      expect(result.data).toHaveLength(5);
     });
 
     it('should default to 20 results when max not specified', async () => {
-      const result = await codeSearch(projectRoot, { query: 'function' });
-      const results = result.data as unknown[];
-      expect(results.length).toBeLessThanOrEqual(20);
+      const result = await codeSearch(searchRoot, { query: 'searchHelper' });
+      expect(result.data).toHaveLength(20);
     });
 
     it('should filter by language when specified', async () => {
-      const result = await codeSearch(projectRoot, { query: 'const', lang: 'typescript' });
-      expect(result.success).toBe(true);
-      expect(Array.isArray(result.data)).toBe(true);
+      const query = 'searchHelperJs';
+      const all = await codeSearch(searchRoot, { query });
+      expect(all.data).toContainEqual(expect.objectContaining({ matchType: 'exact' }));
+      const filtered = await codeSearch(searchRoot, { query, lang: 'typescript' });
+      expect(filtered.success).toBe(true);
+      expect(filtered.data).toEqual([]);
     });
 
     it('should return error when query parameter is missing', async () => {
-      const result = await codeSearch(projectRoot, {});
+      const result = await codeSearch(searchRoot, {});
       expect(result.success).toBe(false);
       if (!result.success) {
         expect(result.error.code).toBe('E_INVALID_INPUT');
@@ -149,7 +163,7 @@ describe('Code Engine', () => {
     });
 
     it('should return empty array for non-matching query', async () => {
-      const result = await codeSearch(projectRoot, { query: 'xyzABCDEF123999notfound' });
+      const result = await codeSearch(searchRoot, { query: 'xyzABCDEF123999notfound' });
       expect(result.success).toBe(true);
       expect(result.data).toEqual([]);
     });
