@@ -16,6 +16,7 @@
  */
 
 import type { ResumeStateClass } from '@cleocode/contracts';
+import { allowsCompactProjection } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -44,6 +45,11 @@ export const resumeCommand = defineCommand({
       'merge queue, owner questions, jobs and agents to respawn, with spawn commands',
   },
   args: {
+    compact: {
+      type: 'boolean',
+      description:
+        'Share repeated blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.',
+    },
     jobs: {
       type: 'boolean',
       description:
@@ -84,6 +90,14 @@ export const resumeCommand = defineCommand({
     const { computeFittedResumeBoard, readResumeJobs } = await import(
       '@cleocode/core/sessions/resume-board.js'
     );
+    if (args.jobs && args.compact) {
+      cliError('--compact cannot be used with --jobs', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo resume --jobs',
+      });
+      process.exitCode = 6;
+      return;
+    }
     if (args.jobs) {
       const page = await readResumeJobs(getProjectRoot(), {
         state: state as ResumeStateClass | undefined,
@@ -136,7 +150,10 @@ export const resumeCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    const { board, ...budget } = result;
+    const compact = args.compact && allowsCompactProjection();
+    const { board, ...budget } = compact
+      ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
+      : result;
     cliOutput(board, {
       command: 'resume',
       operation: RESUME_BOARD_OPERATION,

@@ -16,6 +16,7 @@ import type { BlobAttachment, ResumeMergeQueue, Session, Task } from '@cleocode/
 import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
 const reads: { method: string; arg: unknown; rows: number }[] = [];
@@ -823,6 +824,79 @@ describe('project anchors survive recovery', () => {
     });
     expect(await readFile(file)).toEqual(raw);
   });
+});
+
+it('T15303 compact boards round-trip exact duplicates in place without changing the fitted page', async () => {
+  const board = await computeResumeBoard(root, { limit: 3, prs: false, mbx: false });
+  const handoff = board.projectHandoff;
+  const stream = handoff.workstreams[0];
+  const [first, second] = board.tasks.items;
+  if (!stream || !first || !second) throw new Error('Missing page fixtures');
+  handoff.openBlockers = Array.from({ length: 92 }, (_, i) => `T${9000 + i}`);
+  handoff.workstreams = [
+    { ...stream, openBlockers: [...handoff.openBlockers] },
+    { ...stream, key: 'older', openBlockers: [...handoff.openBlockers].reverse() },
+    { ...stream, key: 'shorter', openBlockers: handoff.openBlockers.slice(1) },
+  ];
+  const entry = {
+    source: 'mbx' as const,
+    at: AT,
+    ref: 'mail-1',
+    text: 'Keep the board intact '.repeat(8),
+  };
+  first.intent = { latest: { ...entry, ref: 'mail-2' }, sources: [entry] };
+  second.intent = { latest: { ...entry }, sources: [entry] };
+  const fit = await fitResumeBoard(board);
+  const original = JSON.stringify(fit);
+  const before = reads.length;
+  const compact = compactResumeBoard(fit);
+  expect(reads).toHaveLength(before);
+  expect(JSON.stringify(fit)).toBe(original);
+  expect(compact.estimatedTokens).toBe(estimateTokens(compact.board));
+  expect(compact.estimatedTokens).toBeLessThan(fit.estimatedTokens);
+  const copy = structuredClone(compact.board);
+  const row = copy.projectHandoff?.workstreams[0];
+  const intent = copy.tasks?.items[1]?.intent;
+  if (!row || Array.isArray(row.openBlockers) || !intent?.latest || !('$ref' in intent.latest))
+    throw new Error('Expected compact references');
+  expect(row.openBlockers.$ref).toBe('#/projectHandoff/openBlockers');
+  expect(intent.latest.$ref).toBe('#/tasks/items/1/intent/sources/0');
+  const { extractByJsonPointer } = await import('../../dispatch/projection.js');
+  expect(extractByJsonPointer(copy, row.openBlockers.$ref.slice(1))).toEqual(handoff.openBlockers);
+  expect(extractByJsonPointer(copy, intent.latest.$ref.slice(1))).toEqual(entry);
+  row.openBlockers = handoff.openBlockers;
+  intent.latest = entry;
+  expect(JSON.stringify(copy)).toBe(JSON.stringify(fit.board));
+
+  const { projectHandoff, ...partial } = fit.board;
+  const truncated = compactResumeBoard({
+    ...fit,
+    truncated: true,
+    board: {
+      ...partial,
+      _truncated: true,
+      _truncatedFields: ['projectHandoff'],
+      _withheld: { projectHandoff: JSON.stringify(projectHandoff).length },
+    },
+  });
+  expect(truncated.board).not.toHaveProperty('projectHandoff');
+  expect(truncated.board._truncatedFields).toEqual(['projectHandoff']);
+  expect(truncated.board.tasks?.items[1]?.intent?.latest).toEqual({
+    $ref: '#/tasks/items/1/intent/sources/0',
+  });
+  expect(truncated.board.tasks?.coverage).toEqual(board.tasks.coverage);
+  expect(truncated.truncated).toBe(true);
+});
+
+it('T15303 compact boards leave short, empty or absent values inline', async () => {
+  const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+  board.projectHandoff.openBlockers = ['T1'];
+  for (const row of board.projectHandoff.workstreams) row.openBlockers = ['T1'];
+  for (const task of board.tasks.items) task.intent = { latest: null, sources: [] };
+  const fit = await fitResumeBoard(board);
+  expect(compactResumeBoard(fit)).toEqual(fit);
+  const empty = { ...fit, board: {}, estimatedTokens: estimateTokens({}) };
+  expect(compactResumeBoard(empty)).toEqual(empty);
 });
 
 describe('project anchors retain resume budget', () => {

@@ -3,7 +3,14 @@
  * boundary tests. The real board and its cursors live in core's board suite.
  * @task T15277
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resumeCommand } from '../../../cli/commands/resume.js';
+import { resolveFieldContext, setFieldContext } from '../../../cli/field-context.js';
+import { setProjectionOptOut } from '../../../cli/projection-context.js';
+
+const { output, cliError } = vi.hoisted(() => ({ output: vi.fn(), cliError: vi.fn() }));
+vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError }));
 
 const read = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/project-scope', async (original) => ({
@@ -43,6 +50,83 @@ describe('session.board is a read-only project query (T15277)', () => {
     );
     expect((await handler.mutate('board', {})).success).toBe(false);
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  afterEach(() => {
+    output.mockReset();
+    cliError.mockReset();
+    setFieldContext(resolveFieldContext({}));
+    setProjectionOptOut(false);
+    process.exitCode = undefined;
+  });
+
+  it('T15303 shares compact output across CLI and local MCP without changing recovery policy', async () => {
+    const openBlockers = Array.from({ length: 92 }, (_, i) => `T${9000 + i}`);
+    const projectHandoff = { openBlockers, workstreams: [{ openBlockers }] };
+    const board = {
+      ...fixture.board,
+      tasks: { ...fixture.board.tasks, items: [] },
+      projectHandoff,
+    };
+    read.mockResolvedValue({ ...fixture, board });
+    await runCommand(resumeCommand, { rawArgs: ['--compact'] });
+    const compact = output.mock.calls[0]?.[0];
+    expect(compact.projectHandoff.workstreams[0].openBlockers).toEqual({
+      $ref: '#/projectHandoff/openBlockers',
+    });
+    expect(compact.projectHandoff.openBlockers).toEqual(openBlockers);
+    expect(read).toHaveBeenNthCalledWith(
+      1,
+      expect.any(String),
+      expect.objectContaining({ reconcile: true }),
+    );
+    const result = await handler.query('board', { compact: true });
+    const budget = output.mock.calls[0]?.[1].extensions._budgetEnforcement;
+    expect(result).toMatchObject({
+      success: true,
+      data: { ...compact, _budgetEnforcement: { estimatedTokens: budget.estimatedTokens } },
+    });
+    expect(budget.estimatedTokens).toBeLessThan(fixture.estimatedTokens);
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      '/local-project',
+      expect.objectContaining({ reconcile: false }),
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+    await runCommand(resumeCommand, { rawArgs: [] });
+    expect(output.mock.calls[1]?.[0]).toEqual(board);
+    expect(await handler.query('board', { compact: false })).toMatchObject({
+      success: true,
+      data: board,
+    });
+    for (const flags of [
+      { field: '/data/projectHandoff/workstreams/0/openBlockers' },
+      { fields: 'tasks' },
+      { mvi: 'full' },
+    ]) {
+      setFieldContext(resolveFieldContext(flags));
+      await runCommand(resumeCommand, { rawArgs: ['--compact'] });
+      expect(output.mock.calls.at(-1)?.[0]).toEqual(board);
+    }
+    setFieldContext(resolveFieldContext({}));
+    setProjectionOptOut(true);
+    await runCommand(resumeCommand, { rawArgs: ['--compact'] });
+    expect(output.mock.calls.at(-1)?.[0]).toEqual(board);
+  });
+
+  it('T15303 rejects compact jobs on both transports before reading', async () => {
+    await runCommand(resumeCommand, { rawArgs: ['--compact', '--jobs'] });
+    expect(process.exitCode).toBe(6);
+    expect(cliError).toHaveBeenCalledWith(
+      expect.stringContaining('compact'),
+      6,
+      expect.objectContaining({ name: 'E_VALIDATION' }),
+    );
+    expect(await handler.query('board', { compact: true, jobs: true })).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('serves job details from the local store without a board read', async () => {
@@ -113,6 +197,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     { cursor: 3 },
     { gitCursor: '' },
     { mbx: 'true' },
+    { compact: 'true' },
     { prs: null },
     { reconcile: true },
     { readMergeQueue: 42 },
