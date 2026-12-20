@@ -71,31 +71,20 @@ export async function readResumeGit(
   refsRead?: Promise<string | null>,
   deferProbes = false,
 ) {
-  const failedProbes = new Map<string, Set<string>>();
-  function recordFailure(verb: string, cwd: string) {
-    const paths = failedProbes.get(verb) ?? new Set<string>();
-    paths.add(cwd);
-    failedProbes.set(verb, paths);
-  }
   async function git(args: string[], cwd = root) {
     const result = await runBoundedGit(args, { cwd, deadline: Date.now() + 2000 });
     if (result.code === 0 && !result.overflowed && !result.timedOut) return result.stdout;
-    recordFailure(args[0] ?? 'command', cwd);
     return null;
   }
   const namespaces = [...REF_NAMESPACES];
   const [{ checkouts, byTask }, raw] = await Promise.all([
     checkoutRead,
-    refsRead
-      ? refsRead.then((stdout) => {
-          if (stdout === null) recordFailure('for-each-ref', root);
-          return stdout;
-        })
-      : git([
-          'for-each-ref',
-          '--format=%(refname) %(objectname) %(symref) %(upstream)',
-          ...namespaces,
-        ]),
+    refsRead ??
+      git([
+        'for-each-ref',
+        '--format=%(refname) %(objectname) %(symref) %(upstream)',
+        ...namespaces,
+      ]),
   ]);
   const heads = new Map<string, string>();
   const upstream = new Map<string, string>();
@@ -205,13 +194,43 @@ export async function readResumeGit(
     };
   }
 
+  // T15294: history and ref failures affect the entire inventory, but a
+  // comparison (even a shared rev-list) and a status probe belong to rows.
+  let refsFailed = raw === null;
+  let historyFailed = false;
+  const comparisonFailures = new Set<ResumeGitBranch>();
+  let priorWarning: string | undefined;
+  function refreshWarnings(state: ResumeGitState) {
+    const failures: string[] = [];
+    if (refsFailed) failures.push('for-each-ref');
+    if (historyFailed || state.branches.some((row) => comparisonFailures.has(row)))
+      failures.push('rev-list');
+    const paths = new Set(
+      state.branches
+        .filter((row) => row.unassessed.includes('worktree status unavailable'))
+        .map((row) => row.worktreePath),
+    );
+    if (paths.size)
+      failures.push(
+        paths.size === 1 && paths.has(root)
+          ? 'status'
+          : `status (${paths.size} ${paths.size === 1 ? 'checkout' : 'checkouts'})`,
+      );
+    const next = failures.length ? `git probes unavailable: ${failures.join(', ')}` : undefined;
+    if (priorWarning === next) return;
+    const index = priorWarning ? warnings.indexOf(priorWarning) : -1;
+    if (index >= 0) warnings.splice(index, 1, ...(next ? [next] : []));
+    else if (next && !warnings.includes(next)) warnings.push(next);
+    priorWarning = next;
+  }
+
   // T15293: fit against the ordered refs before starting per-checkout processes.
   // Give the preview its own rows because PR joins mutate the branch records.
   if (deferProbes && branches.some((row, index) => index > 0 && row.worktreePath)) {
     const preview = branches.map((row) => ({ ...row, prs: [], unassessed: ['pending'] }));
-    return { git: page(preview, limit, []), byTask, assess };
+    return { git: page(preview, limit, []), byTask, assess, refreshWarnings };
   }
-  return { git: await assess(limit), byTask };
+  return { git: await assess(limit), byTask, refreshWarnings };
 
   async function assess(pageLimit: number) {
     const branches = remaining.slice(0, pageLimit);
@@ -249,6 +268,7 @@ export async function readResumeGit(
             comparisons.get(range) ?? git(['rev-list', '--left-right', '--count', range]);
           comparisons.set(range, counts);
           const result = await counts;
+          if (result === null) comparisonFailures.add(row);
           if (result) {
             const [ahead, behind] = result.trim().split(/\s+/).map(Number);
             row.ahead = ahead ?? null;
@@ -260,6 +280,8 @@ export async function readResumeGit(
         row.unassessed.push(comparisonRef ? 'divergence unavailable' : 'no origin comparison ref');
     });
     const [merged, line] = await history;
+    refsFailed ||= !!base && merged === null;
+    historyFailed = !!base && line === null;
     const reachable = new Set(merged?.split('\n'));
     const mainline = new Set(line?.split('\n'));
     for (const {
@@ -287,18 +309,9 @@ export async function readResumeGit(
       if (line && head && reachable.has(ref) && !mainline.has(head))
         anomalies.push({ kind: 'merged-undeleted', ref });
     }
-    if (failedProbes.size > 0) {
-      const summary = [...failedProbes]
-        .map(([verb, paths]) =>
-          paths.size === 1 && paths.has(root)
-            ? verb
-            : `${verb} (${paths.size} ${paths.size === 1 ? 'checkout' : 'checkouts'})`,
-        )
-        .join(', ');
-      const warning = `git probes unavailable: ${summary}`;
-      if (!warnings.includes(warning)) warnings.push(warning);
-    }
-    return page(branches, pageLimit, anomalies);
+    const assessed = page(branches, pageLimit, anomalies);
+    refreshWarnings(assessed);
+    return assessed;
   }
 }
 
@@ -357,9 +370,10 @@ export function resizeResumeGitPage(state: ResumeGitState, limit: number): Resum
       nextCursor: truncated && last ? Buffer.from(key(last)).toString('base64url') : null,
       assessed: branches.filter((row) => !row.unassessed.length).length,
       unassessed: branches.filter((row) => row.unassessed.length).length + inventoryFailures,
-      reasons: inventoryFailures
-        ? state.coverage.reasons
-        : [...new Set(branches.flatMap((row) => row.unassessed))],
+      reasons:
+        inventoryFailures && !state.branches.length
+          ? state.coverage.reasons
+          : [...new Set(branches.flatMap((row) => row.unassessed))],
     },
   };
 }
