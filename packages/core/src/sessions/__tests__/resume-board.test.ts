@@ -549,6 +549,16 @@ describe('T15336 task cursor consistency', () => {
     const { tasks } = await computeResumeBoard(root, query);
     const cursor = tasks.coverage.nextCursor;
     if (!cursor) throw new Error('missing cursor');
+    // A change outside the selected state only invalidates the unfiltered walk.
+    const unfiltered = { limit: 12, prs: false, mbx: false, gitPage: false };
+    const all = await computeResumeBoard(root, unfiltered);
+    const allCursor = all.tasks.coverage.nextCursor;
+    if (!allCursor) throw new Error('missing unfiltered cursor');
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleTask(task('T8000', { status: 'proposed' }));
+    await expect(
+      computeResumeBoard(root, { ...unfiltered, cursor: allCursor }),
+    ).rejects.toMatchObject(stale);
     const next = await computeResumeBoard(root, { ...query, cursor, limit: 1 });
     expect(next.tasks.items).toHaveLength(1);
     await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject(stale);

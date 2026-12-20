@@ -308,14 +308,15 @@ function stateCounts(
     stampedConnections.add(db);
   }
   const open = zeroCounts();
+  const filter = scope?.state ? ' FILTER (WHERE state = ?)' : '';
   const stamp = scope
-    ? ', cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id) AS stamp'
+    ? `, cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id)${filter} AS stamp`
     : '';
   const rows = db
     .prepare(
       `WITH ${boardCte(now)} SELECT state, COUNT(*) AS n ${stamp} FROM board GROUP BY state ORDER BY state`,
     )
-    .all();
+    .all(...(scope?.state ? [scope.state] : []));
   for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
   const revision = scope
     ? JSON.stringify([
@@ -553,6 +554,7 @@ async function summarize(
   db: DatabaseSync,
   now: string,
   open = stateCounts(db, now).open,
+  ready = open.ready ? topIds(db, now, 'ready', 10) : [],
 ): Promise<ResumeSummary> {
   const totals: ResumeSummary['totals'] = { all: 0 };
   const rows = db
@@ -571,10 +573,10 @@ async function summarize(
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open,
-    respawn: topIds(db, now, 'paused', 20),
+    respawn: open.paused ? topIds(db, now, 'paused', 20) : [],
     waitingOn: waitingOnGroups(db, now, 20),
-    waitingOnOwner: topIds(db, now, 'waiting-on-owner', 20),
-    ready: topIds(db, now, 'ready', 10),
+    waitingOnOwner: open['waiting-on-owner'] ? topIds(db, now, 'waiting-on-owner', 20) : [],
+    ready: ready.slice(0, 10),
     next: RESUME_COMMAND,
   };
 }
@@ -1515,11 +1517,14 @@ async function readResumeBoardSnapshot(
     db.exec('SAVEPOINT resume_page');
     try {
       const { open, revision } = stateCounts(db, now, { project, state: options.state });
-      // @sync-invariant none:input-shape no continuation across different task orders
-      if (after && encodeCursor(after, revision) !== options.cursor)
+      if (after && encodeCursor(after, revision) !== options.cursor) {
+        // @sync-invariant none:input-shape no continuation across different task orders
         throw new ResumeCursorStaleError();
+      }
       const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
-      return { ...result, open, revision };
+      // One prefix supplies both summary.ready and the longer spawn list.
+      const ready = open.ready ? topIds(db, now, 'ready', 20) : [];
+      return { ...result, open, revision, ready };
     } finally {
       db.exec('RELEASE resume_page');
     }
@@ -1636,7 +1641,7 @@ async function readResumeBoardSnapshot(
   );
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
     await Promise.all([
-      summarize(projectRoot, db, now, page.open),
+      summarize(projectRoot, db, now, page.open, page.ready),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',
@@ -1841,11 +1846,13 @@ async function readResumeBoardSnapshot(
   });
 
   // Respawns: the first paused tasks (their count is summary.open.paused).
-  const respawn = readPage(db, now, {
-    state: 'paused',
-    limit: RESUME_SECTION_LIMIT,
-    evidence: false,
-  }).rows.map(respawnOf);
+  const respawn = summary.open.paused
+    ? readPage(db, now, {
+        state: 'paused',
+        limit: RESUME_SECTION_LIMIT,
+        evidence: false,
+      }).rows.map(respawnOf)
+    : [];
   const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
     total,
     returned,
@@ -1907,10 +1914,7 @@ async function readResumeBoardSnapshot(
     ...(recovery ? { recovery } : {}),
     respawn,
     unowned: { ...unowned, items: unowned.items.slice(0, RESUME_SECTION_LIMIT) },
-    spawnCommands: [
-      ...respawn.map((r) => r.spawn),
-      ...topIds(db, now, 'ready', 20).map(spawnCommand),
-    ].slice(0, 20),
+    spawnCommands: [...respawn.map((r) => r.spawn), ...page.ready.map(spawnCommand)].slice(0, 20),
     continuity,
     projectHandoff: {
       ...projectHandoff,

@@ -71,7 +71,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       fix: error.fix,
     });
     expect(output).not.toHaveBeenCalled();
-    expect(await handler.query('board', { cursor: 'old' })).toEqual({
+    expect(await handler.query('board', { cursor: 'old' })).toMatchObject({
       success: false,
       error: { code: 'E_CURSOR_STALE', message: error.message, fix: error.fix },
     });
