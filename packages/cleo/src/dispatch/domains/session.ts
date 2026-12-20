@@ -243,7 +243,7 @@ async function sessionBoardOp(
     if (error instanceof ResumeCursorStaleError) {
       return {
         success: false as const,
-        error: { code: error.code, message: error.message, fix: error.fix },
+        error: { code: error.code, message: error.message, fix: error.restartFix(params.compact) },
       };
     }
     if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))

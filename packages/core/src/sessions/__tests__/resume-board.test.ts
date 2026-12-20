@@ -540,7 +540,10 @@ describe('T15336 task cursor consistency', () => {
     // repeat T8000 on page two and skip T9007, which moved to page one.
     await put('T8000', 23);
     await put('T9007', 0);
-    await expect(page(cursor)).rejects.toMatchObject(stale);
+    await expect(page(cursor)).rejects.toMatchObject({
+      code: 'E_CURSOR_STALE',
+      fix: 'Restart without the cursor. Run `cleo resume --state proposed --limit 12 --no-git-page --no-prs --no-mbx` or call `cleo_session_board {"state":"proposed","limit":12,"gitPage":false,"prs":false,"mbx":false}`.',
+    });
     await walk(['T9007', ...ids.slice(1, -1), 'T8000']);
   });
 

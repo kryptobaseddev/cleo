@@ -240,11 +240,39 @@ const WAITING_ON_VALUES: readonly TaskWaitingOn[] = ['owner', 'person', 'pr', 'l
 /** A task page cannot safely continue across a change of project, scope or order. */
 export class ResumeCursorStaleError extends Error {
   readonly code = 'E_CURSOR_STALE';
-  readonly fix =
-    'Restart from the first page without cursor or --cursor. Keep the same project and state filter.';
+  readonly #scope: ResumeBoardOptions;
 
-  constructor() {
+  constructor({ state, limit, gitPage, prs, mbx }: ResumeBoardOptions) {
     super('This task cursor does not match the current board, filter or ordering.');
+    this.#scope = { state, limit, gitPage, prs, mbx };
+  }
+
+  /** Default restart instructions for core callers. */
+  get fix(): string {
+    return this.restartFix();
+  }
+
+  /** Rebuild only validated selectors and source opt-outs. Never echo cursor contents. */
+  restartFix(compact = false): string {
+    const { state, limit, gitPage, prs, mbx } = this.#scope;
+    const args = {
+      ...(state && RESUME_STATE_ORDER.includes(state) && { state }),
+      ...(limit && Number.isInteger(limit) && limit >= 1 && limit <= RESUME_MAX_LIMIT && { limit }),
+      ...(gitPage === false && { gitPage }),
+      ...(prs === false && { prs }),
+      ...(mbx === false && { mbx }),
+      ...(compact && { compact }),
+    };
+    const command = [
+      RESUME_COMMAND,
+      ...(args.state ? ['--state', args.state] : []),
+      ...(args.limit ? ['--limit', args.limit] : []),
+      ...(args.gitPage === false ? ['--no-git-page'] : []),
+      ...(args.prs === false ? ['--no-prs'] : []),
+      ...(args.mbx === false ? ['--no-mbx'] : []),
+      ...(compact ? ['--compact'] : []),
+    ].join(' ');
+    return `Restart without the cursor. Run \`${command}\` or call \`cleo_session_board ${JSON.stringify(args)}\`.`;
   }
 }
 
@@ -259,7 +287,7 @@ function encodeCursor(key: BoardKey, revision: string): string {
  *
  * @throws Error when the cursor was not produced by {@link computeResumeBoard}.
  */
-function decodeCursor(cursor: string): BoardKey {
+function decodeCursor(cursor: string, options: ResumeBoardOptions): BoardKey {
   let frame: unknown;
   try {
     frame = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
@@ -279,7 +307,7 @@ function decodeCursor(cursor: string): BoardKey {
     key.slice(3).every((v) => typeof v === 'string')
   ) {
     // @sync-invariant none:input-shape unstamped keys cannot prove continuity
-    if (legacy) throw new ResumeCursorStaleError();
+    if (legacy) throw new ResumeCursorStaleError(options);
     return key as BoardKey;
   }
   // @sync-invariant none:input-shape a malformed cursor is refused before anything is read
@@ -1422,7 +1450,7 @@ async function readResumeBoardSnapshot(
   prioritizeRecovery = false,
 ) {
   const warnings: string[] = [];
-  const after = options.cursor ? decodeCursor(options.cursor) : undefined;
+  const after = options.cursor ? decodeCursor(options.cursor, options) : undefined;
   if (options.gitPage === false && options.gitCursor !== undefined) {
     // @sync-invariant none:input-shape incompatible page options fail before recovery
     throw new Error('A Git cursor requires the Git page');
@@ -1519,7 +1547,7 @@ async function readResumeBoardSnapshot(
       const { open, revision } = stateCounts(db, now, { project, state: options.state });
       if (after && encodeCursor(after, revision) !== options.cursor) {
         // @sync-invariant none:input-shape no continuation across different task orders
-        throw new ResumeCursorStaleError();
+        throw new ResumeCursorStaleError(options);
       }
       const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
       // One prefix supplies both summary.ready and the longer spawn list.

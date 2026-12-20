@@ -165,7 +165,7 @@ export const resumeCommand = defineCommand({
       reconcile: true,
     }).catch((error: unknown) => {
       if (!(error instanceof ResumeCursorStaleError)) throw error;
-      cliError(error.message, 6, { name: error.code, fix: error.fix });
+      cliError(error.message, 6, { name: error.code, fix: error.restartFix(!!args.compact) });
       process.exitCode = 6;
     });
     if (!result) return;

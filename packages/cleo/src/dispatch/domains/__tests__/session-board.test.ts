@@ -62,18 +62,42 @@ describe('session.board is a read-only project query (T15277)', () => {
 
   it('T15336 returns the same restart instruction on CLI and MCP without retrying', async () => {
     const { ResumeCursorStaleError } = await import('@cleocode/core/sessions/resume-board.js');
-    const error = new ResumeCursorStaleError();
+    const params = {
+      state: 'blocked' as const,
+      limit: 12,
+      gitPage: false,
+      prs: false,
+      mbx: false,
+      cursor: 'old',
+      compact: true,
+    };
+    const error = new ResumeCursorStaleError(params);
+    const fix =
+      'Restart without the cursor. Run `cleo resume --state blocked --limit 12 --no-git-page --no-prs --no-mbx --compact` or call `cleo_session_board {"state":"blocked","limit":12,"gitPage":false,"prs":false,"mbx":false,"compact":true}`.';
     read.mockRejectedValue(error);
-    await runCommand(resumeCommand, { rawArgs: ['--cursor', 'old'] });
+    await runCommand(resumeCommand, {
+      rawArgs: [
+        '--cursor',
+        'old',
+        '--state',
+        'blocked',
+        '--limit',
+        '12',
+        '--no-git-page',
+        '--no-prs',
+        '--no-mbx',
+        '--compact',
+      ],
+    });
     expect(process.exitCode).toBe(6);
     expect(cliError).toHaveBeenCalledWith(error.message, 6, {
       name: 'E_CURSOR_STALE',
-      fix: error.fix,
+      fix,
     });
     expect(output).not.toHaveBeenCalled();
-    expect(await handler.query('board', { cursor: 'old' })).toMatchObject({
+    expect(await handler.query('board', params)).toMatchObject({
       success: false,
-      error: { code: 'E_CURSOR_STALE', message: error.message, fix: error.fix },
+      error: { code: 'E_CURSOR_STALE', message: error.message, fix },
     });
     expect(read).toHaveBeenCalledTimes(2);
   });
