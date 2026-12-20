@@ -99,6 +99,7 @@ type _AssertSearchParamsPinned = AssertEquals1<
 // ─── Search: SearchBrainCompactResult shape pin ─────────────────────
 
 type _SearchBrainCompactResultShape = {
+  unavailableScopes?: Array<'project' | 'global'>;
   results: BrainCompactHit[];
   total: number;
   tokensEstimated: number;
@@ -180,6 +181,8 @@ type _AssertFetchedEntryPinned = AssertEquals1<Equals<FetchedBrainEntry, _Fetche
 // ─── Fetch: FetchBrainEntriesResult shape pin ───────────────────────
 
 type _FetchBrainEntriesResultShape = {
+  unavailableScopes?: Array<'project' | 'global'>;
+  unresolved?: string[];
   results: FetchedBrainEntry[];
   notFound: string[];
   tokensEstimated: number;

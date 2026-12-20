@@ -162,6 +162,8 @@ export interface SearchBrainCompactParams {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface SearchBrainCompactResult {
+  /** Attempted memory stores that could not be read. An empty page can be inconclusive. */
+  unavailableScopes?: MemoryScope[];
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */
