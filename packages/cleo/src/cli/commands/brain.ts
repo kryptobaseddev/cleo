@@ -19,6 +19,7 @@
  * @what Parent command group with subcommands and progress reporting
  */
 
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { backfillBrainGraph } from '@cleocode/core/memory/brain-backfill';
 import { exportBrainAsGexf, exportBrainAsJson } from '@cleocode/core/memory/brain-export';
 import {
@@ -400,7 +401,7 @@ const qualityCommand = defineCommand({
     const root = getProjectRoot();
     if (args.scope !== undefined && args.scope !== 'project' && args.scope !== 'global') {
       cliError('--scope must be project or global.', 'E_VALIDATION', { name: 'E_VALIDATION' });
-      process.exitCode = 1;
+      process.exitCode = ExitCode.VALIDATION_ERROR;
       return;
     }
     try {

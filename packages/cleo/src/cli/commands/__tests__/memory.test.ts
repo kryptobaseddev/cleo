@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryUsageReceipt } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
 import { getGlobalMemoryUsage } from '@cleocode/core/memory/quality-feedback';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
@@ -21,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryHandler } from '../../../dispatch/domains/memory.js';
 import { COMMAND_TOOL_INDEX } from '../../generated/command-dispatches.js';
 import { COMMAND_MANIFEST } from '../../generated/command-manifest.js';
+import { getOutputMode, setOutputMode } from '../../output-context.js';
 import { brainCommand } from '../brain.js';
 import { memoryCommand } from '../memory.js';
 
@@ -265,6 +267,37 @@ describe('explicit memory-use front door (T15117)', () => {
       success: true,
       data: { scope: 'global', projectId: PROJECT_ID, reports: 1, recordedRetrievals: 1 },
     });
+  });
+
+  it.each([
+    'envelope',
+    'silent',
+  ] as const)('invalid brain quality scope exits with validation in %s mode', async (mode) => {
+    const previous = process.exitCode;
+    const output = getOutputMode();
+    const global = getDualScopeNativeDb(await openDualScopeDb('global'));
+    const before = [noWriteSnapshot(), noWriteSnapshot(global)];
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      process.exitCode = 0;
+      setOutputMode(mode);
+      const stdout = await runMemory(['quality', '--scope', 'wrong'], brainCommand);
+      expect(process.exitCode).toBe(ExitCode.VALIDATION_ERROR);
+      if (mode === 'silent') {
+        expect(stdout).toBe('');
+        expect(stderr).toHaveBeenCalledWith(expect.stringContaining('E_VALIDATION'));
+      } else {
+        expect(JSON.parse(stdout)).toMatchObject({
+          success: false,
+          error: { codeName: 'E_VALIDATION' },
+        });
+      }
+      expect([noWriteSnapshot(), noWriteSnapshot(global)]).toEqual(before);
+    } finally {
+      stderr.mockRestore();
+      process.exitCode = previous;
+      setOutputMode(output);
+    }
   });
 
   it('global source-bound explicit use via the public API and memory adapter', async () => {
