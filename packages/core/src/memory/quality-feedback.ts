@@ -25,7 +25,11 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { MemoryUsageReceipt, MemoryUsageReport } from '@cleocode/contracts/brain.js';
+import type {
+  MemoryUsageMetrics,
+  MemoryUsageReceipt,
+  MemoryUsageReport,
+} from '@cleocode/contracts/brain.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { readPortableProjectId } from '@cleocode/paths';
@@ -163,20 +167,77 @@ function isTaskShapedMemoryId(entryId: string): boolean {
 function invalidUsageReport(message: string): CleoError {
   // @sync-invariant none:local-only explicit reporting preconditions concern this local invocation
   return new CleoError(ExitCode.VALIDATION_ERROR, message, {
-    fix: 'Use a project with a valid identity, an existing local memory/task and a boolean used flag.',
+    fix: 'Use a project with a valid identity, an existing local task and a boolean used flag. Specify scope global for owner memory.',
   });
 }
 
+// Match the two owner record types exposed by fetchGlobalBrain.
+function hasGlobalMemory(db: DatabaseSync, id: string): boolean {
+  if (id.startsWith('O-'))
+    return Boolean(db.prepare('SELECT 1 FROM main.brain_observations WHERE id=?').get(id));
+  if (id.startsWith('D'))
+    return Boolean(db.prepare('SELECT 1 FROM main.brain_decisions WHERE id=?').get(id));
+  return false;
+}
+
 /**
- * Persist the first or a subsequent explicit used/unused report for a local memory and task.
+ * Aggregate only observed owner-memory events originating in the named project.
+ * A retrieval is one emitted result set. Usage counts the latest report per
+ * memory and task, even when retrieval telemetry was missing.
+ * @param projectRoot - Source project with a portable identity.
+ * @returns Separate retrieval, application and known outcome counts.
+ */
+export async function getGlobalMemoryUsage(projectRoot: string): Promise<MemoryUsageMetrics> {
+  const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
+  const { globalNativeDb } = await import('./global-brain.js');
+  const db = await globalNativeDb();
+  scope.execution?.assertActive();
+  const identity = readPortableProjectId(scope.worktreeRoot);
+  if (identity.status !== 'valid') {
+    // @sync-invariant none:local-only an invalid identity cannot select project metrics
+    throw invalidUsageReport('Global memory metrics require a valid project identity.');
+  }
+  const { projectId } = identity;
+  const counts = typedGet<Omit<MemoryUsageMetrics, 'scope' | 'projectId'>>(
+    db.prepare(`WITH events AS (
+    SELECT entry_ids FROM main.brain_retrieval_log
+    WHERE query=? AND source IN ('find','fetch') AND json_valid(entry_ids)
+  ), retrieved AS (
+    SELECT DISTINCT value AS entry_id FROM events,json_each(events.entry_ids) WHERE type='text'
+  ), latest AS (
+    SELECT * FROM main.brain_usage_log WHERE id IN (
+      SELECT max(id) FROM main.brain_usage_log WHERE task_id GLOB ? GROUP BY entry_id,task_id
+    )
+  )
+  SELECT (SELECT count(*) FROM events) AS recordedRetrievals,
+    (SELECT count(*) FROM retrieved) AS distinctRetrieved,
+    (SELECT count(*) FROM retrieved r WHERE NOT EXISTS (
+        SELECT 1 FROM latest l WHERE l.entry_id=r.entry_id
+    )) AS unreportedRetrieved,
+    count(*) AS reports,
+    count(*) FILTER (WHERE used=1) AS used,
+    count(*) FILTER (WHERE used=0) AS unused,
+    count(*) FILTER (WHERE used=1 AND outcome IN ('success','failure')) AS knownOutcomes,
+    count(*) FILTER (WHERE used=1 AND outcome='success') AS successful
+    FROM latest`),
+    'project:' + projectId,
+    projectId + ':T[0-9]*',
+  );
+  // @sync-invariant none:local-only missing output from a read-only aggregate is not a write conflict
+  if (!counts) throw new Error('Global memory metrics unavailable.');
+  return { scope: 'global' as const, projectId, ...counts };
+}
+
+/**
+ * Persist the first or a subsequent explicit used/unused report for a scoped memory and project task.
  *
  * No prior report or memory link is required. The API owns its transaction and
  * returns only after commit; an existing outer transaction is refused. Storage
  * failures propagate, and a report never assigns owner authority or task success.
  *
- * @param projectRoot - Project owning both the memory and task.
- * @param report - Only the memory ID, task ID and explicit boolean report.
- * @returns The usage row read back and committed in that project's store.
+ * @param projectRoot - Project owning the task.
+ * @param report - Memory ID, task ID, explicit boolean report and optional store scope.
+ * @returns The usage row read back and committed in the selected store.
  * @throws {CleoError} For malformed reports, invalid project context or missing local records.
  * @throws {Error} When the write, readback or commit fails; no receipt is returned.
  * @task T15120
@@ -188,13 +249,15 @@ export async function reportMemoryUsage(
   const memoryId = report?.memoryId;
   const taskId = report?.taskId;
   const used = report?.used;
+  const store = report?.scope;
   if (
     typeof projectRoot !== 'string' ||
     projectRoot.trim().length === 0 ||
     !report ||
     typeof report !== 'object' ||
     Array.isArray(report) ||
-    Object.keys(report).some((key) => !['memoryId', 'taskId', 'used'].includes(key)) ||
+    Object.keys(report).some((key) => !['memoryId', 'taskId', 'used', 'scope'].includes(key)) ||
+    (store !== undefined && store !== 'global' && store !== 'project') ||
     typeof memoryId !== 'string' ||
     memoryId.length === 0 ||
     memoryId !== memoryId.trim() ||
@@ -219,9 +282,12 @@ export async function reportMemoryUsage(
       // @sync-invariant none:local-only a local receipt requires this call to own its commit
       throw invalidUsageReport('An explicit memory-use report must own its commit.');
     }
-    const { withImmediateTransaction } = await import('../store/sync/clock-store.js');
-    scope.execution?.assertActive();
-    return withImmediateTransaction(nativeDb, (): MemoryUsageReceipt => {
+    const persist = (db: DatabaseSync): MemoryUsageReceipt => {
+      scope.execution?.assertActive();
+      if (db !== nativeDb && nativeDb.isTransaction) {
+        // @sync-invariant none:local-only a still uncommitted project task cannot authorize a global write
+        throw invalidUsageReport('An explicit memory-use report must own its commit.');
+      }
       const currentIdentity = readPortableProjectId(root);
       if (currentIdentity.status !== 'valid' || currentIdentity.projectId !== identity.projectId) {
         // @sync-invariant none:local-only the captured report source must retain its local identity
@@ -231,7 +297,15 @@ export async function reportMemoryUsage(
         // @sync-invariant none:local-only eligibility is checked at report time, not a lasting task FK
         throw new CleoError(ExitCode.NOT_FOUND, 'The report task does not exist in this project.');
       }
-      if (
+      if (store === 'global') {
+        if (!hasGlobalMemory(db, memoryId)) {
+          // @sync-invariant none:local-only eligibility at report time is not a lasting FK
+          throw new CleoError(
+            ExitCode.NOT_FOUND,
+            'The report memory does not exist in the global store.',
+          );
+        }
+      } else if (
         !nativeDb
           .prepare(
             `SELECT 1 FROM main.brain_observations WHERE id = ?
@@ -247,28 +321,46 @@ export async function reportMemoryUsage(
           'The report memory does not exist in this project.',
         );
       }
-      createUsageLogTable(nativeDb);
-      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-      const written = usageInsert(nativeDb).run(memoryId, taskId, used ? 1 : 0, 'unknown', now);
-      const row = typedGet<UsageLogRow>(
-        nativeDb.prepare('SELECT * FROM main.brain_usage_log WHERE id = ?'),
-        written.lastInsertRowid,
-      );
+      // The owner store has no tasks table. Only the project identity and local
+      // display ID together identify the source. Keep corrections append-only.
+      const taskKey = store === 'global' ? `${identity.projectId}:${taskId}` : taskId;
+      if (store !== 'global') createUsageLogTable(db);
+      const latest =
+        store === 'global'
+          ? typedGet<UsageLogRow>(
+              db.prepare(
+                "SELECT * FROM main.brain_usage_log WHERE entry_id=? AND task_id=? AND outcome='unknown' ORDER BY id DESC LIMIT 1",
+              ),
+              memoryId,
+              taskKey,
+            )
+          : undefined;
+      let row = latest;
+      if (!row || row.used !== Number(used) || row.outcome !== 'unknown') {
+        const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const written = usageInsert(db).run(memoryId, taskKey, Number(used), 'unknown', now);
+        row = typedGet<UsageLogRow>(
+          db.prepare('SELECT * FROM main.brain_usage_log WHERE id = ?'),
+          written.lastInsertRowid,
+        );
+        if (Number(written.changes) !== 1 || row?.created_at !== now) {
+          // @sync-invariant none:local-only a failed write must never produce a receipt
+          throw new Error('The explicit memory-use write did not persist its requested row.');
+        }
+      }
       if (
-        Number(written.changes) !== 1 ||
-        !row ||
         !Number.isSafeInteger(row.id) ||
         row.id <= 0 ||
         row.entry_id !== memoryId ||
-        row.task_id !== taskId ||
-        row.used !== (used ? 1 : 0) ||
-        row.outcome !== 'unknown' ||
-        row.created_at !== now
+        row.task_id !== taskKey ||
+        row.used !== Number(used) ||
+        row.outcome !== 'unknown'
       ) {
-        // @sync-invariant none:local-only failed local readback rolls back instead of returning a receipt
+        // @sync-invariant none:local-only failed readback rolls back instead of returning a receipt
         throw new Error('The explicit memory-use write did not persist its requested row.');
       }
       return {
+        ...(store === 'global' ? { scope: store } : {}),
         usageId: row.id,
         projectId: identity.projectId,
         projectRoot: root,
@@ -278,7 +370,49 @@ export async function reportMemoryUsage(
         outcome: row.outcome,
         createdAt: row.created_at,
       };
-    });
+    };
+    if (store === 'global') {
+      const { inGlobalCaptureFrame } = await import('../store/memory-accessor.js');
+      const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+      const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+      const path = resolveDualScopeDbPath('global');
+      const receipt = await inGlobalCaptureFrame(persist);
+      // Never close or reset the shared writer. Confirm visibility from an
+      // independent reader after COMMIT, with migrations and sync disabled.
+      const reader = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+      try {
+        if (
+          !reader.db
+            .prepare(`SELECT 1 FROM main.brain_usage_log
+          WHERE id=? AND task_id=? AND entry_id=? AND used=? AND outcome='unknown' AND created_at=?`)
+            .get(
+              receipt.usageId,
+              identity.projectId + ':' + taskId,
+              memoryId,
+              Number(used),
+              receipt.createdAt,
+            )
+        ) {
+          // @sync-invariant none:local-only a committed receipt must be independently visible
+          throw new Error('Could not confirm the committed global memory-use report.');
+        }
+        return receipt;
+      } finally {
+        reader.close();
+      }
+    }
+    if (store === undefined && /^(O-|D)/.test(memoryId)) {
+      const { globalNativeDb } = await import('./global-brain.js');
+      if (hasGlobalMemory(await globalNativeDb(), memoryId)) {
+        // @sync-invariant none:input-shape a global match makes an implicit report unsafe
+        throw invalidUsageReport(
+          'This ID exists in global memory. Specify scope global or project explicitly.',
+        );
+      }
+    }
+    const { withImmediateTransaction } = await import('../store/sync/clock-store.js');
+    scope.execution?.assertActive();
+    return withImmediateTransaction(nativeDb, () => persist(nativeDb));
   });
 }
 
@@ -387,8 +521,52 @@ export async function trackTaskMemoryOutcome(
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
     for (const entry of entries) insert.run(entry.entry_id, taskId, 1, outcome, now);
   };
-  if (nativeDb.isTransaction) correlate();
-  else withImmediateTransaction(nativeDb, correlate);
+  if (nativeDb.isTransaction) {
+    correlate();
+    return; // Never publish an uncommitted project outcome across stores.
+  }
+  withImmediateTransaction(nativeDb, correlate);
+  if (outcome !== 'success') return;
+  const identity = readPortableProjectId(projectRoot);
+  if (identity.status !== 'valid') return;
+  const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+  const { existsSync } = await import('node:fs');
+  if (!existsSync(resolveDualScopeDbPath('global'))) return;
+  const taskKey = identity.projectId + ':' + taskId;
+  const { globalNativeDb } = await import('./global-brain.js');
+  const owner = await globalNativeDb();
+  if (!owner.prepare('SELECT 1 FROM main.brain_usage_log WHERE task_id=? LIMIT 1').get(taskKey))
+    return;
+  const { inGlobalCaptureFrame } = await import('../store/memory-accessor.js');
+  const { RETRIEVAL_LOG_BUSY_TIMEOUT_MS } = await import('./retrieval/log-retrieval.js');
+  await inGlobalCaptureFrame((db) => {
+    const current = readPortableProjectId(projectRoot);
+    if (
+      current.status !== 'valid' ||
+      current.projectId !== identity.projectId ||
+      nativeDb.isTransaction
+    )
+      return;
+    const task = nativeDb
+      .prepare(
+        "SELECT datetime(completed_at) AS completed FROM main.tasks_tasks WHERE id=? AND status='done'",
+      )
+      .get(taskId);
+    if (typeof task?.completed !== 'string') return;
+    // A positive owner receipt already binds a task. Local links with
+    // matching display IDs are unrelated and cannot grant credit here.
+    const entries = typedAll<Pick<UsageLogRow, 'entry_id'>>(
+      db.prepare(`SELECT entry_id FROM main.brain_usage_log
+      WHERE id IN (SELECT max(id) FROM main.brain_usage_log WHERE task_id=? GROUP BY entry_id)
+      AND used=1 AND outcome='unknown' AND datetime(created_at)<=?`),
+      taskKey,
+      task.completed,
+    );
+    for (const { entry_id } of entries) {
+      if (hasGlobalMemory(db, entry_id))
+        usageInsert(db).run(entry_id, taskKey, 1, 'success', task.completed);
+    }
+  }, RETRIEVAL_LOG_BUSY_TIMEOUT_MS);
 }
 
 // ============================================================================

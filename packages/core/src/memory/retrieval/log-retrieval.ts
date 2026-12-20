@@ -1,3 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { readPortableProjectId } from '@cleocode/paths';
 /**
  * How long a retrieval-log write waits for the write lock (T14202). Past it
  * the row is dropped, never queued or retried: a search (and the CLI's exit,
@@ -56,18 +58,7 @@ export async function logRetrieval(
       ?.timeout;
     nativeDb.exec(`PRAGMA busy_timeout = ${RETRIEVAL_LOG_BUSY_TIMEOUT_MS}`);
     nativeDb.prepare(createSql).run();
-    nativeDb
-      .prepare(
-        'INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source, tokens_used, session_id) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(
-        query,
-        JSON.stringify(entryIds),
-        entryIds.length,
-        source,
-        tokensUsed ?? null,
-        sessionId ?? null,
-      );
+    writeRetrievalRow(nativeDb, query, entryIds, source, tokensUsed, sessionId);
   } catch (err) {
     dropped = err instanceof Error ? err : new Error(String(err));
   } finally {
@@ -79,5 +70,59 @@ export async function logRetrieval(
       { err: dropped, source, entryCount: entryIds.length },
       'retrieval log row dropped (store busy or unwritable)',
     );
+  }
+}
+
+function writeRetrievalRow(
+  nativeDb: DatabaseSync,
+  query: string,
+  entryIds: string[],
+  source: string,
+  tokensUsed?: number,
+  sessionId?: string,
+) {
+  return nativeDb
+    .prepare(
+      'INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source, tokens_used, session_id) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    .run(
+      query,
+      JSON.stringify(entryIds),
+      entryIds.length,
+      source,
+      tokensUsed ?? null,
+      sessionId ?? null,
+    );
+}
+
+/**
+ * Record only emitted owner hits, without sharing private search text.
+ * @param root - Project issuing the read.
+ * @param source - Operation returning the records.
+ * @param hits - Final ranked results after truncation.
+ * @returns Visible telemetry status when an owner record was returned.
+ * @internal
+ */
+export async function logGlobalRetrieval(
+  root: string,
+  source: 'find' | 'fetch',
+  hits: readonly { id: string; scope?: string }[],
+) {
+  const ids = [...new Set(hits.filter((h) => h.scope === 'global').map((h) => h.id))];
+  if (!ids.length) return {};
+  try {
+    const identity = readPortableProjectId(root);
+    if (identity.status !== 'valid') return { globalRetrieval: 'unrecorded' };
+    const { inGlobalCaptureFrame } = await import('../../store/memory-accessor.js');
+    await inGlobalCaptureFrame((db) => {
+      const written = writeRetrievalRow(db, 'project:' + identity.projectId, ids, source);
+      if (Number(written.changes) !== 1) {
+        // @sync-invariant none:local-only report missing telemetry when the local insert was ignored
+        throw new Error('Retrieval log insert was ignored.');
+      }
+    }, RETRIEVAL_LOG_BUSY_TIMEOUT_MS);
+    return { globalRetrieval: 'recorded' };
+  } catch {
+    return { globalRetrieval: 'unrecorded' };
   }
 }

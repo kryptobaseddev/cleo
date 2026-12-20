@@ -416,7 +416,7 @@ const observeCommand = defineCommand({
   },
 });
 
-/** cleo memory usage-report — commit an explicit project-local memory-use report. */
+/** cleo memory usage-report — commit an explicit report for the selected memory store. */
 const usageReportCommand = defineCommand({
   meta: {
     name: 'usage-report',
@@ -429,7 +429,12 @@ const usageReportCommand = defineCommand({
     'memory-id': {
       type: 'positional',
       required: true,
-      description: 'Existing project-local memory ID',
+      description: 'Existing memory ID from the selected store',
+    },
+    scope: {
+      type: 'string',
+      description:
+        'project (default) or global for owner memory. Required when the ID occurs in both.',
     },
     task: { type: 'string', required: true, description: 'Existing task in this project' },
     used: {
@@ -451,11 +456,15 @@ const usageReportCommand = defineCommand({
     if (args.used !== 'true' && args.used !== 'false') {
       throw new CleoError(ExitCode.VALIDATION_ERROR, '--used must be exactly true or false.');
     }
+    if (args.scope !== undefined && args.scope !== 'global' && args.scope !== 'project') {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--scope must be project or global.');
+    }
     const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
     const receipt = await reportMemoryUsage(getProjectRoot(), {
       memoryId: args['memory-id'],
       taskId: args.task,
       used: args.used === 'true',
+      ...(args.scope !== undefined ? { scope: args.scope } : {}),
     });
     cliOutput(receipt, { command: 'memory usage-report', operation: 'memory.usage.report' });
   },

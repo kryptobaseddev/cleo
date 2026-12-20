@@ -6,6 +6,7 @@ import { basename, isAbsolute, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryUsageReceipt } from '@cleocode/contracts';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
+import { getGlobalMemoryUsage } from '@cleocode/core/memory/quality-feedback';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
 import {
   _resetDualScopeDbCache,
@@ -20,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryHandler } from '../../../dispatch/domains/memory.js';
 import { COMMAND_TOOL_INDEX } from '../../generated/command-dispatches.js';
 import { COMMAND_MANIFEST } from '../../generated/command-manifest.js';
+import { brainCommand } from '../brain.js';
 import { memoryCommand } from '../memory.js';
 
 const PROJECT_ID = 'b4dc1054-2283-40e9-9adf-534bb17791be';
@@ -73,7 +75,10 @@ function noWriteSnapshot(native = db) {
   };
 }
 
-async function runMemory(argv: string[]) {
+async function runMemory(
+  argv: string[],
+  command: Parameters<typeof runCommand>[0] = memoryCommand,
+) {
   const writes: string[] = [];
   const stdout = vi
     .spyOn(process.stdout, 'write')
@@ -82,7 +87,7 @@ async function runMemory(argv: string[]) {
       return true;
     });
   try {
-    await runCommand(memoryCommand, { rawArgs: argv });
+    await runCommand(command, { rawArgs: argv });
     return writes.join('');
   } finally {
     stdout.mockRestore();
@@ -193,6 +198,73 @@ describe('explicit memory-use front door (T15117)', () => {
         ?.prepare('SELECT * FROM main.brain_usage_log WHERE id = ?')
         .get(envelope.data.usageId),
     ).toEqual(persisted);
+  });
+
+  it.each([
+    true,
+    false,
+  ])('reports global used=%s explicitly and refuses implicit collisions', async (used) => {
+    await addGlobalObservation({
+      id: 'O-local',
+      type: 'lesson',
+      title: 'Shared display ID',
+      narrative: 'A different memory in the owner store',
+      contentHash: 'shared-id',
+      sourceType: 'agent',
+      agent: null,
+      sourceConfidence: 'agent',
+      verified: false,
+      qualityScore: 0.5,
+      createdAt: '2026-01-01 00:00:00',
+    });
+    const argv = ['usage-report', 'O-local', '--task', 'T100', '--used', String(used)];
+    await expect(runMemory(argv)).rejects.toThrow(/scope/i);
+    await expect(runMemory([...argv, '--scope', 'other'])).rejects.toThrow(/scope/i);
+    const handler = new MemoryHandler();
+    expect(await handler.query('fetch', { ids: ['O-local'] })).toMatchObject({
+      success: true,
+      data: {
+        globalRetrieval: 'recorded',
+        results: expect.arrayContaining([
+          expect.objectContaining({ id: 'O-local', scope: 'global' }),
+        ]),
+      },
+    });
+    expect(await getGlobalMemoryUsage(project)).toMatchObject({
+      reports: 0,
+      unreportedRetrieved: 1,
+    });
+    const envelope = JSON.parse(await runMemory([...argv, '--scope', 'global']));
+    expect(envelope).toMatchObject({
+      success: true,
+      data: {
+        projectId: PROJECT_ID,
+        taskId: 'T100',
+        scope: 'global',
+        memoryId: 'O-local',
+        used,
+        outcome: 'unknown',
+      },
+    });
+    expect(usageCount()).toBe(0);
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+    expect(await getGlobalMemoryUsage(project)).toMatchObject({
+      reports: 1,
+      used: Number(used),
+      unused: Number(!used),
+      unreportedRetrieved: 0,
+    });
+    expect(JSON.parse(await runMemory([...argv, '--scope', 'project']))).toMatchObject({
+      success: true,
+      data: { used },
+    });
+    expect(
+      JSON.parse(await runMemory(['quality', '--scope', 'global'], brainCommand)),
+    ).toMatchObject({
+      success: true,
+      data: { scope: 'global', projectId: PROJECT_ID, reports: 1, recordedRetrievals: 1 },
+    });
   });
 
   it('documents true/false, unreported absence and unknown outcome through native help/catalogs', async () => {

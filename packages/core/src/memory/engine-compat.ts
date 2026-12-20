@@ -63,6 +63,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
+import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 
 // ============================================================================
 // Internal helpers
@@ -707,7 +708,8 @@ export function rankAndCapFindHits(
  * @returns The same hits, compacted.
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
-  return hits.map(({ id, type, title, date, _next }) => ({
+  return hits.map(({ id, type, title, date, _next, scope }) => ({
+    ...(scope === 'global' ? { scope } : {}),
     id,
     type,
     title,
@@ -800,16 +802,13 @@ export async function memoryFind(
   params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
     if (params.lessons === true) {
-      const hits = await lessonHits(
-        resolveRoot(projectRoot),
-        params.query,
-        true,
-        params.limit ?? 10,
-      );
+      const root = resolveRoot(projectRoot);
+      const hits = await lessonHits(root, params.query, true, params.limit ?? 10);
       return {
         success: true,
         data: {
           results: params.compact ? compactFindHits(hits) : hits,
+          ...(await logGlobalRetrieval(root, 'find', hits)),
           total: hits.length,
           tokensEstimated: hits.length * 50,
         },
@@ -907,7 +906,10 @@ export async function memoryFind(
       const { attachCurrentDocs } = await import('../docs/lineage.js');
       await attachCurrentDocs(root, params.query, result);
     }
-    return { success: true, data: result };
+    return {
+      success: true,
+      data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
+    };
   } catch (error) {
     return {
       success: false,
@@ -988,7 +990,10 @@ export async function memoryFetch(
     const found = new Set(global.map((entry) => entry.id));
     result.notFound = result.notFound.filter((id) => !found.has(id));
     result.tokensEstimated += global.length * 500;
-    return { success: true, data: result };
+    return {
+      success: true,
+      data: { ...result, ...(await logGlobalRetrieval(root, 'fetch', global)) },
+    };
   } catch (error) {
     return {
       success: false,
