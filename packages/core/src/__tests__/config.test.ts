@@ -30,18 +30,22 @@ const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 describe('loadConfig', () => {
   let tempDir: string;
   const origHome = process.env['CLEO_HOME'];
+  const origConfigHome = process.env['CLEO_CONFIG_HOME'];
   const origDir = process.env['CLEO_DIR'];
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-config-test-'));
     // Point to a non-existent global config
     process.env['CLEO_HOME'] = join(tempDir, 'global');
+    process.env['CLEO_CONFIG_HOME'] = join(tempDir, 'global');
   });
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
     if (origHome !== undefined) process.env['CLEO_HOME'] = origHome;
     else delete process.env['CLEO_HOME'];
+    if (origConfigHome !== undefined) process.env['CLEO_CONFIG_HOME'] = origConfigHome;
+    else delete process.env['CLEO_CONFIG_HOME'];
     if (origDir !== undefined) process.env['CLEO_DIR'] = origDir;
     else delete process.env['CLEO_DIR'];
     // Clean up any env vars we set
@@ -106,6 +110,7 @@ describe('loadConfig', () => {
       }),
     );
     process.env['CLEO_HOME'] = globalDir;
+    process.env['CLEO_CONFIG_HOME'] = globalDir;
 
     // Create project config that overrides one value
     const cleoDir = join(tempDir, 'project', '.cleo');
@@ -131,17 +136,21 @@ describe('loadConfig', () => {
 describe('getConfigValue', () => {
   let tempDir: string;
   const origHome = process.env['CLEO_HOME'];
+  const origConfigHome = process.env['CLEO_CONFIG_HOME'];
   const origDir = process.env['CLEO_DIR'];
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-config-test-'));
     process.env['CLEO_HOME'] = join(tempDir, 'global');
+    process.env['CLEO_CONFIG_HOME'] = join(tempDir, 'global');
   });
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
     if (origHome !== undefined) process.env['CLEO_HOME'] = origHome;
     else delete process.env['CLEO_HOME'];
+    if (origConfigHome !== undefined) process.env['CLEO_CONFIG_HOME'] = origConfigHome;
+    else delete process.env['CLEO_CONFIG_HOME'];
     if (origDir !== undefined) process.env['CLEO_DIR'] = origDir;
     else delete process.env['CLEO_DIR'];
     delete process.env['CLEO_FORMAT'];
