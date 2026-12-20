@@ -61,6 +61,7 @@ import type {
   Task,
   TaskAuditLogRow,
 } from '@cleocode/contracts';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
@@ -257,6 +258,18 @@ export interface MergeCloseDeps {
    * Reconcile the newest published release's provenance (T14102).
    */
   reconcile?(storeRoot: string): Promise<MergeSweepReconcile>;
+  /**
+   * Verify whether a pinned always-running CI scope gate marked a merged PR's
+   * heavy checks `not-applicable` (D11295, T15241). Consulted only when the
+   * PR's head rollup failed solely due to missing required checks (never
+   * failed, cancelled, or pending). Returns the verified scope ref, or null.
+   */
+  verifyScopeNotApplicable?(
+    storeRoot: string,
+    root: string,
+    pr: MergedPrRecord,
+    dryRun: boolean,
+  ): Promise<CiScopeManifestRef | null>;
   /**
    * The independent reviewer verdicts recorded for a task's PR (T14122,
    * `cleo review`). Unset: no verdicts, so nothing closes. Given the head being judged, a
@@ -602,6 +615,36 @@ export function parseMergeDirectives(body: string): {
   return { directives, errors };
 }
 
+async function judgeMergedPrDetailed(
+  pr: MergedPrRecord,
+  required: readonly string[],
+): Promise<{ receipt: MergeReceipt; checksStatus: 'missing' | 'pending' | 'failed' | null }> {
+  const { directives, errors } = parseMergeDirectives(pr.body);
+  const { evaluateRollup } = await import('../release/pr-evidence.js');
+  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, { prNumber: pr.number });
+  const closesNothing =
+    errors.length > 0
+      ? `its Closes:/Refs: lines are malformed: ${errors.join(' ')}`
+      : directives.length === 0
+        ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
+        : !ci.ok
+          ? `its required checks were not green on its head ${pr.headRefOid?.slice(0, 12) ?? '(unknown)'}: ${ci.reason}`
+          : undefined;
+  return {
+    receipt: {
+      prNumber: pr.number,
+      mergeSha: pr.mergeCommitSha,
+      headSha: pr.headRefOid,
+      directives,
+      errors,
+      ciGreen: ci.ok,
+      ...(ci.ok ? {} : { ciReason: ci.reason }),
+      ...(closesNothing !== undefined ? { closesNothing } : {}),
+    },
+    checksStatus: ci.ok ? null : ci.checksStatus,
+  };
+}
+
 /**
  * Judge a merged PR without a task store (T14101): its lines, and whether its
  * required checks were green on its exact head (`statusCheckRollup` is the
@@ -615,27 +658,7 @@ export async function judgeMergedPr(
   pr: MergedPrRecord,
   required: readonly string[],
 ): Promise<MergeReceipt> {
-  const { directives, errors } = parseMergeDirectives(pr.body);
-  const { evaluateRollup } = await import('../release/pr-evidence.js');
-  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, { prNumber: pr.number });
-  const closesNothing =
-    errors.length > 0
-      ? `its Closes:/Refs: lines are malformed: ${errors.join(' ')}`
-      : directives.length === 0
-        ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
-        : !ci.ok
-          ? `its required checks were not green on its head ${pr.headRefOid?.slice(0, 12) ?? '(unknown)'}: ${ci.reason}`
-          : undefined;
-  return {
-    prNumber: pr.number,
-    mergeSha: pr.mergeCommitSha,
-    headSha: pr.headRefOid,
-    directives,
-    errors,
-    ciGreen: ci.ok,
-    ...(ci.ok ? {} : { ciReason: ci.reason }),
-    ...(closesNothing !== undefined ? { closesNothing } : {}),
-  };
+  return (await judgeMergedPrDetailed(pr, required)).receipt;
 }
 
 /** The persisted cursor: the newest merge read, and an unread older window. */
@@ -1448,7 +1471,42 @@ async function applyMergedPrs(
       carried.push(pr.number);
       continue;
     }
-    const receipt = await judgeMergedPr(pr, required);
+    let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
+    // D11295 (T15241): when a merged PR's head rollup failed ONLY because
+    // required heavy checks were absent (never failed, cancelled, or pending),
+    // consult the pinned scope gate; only an explicit verified `not-applicable`
+    // manifest clears the missing-check refusal for docs-only PRs (including
+    // historical `workflow_dispatch` backfills).
+    if (
+      pr.mergedAt !== '' &&
+      !receipt.ciGreen &&
+      checksStatus === 'missing' &&
+      !headCiUnfinished(pr) &&
+      deps.verifyScopeNotApplicable
+    ) {
+      const scope = await deps
+        .verifyScopeNotApplicable(storeRoot, root, pr, dryRun)
+        .catch(() => null);
+      if (
+        scope !== null &&
+        scope.classification === 'docs-only' &&
+        scope.gateVerdicts.testsPassed === 'not-applicable' &&
+        scope.gateVerdicts.qaPassed === 'not-applicable'
+      ) {
+        const { ciReason: _dropCiReason, closesNothing: _dropCloses, ...rest } = receipt;
+        const nextClosesNothing =
+          rest.errors.length > 0
+            ? `its Closes:/Refs: lines are malformed: ${rest.errors.join(' ')}`
+            : rest.directives.length === 0
+              ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
+              : undefined;
+        receipt = {
+          ...rest,
+          ciGreen: true,
+          ...(nextClosesNothing !== undefined ? { closesNothing: nextClosesNothing } : {}),
+        };
+      }
+    }
     const entry: MergePrOutcome = {
       prNumber: pr.number,
       mergeSha: pr.mergeCommitSha,
@@ -2763,6 +2821,26 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async ghAvailable() {
     const { isGhCliAvailable } = await import('../release/github-pr.js');
     return isGhCliAvailable();
+  },
+  async verifyScopeNotApplicable(storeRoot, root, pr, dryRun) {
+    const { loadProjectContext } = await import('../agents/variable-substitution.js');
+    const { readCiScopeGate } = await import('../release/ci-scope-manifest.js');
+    const ctx = loadProjectContext(storeRoot);
+    const projectContext = ctx.loaded ? ctx.context : null;
+    if (readCiScopeGate(projectContext) === null) return null;
+    const { resolvePrEvidenceAtom } = await import('../release/pr-evidence.js');
+    const resolved = await resolvePrEvidenceAtom(
+      pr.number,
+      { storeRoot, executionRoot: root },
+      { projectContext, readOnly: dryRun },
+    );
+    if (!resolved.ok || !resolved.scopeManifest) return null;
+    const sm = resolved.scopeManifest;
+    return sm.classification === 'docs-only' &&
+      sm.gateVerdicts.testsPassed === 'not-applicable' &&
+      sm.gateVerdicts.qaPassed === 'not-applicable'
+      ? sm
+      : null;
   },
   async record(storeRoot, taskId, prNumber, acs, dryRun) {
     const satisfies = acs;

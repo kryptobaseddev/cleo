@@ -54,6 +54,7 @@ import type {
   ProjectReleaseContext,
   RequiredCheckPin,
 } from '@cleocode/contracts/project-context.js';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import {
   ghPrViewSchema,
   PR_REQUIRED_WORKFLOWS,
@@ -68,6 +69,11 @@ import {
   isGitWorkTree,
 } from '../git/work-tree.js';
 import type { EvidenceRoots } from '../tasks/evidence.js';
+import {
+  type ResolveCiScopeManifestDeps,
+  readCiScopeGateDetailed,
+  resolveCiScopeManifest,
+} from './ci-scope-manifest.js';
 import {
   extractRepoOwnerAndName,
   ghQueryTimeoutMs,
@@ -125,6 +131,11 @@ export type PrAtomResolution =
        * `changedPaths`; contextual validation refuses such a result.
        */
       changedFilesError?: string;
+      /**
+       * Verified signed-by-run CI scope-gate manifest receipt (D11295, T15241),
+       * shared with `ci:` evidence so both persist the same run id and SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
     }
   | {
       ok: false;
@@ -262,6 +273,8 @@ interface PrCacheEntry {
   readonly successCount: number;
   readonly totalChecks: number;
   readonly capturedAt: string;
+  /** Verified signed-by-run CI scope-gate manifest receipt (D11295, T15241). */
+  readonly scopeManifest?: CiScopeManifestRef;
 }
 
 function buildCacheKey(repo: string, prNumber: number, mergedAt: string): string {
@@ -1504,6 +1517,11 @@ export interface ResolvePrEvidenceAtomOptions {
    * rollup is not green. @task T13611
    */
   readonly fetchGhCommitCheckRuns?: FetchGhCommitCheckRuns;
+  /**
+   * Injectable scope-manifest fetchers for `evidence.ciScopeGate` (D11295,
+   * T15241). Defaults to GitHub Actions API + `gh run download`.
+   */
+  readonly scopeManifestDeps?: ResolveCiScopeManifestDeps;
 }
 
 /**
@@ -1560,9 +1578,13 @@ export async function resolvePrEvidenceAtom(
 
   // Cache lookup, per repository (T13912): PR numbers are only unique per repo.
   const repo = prRepoIdentity(executionRoot);
+  const scopeGateSpec = readCiScopeGateDetailed(opts.projectContext);
   if (!opts.bypassCache) {
     const cached = readCacheEntry(projectRoot, prNumber, repo);
-    if (cached) {
+    // T15241: if ciScopeGate is now configured and the cached entry predates
+    // scope-manifest capture, treat it as a miss so both pr: and ci: pick up
+    // the verified scope manifest.
+    if (cached && (!scopeGateSpec.configured || cached.scopeManifest !== undefined)) {
       return {
         ok: true,
         prNumber: cached.prNumber,
@@ -1577,6 +1599,7 @@ export async function resolvePrEvidenceAtom(
         ...(typeof cached.headRefOid === 'string' ? { headRefOid: cached.headRefOid } : {}),
         changedPaths: cached.changedPaths,
         changedFileCount: cached.changedFileCount,
+        ...(cached.scopeManifest !== undefined ? { scopeManifest: cached.scopeManifest } : {}),
       };
     }
   }
@@ -1697,6 +1720,122 @@ export async function resolvePrEvidenceAtom(
           reason: `${rollupResult.reason} The merge commit ${mergeCommitSha.slice(0, 12)} does not prove it either: ${onMerge.reason}`,
         };
   }
+  const changedFileCount = payload.changedFiles ?? -1;
+  let changedPaths = payload.files?.map((file) => file.path) ?? [];
+  let changedFilesError: string | undefined;
+  let changedPathsCollected = false;
+  const ensureChangedPaths = async (): Promise<void> => {
+    if (changedPathsCollected) return;
+    changedPathsCollected = true;
+    // T12358: `gh pr view --json files` stops at the first 100 files. When the
+    // PR reports more, read the full inventory from the paginated REST API; a
+    // failure keeps the larger partial list and its reason so contextual
+    // validation refuses the incomplete coverage instead of guessing.
+    if (changedFileCount > changedPaths.length) {
+      const collected = await collectPrChangedFiles(
+        prNumber,
+        changedFileCount,
+        executionRoot,
+        opts.fetchGhPrFilesPage ?? defaultFetchGhPrFilesPage,
+      );
+      if (collected.ok) {
+        changedPaths = collected.paths;
+      } else {
+        if (collected.paths.length > changedPaths.length) changedPaths = collected.paths;
+        changedFilesError = collected.reason;
+      }
+    }
+  };
+
+  // D11295 (T15241): pinned always-running scope gate + signed-by-run manifest.
+  // Only an explicit verified `not-applicable` manifest can satisfy a docs-only
+  // PR whose heavy required checks were absent; failed, cancelled, pending,
+  // unreadable, classifier-error, code, mixed, code-root, and workflow-edit
+  // results remain strictly fail-closed.
+  let scopeManifest: CiScopeManifestRef | undefined;
+  if (scopeGateSpec.configured) {
+    if (!scopeGateSpec.ok) {
+      return {
+        ok: false,
+        reason: `PR #${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
+        // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any write
+        codeName: 'E_EVIDENCE_INSUFFICIENT',
+      };
+    }
+    if (mergeCommitSha && /^[0-9a-f]{40}$/i.test(mergeCommitSha)) {
+      await ensureChangedPaths();
+      const pinnedWorkflows = new Set<string>([scopeGateSpec.config.workflow]);
+      for (const name of required.workflows) {
+        const wf = pins[name]?.workflow;
+        if (wf) pinnedWorkflows.add(wf);
+      }
+      const mainOnly = changedPaths.some((p) => {
+        const norm = p.replace(/^\.\//, '');
+        return (
+          norm.startsWith('.github/workflows/') ||
+          [...pinnedWorkflows].some((wf) => {
+            const file = requiredWorkflowFile(wf);
+            return file ? norm === file : false;
+          })
+        );
+      });
+      const scopeRes = await resolveCiScopeManifest(
+        {
+          config: scopeGateSpec.config,
+          executionRoot,
+          repository: originRepoSlug(executionRoot),
+          prNumber,
+          ...(payload.headRefOid ? { headSha: payload.headRefOid } : {}),
+          mergeCommitSha,
+          changedPaths,
+          ...(changedFilesError !== undefined ? { changedFilesError } : {}),
+          mainOnly,
+        },
+        opts.scopeManifestDeps,
+      );
+      if (!rollupResult.ok) {
+        const onlyMissing =
+          checksStatus.length > 0 && checksStatus.every((status) => status === 'missing');
+        if (scopeRes.ok && scopeRes.notApplicable && onlyMissing) {
+          scopeManifest = scopeRes.ref;
+          rollupResult = {
+            ok: true,
+            successCount: Math.max(1, payload.statusCheckRollup.length),
+            totalChecks: Math.max(1, payload.statusCheckRollup.length),
+          };
+        } else {
+          const scopeDetail = scopeRes.ok
+            ? `Pinned scope gate "${scopeGateSpec.config.name}" (run ${scopeRes.ref.runId}) classified PR #${prNumber} as ${scopeRes.manifest.classification} (required jobs must pass).`
+            : `Pinned scope gate "${scopeGateSpec.config.name}": ${scopeRes.reason}`;
+          const scopeStatus: RequiredChecksStatus | null = !scopeRes.ok
+            ? scopeRes.status === 'pending'
+              ? 'pending'
+              : scopeRes.status === 'missing'
+                ? 'missing'
+                : 'failed'
+            : null;
+          return {
+            ok: false,
+            reason: `${rollupResult.reason}\n  ${scopeDetail}`,
+            // @sync-invariant none:input-shape unverified or non-applicable-ineligible scope gate fails closed before write
+            codeName: 'E_EVIDENCE_TESTS_FAILED',
+            checksStatus: scopeStatus ? [...checksStatus, scopeStatus] : checksStatus,
+          };
+        }
+      } else if (scopeRes.ok) {
+        scopeManifest = scopeRes.ref;
+      } else if (scopeRes.status !== 'missing') {
+        return {
+          ok: false,
+          reason: `PR #${prNumber} scope gate "${scopeGateSpec.config.name}" failed verification: ${scopeRes.reason}`,
+          // @sync-invariant none:input-shape failed/mismatched/classifier-error scope gate refuses PR evidence before write
+          codeName: 'E_EVIDENCE_TESTS_FAILED',
+          checksStatus: [scopeRes.status === 'pending' ? 'pending' : 'failed'],
+        };
+      }
+    }
+  }
+
   if (!rollupResult.ok) {
     return {
       ok: false,
@@ -1713,27 +1852,7 @@ export async function resolvePrEvidenceAtom(
       reason: `PR #${prNumber} has no verified merge commit identity; its head commit cannot substitute.`,
     };
   }
-  const changedFileCount = payload.changedFiles ?? -1;
-  let changedPaths = payload.files?.map((file) => file.path) ?? [];
-  let changedFilesError: string | undefined;
-  // T12358: `gh pr view --json files` stops at the first 100 files. When the
-  // PR reports more, read the full inventory from the paginated REST API; a
-  // failure keeps the larger partial list and its reason so contextual
-  // validation refuses the incomplete coverage instead of guessing.
-  if (changedFileCount > changedPaths.length) {
-    const collected = await collectPrChangedFiles(
-      prNumber,
-      changedFileCount,
-      executionRoot,
-      opts.fetchGhPrFilesPage ?? defaultFetchGhPrFilesPage,
-    );
-    if (collected.ok) {
-      changedPaths = collected.paths;
-    } else {
-      if (collected.paths.length > changedPaths.length) changedPaths = collected.paths;
-      changedFilesError = collected.reason;
-    }
-  }
+  await ensureChangedPaths();
   const changes = {
     title: payload.title ?? '',
     body: payload.body ?? '',
@@ -1741,6 +1860,7 @@ export async function resolvePrEvidenceAtom(
     ...(payload.headRefOid ? { headRefOid: payload.headRefOid } : {}),
     changedPaths,
     changedFileCount,
+    ...(scopeManifest !== undefined ? { scopeManifest } : {}),
   };
   const entry: PrCacheEntry = {
     schemaVersion: 2,

@@ -2345,6 +2345,7 @@ export { PS_STABLE_ENV } from './process-probe.js';
 export type {
   CiChecksConfig,
   CiJobRequirements,
+  CiScopeGateConfig,
   EcosystemHint,
   EvidenceRepositoryDeclaration,
   FileNamingConvention,
@@ -2399,6 +2400,25 @@ export type {
 export type { AdapterPathProvider } from './provider-paths.js';
 // === Release Channel ===
 export type { ChannelValidationResult, ReleaseChannel } from './release/channel.js';
+// === Release CI Scope Manifest (D11295, T15241) ===
+export type {
+  CiScopeClassification,
+  CiScopeGateVerdict,
+  CiScopeGateVerdicts,
+  CiScopeManifest,
+  CiScopeManifestRef,
+  CiScopeTriggerEvent,
+} from './release/ci-scope-manifest.js';
+export {
+  CI_SCOPE_MANIFEST_DEFAULT_ARTIFACT,
+  CI_SCOPE_MANIFEST_FILENAME,
+  CI_SCOPE_MANIFEST_SCHEMA_VERSION,
+  ciScopeClassificationSchema,
+  ciScopeGateVerdictSchema,
+  ciScopeGateVerdictsSchema,
+  ciScopeManifestSchema,
+  ciScopeTriggerEventSchema,
+} from './release/ci-scope-manifest.js';
 // === Release Evidence Atoms (T9764 + T9838) ===
 export type {
   GhPrViewPayload,

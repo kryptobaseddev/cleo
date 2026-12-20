@@ -23,6 +23,7 @@
 
 import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js';
 import type { AcRow } from './data-accessor.js';
+import type { CiScopeManifestRef } from './release/ci-scope-manifest.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
 import type { CancellationKind, TaskStatus } from './status-registry.js';
 
@@ -691,6 +692,11 @@ export type EvidenceAtom =
        * HEAD (T14024): a `note:` listing one is refused by name.
        */
       restoredPaths?: string[];
+      /**
+       * Verified signed-by-run CI scope manifest consumed by `pr:` and `ci:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
     }
   | {
       /**
@@ -848,6 +854,11 @@ export type EvidenceAtom =
        * touches nothing those jobs test.
        */
       filterSkippedJobs?: { testsPassed?: string[]; qaPassed?: string[] };
+      /**
+       * Verified signed-by-run CI scope manifest consumed alongside `pr:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
       /** Where the required-check list came from (env, project context, branch protection). */
       requiredSource: string;
     }
