@@ -14,12 +14,15 @@ default gateway port across CLI and Studio surfaces:
 - Route `getConduitDb()` and `getDbStatus()` to the active project `cleo.db`
   (never retired `conduit.db`) and remove `signaldock` from the
   `/api/brain/substrate/[name]` 400 error text.
-- Point `POST /api/project/doctor` at `cleo doctor --json` and
-  `POST /api/project/gc` at `cleo gc run --json [--dry-run]` scoped to the
-  target project directory.
+- Point `POST /api/project/doctor` at `cleo doctor --json` (validating that
+  any explicit path or projectId belongs to a registered project and handling
+  subprocess spawn errors cleanly) and `POST /api/project/gc` at strictly
+  read-only `cleo gc --report` (removing the unsafe live-delete button so
+  Studio never touches global `~/.claude/projects` transcripts).
 - Extend `hooks.server.ts` same-origin CSRF guard to cover every mutating
   `/api/**` route (`/api/memory/*`, `/api/credentials*`, `/api/setup/*`,
-  `/api/project/*`, `/api/tasks/*`).
+  `/api/project/*`, `/api/tasks/*`) and enforce full-origin (scheme + host +
+  port) matching in `csrf.ts`.
 - Deterministically close per-tick SQLite handles in `/api/tasks/events` and
   `/api/brain/stream` SSE handlers.
 - Export `DEFAULT_GATEWAY_PORT` (`7777`), `DEFAULT_GATEWAY_HOST`, and

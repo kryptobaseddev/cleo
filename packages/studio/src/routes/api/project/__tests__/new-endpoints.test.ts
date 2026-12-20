@@ -5,7 +5,7 @@
  *   GET  /api/project/backup        — lists snapshots (filesystem only)
  *   POST /api/project/backup        — wraps `cleo backup add`
  *   GET  /api/project/migrate       — read-only schema report
- *   POST /api/project/gc            — wraps `cleo gc run`
+ *   POST /api/project/gc            — wraps read-only `cleo gc --report`
  *   POST /api/project/reindex-all   — fans out `cleo nexus analyze`
  *   GET  /api/project/audit         — reads studio-actions.jsonl
  *
@@ -194,6 +194,40 @@ describe('POST /api/project/doctor', () => {
     expect(args).toEqual(['doctor', '--json']);
     expect(opts?.cwd).toBe('/tmp/xyz-project');
   });
+
+  it('rejects unregistered arbitrary paths with 400 without spawning CLI', async () => {
+    listRegisteredProjects.mockReturnValue([]);
+    const { POST } = await import('../doctor/+server.js');
+
+    const res = await POST(
+      asEvent<typeof POST>({
+        request: makeRequest({ path: '/tmp/unregistered-random-dir' }),
+        locals: { projectCtx: TEST_CTX },
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { success: boolean; error: { code: string } };
+    expect(body.success).toBe(false);
+    expect(body.error.code).toBe('E_UNREGISTERED_PROJECT');
+    expect(runCleoCli).not.toHaveBeenCalled();
+  });
+
+  it('rejects unknown projectId with 404 without spawning CLI', async () => {
+    listRegisteredProjects.mockReturnValue([]);
+    const { POST } = await import('../doctor/+server.js');
+
+    const res = await POST(
+      asEvent<typeof POST>({
+        request: makeRequest({ projectId: 'proj-unknown' }),
+        locals: { projectCtx: TEST_CTX },
+      }),
+    );
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { success: boolean; error: { code: string } };
+    expect(body.success).toBe(false);
+    expect(body.error.code).toBe('E_PROJECT_NOT_FOUND');
+    expect(runCleoCli).not.toHaveBeenCalled();
+  });
 });
 
 describe('GET /api/project/backup', () => {
@@ -250,8 +284,15 @@ describe('GET /api/project/migrate', () => {
 });
 
 describe('POST /api/project/gc', () => {
-  it('invokes `cleo gc run --json --dry-run` by default', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope({ pruned: [], bytesFreed: 0 }));
+  it('invokes strictly read-only `cleo gc --report` scoped to the active project', async () => {
+    runCleoCli.mockResolvedValue(
+      okEnvelope({
+        readOnly: true,
+        disk: { totalBytes: 0, items: [] },
+        ram: { totalBytes: 0, items: [] },
+        stale: { totalBytes: 0, items: [] },
+      }),
+    );
     const { POST } = await import('../gc/+server.js');
     const res = await POST(
       asEvent<typeof POST>({ request: makeRequest({}), locals: { projectCtx: TEST_CTX } }),
@@ -259,12 +300,11 @@ describe('POST /api/project/gc', () => {
     expect(res.status).toBe(200);
     const args: string[] = runCleoCli.mock.calls[0][0];
     const opts = runCleoCli.mock.calls[0][1] as { cwd?: string } | undefined;
-    expect(args).toEqual(['gc', 'run', '--json', '--dry-run']);
+    expect(args).toEqual(['gc', '--report']);
     expect(opts?.cwd).toBe(TEST_CTX.projectPath);
   });
 
-  it('omits --dry-run (and passes no invalid --yes flag) when dryRun is explicitly false', async () => {
-    runCleoCli.mockResolvedValue(okEnvelope({ pruned: [], bytesFreed: 0 }));
+  it('rejects live destructive GC (`dryRun: false`) with 400 without spawning CLI', async () => {
     const { POST } = await import('../gc/+server.js');
     const res = await POST(
       asEvent<typeof POST>({
@@ -272,11 +312,11 @@ describe('POST /api/project/gc', () => {
         locals: { projectCtx: TEST_CTX },
       }),
     );
-    expect(res.status).toBe(200);
-    const args: string[] = runCleoCli.mock.calls[0][0];
-    expect(args).toEqual(['gc', 'run', '--json']);
-    expect(args).not.toContain('--dry-run');
-    expect(args).not.toContain('--yes');
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { success: boolean; error: { code: string } };
+    expect(body.success).toBe(false);
+    expect(body.error.code).toBe('E_GC_LIVE_UNSUPPORTED');
+    expect(runCleoCli).not.toHaveBeenCalled();
   });
 });
 

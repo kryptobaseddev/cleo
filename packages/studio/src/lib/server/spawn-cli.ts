@@ -10,6 +10,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** Timeout for CLI commands in milliseconds. */
@@ -44,6 +45,9 @@ export interface CliResult {
 /**
  * Run a `cleo` CLI command and collect its output.
  *
+ * Handles missing working directories and subprocess spawn errors cleanly
+ * (never throws an unhandled `'error'` event or hangs until timeout).
+ *
  * @param args - Arguments to pass to the `cleo` binary (e.g. `['nexus', 'analyze', '/path']`).
  * @param options - Optional execution overrides (such as target project `cwd`).
  * @returns A promise that resolves with the collected CLI output.
@@ -55,34 +59,66 @@ export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise
   return new Promise((resolve) => {
     const cleoBin = process.env['CLEO_BIN'] ?? 'cleo';
     const cwd = options?.cwd?.trim() || undefined;
-    const child = spawn(cleoBin, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      ...(cwd
-        ? {
-            cwd,
-            env: {
-              ...process.env,
-              CLEO_ROOT: cwd,
-              CLEO_DIR: join(cwd, '.cleo'),
-            },
-          }
-        : {}),
-    });
+
+    if (cwd && !existsSync(cwd)) {
+      resolve({
+        ok: false,
+        envelope: null,
+        stdout: '',
+        stderr: `Working directory does not exist: ${cwd}`,
+        exitCode: -1,
+      });
+      return;
+    }
+
+    let settled = false;
+    const finish = (result: CliResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cleoBin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        ...(cwd
+          ? {
+              cwd,
+              env: {
+                ...process.env,
+                CLEO_ROOT: cwd,
+                CLEO_DIR: join(cwd, '.cleo'),
+              },
+            }
+          : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      finish({
+        ok: false,
+        envelope: null,
+        stdout: '',
+        stderr: `Failed to spawn ${cleoBin}: ${message}`,
+        exitCode: -1,
+      });
+      return;
+    }
 
     let stdout = '';
     let stderr = '';
 
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
     });
 
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
 
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
-      resolve({
+      finish({
         ok: false,
         envelope: null,
         stdout,
@@ -90,6 +126,17 @@ export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise
         exitCode: -1,
       });
     }, CLI_TIMEOUT_MS);
+
+    child.on('error', (err: Error) => {
+      clearTimeout(timer);
+      finish({
+        ok: false,
+        envelope: null,
+        stdout,
+        stderr: stderr || `Failed to spawn ${cleoBin}: ${err.message}`,
+        exitCode: -1,
+      });
+    });
 
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -105,7 +152,7 @@ export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise
         // stdout was not valid JSON; keep envelope null
       }
 
-      resolve({
+      finish({
         ok: exitCode === 0 && (envelope?.success ?? true),
         envelope,
         stdout,

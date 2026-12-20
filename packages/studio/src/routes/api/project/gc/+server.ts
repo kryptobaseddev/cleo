@@ -1,15 +1,21 @@
 /**
  * POST /api/project/gc
  *
- * Runs `cleo gc run --json` against the active project context to perform
- * garbage collection. Always defaults to `--dry-run` unless the caller
- * explicitly sends `{ dryRun: false }`.
+ * Runs the strictly read-only `cleo gc --report` command scoped to the active
+ * project context. Reports disk, RAM, and stale-state usage together with
+ * per-item dry-run CLI remedies.
+ *
+ * Destructive live GC (`dryRun: false`) is intentionally refused from Studio:
+ * no project-scoped Nexus-row GC command exists in the CLI, and `cleo gc run`
+ * prunes user-global transcripts under `~/.claude/projects/`, which must never
+ * be deleted from a project-scoped Studio action.
  *
  * @task T990
  * @task T15314
  * @wave 1E
  */
 
+import { json } from '@sveltejs/kit';
 import { recordAudit } from '$lib/server/audit-log.js';
 import { executeCliAction } from '$lib/server/cli-action.js';
 import type { RequestHandler } from './$types';
@@ -29,22 +35,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     // empty body is fine
   }
 
-  const dryRun = body.dryRun !== false;
-  const args: string[] = ['gc', 'run', '--json'];
-  if (dryRun) {
-    args.push('--dry-run');
+  // Never execute destructive host-level cleanup from Studio.
+  if (body.dryRun === false) {
+    recordAudit(locals.projectCtx.projectPath, {
+      actor: 'studio-admin',
+      action: 'project.gc',
+      target: locals.projectCtx.projectId || locals.projectCtx.projectPath,
+      result: 'failure',
+      detail: 'live gc rejected (read-only report only)',
+    });
+    return json(
+      {
+        success: false,
+        error: {
+          code: 'E_GC_LIVE_UNSUPPORTED',
+          message:
+            'Studio GC is read-only (`cleo gc --report`). Destructive cleanup outside the selected project is never executed from Studio; review the report remedies and run them explicitly in your terminal.',
+        },
+        meta: { dryRun: false, readOnly: true },
+      },
+      { status: 400 },
+    );
   }
+
+  const args: string[] = ['gc', '--report'];
 
   recordAudit(locals.projectCtx.projectPath, {
     actor: 'studio-admin',
     action: 'project.gc',
     target: locals.projectCtx.projectId || locals.projectCtx.projectPath,
-    result: dryRun ? 'dry-run' : 'initiated',
+    result: 'dry-run',
   });
 
   const response = await executeCliAction(args, {
     errorCode: 'E_GC_FAILED',
-    meta: { dryRun },
+    meta: { readOnly: true },
     cwd: locals.projectCtx.projectPath,
   });
 
@@ -53,7 +78,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     action: 'project.gc',
     target: locals.projectCtx.projectId || locals.projectCtx.projectPath,
     result: response.status === 200 ? 'success' : 'failure',
-    detail: dryRun ? 'dry-run' : 'live',
+    detail: 'report',
   });
 
   return response;

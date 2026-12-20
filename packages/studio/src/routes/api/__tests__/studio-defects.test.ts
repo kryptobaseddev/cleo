@@ -17,7 +17,15 @@
  * @task T15314
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -36,6 +44,7 @@ import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as connections from '$lib/server/db/connections.js';
 import type { ProjectContext } from '$lib/server/project-context.js';
+import { runCleoCli } from '$lib/server/spawn-cli.js';
 import { handle } from '../../../hooks.server.js';
 import { load as loadFlows } from '../../code/flows/+page.server.js';
 import { GET as getBrainStream } from '../brain/stream/+server.js';
@@ -44,6 +53,8 @@ import { GET as getNexusMacro } from '../nexus/+server.js';
 import { GET as getNexusCommunity } from '../nexus/community/[id]/+server.js';
 import { GET as getNexusSearch } from '../nexus/search/+server.js';
 import { GET as getNexusSymbol } from '../nexus/symbol/[name]/+server.js';
+import { POST as postProjectDoctor } from '../project/doctor/+server.js';
+import { POST as postProjectGc } from '../project/gc/+server.js';
 import { GET as getCrossSearch } from '../search/+server.js';
 import { resolveGatewayBaseUrl } from '../tasks/_dispatch.js';
 import { GET as getTasksEvents } from '../tasks/events/+server.js';
@@ -294,17 +305,148 @@ describe('T15314 — CLEO Studio live defects & gateway port unification', () =>
   });
 
   // -------------------------------------------------------------------------
-  // AC3: doctor and gc commands exist in command-manifest.ts
+  // AC3 + Review Findings (1), (3), (4): real POST /api/project/doctor and
+  // POST /api/project/gc execution + global ~/.claude/projects safety
   // -------------------------------------------------------------------------
 
-  describe('AC3: doctor and gc commands resolve in command-manifest.ts', () => {
-    it('declares both top-level doctor and gc commands in command-manifest.ts', () => {
+  describe('AC3: real POST /api/project/doctor and POST /api/project/gc endpoints', () => {
+    function configureRealCleoBin(): void {
+      const builtEntry = join(REPO_ROOT, 'packages/cleo/dist/cli/index.js');
+      const repoBin = join(REPO_ROOT, 'packages/cleo/bin/cleo.js');
+      if (existsSync(builtEntry) && existsSync(repoBin)) {
+        vi.stubEnv('CLEO_BIN', repoBin);
+      }
+    }
+
+    it('declares doctor and gc in command-manifest.ts and returns 200 with structured results from real CLI execution while leaving ~/.claude/projects untouched', async () => {
       const manifestSource = readFileSync(
         join(REPO_ROOT, 'packages/cleo/src/cli/generated/command-manifest.ts'),
         'utf8',
       );
       expect(manifestSource).toMatch(/name:\s*'doctor'/);
       expect(manifestSource).toMatch(/name:\s*'gc'/);
+
+      fixture = await createAnalyzedFixture();
+      configureRealCleoBin();
+
+      // Isolate HOME and TMPDIR with an aged fake ~/.claude/projects transcript
+      // that `cleo gc run` would otherwise prune.
+      const fakeHome = join(fixture.root, 'fake-home');
+      const fakeTmp = join(fixture.root, 'fake-tmp');
+      const fakeSessionDir = join(fakeHome, '.claude', 'projects', 'user-project', 'session-old');
+      const fakeTranscript = join(fakeSessionDir, 'transcript.jsonl');
+      mkdirSync(fakeSessionDir, { recursive: true });
+      mkdirSync(fakeTmp, { recursive: true });
+      writeFileSync(fakeTranscript, '{"type":"user","content":"preserve me"}\n');
+      const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      utimesSync(fakeTranscript, ninetyDaysAgo, ninetyDaysAgo);
+      utimesSync(fakeSessionDir, ninetyDaysAgo, ninetyDaysAgo);
+
+      vi.stubEnv('HOME', fakeHome);
+      vi.stubEnv('TMPDIR', fakeTmp);
+
+      const locals = { projectCtx: fixture.projectCtx };
+
+      // 1. Real POST /api/project/doctor returns 200 with structured health checks
+      const doctorRes = await postProjectDoctor({
+        request: new Request('http://localhost:3456/api/project/doctor', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        locals,
+      } as Parameters<typeof postProjectDoctor>[0]);
+      expect(doctorRes.status).toBe(200);
+      const doctorBody = (await doctorRes.json()) as {
+        success: boolean;
+        data?: { checks?: unknown[]; overall?: string };
+      };
+      expect(doctorBody.success).toBe(true);
+      expect(Array.isArray(doctorBody.data?.checks)).toBe(true);
+
+      // 2. Real POST /api/project/gc returns 200 with read-only structured report
+      //    and never deletes anything in ~/.claude/projects
+      const gcRes = await postProjectGc({
+        request: new Request('http://localhost:3456/api/project/gc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        locals,
+      } as Parameters<typeof postProjectGc>[0]);
+      expect(gcRes.status).toBe(200);
+      const gcBody = (await gcRes.json()) as {
+        success: boolean;
+        data?: {
+          readOnly?: boolean;
+          disk?: { totalBytes: number; items: unknown[] };
+          ram?: { totalBytes: number; items: unknown[] };
+          stale?: { totalBytes: number; items: unknown[] };
+        };
+      };
+      expect(gcBody.success).toBe(true);
+      expect(gcBody.data?.readOnly).toBe(true);
+      expect(gcBody.data?.disk).toBeDefined();
+      expect(gcBody.data?.ram).toBeDefined();
+      expect(gcBody.data?.stale).toBeDefined();
+      expect(existsSync(fakeTranscript)).toBe(true);
+
+      // 3. Attempting destructive live GC (`dryRun: false`) is refused with 400
+      //    and leaves ~/.claude/projects completely untouched
+      const liveGcRes = await postProjectGc({
+        request: new Request('http://localhost:3456/api/project/gc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dryRun: false }),
+        }),
+        locals,
+      } as Parameters<typeof postProjectGc>[0]);
+      expect(liveGcRes.status).toBe(400);
+      const liveGcBody = (await liveGcRes.json()) as {
+        success: boolean;
+        error?: { code: string };
+      };
+      expect(liveGcBody.success).toBe(false);
+      expect(liveGcBody.error?.code).toBe('E_GC_LIVE_UNSUPPORTED');
+      expect(existsSync(fakeTranscript)).toBe(true);
+      expect(readFileSync(fakeTranscript, 'utf8')).toContain('preserve me');
+    });
+
+    it('rejects unregistered doctor paths and handles spawn errors cleanly without crashing or hanging', async () => {
+      fixture = await createAnalyzedFixture();
+      const locals = { projectCtx: fixture.projectCtx };
+
+      const badPathRes = await postProjectDoctor({
+        request: new Request('http://localhost:3456/api/project/doctor', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: join(fixture.root, 'does-not-exist-anywhere') }),
+        }),
+        locals,
+      } as Parameters<typeof postProjectDoctor>[0]);
+      expect(badPathRes.status).toBe(400);
+      const badPathBody = (await badPathRes.json()) as {
+        success: boolean;
+        error?: { code: string };
+      };
+      expect(badPathBody.success).toBe(false);
+      expect(badPathBody.error?.code).toBe('E_UNREGISTERED_PROJECT');
+
+      // Direct spawn-cli failure modes: nonexistent cwd + nonexistent binary
+      const missingCwd = await runCleoCli(['doctor', '--json'], {
+        cwd: join(fixture.root, 'no-such-cwd'),
+      });
+      expect(missingCwd.ok).toBe(false);
+      expect(missingCwd.exitCode).toBe(-1);
+      expect(missingCwd.stderr).toContain('does not exist');
+
+      vi.stubEnv('CLEO_BIN', join(fixture.root, 'no-such-cleo-bin'));
+      const missingBin = await runCleoCli(['doctor', '--json'], {
+        cwd: fixture.projectCtx.projectPath,
+      });
+      expect(missingBin.ok).toBe(false);
+      expect(missingBin.exitCode).toBe(-1);
+      expect(missingBin.stderr).toContain('Failed to spawn');
     });
   });
 
@@ -368,6 +510,12 @@ describe('T15314 — CLEO Studio live defects & gateway port unification', () =>
           resolve: resolveOk,
         });
         expect(headerlessRes.status, `${method} ${path} (no origin/referer)`).toBe(403);
+
+        const schemeCrossRes = await handle({
+          event: makeHookEvent(path, method, { origin: 'https://localhost:3456' }),
+          resolve: resolveOk,
+        });
+        expect(schemeCrossRes.status, `${method} ${path} (https->http scheme cross)`).toBe(403);
       }
 
       expect(resolveOk).not.toHaveBeenCalled();

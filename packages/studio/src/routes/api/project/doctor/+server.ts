@@ -2,8 +2,9 @@
  * POST /api/project/doctor
  *
  * Runs `cleo doctor --json` for the active project context (or an explicit
- * `path` / registered `projectId` supplied in the JSON body). Returns the
- * structured diagnostics LAFS envelope from the CLI.
+ * registered `projectId` / registered `path` supplied in the JSON body).
+ * Rejects arbitrary unregistered paths so callers cannot spawn the CLI in an
+ * unvalidated or nonexistent directory.
  *
  * The endpoint is read-only from a data perspective (it does not
  * mutate rows), but we treat it as a POST because it is a long-running
@@ -15,6 +16,8 @@
  * @wave 1E
  */
 
+import { resolve } from 'node:path';
+import { json } from '@sveltejs/kit';
 import { recordAudit } from '$lib/server/audit-log.js';
 import { executeCliAction } from '$lib/server/cli-action.js';
 import { listRegisteredProjects } from '$lib/server/project-context.js';
@@ -42,15 +45,81 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const requestedProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
 
   if (requestedPath) {
-    targetPath = requestedPath;
-  } else if (requestedProjectId) {
-    try {
-      const match = listRegisteredProjects().find((p) => p.projectId === requestedProjectId);
-      if (match?.projectPath) {
-        targetPath = match.projectPath;
+    const canonicalRequested = resolve(requestedPath);
+    const canonicalActive = resolve(locals.projectCtx.projectPath);
+    let allowed = canonicalRequested === canonicalActive;
+
+    if (!allowed) {
+      try {
+        const match = listRegisteredProjects().find(
+          (p) => resolve(p.projectPath) === canonicalRequested,
+        );
+        if (match) {
+          allowed = true;
+        }
+      } catch {
+        allowed = false;
       }
-    } catch {
-      // Fall back to active project context if registry lookup is unavailable
+    }
+
+    if (!allowed) {
+      recordAudit(locals.projectCtx.projectPath, {
+        actor: 'studio-admin',
+        action: 'project.doctor',
+        target: requestedPath,
+        result: 'failure',
+        detail: 'unregistered path rejected',
+      });
+      return json(
+        {
+          success: false,
+          error: {
+            code: 'E_UNREGISTERED_PROJECT',
+            message: `Path is not a registered CLEO project: ${requestedPath}`,
+          },
+          meta: { path: requestedPath },
+        },
+        { status: 400 },
+      );
+    }
+
+    targetPath = canonicalRequested;
+  } else if (requestedProjectId) {
+    if (requestedProjectId === locals.projectCtx.projectId) {
+      targetPath = locals.projectCtx.projectPath;
+    } else {
+      let matchedPath: string | null = null;
+      try {
+        const match = listRegisteredProjects().find((p) => p.projectId === requestedProjectId);
+        if (match?.projectPath) {
+          matchedPath = match.projectPath;
+        }
+      } catch {
+        matchedPath = null;
+      }
+
+      if (!matchedPath) {
+        recordAudit(locals.projectCtx.projectPath, {
+          actor: 'studio-admin',
+          action: 'project.doctor',
+          target: requestedProjectId,
+          result: 'failure',
+          detail: 'unknown projectId rejected',
+        });
+        return json(
+          {
+            success: false,
+            error: {
+              code: 'E_PROJECT_NOT_FOUND',
+              message: `Project not found in registry: ${requestedProjectId}`,
+            },
+            meta: { projectId: requestedProjectId },
+          },
+          { status: 404 },
+        );
+      }
+
+      targetPath = matchedPath;
     }
   }
 

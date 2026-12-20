@@ -83,12 +83,15 @@ export function isSameOriginRequest(request: Request): boolean {
   }
 
   const url = new URL(request.url);
-  const selfHost = url.host;
+  const selfOrigin = url.origin;
+  if (!selfOrigin || selfOrigin === 'null') {
+    return false;
+  }
 
   const origin = request.headers.get('origin');
   if (origin) {
     try {
-      return new URL(origin).host === selfHost;
+      return new URL(origin).origin === selfOrigin;
     } catch {
       return false;
     }
@@ -97,7 +100,7 @@ export function isSameOriginRequest(request: Request): boolean {
   const referer = request.headers.get('referer');
   if (referer) {
     try {
-      return new URL(referer).host === selfHost;
+      return new URL(referer).origin === selfOrigin;
     } catch {
       return false;
     }
