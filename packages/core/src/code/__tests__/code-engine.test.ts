@@ -12,11 +12,11 @@
  * @task T1583 — ENG-MIG-16
  */
 
-import { copyFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codeOutline, codeParse, codeSearch, codeUnfold } from '@cleocode/core/internal';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 
 describe('Code Engine', () => {
@@ -101,15 +101,19 @@ describe('Code Engine', () => {
     // Each query parses its entire root. Keep the real command file, and
     // enough matches to exercise both caps without scanning the monorepo.
     let searchRoot: string;
+    afterAll(() => {
+      if (searchRoot) releaseScratch(searchRoot);
+    });
     beforeAll(() => {
       searchRoot = allocateScratch({ owner: 'code-engine', purpose: 'search-fixture' });
-      copyFileSync(absPath, join(searchRoot, 'code.ts'));
+      // Finding codeCommand must require recursive traversal.
+      mkdirSync(join(searchRoot, 'src'));
+      copyFileSync(absPath, join(searchRoot, 'src', 'code.ts'));
       writeFileSync(
         join(searchRoot, 'helpers.ts'),
         Array.from({ length: 25 }, (_, i) => `function searchHelper${i}() {}`).join('\n'),
       );
       writeFileSync(join(searchRoot, 'other.js'), 'function searchHelperJs() {}');
-      return () => releaseScratch(searchRoot);
     });
 
     it('should return success=true with query parameter', async () => {
@@ -151,6 +155,13 @@ describe('Code Engine', () => {
       const filtered = await codeSearch(searchRoot, { query, lang: 'typescript' });
       expect(filtered.success).toBe(true);
       expect(filtered.data).toEqual([]);
+      const included = await codeSearch(searchRoot, { query: 'codeCommand', lang: 'typescript' });
+      expect(included.data).toContainEqual(
+        expect.objectContaining({
+          matchType: 'exact',
+          symbol: expect.objectContaining({ name: 'codeCommand' }),
+        }),
+      );
     });
 
     it('should return error when query parameter is missing', async () => {
