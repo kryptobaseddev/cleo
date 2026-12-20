@@ -42,6 +42,7 @@ import type {
   ResumeSummary,
   ResumeTask,
   ResumeWaitingOnGroups,
+  Session,
   SessionBackgroundJobStatus,
   TaskPriority,
   TaskStatus,
@@ -1248,11 +1249,19 @@ export async function readResumeJobs(
  * Keep recent handoffs with content. If none exists, keep the latest end
  * marker so a clean exit is still visible alongside crash recovery (T14996).
  */
-function readContinuity({
-  rows,
-}: Awaited<ReturnType<typeof readHandoffWindow>>): ResumeSessionNote[] {
+async function readContinuity(
+  accessor: DataAccessor,
+  { rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+): Promise<ResumeSessionNote[]> {
+  const marker = (session: Session): ResumeSessionNote => ({
+    id: session.id,
+    name: session.name,
+    agent: session.agentIdentifier ?? null,
+    endedAt: session.endedAt ?? null,
+    note: null,
+    continuation: null,
+  });
   const notes: ResumeSessionNote[] = [];
-  let latest: ResumeSessionNote | undefined;
   for (const { session, handoff } of rows) {
     const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
     const continuation = normalizeContinuation(handoff?.continuation);
@@ -1260,19 +1269,19 @@ function readContinuity({
     const fallback =
       session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
     const entry: ResumeSessionNote = {
-      id: session.id,
-      name: session.name,
-      agent: session.agentIdentifier ?? null,
-      endedAt: session.endedAt ?? null,
+      ...marker(session),
       note:
         note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
       continuation: continuation ?? normalizeContinuation(fallback?.continuation),
     };
-    latest ??= entry;
     if (entry.note || entry.continuation) notes.push(entry);
     if (notes.length === 5) break;
   }
-  return !notes.length && latest ? [latest] : notes;
+  if (notes.length) return notes;
+  // The SDK can end a session without either handoff blob. Only a content-free
+  // preview needs this one-row read. Keep the project handoff window unchanged.
+  const [latest] = await accessor.loadSessions({ status: 'ended', newestEnded: { limit: 1 } });
+  return latest ? [marker(latest)] : [];
 }
 
 /** The spawn command for a task. */
@@ -1547,7 +1556,7 @@ async function readResumeBoardSnapshot(
   const continuityRead = guarded(
     warnings,
     'sessions',
-    async () => readContinuity(await handoffs),
+    async () => readContinuity(accessor, await handoffs),
     [],
   );
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =

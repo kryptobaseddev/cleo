@@ -446,6 +446,61 @@ it('keeps just the most recent end marker if no session left a note or continuat
   expect(board.continuity).toMatchObject([{ id: 'ses_other', note: null, continuation: null }]);
 });
 
+it('T15304 shows an SDK end without a stored handoff and preserves real history', async () => {
+  const { endSession } = await import('../index.js');
+  const accessor = await getTaskAccessor(root);
+  // This fixture has a live session and two ended sessions with handoffs.
+  for (const id of ['ses_gone', 'ses_other']) {
+    await accessor.upsertSingleSession({ ...session(id, 'ended'), handoffJson: undefined });
+  }
+  const ended = await endSession(root, { sessionId: 'ses_live' });
+  expect(ended.status).toBe('ended');
+  expect(ended.handoffJson ?? null).toBeNull();
+  expect(ended.debriefJson ?? null).toBeNull();
+  const { closeAllDatabases } = await import('../../store/sqlite.js');
+  await closeAllDatabases();
+  const options = { prs: false, mbx: false };
+  const recent = () =>
+    reads.filter(
+      (r) =>
+        r.method === 'loadSessions' && r.arg && typeof r.arg === 'object' && 'newestEnded' in r.arg,
+    );
+  reads.length = 0;
+  const board = await computeResumeBoard(root, options);
+  expect(board.projectHandoff).toMatchObject({
+    sessionsRead: 0,
+    workstreams: [],
+    truncated: false,
+  });
+  expect(board.continuity).toEqual([
+    {
+      id: ended.id,
+      name: ended.name,
+      agent: null,
+      endedAt: ended.endedAt,
+      note: null,
+      continuation: null,
+    },
+  ]);
+  expect(recent().map((r) => r.rows)).toEqual([0, 1]);
+  expect(recent()[1]?.arg).toEqual({ status: 'ended', newestEnded: { limit: 1 } });
+
+  const reopened = await getTaskAccessor(root);
+  await reopened.upsertSingleSession({
+    ...session('ses_other', 'ended'),
+    handoffJson: '{"note":" "}',
+  });
+  const blank = await computeResumeBoard(root, options);
+  expect(blank.continuity).toEqual(board.continuity);
+
+  await reopened.upsertSingleSession(session('ses_other', 'ended'));
+  reads.length = 0;
+  const mixed = await computeResumeBoard(root, options);
+  expect(mixed.projectHandoff.sessionsRead).toBe(1);
+  expect(mixed.continuity).toMatchObject([{ id: 'ses_other', note: 'handoff of ses_other' }]);
+  expect(recent().map((r) => r.rows)).toEqual([1]);
+});
+
 describe('project anchors beyond recent sessions', () => {
   beforeEach(() => {
     const sandbox = process.env.CLEO_TEST_ALLOWED_DB_ROOTS;
