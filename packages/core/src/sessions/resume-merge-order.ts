@@ -14,7 +14,6 @@
  * @task T14998
  */
 
-import { execFileSync } from 'node:child_process';
 import type {
   ResumeMergeGap,
   ResumeMergeOrder,
@@ -26,7 +25,7 @@ import type {
   ResumePr,
   ResumePrMigration,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import type { TrainPr } from '../tasks/merge-train.js';
 
 /** One changed file of a PR, with GitHub's change type in lower case (`added`, `modified`, `deleted`, ...). */
 export interface PrFile {
@@ -254,65 +253,30 @@ export async function readPrMigrations(
  * open PR's paths, then file reads only for the migrations found.
  *
  * @param cwd - A work tree of the repository.
+ * @param snapshot - Reuse the board's PR heads and files when supplied.
  * @returns The source.
  */
-export async function ghMigrationSource(cwd: string): Promise<MigrationSource> {
+export async function ghMigrationSource(
+  cwd: string,
+  snapshot?: readonly TrainPr[],
+): Promise<MigrationSource> {
   const { ghMergeTrainGitHub, MergeTrainApiError } = await import('../tasks/merge-train.js');
-  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   const github = ghMergeTrainGitHub(cwd);
-  const gh = async (args: string[], dir: string): Promise<string> => {
-    try {
-      return execFileSync(
-        'gh',
-        args,
-        boundedExecOptions({
-          cwd: dir,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          maxBuffer: 64 * 1024 * 1024,
-          timeout: ghQueryTimeoutMs(),
-        }),
-      );
-    } catch (err) {
-      const stderr = (err as { stderr?: unknown }).stderr;
-      const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
-      // @sync-invariant none:input-shape a failed gh read leaves the PRs' migrations unread; nothing is written
-      throw new MergeTrainApiError(`gh ${args.slice(0, 2).join(' ')}: ${said}`);
-    }
-  };
   return {
     async prFiles() {
-      const out = await gh(
-        ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,files'],
-        cwd,
-      );
-      const rows = JSON.parse(out) as Array<{
-        number?: unknown;
-        files?: Array<{ path?: unknown; changeType?: unknown }>;
-      }>;
+      const prs = snapshot ?? (await github.openPrs({ includeFiles: true }));
       return new Map(
-        rows.map((row): [number, PrFile[]] => [
-          Number(row.number),
-          (row.files ?? []).map((f) => ({
-            path: String(f.path ?? ''),
-            change: String(f.changeType ?? '').toLowerCase(),
-          })),
-        ]),
+        prs.map((pr): [number, PrFile[]] => {
+          if (!pr.files) {
+            // @sync-invariant none:local-only Missing GitHub paths cannot establish migration safety.
+            throw new MergeTrainApiError(`files unavailable for PR #${pr.number}`);
+          }
+          return [pr.number, pr.files];
+        }),
       );
     },
     fileAt: (ref, path) => github.fileAt(ref, path),
-    async listDir(ref, dir) {
-      try {
-        const out = await gh(
-          ['api', `repos/{owner}/{repo}/contents/${dir}?ref=${ref}`, '--jq', '.[].name'],
-          cwd,
-        );
-        return out.split('\n').filter((name) => name !== '');
-      } catch (err) {
-        if (err instanceof MergeTrainApiError && /\b404\b|Not Found/.test(err.message)) return [];
-        throw err;
-      }
-    },
+    listDir: github.listDir,
   };
 }
 

@@ -60,6 +60,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
+import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import { normalizeContinuation } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -792,7 +793,9 @@ async function readMergeQueueWithBodies(
   projectRoot: string,
   options: MergeQueueReadOptions = {},
 ): Promise<{ queue: ResumeMergeQueue; bodies: Map<number, string> }> {
-  const { defaultMergeTrainDeps, runMergeTrain } = await import('../tasks/merge-train.js');
+  const { defaultMergeTrainDeps, runMergeTrain, MERGE_TRAIN_PR_LIMIT } = await import(
+    '../tasks/merge-train.js'
+  );
   const { parseMergeDirectives } = await import('../tasks/merge-close.js');
   const deps = await defaultMergeTrainDeps(projectRoot);
   const sources = new Map<
@@ -800,28 +803,54 @@ async function readMergeQueueWithBodies(
     Pick<ResumeMergeQueue['prs'][number], 'tasks' | 'closes' | 'headRef'>
   >();
   const bodies = new Map<number, string>();
+  async function readOpen(includeFiles: boolean) {
+    const prs = await deps.github.openPrs({ includeFiles });
+    for (const pr of prs) {
+      bodies.set(pr.number, pr.body);
+      const { directives } = parseMergeDirectives(pr.body);
+      sources.set(pr.number, {
+        ...(pr.headRef ? { headRef: pr.headRef } : {}),
+        tasks: directives.map((d) => d.taskId),
+        closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
+      });
+    }
+    return prs;
+  }
+  // One snapshot per board. Retain rejected reads too so a failure never triggers a second list.
+  let branch: Promise<string> | undefined;
+  let open: Promise<TrainPr[]> | undefined;
   const github = {
     ...deps.github,
-    async openPrs() {
-      const prs = await deps.github.openPrs();
-      for (const pr of prs) {
-        bodies.set(pr.number, pr.body);
-        const { directives } = parseMergeDirectives(pr.body);
-        sources.set(pr.number, {
-          ...(pr.headRef ? { headRef: pr.headRef } : {}),
-          tasks: directives.map((d) => d.taskId),
-          closes: directives.filter((d) => d.kind === 'closes').map((d) => d.taskId),
-        });
-      }
-      return prs;
-    },
+    defaultBranch: () => (branch ??= deps.github.defaultBranch()),
+    openPrs: () => (open ??= readOpen(!options.migrationSource)),
   };
   const result = await runMergeTrain(projectRoot, {}, { ...deps, github });
-  if (!result.ran)
+  if (!result.ran) {
+    // Actions can exhaust its REST quota while the open-PR GraphQL query still works.
+    const listed = await (open ?? readOpen(false)).catch(() => null);
     return {
-      queue: { available: false, reason: result.skippedReason ?? result.stopped, prs: [] },
+      queue: {
+        available: false,
+        listing: listed ? 'live' : 'unavailable',
+        ...(listed && listed.length >= MERGE_TRAIN_PR_LIMIT ? { possiblyTruncated: true } : {}),
+        reason: (result.skippedReason ?? result.stopped ?? 'Merge evaluation unavailable').slice(
+          0,
+          240,
+        ),
+        prs: (listed ?? [])
+          .map((pr) => ({
+            number: pr.number,
+            headSha: pr.headSha,
+            review: null,
+            action: 'retry',
+            reason: 'Merge checks unavailable',
+            ...(sources.get(pr.number) ?? { tasks: [] }),
+          }))
+          .sort((a, b) => a.number - b.number),
+      },
       bodies,
     };
+  }
   const prs = result.decisions.map((decision) => ({
     number: decision.prNumber,
     headSha: decision.headSha,
@@ -842,14 +871,18 @@ async function readMergeQueueWithBodies(
   try {
     migrations = await readPrMigrations(
       prs,
-      await deps.github.defaultBranch(),
-      await (options.migrationSource ?? ghMigrationSource)(projectRoot),
+      await github.defaultBranch(),
+      options.migrationSource
+        ? await options.migrationSource(projectRoot)
+        : await ghMigrationSource(projectRoot, await github.openPrs()),
     );
   } catch (error) {
     migrationsUnread = error instanceof Error ? error.message : String(error);
   }
   const queue: ResumeMergeQueue = {
     available: true,
+    listing: 'live',
+    ...(prs.length >= MERGE_TRAIN_PR_LIMIT ? { possiblyTruncated: true } : {}),
     ...(result.main ? { main: result.main } : {}),
     prs: prs.map((pr) => {
       const added = migrations.byPr.get(pr.number);
@@ -1057,13 +1090,19 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
             return 'queue' in read ? read : { queue: read, bodies: new Map<number, string>() };
           },
           {
-            queue: { available: false, reason: 'GitHub could not be read', prs: [] },
+            queue: {
+              available: false,
+              listing: 'unavailable',
+              reason: 'GitHub could not be read',
+              prs: [],
+            },
             bodies: new Map(),
           },
         )
       : Promise.resolve({
           queue: {
             available: false,
+            listing: 'disabled',
             reason: 'not read (--no-prs)',
             prs: [],
           } satisfies ResumeMergeQueue,
@@ -1083,7 +1122,23 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
       [],
     ),
   ]);
-  const mergeQueue = queueRead.queue;
+  const mergeQueue: ResumeMergeQueue = queueRead.queue;
+  if (mergeQueue.possiblyTruncated) {
+    warnings.push(
+      `merge queue: listing reached ${mergeQueue.prs.length} open PRs. More may exist. Check GitHub before planning merge order.`,
+    );
+  }
+  if (
+    options.prs !== false &&
+    !mergeQueue.available &&
+    !warnings.some((w) => w.startsWith('merge queue:'))
+  ) {
+    warnings.push(
+      mergeQueue.listing === 'live'
+        ? 'merge queue: checks unavailable. Live PRs are for navigation only. See mergeQueue.reason.'
+        : 'merge queue: open PRs unavailable. Check GitHub before assuming the queue is empty.',
+    );
+  }
   const git =
     inventory?.git ??
     unassessedResumeGit(limit, warnings.find((w) => w.startsWith('worktrees:')) ?? 'worktrees');
@@ -1091,15 +1146,16 @@ async function readResumeBoardSnapshot(projectRoot: string, options: ResumeBoard
   attachResumePrs(git, mergeQueue);
   // T14998: the merge order, derived from the PRs' migrations and their tasks' depends edges.
   const { deriveMergeOrder } = await import('./resume-merge-order.js');
-  const queue: ResumeMergeQueue = mergeQueue.available
-    ? {
-        ...mergeQueue,
-        order: deriveMergeOrder(
-          mergeQueue,
-          pageBlockers(db, [...new Set(mergeQueue.prs.flatMap((pr) => pr.tasks))]),
-        ),
-      }
-    : mergeQueue;
+  const queue: ResumeMergeQueue =
+    mergeQueue.available && !mergeQueue.possiblyTruncated
+      ? {
+          ...mergeQueue,
+          order: deriveMergeOrder(
+            mergeQueue,
+            pageBlockers(db, [...new Set(mergeQueue.prs.flatMap((pr) => pr.tasks))]),
+          ),
+        }
+      : mergeQueue;
   // T14958: every workstream's newest handoff, so one ended worker never hides the rest.
   const projectHandoff = await guarded<ProjectHandoff>(
     warnings,
