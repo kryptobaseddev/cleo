@@ -68,6 +68,7 @@ interface CliEnvelope {
     id?: string;
     count?: number;
     observations?: Array<{ id: string; text: string }>;
+    lessons?: Array<{ id: string; rule: string }>;
     results?: Array<{ id: string; data?: { narrative?: string; agent?: string | null } }>;
   };
   error?: { code?: string | number; message?: string };
@@ -116,11 +117,14 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo memory observe — no bound session (
   });
 
   it('keeps project lessons across clean homes and owner lessons with the owner store (T15393)', () => {
+    const help = run(['memory', 'observe', '--help']);
+    expect(help.status).toBe(0);
+    expect(help.lines.join(' ')).toContain('Lessons default to global');
     const save = (title: string, ...scope: string[]) => {
       const { json } = envelope([
         'memory',
         'observe',
-        'A cold restart must retain the deployment rule.',
+        'A cold restart must retain this rule. ' + title,
         '--type',
         'lesson',
         '--title',
@@ -140,6 +144,7 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo memory observe — no bound session (
       return json.data?.results?.map((row) => row.id);
     };
     const saved = env;
+    const original = project;
     const fresh = join(sandbox, 'fresh');
     mkdirSync(fresh);
     try {
@@ -147,7 +152,22 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo memory observe — no bound session (
       expect(find()).toEqual([local]);
       env = { ...env, CLEO_HOME: saved.CLEO_HOME };
       expect(find()).toEqual(expect.arrayContaining([local, owner]));
+      const global = envelope(['memory', 'lessons', '--scope', 'global']);
+      expect(global.json.success).toBe(true);
+      expect(global.json.data?.lessons).toMatchObject([
+        { id: owner, rule: 'Review deployment changes' },
+      ]);
+
+      project = join(sandbox, 'other-project');
+      mkdirSync(project);
+      expect(spawnSync('git', ['init', '-q', '.'], { cwd: project, env }).status).toBe(0);
+      expect(envelope(['init', '--here', '--quiet']).json.success).toBe(true);
+      expect(find()).toEqual([owner]);
+      const other = envelope(['memory', 'lessons', '--scope', 'project']);
+      expect(other.json.success).toBe(true);
+      expect(other.json.data?.lessons).toEqual([]);
     } finally {
+      project = original;
       env = saved;
     }
   }, 90_000);
