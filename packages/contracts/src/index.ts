@@ -836,16 +836,20 @@ export type {
   GoalAmendClass,
   GoalAssumption,
   GoalAutonomy,
+  GoalAutonomyLevel,
+  GoalAutonomyLevelPolicy,
   GoalBudget,
   GoalCheck,
   GoalCheckEvidence,
   GoalCheckExpect,
   GoalCheckKind,
   GoalCleoGate,
+  GoalCleoLinks,
   GoalCommandCheck,
   GoalCommandEvidence,
   GoalContainsCheck,
   GoalContract,
+  GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
   GoalDiffCheck,
@@ -865,8 +869,18 @@ export type {
   GoalVerifierCheck,
   GoalVerifierEvidence,
   GoalVerifierQuote,
+  GoalWorkstream,
 } from './goal-contract.js';
-export { GOAL_CONTRACT_SCHEMA, GOAL_HOST_CHECK_KINDS } from './goal-contract.js';
+export {
+  GOAL_AMEND_CLASSES,
+  GOAL_AUTONOMY_LEVEL_POLICY,
+  GOAL_AUTONOMY_LEVELS,
+  GOAL_CHECK_KINDS,
+  GOAL_CLEO_GATES,
+  GOAL_CONTRACT_SCHEMA,
+  GOAL_HOST_CHECK_KINDS,
+  GOAL_PRIORITIES,
+} from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
   GoalRuntimeBudgetPart,

@@ -34,15 +34,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
 import type { GoalOutcome, VerificationGate } from '@cleocode/contracts';
-import {
-  AC_ALIAS_REGEX,
-  AC_UUID_REGEX,
-  SATISFIES_TASK_ID_REGEX,
-  SATISFIES_VERSION_PIN_REGEX,
-} from '@cleocode/contracts/evidence-atom-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { GoalCheck } from '@cleocode/contracts/goal-contract.js';
 import { boundedExecOptions } from '@cleocode/paths';
-import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
@@ -147,46 +141,17 @@ const outcomeSchema = z.object({
   ),
 }) satisfies z.ZodType<GoalOutcome>;
 
-/** Whether `target` (after `T…#`) is one of the three `satisfies:` target forms. */
-function isAcTarget(target: string): boolean {
-  const [ac = '', pin, extra] = target.split('@');
-  if (extra !== undefined) return false;
-  if (pin !== undefined) return AC_ALIAS_REGEX.test(ac) && SATISFIES_VERSION_PIN_REGEX.test(pin);
-  return AC_ALIAS_REGEX.test(ac) || AC_UUID_REGEX.test(ac);
-}
-
-const acRefSchema = z.string().refine((ref) => {
-  const [task = '', target = '', extra] = ref.split('#');
-  return extra === undefined && SATISFIES_TASK_ID_REGEX.test(task) && isAcTarget(target);
-}, 'proves entries are T<id>#AC<n>, T<id>#<criterion uuid> or T<id>#AC<n>@<14-digit pin>');
-
-/** The contract fields a close reads; everything else is the runtime's. */
-const contractSchema = z.object({
-  schema: z.literal('goal/v1'),
-  id: z.string(),
-  workspace: z.string().optional(),
-  criteria: z.array(
-    z.object({
-      id: z.string(),
-      check: z.object({
-        kind: z.string(),
-        run: z.string().optional(),
-        path: z.string().optional(),
-        exists: z.boolean().optional(),
-        text: z.string().optional(),
-        regex: z.string().optional(),
-        pattern: z.string().optional(),
-        paths: z.array(z.string()).optional(),
-      }),
-      proves: z.array(acRefSchema).optional(),
-    }),
-  ),
-  cleo: z
-    .object({ tasks: z.array(z.union([z.string(), z.object({ id: z.string() })])) })
-    .optional(),
-});
-
-type ContractCheck = z.infer<typeof contractSchema>['criteria'][number]['check'];
+/** The check fields a close reads; every {@link GoalCheck} variant fits this shape. */
+type ContractCheck = {
+  kind: GoalCheck['kind'];
+  run?: string;
+  path?: string;
+  exists?: boolean;
+  text?: string;
+  regex?: string;
+  pattern?: string;
+  paths?: string[];
+};
 
 /**
  * What one criterion contributes to one AC: a gate atom to record, a reason
@@ -445,10 +410,18 @@ export async function closeGoal(
       );
     if (outcome.baseCommit !== null && !isAncestor(root, outcome.baseCommit, outcome.headCommit))
       fail(`Base commit ${outcome.baseCommit.slice(0, 12)} is not an ancestor of the head commit`);
-    const contractParsed = contractSchema.safeParse(parseYaml(bytes.toString('utf8')));
-    if (!contractParsed.success)
-      fail(`${contractPath} is not a goal/v1 contract: ${contractParsed.error.message}`);
-    const contract = contractParsed.data;
+    // The goal/v1 parser (core/goal/contract), reached by dynamic import per the
+    // goal seam. `decisions: []`: a close never reads the ADR projection.
+    const { parseContract } = await import('./contract/parse.js');
+    const contractParsed = parseContract(bytes.toString('utf8'), { decisions: [] });
+    const contract = contractParsed.contract;
+    if (!contract)
+      fail(
+        `${contractPath} is not a goal/v1 contract: ${contractParsed.issues
+          .filter((i) => i.level === 'error')
+          .map((i) => `${i.path || 'goal.yaml'}: ${i.message}`)
+          .join('; ')}`,
+      );
 
     const qaCommands = new Map<string, 'lint' | 'typecheck'>();
     for (const tool of ['lint', 'typecheck'] as const) {
@@ -465,8 +438,7 @@ export async function closeGoal(
 
     // Per task, per AC target (as the contract spells it): every contribution.
     const byTask = new Map<string, Map<string, Contribution[]>>();
-    for (const t of contract.cleo?.tasks ?? [])
-      byTask.set(typeof t === 'string' ? t : t.id, new Map());
+    for (const t of contract.cleo?.tasks ?? []) byTask.set(t.id, new Map());
     for (const c of contract.criteria) {
       const result = outcome.results.find((r) => r.id === c.id);
       for (const ref of c.proves ?? []) {
