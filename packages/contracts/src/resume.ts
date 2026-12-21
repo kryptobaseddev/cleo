@@ -430,7 +430,7 @@ export interface ResumeMergeQueue {
   migrationsUnread?: string;
   /** The derived merge order (T14998). */
   order?: ResumeMergeOrder;
-  /** Last complete listing from this project, only when the current GitHub read failed. Never merge evidence. */
+  /** Last complete listing up to seven days old, only on a GitHub outage. Never merge evidence. */
   lastSeen?: {
     /** Always historical, including a previously empty queue. */
     historical: true;

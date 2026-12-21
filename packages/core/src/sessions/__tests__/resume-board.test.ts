@@ -513,6 +513,57 @@ describe('T15395 historical PR revisions', () => {
     });
   });
 
+  it('withholds expired and future heads and lets a fresh empty listing clear both', async () => {
+    const accessor = await getTaskAccessor(root);
+    await observe(live);
+    const saved = (await computeResumeBoard(root, offline)).mergeQueue.lastSeen;
+    expect(saved?.prs).toHaveLength(2);
+    for (const days of [-8, 1]) {
+      const observedAt = new Date(Date.now() + days * 86400000).toISOString();
+      await accessor.setMetaValue('resume.github.last-listing.v1', { ...saved, observedAt });
+      const unavailable = await computeResumeBoard(root, offline);
+      expect(unavailable.mergeQueue.lastSeen).toBeUndefined();
+      expect(unavailable.warnings.join(' ')).toContain('too old or dated in the future');
+      await observe({ ...live, prs: [] });
+      expect((await computeResumeBoard(root, offline)).mergeQueue.lastSeen?.prs).toEqual([]);
+    }
+  });
+
+  it('keeps heads across many migration folders and never infers complete waits from one directive', async () => {
+    const { resumeQueueHistory } = await import('../resume-merge-order.js');
+    const accessor = await getTaskAccessor(root);
+    const order = {
+      migrations: Array.from({ length: 105 }, (_, i) => ({
+        pr: first.number,
+        directory: 'folder' + i,
+        tags: [],
+        when: new Date().toISOString(),
+        prevId: null,
+        waitsOn: null,
+        rechain: false,
+        reason: 'first',
+      })),
+      others: [{ pr: second.number, after: [first.number] }],
+      missing: [],
+      cycle: [],
+    };
+    const store = async (queue: ResumeMergeQueue) => {
+      await resumeQueueHistory(accessor, queue, new Date().toISOString());
+      return resumeQueueHistory(accessor, { listing: 'unavailable', available: false, prs: [] });
+    };
+    expect((await store({ ...live, order }))?.order).toEqual({ migrations: [41], others: [42] });
+    const gap = { pr: second.number, taskId: null, dependsOn: null, reason: 'unknown' };
+    for (const queue of [
+      { ...live, order, migrationsUnread: 'offline' },
+      { ...live, order: { ...order, cycle: [42] } },
+      { ...live, order: { ...order, missing: [gap] } },
+    ]) {
+      const saved = await store(queue);
+      expect(saved?.prs[1]).toMatchObject({ number: 42, waitsOn: null, held: true });
+      expect(saved?.order).toBeNull();
+    }
+  });
+
   it('bounds a dense board and rejects corrupt or out-of-order updates', async () => {
     const { resumeQueueHistory } = await import('../resume-merge-order.js');
     const accessor = await getTaskAccessor(root);
@@ -525,13 +576,17 @@ describe('T15395 historical PR revisions', () => {
       pr: p.number,
       after: prs.filter((q) => q.number < p.number).map((q) => q.number),
     }));
-    const observedAt = '2026-12-20T00:00:00.000Z';
+    const observedAt = new Date(Date.now() - 1000).toISOString();
     await resumeQueueHistory(
       accessor,
       { ...live, prs, order: { migrations: [], others, missing: [], cycle: [] } },
       observedAt,
     );
-    await resumeQueueHistory(accessor, { ...live, prs: [] }, '2026-12-19T00:00:00.000Z');
+    await resumeQueueHistory(
+      accessor,
+      { ...live, prs: [] },
+      new Date(Date.now() - 2000).toISOString(),
+    );
     const fit = await computeFittedResumeBoard(root, offline);
     const snapshot = fit.board.mergeQueue?.lastSeen;
     expect(fit.withinBudget).toBe(true);
@@ -2966,6 +3021,7 @@ esac
   });
 
   it('retries incomplete checks and reuses the parent listing and completed queue (T15291)', async () => {
+    vi.stubEnv('GH_REPO', undefined);
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
@@ -3028,6 +3084,16 @@ process.send({ready:true});
       expect(await read()).toEqual(complete);
       expect(fork).toHaveBeenCalledTimes(2);
       expect((await readFile(calls, 'utf8')).trim()).toBe('pr list');
+      // T15395: a read-only MCP hit must not prevent the following CLI from capturing the listing.
+      const history = async () =>
+        (await getTaskAccessor(root)).getMetaValue('resume.github.last-listing.v1');
+      expect(await history()).toBeNull();
+      const reconcile = async () =>
+        (await computeResumeBoard(root, { mbx: false, reconcile: true })).mergeQueue;
+      expect((await reconcile()).listing).toBe('live');
+      expect(await history()).toMatchObject({ prs: [{ number: 42, headSha: head }] });
+      expect((await reconcile()).listing).toBe('cached');
+      expect((await readFile(calls, 'utf8')).trim().split('\n')).toEqual(['pr list', 'pr list']);
     } finally {
       vi.doUnmock('node:child_process');
     }

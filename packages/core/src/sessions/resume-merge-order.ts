@@ -31,6 +31,7 @@ import { runBoundedGit } from '../git/bounded-git.js';
 import { MERGE_TRAIN_PR_LIMIT, type TrainPr } from '../tasks/merge-train.js';
 
 const HISTORY_KEY = 'resume.github.last-listing.v1';
+const HISTORY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // Dense dependency graphs can otherwise push all the heads off the first board.
 const WAIT_LIMIT = 8;
 const prNumber = z.int().positive();
@@ -77,11 +78,25 @@ export async function resumeQueueHistory(
     if (!parsed.success)
       // @sync-invariant none:input-shape reject malformed history before display
       throw new Error('Invalid historical PR listing. Refresh with GitHub online.');
+    const age = Date.now() - Date.parse(parsed.data.observedAt);
+    if (age < 0 || age > HISTORY_MAX_AGE_MS)
+      // @sync-invariant none:local-only historical navigation expires independently of the live queue
+      throw new Error(
+        'Historical PR listing is too old or dated in the future. Refresh with GitHub online.',
+      );
     return parsed.data;
   }
   if (!observedAt || queue.listing !== 'live' || queue.possiblyTruncated) return;
   const order = queue.order;
-  const known = order && !queue.migrationsUnread && !queue.prs.some((pr) => pr.migrationsUnread);
+  // One PR can own slots in many folders. A partial ordering must never discard valid heads.
+  const migrations = new Set(order?.migrations.map((slot) => slot.pr));
+  const known =
+    order &&
+    migrations.size + order.others.length === queue.prs.length &&
+    !order.cycle.length &&
+    !order.missing.length &&
+    !queue.migrationsUnread &&
+    !queue.prs.some((pr) => pr.migrationsUnread);
   let orderKnown = Boolean(known);
   const snapshot = history.safeParse({
     historical: true,
@@ -99,22 +114,19 @@ export async function resumeQueueHistory(
         orderKnown = false;
         waits.add(Number(explicit[1]));
       }
-      const resolved =
-        known && (after || slots.length) && !order.missing.some((g) => g.pr === number);
       return {
         number,
         headSha,
-        waitsOn: (resolved || explicit) && waits.size <= WAIT_LIMIT ? [...waits] : null,
+        waitsOn: known && (after || slots.length) && waits.size <= WAIT_LIMIT ? [...waits] : null,
         ...(action === 'skip' || action === 'rerun' ? { held: true } : {}),
       };
     }),
     order:
-      orderKnown &&
-      order &&
-      !order.cycle.length &&
-      !order.missing.length &&
-      !order.migrations.some((m) => m.rechain)
-        ? { migrations: order.migrations.map((m) => m.pr), others: order.others.map((m) => m.pr) }
+      orderKnown && order && !order.migrations.some((m) => m.rechain)
+        ? {
+            migrations: [...migrations],
+            others: order.others.map((m) => m.pr),
+          }
         : null,
   });
   if (!snapshot.success)
@@ -122,7 +134,13 @@ export async function resumeQueueHistory(
     throw new Error('Incomplete or invalid PR heads. Kept the previous listing.');
   await accessor.transaction(async (tx) => {
     const previous = history.safeParse(await read());
-    if (previous.success && previous.data.observedAt >= observedAt) return;
+    // A later concurrent read wins. A future clock on a restored device must never pin a stale list.
+    if (
+      previous.success &&
+      previous.data.observedAt > observedAt &&
+      Date.parse(previous.data.observedAt) <= Date.now()
+    )
+      return;
     await tx.setMetaValue(HISTORY_KEY, snapshot.data);
   });
   return undefined;

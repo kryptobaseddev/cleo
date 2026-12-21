@@ -1189,6 +1189,7 @@ interface QueueMessage {
 async function readQueueSource(
   root: string,
   reader: ResumeBoardOptions['readMergeQueue'],
+  reconcile = false,
 ): Promise<QueueSnapshot> {
   const { withDeadline, killTree } = await import('../git/bounded-git.js');
   if (reader) {
@@ -1212,7 +1213,9 @@ async function readQueueSource(
     import('../release/github-pr.js'),
     import('../tasks/merge-train.js'),
   ]);
-  const cache = resumePrCache(root, prCacheScope());
+  // A read-only board cannot seed project history. The first reconciling read needs a live listing.
+  const scope = prCacheScope();
+  const cache = resumePrCache(root, reconcile ? [...scope, 'reconcile'] : scope);
   const cached = await cache.read(decodeCachedPrs);
   let open: TrainPr[];
   if (cached?.open) {
@@ -1597,7 +1600,7 @@ async function readResumeBoardSnapshot(
       ? guarded<QueueSnapshot>(
           warnings,
           'merge queue',
-          () => readQueueSource(projectRoot, options.readMergeQueue),
+          () => readQueueSource(projectRoot, options.readMergeQueue, options.reconcile),
           {
             queue: {
               available: false,
