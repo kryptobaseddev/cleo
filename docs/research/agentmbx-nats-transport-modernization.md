@@ -1,8 +1,8 @@
 ---
 slug: agentmbx-nats-transport-modernization
 type: research
-blobSha: 73ecfd13ae88f57ebf7b92a0adcd8239a5904d1409abd9b945b7234622cb10a0
-createdAt: 2026-12-21T00:54:11.043Z
+blobSha: ffa8df1f38393011c7a2e6e9b826eba2701cc84c618d2667f6216a6c63f9e2fd
+createdAt: 2026-12-21T02:48:50.544Z
 ---
 # AgentMBX and NATS transport modernization inventory
 
@@ -150,3 +150,11 @@ The durable store, signed envelope, relay, persona, replay, and task-coordinatio
 - AgentMBX: src/core.ts; src/node.ts; src/store.ts; src/mcp-relay.ts; src/sync-daemon.ts; src/relay-v2.ts; src/relay-stateless.ts; src/replay.ts; src/catchup.ts; src/task-coord.ts; scripts/benchmark-mailbox.mjs; scripts/bench-prompt-hook.mjs; scripts/bench-mcp-writes.mjs.
 - NATS: https://nats.io/ ; https://docs.nats.io/concepts/jetstream ; https://docs.nats.io/learn/jetstream/pull-consumers ; https://docs.nats.io/learn/topologies/leaf-nodes .
 - Maintainer coordination: AgentMBX messages 01MAAQ7CE6JY7VSS4C2PVQAEBJ, 01MAAQQEE2TQJX7JQGACTK1TYF, 01MAAQWYSTHEM04N1A84GK9WQS, and 01MAAR469RTH5HC1NZB8H1JPRH; CLEO coordination message 01MAAQ8ES81PX0G7NQ01SXVQFR.
+
+## Measured baseline and T929 checkpoint
+
+The unchanged CLEO baseline is PR #3359 head 9fa9fb5c1, with artifact SHA-256 0481101f6c96894f945292ada80158fcc967db22be97a813160ec9d561e6d596. On an Apple M5 Pro with Node 26.12.1, AgentMBX 0.5.92, 10 runs, 1 KiB payloads, 1,000-message backlog and 10,000-message history, direct p95 is 624.375 ms, group p95 435.905 ms and notification p95 145.693 ms. Full replay verified 10,011 stable IDs and exact bodies, including 10,000 required facts, with 5,831,424 cl100k input tokens. Independent replay passed and all five baseline criteria have non-author verdicts. These are baseline measurements, not a claimed improvement.
+
+T929 head 4081046e20240aa9d3cd94c401361727e32c573d also passed the isolated CLEO direct/group adapter integration with no CLI fallback. Its own 30-run benchmark reports RPC versus CLI p95: version 0.2/147.5 ms, identity.list 0.7/186.8 ms, agents 0.3/192.0 ms, status 51.7/187.5 ms, leased inbox 190.4/329.4 ms and leased send 168.1/406.5 ms. Thus send is 2.42x and status 3.63x, while 100x remains open. Peer lookup, ancestry/lease inspection, store/statement reuse and the send transaction are the next profiling targets.
+
+Cloud and two-host edge performance remain unmeasured; no network floor or deployment claim is inferred. The durable adapter comparison must use the unchanged baseline workload and retain full replay and recall checks.
