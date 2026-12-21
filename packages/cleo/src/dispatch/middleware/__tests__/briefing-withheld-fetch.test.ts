@@ -437,6 +437,61 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     });
   });
 
+  it('T15420 uses one exact lesson reference only when that fits the complete previous blocker', async () => {
+    const roots = Array.from({ length: 8 }, (_, i) => ({
+      task: { id: 'T' + i, title: 'Area ' + i },
+    }));
+    const ref = { id: 'O-1', scope: 'project', _next: { fetch: 'cleo memory fetch O-1' } };
+    const lesson = { ...ref, rule: 'l'.repeat(135) };
+    const decision = { id: 'D1', title: 'No restart', _next: { fetch: 'cleo memory fetch D1' } };
+    const padding = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['extra' + i, 1]));
+    const run = (hold: string, row: object, older = prior) =>
+      dispatch({
+        ...padding,
+        lastSession,
+        projectHandoff: { workstreams: [worker, older] },
+        lessons: [row],
+        currentGuidance: [decision],
+        resume: {
+          projectAnchors: { roots },
+          totals: { all: 4239 },
+          open: { ready: 2794 },
+          registeredJobs: { preview: [{ hold }] },
+        },
+      });
+    const full = await run('', lesson);
+    expect(full.view).toMatchObject({
+      lessons: [lesson],
+      historicalHandoff: { sessionId: prior.sessionId },
+    });
+    const hold = 'h'.repeat(8192 - size(full.data) + 84);
+    const tight = await run(hold, lesson);
+    if (!start) {
+      expect(tight.view).toMatchObject({ lessons: [lesson], currentGuidance: [decision] });
+      expect(tight.view).not.toHaveProperty('historicalHandoff');
+      return;
+    }
+    expect(tight.view).toMatchObject({
+      lessons: [ref],
+      currentGuidance: [decision],
+      resume: { projectAnchors: { roots }, registeredJobs: { preview: [{ hold }] } },
+      _withheldFetch: { lessons: 'cleo briefing --field /data/lessons --scope=epic:T15409' },
+      historicalHandoff: {
+        sessionId: prior.sessionId,
+        note: prior.note,
+        nextAction: prior.nextAction,
+        blockers: prior.continuation.blockers,
+      },
+    });
+    expect(tight.view).not.toHaveProperty('lessons.0.rule');
+    const huge = { ...prior, note: 'x'.repeat(9000) };
+    const fallback = await run(hold, lesson, huge);
+    expect(fallback.view).toMatchObject({ lessons: [lesson], currentGuidance: [decision] });
+    expect(fallback.view).not.toHaveProperty('historicalHandoff');
+    const noFetch = { ...lesson, _next: { fetch: '' } };
+    expect((await run(hold, noFetch)).view).toMatchObject({ lessons: [noFetch] });
+  });
+
   it('leaves all essential fields intact when the recovery commands consume the spare bytes', async () => {
     const essential = {
       lessons: [{ id: 'L1', rule: 'Do not merge' }],

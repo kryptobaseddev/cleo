@@ -189,12 +189,28 @@ async function noteWithheldRecovery(
   if (!preview) return;
   // Try the complete receipt with scoped fetch commands before spending spare bytes.
   record['historicalHandoff'] = preview;
+  const fits = () =>
+    Buffer.byteLength(JSON.stringify(root)) <= ENVELOPE_DATA_BYTE_CAP &&
+    (!policy || isWithinBudget({ meta: response.meta, data: root }, policy.budget));
+  if (fits()) return undefined;
+  // Session start also carries a separate predecessor receipt. Prefer a complete
+  // blocker and an exact lesson read over duplicating the lesson prose. Keep
+  // owner guidance inline and revert if the trade still leaves too little room.
+  const lessons = record['lessons'];
   if (
-    Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP ||
-    (policy && !isWithinBudget({ meta: response.meta, data: root }, policy.budget))
+    req.operation === 'start' &&
+    commands['lessons'] &&
+    Array.isArray(lessons) &&
+    lessons.length === 1
   ) {
-    Reflect.deleteProperty(record, 'historicalHandoff');
+    const { id, scope, _next } = lessons[0] ?? {};
+    if (typeof id === 'string' && id && _next?.fetch === `cleo memory fetch ${id}`) {
+      record['lessons'] = [{ id, scope, _next }];
+      if (fits()) return undefined;
+      record['lessons'] = lessons;
+    }
   }
+  Reflect.deleteProperty(record, 'historicalHandoff');
   return undefined;
 }
 
