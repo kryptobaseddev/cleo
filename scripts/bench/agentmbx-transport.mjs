@@ -22,7 +22,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
@@ -238,9 +239,34 @@ export async function prepareAgentMbx(sandbox) {
   mkdirSync(sandboxHome, { recursive: true });
   const env = { ...process.env, HOME: sandboxHome, NPM_CONFIG_CACHE: join(sandbox, 'npm-cache') };
   delete env.AGENTMBX_DEV;
-  const sourceRoot = checkout
-    ? resolve(checkout)
-    : join((await runProcess('npm', ['root', '-g'], { env })).stdout.trim(), 'agentmbx');
+  const root = join(sandbox, 'agentmbx');
+  let sourceRoot = checkout ? resolve(checkout) : root;
+  let registry = { integrity: null, shasum: null };
+  if (!checkout) {
+    const answer = await runProcess(
+      'npm',
+      ['pack', `agentmbx@${FIXTURE_AGENTMBX_VERSION}`, '--pack-destination', sandbox, '--json'],
+      { env, timeoutMs: 30000 },
+    );
+    const [packed] = JSON.parse(answer.stdout);
+    if (
+      packed?.version !== FIXTURE_AGENTMBX_VERSION ||
+      typeof packed.filename !== 'string' ||
+      packed.filename !== basename(packed.filename)
+    ) {
+      throw new Error(`npm returned an invalid agentmbx@${FIXTURE_AGENTMBX_VERSION} package`);
+    }
+    registry = { integrity: packed.integrity ?? null, shasum: packed.shasum ?? null };
+    if (!registry.integrity && !registry.shasum) {
+      throw new Error(`npm returned no package integrity for agentmbx@${FIXTURE_AGENTMBX_VERSION}`);
+    }
+    mkdirSync(root, { recursive: true });
+    await runProcess(
+      'tar',
+      ['-xzf', join(sandbox, packed.filename), '-C', root, '--strip-components', '1'],
+      { env },
+    );
+  }
   const pkgText = readFileSync(join(sourceRoot, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgText);
   if (pkg.version !== FIXTURE_AGENTMBX_VERSION) {
@@ -248,28 +274,13 @@ export async function prepareAgentMbx(sandbox) {
       `private fixture setup requires AgentMBX ${FIXTURE_AGENTMBX_VERSION}; found ${pkg.version}`,
     );
   }
-  const root = join(sandbox, 'agentmbx');
-  mkdirSync(root, { recursive: true });
-  copyFileSync(join(sourceRoot, 'package.json'), join(root, 'package.json'));
-  for (const directory of checkout ? ['bin', 'src'] : ['bin', 'dist']) {
-    cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
-  }
-  let registry = { integrity: null, shasum: null };
-  if (!checkout) {
-    registry = await runProcess(
-      'npm',
-      ['view', `agentmbx@${pkg.version}`, 'dist.integrity', 'dist.shasum', '--json'],
-      { env, timeoutMs: 15000 },
-    ).then((answer) => {
-      const parsed = JSON.parse(answer.stdout);
-      return {
-        integrity: parsed.integrity ?? parsed['dist.integrity'] ?? null,
-        shasum: parsed.shasum ?? parsed['dist.shasum'] ?? null,
-      };
-    });
-    if (!registry.integrity && !registry.shasum) {
-      throw new Error(`npm returned no package integrity for agentmbx@${pkg.version}`);
+  if (checkout) {
+    mkdirSync(root, { recursive: true });
+    copyFileSync(join(sourceRoot, 'package.json'), join(root, 'package.json'));
+    for (const directory of ['bin', 'src']) {
+      cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
     }
+    sourceRoot = root;
   }
   return {
     root,
@@ -291,15 +302,18 @@ async function loadFixtureModules(root, moduleDir) {
   return { MbxNode, buildEnvelope };
 }
 
-async function startMcpIdentity(home, bin, name) {
+async function startMcpIdentity(home, bin, name, providerHome = join(home, '..', 'home')) {
   const env = {
     ...process.env,
-    HOME: join(home, '..', 'home'),
+    HOME: providerHome,
+    XDG_CONFIG_HOME: join(providerHome, '.config'),
+    XDG_DATA_HOME: join(providerHome, '.local', 'share'),
     MBX_HOME: home,
     MBX_AGENT: name,
     MBX_CLI: 'claude',
     MBX_MCP_RELAY: '0',
     MBX_NO_DESKTOP: '1',
+    MBX_SESSION_SOCKET: '0',
   };
   delete env.AGENTMBX_DEV;
   const child = spawn(process.execPath, [bin, 'mcp'], {
@@ -386,7 +400,6 @@ async function stopMcpIdentity(client) {
   const child = client.child;
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.stdin.end();
-  child.kill('SIGTERM');
   const force = setTimeout(() => child.kill('SIGKILL'), 3000);
   try {
     await once(child, 'exit');
@@ -395,12 +408,118 @@ async function stopMcpIdentity(client) {
   }
 }
 
+async function providerFixture(home, bin, name) {
+  const providerHome = join(home, 'provider-home');
+  const sessionId = `claude-${name}-${process.pid}`;
+  mkdirSync(join(providerHome, '.claude', 'sessions'), { recursive: true });
+  writeFileSync(
+    join(providerHome, '.claude', 'sessions', `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId }),
+  );
+  const identity = await startMcpIdentity(home, bin, name, providerHome);
+  const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+  emit({ type: 'ready', session: identity.session });
+  let work = Promise.resolve();
+  createInterface({ input: process.stdin }).on('line', (line) => {
+    const request = JSON.parse(line);
+    if (request.type !== 'cli') return;
+    work = work.then(async () => {
+      if (request.session !== identity.session) {
+        emit({ type: 'hook-result', id: request.id, stdout: '', stderr: 'session mismatch' });
+        return;
+      }
+      const env = {
+        ...process.env,
+        HOME: providerHome,
+        MBX_HOME: home,
+        MBX_MCP_RELAY: '0',
+        MBX_NO_DESKTOP: '1',
+      };
+      delete env.AGENTMBX_DEV;
+      const result = await runProcess(process.execPath, [bin, ...request.args], {
+        env,
+        input: request.input,
+      });
+      emit({
+        type: 'hook-result',
+        id: request.id,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        ms: result.ms,
+      });
+    });
+  });
+  process.stdin.on('end', async () => {
+    await work;
+    await stopMcpIdentity(identity);
+    process.exit(0);
+  });
+}
+
+async function startProviderIdentity(home, bin, name) {
+  const child = spawn(process.execPath, [process.argv[1], '--provider-fixture', home, bin, name], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const pending = new Map();
+  let nextId = 0;
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-4000);
+  });
+  const lines = createInterface({ input: child.stdout });
+  const provider = {
+    child,
+    name,
+    session: null,
+    call: (
+      session,
+      args = ['hook', 'prompt', '--cli', 'claude'],
+      input = JSON.stringify({ session_id: session, cwd: home, prompt: 'benchmark notice' }),
+    ) => {
+      const id = ++nextId;
+      const answer = new Promise((resolveCall, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`provider hook timed out for ${name}`));
+        }, 10000);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolveCall(value);
+          },
+        });
+      });
+      child.stdin.write(JSON.stringify({ type: 'cli', id, session, args, input }) + '\n');
+      return answer;
+    },
+  };
+  lines.on('line', (line) => {
+    const message = JSON.parse(line);
+    if (message.type === 'ready') provider.session = message.session;
+    if (message.type === 'hook-result') {
+      const waiter = pending.get(message.id);
+      pending.delete(message.id);
+      waiter?.resolve(message);
+    }
+  });
+  for (let i = 0; i < 100 && provider.session === null; i += 1) {
+    if (child.exitCode !== null) throw new Error(`provider fixture exited: ${stderr}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+  }
+  if (!provider.session) throw new Error(`provider fixture was not ready for ${name}: ${stderr}`);
+  return provider;
+}
+
 async function makeFixture(modules, home, bin) {
   const node = new modules.MbxNode(home, { host: 'bench-local' });
   const clients = [];
   try {
     for (const name of ['sender', 'direct', 'group-a', 'group-b']) {
-      clients.push(await startMcpIdentity(home, bin, name));
+      clients.push(
+        name === 'direct'
+          ? await startProviderIdentity(home, bin, name)
+          : await startMcpIdentity(home, bin, name),
+      );
     }
     return { node, clients };
   } catch (error) {
@@ -426,20 +545,23 @@ function parseSend(result) {
   return { id, duplicate: parsed.duplicate === true || parsed.data?.duplicate === true };
 }
 
-async function promptNotification(cli, session) {
+async function promptNotification(provider, session) {
   const started = performance.now();
-  const result = await cli(
-    ['hook', 'prompt', '--cli', 'claude'],
-    JSON.stringify({
-      session_id: session,
-      cwd: process.cwd(),
-      prompt: 'benchmark notification check',
-    }),
-  );
-  if (!result.stdout.includes('[mbx]')) return { available: false, ms: null };
+  const result = await provider.call(session);
+  if (!result.stdout) return { available: false, ms: null };
+  const hook = JSON.parse(result.stdout);
+  const context = hook.hookSpecificOutput?.additionalContext;
+  const unread = /(\d+) unread/.exec(context ?? '');
+  if (hook.hookSpecificOutput?.hookEventName !== 'UserPromptSubmit' || !unread) {
+    throw new Error('notification hook returned an invalid UserPromptSubmit payload');
+  }
+  const elapsed = performance.now() - started;
+  const repeat = await provider.call(session);
+  if (repeat.stdout !== '') throw new Error('notification repeated without a new message');
   return {
     available: true,
-    ms: performance.now() - started,
+    unread: Number(unread[1]),
+    ms: elapsed,
     noticeBytes: Buffer.byteLength(result.stdout),
   };
 }
@@ -507,6 +629,8 @@ async function runBaselineInSandbox(options, sandbox) {
     return session;
   };
   const directSession = sessionOf('direct');
+  const directProvider = fixture.clients.find((client) => client.name === 'direct');
+  const directCli = (args, input) => directProvider.call(directSession, args, input);
   const cleoSha = (
     await runProcess('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '../..') })
   ).stdout.trim();
@@ -530,7 +654,7 @@ async function runBaselineInSandbox(options, sandbox) {
     };
   };
   const deliveryRows = async (id, recipient) => {
-    const result = await cli([
+    const args = [
       'inbox',
       '--as',
       recipient,
@@ -543,7 +667,8 @@ async function runBaselineInSandbox(options, sandbox) {
       '--session',
       sessionOf(recipient),
       '--json',
-    ]);
+    ];
+    const result = recipient === 'direct' ? await directCli(args) : await cli(args);
     const parsed = JSON.parse(result.stdout);
     const rows = Array.isArray(parsed) ? parsed : parsed.messages;
     if (!Array.isArray(rows)) throw new Error(`inbox for ${recipient} returned no rows`);
@@ -560,6 +685,8 @@ async function runBaselineInSandbox(options, sandbox) {
       `baseline ${key}`,
       '-m',
       body,
+      '--kind',
+      'request',
       '--idempotency-key',
       key,
       '--cli',
@@ -583,7 +710,7 @@ async function runBaselineInSandbox(options, sandbox) {
     };
     const directStatus = JSON.parse(
       (
-        await cli([
+        await directCli([
           'status',
           '--cli',
           'claude',
@@ -601,14 +728,7 @@ async function runBaselineInSandbox(options, sandbox) {
         `notification session resolves to ${directName ?? 'nobody'}, not direct: ${JSON.stringify(directStatus).slice(0, 1000)}`,
       );
     }
-    await cli(
-      ['hook', 'prompt', '--cli', 'claude'],
-      JSON.stringify({
-        session_id: directSession,
-        cwd: process.cwd(),
-        prompt: 'initialize the isolated prompt fixture',
-      }),
-    );
+    await directProvider.call(directSession);
     for (const [name, to, recipients] of [
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
@@ -622,17 +742,21 @@ async function runBaselineInSandbox(options, sandbox) {
         const sent = await send(to, `${name}:${randomUUID()}`, payload);
         samples.push(sent.ms);
         if (name === 'local-direct-cli') expectDirect(sent.id, payload);
+        if (name === 'local-direct-cli') {
+          const notified = await promptNotification(directProvider, directSession);
+          if (notified.available) {
+            if (notified.unread !== i + 1) {
+              throw new Error(`notification reported ${notified.unread} unread; expected ${i + 1}`);
+            }
+            notifySamples.push(notified.ms);
+          } else notifyUnavailable += 1;
+        }
         for (const recipient of recipients) {
           const rows = await deliveryRows(sent.id, recipient);
           if (rows.length !== 1 || rows[0].state === 'acked') {
             throw new Error(`${name} delivered ${rows.length} live copies to ${recipient}`);
           }
           delivered += 1;
-        }
-        if (name === 'local-direct-cli') {
-          const notified = await promptNotification(cli, directSession);
-          if (notified.available) notifySamples.push(notified.ms);
-          else notifyUnavailable += 1;
         }
       }
       const first = await send(to, `${name}:duplicate-check`, payload);
@@ -687,7 +811,7 @@ async function runBaselineInSandbox(options, sandbox) {
       ],
     ]) {
       const samples = [];
-      for (let i = 0; i < options.runs; i += 1) samples.push((await cli(args)).ms);
+      for (let i = 0; i < options.runs; i += 1) samples.push((await directCli(args)).ms);
       record(name, { samples, counters: { backlog: options.backlog } });
     }
 
@@ -712,7 +836,7 @@ async function runBaselineInSandbox(options, sandbox) {
         '262144',
         ...(cursor ? ['--cursor', cursor] : []),
       ];
-      const result = await cli(args);
+      const result = await directCli(args);
       replaySamples.push(result.ms);
       replayTokens += tokenEncoding.encode(result.stdout).length;
       const page = JSON.parse(result.stdout);
@@ -725,7 +849,7 @@ async function runBaselineInSandbox(options, sandbox) {
     } while (replaySamples.length < Math.ceil((options.history + options.runs + 1) / 50) + 10);
     const replayAudit = auditReplay(replayRows, expectedBodies);
     if (!lastId) throw new Error('replay returned no final stable ID');
-    const retrieved = await cli([
+    const retrieved = await directCli([
       'read',
       lastId,
       '--as',
@@ -752,7 +876,7 @@ async function runBaselineInSandbox(options, sandbox) {
       resources: { inputTokens: replayTokens, tokenizer: 'cl100k_base' },
     });
 
-    const ack = await cli([
+    const ack = await directCli([
       'ack',
       lastId,
       '--as',
@@ -772,7 +896,7 @@ async function runBaselineInSandbox(options, sandbox) {
     }
     node.close();
     const restartStarted = performance.now();
-    const restartRead = await cli([
+    const restartRead = await directCli([
       'read',
       lastId,
       '--as',
@@ -787,7 +911,7 @@ async function runBaselineInSandbox(options, sandbox) {
     }
     const reopenedInbox = JSON.parse(
       (
-        await cli([
+        await directCli([
           'inbox',
           '--as',
           'direct',
@@ -850,11 +974,15 @@ async function runBaselineInSandbox(options, sandbox) {
           reason: 'no second physical edge host or measured network path was selected',
           networkFloorMs: null,
         },
-        notification: {
-          status: 'unavailable',
-          reason: 'the supported full CLI hook emitted no notice for the direct MCP fixture',
-          connectorPath: 'direct-mcp-and-cli-hook',
-        },
+        ...(!scenarios['local-direct-cli']?.counters.notifyLatency
+          ? {
+              notification: {
+                status: 'unavailable',
+                reason: 'the direct provider fixture produced no notice',
+                connectorPath: 'direct-mcp-and-cli-hook',
+              },
+            }
+          : {}),
         childCpu:
           'Node exec does not expose child-resource usage portably; harness CPU is named per scenario',
       },
@@ -879,6 +1007,10 @@ async function runBaseline(options) {
 }
 
 async function main() {
+  if (process.argv[2] === '--provider-fixture') {
+    await providerFixture(process.argv[3], process.argv[4], process.argv[5]);
+    return;
+  }
   let options;
   try {
     options = parseOptions(process.argv.slice(2));
