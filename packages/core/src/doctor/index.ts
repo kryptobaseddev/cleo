@@ -91,10 +91,12 @@ export {
   checkSpotlightWorktreeRoots,
   countMdlsIndexedSamples,
   DEFAULT_SPOTLIGHT_TIMEOUT_MS,
+  formatSpotlightCountSummary,
   parseMdsProcesses,
   resolveSpotlightTargets,
   SPOTLIGHT_MDFIND_QUERY,
   SPOTLIGHT_MEASUREMENT_METHOD,
+  SPOTLIGHT_SCOPED_FOLDER_QUERY,
 } from './spotlight.js';
 // T12095 — pre-dual-scope store files still on disk under their old LIVE names.
 export type { SupersededStoreEntry, SupersededStoreScanResult } from './superseded-store.js';

@@ -33,7 +33,12 @@ import type { ResourceSample } from '../resources/backend.js';
 import { auditMemoryGuard, type MemoryGuardAudit } from '../resources/memory-guard.js';
 import { classifyPressure, defaultResourceBackend } from '../resources/monitor.js';
 import { looksHeavy } from '../resources/run-class.js';
-import { auditSpotlight, SPOTLIGHT_MDFIND_QUERY, type SpotlightAuditReport } from './spotlight.js';
+import {
+  auditSpotlight,
+  formatSpotlightCountSummary,
+  SPOTLIGHT_MDFIND_QUERY,
+  type SpotlightAuditReport,
+} from './spotlight.js';
 
 // ---------------------------------------------------------------------------
 // Report types
@@ -1028,10 +1033,7 @@ function indexingFindings(
     const mdsSummary = indexing.spotlight.mdsSummary;
     for (const entry of indexing.spotlight.paths) {
       if (!entry.indexed) continue;
-      const countText =
-        entry.indexedCount !== null
-          ? `${entry.indexedCount.toLocaleString('en-US')} indexed entries`
-          : `${entry.mdlsIndexed}/${entry.mdlsSampled} mdls samples indexed (count timed out)`;
+      const countText = formatSpotlightCountSummary(entry);
       out.push({
         id: `spotlight:${entry.id}`,
         category: 'indexing',
@@ -1042,6 +1044,8 @@ function indexingFindings(
           group: entry.group,
           indexedCount: entry.indexedCount,
           countTimedOut: entry.countTimedOut,
+          countTimeoutMs: entry.countTimeoutMs,
+          scopedFolderCount: entry.scopedFolderCount,
           mdlsIndexed: entry.mdlsIndexed,
           mdlsSampled: entry.mdlsSampled,
           hasNoindexSuffix: entry.hasNoindexSuffix,

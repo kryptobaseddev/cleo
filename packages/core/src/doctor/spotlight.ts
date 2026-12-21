@@ -65,8 +65,17 @@ export const SPOTLIGHT_MEASUREMENT_METHOD = 'mdfind-content-type+mdls-sample' as
  */
 export const SPOTLIGHT_MDFIND_QUERY = 'kMDItemContentType == "*"' as const;
 
+/**
+ * Fast scoped Spotlight predicate used as a lower-bound fallback when the full
+ * `kMDItemContentType == "*"` count times out on a large indexed tree.
+ */
+export const SPOTLIGHT_SCOPED_FOLDER_QUERY = 'kMDItemContentType == "public.folder"' as const;
+
 /** Default per-path `mdfind -count` timeout in milliseconds. */
 export const DEFAULT_SPOTLIGHT_TIMEOUT_MS = 20_000;
+
+/** Maximum timeout for the scoped folder-count fallback after a full-count timeout. */
+const SCOPED_FALLBACK_MAX_TIMEOUT_MS = 2_500;
 
 /** Maximum shallow regular files sampled per directory for `mdls` verification. */
 const MAX_MDLS_SAMPLES = 3;
@@ -132,10 +141,17 @@ export interface SpotlightPathResult {
   readonly status: SpotlightPathStatus;
   /** True when `mdfind` or `mdls` proved Spotlight holds entries for this path. */
   readonly indexed: boolean;
-  /** Exact count from `mdfind -onlyin <path> -count 'kMDItemContentType == "*"'`, or `null` on timeout/error/missing. */
+  /** Exact count from `mdfind -onlyin <path> -count 'kMDItemContentType == "*"'`, or `null` when unknown/timed out/missing. */
   readonly indexedCount: number | null;
-  /** True when `mdfind -count` exceeded its timeout (often indicates a large indexed tree). */
+  /** True when `mdfind -count` exceeded `countTimeoutMs` (often indicates a large indexed tree). */
   readonly countTimedOut: boolean;
+  /** Per-path timeout budget applied to the full `mdfind -count` query, in milliseconds. */
+  readonly countTimeoutMs: number;
+  /**
+   * Lower-bound count of indexed folders from `kMDItemContentType == "public.folder"`
+   * when the full `mdfind -count` timed out, or `null` when not run/unavailable.
+   */
+  readonly scopedFolderCount: number | null;
   /** Number of shallow regular files sampled with `mdls`. */
   readonly mdlsSampled: number;
   /** Number of sampled files carrying real Spotlight metadata (`kMDItemContentType`/`kMDItemDateAdded`). */
@@ -146,7 +162,7 @@ export interface SpotlightPathResult {
   readonly hasNeverIndexMarker: boolean;
   /** Wall-clock time spent probing this path, in milliseconds. */
   readonly durationMs: number;
-  /** Exact read-only remedy when `indexed` or `unknown`; `null` when `clean` or `missing`. */
+  /** Exact read-only remedy when `status === 'indexed'`; `null` for `clean`, `missing`, or `unknown`. */
   readonly remedy: SpotlightRemedy | null;
 }
 
@@ -498,11 +514,58 @@ export function countMdlsIndexedSamples(mdlsOutput: string, fileCount: number): 
   return Math.min(fileCount, Math.max(contentTypeHits, dateAddedHits));
 }
 
+/** Format a timeout in milliseconds as a concise seconds string (e.g. `2s`, `2.5s`, `20s`). */
+function formatTimeoutSec(ms: number): string {
+  const sec = Math.round((ms / 1000) * 10) / 10;
+  return `${sec}s`;
+}
+
+/**
+ * Human-readable count description for an indexed path.
+ *
+ * Shared across `buildSpotlightRemedy`, `checkSpotlightWorktreeRoots`,
+ * `cleo doctor system`, and `cleo doctor spotlight` so an indexed path never
+ * displays `"0 indexed"` and a timed-out path always reports either a scoped
+ * lower bound or an explicit `"too large to count in Ns"`.
+ *
+ * @param opts - Count, timeout, scoped folder count, and `mdls` sample readings.
+ * @returns Concise count summary suitable for findings and remedies.
+ * @task T15350
+ */
+export function formatSpotlightCountSummary(opts: {
+  readonly indexedCount: number | null;
+  readonly countTimedOut: boolean;
+  readonly countTimeoutMs: number;
+  readonly scopedFolderCount: number | null;
+  readonly mdlsIndexed: number;
+  readonly mdlsSampled: number;
+}): string {
+  if (opts.indexedCount !== null && opts.indexedCount > 0) {
+    return `${opts.indexedCount.toLocaleString('en-US')} indexed entries`;
+  }
+  const timeoutLabel = formatTimeoutSec(opts.countTimeoutMs);
+  if (opts.countTimedOut) {
+    if (opts.scopedFolderCount !== null && opts.scopedFolderCount > 0) {
+      return `at least ${opts.scopedFolderCount.toLocaleString('en-US')} indexed folders (full count too large to count in ${timeoutLabel})`;
+    }
+    if (opts.mdlsIndexed > 0) {
+      return `too large to count in ${timeoutLabel} (${opts.mdlsIndexed}/${opts.mdlsSampled} mdls samples indexed)`;
+    }
+    return `too large to count in ${timeoutLabel}`;
+  }
+  if (opts.mdlsIndexed > 0) {
+    return `indexed, count unknown (${opts.mdlsIndexed}/${opts.mdlsSampled} mdls samples indexed)`;
+  }
+  return 'indexed, count unknown';
+}
+
 /**
  * Build exact, read-only remedy instructions for a Spotlight-indexed directory.
  *
- * Never suggests `.metadata_never_index` as a fix for user subdirectories:
- * macOS ignores it outside volume roots and never purges already-indexed rows.
+ * Only called for verified `status === 'indexed'` paths — never for `unknown`
+ * paths. Never suggests `.metadata_never_index` as a fix for user
+ * subdirectories: macOS ignores it outside volume roots and never purges
+ * already-indexed rows.
  *
  * @param target - Monitored path descriptor.
  * @param opts - Observed markers and measurement state.
@@ -514,6 +577,10 @@ export function buildSpotlightRemedy(
   opts: {
     readonly indexedCount: number | null;
     readonly countTimedOut: boolean;
+    readonly countTimeoutMs?: number;
+    readonly scopedFolderCount?: number | null;
+    readonly mdlsIndexed?: number;
+    readonly mdlsSampled?: number;
     readonly hasNoindexSuffix: boolean;
     readonly hasNeverIndexMarker: boolean;
   },
@@ -533,12 +600,14 @@ export function buildSpotlightRemedy(
     );
   }
 
-  const countText =
-    opts.indexedCount !== null
-      ? `${opts.indexedCount.toLocaleString('en-US')} indexed entries`
-      : opts.countTimedOut
-        ? 'count timed out (large indexed tree)'
-        : 'indexed files detected via mdls';
+  const countText = formatSpotlightCountSummary({
+    indexedCount: opts.indexedCount,
+    countTimedOut: opts.countTimedOut,
+    countTimeoutMs: opts.countTimeoutMs ?? DEFAULT_SPOTLIGHT_TIMEOUT_MS,
+    scopedFolderCount: opts.scopedFolderCount ?? null,
+    mdlsIndexed: opts.mdlsIndexed ?? 0,
+    mdlsSampled: opts.mdlsSampled ?? 0,
+  });
 
   const summary =
     caveats.length > 0
@@ -734,6 +803,8 @@ export async function auditSpotlight(
         indexed: false,
         indexedCount: null,
         countTimedOut: false,
+        countTimeoutMs: timeoutMs,
+        scopedFolderCount: null,
         mdlsSampled: 0,
         mdlsIndexed: 0,
         hasNoindexSuffix,
@@ -760,8 +831,27 @@ export async function auditSpotlight(
     const mdlsIndexed =
       mdlsOutcome.stdout !== null ? countMdlsIndexedSamples(mdlsOutcome.stdout, samples.length) : 0;
 
+    // When the full count times out on a large tree, run a fast scoped folder
+    // query so callers get a real lower-bound count (e.g. indexed folders) or
+    // an explicit "too large to count in Ns" message.
+    let scopedFolderCount: number | null = null;
+    if (mdfindOutcome.timedOut) {
+      const scopedOutcome = await runCommand(
+        'mdfind',
+        ['-onlyin', target.path, '-count', SPOTLIGHT_SCOPED_FOLDER_QUERY],
+        Math.min(timeoutMs, SCOPED_FALLBACK_MAX_TIMEOUT_MS),
+      );
+      if (scopedOutcome.stdout !== null && /^\d+$/.test(scopedOutcome.stdout.trim())) {
+        scopedFolderCount = Number.parseInt(scopedOutcome.stdout.trim(), 10);
+      }
+    }
+
     let status: SpotlightPathStatus;
-    if ((parsedCount !== null && parsedCount > 0) || mdlsIndexed > 0) {
+    if (
+      (parsedCount !== null && parsedCount > 0) ||
+      mdlsIndexed > 0 ||
+      (scopedFolderCount !== null && scopedFolderCount > 0)
+    ) {
       status = 'indexed';
     } else if (parsedCount === 0) {
       status = 'clean';
@@ -770,15 +860,21 @@ export async function auditSpotlight(
     }
 
     const indexed = status === 'indexed';
-    const remedy =
-      status === 'indexed' || status === 'unknown'
-        ? buildSpotlightRemedy(target, {
-            indexedCount: parsedCount,
-            countTimedOut: mdfindOutcome.timedOut,
-            hasNoindexSuffix,
-            hasNeverIndexMarker,
-          })
-        : null;
+    // When `mdls` proves indexing while `mdfind` returned 0 (unflushed query
+    // index), report count as unknown (`null`) rather than a contradictory `0`.
+    const indexedCount = indexed && parsedCount === 0 ? null : parsedCount;
+    const remedy = indexed
+      ? buildSpotlightRemedy(target, {
+          indexedCount,
+          countTimedOut: mdfindOutcome.timedOut,
+          countTimeoutMs: timeoutMs,
+          scopedFolderCount,
+          mdlsIndexed,
+          mdlsSampled: samples.length,
+          hasNoindexSuffix,
+          hasNeverIndexMarker,
+        })
+      : null;
 
     return {
       id: target.id,
@@ -788,8 +884,10 @@ export async function auditSpotlight(
       exists: true,
       status,
       indexed,
-      indexedCount: parsedCount,
+      indexedCount,
       countTimedOut: mdfindOutcome.timedOut,
+      countTimeoutMs: timeoutMs,
+      scopedFolderCount,
       mdlsSampled: samples.length,
       mdlsIndexed,
       hasNoindexSuffix,
@@ -856,7 +954,7 @@ export async function auditSpotlight(
       timedOut,
       totalIndexedEntries,
     },
-    ok: indexed === 0,
+    ok: indexed === 0 && unknown === 0,
   };
 }
 
@@ -896,12 +994,19 @@ export async function checkSpotlightWorktreeRoots(
   if (indexedPaths.length === 0) {
     const unknownPaths = report.paths.filter((p) => p.status === 'unknown');
     if (unknownPaths.length > 0) {
+      const unknownSummary = unknownPaths
+        .map((p) =>
+          p.countTimedOut
+            ? `${p.path} (too large to count in ${formatTimeoutSec(p.countTimeoutMs)})`
+            : `${p.path} (probe failed)`,
+        )
+        .join(', ');
       return {
         id: 'spotlight_worktree_indexing',
         category: 'system',
         status: 'info',
         message:
-          `Spotlight indexing check timed out on ${unknownPaths.map((p) => p.path).join(', ')} ` +
+          `Spotlight indexing status unknown for ${unknownSummary} ` +
           '(run `cleo doctor spotlight` for a full audit)',
         details: {
           incomplete: true,
@@ -912,6 +1017,7 @@ export async function checkSpotlightWorktreeRoots(
             path: p.path,
             status: p.status,
             countTimedOut: p.countTimedOut,
+            countTimeoutMs: p.countTimeoutMs,
           })),
         },
         fix: 'cleo doctor spotlight',
@@ -940,13 +1046,7 @@ export async function checkSpotlightWorktreeRoots(
     };
   }
 
-  const summaryParts = indexedPaths.map((p) => {
-    const countLabel =
-      p.indexedCount !== null
-        ? `${p.indexedCount.toLocaleString('en-US')} indexed`
-        : `${p.mdlsIndexed}/${p.mdlsSampled} mdls-indexed (count timed out)`;
-    return `${p.path} (${countLabel})`;
-  });
+  const summaryParts = indexedPaths.map((p) => `${p.path} (${formatSpotlightCountSummary(p)})`);
   const firstRemedy = indexedPaths[0]?.remedy;
 
   return {
@@ -966,6 +1066,8 @@ export async function checkSpotlightWorktreeRoots(
         path: p.path,
         indexedCount: p.indexedCount,
         countTimedOut: p.countTimedOut,
+        countTimeoutMs: p.countTimeoutMs,
+        scopedFolderCount: p.scopedFolderCount,
         mdlsIndexed: p.mdlsIndexed,
         mdlsSampled: p.mdlsSampled,
         hasNoindexSuffix: p.hasNoindexSuffix,

@@ -647,7 +647,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'doctorSpotlightCommand',
     name: 'spotlight',
-    description: 'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths ',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
     load: async () =>
       (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
   },

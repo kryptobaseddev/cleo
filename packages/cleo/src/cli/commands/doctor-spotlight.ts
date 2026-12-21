@@ -15,7 +15,8 @@ import { cliOutput } from '../renderers/index.js';
 
 /**
  * `cleo doctor spotlight` subcommand. Exits 1 on macOS when any monitored path
- * is indexed by Spotlight, so a setup check can gate on it.
+ * is indexed by Spotlight or could not be verified (`status === 'unknown'`), so
+ * a setup check can gate on it.
  *
  * @task T15350
  */
@@ -23,8 +24,7 @@ export const doctorSpotlightCommand = defineCommand({
   meta: {
     name: 'spotlight',
     description:
-      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths ' +
-      'with mds CPU/RSS and exact read-only remedies.',
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
   },
   args: {
     timeout: {
@@ -36,9 +36,8 @@ export const doctorSpotlightCommand = defineCommand({
     quiet: { type: 'boolean', description: 'Suppress non-essential output' },
   },
   async run({ args }) {
-    const { auditSpotlight, DEFAULT_SPOTLIGHT_TIMEOUT_MS } = await import(
-      '@cleocode/core/doctor/spotlight.js'
-    );
+    const { auditSpotlight, DEFAULT_SPOTLIGHT_TIMEOUT_MS, formatSpotlightCountSummary } =
+      await import('@cleocode/core/doctor/spotlight.js');
     const parsedTimeout =
       args.timeout !== undefined ? Number.parseFloat(String(args.timeout)) : Number.NaN;
     const timeoutMs =
@@ -46,14 +45,25 @@ export const doctorSpotlightCommand = defineCommand({
         ? Math.round(parsedTimeout * 1000)
         : DEFAULT_SPOTLIGHT_TIMEOUT_MS;
     const report = await auditSpotlight({ timeoutMs });
-    const message = !report.supported
-      ? `Spotlight check skipped (${report.reason ?? 'unsupported platform'}).`
-      : report.ok
-        ? `Spotlight clean across ${report.summary.clean} checked path(s) ` +
-          `(mds ${report.mdsSummary.totalCpuPercent}% CPU, ${report.mdsSummary.totalRssMib} MiB RSS).`
-        : `Spotlight is indexing ${report.summary.indexed} of ${report.summary.checked} path(s) ` +
-          `(${report.summary.totalIndexedEntries.toLocaleString('en-US')} measured entries; ` +
-          `mds ${report.mdsSummary.totalCpuPercent}% CPU, ${report.mdsSummary.totalRssMib} MiB RSS).`;
+    const mdsText = `mds ${report.mdsSummary.totalCpuPercent}% CPU, ${report.mdsSummary.totalRssMib} MiB RSS`;
+    let message: string;
+    if (!report.supported) {
+      message = `Spotlight check skipped (${report.reason ?? 'unsupported platform'}).`;
+    } else if (report.ok) {
+      message = `Spotlight clean across ${report.summary.clean} checked path(s) (${mdsText}).`;
+    } else if (report.summary.indexed > 0) {
+      const countPart =
+        report.summary.totalIndexedEntries > 0
+          ? `${report.summary.totalIndexedEntries.toLocaleString('en-US')} measured entries`
+          : report.paths
+              .filter((p) => p.indexed)
+              .map((p) => formatSpotlightCountSummary(p))
+              .join('; ') || 'count unknown';
+      const unknownSuffix = report.summary.unknown > 0 ? `; ${report.summary.unknown} unknown` : '';
+      message = `Spotlight is indexing ${report.summary.indexed} of ${report.summary.checked} path(s) (${countPart}${unknownSuffix}; ${mdsText}).`;
+    } else {
+      message = `Spotlight audit incomplete: ${report.summary.unknown} of ${report.summary.checked} path(s) unknown (${mdsText}).`;
+    }
     cliOutput(report, { command: 'doctor', operation: 'doctor.spotlight.run', message });
     if (report.supported && !report.ok && (process.exitCode ?? 0) === 0) {
       process.exitCode = 1;

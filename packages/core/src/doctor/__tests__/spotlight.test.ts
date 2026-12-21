@@ -15,10 +15,12 @@ import {
   buildSpotlightRemedy,
   checkSpotlightWorktreeRoots,
   countMdlsIndexedSamples,
+  formatSpotlightCountSummary,
   parseMdsProcesses,
   resolveSpotlightTargets,
   SPOTLIGHT_MDFIND_QUERY,
   SPOTLIGHT_MEASUREMENT_METHOD,
+  SPOTLIGHT_SCOPED_FOLDER_QUERY,
   type SpotlightCommandOutcome,
 } from '../spotlight.js';
 
@@ -198,13 +200,17 @@ describe('auditSpotlight', () => {
         if (cmd === 'ps') return { stdout: COMPACT_PS, timedOut: false };
         if (cmd === 'mdfind') {
           const dir = args[1] as string;
-          expect(args).toEqual(['-onlyin', dir, '-count', SPOTLIGHT_MDFIND_QUERY]);
+          const query = args[3] as string;
+          expect([SPOTLIGHT_MDFIND_QUERY, SPOTLIGHT_SCOPED_FOLDER_QUERY]).toContain(query);
+          if (query === SPOTLIGHT_SCOPED_FOLDER_QUERY) {
+            return { stdout: '47289\n', timedOut: false };
+          }
           if (dir === '/Users/u/Worktrees.noindex') return { stdout: '0\n', timedOut: false };
           if (dir === '/Users/u/Library/Application Support/cleo') {
             return { stdout: '434606\n', timedOut: false };
           }
           if (dir === '/Users/u/Library/Application Support/cleo/worktrees') {
-            // Simulate timeout on a huge indexed directory — mdls backstop still catches it.
+            // Simulate timeout on a huge indexed directory — scoped folder query + mdls backstop catch it.
             return { stdout: null, timedOut: true };
           }
           return { stdout: '0\n', timedOut: false };
@@ -267,10 +273,13 @@ describe('auditSpotlight', () => {
       indexed: true,
       indexedCount: null,
       countTimedOut: true,
+      scopedFolderCount: 47_289,
       mdlsIndexed: 1,
       hasNeverIndexMarker: true,
     });
     expect(byId.get('legacy-worktrees')?.remedy?.summary).toContain('.metadata_never_index');
+    expect(byId.get('legacy-worktrees')?.remedy?.summary).toContain('47,289 indexed folders');
+    expect(byId.get('legacy-worktrees')?.remedy?.summary).toContain('too large to count in 20s');
     expect(byId.get('npm-cache')).toMatchObject({ status: 'clean', indexed: false });
     expect(byId.get('cargo-home')).toMatchObject({ status: 'missing', exists: false });
   });
@@ -301,7 +310,7 @@ describe('auditSpotlight', () => {
     expect(report.summary.totalIndexedEntries).toBe(434_598);
   });
 
-  it('catches freshly indexed files via mdls even when mdfind returns 0', async () => {
+  it('catches freshly indexed files via mdls when mdfind returns 0 and reports count unknown (never 0 indexed)', async () => {
     const report = await auditSpotlight({
       platform: 'darwin',
       scope: 'cleo-roots',
@@ -322,9 +331,71 @@ describe('auditSpotlight', () => {
       id: 'worktrees-root',
       status: 'indexed',
       indexed: true,
-      indexedCount: 0,
+      indexedCount: null,
       mdlsIndexed: 1,
     });
+    expect(report.paths[0]?.remedy?.summary).toContain('indexed, count unknown');
+    expect(report.paths[0]?.remedy?.summary).not.toContain('0 indexed');
+  });
+
+  it('reports unknown with no remedy and ok: false when mdfind errors without mdls hits', async () => {
+    const report = await auditSpotlight({
+      platform: 'darwin',
+      scope: 'cleo-roots',
+      worktreesBase: '/Users/u/Worktrees.noindex',
+      cleoHome: '/Users/u/Library/Application Support/cleo',
+      legacyWorktreesRoot: '/Users/u/Library/Application Support/cleo/worktrees',
+      exists: (p) => p === '/Users/u/Worktrees.noindex',
+      sampleFiles: () => ['/Users/u/Worktrees.noindex/a.ts'],
+      psOutput: '',
+      runCommand: async (cmd) =>
+        cmd === 'mdfind'
+          ? { stdout: null, timedOut: false }
+          : { stdout: UNINDEXED_MDLS, timedOut: false },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.summary).toMatchObject({ checked: 1, indexed: 0, clean: 0, unknown: 1 });
+    expect(report.paths[0]).toMatchObject({
+      id: 'worktrees-root',
+      status: 'unknown',
+      indexed: false,
+      indexedCount: null,
+      countTimedOut: false,
+      remedy: null,
+    });
+  });
+
+  it('reports explicit "too large to count in Ns" when both full and scoped mdfind queries time out', async () => {
+    const report = await auditSpotlight({
+      platform: 'darwin',
+      scope: 'cleo-roots',
+      timeoutMs: 2_000,
+      worktreesBase: '/Users/u/Worktrees.noindex',
+      cleoHome: '/Users/u/Library/Application Support/cleo',
+      legacyWorktreesRoot: '/Users/u/Library/Application Support/cleo/worktrees',
+      exists: (p) => p === '/Users/u/Library/Application Support/cleo/worktrees',
+      sampleFiles: () => ['/Users/u/Library/Application Support/cleo/worktrees/a.json'],
+      psOutput: '',
+      runCommand: async (cmd) =>
+        cmd === 'mdfind'
+          ? { stdout: null, timedOut: true }
+          : { stdout: INDEXED_MDLS, timedOut: false },
+    });
+
+    const entry = report.paths.find((p) => p.id === 'legacy-worktrees');
+    expect(entry).toMatchObject({
+      status: 'indexed',
+      indexed: true,
+      indexedCount: null,
+      countTimedOut: true,
+      countTimeoutMs: 2_000,
+      scopedFolderCount: null,
+    });
+    expect(entry?.remedy?.summary).toContain('too large to count in 2s');
+    expect(formatSpotlightCountSummary(entry as NonNullable<typeof entry>)).toBe(
+      'too large to count in 2s (1/1 mdls samples indexed)',
+    );
   });
 });
 
@@ -346,10 +417,53 @@ describe('checkSpotlightWorktreeRoots', () => {
 
     expect(check.id).toBe('spotlight_worktree_indexing');
     expect(check.status).toBe('warning');
-    expect(check.message).toContain('1,890,261 indexed');
+    expect(check.message).toContain('1,890,261 indexed entries');
     expect(check.message).toContain('82.7% CPU');
     expect(check.fix).toContain('Search Privacy');
     expect(check.fix).toContain('sudo mdutil -E /');
+  });
+
+  it('reports indexed, count unknown (never 0 indexed) when mdls hits while mdfind returns 0', async () => {
+    const check = await checkSpotlightWorktreeRoots({
+      platform: 'darwin',
+      worktreesBase: '/Users/u/Worktrees.noindex',
+      cleoHome: '/Users/u/Library/Application Support/cleo',
+      legacyWorktreesRoot: '/Users/u/Library/Application Support/cleo/worktrees',
+      exists: (p) => p === '/Users/u/Worktrees.noindex',
+      sampleFiles: () => ['/Users/u/Worktrees.noindex/a.ts'],
+      psOutput: COMPACT_PS,
+      runCommand: async (cmd) =>
+        cmd === 'mdfind'
+          ? { stdout: '0\n', timedOut: false }
+          : { stdout: INDEXED_MDLS, timedOut: false },
+    });
+
+    expect(check.status).toBe('warning');
+    expect(check.message).toContain('indexed, count unknown');
+    expect(check.message).not.toContain('0 indexed');
+  });
+
+  it('reports scoped folder count + explicit timeout when legacy worktrees times out at 2s', async () => {
+    const check = await checkSpotlightWorktreeRoots({
+      platform: 'darwin',
+      worktreesBase: '/Users/u/Worktrees.noindex',
+      cleoHome: '/Users/u/Library/Application Support/cleo',
+      legacyWorktreesRoot: '/Users/u/Library/Application Support/cleo/worktrees',
+      exists: (p) => p === '/Users/u/Library/Application Support/cleo/worktrees',
+      sampleFiles: () => ['/Users/u/Library/Application Support/cleo/worktrees/a.json'],
+      psOutput: COMPACT_PS,
+      runCommand: async (cmd, args) => {
+        if (cmd === 'mdfind' && args[3] === SPOTLIGHT_SCOPED_FOLDER_QUERY) {
+          return { stdout: '47289\n', timedOut: false };
+        }
+        if (cmd === 'mdfind') return { stdout: null, timedOut: true };
+        return { stdout: INDEXED_MDLS, timedOut: false };
+      },
+    });
+
+    expect(check.status).toBe('warning');
+    expect(check.message).toContain('at least 47,289 indexed folders');
+    expect(check.message).toContain('too large to count in 2s');
   });
 
   it('passes on non-macOS with supported: false', async () => {

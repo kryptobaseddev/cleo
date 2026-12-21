@@ -11,6 +11,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const spotlight = vi.hoisted(() => ({
   auditSpotlight: vi.fn(),
   DEFAULT_SPOTLIGHT_TIMEOUT_MS: 20_000,
+  formatSpotlightCountSummary: vi.fn(
+    (entry: {
+      indexedCount: number | null;
+      countTimedOut: boolean;
+      countTimeoutMs: number;
+      scopedFolderCount: number | null;
+      mdlsIndexed: number;
+      mdlsSampled: number;
+    }) => {
+      if (entry.indexedCount !== null && entry.indexedCount > 0) {
+        return `${entry.indexedCount.toLocaleString('en-US')} indexed entries`;
+      }
+      if (entry.countTimedOut) {
+        return `too large to count in ${Math.round(entry.countTimeoutMs / 1000)}s`;
+      }
+      return `indexed, count unknown (${entry.mdlsIndexed}/${entry.mdlsSampled} mdls samples indexed)`;
+    },
+  ),
 }));
 const renderers = vi.hoisted(() => ({ cliOutput: vi.fn() }));
 
@@ -33,6 +51,13 @@ afterEach(() => {
 });
 
 describe('cleo doctor spotlight', () => {
+  it('declares a complete, untruncated meta.description without trailing whitespace', () => {
+    const meta = (doctorSpotlightCommand as unknown as { meta: { description: string } }).meta;
+    expect(meta.description).not.toMatch(/\s$/);
+    expect(meta.description).toContain('mds CPU/RSS');
+    expect(meta.description).toContain('read-only remedies');
+  });
+
   it('emits the report and exits 1 when macOS Spotlight indexes monitored paths', async () => {
     const report = {
       supported: true,
@@ -68,6 +93,76 @@ describe('cleo doctor spotlight', () => {
         message: expect.stringContaining('434,606'),
       }),
     );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reports count unknown (never 0 measured entries) when mdls flagged an indexed path with unknown count', async () => {
+    const report = {
+      supported: true,
+      platform: 'darwin',
+      ok: false,
+      mdsSummary: {
+        processCount: 1,
+        totalCpuPercent: 1,
+        totalRssBytes: 100_000_000,
+        totalRssMib: 95,
+      },
+      summary: {
+        checked: 1,
+        indexed: 1,
+        clean: 0,
+        missing: 0,
+        unknown: 0,
+        timedOut: 0,
+        totalIndexedEntries: 0,
+      },
+      paths: [
+        {
+          indexed: true,
+          indexedCount: null,
+          countTimedOut: false,
+          countTimeoutMs: 20_000,
+          scopedFolderCount: null,
+          mdlsIndexed: 2,
+          mdlsSampled: 3,
+        },
+      ],
+    };
+    spotlight.auditSpotlight.mockResolvedValue(report);
+
+    await run();
+
+    const msg = (renderers.cliOutput.mock.calls[0]?.[1] as { message: string }).message;
+    expect(msg).toContain('indexed, count unknown');
+    expect(msg).not.toContain('0 measured entries');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reports incomplete and exits 1 when probes are unknown with zero indexed paths', async () => {
+    const report = {
+      supported: true,
+      platform: 'darwin',
+      ok: false,
+      mdsSummary: { processCount: 0, totalCpuPercent: 0, totalRssBytes: 0, totalRssMib: 0 },
+      summary: {
+        checked: 3,
+        indexed: 0,
+        clean: 0,
+        missing: 0,
+        unknown: 3,
+        timedOut: 0,
+        totalIndexedEntries: 0,
+      },
+      paths: [],
+    };
+    spotlight.auditSpotlight.mockResolvedValue(report);
+
+    await run();
+
+    const msg = (renderers.cliOutput.mock.calls[0]?.[1] as { message: string }).message;
+    expect(msg).toContain('incomplete');
+    expect(msg).toContain('3 of 3 path(s) unknown');
+    expect(msg).not.toContain('clean');
     expect(process.exitCode).toBe(1);
   });
 

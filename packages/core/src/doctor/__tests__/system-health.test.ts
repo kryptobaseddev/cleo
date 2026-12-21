@@ -633,6 +633,8 @@ describe('assessSystemHealth on macOS (the 2026-10-10 incident)', () => {
               indexed: true,
               indexedCount: 1_890_261,
               countTimedOut: false,
+              countTimeoutMs: 5_000,
+              scopedFolderCount: null,
               mdlsSampled: 3,
               mdlsIndexed: 3,
               hasNoindexSuffix: true,
@@ -672,6 +674,33 @@ describe('assessSystemHealth on macOS (the 2026-10-10 incident)', () => {
     expect(wt?.needsOwnerChoice).toBe(true);
     expect(wt?.remedy?.command).toBeNull();
     expect(wt?.remedy?.description).toContain('sudo mdutil -E /');
+
+    // Verify mdls-flagged unknown-count path never prints "0 indexed" in system-health.
+    const unknownCountSnap = await darwinSnapshot({
+      ps: `${mdsLine}\n`,
+      indexing: {
+        projectRoot: null,
+        timeMachine: null,
+        spotlightCount: null,
+        spotlight: {
+          ...snap.indexing!.spotlight!,
+          paths: [
+            {
+              ...snap.indexing!.spotlight!.paths[0]!,
+              indexedCount: null,
+              countTimedOut: false,
+              scopedFolderCount: null,
+              mdlsIndexed: 2,
+              mdlsSampled: 3,
+            },
+          ],
+        },
+      },
+    });
+    const r2 = assessSystemHealth(unknownCountSnap);
+    const wt2 = r2.findings.find((f) => f.id === 'spotlight:worktrees-root');
+    expect(wt2?.title).toContain('indexed, count unknown (2/3 mdls samples indexed)');
+    expect(wt2?.title).not.toContain('0 indexed');
   });
 
   it('a calm machine reports nothing for memory, and missing sources are coverage, not health', async () => {
