@@ -6,8 +6,10 @@
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resumeCommand } from '../../../cli/commands/resume.js';
+import { sessionCommand } from '../../../cli/commands/session.js';
 import { resolveFieldContext, setFieldContext } from '../../../cli/field-context.js';
 import { setProjectionOptOut } from '../../../cli/projection-context.js';
+import * as cli from '../../adapters/cli.js';
 
 const { output, cliError } = vi.hoisted(() => ({ output: vi.fn(), cliError: vi.fn() }));
 vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError }));
@@ -60,7 +62,70 @@ describe('session.board is a read-only project query (T15277)', () => {
     process.exitCode = undefined;
   });
 
-  it('T15336 returns the same restart instruction on CLI and MCP without retrying', async () => {
+  it('T15419 routes passive CLI reads to the MCP query without invoking recovery', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, {
+        rawArgs: [
+          'board',
+          '--no-prs',
+          '--no-mbx',
+          '--no-git-page',
+          '--limit',
+          '10',
+          '--cursor',
+          'next',
+          '--state',
+          'ready',
+        ],
+      });
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+        'query',
+        'session',
+        'board',
+        { prs: false, mbx: false, gitPage: false, limit: 10, cursor: 'next', state: 'ready' },
+        { command: 'session board', operation: 'session.board' },
+      );
+      expect(read).not.toHaveBeenCalled();
+      const result = await handler.query('board', dispatch.mock.calls[0]![3]);
+      expect(result.success).toBe(true);
+      expect(read).toHaveBeenCalledExactlyOnceWith(
+        '/local-project',
+        expect.objectContaining({
+          reconcile: false,
+          prs: false,
+          mbx: false,
+          gitPage: false,
+          limit: 10,
+          cursor: 'next',
+          state: 'ready',
+        }),
+      );
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it.each([
+    {
+      rawArgs: ['board', '--git-cursor', 'more', '--compact'],
+      params: { gitCursor: 'more', compact: true },
+    },
+    { rawArgs: ['board', '--jobs', '--cursor', 'next'], params: { jobs: true, cursor: 'next' } },
+  ])('T15419 preserves passive options $params', async ({ rawArgs, params }) => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, { rawArgs });
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith('query', 'session', 'board', params, {
+        command: 'session board',
+        operation: 'session.board',
+      });
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it('T15336 preserves selectors and recovery mode on cursor restart without retrying', async () => {
     const { ResumeCursorStaleError } = await import('@cleocode/core/sessions/resume-board.js');
     const params = {
       state: 'blocked' as const,
@@ -97,7 +162,11 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(output).not.toHaveBeenCalled();
     expect(await handler.query('board', params)).toMatchObject({
       success: false,
-      error: { code: 'E_CURSOR_STALE', message: error.message, fix },
+      error: {
+        code: 'E_CURSOR_STALE',
+        message: error.message,
+        fix: fix.replace('cleo resume ', 'cleo session board '),
+      },
     });
     expect(read).toHaveBeenCalledTimes(2);
   });
@@ -293,7 +362,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     read.mockResolvedValueOnce({ ...fixture, withinBudget: false });
     expect(await handler.query('board')).toMatchObject({
       success: false,
-      error: { code: 'E_MVI_BUDGET_EXCEEDED' },
+      error: { code: 'E_MVI_BUDGET_EXCEEDED', exitCode: 6 },
     });
   });
 });

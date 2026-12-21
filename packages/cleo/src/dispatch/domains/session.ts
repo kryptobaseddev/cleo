@@ -232,6 +232,7 @@ async function sessionBoardOp(
         error: {
           // @sync-invariant none:local-only The read-only board exceeds the local response budget.
           code: 'E_MVI_BUDGET_EXCEEDED',
+          exitCode: 6,
           message: 'Even one task exceeds the board budget',
           fix: 'Try limit 1 with prs and mbx set to false.',
         },
@@ -245,7 +246,12 @@ async function sessionBoardOp(
     if (error instanceof ResumeCursorStaleError) {
       return {
         success: false as const,
-        error: { code: error.code, message: error.message, fix: error.restartFix(params.compact) },
+        error: {
+          code: error.code,
+          exitCode: 6,
+          message: error.message,
+          fix: error.restartFix(params.compact, 'cleo session board'),
+        },
       };
     }
     if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))

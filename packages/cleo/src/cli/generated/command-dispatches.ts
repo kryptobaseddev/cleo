@@ -1568,6 +1568,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description: 'Manage work sessions',
     dispatches: [
       'session.adopt',
+      'session.board',
       'session.context.drift',
       'session.decision.log',
       'session.end',
