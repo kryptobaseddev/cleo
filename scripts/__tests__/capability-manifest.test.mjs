@@ -446,42 +446,41 @@ describe('capability retirement gate against pre-manifest and normal bases (T154
     );
   });
 
-  it('never fails when no manifest exists anywhere, and uses GITHUB_BASE_REF when --target is omitted', () => {
+  it('fails closed when no baseline exists unless provably the first-ever manifest commit, and uses GITHUB_BASE_REF when --target is omitted', () => {
     const { dir, git, writeSnapshot, commit, preManifestSha } = createTempRepo();
 
-    // No manifest in base, target, or workspace: never throws ENOENT.
-    const emptyResult = evaluateCapabilities({
-      live: BASE_IDS,
-      baseRef: preManifestSha,
-      repoRoot: dir,
-      env: {},
-    });
-    expect(emptyResult.baseline.source).toBe('none');
-    expect(emptyResult.baseline.message).toContain(
-      `No base manifest at ${preManifestSha.slice(0, 7)}`,
-    );
+    // No manifest in base, target, or workspace: must fail (not first-ever manifest commit).
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: preManifestSha,
+        repoRoot: dir,
+        env: {},
+      }),
+    ).toThrow(/No baseline capability manifest found/);
 
-    // Workspace-only manifest: additions pass, real retirements still fail.
+    // First-ever manifest commit (added in workspace, no ancestor has it): allowed and validated.
     writeSnapshot(pack(BASE_IDS));
-    const workspacePass = evaluateCapabilities({
+    const initialPass = evaluateCapabilities({
       live: new Set([...BASE_IDS, 'cli:extra']),
       baseRef: preManifestSha,
       repoRoot: dir,
       env: {},
     });
-    expect(workspacePass.baseline.source).toBe('workspace');
-    expect(workspacePass.baseline.message).toContain(`workspace ${SNAPSHOT_PATH}`);
+    expect(initialPass.baseline.source).toBe('initial');
+    expect(initialPass.baseline.message).toContain(`initial manifest ${SNAPSHOT_PATH}`);
 
-    const workspaceMissing = new Set(BASE_IDS);
-    workspaceMissing.delete('cli:resume');
+    // Even on the first-ever manifest commit, a missing pinned identity still fails.
+    const initialMissing = new Set(BASE_IDS);
+    initialMissing.delete('cli:resume');
     expect(() =>
       evaluateCapabilities({
-        live: workspaceMissing,
+        live: initialMissing,
         baseRef: preManifestSha,
         repoRoot: dir,
         env: {},
       }),
-    ).toThrow(/workspace scripts\/bench\/capabilities\.json.*Missing cli:resume/s);
+    ).toThrow(/initial manifest scripts\/bench\/capabilities\.json.*Missing cli:resume/s);
 
     // GITHUB_BASE_REF resolution when --target is omitted:
     git('checkout', '-b', 'release/next');
@@ -495,5 +494,194 @@ describe('capability retirement gate against pre-manifest and normal bases (T154
     expect(resolved.source).toBe('target');
     expect(resolved.sha).toBe(releaseSha);
     expect(resolved.message).toContain(`release/next (${releaseSha.slice(0, 7)}):${SNAPSHOT_PATH}`);
+  });
+});
+
+describe('review bypass regressions (bypasses that passed on 88335f1 are closed)', () => {
+  it('bypass 1: rejects retirement + workspace edit when --base is omitted and --target is passed', () => {
+    const { dir, git, writeSnapshot, commit } = createTempRepo();
+    writeSnapshot(pack(BASE_IDS));
+    const mainSha = commit('ci: add baseline manifest on main');
+
+    git('checkout', '-b', 'pr-no-base');
+    const liveMissing = new Set(BASE_IDS);
+    liveMissing.delete('flag:resume --full');
+    // PR retires flag:resume --full AND edits workspace capabilities.json to hide it.
+    writeSnapshot(pack(liveMissing));
+
+    // Matches ci.yml when BASE_SHA is empty/all-zeros (`--target "$TARGET_REF"` without `--base`).
+    expect(() =>
+      evaluateCapabilities({
+        live: liveMissing,
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(
+      new RegExp(
+        `merge-base ${mainSha.slice(0, 7)} \\(main\\):${SNAPSHOT_PATH}.*Baseline erased flag:resume --full`,
+        's',
+      ),
+    );
+
+    // Also fails when both --base and --target are omitted (never self-compares workspace).
+    expect(() =>
+      evaluateCapabilities({
+        live: liveMissing,
+        repoRoot: dir,
+        env: {},
+      }),
+    ).toThrow(/Baseline erased flag:resume --full/);
+  });
+
+  it('bypass 2a: keeps origin/main (and main) as fallback target for stacked PRs with pre-manifest --target', () => {
+    const { dir, git, writeSnapshot, commit, preManifestSha } = createTempRepo();
+
+    // Stacked PR base branched before capabilities.json existed.
+    git('checkout', '-b', 'stack-base');
+    writeFileSync(join(dir, 'stack.txt'), 'stack base\n');
+    commit('feat: stack base predating manifest');
+
+    // Main (and origin/main) later lands capabilities.json.
+    git('checkout', 'main');
+    writeSnapshot(pack(BASE_IDS));
+    const mainSha = commit('ci: add manifest on main');
+    git('update-ref', 'refs/remotes/origin/main', mainSha);
+
+    // Stacked PR branched from stack-base and merged main (or edited workspace capabilities.json).
+    git('checkout', '-b', 'pr-stacked', 'stack-base');
+    git('merge', '--no-ff', 'main', '-m', 'Merge main into pr-stacked');
+
+    // Non-retiring stacked PR passes via origin/main fallback and names it.
+    const passing = evaluateCapabilities({
+      live: new Set([...BASE_IDS, 'cli:stacked-new']),
+      baseRef: preManifestSha,
+      targetRef: 'stack-base',
+      repoRoot: dir,
+    });
+    expect(passing.baseline.source).toBe('merge-base');
+    expect(passing.baseline.ref).toBe('origin/main');
+    expect(passing.baseline.message).toContain(
+      `merge-base ${mainSha.slice(0, 7)} (origin/main):${SNAPSHOT_PATH}`,
+    );
+
+    // Stacked PR retiring a capability and editing workspace snapshot MUST FAIL.
+    const liveMissing = new Set(BASE_IDS);
+    liveMissing.delete('cli:resume');
+    writeSnapshot(pack(liveMissing));
+    expect(() =>
+      evaluateCapabilities({
+        live: liveMissing,
+        baseRef: preManifestSha,
+        targetRef: 'stack-base',
+        repoRoot: dir,
+      }),
+    ).toThrow(
+      new RegExp(
+        `merge-base ${mainSha.slice(0, 7)} \\(origin/main\\):${SNAPSHOT_PATH}.*Baseline erased cli:resume`,
+        's',
+      ),
+    );
+  });
+
+  it('bypass 2b: fails hard on an unresolved --target or --base instead of falling through', () => {
+    const { dir, writeSnapshot, commit, preManifestSha } = createTempRepo();
+    writeSnapshot(pack(BASE_IDS));
+    commit('ci: add manifest');
+
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: preManifestSha,
+        targetRef: 'refs/heads/__nonexistent_target__',
+        repoRoot: dir,
+      }),
+    ).toThrow(/Invalid --target ref "refs\/heads\/__nonexistent_target__"/);
+
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        targetRef: 'refs/heads/__nonexistent_target__',
+        repoRoot: dir,
+      }),
+    ).toThrow(/Invalid --target ref "refs\/heads\/__nonexistent_target__"/);
+
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: 'refs/heads/__nonexistent_base__',
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(/Invalid --base ref "refs\/heads\/__nonexistent_base__"/);
+  });
+
+  it('bypass 3: fails when a PR deletes or empties workspace capabilities.json while a baseline defines it', () => {
+    const { dir, git, writeSnapshot, commit } = createTempRepo();
+    writeSnapshot(pack(BASE_IDS));
+    const baseSha = commit('ci: pin manifest on main');
+
+    git('checkout', '-b', 'pr-deletes-manifest');
+    rmSync(join(dir, SNAPSHOT_PATH));
+
+    // Normal base: deleting capabilities.json must fail even if live still has all IDs.
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: baseSha,
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(
+      new RegExp(`base manifest ${baseSha.slice(0, 7)}:${SNAPSHOT_PATH}.*missing or deleted`, 's'),
+    );
+
+    // Emptying capabilities.json to 0 bytes must also fail.
+    writeFileSync(join(dir, SNAPSHOT_PATH), '');
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: baseSha,
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(
+      new RegExp(`base manifest ${baseSha.slice(0, 7)}:${SNAPSHOT_PATH}.*empty or invalid`, 's'),
+    );
+
+    // Emptying capabilities.json to an empty object must also fail.
+    writeFileSync(join(dir, SNAPSHOT_PATH), '{}');
+    expect(() =>
+      evaluateCapabilities({
+        live: BASE_IDS,
+        baseRef: baseSha,
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(
+      new RegExp(
+        `base manifest ${baseSha.slice(0, 7)}:${SNAPSHOT_PATH}.*Invalid capability manifest`,
+        's',
+      ),
+    );
+  });
+
+  it('rejects re-adding a manifest after an ancestor previously deleted it (not first-ever)', () => {
+    const { dir, writeSnapshot, commit } = createTempRepo();
+    writeSnapshot(pack(BASE_IDS));
+    commit('ci: add manifest originally');
+    rmSync(join(dir, SNAPSHOT_PATH));
+    const afterDeleteSha = commit('chore: mistakenly deleted manifest');
+
+    // Workspace re-creates a smaller manifest, trying to pose as the first-ever manifest commit.
+    const smaller = new Set(['cli:briefing']);
+    writeSnapshot(pack(smaller));
+    expect(() =>
+      evaluateCapabilities({
+        live: smaller,
+        baseRef: afterDeleteSha,
+        targetRef: 'main',
+        repoRoot: dir,
+      }),
+    ).toThrow(/No baseline capability manifest found/);
   });
 });

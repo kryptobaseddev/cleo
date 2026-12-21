@@ -303,19 +303,57 @@ export function fromGit(ref, repoRoot = root) {
   return readSnapshotAtSha(sha, repoRoot);
 }
 
-function findTargetFallback({ repoRoot, headRef, targetCandidates, excludeSha }) {
-  const resolvedTargets = [];
-  for (const candidate of targetCandidates) {
-    const sha = tryGit(
-      repoRoot,
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      candidate + '^{commit}',
-    );
-    if (sha) resolvedTargets.push({ ref: candidate, sha });
+function resolveCommitStrict(ref, flagName, repoRoot) {
+  try {
+    return gitExec(repoRoot, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').trim();
+  } catch (err) {
+    throw new Error(`Invalid ${flagName} ref "${ref}": does not resolve to a Git commit`, {
+      cause: err,
+    });
   }
+}
 
+function hasSnapshotInHistory(sha, repoRoot) {
+  if (!sha) return false;
+  return Boolean(tryGit(repoRoot, 'log', '--format=%H', '-n', '1', sha, '--', snapshot));
+}
+
+function isFirstEverManifestCommit({ repoRoot, headRef, baseSha, resolvedTargets }) {
+  if (!existsSync(resolve(repoRoot, snapshot))) return false;
+  if (baseSha && hasSnapshotInHistory(baseSha, repoRoot)) return false;
+  for (const target of resolvedTargets) {
+    if (hasSnapshotInHistory(target.sha, repoRoot)) return false;
+  }
+  const headSha = tryGit(
+    repoRoot,
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    headRef + '^{commit}',
+  );
+  if (!headSha) return false;
+  if (!hasSnapshotInHistory(headSha, repoRoot)) return true;
+  if (baseSha) {
+    const added = tryGit(
+      repoRoot,
+      'diff',
+      '--diff-filter=A',
+      '--name-only',
+      baseSha,
+      headSha,
+      '--',
+      snapshot,
+    );
+    return added === snapshot;
+  }
+  const parents = (tryGit(repoRoot, 'rev-list', '--parents', '-n', '1', headSha) ?? '')
+    .split(/\s+/)
+    .slice(1);
+  if (!parents.length) return true;
+  return parents.every((parent) => !hasSnapshotInHistory(parent, repoRoot));
+}
+
+function findTargetFallback({ repoRoot, headRef, resolvedTargets, excludeSha }) {
   for (const target of resolvedTargets) {
     const mbSha = tryGit(repoRoot, 'merge-base', headRef, target.sha);
     if (mbSha && mbSha !== excludeSha) {
@@ -350,16 +388,17 @@ function findTargetFallback({ repoRoot, headRef, targetCandidates, excludeSha })
 }
 
 /**
- * Resolve which capability manifest to compare against.
- * Uses the requested base manifest when present; when the base predates the
- * manifest, falls back to the merge-base manifest, then the target branch's
- * current manifest, then the workspace manifest, never failing on an absent file.
+ * Resolve which independent Git capability manifest to compare against.
+ * Never compares the workspace against itself. Fails closed on invalid --base
+ * or --target refs and whenever no baseline can be resolved, unless this diff
+ * is provably the first-ever manifest commit (added here, absent from all ancestry).
  * @param {{
  *   baseRef?: string,
  *   targetRef?: string,
  *   repoRoot?: string,
  *   env?: NodeJS.ProcessEnv,
  *   headRef?: string,
+ *   allowBootstrap?: boolean,
  * }} [options]
  */
 export function resolveBaseline({
@@ -368,25 +407,38 @@ export function resolveBaseline({
   repoRoot = root,
   env = process.env,
   headRef = 'HEAD',
+  allowBootstrap = false,
 } = {}) {
-  const targetCandidates = [];
-  if (targetRef) {
-    targetCandidates.push(targetRef);
-  } else {
-    const ghBase = env.GITHUB_BASE_REF?.trim();
-    if (ghBase) targetCandidates.push(`origin/${ghBase}`, ghBase);
-    targetCandidates.push('origin/main', 'main');
-  }
-  const uniqueTargets = [...new Set(targetCandidates)];
+  const baseSha =
+    baseRef !== undefined ? resolveCommitStrict(baseRef, '--base', repoRoot) : undefined;
+  const explicitTargetSha =
+    targetRef !== undefined ? resolveCommitStrict(targetRef, '--target', repoRoot) : undefined;
 
-  if (baseRef !== undefined) {
-    const baseSha = gitExec(
+  const fallbackCandidates = [];
+  const ghBase = env.GITHUB_BASE_REF?.trim();
+  if (ghBase) fallbackCandidates.push(`origin/${ghBase}`, ghBase);
+  fallbackCandidates.push('origin/main', 'main');
+
+  const resolvedTargets = [];
+  const seenRefs = new Set();
+  if (targetRef !== undefined && explicitTargetSha) {
+    resolvedTargets.push({ ref: targetRef, sha: explicitTargetSha });
+    seenRefs.add(targetRef);
+  }
+  for (const candidate of fallbackCandidates) {
+    if (seenRefs.has(candidate)) continue;
+    seenRefs.add(candidate);
+    const sha = tryGit(
       repoRoot,
       'rev-parse',
       '--verify',
       '--end-of-options',
-      baseRef + '^{commit}',
-    ).trim();
+      candidate + '^{commit}',
+    );
+    if (sha) resolvedTargets.push({ ref: candidate, sha });
+  }
+
+  if (baseRef !== undefined && baseSha) {
     const baseManifest = readSnapshotAtSha(baseSha, repoRoot);
     if (baseManifest !== null) {
       const label = `${formatCommit(baseRef, baseSha)}:${snapshot}`;
@@ -422,7 +474,7 @@ export function resolveBaseline({
     const fallback = findTargetFallback({
       repoRoot,
       headRef,
-      targetCandidates: uniqueTargets,
+      resolvedTargets,
       excludeSha: baseSha,
     });
     if (fallback) {
@@ -434,65 +486,95 @@ export function resolveBaseline({
       };
     }
 
-    if (existsSync(resolve(repoRoot, snapshot))) {
-      const label = `workspace ${snapshot}`;
+    if (isFirstEverManifestCommit({ repoRoot, headRef, baseSha, resolvedTargets })) {
+      const label = `initial manifest ${snapshot}`;
       return {
         manifest: null,
-        source: 'workspace',
+        source: 'initial',
         ref: null,
         sha: null,
         baseRef,
         baseSha,
         label,
-        message: `No base manifest at ${baseLabel}; compared against ${label}`,
+        message: `No base manifest at ${baseLabel}; validating ${label} (first-ever manifest commit)`,
       };
     }
 
-    return {
-      manifest: null,
-      source: 'none',
-      ref: null,
-      sha: null,
-      baseRef,
-      baseSha,
-      label: 'none',
-      message: `No base manifest at ${baseLabel}; no manifest present in merge-base, target, or workspace`,
-    };
+    if (
+      allowBootstrap &&
+      !hasSnapshotInHistory(baseSha, repoRoot) &&
+      resolvedTargets.every((t) => !hasSnapshotInHistory(t.sha, repoRoot))
+    ) {
+      const label = `initial bootstrap ${snapshot}`;
+      return {
+        manifest: null,
+        source: 'initial',
+        ref: null,
+        sha: null,
+        baseRef,
+        baseSha,
+        label,
+        message: `No base manifest at ${baseLabel}; bootstrapping ${label}`,
+      };
+    }
+
+    throw new Error(
+      `No baseline capability manifest found at ${baseLabel}, its merge-base, or any target branch (${resolvedTargets.map((t) => t.ref).join(', ') || 'none'})`,
+    );
   }
 
-  if (existsSync(resolve(repoRoot, snapshot))) {
-    const label = `workspace ${snapshot}`;
-    return {
-      manifest: undefined,
-      source: 'workspace',
-      ref: null,
-      sha: null,
-      label,
-      message: `Compared against ${label}`,
-    };
-  }
-
-  const fallback = findTargetFallback({ repoRoot, headRef, targetCandidates: uniqueTargets });
+  const fallback = findTargetFallback({ repoRoot, headRef, resolvedTargets });
   if (fallback) {
     return {
       ...fallback,
-      message: `No workspace manifest at ${snapshot}; compared against ${fallback.label}`,
+      message: `Compared against ${fallback.label}`,
     };
   }
 
-  return {
-    manifest: null,
-    source: 'none',
-    ref: null,
-    sha: null,
-    label: 'none',
-    message: `No manifest present at ${snapshot} or target branch`,
-  };
+  if (isFirstEverManifestCommit({ repoRoot, headRef, baseSha: undefined, resolvedTargets })) {
+    const label = `initial manifest ${snapshot}`;
+    return {
+      manifest: null,
+      source: 'initial',
+      ref: null,
+      sha: null,
+      label,
+      message: `No baseline manifest in history; validating ${label} (first-ever manifest commit)`,
+    };
+  }
+
+  const headSha = tryGit(
+    repoRoot,
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    headRef + '^{commit}',
+  );
+  if (
+    allowBootstrap &&
+    !hasSnapshotInHistory(headSha, repoRoot) &&
+    resolvedTargets.every((t) => !hasSnapshotInHistory(t.sha, repoRoot))
+  ) {
+    const label = `initial bootstrap ${snapshot}`;
+    return {
+      manifest: null,
+      source: 'initial',
+      ref: null,
+      sha: null,
+      label,
+      message: `No baseline manifest in history; bootstrapping ${label}`,
+    };
+  }
+
+  throw new Error(
+    `No baseline capability manifest found in any target branch (${resolvedTargets.map((t) => t.ref).join(', ') || 'none'}) and this diff is not the first-ever manifest commit`,
+  );
 }
 
 /**
- * Evaluate live capabilities against the resolved baseline and workspace snapshot.
- * Never fails when the baseline manifest file is absent; still fails on real retirements.
+ * Evaluate live capabilities against the resolved independent baseline and workspace snapshot.
+ * Never compares the workspace against itself; fails if the workspace manifest is deleted or
+ * emptied while a baseline defines it, and still fails on any real retirement or erasure.
  * @param {{
  *   live: Set<string>,
  *   baseRef?: string,
@@ -512,22 +594,49 @@ export function evaluateCapabilities({
   env = process.env,
   headRef = 'HEAD',
 }) {
-  const baseline = resolveBaseline({ baseRef, targetRef, repoRoot, env, headRef });
+  const baseline = resolveBaseline({
+    baseRef,
+    targetRef,
+    repoRoot,
+    env,
+    headRef,
+    allowBootstrap: write,
+  });
   const file = resolve(repoRoot, snapshot);
   const hasWorkspace = existsSync(file);
 
-  if (!hasWorkspace && !baseline.manifest && !write) {
-    return {
-      baseline,
-      before: null,
-      additions: [...live].sort(),
-      retired: 0,
-    };
+  let before;
+  if (hasWorkspace) {
+    try {
+      before = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Capability retirement check failed (${baseline.message}):\nWorkspace manifest ${snapshot} is empty or invalid JSON: ${detail}`,
+        { cause: err },
+      );
+    }
+  } else if (baseline.manifest) {
+    const headSha = tryGit(
+      repoRoot,
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      headRef + '^{commit}',
+    );
+    const allowedUnmergedPreManifest =
+      baseRef !== undefined &&
+      baseline.source === 'target' &&
+      !hasSnapshotInHistory(headSha, repoRoot);
+    if (!allowedUnmergedPreManifest) {
+      throw new Error(
+        `Capability retirement check failed (${baseline.message}):\nWorkspace manifest ${snapshot} is missing or deleted while baseline defines it`,
+      );
+    }
+    before = baseline.manifest;
+  } else {
+    before = pack(live);
   }
-
-  const before = hasWorkspace
-    ? JSON.parse(readFileSync(file, 'utf8'))
-    : (baseline.manifest ?? pack(live));
 
   let additions;
   try {
