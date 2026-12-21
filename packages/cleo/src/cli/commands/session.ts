@@ -1204,7 +1204,7 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Inspect the incumbent and latest declared project notes only. Evidence only, without recovery or transfer. Use --no-mbx to skip the incumbent probe.',
+            'Inspect the incumbent and latest root notes. Evidence only, no transfer. Use --no-mbx offline. Keep the result and pass --cursor <recheckCursor> to check it without repeating notes.',
         },
       },
     }),

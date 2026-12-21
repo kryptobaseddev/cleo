@@ -1271,7 +1271,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Return only the incumbent observation and latest project root notes for a returning lead. Evidence only. No claim, recovery or transfer. Set mbx=false for offline notes. Omit paging, jobs and compact.',
+          'Read incumbent evidence and latest root notes. No transfer. Set mbx=false offline. Retain the result and pass its recheckCursor as cursor to check for changes. Omit paging, jobs and compact.',
       },
       {
         name: 'jobs',

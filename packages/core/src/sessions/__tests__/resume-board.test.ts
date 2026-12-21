@@ -1006,6 +1006,100 @@ describe('project anchors beyond recent sessions', () => {
     });
   });
 
+  it('T15446 binds the complete latest notes, manifest and counts without retaining plaintext in the cursor', async () => {
+    const declaration = anchors({ rootTaskIds: ['T9002', 'T9001', 'T9003'] });
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, declaration);
+    const db = getNativeTasksDb(root)!;
+    const write = db.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?');
+    const read = () => readResumeLead(root, false);
+    expect((await read()).recheckCursor).toBeNull();
+    write.run(JSON.stringify(['Hold deployment until receipt 6021']), 'T9001');
+    write.run(JSON.stringify(['PR #430 at ' + 'a'.repeat(40)]), 'T9002');
+    const saved = await read();
+    expect(saved.roots.map((r) => r.id)).toEqual(['T9001', 'T9002', 'T9003']);
+    expect(saved.recheckCursor).toMatch(/^lead\.[A-Za-z0-9_-]{43}$/);
+    expect((await read()).recheckCursor).toBe(saved.recheckCursor);
+    // Same length, same task, no timestamp change.
+    write.run(JSON.stringify(['PR #430 at ' + 'b'.repeat(40)]), 'T9002');
+    const different = await read();
+    expect(different.recheckCursor).toBeTruthy();
+    expect(different.recheckCursor).not.toBe(saved.recheckCursor);
+    write.run(JSON.stringify(['prior', 'PR #430 at ' + 'b'.repeat(40)]), 'T9002');
+    const appended = await read();
+    expect(appended.recheckCursor).not.toBe(different.recheckCursor);
+    db.prepare(
+      "UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id='T9005'",
+    ).run();
+    const fewer = await read();
+    expect(fewer.open).not.toEqual(appended.open);
+    expect(fewer.recheckCursor).not.toBe(appended.recheckCursor);
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, {
+      ...declaration,
+      source: { kind: 'task', id: 'T9000' },
+    });
+    expect((await read()).recheckCursor).not.toBe(fewer.recheckCursor);
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, {
+      ...declaration,
+      rootTaskIds: ['T9002', 'T99999'],
+    });
+    expect((await read()).recheckCursor).toBeNull();
+  });
+
+  it('T15446 never certifies an incomplete, malformed or withheld page', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9002'] }));
+    const write = getNativeTasksDb(root)!.prepare(
+      'UPDATE tasks_tasks SET notes_json = ? WHERE id = ?',
+    );
+    write.run('["Hold"]', 'T9001');
+    for (const data of ['{}', '["PR #19", " "]', JSON.stringify(['💡'.repeat(3300)])]) {
+      write.run(data, 'T9002');
+      const board = await readResumeLead(root, false);
+      expect(board.recheckCursor).toBeNull();
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    }
+  });
+
+  it('T15446 rechecks the incumbent and distinguishes scope, holder, epoch and lost liveness from a ticking clock', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors());
+    getNativeTasksDb(root)!
+      .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
+      .run('["Next action"]');
+    const mbx = await import('../../orchestrate/agentmbx.js');
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    const head = { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' };
+    const liveness = {
+      state: 'active',
+      authoritative: true,
+      scope: 'native',
+      heartbeat_age_s: 4,
+      stale_after_s: 600,
+    };
+    const data = { key: ANCHOR_PROJECT, state: 'live', epoch: 3, head, liveness, evidence: null };
+    const reply = (value: object) => ({
+      missing: false,
+      exitCode: 0,
+      stdout: JSON.stringify(value),
+      stderr: '',
+    });
+    const runner = vi.spyOn(mbx, 'runnerOf');
+    const check = async (value: object) => {
+      runner.mockReturnValue(async () => reply(value));
+      return (await readResumeLead(root)).recheckCursor;
+    };
+    const current = await check(data);
+    expect(current).toBeTruthy();
+    expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: 5 } })).toBe(current);
+    expect(await check({ ...data, epoch: 4 })).not.toBe(current);
+    expect(await check({ ...data, head: { ...head, agent: 'other' } })).not.toBe(current);
+    expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: 600 } })).toBeNull();
+    expect(await check({ ...data, liveness: { ...liveness, scope: 'peer' } })).toBeNull();
+    expect(await check({ ...data, key: 'other-project' })).toBeNull();
+    const absent = await check({ ...data, state: 'none', epoch: 0, head: null, liveness: null });
+    expect(absent).toBeTruthy();
+    expect(absent).not.toBe(current);
+    expect((await readResumeLead(root, false)).recheckCursor).not.toBe(absent);
+  });
+
   it('T15426 honors disabled MBX without launching the configured binary', async () => {
     const bin = join(root, 'probe');
     const marker = join(root, 'probe-started');

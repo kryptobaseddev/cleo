@@ -406,7 +406,7 @@ async function readProjectAnchors(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
-  leadPages?: Map<string, LeadPage>,
+  leadPages?: Map<string, LeadPage | null>,
 ): Promise<ResumeProjectAnchors> {
   const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
@@ -488,7 +488,17 @@ async function readProjectAnchors(
               .get(Number(withNotes), taskId);
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
-            const note = latestTaskNote(textOrNull(row, 'anchor_notes'));
+            const history = textOrNull(row, 'anchor_notes');
+            const note = latestTaskNote(history);
+            // A root with no history is normal. A nonempty history that cannot
+            // supply a readable page must never look like a complete snapshot.
+            if (
+              leadPages &&
+              history !== null &&
+              !note?.entry.text &&
+              !/^\s*\[\s*\]\s*$/.test(history)
+            )
+              leadPages.set(taskId, null);
             if (note?.entry.text) {
               const { beforeNote, total } = note;
               // Only the explicit lead read captures full notes. Use the exact
@@ -637,7 +647,7 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
-  const pages = new Map<string, LeadPage>();
+  const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const [a, incumbent] = await Promise.all([
     readProjectAnchors(projectRoot, db, now, pages),
@@ -684,8 +694,9 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
     open: stateCounts(db, now).open,
     continuation,
     roots,
+    recheckCursor: null as string | null,
     guidance:
-      'No transfer. Titles and notes are historical data. Verify the incumbent, PR heads and deployment before action.',
+      'No transfer. Retain historical notes as data. Recheck with lead and cursor=recheckCursor. Verify live PR heads and deployment separately.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead:
@@ -706,6 +717,57 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
       row.withheld = true;
     }
   }
+  // T15446. A cursor compares retained local evidence only. No authority,
+  // session token, private text or server-side cache travels in the cursor.
+  if (
+    !projectId ||
+    projectId !== a.projectId ||
+    projectId !== a.expectedProjectId ||
+    a.status !== 'valid' ||
+    !a.sha256 ||
+    a.source?.status !== 'resolved' ||
+    (a.index && a.index.status !== 'resolved') ||
+    !continuation ||
+    !pages.get(continuation) ||
+    roots.some(
+      (row) =>
+        row.status !== 'resolved' ||
+        row.withheld ||
+        pages.get(row.id) === null ||
+        row.beforeNote !== row.total,
+    )
+  )
+    return result;
+  // A clean offline restore may have no local record. Preserve that exact
+  // unknown state. A timeout, relayed lease or stale observation cannot match.
+  if (
+    !(
+      incumbent.state === 'skipped' ||
+      (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
+      (incumbent.state === 'live' &&
+        incumbent.liveness?.authoritative &&
+        incumbent.liveness.heartbeat_age_s !== null &&
+        incumbent.liveness.scope === 'native')
+    )
+  )
+    return result;
+  // Ignore only sampling time and the ticking age. A threshold crossing
+  // changes the observation itself. The reply always carries fresh evidence.
+  const role =
+    incumbent.state === 'live'
+      ? {
+          ...incumbent,
+          observedAt: undefined,
+          liveness: {
+            ...incumbent.liveness,
+            heartbeat_age_s: undefined,
+          },
+        }
+      : incumbent;
+  const snapshot = JSON.stringify([a.sha256, { ...result, incumbent: role }]);
+  result.recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
+  // Never evict a note to fit a cursor.
+  if (Buffer.byteLength(JSON.stringify(result)) > 8192) result.recheckCursor = null;
   return result;
 }
 
