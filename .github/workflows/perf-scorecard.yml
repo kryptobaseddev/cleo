@@ -1,0 +1,160 @@
+# System-wide CLEO performance scorecard (T15341).
+#
+# Opt-in only: NEVER runs automatically on every PR.
+#   - Main or branch on demand: `gh workflow run perf-scorecard.yml --ref main`
+#   - PR on request: apply the `perf-scorecard` label to a non-draft PR
+#
+# Runs the fixed, versioned workload set against the pinned synthetic large
+# store (never reading ~/.cleo or any real checkout), within the repo's
+# memory-safe limits (NODE_OPTIONS=--max-old-space-size=4096, per-CLI cap
+# 1536 MB, CARGO_BUILD_JOBS=2). Compares against
+# `scripts/bench/scorecard-baseline.json` whenever hardware and fixture hash
+# match, and publishes the JSON + Markdown scorecard as a workflow artifact.
+#
+# @task T15341
+# @epic T11316
+name: Performance Scorecard
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Measured iterations per workload (1-25, default 7)'
+        type: string
+        required: false
+        default: '7'
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-scorecard-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  scorecard:
+    name: Performance Scorecard (ubuntu-latest)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        github.event.label.name == 'perf-scorecard' &&
+        !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: '--max-old-space-size=4096'
+      CARGO_BUILD_JOBS: '2'
+      SCORECARD_HEAP_MB: '1536'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+
+      - uses: dtolnay/rust-toolchain@1.94.0
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Validate inputs
+        id: config
+        env:
+          INPUT_RUNS: ${{ inputs.runs || '7' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_RUNS" =~ ^[0-9]+$ ]] || [ "$INPUT_RUNS" -lt 1 ] || [ "$INPUT_RUNS" -gt 25 ]; then
+            echo "Invalid runs input: must be an integer between 1 and 25" >&2
+            exit 2
+          fi
+          echo "runs=$INPUT_RUNS" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "artifact_name=perf-scorecard-pr-${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+            echo "retention_days=30" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            echo "artifact_name=perf-scorecard-main" >> "$GITHUB_OUTPUT"
+            echo "retention_days=90" >> "$GITHUB_OUTPUT"
+          else
+            SAFE_REF=$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')
+            echo "artifact_name=perf-scorecard-${SAFE_REF}" >> "$GITHUB_OUTPUT"
+            echo "retention_days=30" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile --filter '!@cleocode/studio'
+
+      - name: Build workspace (wave-ordered)
+        run: pnpm run build
+
+      - name: Build native warm client
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+          CARGO_PROFILE_RELEASE_PANIC: abort
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p cleo-warm-client
+          cp target/release/cleo-warm packages/cleo/bin/cleo-warm
+          chmod +x packages/cleo/bin/cleo-warm
+
+      - name: Run system-wide performance scorecard
+        env:
+          SCORECARD_RUNS: ${{ steps.config.outputs.runs }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/perf-scorecard"
+          node scripts/bench/scorecard.mjs \
+            --cli packages/cleo \
+            --runs "$SCORECARD_RUNS" \
+            --heap-mb "$SCORECARD_HEAP_MB" \
+            --out "$RUNNER_TEMP/perf-scorecard/scorecard.json" \
+            --markdown "$RUNNER_TEMP/perf-scorecard/scorecard.md"
+          cat "$RUNNER_TEMP/perf-scorecard/scorecard.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare against stored baseline (when compatible)
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/bench/scorecard-baseline.json ]; then
+            echo "No scripts/bench/scorecard-baseline.json committed yet; skipping comparison." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          set +e
+          node scripts/bench/scorecard.mjs compare --baseline \
+            "$RUNNER_TEMP/perf-scorecard/scorecard.json" \
+            --out "$RUNNER_TEMP/perf-scorecard/compare.json" \
+            --markdown "$RUNNER_TEMP/perf-scorecard/compare.md"
+          rc=$?
+          set -e
+          if [ -f "$RUNNER_TEMP/perf-scorecard/compare.md" ]; then
+            cat "$RUNNER_TEMP/perf-scorecard/compare.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::notice::Scorecard comparison skipped (exit $rc): baseline hardware, fixture hash or workload version differs from this runner."
+          fi
+
+      - name: Publish scorecard artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.artifact_name }}
+          path: ${{ runner.temp }}/perf-scorecard
+          retention-days: ${{ steps.config.outputs.retention_days }}
+          if-no-files-found: error
