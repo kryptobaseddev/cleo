@@ -19,6 +19,29 @@ import {
 describe('briefing recovery sections (T15051)', () => {
   beforeEach(() => computeBriefingRecoverySection.mockReset());
 
+  it('reserves actions across the window before spending the cap on large values', async () => {
+    const workstreams = Array.from({ length: 20 }, (_, i) => ({
+      key: 'task:T' + i,
+      sessionId: 'ses_' + i,
+      note: '界'.repeat(4000),
+      nextAction: 'Review ' + i,
+      continuation: { blockers: ['Hold ' + i], refs: ['D' + i], changedWork: ['x'.repeat(9000)] },
+    }));
+    computeBriefingRecoverySection.mockResolvedValue({ workstreams });
+    const read = await readBriefingRecoverySection('/p', 'projectHandoff');
+    expect(Buffer.byteLength(read.content ?? '')).toBeLessThanOrEqual(8000);
+    const rows = JSON.parse(read.content ?? '').workstreams;
+    expect(rows).toHaveLength(workstreams.length);
+    for (const [i, row] of workstreams.entries()) {
+      expect(rows[i]).toMatchObject({
+        sessionId: row.sessionId,
+        nextAction: row.nextAction,
+        continuation: { blockers: row.continuation.blockers, refs: row.continuation.refs },
+      });
+      expect(rows[i]).not.toHaveProperty('note');
+    }
+  });
+
   it('shortens a large section to the bound as valid JSON and points at the uncut record', async () => {
     computeBriefingRecoverySection.mockResolvedValue({
       workstreams: Array.from({ length: 40 }, (_, i) => ({
