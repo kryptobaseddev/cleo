@@ -119,7 +119,7 @@ export function latestTaskNote(notesJson: string | null) {
     text: line(stamped ? (stamped[2] ?? '') : last),
     ref: null,
   };
-  return { entry, beforeNote: index + 1, total: notes.length };
+  return { entry, beforeNote: index + 1, total: notes.length, last };
 }
 
 /** PR body lines that are machinery, not intent. */

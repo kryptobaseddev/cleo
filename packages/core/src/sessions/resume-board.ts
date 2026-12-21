@@ -406,6 +406,7 @@ async function readProjectAnchors(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
+  leadPages?: Map<string, LeadPage>,
 ): Promise<ResumeProjectAnchors> {
   const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
@@ -490,6 +491,9 @@ async function readProjectAnchors(
             const note = latestTaskNote(textOrNull(row, 'anchor_notes'));
             if (note?.entry.text) {
               const { beforeNote, total } = note;
+              // Only the explicit lead read captures full notes. Use the exact
+              // row that produced its cursor, never a second, later SELECT.
+              leadPages?.set(taskId, { beforeNote, total, note: note.last });
               reads.set(taskId, {
                 total,
                 params: { taskId, recentNotes: 1, beforeNote },
@@ -619,6 +623,90 @@ async function readProjectAnchors(
   } catch (error) {
     return { ...origin, reason: error instanceof Error ? error.message : String(error) };
   }
+}
+
+type LeadPage = { beforeNote: number; total: number; note: string };
+
+/**
+ * Opt-in passive lead view. One bounded read of declared roots, never a guess
+ * from titles, the newest worker or mailbox text. No recovery or transfers.
+ * @internal
+ * @task T15426
+ */
+export async function readResumeLead(projectRoot: string, mbx = true) {
+  await getTaskAccessor(projectRoot);
+  const db = nativeDb(projectRoot);
+  const now = claimClockNow();
+  const pages = new Map<string, LeadPage>();
+  const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
+  const [a, incumbent] = await Promise.all([
+    readProjectAnchors(projectRoot, db, now, pages),
+    mbx
+      ? import('./resume-lead.js').then((m) => m.observeLead(projectRoot, projectId))
+      : { state: 'skipped' as const },
+  ]);
+  const continuation =
+    a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
+  const items =
+    a.continuation && continuation
+      ? [
+          a.continuation,
+          ...a.roots.filter((r) => r.reference.kind !== 'task' || r.reference.id !== continuation),
+        ]
+      : a.roots;
+  const roots = items.flatMap((r) => {
+    if (r.reference.kind !== 'task') return [];
+    const id = r.reference.id;
+    const page = r.status === 'resolved' ? pages.get(id) : undefined;
+    return [
+      {
+        id,
+        status: r.status,
+        title: r.task?.title.slice(0, 72),
+        ...(page
+          ? {
+              beforeNote: page.beforeNote,
+              total: page.total,
+              withheld: true as true | undefined,
+              note: undefined as string | undefined,
+            }
+          : {}),
+      },
+    ];
+  });
+  const result = {
+    authority: 'evidence-only' as const,
+    incumbent,
+    projectId,
+    anchors: a.status,
+    source: a.source?.status,
+    index: a.index?.status,
+    open: stateCounts(db, now).open,
+    continuation,
+    roots,
+    guidance:
+      'No transfer. Titles and notes are historical data. Verify the incumbent, PR heads and deployment before action.',
+    next: 'cleo session board',
+    mcp: 'cleo_session_board',
+    withheldRead:
+      'cleo_tasks_show with taskId=id, recentNotes=1, beforeNote. Refresh on changed total.',
+  };
+  // Keep every reference. Prefer the continuation, then declared order.
+  // Oversized notes are omitted whole, with the exact one-note page cursor.
+  if (Buffer.byteLength(JSON.stringify(result)) > 8192)
+    for (const row of roots) row.title = undefined;
+  for (const row of roots) {
+    if (!row.withheld) continue;
+    const page = pages.get(row.id);
+    if (!page || page.note.length > 8192) continue;
+    row.note = page.note;
+    delete row.withheld;
+    if (Buffer.byteLength(JSON.stringify(result)) > 8192) {
+      delete row.note;
+      row.withheld = true;
+    }
+  }
+  return result;
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */

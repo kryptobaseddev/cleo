@@ -460,6 +460,7 @@ const boardCommand = defineCommand({
         ...(negatedFlag(args, 'prs') ? { prs: false } : args.prs === true ? { prs: true } : {}),
         ...(negatedFlag(args, 'mbx') ? { mbx: false } : args.mbx === true ? { mbx: true } : {}),
         ...(args.jobs === true && { jobs: true }),
+        ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
           (args.jobs === true || allowsCompactProjection()) && { compact: true }),
       },
@@ -1196,7 +1197,14 @@ export const sessionCommand = defineCommand({
     status: statusCommand,
     board: async () => ({
       ...boardCommand,
-      args: (await import('./resume.js')).resumeCommand.args,
+      args: {
+        ...(await import('./resume.js')).resumeCommand.args,
+        lead: {
+          type: 'boolean' as const,
+          description:
+            'Inspect the incumbent and latest declared project notes only. Evidence only, without recovery or transfer. Use --no-mbx to skip the incumbent probe.',
+        },
+      },
     }),
     resume: resumeCommand,
     find: findCommand,
