@@ -24,14 +24,20 @@ the terminal handle and reported, supervisor and parent PIDs in error details.
 The terminal's start time must not follow the shell's; missing OS evidence refuses.
 Coded refusal diagnostics survive separately bundled provider entrypoints.
 
-`orchestrateLead` starts an in-memory signing broker (`startSigningBrokerServer`)
-when none is already active, registers each spawned session with its own
-keypair and one-time `CLEO_SIGNING_BOOTSTRAP_TOKEN`, and keeps private keys
-strictly in broker RAM (never in `.cleo/keys/` or a same-user-readable
-keychain). On a single OS user account, a separate OS user per agent remains
-the only hard guarantee against OS-level tracing; fail-closed signing,
-peer-bound one-time token exchange, and child env scrubbing are what this
-boundary enforces.
+`orchestrateLead` hosts one in-memory signing broker per lead in a private
+`0o700` directory (`broker.sock` at `0o600`, kept alive across `--detached`
+leads via `spawnDetachedSigningBroker` + `watchRoot` and removed on exit).
+The broker keeps private Ed25519 keys strictly in broker RAM (never in
+`.cleo/keys/` or a same-user-readable keychain) and binds each session's
+identity to its harness root process `(rootPid, rootStartTime)` rather than a
+bearer token in env (`CLEO_SIGNING_BROKER_SOCKET` is purely an address). On
+every signing request, the broker resolves exact OS peer credentials and walks
+`pid -> ppid` checking start time on every hop so consecutive `cleo`
+subprocesses from one worker sign as that worker while siblings, racing
+unregistered processes, and recycled PIDs are refused. On a single OS user
+account, a separate OS user per agent remains the only hard guarantee against
+OS-level tracing; process-tree-bound broker custody, start-time verification on
+every hop, and fail-closed agent signing are what this boundary enforces.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 

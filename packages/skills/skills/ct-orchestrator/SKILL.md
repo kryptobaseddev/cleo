@@ -34,21 +34,23 @@ An old pending `resume:...` audit trace can be cleared by the owner using
 `cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
 it cannot approve or resume execution. New traces are already resolved.
 
-When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET` and
-`CLEO_SIGNING_ADMIN_TOKEN`, or passed privately from `orchestrateLead`),
-`orchestrateSpawnExecute` mints a unique in-memory Ed25519 keypair and a
-single-use, short-lived `CLEO_SIGNING_BOOTSTRAP_TOKEN` for each spawned lead or
-worker. Every spawn adapter scrubs all parent signing tokens
-(`CLEO_SIGNING_ADMIN_TOKEN`, `CLEO_SIGNING_TOKEN`, `CLEO_SIGNING_BOOTSTRAP_TOKEN`)
-before launching a child, and `orchestrateSpawn` never emits signing tokens in
-JSON `worktreeEnv`, argv, or logs. The child exchanges its bootstrap token once
-over the broker's `0o600` Unix socket to bind its OS peer `(pid, uid)` and
-receive a short-lived session token; audit and severity signing fail closed
-(`E_SIGNING_BROKER_REQUIRED`) when no broker is active rather than falling back
-to `.cleo/keys/cleo-identity.json`. Honest limit: when agents share one OS user,
-a separate OS user per agent remains the only hard isolation guarantee; this
-enforces fail-closed signing, in-memory-only broker keys, peer-bound one-time
-exchange, and child token hygiene.
+When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET`, in-process
+warm daemon broker, or passed privately from `orchestrateLead`),
+`orchestrateSpawnExecute` (both native adapters and Orca worker dispatch)
+registers the launched harness root process `(rootPid, rootStartTime)` on the
+broker with its own in-memory Ed25519 keypair. No bearer token is ever placed
+in any agent environment (`CLEO_SIGNING_BROKER_SOCKET` is purely a socket
+address), every spawn adapter defensively scrubs legacy signing-token env vars,
+and `orchestrateSpawn` never emits signing tokens in JSON `worktreeEnv`, argv,
+or logs. Every signing request authenticates via exact OS peer credentials and
+a start-time-verified parent-chain walk to the nearest registered root; agent
+gate verifications and agent severity attestations fail closed
+(`E_SIGNING_BROKER_REQUIRED`) when no broker is reachable (while human owner
+CLI paths continue through the separate owner-key path). Honest limit: when
+agents share one OS user, a separate OS user per agent remains the only hard
+isolation guarantee against OS-level tracing; this enforces process-tree-bound
+broker custody, start-time verification on every hop, and fail-closed agent
+signing.
 
 Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
 Orca automatically when the local runtime proves the session's coordinator

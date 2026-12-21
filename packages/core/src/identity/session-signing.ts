@@ -1,23 +1,23 @@
 /**
- * Session-scoped signing helpers and spawn-time broker provisioning (T15383).
+ * Session-scoped signing helpers and spawn-time root process registration
+ * (T15383).
  *
- * Bridges the orchestrator/harness spawn path and the {@link SigningBroker}:
+ * Bridges the orchestrator/harness spawn path and the {@link SigningBroker}
+ * using OS process-tree identity binding — ZERO bearer tokens in env:
  *
- * - {@link sanitizeChildSigningEnv}: removes every signing-secret variable
- *   (`CLEO_SIGNING_ADMIN_TOKEN`, `CLEO_SIGNING_TOKEN`,
+ * - {@link sanitizeChildSigningEnv}: defensively removes any legacy bearer
+ *   token env vars (`CLEO_SIGNING_ADMIN_TOKEN`, `CLEO_SIGNING_TOKEN`,
  *   `CLEO_SIGNING_BOOTSTRAP_TOKEN`) from an environment map.
  * - {@link mergeSanitizedChildSigningEnv}: builds a child process environment
- *   by scrubbing all parent signing secrets BEFORE applying the child's own
- *   overrides — guarantees a child NEVER inherits a parent or admin token even
- *   when no broker is running or registration returns `null`.
- * - {@link provisionSpawnSigningIdentity}: uses the orchestrator's
- *   `CLEO_SIGNING_ADMIN_TOKEN` to mint a fresh in-memory keypair and a
- *   single-use, short-lived `CLEO_SIGNING_BOOTSTRAP_TOKEN` on the broker, and
- *   returns ONLY `{ CLEO_SIGNING_BROKER_SOCKET, CLEO_SIGNING_BOOTSTRAP_TOKEN }`
- *   for direct process env injection (NEVER for JSON stdout, argv, or logs).
+ *   by scrubbing legacy signing-secret env vars FIRST and optionally injecting
+ *   ONLY `CLEO_SIGNING_BROKER_SOCKET` (an address, never a secret).
+ * - {@link registerSpawnSigningRoot}: registers a freshly spawned harness root
+ *   process `(rootPid, rootStartTime)` on the active signing broker (using
+ *   either the broker owner's in-memory `adminToken` OR peer-authenticated
+ *   `lead`/`orchestrator` ancestry — zero tokens in env!).
  * - {@link signPayloadForBoundSession}: signs a payload through the active
- *   broker client bound to the calling session (failing closed with
- *   `E_SIGNING_BROKER_REQUIRED` when absent).
+ *   broker bound to the calling process tree (failing closed with
+ *   `E_SIGNING_BROKER_REQUIRED` when no broker is reachable).
  *
  * @module core/identity/session-signing
  * @task T15383
@@ -26,13 +26,13 @@
 import {
   type SessionPublicIdentity,
   type SessionSignatureEnvelope,
-  SIGNING_ADMIN_TOKEN_ENV,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
   SIGNING_BROKER_SOCKET_ENV,
   SIGNING_SENSITIVE_ENV_KEYS,
   type SigningAgentRole,
 } from '@cleocode/contracts/signing-identity.js';
+import { type ProcessTreeReader, readProcessStartTimeForBroker } from './peer-credentials.js';
 import {
+  getInProcessSigningBroker,
   resolveBrokerClientFromEnv,
   SigningBrokerClient,
   SigningBrokerError,
@@ -42,56 +42,60 @@ import {
 const SENSITIVE_KEY_SET: ReadonlySet<string> = new Set(SIGNING_SENSITIVE_ENV_KEYS);
 
 /**
- * Input for {@link provisionSpawnSigningIdentity}.
+ * Input for {@link registerSpawnSigningRoot}.
  */
-export interface ProvisionSpawnSigningInput {
+export interface RegisterSpawnSigningRootInput {
   /** Spawned session's CLEO session ID. */
   readonly sessionId: string;
   /** Spawned session's agent identifier (e.g. `agent-t15383`). */
   readonly agentId: string;
   /** Authenticated role of the spawned session (`lead`, `worker`, `verifier`, etc.). */
   readonly role: SigningAgentRole;
+  /** OS PID of the launched harness root process. */
+  readonly rootPid: number;
+  /**
+   * Optional pre-read canonical start time of `rootPid`. When omitted, read
+   * via {@link readProcessStartTimeForBroker}.
+   */
+  readonly rootStartTime?: string | null;
   /** Launching parent session ID, or `null` for root sessions. */
   readonly parentSessionId?: string | null;
   /** Project root associated with the spawn. */
   readonly projectRoot?: string | null;
-  /** Optional explicit broker socket path (defaults to `env[CLEO_SIGNING_BROKER_SOCKET]`). */
+  /** Optional explicit broker socket path (defaults to env or in-process broker). */
   readonly socketPath?: string;
-  /** Optional explicit admin token (defaults to `env[CLEO_SIGNING_ADMIN_TOKEN]`). */
+  /**
+   * Optional in-memory broker-owner `adminToken` (ONLY for the launching lead
+   * host or warm daemon; NEVER read from `process.env`).
+   */
   readonly adminToken?: string;
-  /** Optional override for the single-use bootstrap token TTL in ms. */
-  readonly bootstrapTtlMs?: number;
-  /** Optional override for the exchanged session token TTL in ms. */
-  readonly sessionTokenTtlMs?: number;
-  /** Environment map to read broker config from (defaults to `process.env`). */
+  /** Optional custom process-tree reader (for deterministic tests). */
+  readonly processTreeReader?: ProcessTreeReader;
+  /** Environment map to read `CLEO_SIGNING_BROKER_SOCKET` from (defaults to `process.env`). */
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /**
- * Result of {@link provisionSpawnSigningIdentity} when a signing broker is active.
+ * Result of {@link registerSpawnSigningRoot} when a signing broker is active.
  */
-export interface ProvisionedSpawnSigningEnv {
+export interface RegisteredSpawnSigningRoot {
   /** Public identity record registered on the broker (zero secrets). */
   readonly identity: SessionPublicIdentity;
   /**
-   * Environment variables to inject into ONLY the spawned child process:
-   * `CLEO_SIGNING_BROKER_SOCKET` and the child's own single-use
-   * `CLEO_SIGNING_BOOTSTRAP_TOKEN`. Never includes `CLEO_SIGNING_ADMIN_TOKEN`,
-   * and MUST NOT be serialized into CLI JSON output, argv, or logs.
+   * Child environment containing ONLY `CLEO_SIGNING_BROKER_SOCKET` (an
+   * address, never a bearer token).
    */
   readonly env: Readonly<Record<string, string>>;
-  /** ISO-8601 UTC expiry timestamp of the single-use bootstrap token. */
-  readonly bootstrapExpiresAt: string;
 }
 
 /**
- * Strip EVERY signing-secret variable (`CLEO_SIGNING_ADMIN_TOKEN`,
+ * Strip EVERY legacy signing-secret variable (`CLEO_SIGNING_ADMIN_TOKEN`,
  * `CLEO_SIGNING_TOKEN`, `CLEO_SIGNING_BOOTSTRAP_TOKEN`) from an environment
- * map so a spawned worker or JSON output can NEVER inherit or leak a parent
- * or admin signing token.
+ * map so no spawned worker or JSON output can ever carry or inherit a bearer
+ * token.
  *
  * @param env - Candidate environment map.
- * @returns Copy of `env` with all signing secrets removed.
+ * @returns Copy of `env` with all legacy signing-secret keys removed.
  * @task T15383
  */
 export function sanitizeChildSigningEnv(
@@ -107,14 +111,14 @@ export function sanitizeChildSigningEnv(
 }
 
 /**
- * Build a child process environment by stripping every parent signing secret
- * from `baseEnv` FIRST and then applying `childOverrides`.
+ * Build a child process environment by stripping every legacy signing-secret
+ * variable from `baseEnv` FIRST and then applying `childOverrides`.
  *
  * Explicit empty-string values for sensitive keys in `childOverrides` are
  * omitted rather than propagated as empty env vars.
  *
  * @param baseEnv - Parent process environment (typically `process.env`).
- * @param childOverrides - Explicit per-child env overrides (including only the child's own bootstrap token if freshly minted).
+ * @param childOverrides - Explicit per-child env overrides (at most `CLEO_SIGNING_BROKER_SOCKET`, zero bearer tokens).
  * @returns Sanitized environment safe to pass to `child_process.spawn`.
  * @task T15383
  */
@@ -126,7 +130,7 @@ export function mergeSanitizedChildSigningEnv(
   if (!childOverrides) return merged;
   for (const [key, value] of Object.entries(childOverrides)) {
     if (value === undefined) continue;
-    if (SENSITIVE_KEY_SET.has(key) && value === '') {
+    if (SENSITIVE_KEY_SET.has(key)) {
       delete merged[key];
       continue;
     }
@@ -136,50 +140,58 @@ export function mergeSanitizedChildSigningEnv(
 }
 
 /**
- * Register a spawned agent session with the active signing broker and return
- * the child-safe environment variables (`CLEO_SIGNING_BROKER_SOCKET` and the
- * child's own single-use `CLEO_SIGNING_BOOTSTRAP_TOKEN`).
+ * Register a spawned agent's root OS process `(rootPid, rootStartTime)` with
+ * the active signing broker.
  *
- * Returns `null` when no signing broker is configured in the orchestrator's
- * environment (absent socket or admin token) or when the session is already
- * registered (`E_SIGNING_SESSION_EXISTS`). Callers MUST STILL scrub parent
- * signing secrets via {@link sanitizeChildSigningEnv} even when this returns
- * `null`.
+ * Returns `null` when no signing broker socket is active or when the session
+ * or root process is already registered (`E_SIGNING_SESSION_EXISTS`). Never
+ * reads or emits any bearer token in env.
  *
- * @param input - Spawned session identity and optional explicit broker config.
- * @returns Public identity + child signing env, or `null` when not provisioned.
+ * @param input - Spawned session + root process identity and optional explicit broker handle.
+ * @returns Public identity + socket-address-only env, or `null` when not registered.
  * @task T15383
  */
-export async function provisionSpawnSigningIdentity(
-  input: ProvisionSpawnSigningInput,
-): Promise<ProvisionedSpawnSigningEnv | null> {
+export async function registerSpawnSigningRoot(
+  input: RegisterSpawnSigningRootInput,
+): Promise<RegisteredSpawnSigningRoot | null> {
   const env = input.env ?? process.env;
-  const socketPath = input.socketPath ?? env[SIGNING_BROKER_SOCKET_ENV];
-  const adminToken = input.adminToken ?? env[SIGNING_ADMIN_TOKEN_ENV];
-  if (!socketPath || !adminToken) {
+  const inProcess = getInProcessSigningBroker();
+  const socketPath =
+    input.socketPath ?? env[SIGNING_BROKER_SOCKET_ENV]?.trim() ?? inProcess?.socketPath;
+  if (!socketPath) {
+    return null;
+  }
+  const adminToken =
+    input.adminToken ??
+    (inProcess && inProcess.socketPath === socketPath ? inProcess.adminToken : undefined);
+
+  const rootStartTime =
+    input.rootStartTime ??
+    (await readProcessStartTimeForBroker(input.rootPid, input.processTreeReader));
+  if (!rootStartTime) {
+    // Cannot verify start time of the spawned root — refuse to register a weak PID-only binding.
     return null;
   }
 
-  const client = new SigningBrokerClient({ socketPath });
+  const client = new SigningBrokerClient({ socketPath, adminToken });
   try {
-    const provisioned = await client.registerSession(adminToken, {
-      sessionId: input.sessionId,
-      agentId: input.agentId,
-      role: input.role,
-      parentSessionId: input.parentSessionId ?? null,
-      projectRoot: input.projectRoot ?? null,
-      ...(input.bootstrapTtlMs !== undefined ? { bootstrapTtlMs: input.bootstrapTtlMs } : {}),
-      ...(input.sessionTokenTtlMs !== undefined
-        ? { sessionTokenTtlMs: input.sessionTokenTtlMs }
-        : {}),
-    });
+    const provisioned = await client.registerSession(
+      {
+        sessionId: input.sessionId,
+        agentId: input.agentId,
+        role: input.role,
+        rootPid: input.rootPid,
+        rootStartTime,
+        parentSessionId: input.parentSessionId ?? null,
+        projectRoot: input.projectRoot ?? null,
+      },
+      adminToken,
+    );
     return {
       identity: provisioned.identity,
       env: {
         [SIGNING_BROKER_SOCKET_ENV]: socketPath,
-        [SIGNING_BOOTSTRAP_TOKEN_ENV]: provisioned.bootstrapToken,
       },
-      bootstrapExpiresAt: provisioned.bootstrapExpiresAt,
     };
   } catch (err) {
     if (err instanceof SigningBrokerError && err.code === 'E_SIGNING_SESSION_EXISTS') {
@@ -190,10 +202,11 @@ export async function provisionSpawnSigningIdentity(
 }
 
 /**
- * Sign `payload` for the currently bound session through the signing broker.
+ * Sign `payload` for the currently bound process tree through the signing
+ * broker.
  *
- * Fails closed with `E_SIGNING_BROKER_REQUIRED` when no signing broker is
- * configured — never falls back to the shared `.cleo/keys/cleo-identity.json`
+ * Fails closed with `E_SIGNING_BROKER_REQUIRED` when no signing broker socket
+ * is configured — never falls back to the shared `.cleo/keys/cleo-identity.json`
  * project key.
  *
  * @param payload - Payload string to sign.
@@ -213,7 +226,7 @@ export async function signPayloadForBoundSession(
     // @sync-invariant none:local-only fail-closed broker check is device-local IPC
     throw new SigningBrokerError(
       'E_SIGNING_BROKER_REQUIRED',
-      'E_SIGNING_BROKER_REQUIRED: refusing to sign without an active signing broker; never falling back to the shared project key. Fix: start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and authenticate this session via CLEO_SIGNING_BROKER_SOCKET and CLEO_SIGNING_BOOTSTRAP_TOKEN.',
+      'E_SIGNING_BROKER_REQUIRED: refusing to sign without an active signing broker; never falling back to the shared project key. Fix: start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and export CLEO_SIGNING_BROKER_SOCKET.',
     );
   }
   return client.sign(payload, {

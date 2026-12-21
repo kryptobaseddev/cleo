@@ -254,12 +254,13 @@ export async function appendSignedGateAuditLine(
     '../identity/signing-broker.js'
   );
 
-  const brokerClient = signer ?? resolveBrokerClientFromEnv();
+  const brokerClient =
+    signer ?? resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: true });
   if (brokerClient === null) {
     // @sync-invariant none:local-only fail-closed broker signing guard is device-local
     throw new SigningBrokerError(
       'E_SIGNING_BROKER_REQUIRED',
-      'E_SIGNING_BROKER_REQUIRED: refusing to sign gate audit record without an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key. Fix: start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and authenticate this session via CLEO_SIGNING_BROKER_SOCKET and CLEO_SIGNING_BOOTSTRAP_TOKEN.',
+      'E_SIGNING_BROKER_REQUIRED: refusing to sign gate audit record without an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key. Fix: start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and set CLEO_SIGNING_BROKER_SOCKET.',
     );
   }
 

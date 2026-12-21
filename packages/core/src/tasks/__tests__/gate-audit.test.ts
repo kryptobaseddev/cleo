@@ -128,18 +128,22 @@ describe('gate-audit (T832)', () => {
     const uid = process.getuid?.() ?? 0;
     const server: SigningBrokerServerHandle = await startSigningBrokerServer({
       socketPath: join(tmpDir, 'run', 'ga.sock'),
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: process.pid, uid, pidStartTime: '100' }),
+      processTreeReader: () => ({ pid: process.pid, ppid: 1, startTime: '100', uid }),
     });
     try {
-      const reg = await server.broker.registerSession(server.adminToken, {
-        sessionId: record.sessionId,
-        agentId: 'test',
-        role: 'worker',
-      });
-      const client = new SigningBrokerClient({
-        socketPath: server.socketPath,
-        bootstrapToken: reg.bootstrapToken,
-      });
+      const reg = await server.broker!.registerSession(
+        {
+          sessionId: record.sessionId,
+          agentId: 'test',
+          role: 'worker',
+          rootPid: process.pid,
+          rootStartTime: '100',
+        },
+        { adminToken: server.adminToken },
+      );
+      const client = new SigningBrokerClient({ socketPath: server.socketPath });
       const sig = await appendSignedGateAuditLine(tmpDir, record, client);
       expect(sig.sig).toMatch(/^[0-9a-f]{128}$/);
       expect(sig.pub).toBe(reg.identity.pubkeyHex);
@@ -161,21 +165,25 @@ describe('gate-audit (T832)', () => {
     const uid = process.getuid?.() ?? 0;
     const server: SigningBrokerServerHandle = await startSigningBrokerServer({
       socketPath: join(tmpDir, 'run', 'ga-verify.sock'),
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: process.pid, uid, pidStartTime: '200' }),
+      processTreeReader: () => ({ pid: process.pid, ppid: 1, startTime: '200', uid }),
     });
     try {
-      const reg = await server.broker.registerSession(server.adminToken, {
-        sessionId: 'ses_20261221120002_ga0002',
-        agentId: 'test',
-        role: 'verifier',
-      });
-      const client = new SigningBrokerClient({
-        socketPath: server.socketPath,
-        bootstrapToken: reg.bootstrapToken,
-      });
+      await server.broker!.registerSession(
+        {
+          sessionId: 'ses_20261221120002_ga0002',
+          agentId: 'test',
+          role: 'verifier',
+          rootPid: process.pid,
+          rootStartTime: '200',
+        },
+        { adminToken: server.adminToken },
+      );
+      const client = new SigningBrokerClient({ socketPath: server.socketPath });
       const adminClient = new SigningBrokerClient({
         socketPath: server.socketPath,
-        sessionToken: server.adminToken,
+        adminToken: server.adminToken,
       });
 
       // Unsigned legacy entry

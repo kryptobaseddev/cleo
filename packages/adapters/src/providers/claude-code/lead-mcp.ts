@@ -39,7 +39,6 @@ import {
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
-import { SIGNING_ADMIN_TOKEN_ENV } from '@cleocode/contracts/signing-identity.js';
 import {
   isWorkerMcpClaudeSettings,
   WORKER_MCP_CLAUDE_IGNORE,
@@ -589,10 +588,10 @@ export function orcaLeadEnv(
 ): OrcaLeadEnv {
   const safeSpawnEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(spawnEnv)) {
-    // T15383: never export the broker admin token into an Orca terminal env,
-    // and drop empty-string scrub markers so they appear in `unset` instead.
-    if (key === SIGNING_ADMIN_TOKEN_ENV) continue;
-    if (SIGNING_UNSET_ENV_KEYS.includes(key) && value === '') continue;
+    // T15383: never export any legacy bearer signing token into an Orca
+    // terminal env; identity is strictly process-tree-bound via the broker
+    // socket address. All legacy token keys stay in `unset`.
+    if (SIGNING_UNSET_ENV_KEYS.includes(key)) continue;
     safeSpawnEnv[key] = value;
   }
   const env = { HOME: base.HOME || homedir(), ...safeSpawnEnv };

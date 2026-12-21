@@ -213,39 +213,79 @@ export async function prepareSignedSeverityAttestation(
   const cwd = options?.cwd;
   const owners = await loadOwnerPubkeys(cwd);
   const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
-  const brokerClient = options?.brokerClient ?? resolveBrokerClientFromEnv();
-  if (brokerClient === null) {
-    // @sync-invariant none:local-only fail-closed broker requirement for severity signing
+  const { isAgentRoleForbidden } = await import('../security/owner-override-auth.js');
+
+  const explicitRole = process.env['CLEO_AGENT_ROLE']?.trim();
+  const isAgentCaller = Boolean(explicitRole) || isAgentRoleForbidden();
+  const brokerClient =
+    options?.brokerClient ??
+    resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: isAgentCaller });
+
+  if (brokerClient !== null) {
+    const who = await brokerClient.whoami();
+    if (owners.length > 0 && !owners.includes(who.pubkeyHex)) {
+      // @sync-invariant none:local-only owner pubkey allowlist check is device-local policy
+      throw new CleoError(
+        ExitCode.NEXUS_PERMISSION_DENIED,
+        `E_OWNER_ONLY: severity attestation requires an owner-allowlisted identity (pub=${who.pubkeyHex.slice(0, 8)}…).`,
+        { details: { field: 'severity' }, fix: 'Use an identity authorized by the project owner.' },
+      );
+    }
+    const full: SeverityAttestation = { ...record, signerPub: who.pubkeyHex };
+    const envSig = await brokerClient.sign(canonicalAttestationJson(full), { mode: 'raw' });
+    return {
+      ...full,
+      _sig: {
+        sig: envSig.sig,
+        pub: envSig.pub,
+        sessionId: envSig.sessionId,
+        agentId: envSig.agentId,
+        role: envSig.role,
+        mode: envSig.mode,
+        signedAt: envSig.signedAt,
+      },
+    };
+  }
+
+  // Agent callers MUST NEVER fall back to the shared project key when no broker
+  // is reachable — fail closed with an actionable fix (T15383).
+  if (isAgentCaller) {
+    // @sync-invariant none:local-only fail-closed broker requirement for agent severity signing
     throw new CleoError(
       ExitCode.NEXUS_PERMISSION_DENIED,
-      'E_SIGNING_BROKER_REQUIRED: severity attestation requires an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key.',
+      'E_SIGNING_BROKER_REQUIRED: agent severity attestation requires an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key.',
       {
         details: { field: 'severity', code: 'E_SIGNING_BROKER_REQUIRED' },
-        fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and authenticate this session via CLEO_SIGNING_BROKER_SOCKET and CLEO_SIGNING_BOOTSTRAP_TOKEN.',
+        fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and export CLEO_SIGNING_BROKER_SOCKET for this agent process tree.',
       },
     );
   }
-  const who = await brokerClient.whoami();
-  if (owners.length > 0 && !owners.includes(who.pubkeyHex)) {
+
+  // Owner CLI path (no agent role, no active broker): separate from agent
+  // signing (T15381). Uses the local owner identity key file (verified 0600 +
+  // O_NOFOLLOW on every load) without provisioning a missing key under a
+  // restricted `ownerPubkeys` allowlist.
+  const { getCleoIdentity, readCleoIdentity, signAuditLine } = await import(
+    '../identity/cleo-identity.js'
+  );
+  const identity = owners.length > 0 ? await readCleoIdentity(cwd) : await getCleoIdentity(cwd);
+  if (owners.length > 0 && (!identity || !owners.includes(identity.pubkeyHex))) {
     // @sync-invariant none:local-only owner pubkey allowlist check is device-local policy
     throw new CleoError(
       ExitCode.NEXUS_PERMISSION_DENIED,
-      `E_OWNER_ONLY: severity attestation requires an owner-allowlisted identity (pub=${who.pubkeyHex.slice(0, 8)}…).`,
+      `E_OWNER_ONLY: severity attestation requires an owner-allowlisted identity${identity ? ` (pub=${identity.pubkeyHex.slice(0, 8)}…)` : ''}.`,
       { details: { field: 'severity' }, fix: 'Use an identity authorized by the project owner.' },
     );
   }
-  const full: SeverityAttestation = { ...record, signerPub: who.pubkeyHex };
-  const envSig = await brokerClient.sign(canonicalAttestationJson(full), { mode: 'raw' });
-  return {
-    ...full,
-    _sig: {
-      sig: envSig.sig,
-      pub: envSig.pub,
-      sessionId: envSig.sessionId,
-      agentId: envSig.agentId,
-      role: envSig.role,
-      mode: envSig.mode,
-      signedAt: envSig.signedAt,
-    },
-  };
+  if (!identity) {
+    // @sync-invariant none:local-only missing owner identity cannot sign
+    throw new CleoError(
+      ExitCode.NEXUS_PERMISSION_DENIED,
+      'E_OWNER_ONLY: unable to load local owner signing identity.',
+      { details: { field: 'severity' }, fix: 'Initialize or restore the owner signing identity.' },
+    );
+  }
+  const full: SeverityAttestation = { ...record, signerPub: identity.pubkeyHex };
+  const sig = await signAuditLine(identity, canonicalAttestationJson(full));
+  return { ...full, _sig: sig };
 }

@@ -68,6 +68,10 @@ export interface LeadRecord {
   readonly tempDir: string | null;
   /** ISO start time. */
   readonly startedAt: string;
+  /** Signing broker Unix socket path owned by this lead (T15383). */
+  readonly brokerSocketPath?: string | null;
+  /** OS PID of the signing broker hosting this lead's keys (T15383). */
+  readonly brokerPid?: number | null;
 }
 
 /** Task ids are plain words; anything else never reaches a file name. */
@@ -121,6 +125,10 @@ function parseRecord(text: string): LeadRecord | null {
       mailbox: str('mailbox'),
       tempDir: str('tempDir'),
       startedAt: str('startedAt') ?? '',
+      ...(typeof get('brokerSocketPath') === 'string'
+        ? { brokerSocketPath: get('brokerSocketPath') as string }
+        : {}),
+      ...(typeof get('brokerPid') === 'number' ? { brokerPid: get('brokerPid') as number } : {}),
     };
   } catch {
     return null;
@@ -337,6 +345,24 @@ export async function reapDeadLeads(
     if (record.tempDir && isSpawnTempDir(record.tempDir)) {
       rmSync(record.tempDir, { recursive: true, force: true });
       tempDirRemoved = true;
+    }
+    // T15383: stop any leftover detached signing broker owned by this dead lead.
+    if (record.brokerPid && record.brokerPid > 0 && record.brokerPid !== process.pid) {
+      try {
+        process.kill(record.brokerPid, 'SIGTERM');
+      } catch {
+        // Already exited.
+      }
+    }
+    if (record.brokerSocketPath && existsSync(record.brokerSocketPath)) {
+      try {
+        const brokerDir = dirname(record.brokerSocketPath);
+        if (basename(brokerDir).startsWith('signing-broker-')) {
+          rmSync(brokerDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort cleanup of dead broker socket dir.
+      }
     }
     removeLeadRecord(projectRoot, record.epicId);
     reaped.push({

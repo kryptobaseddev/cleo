@@ -1,77 +1,80 @@
 /**
- * Real security and end-to-end integration tests for per-agent signing
- * identities, the in-memory signing broker, OS peer-credential binding,
- * one-time bootstrap exchange, fail-closed signing, and audit attribution (T15383).
+ * Process-tree-bound per-agent signing broker, OS peer credentials,
+ * Linux stub `/proc` exact peer resolution, fail-closed agent signing,
+ * and single-session audit attribution tests (T15383).
  *
- * Covers every acceptance criterion and adversarial review finding:
- * - AC1: Per-session signing identities bound at spawn; leads, workers, and
- *   verifiers never share a key; duplicate hijack refused.
- * - AC2: Private keys live strictly in broker RAM (never on disk, never in a
- *   same-user-readable OS keychain); one-time short-lived bootstrap exchange;
- *   short-lived session token bound to REAL OS peer `(pid, uid)` across
- *   separate OS child processes; authenticated registry reads; non-socket
- *   refusal on broker startup; broker auto-started from `orchestrateLead`.
- * - AC3/AC4: Fail-closed `appendSignedGateAuditLine` and
- *   `prepareSignedSeverityAttestation` (never falling back to
- *   `.cleo/keys/cleo-identity.json`); single-session audit attribution with
- *   auto-resolved live broker registry; forged cross-agent signatures rejected.
+ * Covers every round-2 review requirement:
+ * - Two consecutive real OS subprocesses from one worker both sign as that worker
+ * - A worker cannot sign as its lead or as a sibling (nearest-ancestor wins)
+ * - A racing same-user process with no registered ancestor is refused
+ * - A reused PID with a different start time (root OR intermediate parent hop) is refused
+ * - Exact Linux peer resolution with stub `/proc` (no path-wide guessing)
+ * - Private keys strictly in broker RAM (same-user keychain refused)
+ * - Authenticated `listIdentities` / `getIdentity` / `lookupByPubkey`
+ * - Non-socket path refusal before broker listen
+ * - Fail-closed agent signing in `gate-audit.ts`, `severity-attestation.ts`, and `engine-ops.ts`
+ * - Separate owner CLI severity path still works without a broker
  *
  * @task T15383
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { appendFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import {
-  SIGNING_ADMIN_TOKEN_ENV,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
-  SIGNING_BROKER_SOCKET_ENV,
-  SIGNING_TOKEN_ENV,
-} from '@cleocode/contracts/signing-identity.js';
+import type { ProcessNodeInfo } from '@cleocode/contracts';
+import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
 import { identityFromSeed } from 'llmtxt/identity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   appendSignedGateAuditLine,
   getGateAuditPath,
   verifyAuditHistory,
 } from '../../tasks/gate-audit.js';
 import { prepareSignedSeverityAttestation } from '../../tasks/severity-attestation.js';
-import { getCleoIdentity, signAuditLine } from '../cleo-identity.js';
+import { validateGateVerify } from '../../validation/engine-ops.js';
+import { getCleoIdentity } from '../cleo-identity.js';
 import {
-  detectOsKeychainSupport,
   KeychainPersistenceUnsupportedError,
   MemorySigningKeyStore,
   OsKeychainKeyStore,
 } from '../keychain-store.js';
 import {
-  mergeSanitizedChildSigningEnv,
-  provisionSpawnSigningIdentity,
-  sanitizeChildSigningEnv,
-  signPayloadForBoundSession,
-} from '../session-signing.js';
+  readLinuxProcessNodeFromProc,
+  readProcessStartTimeForBroker,
+  resolveLinuxPeerCredentialsFromProc,
+} from '../peer-credentials.js';
+import { signPayloadForBoundSession } from '../session-signing.js';
 import {
   areDistinctSigningIdentities,
   attributeSignatureWithRegistry,
   createPublicIdentityLookup,
   createSigningBroker,
   resetResolvedBrokerClients,
+  SigningBroker,
   SigningBrokerClient,
-  SigningBrokerError,
   type SigningBrokerServerHandle,
   startSigningBrokerServer,
 } from '../signing-broker.js';
 
 const execFileAsync = promisify(execFile);
 
-/** Recursively list all relative file paths under `root`. */
+/** Recursively list relative file paths under `root` for private-key-on-disk assertions. */
 function listFilesRecursive(root: string, prefix = ''): string[] {
-  if (!existsSync(root)) return [];
-  const entries = readdirSync(root, { withFileTypes: true });
   const out: string[] = [];
-  for (const entry of entries) {
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const full = join(root, entry.name);
     if (entry.isDirectory()) {
@@ -84,9 +87,9 @@ function listFilesRecursive(root: string, prefix = ''): string[] {
 }
 
 /**
- * Send one raw JSON-RPC line to the broker socket from a SEPARATE real OS
- * child process (`process.execPath`), so the broker observes a distinct OS
- * kernel peer PID.
+ * Send one raw JSON-RPC line to `socketPath` from a SEPARATE real OS child
+ * process (`process.execPath`), so the broker observes a distinct OS child PID
+ * whose parent is this worker process.
  */
 async function sendFromChildProcess(
   socketPath: string,
@@ -121,14 +124,16 @@ async function sendFromChildProcess(
   return JSON.parse(stdout) as { childPid: number; response: Record<string, unknown> };
 }
 
-describe('per-agent signing identities and signing broker (T15383)', () => {
+describe('process-tree-bound per-agent signing broker (T15383)', () => {
   let tmpDir: string;
   let server: SigningBrokerServerHandle | null = null;
+  let dbEnv: TestDbEnv | null = null;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), 'cleo-broker-'));
     vi.stubEnv('CLEO_DIR', join(tmpDir, '.cleo'));
     vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
     resetResolvedBrokerClients();
   });
 
@@ -139,580 +144,622 @@ describe('per-agent signing identities and signing broker (T15383)', () => {
       await server.close();
       server = null;
     }
+    if (dbEnv) {
+      await dbEnv.cleanup();
+      dbEnv = null;
+    }
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('AC1: gives every lead, worker, and verifier its own unique Ed25519 key bound to its session', async () => {
-    const socketPath = join(tmpDir, 'run', 'broker.sock');
-    const uid = process.getuid?.() ?? 0;
+  it('two consecutive real OS subprocesses from one worker both sign as that worker (no env bearer tokens)', async () => {
+    if (process.platform === 'win32') return;
+    const socketPath = join(tmpDir, 'private-broker', 'broker.sock');
+    const rootStartTime = await readProcessStartTimeForBroker(process.pid);
+    expect(rootStartTime).toBeTruthy();
+
+    // Real OS peer-credential resolution + real OS process-tree walk!
     server = await startSigningBrokerServer({
       socketPath,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
+      removeDirOnClose: true,
     });
-    const adminClient = new SigningBrokerClient({ socketPath, sessionToken: server.adminToken });
 
-    const lead = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100001_aa0001',
-      agentId: 'cleocode-lead',
-      role: 'lead',
-      projectRoot: tmpDir,
-    });
-    const workerA = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100002_bb0002',
-      agentId: 'agent-t15383',
+    // Register THIS process as a worker harness root (no bearer token in env!).
+    const adminClient = new SigningBrokerClient({ socketPath, adminToken: server.adminToken });
+    const worker = await adminClient.registerSession({
+      sessionId: 'ses_20261221120001_wrk001',
+      agentId: 'agent-worker-subprocs',
       role: 'worker',
-      parentSessionId: lead.identity.sessionId,
-      projectRoot: tmpDir,
-    });
-    const workerB = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100003_cc0003',
-      agentId: 'agent-t15384',
-      role: 'worker',
-      parentSessionId: lead.identity.sessionId,
-      projectRoot: tmpDir,
-    });
-    const verifier = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100004_dd0004',
-      agentId: 'independent-verifier',
-      role: 'verifier',
+      rootPid: process.pid,
+      rootStartTime: rootStartTime!,
       projectRoot: tmpDir,
     });
 
-    const pubkeys = new Set([
+    // Subprocess 1 (first short-lived `cleo` command spawned by the worker).
+    const first = await sendFromChildProcess(socketPath, {
+      op: 'sign',
+      payload: 'first-cleo-command',
+    });
+    // Subprocess 2 (second short-lived `cleo` command spawned by the SAME worker).
+    const second = await sendFromChildProcess(socketPath, {
+      op: 'sign',
+      payload: 'second-cleo-command',
+    });
+
+    expect(first.childPid).not.toBe(process.pid);
+    expect(second.childPid).not.toBe(process.pid);
+    expect(second.childPid).not.toBe(first.childPid);
+
+    expect(first.response['ok']).toBe(true);
+    expect(second.response['ok']).toBe(true);
+    const sig1 = first.response['data'] as { sessionId: string; pub: string; role: string };
+    const sig2 = second.response['data'] as { sessionId: string; pub: string; role: string };
+    expect(sig1.sessionId).toBe('ses_20261221120001_wrk001');
+    expect(sig2.sessionId).toBe('ses_20261221120001_wrk001');
+    expect(sig1.pub).toBe(worker.identity.pubkeyHex);
+    expect(sig2.pub).toBe(worker.identity.pubkeyHex);
+    expect(sig1.role).toBe('worker');
+    expect(sig2.role).toBe('worker');
+
+    // Socket directory is 0o700 and socket is 0o600; private dir removed on close.
+    expect(statSync(join(tmpDir, 'private-broker')).mode & 0o777).toBe(0o700);
+    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+    await server.close();
+    server = null;
+    expect(existsSync(socketPath)).toBe(false);
+    expect(existsSync(join(tmpDir, 'private-broker'))).toBe(false);
+  });
+
+  it('a worker cannot sign as its lead or as a sibling, and cannot escalate registration/revocation', async () => {
+    const uid = process.getuid?.() ?? 0;
+    // Simulated process tree:
+    //   100 (lead, t=1000)
+    //     ├── 150 (lead's cleo subprocess, t=1100)
+    //     ├── 200 (worker A root, t=1200) -> 201 (worker A's cleo, t=1300)
+    //     ├── 300 (worker B sibling root, t=1250) -> 301 (worker B's cleo, t=1350)
+    //     └── 400 (verifier root, t=1400) -> 401 (verifier's cleo, t=1450)
+    //   999 (racing same-user process, ppid=1, t=1500)
+    const tree = new Map<number, ProcessNodeInfo>([
+      [1, { pid: 1, ppid: 0, startTime: '1', uid: 0 }],
+      [100, { pid: 100, ppid: 1, startTime: '1000', uid }],
+      [150, { pid: 150, ppid: 100, startTime: '1100', uid }],
+      [200, { pid: 200, ppid: 100, startTime: '1200', uid }],
+      [201, { pid: 201, ppid: 200, startTime: '1300', uid }],
+      [300, { pid: 300, ppid: 100, startTime: '1250', uid }],
+      [301, { pid: 301, ppid: 300, startTime: '1350', uid }],
+      [400, { pid: 400, ppid: 100, startTime: '1400', uid }],
+      [401, { pid: 401, ppid: 400, startTime: '1450', uid }],
+      [999, { pid: 999, ppid: 1, startTime: '1500', uid }],
+    ]);
+
+    const { broker, adminToken } = createSigningBroker({
+      expectedUid: uid,
+      processTreeReader: (pid) => tree.get(pid) ?? null,
+    });
+
+    // Broker owner registers lead root.
+    const lead = await broker.registerSession(
+      {
+        sessionId: 'ses_lead',
+        agentId: 'cleocode-lead',
+        role: 'lead',
+        rootPid: 100,
+        rootStartTime: '1000',
+      },
+      { adminToken, peer: { pid: 100, uid } },
+    );
+
+    // Lead subprocess (pid 150) registers workers A, B and verifier WITHOUT any adminToken!
+    const workerA = await broker.registerSession(
+      {
+        sessionId: 'ses_worker_a',
+        agentId: 'worker-a',
+        role: 'worker',
+        rootPid: 200,
+        rootStartTime: '1200',
+        parentSessionId: lead.identity.sessionId,
+      },
+      { peer: { pid: 150, uid } },
+    );
+    const workerB = await broker.registerSession(
+      {
+        sessionId: 'ses_worker_b',
+        agentId: 'worker-b',
+        role: 'worker',
+        rootPid: 300,
+        rootStartTime: '1250',
+        parentSessionId: lead.identity.sessionId,
+      },
+      { peer: { pid: 150, uid } },
+    );
+    const verifier = await broker.registerSession(
+      {
+        sessionId: 'ses_verifier',
+        agentId: 'verifier-1',
+        role: 'verifier',
+        rootPid: 400,
+        rootStartTime: '1400',
+        parentSessionId: lead.identity.sessionId,
+      },
+      { peer: { pid: 150, uid } },
+    );
+
+    // All four keys are distinct.
+    const pubs = new Set([
       lead.identity.pubkeyHex,
       workerA.identity.pubkeyHex,
       workerB.identity.pubkeyHex,
       verifier.identity.pubkeyHex,
     ]);
-    const tokens = new Set([
-      lead.bootstrapToken,
-      workerA.bootstrapToken,
-      workerB.bootstrapToken,
-      verifier.bootstrapToken,
+    expect(pubs.size).toBe(4);
+
+    // Worker A's subprocess (pid 201) ALWAYS signs as Worker A (nearest ancestor), never Lead or Worker B.
+    const sigA = await broker.signForPeer({ pid: 201, uid }, 'patch-A');
+    const sigB = await broker.signForPeer({ pid: 301, uid }, 'patch-B');
+    const sigV = await broker.signForPeer({ pid: 401, uid }, 'verdict-A');
+    const sigL = await broker.signForPeer({ pid: 150, uid }, 'lead-approval');
+
+    expect(sigA.sessionId).toBe('ses_worker_a');
+    expect(sigB.sessionId).toBe('ses_worker_b');
+    expect(sigV.sessionId).toBe('ses_verifier');
+    expect(sigL.sessionId).toBe('ses_lead');
+    expect(areDistinctSigningIdentities(sigA, sigV)).toBe(true);
+    expect(areDistinctSigningIdentities(sigA, sigB)).toBe(true);
+    expect(areDistinctSigningIdentities(sigA, sigL)).toBe(true);
+
+    // Worker A explicitly asking to sign as lead or sibling is refused.
+    await expect(
+      broker.signForPeer({ pid: 201, uid }, 'forged-lead', { expectedSessionId: 'ses_lead' }),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_MISMATCH' });
+    await expect(
+      broker.signForPeer({ pid: 201, uid }, 'forged-sibling', {
+        expectedSessionId: 'ses_worker_b',
+      }),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_MISMATCH' });
+
+    // Worker A cannot register another root or revoke lead/sibling.
+    await expect(
+      broker.registerSession(
+        {
+          sessionId: 'ses_rogue',
+          agentId: 'rogue',
+          role: 'worker',
+          rootPid: 999,
+          rootStartTime: '1500',
+        },
+        { peer: { pid: 201, uid } },
+      ),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_ADMIN_REQUIRED' });
+    await expect(
+      broker.revokeSession('ses_lead', { peer: { pid: 201, uid } }),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_ADMIN_REQUIRED' });
+
+    // Racing same-user process (pid 999, no registered ancestor) is REFUSED on sign, whoami, and listIdentities!
+    await expect(broker.signForPeer({ pid: 999, uid }, 'race-attempt')).rejects.toMatchObject({
+      code: 'E_SIGNING_UNAUTHORIZED',
+    });
+    await expect(broker.whoamiForPeer({ pid: 999, uid })).rejects.toMatchObject({
+      code: 'E_SIGNING_UNAUTHORIZED',
+    });
+    await expect(broker.listIdentitiesForCaller({ peer: { pid: 999, uid } })).rejects.toMatchObject(
+      { code: 'E_SIGNING_UNAUTHORIZED' },
+    );
+
+    // Foreign OS UID is always refused.
+    await expect(broker.signForPeer({ pid: 201, uid: uid + 1 }, 'wrong-uid')).rejects.toMatchObject(
+      {
+        code: 'E_SIGNING_PEER_MISMATCH',
+      },
+    );
+  });
+
+  it('refuses a reused PID with a different start time (both recycled root PID and recycled intermediate parent)', async () => {
+    const uid = process.getuid?.() ?? 0;
+    const tree = new Map<number, ProcessNodeInfo>([
+      [1, { pid: 1, ppid: 0, startTime: '1', uid: 0 }],
+      [500, { pid: 500, ppid: 1, startTime: '2000', uid }],
+      [501, { pid: 501, ppid: 500, startTime: '2100', uid }],
     ]);
 
-    expect(pubkeys.size).toBe(4);
-    expect(tokens.size).toBe(4);
-    for (const pk of pubkeys) {
-      expect(pk).toMatch(/^[0-9a-f]{64}$/);
-    }
-
-    // Re-registering an existing session (hijack attempt) is refused.
-    await expect(
-      adminClient.registerSession(server.adminToken, {
-        sessionId: lead.identity.sessionId,
-        agentId: 'hijacker',
-        role: 'worker',
-      }),
-    ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_EXISTS' });
-
-    // Exchange one-time bootstrap tokens and verify separation of duties.
-    const workerClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: workerA.bootstrapToken,
-    });
-    const verifierClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: verifier.bootstrapToken,
-    });
-    const produced = await workerClient.sign('artifact:sha256:abc');
-    const verified = await verifierClient.sign('verdict:pass:abc');
-    const selfBless = await workerClient.sign('verdict:pass:abc');
-
-    expect(areDistinctSigningIdentities(produced, verified)).toBe(true);
-    expect(areDistinctSigningIdentities(produced, selfBless)).toBe(false);
-  });
-
-  it('AC2: enforces real OS peer (pid, uid) binding across separate OS processes, one-time bootstrap exchange, and short TTL', async () => {
-    if (process.platform === 'win32') return;
-
-    const socketPath = join(tmpDir, 'run', 'peer-broker.sock');
-    // Uses the REAL OS kernel peer credential resolver (no mock!).
-    server = await startSigningBrokerServer({ socketPath });
-
-    // Register lead session via broker in-process (admin).
-    const leadReg = await server.broker.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100050_lead50',
-      agentId: 'cleocode-lead',
-      role: 'lead',
-      projectRoot: tmpDir,
-    });
-
-    // 1. Direct sign with unexchanged bootstrapToken MUST be refused.
-    const directAttempt = await sendFromChildProcess(socketPath, {
-      op: 'sign',
-      token: leadReg.bootstrapToken,
-      payload: 'premature-sign',
-    });
-    expect(directAttempt.response).toMatchObject({
-      ok: false,
-      code: 'E_SIGNING_EXCHANGE_REQUIRED',
-    });
-
-    // 2. Real OS child process A (lead) exchanges bootstrapToken ONCE and signs inside the SAME process.
-    const leadFlowScript = `
-      const net = require('node:net');
-      const sock = process.argv[1];
-      const bootstrap = process.argv[2];
-      function rpc(req) {
-        return new Promise((resolve, reject) => {
-          const c = net.createConnection(sock);
-          let buf = '';
-          c.setEncoding('utf8');
-          c.once('connect', () => c.write(JSON.stringify(req) + '\\n'));
-          c.on('data', (ch) => {
-            buf += ch;
-            const i = buf.indexOf('\\n');
-            if (i !== -1) { c.end(); resolve(JSON.parse(buf.slice(0, i))); }
-          });
-          c.once('error', reject);
-        });
-      }
-      (async () => {
-        const ex1 = await rpc({ op: 'exchange', bootstrapToken: bootstrap });
-        const ex2 = await rpc({ op: 'exchange', bootstrapToken: bootstrap });
-        const signed = ex1.ok ? await rpc({ op: 'sign', token: ex1.data.sessionToken, payload: 'lead-act' }) : null;
-        process.stdout.write(JSON.stringify({ pid: process.pid, ex1, ex2, signed }));
-      })().catch((e) => { process.stderr.write(String(e)); process.exit(1); });
-    `;
-    const { stdout } = await execFileAsync(
-      process.execPath,
-      ['-e', leadFlowScript, socketPath, leadReg.bootstrapToken],
-      { encoding: 'utf8', timeout: 15_000 },
-    );
-    const leadResult = JSON.parse(stdout) as {
-      pid: number;
-      ex1: { ok: boolean; data?: { sessionToken: string; identity: { boundPid: number } } };
-      ex2: { ok: boolean; code?: string };
-      signed: { ok: boolean; data?: { sessionId: string; pub: string } };
-    };
-
-    // Exchange succeeded and bound to the REAL OS PID of child process A.
-    expect(leadResult.ex1.ok).toBe(true);
-    expect(leadResult.ex1.data?.identity.boundPid).toBe(leadResult.pid);
-    // Second exchange of the same bootstrap token is REFUSED (one-time use!).
-    expect(leadResult.ex2).toMatchObject({ ok: false, code: 'E_SIGNING_BOOTSTRAP_CONSUMED' });
-    // Child A signed cleanly under its own OS peer PID.
-    expect(leadResult.signed.ok).toBe(true);
-    expect(leadResult.signed.data?.sessionId).toBe(leadReg.identity.sessionId);
-
-    // 3. Separate REAL OS child process B (workerPid !== leadPid) tries to use Child A's leaked sessionToken.
-    const leakedSessionToken = leadResult.ex1.data!.sessionToken;
-    const workerAttempt = await sendFromChildProcess(socketPath, {
-      op: 'sign',
-      token: leakedSessionToken,
-      payload: 'stolen-lead-act',
-    });
-    expect(workerAttempt.childPid).not.toBe(leadResult.pid);
-    expect(workerAttempt.response).toMatchObject({
-      ok: false,
-      code: 'E_SIGNING_PEER_MISMATCH',
-    });
-  });
-
-  it('AC2: enforces TTL expiry, foreign UID refusal, authenticated listIdentities, and non-socket safety', async () => {
-    let nowMs = Date.parse('2026-12-21T10:00:00.000Z');
-    const uid = process.getuid?.() ?? 0;
-    let fakePeer = { pid: process.pid, uid };
-
-    // Non-socket regular file MUST NOT be removed or overwritten by startSigningBrokerServer.
-    const decoyFile = join(tmpDir, 'important.txt');
-    writeFileSync(decoyFile, 'do-not-delete', 'utf8');
-    await expect(startSigningBrokerServer({ socketPath: decoyFile })).rejects.toMatchObject({
-      code: 'E_SIGNING_BAD_REQUEST',
-    });
-    expect(await readFile(decoyFile, 'utf8')).toBe('do-not-delete');
-
-    const socketPath = join(tmpDir, 'run', 'ttl-broker.sock');
-    server = await startSigningBrokerServer({
-      socketPath,
+    const { broker, adminToken } = createSigningBroker({
       expectedUid: uid,
-      defaultBootstrapTtlMs: 5_000,
-      defaultSessionTokenTtlMs: 10_000,
-      now: () => new Date(nowMs),
-      peerCredentialsResolver: async () => fakePeer,
+      processTreeReader: (pid) => tree.get(pid) ?? null,
     });
 
-    const adminClient = new SigningBrokerClient({ socketPath, sessionToken: server.adminToken });
-    const unauthClient = new SigningBrokerClient({ socketPath });
+    await broker.registerSession(
+      {
+        sessionId: 'ses_original_500',
+        agentId: 'worker-500',
+        role: 'worker',
+        rootPid: 500,
+        rootStartTime: '2000',
+      },
+      { adminToken, peer: { pid: 500, uid } },
+    );
 
-    // Unauthenticated registry reads (listIdentities / getIdentity / lookupByPubkey) are REFUSED.
-    await expect(unauthClient.listIdentities()).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
-    await expect(unauthClient.getIdentity('ses_any')).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
-    await expect(unauthClient.lookupByPubkey('00'.repeat(32))).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
+    // Original worker child signs cleanly.
+    const okSig = await broker.signForPeer({ pid: 501, uid }, 'valid-act');
+    expect(okSig.sessionId).toBe('ses_original_500');
 
-    // Expired bootstrap token is REFUSED.
-    const expiredReg = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100060_exp001',
-      agentId: 'agent-exp',
-      role: 'worker',
-    });
-    nowMs += 6_000;
-    const expiredClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: expiredReg.bootstrapToken,
-    });
-    await expect(expiredClient.sign('too-late')).rejects.toMatchObject({
-      code: 'E_SIGNING_BOOTSTRAP_EXPIRED',
-    });
-
-    // Active session token expires past its short TTL, and renew rotates before expiry.
-    const liveReg = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100061_live01',
-      agentId: 'agent-live',
-      role: 'worker',
-    });
-    const liveClient = new SigningBrokerClient({ socketPath });
-    const exchanged = await liveClient.exchangeBootstrapToken(liveReg.bootstrapToken);
-    expect(exchanged.identity.boundPid).toBe(process.pid);
-
-    // Renew works before TTL and invalidates the previous token.
-    nowMs += 4_000;
-    const renewed = await liveClient.renewSessionToken();
-    expect(renewed.sessionToken).not.toBe(exchanged.sessionToken);
-    const staleClient = new SigningBrokerClient({
-      socketPath,
-      sessionToken: exchanged.sessionToken,
-    });
-    await expect(staleClient.sign('old-token')).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
-
-    // Foreign UID is REFUSED even with valid token.
-    fakePeer = { pid: process.pid, uid: uid + 999 };
-    await expect(liveClient.sign('foreign-uid')).rejects.toMatchObject({
+    // Case 1: PID 500 exits and the OS recycles PID 500 with a NEW start time (9000).
+    tree.set(500, { pid: 500, ppid: 1, startTime: '9000', uid });
+    tree.set(600, { pid: 600, ppid: 500, startTime: '9100', uid });
+    await expect(broker.signForPeer({ pid: 500, uid }, 'recycled-root')).rejects.toMatchObject({
       code: 'E_SIGNING_PEER_MISMATCH',
     });
-    fakePeer = { pid: process.pid, uid };
+    await expect(
+      broker.signForPeer({ pid: 600, uid }, 'child-of-recycled-root'),
+    ).rejects.toMatchObject({
+      code: 'E_SIGNING_PEER_MISMATCH',
+    });
 
-    // Advancing past renewed session TTL expires the token.
-    nowMs += 11_000;
-    await expect(liveClient.sign('after-ttl')).rejects.toMatchObject({
-      code: 'E_SIGNING_TOKEN_EXPIRED',
+    // Case 2: Recycled intermediate parent hop (parent pid 700 started AFTER child pid 701 forked).
+    tree.set(500, { pid: 500, ppid: 1, startTime: '2000', uid });
+    tree.set(700, { pid: 700, ppid: 500, startTime: '5000', uid });
+    tree.set(701, { pid: 701, ppid: 700, startTime: '3000', uid }); // child older than parent!
+    await expect(
+      broker.signForPeer({ pid: 701, uid }, 'recycled-intermediate-ppid'),
+    ).rejects.toMatchObject({
+      code: 'E_SIGNING_PEER_MISMATCH',
+    });
+
+    // Case 3: Peer PID recycled between socket accept (`pidStartTime='2100'`) and tree walk (`startTime='8888'`).
+    tree.set(501, { pid: 501, ppid: 500, startTime: '8888', uid });
+    await expect(
+      broker.signForPeer(
+        { pid: 501, uid, pidStartTime: '2100' },
+        'recycled-between-accept-and-walk',
+      ),
+    ).rejects.toMatchObject({
+      code: 'E_SIGNING_PEER_MISMATCH',
     });
   });
 
-  it('AC2: refuses raw same-user keychain persistence and keeps private keys strictly in broker RAM', async () => {
-    // Linux has no per-binary keychain item ACL -> unconditionally refused.
-    expect(detectOsKeychainSupport({ platform: 'linux' }).supported).toBe(false);
+  it('Linux peer resolution (stub /proc): resolves exact paired peer inode and refuses when ss pairing is unavailable', async () => {
+    const procRoot = join(tmpDir, 'fake-proc');
+    const socketPath = '/run/user/1000/cleo/signing-broker/broker.sock';
+
+    // Build a realistic stub /proc tree with TWO concurrent same-UID processes
+    // (lead pid=1001 holding socket:[20002] and worker pid=1002 holding socket:[30003])
+    // both connected to `socketPath`, while server fd 12 holds socket:[10001] paired
+    // exclusively with worker's socket:[30003].
+    mkdirSync(join(procRoot, 'self', 'fd'), { recursive: true });
+    mkdirSync(join(procRoot, 'net'), { recursive: true });
+    mkdirSync(join(procRoot, '1001', 'fd'), { recursive: true });
+    mkdirSync(join(procRoot, '1002', 'fd'), { recursive: true });
+
+    symlinkSync('socket:[10001]', join(procRoot, 'self', 'fd', '12'));
+    symlinkSync('socket:[20002]', join(procRoot, '1001', 'fd', '4'));
+    symlinkSync('socket:[30003]', join(procRoot, '1002', 'fd', '5'));
+
+    // /proc/net/unix with server accepted socket (St=03, inode=10001) + another client socket on same path.
+    writeFileSync(
+      join(procRoot, 'net', 'unix'),
+      [
+        'Num       RefCount Protocol Flags    Type St Inode Path',
+        `ffff888000000001: 00000002 00000000 00010000 0001 01 9999 ${socketPath}`,
+        `ffff888000000002: 00000003 00000000 00000000 0001 03 10001 ${socketPath}`,
+        `ffff888000000003: 00000003 00000000 00000000 0001 03 20002 ${socketPath}`,
+        `ffff888000000004: 00000003 00000000 00000000 0001 03 30003 ${socketPath}`,
+      ].join('\n'),
+    );
+
+    // /proc/<pid>/status (Uid: real eff saved fs) and /proc/<pid>/stat (comm with parens + spaces, field 4=ppid, field 22=starttime).
+    const makeStat = (pid: number, comm: string, ppid: number, startTime: number): string => {
+      // Fields 3..21 = state(3), ppid(4), pgrp(5)..nice(19), num_threads(20), itrealvalue(21), starttime(22)
+      const fillers = new Array(17).fill('0').join(' ');
+      return `${pid} (${comm}) S ${ppid} ${fillers} ${startTime} 12345 100`;
+    };
+    writeFileSync(join(procRoot, '1001', 'status'), 'Name:\tlead\nUid:\t1000\t1000\t1000\t1000\n');
+    writeFileSync(join(procRoot, '1001', 'stat'), makeStat(1001, 'claude (lead)', 1, 55000));
+    writeFileSync(
+      join(procRoot, '1002', 'status'),
+      'Name:\tworker\nUid:\t1000\t1000\t1000\t1000\n',
+    );
+    writeFileSync(join(procRoot, '1002', 'stat'), makeStat(1002, 'node worker', 1001, 66000));
+
+    // Verify `/proc/<pid>/stat` parser handles parentheses/spaces in `comm` and extracts field 4 + field 22.
+    expect(readLinuxProcessNodeFromProc(1001, procRoot)).toEqual({
+      pid: 1001,
+      ppid: 1,
+      startTime: '55000',
+      uid: 1000,
+    });
+    expect(readLinuxProcessNodeFromProc(1002, procRoot)).toEqual({
+      pid: 1002,
+      ppid: 1001,
+      startTime: '66000',
+      uid: 1000,
+    });
+
+    // Exact bidirectional `ss` pairing: serverInode 10001 <-> peerInode 30003 (worker pid 1002, NOT lead pid 1001!).
+    const ssOutput = [
+      `u_str ESTAB 0 0 ${socketPath} 10001 * 30003 users:(("node",pid=999,fd=12))`,
+      `u_str ESTAB 0 0 * 30003 ${socketPath} 10001 users:(("node",pid=1002,fd=5))`,
+      `u_str ESTAB 0 0 * 20002 ${socketPath} 10099 users:(("claude",pid=1001,fd=4))`,
+    ].join('\n');
+
+    const resolved = await resolveLinuxPeerCredentialsFromProc(12, socketPath, {
+      procRoot,
+      execSs: async () => ssOutput,
+    });
+    expect(resolved).toEqual({ pid: 1002, uid: 1000, pidStartTime: '66000' });
+
+    // Even if `ss` omits `users:(...)`, exact `peerInode` 30003 resolves ONLY pid 1002 via `/proc/<pid>/fd`.
+    const ssNoUsers = [
+      `u_str ESTAB 0 0 ${socketPath} 10001 * 30003`,
+      `u_str ESTAB 0 0 * 30003 ${socketPath} 10001`,
+    ].join('\n');
+    expect(
+      await resolveLinuxPeerCredentialsFromProc(12, socketPath, {
+        procRoot,
+        execSs: async () => ssNoUsers,
+      }),
+    ).toEqual({ pid: 1002, uid: 1000, pidStartTime: '66000' });
+
+    // When `ss` is absent / returns null, NEVER guess "first same-UID process with any socket on the path" — refuse!
+    expect(
+      await resolveLinuxPeerCredentialsFromProc(12, socketPath, {
+        procRoot,
+        execSs: async () => null,
+      }),
+    ).toBeNull();
+
+    // When `ss` has a one-sided/spoofed row without a reciprocal match, refuse!
+    expect(
+      await resolveLinuxPeerCredentialsFromProc(12, socketPath, {
+        procRoot,
+        execSs: async () => `u_str ESTAB 0 0 ${socketPath} 10001 * 30003`,
+      }),
+    ).toBeNull();
+  });
+
+  it('refuses raw same-user keychain persistence, non-socket paths, and keeps keys strictly in broker RAM', async () => {
     expect(() => new OsKeychainKeyStore({ platform: 'linux' })).toThrow(
       KeychainPersistenceUnsupportedError,
     );
-
-    // macOS without a dedicated signed broker binary -> unconditionally refused.
-    expect(detectOsKeychainSupport({ platform: 'darwin' }).supported).toBe(false);
+    expect(
+      () =>
+        new OsKeychainKeyStore({
+          platform: 'darwin',
+          trustedBrokerBinaryPath: '/usr/local/bin/node',
+        }),
+    ).toThrow(KeychainPersistenceUnsupportedError);
     expect(() => new OsKeychainKeyStore({ platform: 'darwin' })).toThrow(
       KeychainPersistenceUnsupportedError,
     );
 
-    // macOS with shared runtime binary (`node`, `bun`, `sh`) -> unconditionally refused.
-    for (const sharedBin of ['/usr/local/bin/node', '/opt/homebrew/bin/bun', '/bin/sh']) {
-      expect(
-        detectOsKeychainSupport({ platform: 'darwin', trustedBrokerBinaryPath: sharedBin })
-          .supported,
-      ).toBe(false);
-      expect(
-        () => new OsKeychainKeyStore({ platform: 'darwin', trustedBrokerBinaryPath: sharedBin }),
-      ).toThrow(KeychainPersistenceUnsupportedError);
-    }
-
-    // Default broker stores ZERO private key files anywhere on disk.
-    const socketPath = join(tmpDir, 'run', 'ram-only.sock');
-    const uid = process.getuid?.() ?? 0;
-    server = await startSigningBrokerServer({
-      socketPath,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
+    // Non-socket file refusal before broker bind.
+    const regularFile = join(tmpDir, 'do-not-delete.txt');
+    writeFileSync(regularFile, 'important-data');
+    await expect(startSigningBrokerServer({ socketPath: regularFile })).rejects.toMatchObject({
+      code: 'E_SIGNING_BAD_REQUEST',
     });
-    expect(server.broker.keyStoreKind).toBe('memory');
-    await server.broker.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100070_ram001',
-      agentId: 'cleocode-lead',
-      role: 'lead',
-    });
+    expect(existsSync(regularFile)).toBe(true);
 
-    if (process.platform !== 'win32') {
-      expect(statSync(join(tmpDir, 'run')).mode & 0o777).toBe(0o700);
-      expect(statSync(socketPath).mode & 0o777).toBe(0o600);
-    }
-    expect(listFilesRecursive(tmpDir)).toEqual(['run/ram-only.sock']);
-    expect(existsSync(join(tmpDir, '.cleo', 'keys', 'cleo-identity.json'))).toBe(false);
-  });
-
-  it('AC3/AC4: fails closed without a signing broker — never falls back to shared cleo-identity.json', async () => {
-    // Even if .cleo/keys/cleo-identity.json already exists on disk, agent signing MUST NOT use it.
-    await getCleoIdentity(tmpDir);
-    expect(existsSync(join(tmpDir, '.cleo', 'keys', 'cleo-identity.json'))).toBe(true);
-
-    const savedSocket = process.env[SIGNING_BROKER_SOCKET_ENV];
-    const savedToken = process.env[SIGNING_TOKEN_ENV];
-    const savedBoot = process.env[SIGNING_BOOTSTRAP_TOKEN_ENV];
-    delete process.env[SIGNING_BROKER_SOCKET_ENV];
-    delete process.env[SIGNING_TOKEN_ENV];
-    delete process.env[SIGNING_BOOTSTRAP_TOKEN_ENV];
-
-    try {
-      await expect(
-        appendSignedGateAuditLine(tmpDir, {
-          timestamp: '2026-12-21T10:00:00.000Z',
-          taskId: 'T15383',
-          gate: 'implemented',
-          action: 'set',
-          agent: 'worker',
-          sessionId: 'ses_20261221100080_no0001',
-          passed: true,
-          override: false,
-        }),
-      ).rejects.toMatchObject({ code: 'E_SIGNING_BROKER_REQUIRED' });
-
-      await expect(
-        prepareSignedSeverityAttestation(
-          {
-            timestamp: '2026-12-21T10:00:00.000Z',
-            taskId: 'T15383',
-            title: 'No fallback',
-            severity: 'P1',
-          },
-          { cwd: tmpDir },
-        ),
-      ).rejects.toThrow(/E_SIGNING_BROKER_REQUIRED/);
-
-      await expect(signPayloadForBoundSession('no-broker')).rejects.toMatchObject({
-        code: 'E_SIGNING_BROKER_REQUIRED',
-      });
-    } finally {
-      if (savedSocket !== undefined) process.env[SIGNING_BROKER_SOCKET_ENV] = savedSocket;
-      if (savedToken !== undefined) process.env[SIGNING_TOKEN_ENV] = savedToken;
-      if (savedBoot !== undefined) process.env[SIGNING_BOOTSTRAP_TOKEN_ENV] = savedBoot;
-    }
-  });
-
-  it('AC1/AC2/AC4: spawn provisioning mints one-time bootstrap token, attributes audit acts, and rejects cross-agent forgery', async () => {
-    const socketPath = join(tmpDir, 'run', 'audit-broker.sock');
+    // Memory-only broker writes ZERO key files anywhere under tmpDir.
+    const socketPath = join(tmpDir, 'ram-broker', 'broker.sock');
     const uid = process.getuid?.() ?? 0;
     const keyStore = new MemorySigningKeyStore();
     server = await startSigningBrokerServer({
       socketPath,
       keyStore,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: process.pid, uid, pidStartTime: '100' }),
+      processTreeReader: () => ({ pid: process.pid, ppid: 1, startTime: '100', uid }),
     });
-    const adminClient = new SigningBrokerClient({ socketPath, sessionToken: server.adminToken });
-
-    // Parent env has BOTH admin and parent tokens — child MUST receive neither.
-    const parentEnv: Record<string, string> = {
-      PATH: '/usr/bin',
-      [SIGNING_BROKER_SOCKET_ENV]: socketPath,
-      [SIGNING_ADMIN_TOKEN_ENV]: server.adminToken,
-      [SIGNING_TOKEN_ENV]: 'parent-session-token-must-not-leak',
-      [SIGNING_BOOTSTRAP_TOKEN_ENV]: 'parent-bootstrap-token-must-not-leak',
-    };
-    const sanitized = sanitizeChildSigningEnv(parentEnv);
-    expect(sanitized[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(sanitized[SIGNING_TOKEN_ENV]).toBeUndefined();
-    expect(sanitized[SIGNING_BOOTSTRAP_TOKEN_ENV]).toBeUndefined();
-
-    const lead = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100040_lead40',
-      agentId: 'cleocode-lead',
-      role: 'lead',
-      projectRoot: tmpDir,
-    });
-    const workerProvisioned = await provisionSpawnSigningIdentity({
-      sessionId: 'ses_20261221100041_work41',
-      agentId: 'agent-t15383',
+    const admin = new SigningBrokerClient({ socketPath, adminToken: server.adminToken });
+    await admin.registerSession({
+      sessionId: 'ses_ram_only',
+      agentId: 'worker-ram',
       role: 'worker',
-      parentSessionId: lead.identity.sessionId,
-      projectRoot: tmpDir,
-      env: parentEnv,
+      rootPid: process.pid,
+      rootStartTime: '100',
     });
-    expect(workerProvisioned).not.toBeNull();
-    expect(workerProvisioned!.env[SIGNING_BOOTSTRAP_TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
-    expect(workerProvisioned!.env[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(workerProvisioned!.env[SIGNING_TOKEN_ENV]).toBeUndefined();
+    expect(listFilesRecursive(tmpDir)).toEqual(['do-not-delete.txt', 'ram-broker/broker.sock']);
+    expect(existsSync(join(tmpDir, '.cleo', 'keys', 'cleo-identity.json'))).toBe(false);
+  });
 
-    // Merge child env and verify bootstrap token is cleared from env after first exchange.
-    const childEnv: Record<string, string | undefined> = mergeSanitizedChildSigningEnv(
-      parentEnv,
-      workerProvisioned!.env,
-    );
-    expect(childEnv[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(childEnv[SIGNING_TOKEN_ENV]).toBeUndefined();
+  it('agent signing fails closed without a broker (gate-audit, severity-attestation, engine-ops), while owner CLI severity keeps working', async () => {
+    // 1. Even if .cleo/keys/cleo-identity.json exists on disk, agent signing NEVER falls back to it.
+    await getCleoIdentity(tmpDir);
+    expect(existsSync(join(tmpDir, '.cleo', 'keys', 'cleo-identity.json'))).toBe(true);
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+    vi.stubEnv('CLEO_HOME', join(tmpDir, 'empty-home'));
 
-    const verifier = await adminClient.registerSession(server.adminToken, {
-      sessionId: 'ses_20261221100042_verf42',
-      agentId: 'independent-verifier',
-      role: 'verifier',
-      projectRoot: tmpDir,
-    });
-
-    const leadClient = new SigningBrokerClient({ socketPath, bootstrapToken: lead.bootstrapToken });
-    const workerClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV],
-      clearBootstrapFromEnv: childEnv,
-    });
-    const verifierClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: verifier.bootstrapToken,
-    });
-
-    // Worker cannot append a gate audit record claiming lead's sessionId.
-    await expect(
-      appendSignedGateAuditLine(
-        tmpDir,
-        {
-          timestamp: '2026-12-21T10:00:41.000Z',
-          taskId: 'T15383',
-          gate: 'qaPassed',
-          action: 'set',
-          agent: 'cleocode-lead',
-          sessionId: lead.identity.sessionId,
-          passed: true,
-          override: false,
-        },
-        workerClient,
-      ),
-    ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_MISMATCH' });
-
-    // Bootstrap token was scrubbed from childEnv immediately after first exchange!
-    expect(childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV]).toBeUndefined();
-
-    // Legitimate per-session signed acts succeed and carry distinct keys & session attribution.
-    const workerSig = await appendSignedGateAuditLine(
-      tmpDir,
+    // Owner CLI (NO CLEO_AGENT_ROLE, NO broker) STILL works for severity attestation via owner-key path.
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const ownerSev = await prepareSignedSeverityAttestation(
       {
-        timestamp: '2026-12-21T10:00:41.000Z',
+        timestamp: '2026-12-21T12:00:00.000Z',
+        taskId: 'T15383',
+        title: 'Owner CLI severity works without broker',
+        severity: 'P1',
+      },
+      { cwd: tmpDir },
+    );
+    expect(ownerSev._sig.sig).toMatch(/^[0-9a-f]{128}$/);
+
+    // Agent caller (CLEO_AGENT_ROLE=worker) with NO broker FAILS CLOSED on severity-attestation, gate-audit, signPayload, and engine-ops!
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+    await expect(
+      prepareSignedSeverityAttestation(
+        {
+          timestamp: '2026-12-21T12:00:00.000Z',
+          taskId: 'T15383',
+          title: 'Agent must fail closed',
+          severity: 'P1',
+        },
+        { cwd: tmpDir },
+      ),
+    ).rejects.toThrow(/E_SIGNING_BROKER_REQUIRED/);
+
+    await expect(
+      appendSignedGateAuditLine(tmpDir, {
+        timestamp: '2026-12-21T12:00:00.000Z',
         taskId: 'T15383',
         gate: 'implemented',
         action: 'set',
-        agent: 'agent-t15383',
-        sessionId: workerProvisioned!.identity.sessionId,
+        agent: 'worker',
+        sessionId: 'ses_no_broker',
         passed: true,
         override: false,
+      }),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_BROKER_REQUIRED' });
+
+    await expect(signPayloadForBoundSession('no-broker')).rejects.toMatchObject({
+      code: 'E_SIGNING_BROKER_REQUIRED',
+    });
+
+    // engine-ops.ts `validateGateVerify` fails closed (NOT warn) for an agent write with no broker, leaving DB untouched.
+    dbEnv = await createTestDb();
+    vi.stubEnv('CLEO_DIR', dbEnv.cleoDir);
+    await seedTasks(dbEnv.accessor, [
+      {
+        id: 'T901',
+        title: 'Fail-closed agent verify test',
+        status: 'active',
+        priority: 'medium',
       },
-      workerClient,
+    ]);
+    const verifyRes = await validateGateVerify(dbEnv.tempDir, {
+      taskId: 'T901',
+      gate: 'implemented',
+      value: false,
+      agent: 'worker-t901',
+      sessionId: 'ses_worker_t901',
+    });
+    expect(verifyRes.success).toBe(false);
+    expect(verifyRes.error?.code).toBe('E_SIGNING_BROKER_REQUIRED');
+  });
+
+  it('attributes multi-agent audit lines to single sessions and detects forged cross-agent signatures', async () => {
+    const socketPath = join(tmpDir, 'audit-broker', 'broker.sock');
+    const uid = process.getuid?.() ?? 0;
+    let activePeerPid = 200;
+    const tree = new Map<number, ProcessNodeInfo>([
+      [1, { pid: 1, ppid: 0, startTime: '1', uid: 0 }],
+      [100, { pid: 100, ppid: 1, startTime: '100', uid }],
+      [200, { pid: 200, ppid: 100, startTime: '200', uid }],
+      [300, { pid: 300, ppid: 100, startTime: '300', uid }],
+    ]);
+
+    server = await startSigningBrokerServer({
+      socketPath,
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: activePeerPid, uid }),
+      processTreeReader: (pid) => tree.get(pid) ?? null,
+    });
+    const adminClient = new SigningBrokerClient({ socketPath, adminToken: server.adminToken });
+
+    await adminClient.registerSession({
+      sessionId: 'ses_lead_audit',
+      agentId: 'lead-1',
+      role: 'lead',
+      rootPid: 100,
+      rootStartTime: '100',
+    });
+    await adminClient.registerSession({
+      sessionId: 'ses_worker_audit',
+      agentId: 'worker-1',
+      role: 'worker',
+      rootPid: 200,
+      rootStartTime: '200',
+    });
+    await adminClient.registerSession({
+      sessionId: 'ses_verifier_audit',
+      agentId: 'verifier-1',
+      role: 'verifier',
+      rootPid: 300,
+      rootStartTime: '300',
+    });
+
+    const client = new SigningBrokerClient({ socketPath });
+
+    activePeerPid = 200;
+    const workerSig = await appendSignedGateAuditLine(
+      tmpDir,
+      {
+        timestamp: '2026-12-21T12:00:01.000Z',
+        taskId: 'T15383',
+        gate: 'implemented',
+        action: 'set',
+        agent: 'worker-1',
+        sessionId: 'ses_worker_audit',
+        passed: false,
+        override: false,
+      },
+      client,
     );
+
+    activePeerPid = 300;
     const verifierSig = await appendSignedGateAuditLine(
       tmpDir,
       {
-        timestamp: '2026-12-21T10:00:42.000Z',
-        taskId: 'T15383',
-        gate: 'testsPassed',
-        action: 'set',
-        agent: 'independent-verifier',
-        sessionId: verifier.identity.sessionId,
-        passed: true,
-        override: false,
-      },
-      verifierClient,
-    );
-    const leadSig = await appendSignedGateAuditLine(
-      tmpDir,
-      {
-        timestamp: '2026-12-21T10:00:43.000Z',
+        timestamp: '2026-12-21T12:00:02.000Z',
         taskId: 'T15383',
         gate: 'qaPassed',
         action: 'set',
-        agent: 'cleocode-lead',
-        sessionId: lead.identity.sessionId,
+        agent: 'verifier-1',
+        sessionId: 'ses_verifier_audit',
         passed: true,
         override: false,
       },
-      leadClient,
+      client,
     );
-    expect(new Set([workerSig.pub, verifierSig.pub, leadSig.pub]).size).toBe(3);
 
-    // Severity attestation also signs via broker and carries session attribution.
-    const sev = await prepareSignedSeverityAttestation(
-      {
-        timestamp: '2026-12-21T10:00:43.000Z',
-        taskId: 'T15383',
-        title: 'Broker signed severity',
-        severity: 'P1',
-      },
-      { cwd: tmpDir, brokerClient: leadClient },
-    );
-    expect(sev.signerPub).toBe(lead.identity.pubkeyHex);
-    expect(sev._sig.sessionId).toBe(lead.identity.sessionId);
+    expect(workerSig.pub).not.toBe(verifierSig.pub);
 
-    // verifyAuditHistory auto-resolves live broker from env when options.registry is omitted!
-    const prevSock = process.env[SIGNING_BROKER_SOCKET_ENV];
-    const prevTok = process.env[SIGNING_TOKEN_ENV];
-    process.env[SIGNING_BROKER_SOCKET_ENV] = socketPath;
-    process.env[SIGNING_TOKEN_ENV] = server.adminToken;
-    try {
-      const autoReport = await verifyAuditHistory(tmpDir);
-      expect(autoReport.total).toBe(3);
-      expect(autoReport.verified).toBe(3);
-      expect(autoReport.attributed).toBe(3);
-      expect(autoReport.attributionFailures).toEqual([]);
-    } finally {
-      if (prevSock === undefined) delete process.env[SIGNING_BROKER_SOCKET_ENV];
-      else process.env[SIGNING_BROKER_SOCKET_ENV] = prevSock;
-      if (prevTok === undefined) delete process.env[SIGNING_TOKEN_ENV];
-      else process.env[SIGNING_TOKEN_ENV] = prevTok;
-    }
+    // verifyAuditHistory auto-resolves the live broker from CLEO_SIGNING_BROKER_SOCKET (zero bearer tokens!).
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, socketPath);
+    activePeerPid = 100;
+    const cleanReport = await verifyAuditHistory(tmpDir);
+    expect(cleanReport.total).toBe(2);
+    expect(cleanReport.verified).toBe(2);
+    expect(cleanReport.attributed).toBe(2);
+    expect(cleanReport.unattributed).toBe(0);
 
-    // Rogue self-signed cross-agent forgery appended to gates.jsonl is REJECTED.
-    const rogueKey = await identityFromSeed(new Uint8Array(32).fill(0xab));
-    const forgedRecord = {
-      action: 'set' as const,
-      agent: 'cleocode-lead',
-      gate: 'qaPassed',
-      override: false,
-      passed: true,
-      sessionId: lead.identity.sessionId,
-      taskId: 'T15383',
-      timestamp: '2026-12-21T10:00:44.000Z',
+    // Append a forged line claiming `ses_lead_audit` signed with a rogue key.
+    const rogue = await identityFromSeed(new Uint8Array(32).fill(0x99));
+    const auditPath = getGateAuditPath(tmpDir);
+    const lines = (await readFile(auditPath, 'utf8')).trim().split('\n');
+    const forgedObj = JSON.parse(lines[0]!) as Record<string, unknown>;
+    forgedObj['sessionId'] = 'ses_lead_audit';
+    forgedObj['_sig'] = {
+      sig: '0'.repeat(128),
+      pub: rogue.pubkeyHex,
+      sessionId: 'ses_lead_audit',
+      agentId: 'lead-1',
+      role: 'lead',
+      mode: 'raw',
+      signedAt: '2026-12-21T12:00:03.000Z',
     };
-    const forgedRawSig = await signAuditLine(rogueKey, JSON.stringify(forgedRecord));
-    await appendFile(
-      getGateAuditPath(tmpDir),
-      `${JSON.stringify({
-        ...forgedRecord,
-        _sig: {
-          ...forgedRawSig,
-          sessionId: lead.identity.sessionId,
-          agentId: 'cleocode-lead',
-          role: 'lead',
-          mode: 'raw',
-        },
-      })}\n`,
-      'utf8',
-    );
+    await appendFile(auditPath, `${JSON.stringify(forgedObj)}\n`, 'utf8');
 
-    const afterForgery = await verifyAuditHistory(tmpDir, { registry: adminClient });
-    expect(afterForgery.verified).toBe(3);
-    expect(afterForgery.attributed).toBe(3);
-    expect(afterForgery.unattributed).toBe(1);
-    expect(afterForgery.attributionFailures[0]?.reason).toBe('pubkey_session_mismatch');
-
-    // Revoking destroys private seed in RAM while keeping historical audit attribution.
-    const boundWorkerSig = await workerClient.sign('approve:goal-1');
     const snapshot = createPublicIdentityLookup(await adminClient.listIdentities());
-    const replayedAsLead = await attributeSignatureWithRegistry(
-      'approve:goal-1',
-      { ...boundWorkerSig, sessionId: lead.identity.sessionId, role: 'lead' },
+    const afterForge = await verifyAuditHistory(tmpDir, { registry: snapshot });
+    expect(afterForge.total).toBe(3);
+    expect(afterForge.attributed).toBe(2);
+    expect(afterForge.unattributed).toBe(1);
+    expect(afterForge.attributionFailures).toHaveLength(1);
+
+    // Direct attribution rejects rogue signature.
+    const attr = await attributeSignatureWithRegistry(
+      'payload',
+      {
+        sig: '0'.repeat(128),
+        pub: rogue.pubkeyHex,
+        sessionId: 'ses_lead_audit',
+        agentId: 'lead-1',
+        role: 'lead',
+        mode: 'session-bound',
+        signedAt: '2026-12-21T12:00:03.000Z',
+      },
       snapshot,
     );
-    expect(replayedAsLead.attributed).toBe(false);
-
-    await adminClient.revokeSession(server.adminToken, workerProvisioned!.identity.sessionId);
-    expect(await keyStore.hasSeed(workerProvisioned!.identity.sessionId)).toBe(false);
-    const postRevoke = await attributeSignatureWithRegistry(
-      'approve:goal-1',
-      boundWorkerSig,
-      adminClient,
-    );
-    expect(postRevoke.attributed).toBe(true);
+    expect(attr.attributed).toBe(false);
   });
 
   it('rejects short admin tokens on broker construction', () => {
-    expect(() => createSigningBroker({ adminToken: 'short' })).toThrow(SigningBrokerError);
+    expect(() => new SigningBroker({ adminToken: 'short' })).toThrow(/at least 16/);
   });
 });

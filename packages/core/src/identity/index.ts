@@ -1,6 +1,7 @@
 /**
- * `@cleocode/core/identity` — per-agent signing identities, signing broker,
- * OS peer-credential verification, and key-file permission enforcement (T947 · T15383).
+ * `@cleocode/core/identity` — per-agent signing identities, process-tree
+ * signing broker, OS peer-credential verification, and key-file permission
+ * enforcement (T947 · T15383).
  *
  * @task T947
  * @task T15383
@@ -42,14 +43,21 @@ export {
   type SigningKeyStore,
 } from './keychain-store.js';
 export {
+  isParentNewerThanChild,
+  type LinuxPeerResolutionOptions,
+  type ProcessTreeReader,
+  readLinuxProcessNodeFromProc,
+  readProcessNodeInfo,
+  readProcessStartTimeForBroker,
+  resolveLinuxPeerCredentialsFromProc,
   resolveSocketPeerCredentials,
   type SocketPeerCredentialsResolver,
 } from './peer-credentials.js';
 export {
   mergeSanitizedChildSigningEnv,
-  type ProvisionedSpawnSigningEnv,
-  type ProvisionSpawnSigningInput,
-  provisionSpawnSigningIdentity,
+  type RegisteredSpawnSigningRoot,
+  type RegisterSpawnSigningRootInput,
+  registerSpawnSigningRoot,
   sanitizeChildSigningEnv,
   signPayloadForBoundSession,
 } from './session-signing.js';
@@ -60,8 +68,10 @@ export {
   createPublicIdentityLookup,
   createSigningBroker,
   defaultSigningBrokerSocketPath,
+  getInProcessSigningBroker,
   resetResolvedBrokerClients,
   resolveBrokerClientFromEnv,
+  runDetachedSigningBrokerMain,
   SigningBroker,
   SigningBrokerClient,
   type SigningBrokerClientOptions,
@@ -70,5 +80,9 @@ export {
   type SigningBrokerServerHandle,
   type SigningBrokerServerOptions,
   type SignPayloadOptions,
+  type StartSigningBrokerServerOptions,
+  setInProcessSigningBroker,
+  spawnDetachedSigningBroker,
   startSigningBrokerServer,
+  verifySessionSignatureEnvelope,
 } from './signing-broker.js';

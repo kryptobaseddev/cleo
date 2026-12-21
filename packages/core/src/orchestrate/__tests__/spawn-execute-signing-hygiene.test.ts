@@ -1,25 +1,29 @@
 /**
- * Real `orchestrateSpawn` and `orchestrateSpawnExecute` signing token hygiene
- * tests (T15383 — adversarial review Finding 1).
+ * Real `orchestrateSpawn` and `orchestrateSpawnExecute` process-tree root
+ * registration (native + Orca worker dispatch) and zero-bearer-token hygiene
+ * tests (T15383).
  *
- * Uses the real task store, real `orchestrateSpawn` / `orchestrateSpawnExecute`,
- * and a real `startSigningBrokerServer` over Unix domain socket; only the
- * external adapter spawn / worktree checkout / composer are stubbed.
+ * Proves:
+ * 1. Native `orchestrateSpawnExecute` scrubs legacy bearer tokens from child
+ *    env, passes ONLY `CLEO_SIGNING_BROKER_SOCKET` (an address), and registers
+ *    the spawned child's root PID via `onProcessStarted` so the child can sign.
+ * 2. Orca worker dispatch (`launchRoutedOrcaWorker`) registers the Orca
+ *    worker's root PID on the broker so the Orca-dispatched worker can sign as
+ *    its own session (distinct from lead).
+ * 3. `orchestrateSpawn` JSON payload never leaks any signing token in
+ *    `data.worktreeEnv`.
  *
  * @task T15383
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CLEOSpawnAdapter, CLEOSpawnContext, SpawnResult } from '@cleocode/contracts';
-import {
-  SIGNING_ADMIN_TOKEN_ENV,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
-  SIGNING_BROKER_SOCKET_ENV,
-  SIGNING_TOKEN_ENV,
-} from '@cleocode/contracts/signing-identity.js';
+import type { OrcaRoutingAdapter } from '@cleocode/contracts/orca-execution.js';
+import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readProcessStartTimeForBroker } from '../../identity/peer-credentials.js';
 import {
   resetResolvedBrokerClients,
   SigningBrokerClient,
@@ -28,17 +32,25 @@ import {
 } from '../../identity/signing-broker.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 
-const { adapterSpawn, fakeAdapter, spawnWorktree, completeWorktreeForTask } = vi.hoisted(() => {
-  const spawn = vi.fn(
-    async (ctx: CLEOSpawnContext): Promise<SpawnResult> => ({
+const {
+  adapterSpawn,
+  fakeAdapter,
+  spawnWorktree,
+  completeWorktreeForTask,
+  launchRoutedOrcaWorker,
+} = vi.hoisted(() => {
+  const spawn = vi.fn(async (ctx: CLEOSpawnContext): Promise<SpawnResult> => {
+    await ctx.onProcessStarted?.(process.pid);
+    return {
       instanceId: 'inst-hygiene-1',
       taskId: ctx.taskId,
       providerId: 'fake-provider',
       status: 'completed',
       exitCode: 0,
       startTime: new Date().toISOString(),
-    }),
-  );
+      ownership: { mode: 'pgid', pid: process.pid, pgid: process.pid },
+    };
+  });
   const adapter: CLEOSpawnAdapter = {
     id: 'fake-adapter',
     providerId: 'fake-provider',
@@ -57,6 +69,7 @@ const { adapterSpawn, fakeAdapter, spawnWorktree, completeWorktreeForTask } = vi
       integration: null,
       reason: 'merged',
     })),
+    launchRoutedOrcaWorker: vi.fn(),
   };
 });
 
@@ -99,7 +112,12 @@ vi.mock('../worktree-complete.js', async (importOriginal) => ({
   completeWorktreeForTask,
 }));
 
-describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T15383)', () => {
+vi.mock('../orca-routing.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../orca-routing.js')>()),
+  launchRoutedOrcaWorker,
+}));
+
+describe('orchestrateSpawn & orchestrateSpawnExecute process-tree registration & hygiene (T15383)', () => {
   let env: TestDbEnv;
   let sockDir: string;
   let broker: SigningBrokerServerHandle | null = null;
@@ -115,8 +133,8 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
       {
         id: 'T001',
         title: 'Spawn signing test',
-        description: 'Verify signing token hygiene across spawn paths',
-        acceptance: ['Zero leaked tokens'],
+        description: 'Verify signing broker root registration and env hygiene',
+        acceptance: ['Worker signs via process tree with zero env tokens'],
         status: 'pending',
         priority: 'medium',
       },
@@ -127,12 +145,13 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
       branch: 'task/T001',
       projectHash: 'abc123',
       reused: false,
+      lock: { record: { token: 'lock-tok-1' } },
       envVars: {
         CLEO_WORKTREE_ROOT: join(env.tempDir, 'wt', 'T001'),
         CLEO_WORKTREE_BRANCH: 'task/T001',
-        [SIGNING_TOKEN_ENV]: 'must-be-scrubbed-from-worktreeEnv',
-        [SIGNING_ADMIN_TOKEN_ENV]: 'must-be-scrubbed-admin',
-        [SIGNING_BOOTSTRAP_TOKEN_ENV]: 'must-be-scrubbed-bootstrap',
+        CLEO_SIGNING_TOKEN: 'must-be-scrubbed-from-worktreeEnv',
+        CLEO_SIGNING_ADMIN_TOKEN: 'must-be-scrubbed-admin',
+        CLEO_SIGNING_BOOTSTRAP_TOKEN: 'must-be-scrubbed-bootstrap',
       },
       preamble: '',
       hookResults: [],
@@ -140,6 +159,7 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
     }));
     adapterSpawn.mockClear();
     completeWorktreeForTask.mockClear();
+    launchRoutedOrcaWorker.mockReset();
   });
 
   afterEach(async () => {
@@ -153,49 +173,14 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
     vi.unstubAllEnvs();
   });
 
-  it('non-admin spawn scrubs parent CLEO_SIGNING_TOKEN, ADMIN_TOKEN, and BOOTSTRAP_TOKEN from child env', async () => {
-    vi.stubEnv(SIGNING_TOKEN_ENV, 'parent-lead-live-session-token');
-    vi.stubEnv(SIGNING_ADMIN_TOKEN_ENV, 'parent-admin-secret');
-    vi.stubEnv(SIGNING_BOOTSTRAP_TOKEN_ENV, 'parent-bootstrap-secret');
-    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '');
+  it('native spawn scrubs legacy bearer tokens, passes only CLEO_SIGNING_BROKER_SOCKET, and registers root PID on broker', async () => {
+    if (process.platform === 'win32') return;
+    const socketPath = join(sockDir, 'broker', 'broker.sock');
+    broker = await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
 
-    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
-    const res = await orchestrateSpawnExecute('T001', 'fake-adapter', undefined, env.tempDir, 0, {
-      skipSessionCheck: true,
-    });
-    expect(res.success).toBe(true);
-    expect(adapterSpawn).toHaveBeenCalledTimes(1);
-
-    const spawnCtx = adapterSpawn.mock.calls[0]![0] as CLEOSpawnContext;
-    const childEnv = spawnCtx.options?.env ?? {};
-    // All three sensitive keys are explicitly cleared (empty string / absent), never holding parent secrets.
-    expect(childEnv[SIGNING_TOKEN_ENV] ?? '').toBe('');
-    expect(childEnv[SIGNING_ADMIN_TOKEN_ENV] ?? '').toBe('');
-    expect(childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV] ?? '').toBe('');
-    const serialized = JSON.stringify(spawnCtx);
-    expect(serialized).not.toContain('parent-lead-live-session-token');
-    expect(serialized).not.toContain('parent-admin-secret');
-    expect(serialized).not.toContain('parent-bootstrap-secret');
-  });
-
-  it('broker-backed spawn mints a distinct child bootstrap token and strips parent/admin secrets', async () => {
-    const socketPath = join(sockDir, 'broker.sock');
-    const uid = process.getuid?.() ?? 0;
-    broker = await startSigningBrokerServer({
-      socketPath,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
-    });
-
-    // Simulate parent lead having its own session token + admin token in process.env.
-    const adminClient = new SigningBrokerClient({ socketPath });
-    const leadProvisioned = await adminClient.registerSession(broker.adminToken, {
-      sessionId: 'ses_lead_parent_001',
-      agentId: 'lead-parent',
-      role: 'lead',
-    });
-    vi.stubEnv(SIGNING_TOKEN_ENV, 'parent-lead-session-secret');
-    vi.stubEnv(SIGNING_ADMIN_TOKEN_ENV, broker.adminToken);
-    vi.stubEnv(SIGNING_BOOTSTRAP_TOKEN_ENV, leadProvisioned.bootstrapToken);
+    vi.stubEnv('CLEO_SIGNING_TOKEN', 'legacy-parent-token');
+    vi.stubEnv('CLEO_SIGNING_ADMIN_TOKEN', 'legacy-admin-token');
+    vi.stubEnv('CLEO_SIGNING_BOOTSTRAP_TOKEN', 'legacy-bootstrap-token');
 
     const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
     const res = await orchestrateSpawnExecute('T001', 'fake-adapter', undefined, env.tempDir, 0, {
@@ -208,38 +193,118 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
     const spawnCtx = adapterSpawn.mock.calls[0]![0] as CLEOSpawnContext;
     const childEnv = spawnCtx.options?.env ?? {};
     expect(childEnv[SIGNING_BROKER_SOCKET_ENV]).toBe(socketPath);
-    expect(childEnv[SIGNING_ADMIN_TOKEN_ENV] ?? '').toBe('');
-    expect(childEnv[SIGNING_TOKEN_ENV] ?? '').toBe('');
-    expect(childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
-    expect(childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV]).not.toBe(leadProvisioned.bootstrapToken);
+    expect(childEnv['CLEO_SIGNING_ADMIN_TOKEN'] ?? '').toBe('');
+    expect(childEnv['CLEO_SIGNING_TOKEN'] ?? '').toBe('');
+    expect(childEnv['CLEO_SIGNING_BOOTSTRAP_TOKEN'] ?? '').toBe('');
+    expect(JSON.stringify(res)).not.toContain(broker.adminToken);
 
-    // JSON return value from orchestrateSpawnExecute MUST NOT leak any token.
-    const resJson = JSON.stringify(res);
-    expect(resJson).not.toContain(broker.adminToken);
-    expect(resJson).not.toContain('parent-lead-session-secret');
-    expect(resJson).not.toContain(childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV]!);
+    // Spawned root (process.pid) is now registered on the broker and can sign directly without any token!
+    const workerClient = new SigningBrokerClient({ socketPath });
+    const sig = await workerClient.sign('native-worker-act');
+    expect(sig.role).toBe('worker');
+    expect(sig.agentId).toBe('agent-t001');
+  });
 
-    // Child exchanging its freshly minted bootstrap token gets its own keypair, distinct from lead.
-    const childClient = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken: childEnv[SIGNING_BOOTSTRAP_TOKEN_ENV],
+  it('an Orca-dispatched worker registers its root PID with the broker and can sign', async () => {
+    if (process.platform === 'win32') return;
+    const socketPath = join(sockDir, 'orca-broker', 'broker.sock');
+    broker = await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
+
+    // Declare project identity so the Orca custody gate admits the dispatch.
+    const infoPath = join(env.cleoDir, 'project-info.json');
+    mkdirSync(env.cleoDir, { recursive: true });
+    writeFileSync(infoPath, JSON.stringify({ projectId: 'proj-orca-t15383', name: 'test' }));
+
+    // Lead has its own distinct key on the same broker (registered with another PID).
+    const uid = process.getuid?.() ?? 0;
+    const adminClient = new SigningBrokerClient({ socketPath, adminToken: broker.adminToken });
+    const leadStart = await readProcessStartTimeForBroker(process.ppid);
+    const leadId = await adminClient.registerSession({
+      sessionId: 'ses_orca_lead',
+      agentId: 'orca-lead',
+      role: 'lead',
+      rootPid: process.ppid,
+      rootStartTime: leadStart ?? '1',
     });
-    const childWho = await childClient.whoami();
-    expect(childWho.pubkeyHex).not.toBe(leadProvisioned.identity.pubkeyHex);
-    expect(childWho.role).toBe('worker');
+
+    // Stub Orca backend discovery + worker-start returning a receipt with `terminal.processId = process.pid`.
+    const orcaBackend = {
+      leadToolStrip: 'unsupported',
+      hasContextHints: () => true,
+      discover: async () => ({
+        context: {
+          runtimeId: 'rt-orca-1',
+          coordinatorHandle: 'term_lead_1',
+          executionHostId: 'local' as const,
+        },
+        accounts: [{ provider: 'claude' as const, accountCount: 1, activeAccountPresent: true }],
+      }),
+    } as unknown as OrcaRoutingAdapter;
+
+    launchRoutedOrcaWorker.mockResolvedValueOnce({
+      record: {
+        recordId: 'rec-orca-1',
+        taskId: 'T001',
+        instanceId: 'orca-inst-1',
+        agentId: 'agent-worker-t001',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: join(env.tempDir, 'wt', 'T001'),
+        leadMailbox: null,
+        sessionId: 'ses_orca_worker_1',
+        startedAt: new Date().toISOString(),
+        stoppedAt: null,
+        execution: {
+          backend: 'orca',
+          version: 1,
+          revision: 1,
+          context: {
+            runtimeId: 'rt-orca-1',
+            coordinatorHandle: 'term_lead_1',
+            executionHostId: 'local',
+          },
+          runId: 'run-1',
+          orcaTaskId: 'task-orca-1',
+          dispatchId: 'ctx-orca-1',
+          workspaceId: 'ws-1',
+          state: 'ready',
+          lastReceipt: JSON.stringify({
+            ok: true,
+            result: {
+              dispatchId: 'ctx-orca-1',
+              terminal: { handle: 'term_worker_1', processId: process.pid },
+            },
+          }),
+        },
+      },
+    });
+
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const res = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      skipSessionCheck: true,
+      orca: orcaBackend,
+      signingBroker: { socketPath, adminToken: broker.adminToken },
+    });
+    expect(res.success).toBe(true);
+    expect(launchRoutedOrcaWorker).toHaveBeenCalledTimes(1);
+
+    // The Orca-dispatched worker (process.pid) can now sign directly via the broker — as its OWN worker key, NOT the lead!
+    const workerClient = new SigningBrokerClient({ socketPath });
+    const workerSig = await workerClient.sign('orca-worker-signed-act');
+    expect(workerSig.role).toBe('worker');
+    expect(workerSig.pub).not.toBe(leadId.identity.pubkeyHex);
+    expect(workerSig.sessionId).not.toBe(leadId.identity.sessionId);
+    void uid;
   });
 
   it('orchestrateSpawn JSON payload never leaks signing tokens in data.worktreeEnv', async () => {
-    const socketPath = join(sockDir, 'spawn-json-broker.sock');
-    const uid = process.getuid?.() ?? 0;
-    broker = await startSigningBrokerServer({
-      socketPath,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
-    });
+    const socketPath = join(sockDir, 'spawn-json-broker', 'broker.sock');
+    broker = await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
     vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, socketPath);
-    vi.stubEnv(SIGNING_TOKEN_ENV, 'json-leak-guard-session-token');
-    vi.stubEnv(SIGNING_ADMIN_TOKEN_ENV, broker.adminToken);
-    vi.stubEnv(SIGNING_BOOTSTRAP_TOKEN_ENV, 'json-leak-guard-bootstrap-token');
+    vi.stubEnv('CLEO_SIGNING_TOKEN', 'json-leak-guard-session-token');
+    vi.stubEnv('CLEO_SIGNING_ADMIN_TOKEN', broker.adminToken);
+    vi.stubEnv('CLEO_SIGNING_BOOTSTRAP_TOKEN', 'json-leak-guard-bootstrap-token');
 
     const { orchestrateSpawn } = await import('../spawn-ops.js');
     const res = await orchestrateSpawn('T001', undefined, env.tempDir, 0, false);
@@ -255,8 +320,8 @@ describe('orchestrateSpawn & orchestrateSpawnExecute signing token hygiene (T153
     const worktreeEnv = (res.data as { worktreeEnv?: Record<string, string> } | undefined)
       ?.worktreeEnv;
     expect(worktreeEnv).toBeDefined();
-    expect(worktreeEnv![SIGNING_TOKEN_ENV]).toBeUndefined();
-    expect(worktreeEnv![SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(worktreeEnv![SIGNING_BOOTSTRAP_TOKEN_ENV]).toBeUndefined();
+    expect(worktreeEnv!['CLEO_SIGNING_TOKEN']).toBeUndefined();
+    expect(worktreeEnv!['CLEO_SIGNING_ADMIN_TOKEN']).toBeUndefined();
+    expect(worktreeEnv!['CLEO_SIGNING_BOOTSTRAP_TOKEN']).toBeUndefined();
   });
 });

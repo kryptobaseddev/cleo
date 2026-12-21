@@ -220,12 +220,14 @@ describe('canonical task mutation controls', () => {
     expect(JSON.parse(stored.audit[0].details_json).dependsWaiver).toBe('Independent restoration');
   });
 
-  it('fails closed with E_SIGNING_BROKER_REQUIRED when no signing broker is active', async () => {
+  it('fails closed with E_SIGNING_BROKER_REQUIRED for agent callers when no signing broker is active', async () => {
     await signingBroker.cleanup();
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
     await expect(tasksAddOp(env.tempDir, input)).rejects.toThrow('E_SIGNING_BROKER_REQUIRED');
     expect(freshRead()).toEqual({ tasks: [], audit: [] });
     expect(existsSync(getCleoIdentityPath(env.tempDir))).toBe(false);
     // Re-initialize so afterEach cleanup succeeds idempotently.
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
     signingBroker = await startTestSigningBroker();
   });
 

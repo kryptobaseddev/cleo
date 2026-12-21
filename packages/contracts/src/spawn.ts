@@ -144,6 +144,12 @@ export interface SpawnContext {
    * the lead record can name it (T14363). Lead spawns only.
    */
   onLeadStarted?: (pid: number) => void;
+  /**
+   * Called with the spawned root process's pid as soon as the provider starts
+   * it, so the signing broker can bind the session's identity to the worker's
+   * process tree (T15383).
+   */
+  onProcessStarted?: (pid: number) => void | Promise<void>;
   /** Host the already guarded Claude Code lead in a verified Orca terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
   /**

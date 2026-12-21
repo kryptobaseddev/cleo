@@ -1241,25 +1241,24 @@ export async function orchestrateSpawnExecute(
     // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
     const spawnRole = opts.lead ? 'lead' : 'worker';
+    const { getInProcessSigningBroker } = await import('../identity/signing-broker.js');
+    const inProcessBroker = getInProcessSigningBroker();
     const brokerSocket =
-      opts.signingBroker?.socketPath ?? process.env['CLEO_SIGNING_BROKER_SOCKET'];
+      opts.signingBroker?.socketPath ??
+      process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() ??
+      inProcessBroker?.socketPath;
+    // T15383: admin capability comes ONLY from an explicit in-process handle
+    // (lead host or warm daemon) — NEVER read from process.env! When running
+    // inside a spawned lead, peer-credential ancestry authenticates the lead
+    // to register child workers without any env token.
     const brokerAdminToken =
-      opts.signingBroker?.adminToken ?? process.env['CLEO_SIGNING_ADMIN_TOKEN'];
-    const provisionedSigning =
-      brokerSocket && brokerAdminToken
-        ? await (await import('../identity/session-signing.js')).provisionSpawnSigningIdentity({
-            sessionId: activeSessionId,
-            agentId: spawnAgentId,
-            role: spawnRole,
-            parentSessionId: coordinatorSessionId,
-            projectRoot: cwd,
-            socketPath: brokerSocket,
-            adminToken: brokerAdminToken,
-          })
-        : null;
-    // T15383: ALWAYS scrub every parent/admin signing token from child env,
-    // even on non-admin spawns or when E_SIGNING_SESSION_EXISTS returns null.
-    // Only inject this child's freshly minted single-use bootstrap token.
+      opts.signingBroker?.adminToken ??
+      (inProcessBroker && inProcessBroker.socketPath === brokerSocket
+        ? inProcessBroker.adminToken
+        : undefined);
+    // T15383: zero bearer tokens in child env. Pass ONLY the broker socket
+    // address (`CLEO_SIGNING_BROKER_SOCKET`), and scrub any stray legacy
+    // bearer-token env vars defensively.
     const childSigningScrub: Record<string, string> = {};
     for (const secretKey of [
       'CLEO_SIGNING_ADMIN_TOKEN',
@@ -1272,7 +1271,54 @@ export async function orchestrateSpawnExecute(
     }
     const childSigningEnv: Record<string, string> = {
       ...childSigningScrub,
-      ...(provisionedSigning ? provisionedSigning.env : {}),
+      ...(brokerSocket ? { CLEO_SIGNING_BROKER_SOCKET: brokerSocket } : {}),
+    };
+    const registeredBrokerPids = new Set<number>();
+    const registerRootPidWithBroker = async (pid: number | null | undefined): Promise<void> => {
+      if (!brokerSocket || !pid || !Number.isInteger(pid) || pid <= 0) return;
+      if (registeredBrokerPids.has(pid)) return;
+      registeredBrokerPids.add(pid);
+      try {
+        const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
+        await registerSpawnSigningRoot({
+          sessionId: activeSessionId,
+          agentId: spawnAgentId,
+          role: spawnRole,
+          rootPid: pid,
+          parentSessionId: coordinatorSessionId,
+          projectRoot: cwd,
+          socketPath: brokerSocket,
+          adminToken: brokerAdminToken,
+        });
+      } catch (err) {
+        getLogger('engine:orchestrate').warn(
+          { taskId, pid, err: err instanceof Error ? err.message : String(err) },
+          'T15383 failed to register spawned root pid on signing broker',
+        );
+      }
+    };
+    const extractOrcaWorkerPid = (receipt: string | null | undefined): number | null => {
+      if (!receipt) return null;
+      try {
+        const parsed = JSON.parse(receipt) as {
+          result?: {
+            pid?: unknown;
+            terminal?: { processId?: unknown; pid?: unknown };
+            worker?: { processId?: unknown; pid?: unknown };
+          };
+        };
+        const candidate =
+          parsed.result?.terminal?.processId ??
+          parsed.result?.terminal?.pid ??
+          parsed.result?.worker?.processId ??
+          parsed.result?.worker?.pid ??
+          parsed.result?.pid;
+        return typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0
+          ? candidate
+          : null;
+      } catch {
+        return null;
+      }
     };
     let agentEnvOverride: Record<string, string> = {
       CLEO_SESSION_ID: activeSessionId,
@@ -1471,6 +1517,10 @@ export async function orchestrateSpawnExecute(
             fix: `Inspect cleo orchestrate worker show ${record.recordId}; recover its original issued request before dispatching another editor.`,
           });
         }
+        // T15383: register the Orca-dispatched worker's root process with the
+        // signing broker (same process-tree binding as native spawn paths).
+        const orcaRootPid = record.pid ?? extractOrcaWorkerPid(execution.lastReceipt);
+        await registerRootPidWithBroker(orcaRootPid);
         return {
           success: true,
           data: {
@@ -1574,7 +1624,17 @@ export async function orchestrateSpawnExecute(
       // T14363 — a lead spawn loses its denied tools; the bridge refuses a
       // provider that cannot strip them (T14357).
       ...(opts.lead !== undefined ? { leadDeniedTools: opts.lead.deniedTools } : {}),
-      ...(opts.lead?.onStarted ? { onLeadStarted: opts.lead.onStarted } : {}),
+      ...(opts.lead?.onStarted
+        ? {
+            onLeadStarted: (pid: number) => {
+              opts.lead?.onStarted?.(pid);
+              void registerRootPidWithBroker(pid);
+            },
+          }
+        : {}),
+      onProcessStarted: async (pid: number) => {
+        await registerRootPidWithBroker(pid);
+      },
       ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
     // T15065 — a worker loads only the MCP servers its task needs.
@@ -1667,6 +1727,9 @@ export async function orchestrateSpawnExecute(
 
     // Execute spawn
     const result = await adapter.spawn(cleoSpawnContext);
+    // T15383: idempotent post-spawn registration fallback for adapters that
+    // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
+    await registerRootPidWithBroker(result.ownership?.pid);
     // T15065 — a profile that could not be applied (no valid mbx) is said out loud.
     if (result.workerMcp?.warning) {
       getLogger('engine:orchestrate').warn(

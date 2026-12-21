@@ -1,75 +1,53 @@
 /**
- * Per-agent session signing identity and signing broker contracts (T15383).
+ * Per-agent session signing identity and process-tree-bound signing broker
+ * contracts (T15383).
  *
  * Types-only + const identifiers (arch gate 10 compliant). Every agent session
  * (owner, orchestrator, lead, worker, verifier) gets its own Ed25519 keypair
  * held strictly in memory inside a signing broker process (never as an
  * agent-readable private key file or same-user-readable keychain secret),
- * authenticated via:
+ * authenticated strictly by OS peer credentials and process-tree ancestry:
  *
- * 1. A short-lived, single-use `CLEO_SIGNING_BOOTSTRAP_TOKEN` minted at spawn.
- * 2. One-time exchange over the broker's `0o600` Unix domain socket, which
- *    verifies OS peer credentials `(pid, uid)` and mints a short-lived
- *    `sessionToken` bound to that exact `(sessionId, pid, uid)`.
+ * 1. At spawn, the lead or orchestrator registers the spawned agent's ROOT
+ *    process (`rootPid` + `rootStartTime` from `ps -o lstart=` or
+ *    `/proc/<pid>/stat` field 22) with the broker.
+ * 2. On every request, the broker resolves the connecting socket's exact OS
+ *    peer `(pid, uid)` and walks the parent chain (`pid -> ppid -> ...`),
+ *    verifying each hop's process start time, until it reaches the nearest
+ *    registered root. The caller receives that root's signing identity; a
+ *    caller with no registered ancestor or a recycled PID with a mismatched
+ *    start time is refused.
+ * 3. No bearer token is ever placed in any environment variable for identity;
+ *    `CLEO_SIGNING_BROKER_SOCKET` is purely a Unix socket address.
  *
- * Honest security boundary: on a single OS user account, separate OS users per
- * agent are the only hard isolation guarantee against OS-level process tracing.
- * Within one OS user, fail-closed signing, in-memory-only broker keys,
- * peer-credential binding, one-time token exchange, and strict child env
- * scrubbing eliminate shared-key forgery, token inheritance, and silent
- * fallback.
+ * Honest security boundary: on a single OS user account, a separate OS user
+ * per agent remains the only hard isolation guarantee against OS-level process
+ * tracing/debugging. Within one OS user, process-tree-bound broker identity,
+ * in-memory-only keys, start-time verification on every hop, and fail-closed
+ * agent signing eliminate shared-key forgery, bearer-token theft/inheritance,
+ * and silent fallback.
  *
  * @module contracts/signing-identity
  * @task T15383
  */
 
 /**
- * Environment variable holding the Unix domain socket path of the active
- * signing broker. Passed to spawned agents alongside their own one-time
- * bootstrap token.
+ * Environment variable holding the Unix domain socket address of the active
+ * signing broker. Carries NO secret — identity is established exclusively via
+ * OS socket peer credentials and verified process-tree ancestry.
  */
 export const SIGNING_BROKER_SOCKET_ENV = 'CLEO_SIGNING_BROKER_SOCKET' as const;
 
 /**
- * Environment variable holding a short-lived, peer-bound session capability
- * token after exchanging the one-time bootstrap token. Never inherited by
- * child processes.
- */
-export const SIGNING_TOKEN_ENV = 'CLEO_SIGNING_TOKEN' as const;
-
-/**
- * Environment variable holding a single-use, short-lived bootstrap token
- * minted at spawn and exchanged once over the broker socket for a peer-bound
- * session token. Cleared immediately after exchange and never inherited by
- * child processes.
- */
-export const SIGNING_BOOTSTRAP_TOKEN_ENV = 'CLEO_SIGNING_BOOTSTRAP_TOKEN' as const;
-
-/**
- * Environment variable holding the orchestrator/harness admin capability token
- * used to register or revoke agent sessions on the signing broker.
- *
- * MUST NEVER be forwarded into any spawned child environment, JSON output,
- * argv, or log.
- */
-export const SIGNING_ADMIN_TOKEN_ENV = 'CLEO_SIGNING_ADMIN_TOKEN' as const;
-
-/**
- * Every signing-secret environment variable that MUST be scrubbed from parent
- * environments before spawning any child process or returning JSON spawn
- * metadata.
+ * Legacy bearer-token environment variable names that MUST NEVER be used for
+ * identity and are scrubbed defensively from every spawned child environment
+ * and JSON output so no external caller can accidentally leak them.
  */
 export const SIGNING_SENSITIVE_ENV_KEYS = [
-  SIGNING_ADMIN_TOKEN_ENV,
-  SIGNING_TOKEN_ENV,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
+  'CLEO_SIGNING_ADMIN_TOKEN',
+  'CLEO_SIGNING_TOKEN',
+  'CLEO_SIGNING_BOOTSTRAP_TOKEN',
 ] as const;
-
-/** Default lifetime of a single-use bootstrap token (60 seconds). */
-export const DEFAULT_BOOTSTRAP_TTL_MS = 60_000 as const;
-
-/** Default lifetime of an exchanged peer-bound session token (15 minutes). */
-export const DEFAULT_SESSION_TOKEN_TTL_MS = 900_000 as const;
 
 /**
  * Domain separator prefix for session-bound Ed25519 signatures so a signature
@@ -94,6 +72,25 @@ export type SigningAgentRole = 'owner' | 'orchestrator' | 'lead' | 'worker' | 'v
 export type SigningMode = 'session-bound' | 'raw';
 
 /**
+ * Snapshot of one OS process node observed while walking a caller's parent
+ * chain from peer PID toward a registered root.
+ */
+export interface ProcessNodeInfo {
+  /** OS process ID. */
+  readonly pid: number;
+  /** Parent OS process ID (`0` for kernel root). */
+  readonly ppid: number;
+  /**
+   * Canonical process start time (`ps -o lstart=` on macOS with `LC_ALL=C TZ=UTC`,
+   * or `/proc/<pid>/stat` field 22 clock ticks on Linux). Checked on every hop
+   * so a recycled PID can never inherit a prior process's identity.
+   */
+  readonly startTime: string;
+  /** Optional effective OS user ID of this process when readable. */
+  readonly uid?: number;
+}
+
+/**
  * OS kernel peer credentials observed on a connected Unix domain socket.
  */
 export interface SocketPeerCredentials {
@@ -101,7 +98,7 @@ export interface SocketPeerCredentials {
   readonly pid: number;
   /** Peer OS effective user ID. */
   readonly uid: number;
-  /** Optional process start time string (guards against PID recycling). */
+  /** Optional process start time captured alongside peer resolution. */
   readonly pidStartTime?: string | null;
 }
 
@@ -128,41 +125,21 @@ export interface SessionPublicIdentity {
   readonly boundAt: string;
   /** ISO-8601 UTC timestamp when the key was revoked, or `null` while active. */
   readonly revokedAt: string | null;
-  /** Peer PID bound on one-time token exchange, or `null` before exchange. */
-  readonly boundPid: number | null;
-  /** Peer UID bound on one-time token exchange, or `null` before exchange. */
-  readonly boundUid: number | null;
+  /** OS PID of the registered harness root process that owns this identity. */
+  readonly rootPid: number;
+  /** Process start time of `rootPid` captured at registration (guards against PID reuse). */
+  readonly rootStartTime: string;
+  /** OS UID permitted to sign as this identity. */
+  readonly boundUid: number;
 }
 
 /**
- * Result returned once to the orchestrator/harness when registering a new
- * agent session with the signing broker.
+ * Result returned to the lead/orchestrator when registering a new agent
+ * session root with the signing broker. Carries zero secrets or bearer tokens.
  */
 export interface ProvisionedSessionIdentity {
   /** Public identity record stored in the broker's registry. */
   readonly identity: SessionPublicIdentity;
-  /**
-   * Single-use, short-lived 256-bit bootstrap token (64 lowercase hex chars).
-   * Forward ONLY to the spawned session that owns `identity.sessionId`.
-   * Cannot sign directly; must be exchanged once via `exchange` to bind to the
-   * child's OS peer `(pid, uid)`.
-   */
-  readonly bootstrapToken: string;
-  /** ISO-8601 UTC expiry timestamp of `bootstrapToken`. */
-  readonly bootstrapExpiresAt: string;
-}
-
-/**
- * Result returned once by the broker when exchanging a single-use bootstrap
- * token (or renewing an active token) over the Unix socket.
- */
-export interface ExchangedSessionToken {
-  /** Updated public identity (including `boundPid` and `boundUid`). */
-  readonly identity: SessionPublicIdentity;
-  /** Short-lived 256-bit session capability token bound to `(sessionId, pid, uid)`. */
-  readonly sessionToken: string;
-  /** ISO-8601 UTC expiry timestamp of `sessionToken`. */
-  readonly expiresAt: string;
 }
 
 /**
@@ -187,7 +164,8 @@ export interface SessionSignatureEnvelope {
 }
 
 /**
- * Registration input supplied by the orchestrator or harness at spawn time.
+ * Registration input supplied by the lead, orchestrator, or harness at spawn
+ * time, binding one session identity to the launched harness root process.
  */
 export interface RegisterSessionIdentityInput {
   /** Unique CLEO session ID being provisioned. */
@@ -196,14 +174,14 @@ export interface RegisterSessionIdentityInput {
   readonly agentId: string;
   /** Authenticated role of the session. */
   readonly role: SigningAgentRole;
+  /** OS PID of the launched harness root process. */
+  readonly rootPid: number;
+  /** Canonical OS start time of `rootPid` (from `ps -o lstart=` or `/proc/<pid>/stat` field 22). */
+  readonly rootStartTime: string;
   /** Launching parent session ID, or `null` for root sessions. */
   readonly parentSessionId?: string | null;
   /** Project root path associated with this session. */
   readonly projectRoot?: string | null;
-  /** Optional override for the single-use bootstrap token TTL in milliseconds. */
-  readonly bootstrapTtlMs?: number;
-  /** Optional override for the exchanged session token TTL in milliseconds. */
-  readonly sessionTokenTtlMs?: number;
 }
 
 /**
@@ -213,10 +191,6 @@ export type SigningBrokerErrorCode =
   | 'E_SIGNING_BROKER_REQUIRED'
   | 'E_SIGNING_UNAUTHORIZED'
   | 'E_SIGNING_ADMIN_REQUIRED'
-  | 'E_SIGNING_EXCHANGE_REQUIRED'
-  | 'E_SIGNING_BOOTSTRAP_CONSUMED'
-  | 'E_SIGNING_BOOTSTRAP_EXPIRED'
-  | 'E_SIGNING_TOKEN_EXPIRED'
   | 'E_SIGNING_PEER_MISMATCH'
   | 'E_SIGNING_SESSION_MISMATCH'
   | 'E_SIGNING_SESSION_EXISTS'
@@ -273,9 +247,11 @@ export interface SessionIdentityLookup {
 /**
  * Wire request sent over the signing broker's Unix domain socket.
  *
- * Every read and write operation (except `ping` and one-time `exchange`)
- * requires an authenticated `token` (`adminToken` or an unexpired,
- * peer-bound `sessionToken`).
+ * Caller identity for `sign`, `whoami`, `revoke`, `getIdentity`,
+ * `lookupByPubkey`, and `listIdentities` is established strictly by OS peer
+ * credentials + verified process-tree walk — NEVER by an env bearer token.
+ * `adminToken` is an optional in-memory broker-owner capability held ONLY by
+ * the launching process or warm daemon (never placed in any env var).
  */
 export type SigningBrokerRequest =
   | {
@@ -283,46 +259,46 @@ export type SigningBrokerRequest =
     }
   | {
       readonly op: 'register';
-      readonly adminToken: string;
+      readonly adminToken?: string;
       readonly input: RegisterSessionIdentityInput;
     }
   | {
-      readonly op: 'exchange';
-      readonly bootstrapToken: string;
-    }
-  | {
-      readonly op: 'renew';
-      readonly token: string;
-    }
-  | {
       readonly op: 'sign';
-      readonly token: string;
       readonly payload: string;
       readonly expectedSessionId?: string;
       readonly mode?: SigningMode;
     }
   | {
       readonly op: 'whoami';
-      readonly token: string;
     }
   | {
       readonly op: 'revoke';
-      readonly token: string;
+      readonly adminToken?: string;
       readonly sessionId?: string;
     }
   | {
       readonly op: 'getIdentity';
-      readonly token: string;
+      readonly adminToken?: string;
       readonly sessionId: string;
     }
   | {
       readonly op: 'lookupByPubkey';
-      readonly token: string;
+      readonly adminToken?: string;
       readonly pubkeyHex: string;
     }
   | {
       readonly op: 'listIdentities';
-      readonly token: string;
+      readonly adminToken?: string;
+    }
+  | {
+      readonly op: 'watchRoot';
+      readonly adminToken: string;
+      readonly pid: number;
+      readonly startTime: string;
+    }
+  | {
+      readonly op: 'shutdown';
+      readonly adminToken: string;
     };
 
 /**
@@ -331,8 +307,6 @@ export type SigningBrokerRequest =
 export type SigningBrokerResponse =
   | { readonly ok: true; readonly op: 'ping'; readonly data: { readonly pong: true } }
   | { readonly ok: true; readonly op: 'register'; readonly data: ProvisionedSessionIdentity }
-  | { readonly ok: true; readonly op: 'exchange'; readonly data: ExchangedSessionToken }
-  | { readonly ok: true; readonly op: 'renew'; readonly data: ExchangedSessionToken }
   | { readonly ok: true; readonly op: 'sign'; readonly data: SessionSignatureEnvelope }
   | { readonly ok: true; readonly op: 'whoami'; readonly data: SessionPublicIdentity }
   | { readonly ok: true; readonly op: 'revoke'; readonly data: SessionPublicIdentity }
@@ -347,6 +321,8 @@ export type SigningBrokerResponse =
       readonly op: 'listIdentities';
       readonly data: readonly SessionPublicIdentity[];
     }
+  | { readonly ok: true; readonly op: 'watchRoot'; readonly data: { readonly watching: true } }
+  | { readonly ok: true; readonly op: 'shutdown'; readonly data: { readonly closing: true } }
   | {
       readonly ok: false;
       readonly code: SigningBrokerErrorCode;

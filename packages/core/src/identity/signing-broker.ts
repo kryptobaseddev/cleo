@@ -1,58 +1,63 @@
 /**
- * Per-agent Signing Broker — core engine, Unix socket server, and client (T15383).
+ * Per-agent Signing Broker — process-tree-bound core engine, Unix socket
+ * server, detached lifecycle helper, and client (T15383).
  *
- * Closes the shared-project-key flaw discovered in ADR-097-A1 review:
+ * Closes the shared-project-key flaw discovered in ADR-097-A1 review without
+ * bearer tokens in process environments:
  *
  * 1. **One Ed25519 keypair per agent session**: leads, workers, and verifiers
- *    are each registered by the harness or orchestrator at spawn with a fresh,
- *    unique keypair bound to their authenticated `(sessionId, agentId, role)`.
+ *    are each registered at spawn with a fresh, unique Ed25519 keypair bound
+ *    to their harness root process `(rootPid, rootStartTime)` and OS UID.
  * 2. **Private keys live strictly in broker memory**: seeds stay inside the
  *    broker process's {@link MemorySigningKeyStore} (zeroized on revoke/close),
  *    never written to `.cleo/keys/` or to a same-user-readable OS keychain.
- * 3. **One-time bootstrap exchange + short TTL + OS peer `(pid, uid)` binding**:
- *    - `registerSession` mints a single-use, short-lived `bootstrapToken`
- *      (default 60s TTL) that CANNOT sign directly.
- *    - The spawned agent exchanges `bootstrapToken` ONCE over the broker's
- *      `0o600` Unix socket (`exchange`). The broker atomically consumes and
- *      destroys `bootstrapToken`, checks OS peer credentials `(pid, uid)`, and
- *      mints a short-lived `sessionToken` (default 15m TTL) bound strictly to
- *      `(sessionId, peer.pid, peer.uid)`.
- *    - Every `sign`, `whoami`, `renew`, `listIdentities`, `getIdentity`, and
- *      `lookupByPubkey` call requires an authenticated, unexpired token whose
- *      socket peer `(pid, uid)` matches its bound peer. Unauthenticated
- *      enumeration is refused (`E_SIGNING_UNAUTHORIZED`).
- * 4. **Single-session audit attribution**: every signature envelope carries
- *    `{ sig, pub, sessionId, agentId, role, mode, signedAt }`, and
- *    {@link attributeSignatureWithRegistry} verifies both cryptographic
- *    validity and exact `sessionId <-> pubkeyHex <-> role` binding.
+ * 3. **Process-tree authentication, zero bearer tokens in env**:
+ *    - `CLEO_SIGNING_BROKER_SOCKET` is purely a socket address (no secrets).
+ *    - On every request, the broker resolves the connecting socket's exact OS
+ *      peer `(pid, uid, pidStartTime)` and walks `pid -> ppid -> ...`,
+ *      verifying every hop's process start time (`ps -o lstart=` on macOS or
+ *      `/proc/<pid>/stat` field 22 on Linux), until it reaches the nearest
+ *      registered root.
+ *    - Consecutive short-lived `cleo` subprocesses spawned by one worker all
+ *      walk up to that worker's registered root and sign as that worker.
+ *    - Nearest-ancestor matching prevents a worker from signing as its lead or
+ *      sibling; unregistered same-user processes and recycled PIDs with
+ *      mismatched start times are refused (`E_SIGNING_UNAUTHORIZED` /
+ *      `E_SIGNING_PEER_MISMATCH`).
+ *    - Registry reads (`listIdentities`, `getIdentity`, `lookupByPubkey`)
+ *      require an authenticated caller (registered process tree or in-memory
+ *      broker-owner `adminToken`).
+ * 4. **Private `0o700` directory + `0o600` socket + automatic cleanup**:
+ *    each lead runs one broker in a private `0o700` directory with its socket
+ *    at `0o600`, kept alive for the lead's entire lifetime (including
+ *    `--detached` leads) and removed on exit.
  *
  * Honest security boundary: when agents share a single OS user account, a
- * separate OS user per agent is the only hard guarantee against OS-level
- * process tracing. Within one OS user, fail-closed signing, in-memory-only
- * broker keys, peer `(pid, uid)` binding, one-time token exchange, and strict
- * child env scrubbing eliminate shared-key forgery and token inheritance.
+ * separate OS user per agent remains the only hard guarantee against OS-level
+ * process tracing/debugging. Within one OS user, process-tree-bound broker
+ * identity, start-time verification on every hop, in-memory-only keys, and
+ * fail-closed agent signing eliminate shared-key forgery, bearer-token theft,
+ * and silent fallback.
  *
  * @module core/identity/signing-broker
  * @task T15383
  */
 
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import {
-  DEFAULT_BOOTSTRAP_TTL_MS,
-  DEFAULT_SESSION_TOKEN_TTL_MS,
-  type ExchangedSessionToken,
+  type ProcessNodeInfo,
   type ProvisionedSessionIdentity,
   type RegisterSessionIdentityInput,
   SESSION_SIGNING_DOMAIN,
   type SessionIdentityLookup,
   type SessionPublicIdentity,
   type SessionSignatureEnvelope,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
   SIGNING_BROKER_SOCKET_ENV,
-  SIGNING_TOKEN_ENV,
   type SignatureAttributionResult,
   type SigningAgentRole,
   type SigningBrokerErrorCode,
@@ -66,6 +71,9 @@ import { getCleoHome } from '../paths.js';
 import { REQUIRED_KEY_DIR_MODE, REQUIRED_KEY_FILE_MODE } from './key-permissions.js';
 import { MemorySigningKeyStore, type SigningKeyStore } from './keychain-store.js';
 import {
+  isParentNewerThanChild,
+  type ProcessTreeReader,
+  readProcessNodeInfo,
   resolveSocketPeerCredentials,
   type SocketPeerCredentialsResolver,
 } from './peer-credentials.js';
@@ -73,8 +81,14 @@ import {
 /** Maximum single JSON-RPC request frame size (1 MiB). */
 const MAX_BROKER_REQUEST_BYTES = 1024 * 1024;
 
+/** Maximum hops walked up the process parent chain before refusing. */
+const MAX_ANCESTRY_HOPS = 64;
+
 /** Default client request timeout in milliseconds. */
 const DEFAULT_CLIENT_TIMEOUT_MS = 10_000;
+
+/** Default poll interval for watching a lead root process lifetime. */
+const DEFAULT_WATCH_INTERVAL_MS = 1_500;
 
 /** Allowed agent roles accepted at session registration. */
 const VALID_ROLES: ReadonlySet<SigningAgentRole> = new Set([
@@ -85,6 +99,12 @@ const VALID_ROLES: ReadonlySet<SigningAgentRole> = new Set([
   'verifier',
   'agent',
 ]);
+
+/** Roles permitted to register child worker/verifier roots over peer auth. */
+const REGISTRAR_ROLES: ReadonlySet<SigningAgentRole> = new Set(['owner', 'orchestrator', 'lead']);
+
+/** Child roles a lead (without broker-owner adminToken) may register. */
+const LEAD_CHILD_ROLES: ReadonlySet<SigningAgentRole> = new Set(['worker', 'verifier', 'agent']);
 
 /**
  * Typed error raised by {@link SigningBroker} and {@link SigningBrokerClient}.
@@ -134,33 +154,14 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-/** Compute SHA-256 digest of a capability token. @internal */
+/** Compute SHA-256 digest of an in-memory admin capability token. @internal */
 function hashToken(token: string): Buffer {
   return createHash('sha256').update(token, 'utf8').digest();
 }
 
-/** Verify two equal-length token digests in constant time. @internal */
+/** Verify two equal-length digests in constant time. @internal */
 function digestsMatch(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
-}
-
-/** Internal state for a single-use bootstrap token awaiting exchange. @internal */
-interface PendingBootstrapRecord {
-  readonly sessionId: string;
-  readonly digest: Buffer;
-  readonly expiresAtMs: number;
-  readonly sessionTokenTtlMs: number;
-  consumed: boolean;
-}
-
-/** Internal state for an exchanged short-lived session token bound to one OS peer. @internal */
-interface ActiveSessionTokenRecord {
-  readonly sessionId: string;
-  readonly digest: Buffer;
-  readonly expiresAtMs: number;
-  readonly boundPid: number;
-  readonly boundUid: number;
-  readonly sessionTokenTtlMs: number;
 }
 
 /**
@@ -173,29 +174,31 @@ export interface SigningBrokerOptions {
    */
   readonly keyStore?: SigningKeyStore;
   /**
-   * Explicit 256-bit admin capability token. When omitted, a fresh random
-   * 64-char hex token is generated.
+   * Explicit 256-bit in-memory broker-owner admin capability token (never put
+   * in any environment variable). When omitted, a fresh random 64-char hex
+   * token is generated.
    */
   readonly adminToken?: string;
   /**
    * Expected POSIX UID for socket peer checks. Defaults to `process.getuid?.() ?? 0`.
    */
   readonly expectedUid?: number;
-  /** Default single-use bootstrap token TTL in ms (default 60s). */
-  readonly defaultBootstrapTtlMs?: number;
-  /** Default exchanged session token TTL in ms (default 15m). */
-  readonly defaultSessionTokenTtlMs?: number;
+  /**
+   * Reader for `(pid, ppid, startTime, uid?)` used when walking a caller's
+   * parent chain. Defaults to {@link readProcessNodeInfo}.
+   */
+  readonly processTreeReader?: ProcessTreeReader;
   /** Clock override for deterministic tests. Defaults to `() => new Date()`. */
   readonly now?: () => Date;
 }
 
 /**
- * Options for {@link SigningBroker.signForToken} and {@link SigningBrokerClient.sign}.
+ * Options for {@link SigningBroker.signForPeer} and {@link SigningBrokerClient.sign}.
  */
 export interface SignPayloadOptions {
   /**
    * Optional session ID the caller believes it is signing for. If supplied and
-   * different from the token's authenticated bound session, the broker refuses
+   * different from the authenticated process tree's session, the broker refuses
    * with `E_SIGNING_SESSION_MISMATCH`.
    */
   readonly expectedSessionId?: string;
@@ -205,8 +208,8 @@ export interface SignPayloadOptions {
 
 /**
  * Core per-agent signing broker holding private keys strictly in memory and
- * authenticating every signing and registry call via short-lived, one-time-
- * exchanged, OS-peer-bound capability tokens.
+ * authenticating every caller by OS peer credentials and start-time-verified
+ * process-tree ancestry.
  *
  * @task T15383
  */
@@ -214,21 +217,19 @@ export class SigningBroker implements SessionIdentityLookup {
   readonly #keyStore: SigningKeyStore;
   readonly #adminTokenHash: Buffer;
   readonly #expectedUid: number;
-  readonly #defaultBootstrapTtlMs: number;
-  readonly #defaultSessionTokenTtlMs: number;
+  readonly #processTreeReader: ProcessTreeReader;
   readonly #now: () => Date;
   readonly #identities = new Map<string, SessionPublicIdentity>();
   readonly #pubkeyToSession = new Map<string, string>();
-  readonly #bootstrapHashToRecord = new Map<string, PendingBootstrapRecord>();
-  readonly #sessionToBootstrapHash = new Map<string, string>();
-  readonly #sessionTokenHashToRecord = new Map<string, ActiveSessionTokenRecord>();
-  readonly #sessionToActiveTokenHash = new Map<string, string>();
+  /** Map from `rootPid -> Map<rootStartTime, sessionId>` for active roots. */
+  readonly #rootsByPid = new Map<number, Map<string, string>>();
 
   /**
    * Construct a signing broker. Prefer {@link createSigningBroker} when you
-   * also want the auto-generated `adminToken` returned alongside the instance.
+   * also want the auto-generated in-memory `adminToken` returned alongside the
+   * instance.
    *
-   * @param options - Key store, admin token, TTLs, UID, and clock configuration.
+   * @param options - Key store, admin token, UID, process-tree reader, and clock.
    */
   constructor(options: SigningBrokerOptions = {}) {
     this.#keyStore = options.keyStore ?? new MemorySigningKeyStore();
@@ -242,9 +243,7 @@ export class SigningBroker implements SessionIdentityLookup {
     }
     this.#adminTokenHash = hashToken(adminToken);
     this.#expectedUid = options.expectedUid ?? process.getuid?.() ?? 0;
-    this.#defaultBootstrapTtlMs = options.defaultBootstrapTtlMs ?? DEFAULT_BOOTSTRAP_TTL_MS;
-    this.#defaultSessionTokenTtlMs =
-      options.defaultSessionTokenTtlMs ?? DEFAULT_SESSION_TOKEN_TTL_MS;
+    this.#processTreeReader = options.processTreeReader ?? readProcessNodeInfo;
     this.#now = options.now ?? (() => new Date());
   }
 
@@ -283,114 +282,194 @@ export class SigningBroker implements SessionIdentityLookup {
     return peer;
   }
 
-  /** Check whether a candidate token matches the broker's admin token. @internal */
-  #isAdminToken(candidate: string): boolean {
+  /** Check whether an in-memory admin token matches the broker owner's token. @internal */
+  #isAdminToken(candidate: string | undefined): boolean {
     if (typeof candidate !== 'string' || candidate.length === 0) return false;
     return digestsMatch(hashToken(candidate), this.#adminTokenHash);
   }
 
   /**
-   * Authenticate an exchanged short-lived session token against TTL and OS peer
-   * `(pid, uid)`. Rejects unexchanged bootstrap tokens with
-   * `E_SIGNING_EXCHANGE_REQUIRED`.
+   * Verify a caller's OS peer credentials and walk its parent chain
+   * (`pid -> ppid -> ...`), verifying process start time on EVERY hop, until
+   * reaching the nearest registered root process.
    *
-   * @internal
+   * - Nearest registered ancestor wins, so a worker's subprocesses always
+   *   resolve to the worker's root rather than its lead's root.
+   * - A PID registered with a DIFFERENT `rootStartTime` never matches (guards
+   *   against PID recycling).
+   * - A hop whose parent started strictly AFTER the child (recycled `ppid`)
+   *   or whose UID mismatches fails closed with `E_SIGNING_PEER_MISMATCH`.
+   * - A caller with no registered ancestor fails closed with
+   *   `E_SIGNING_UNAUTHORIZED`.
+   *
+   * @param peer - Verified OS socket peer credentials.
+   * @returns The nearest registered ancestor's public signing identity.
+   * @task T15383
    */
-  #authenticateSessionToken(
-    token: string,
+  async resolveIdentityForPeer(
     peer: SocketPeerCredentials | null | undefined,
-  ): ActiveSessionTokenRecord {
+  ): Promise<SessionPublicIdentity> {
     const verifiedPeer = this.#assertPeerUid(peer);
-    if (typeof token !== 'string' || token.length === 0) {
-      // @sync-invariant none:local-only broker token authentication is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_UNAUTHORIZED',
-        'E_SIGNING_UNAUTHORIZED: missing session signing token.',
-      );
-    }
-    const digest = hashToken(token);
-    const hex = digest.toString('hex');
+    const visited = new Set<number>();
+    let currentPid = verifiedPeer.pid;
+    let prevNode: ProcessNodeInfo | null = null;
+    let sawReusedRootPid = false;
 
-    // Catch attempts to sign directly with an unexchanged bootstrap token.
-    const pendingBootstrap = this.#bootstrapHashToRecord.get(hex);
-    if (pendingBootstrap && digestsMatch(digest, pendingBootstrap.digest)) {
-      // @sync-invariant none:local-only bootstrap token must be exchanged once before signing
-      throw new SigningBrokerError(
-        'E_SIGNING_EXCHANGE_REQUIRED',
-        'E_SIGNING_EXCHANGE_REQUIRED: bootstrap tokens cannot sign directly; exchange once via the broker socket first.',
-      );
-    }
-
-    const record = this.#sessionTokenHashToRecord.get(hex);
-    if (!record || !digestsMatch(digest, record.digest)) {
-      // @sync-invariant none:local-only broker token authentication is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_UNAUTHORIZED',
-        'E_SIGNING_UNAUTHORIZED: invalid or unrecognized session signing token.',
-      );
-    }
-
-    const nowMs = this.#now().getTime();
-    if (nowMs > record.expiresAtMs) {
-      this.#sessionTokenHashToRecord.delete(hex);
-      if (this.#sessionToActiveTokenHash.get(record.sessionId) === hex) {
-        this.#sessionToActiveTokenHash.delete(record.sessionId);
+    for (let hop = 0; hop < MAX_ANCESTRY_HOPS; hop++) {
+      if (!Number.isInteger(currentPid) || currentPid <= 0 || visited.has(currentPid)) {
+        break;
       }
-      // @sync-invariant none:local-only short-lived session token expiry is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_TOKEN_EXPIRED',
-        `E_SIGNING_TOKEN_EXPIRED: session signing token for '${record.sessionId}' expired; renew or re-register.`,
-      );
+      visited.add(currentPid);
+
+      const node = await this.#processTreeReader(currentPid);
+      if (!node || typeof node.startTime !== 'string' || node.startTime.trim().length === 0) {
+        // Cannot verify this hop's start time — stop walking (fail closed).
+        break;
+      }
+      if (node.uid !== undefined && node.uid !== this.#expectedUid) {
+        if (hop === 0) {
+          // @sync-invariant none:local-only cross-UID peer is refused
+          throw new SigningBrokerError(
+            'E_SIGNING_PEER_MISMATCH',
+            `E_SIGNING_PEER_MISMATCH: peer pid=${currentPid} has uid=${node.uid}, expected ${this.#expectedUid}.`,
+          );
+        }
+        // Reached a different-UID ancestor (e.g. root pid 1 / init): stop walking
+        // this user's ancestry chain rather than crossing UID boundaries.
+        break;
+      }
+      if (
+        hop === 0 &&
+        verifiedPeer.pidStartTime !== undefined &&
+        verifiedPeer.pidStartTime !== null &&
+        verifiedPeer.pidStartTime !== node.startTime
+      ) {
+        // @sync-invariant none:local-only peer PID recycled between accept and tree walk
+        throw new SigningBrokerError(
+          'E_SIGNING_PEER_MISMATCH',
+          `E_SIGNING_PEER_MISMATCH: peer pid=${currentPid} start time changed between socket accept and ancestry verification.`,
+        );
+      }
+      if (prevNode !== null && isParentNewerThanChild(node.startTime, prevNode.startTime)) {
+        // @sync-invariant none:local-only parent PID recycled after child forked
+        throw new SigningBrokerError(
+          'E_SIGNING_PEER_MISMATCH',
+          `E_SIGNING_PEER_MISMATCH: parent pid=${currentPid} started after child pid=${prevNode.pid} (recycled PID).`,
+        );
+      }
+
+      const byStart = this.#rootsByPid.get(currentPid);
+      if (byStart && byStart.size > 0) {
+        const matchedSessionId = byStart.get(node.startTime);
+        if (matchedSessionId !== undefined) {
+          const identity = this.#identities.get(matchedSessionId);
+          if (identity) {
+            return identity;
+          }
+        }
+        // This PID is registered for an earlier start time — never inherit!
+        sawReusedRootPid = true;
+      }
+
+      if (node.ppid <= 0 || node.ppid === currentPid) {
+        break;
+      }
+      prevNode = node;
+      currentPid = node.ppid;
     }
 
-    if (verifiedPeer.pid !== record.boundPid || verifiedPeer.uid !== record.boundUid) {
-      // @sync-invariant none:local-only OS peer pid/uid binding enforcement is device-local
+    if (sawReusedRootPid) {
+      // @sync-invariant none:local-only recycled PID with different start time cannot inherit identity
       throw new SigningBrokerError(
         'E_SIGNING_PEER_MISMATCH',
-        `E_SIGNING_PEER_MISMATCH: session token for '${record.sessionId}' is bound to pid=${record.boundPid} uid=${record.boundUid}, not peer pid=${verifiedPeer.pid} uid=${verifiedPeer.uid}.`,
+        `E_SIGNING_PEER_MISMATCH: process pid=${verifiedPeer.pid} matched a registered root PID with a different start time (PID reuse refused).`,
       );
     }
 
-    return record;
+    // @sync-invariant none:local-only unregistered OS process tree is refused
+    throw new SigningBrokerError(
+      'E_SIGNING_UNAUTHORIZED',
+      `E_SIGNING_UNAUTHORIZED: caller pid=${verifiedPeer.pid} has no registered ancestor root on this signing broker.`,
+    );
   }
 
   /**
-   * Authenticate either `adminToken` (with valid peer UID) or an active
-   * peer-bound `sessionToken` (for read-only public registry endpoints).
+   * Authenticate either the in-memory `adminToken` (with matching peer UID) or
+   * any active registered process tree (for authenticated read-only registry
+   * endpoints).
    *
    * @internal
    */
-  #authenticateAnyCaller(token: string, peer: SocketPeerCredentials | null | undefined): void {
-    this.#assertPeerUid(peer);
-    if (this.#isAdminToken(token)) return;
-    this.#authenticateSessionToken(token, peer);
+  async #authenticateAnyCaller(
+    peer: SocketPeerCredentials | null | undefined,
+    adminToken?: string,
+  ): Promise<SessionPublicIdentity | null> {
+    const verifiedPeer = this.#assertPeerUid(peer);
+    if (this.#isAdminToken(adminToken)) return null;
+    const identity = await this.resolveIdentityForPeer(verifiedPeer);
+    if (identity.revokedAt !== null) {
+      // @sync-invariant none:local-only revoked session cannot query broker
+      throw new SigningBrokerError(
+        'E_SIGNING_SESSION_REVOKED',
+        `E_SIGNING_SESSION_REVOKED: signing identity for session '${identity.sessionId}' has been revoked.`,
+      );
+    }
+    return identity;
   }
 
   /**
    * Register a newly spawned agent session with its own fresh Ed25519 keypair
-   * in broker memory and a single-use, short-lived `bootstrapToken`.
+   * in broker memory, bound to the launched harness root process
+   * `(rootPid, rootStartTime)`.
    *
-   * Requires the broker's `adminToken`. Refuses to overwrite an already-
-   * registered `sessionId`.
+   * Authorized by EITHER:
+   * - The broker owner's in-memory `adminToken` (for initial lead / daemon
+   *   registration), OR
+   * - An OS-peer-verified active `lead`, `orchestrator`, or `owner` caller
+   *   registering a child (`worker`, `verifier`, or `agent`) root — requiring
+   *   zero admin token in the lead's environment!
    *
-   * @param adminToken - Orchestrator/harness admin capability token.
-   * @param input - Authenticated session metadata bound at spawn.
-   * @param peer - Optional OS peer credentials (defaults to current process in-memory).
-   * @returns Public identity record and single-use `bootstrapToken` + expiry.
+   * @param input - Authenticated session + root process metadata.
+   * @param auth - Optional in-memory `adminToken` and verified OS `peer`.
+   * @returns Public identity record (zero tokens).
+   * @task T15383
    */
   async registerSession(
-    adminToken: string,
     input: RegisterSessionIdentityInput,
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
+    auth: {
+      readonly adminToken?: string;
+      readonly peer?: SocketPeerCredentials | null;
+    } = {},
   ): Promise<ProvisionedSessionIdentity> {
-    this.#assertPeerUid(peer);
-    if (!this.#isAdminToken(adminToken)) {
-      // @sync-invariant none:local-only broker admin authentication is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_ADMIN_REQUIRED',
-        'E_SIGNING_ADMIN_REQUIRED: registering a session signing identity requires the broker admin token.',
-      );
+    const verifiedPeer = this.#assertPeerUid(auth.peer ?? this.#defaultPeer());
+    const hasAdmin = this.#isAdminToken(auth.adminToken);
+    if (!hasAdmin) {
+      let caller: SessionPublicIdentity;
+      try {
+        caller = await this.resolveIdentityForPeer(verifiedPeer);
+      } catch {
+        // @sync-invariant none:local-only broker registration requires admin or registered lead/orchestrator
+        throw new SigningBrokerError(
+          'E_SIGNING_ADMIN_REQUIRED',
+          'E_SIGNING_ADMIN_REQUIRED: registering a session signing root requires broker admin authority or an authenticated lead/orchestrator session.',
+        );
+      }
+      if (caller.revokedAt !== null || !REGISTRAR_ROLES.has(caller.role)) {
+        // @sync-invariant none:local-only worker/verifier cannot register new signing roots
+        throw new SigningBrokerError(
+          'E_SIGNING_ADMIN_REQUIRED',
+          `E_SIGNING_ADMIN_REQUIRED: role '${caller.role}' is not permitted to register signing identities.`,
+        );
+      }
+      if (caller.role === 'lead' && !LEAD_CHILD_ROLES.has(input?.role)) {
+        // @sync-invariant none:local-only lead cannot escalate role when registering children
+        throw new SigningBrokerError(
+          'E_SIGNING_ADMIN_REQUIRED',
+          `E_SIGNING_ADMIN_REQUIRED: lead session '${caller.sessionId}' may only register worker/verifier/agent child roles, not '${String(input?.role)}'.`,
+        );
+      }
     }
+
     if (!input || typeof input.sessionId !== 'string' || input.sessionId.trim().length === 0) {
       // @sync-invariant none:input-shape sessionId shape validation
       throw new SigningBrokerError(
@@ -406,247 +485,95 @@ export class SigningBroker implements SessionIdentityLookup {
       );
     }
     if (!VALID_ROLES.has(input.role)) {
-      // @sync-invariant none:input-shape signing role enum validation
+      // @sync-invariant none:input-shape role allowlist validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
-        `E_SIGNING_BAD_REQUEST: unsupported signing role '${String(input.role)}'.`,
+        `E_SIGNING_BAD_REQUEST: invalid signing role '${String(input.role)}'.`,
       );
     }
-    if (this.#identities.has(input.sessionId)) {
-      // @sync-invariant none:local-only broker session registry is device-local memory
+    if (!Number.isInteger(input.rootPid) || input.rootPid <= 0) {
+      // @sync-invariant none:input-shape rootPid validation
+      throw new SigningBrokerError(
+        'E_SIGNING_BAD_REQUEST',
+        'E_SIGNING_BAD_REQUEST: rootPid must be a positive integer.',
+      );
+    }
+    if (typeof input.rootStartTime !== 'string' || input.rootStartTime.trim().length === 0) {
+      // @sync-invariant none:input-shape rootStartTime validation
+      throw new SigningBrokerError(
+        'E_SIGNING_BAD_REQUEST',
+        'E_SIGNING_BAD_REQUEST: rootStartTime must be a non-empty canonical process start time.',
+      );
+    }
+
+    const sessionId = input.sessionId.trim();
+    const agentId = input.agentId.trim();
+    const rootStartTime = input.rootStartTime.trim();
+
+    if (this.#identities.has(sessionId)) {
+      // @sync-invariant none:local-only session signing registry uniqueness is device-local
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_EXISTS',
-        `E_SIGNING_SESSION_EXISTS: session '${input.sessionId}' already has a registered signing identity.`,
+        `E_SIGNING_SESSION_EXISTS: signing identity already exists for session '${sessionId}'.`,
       );
     }
-
-    const bootstrapTtlMs = input.bootstrapTtlMs ?? this.#defaultBootstrapTtlMs;
-    const sessionTokenTtlMs = input.sessionTokenTtlMs ?? this.#defaultSessionTokenTtlMs;
-    if (
-      !Number.isFinite(bootstrapTtlMs) ||
-      bootstrapTtlMs <= 0 ||
-      !Number.isFinite(sessionTokenTtlMs) ||
-      sessionTokenTtlMs <= 0
-    ) {
-      // @sync-invariant none:input-shape token TTL must be a positive finite number
+    const existingForRoot = this.#rootsByPid.get(input.rootPid)?.get(rootStartTime);
+    if (existingForRoot !== undefined) {
+      // @sync-invariant none:local-only one root process cannot be bound to two sessions simultaneously
       throw new SigningBrokerError(
-        'E_SIGNING_BAD_REQUEST',
-        'E_SIGNING_BAD_REQUEST: bootstrapTtlMs and sessionTokenTtlMs must be positive numbers.',
+        'E_SIGNING_SESSION_EXISTS',
+        `E_SIGNING_SESSION_EXISTS: root pid=${input.rootPid} (startTime=${rootStartTime}) is already bound to session '${existingForRoot}'.`,
       );
     }
 
-    // Generate a fresh 32-byte Ed25519 seed strictly inside broker RAM.
-    const seed = new Uint8Array(32);
-    globalThis.crypto.getRandomValues(seed);
-    let pubkeyHex: string;
+    const seed = new Uint8Array(randomBytes(32));
     try {
-      const derived = await identityFromSeed(seed);
-      pubkeyHex = derived.pubkeyHex;
-      await this.#keyStore.putSeed(input.sessionId, seed);
+      const id = await identityFromSeed(seed);
+      await this.#keyStore.putSeed(sessionId, seed);
+
+      const publicIdentity: SessionPublicIdentity = {
+        sessionId,
+        agentId,
+        role: input.role,
+        pubkeyHex: id.pubkeyHex,
+        parentSessionId: input.parentSessionId ?? null,
+        projectRoot: input.projectRoot ?? null,
+        boundAt: this.#now().toISOString(),
+        revokedAt: null,
+        rootPid: input.rootPid,
+        rootStartTime,
+        boundUid: this.#expectedUid,
+      };
+
+      this.#identities.set(sessionId, publicIdentity);
+      this.#pubkeyToSession.set(id.pubkeyHex, sessionId);
+      let byStart = this.#rootsByPid.get(input.rootPid);
+      if (!byStart) {
+        byStart = new Map();
+        this.#rootsByPid.set(input.rootPid, byStart);
+      }
+      byStart.set(rootStartTime, sessionId);
+
+      return { identity: publicIdentity };
     } finally {
       seed.fill(0);
     }
-
-    const nowMs = this.#now().getTime();
-    const bootstrapToken = randomBytes(32).toString('hex');
-    const bootstrapDigest = hashToken(bootstrapToken);
-    const bootstrapHashHex = bootstrapDigest.toString('hex');
-    const bootstrapExpiresAtMs = nowMs + bootstrapTtlMs;
-
-    const identity: SessionPublicIdentity = {
-      sessionId: input.sessionId,
-      agentId: input.agentId,
-      role: input.role,
-      pubkeyHex,
-      parentSessionId: input.parentSessionId ?? null,
-      projectRoot: input.projectRoot ?? null,
-      boundAt: new Date(nowMs).toISOString(),
-      revokedAt: null,
-      boundPid: null,
-      boundUid: null,
-    };
-
-    this.#identities.set(input.sessionId, identity);
-    this.#pubkeyToSession.set(pubkeyHex, input.sessionId);
-    this.#bootstrapHashToRecord.set(bootstrapHashHex, {
-      sessionId: input.sessionId,
-      digest: bootstrapDigest,
-      expiresAtMs: bootstrapExpiresAtMs,
-      sessionTokenTtlMs,
-      consumed: false,
-    });
-    this.#sessionToBootstrapHash.set(input.sessionId, bootstrapHashHex);
-
-    return {
-      identity,
-      bootstrapToken,
-      bootstrapExpiresAt: new Date(bootstrapExpiresAtMs).toISOString(),
-    };
   }
 
   /**
-   * Exchange a single-use `bootstrapToken` ONCE for a short-lived
-   * `sessionToken` bound to the calling socket's OS peer `(pid, uid)`.
+   * Sign `payload` strictly for the session bound to the caller's verified
+   * process-tree ancestor.
    *
-   * A second call with the same `bootstrapToken` is unconditionally refused
-   * with `E_SIGNING_BOOTSTRAP_CONSUMED`.
-   *
-   * @param bootstrapToken - Single-use bootstrap token issued at spawn.
-   * @param peer - OS peer credentials observed on the Unix socket.
-   * @returns Peer-bound short-lived session token and updated public identity.
-   */
-  exchangeBootstrapToken(
-    bootstrapToken: string,
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
-  ): ExchangedSessionToken {
-    const verifiedPeer = this.#assertPeerUid(peer);
-    if (typeof bootstrapToken !== 'string' || bootstrapToken.length === 0) {
-      // @sync-invariant none:local-only bootstrap token validation is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_UNAUTHORIZED',
-        'E_SIGNING_UNAUTHORIZED: missing bootstrap token.',
-      );
-    }
-
-    const digest = hashToken(bootstrapToken);
-    const hex = digest.toString('hex');
-    const pending = this.#bootstrapHashToRecord.get(hex);
-    if (!pending || !digestsMatch(digest, pending.digest)) {
-      // @sync-invariant none:local-only bootstrap token validation is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_UNAUTHORIZED',
-        'E_SIGNING_UNAUTHORIZED: invalid or unrecognized bootstrap token.',
-      );
-    }
-    if (pending.consumed) {
-      // @sync-invariant none:local-only one-time bootstrap exchange replay refusal is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_BOOTSTRAP_CONSUMED',
-        `E_SIGNING_BOOTSTRAP_CONSUMED: bootstrap token for session '${pending.sessionId}' was already exchanged once.`,
-      );
-    }
-
-    const nowMs = this.#now().getTime();
-    if (nowMs > pending.expiresAtMs) {
-      pending.consumed = true;
-      // @sync-invariant none:local-only bootstrap token TTL enforcement is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_BOOTSTRAP_EXPIRED',
-        `E_SIGNING_BOOTSTRAP_EXPIRED: bootstrap token for session '${pending.sessionId}' expired before exchange.`,
-      );
-    }
-
-    const existing = this.#identities.get(pending.sessionId);
-    if (!existing) {
-      // @sync-invariant none:local-only broker session lookup is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_SESSION_NOT_FOUND',
-        `E_SIGNING_SESSION_NOT_FOUND: session '${pending.sessionId}' is not registered.`,
-      );
-    }
-    if (existing.revokedAt !== null) {
-      pending.consumed = true;
-      // @sync-invariant none:local-only revoked session refusal is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_SESSION_REVOKED',
-        `E_SIGNING_SESSION_REVOKED: session '${pending.sessionId}' was revoked before token exchange.`,
-      );
-    }
-
-    // Consume atomically so any replay immediately fails with E_SIGNING_BOOTSTRAP_CONSUMED.
-    pending.consumed = true;
-
-    const sessionToken = randomBytes(32).toString('hex');
-    const tokenDigest = hashToken(sessionToken);
-    const tokenHashHex = tokenDigest.toString('hex');
-    const expiresAtMs = nowMs + pending.sessionTokenTtlMs;
-
-    const updatedIdentity: SessionPublicIdentity = {
-      ...existing,
-      boundPid: verifiedPeer.pid,
-      boundUid: verifiedPeer.uid,
-    };
-    this.#identities.set(existing.sessionId, updatedIdentity);
-    this.#sessionTokenHashToRecord.set(tokenHashHex, {
-      sessionId: existing.sessionId,
-      digest: tokenDigest,
-      expiresAtMs,
-      boundPid: verifiedPeer.pid,
-      boundUid: verifiedPeer.uid,
-      sessionTokenTtlMs: pending.sessionTokenTtlMs,
-    });
-    this.#sessionToActiveTokenHash.set(existing.sessionId, tokenHashHex);
-
-    return {
-      identity: updatedIdentity,
-      sessionToken,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
-  }
-
-  /**
-   * Rotate an active, unexpired, peer-verified session token to a fresh
-   * short-lived token bound to the same `(sessionId, boundPid, boundUid)`.
-   *
-   * @param sessionToken - Current valid session token.
-   * @param peer - OS peer credentials observed on the Unix socket.
-   * @returns Freshly rotated short-lived session token.
-   */
-  renewSessionToken(
-    sessionToken: string,
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
-  ): ExchangedSessionToken {
-    const active = this.#authenticateSessionToken(sessionToken, peer);
-    const identity = this.#identities.get(active.sessionId);
-    if (!identity || identity.revokedAt !== null) {
-      // @sync-invariant none:local-only revoked session refusal is device-local
-      throw new SigningBrokerError(
-        'E_SIGNING_SESSION_REVOKED',
-        `E_SIGNING_SESSION_REVOKED: session '${active.sessionId}' is revoked.`,
-      );
-    }
-
-    const oldHex = hashToken(sessionToken).toString('hex');
-    this.#sessionTokenHashToRecord.delete(oldHex);
-
-    const nowMs = this.#now().getTime();
-    const nextToken = randomBytes(32).toString('hex');
-    const nextDigest = hashToken(nextToken);
-    const nextHashHex = nextDigest.toString('hex');
-    const expiresAtMs = nowMs + active.sessionTokenTtlMs;
-
-    this.#sessionTokenHashToRecord.set(nextHashHex, {
-      sessionId: active.sessionId,
-      digest: nextDigest,
-      expiresAtMs,
-      boundPid: active.boundPid,
-      boundUid: active.boundUid,
-      sessionTokenTtlMs: active.sessionTokenTtlMs,
-    });
-    this.#sessionToActiveTokenHash.set(active.sessionId, nextHashHex);
-
-    return {
-      identity,
-      sessionToken: nextToken,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
-  }
-
-  /**
-   * Sign `payload` using ONLY the private key bound to the authenticated,
-   * unexpired, peer-verified `sessionToken`.
-   *
-   * @param sessionToken - Calling session's exchanged capability token.
+   * @param peer - Verified OS peer credentials of the connecting process.
    * @param payload - Payload string to sign.
-   * @param options - Optional expected session guard and signing mode.
-   * @param peer - OS peer credentials observed on the Unix socket.
-   * @returns Cryptographic signature envelope attributed to the calling session.
+   * @param options - Optional `expectedSessionId` and `mode`.
+   * @returns Session-attributed Ed25519 signature envelope.
+   * @task T15383
    */
-  async signForToken(
-    sessionToken: string,
+  async signForPeer(
+    peer: SocketPeerCredentials | null | undefined,
     payload: string,
     options: SignPayloadOptions = {},
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
   ): Promise<SessionSignatureEnvelope> {
     if (typeof payload !== 'string') {
       // @sync-invariant none:input-shape signing payload type validation
@@ -657,58 +584,49 @@ export class SigningBroker implements SessionIdentityLookup {
     }
     const mode: SigningMode = options.mode ?? 'session-bound';
     if (mode !== 'session-bound' && mode !== 'raw') {
-      // @sync-invariant none:input-shape signing mode enum validation
+      // @sync-invariant none:input-shape signing mode allowlist validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         `E_SIGNING_BAD_REQUEST: invalid signing mode '${String(mode)}'.`,
       );
     }
 
-    const active = this.#authenticateSessionToken(sessionToken, peer);
-    const identity = this.#identities.get(active.sessionId);
-    if (!identity) {
-      // @sync-invariant none:local-only broker session lookup is device-local memory
-      throw new SigningBrokerError(
-        'E_SIGNING_SESSION_NOT_FOUND',
-        `E_SIGNING_SESSION_NOT_FOUND: session '${active.sessionId}' is not registered.`,
-      );
-    }
+    const identity = await this.resolveIdentityForPeer(peer);
     if (identity.revokedAt !== null) {
-      // @sync-invariant none:local-only broker revocation check is device-local memory
+      // @sync-invariant none:local-only revoked session cannot sign
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_REVOKED',
-        `E_SIGNING_SESSION_REVOKED: signing identity for session '${active.sessionId}' was revoked at ${identity.revokedAt}.`,
+        `E_SIGNING_SESSION_REVOKED: signing identity for session '${identity.sessionId}' has been revoked.`,
       );
     }
     if (
       options.expectedSessionId !== undefined &&
       options.expectedSessionId !== identity.sessionId
     ) {
-      // @sync-invariant none:local-only broker session binding check is device-local
+      // @sync-invariant none:local-only session binding check prevents cross-session signing
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_MISMATCH',
-        `E_SIGNING_SESSION_MISMATCH: calling token is bound to '${identity.sessionId}' (${identity.role}), not '${options.expectedSessionId}'.`,
+        `E_SIGNING_SESSION_MISMATCH: caller's process tree is bound to session '${identity.sessionId}', not '${options.expectedSessionId}'.`,
       );
     }
 
-    const seed = await this.#keyStore.getSeed(active.sessionId);
-    if (seed === null) {
-      // @sync-invariant none:local-only broker private key lookup is device-local
+    const seed = await this.#keyStore.getSeed(identity.sessionId);
+    if (!seed) {
+      // @sync-invariant none:local-only missing in-memory seed refuses signing
       throw new SigningBrokerError(
-        'E_SIGNING_SESSION_REVOKED',
-        `E_SIGNING_SESSION_REVOKED: private key material for session '${active.sessionId}' is no longer available.`,
+        'E_SIGNING_SESSION_NOT_FOUND',
+        `E_SIGNING_SESSION_NOT_FOUND: private key for session '${identity.sessionId}' is no longer present in broker memory.`,
       );
     }
-
     try {
-      const key = await identityFromSeed(seed);
+      const signer = await identityFromSeed(seed);
       const bytes =
         mode === 'session-bound'
           ? canonicalSessionSigningPayload(identity.sessionId, identity.role, payload)
           : new TextEncoder().encode(payload);
-      const rawSig = await key.sign(bytes);
+      const sigBytes = await signer.sign(bytes);
       return {
-        sig: bytesToHex(rawSig),
+        sig: bytesToHex(sigBytes),
         pub: identity.pubkeyHex,
         sessionId: identity.sessionId,
         agentId: identity.agentId,
@@ -722,246 +640,325 @@ export class SigningBroker implements SessionIdentityLookup {
   }
 
   /**
-   * Return public identity metadata for the session bound to `sessionToken`.
+   * Return the public identity bound to the caller's verified process tree.
    *
-   * @param sessionToken - Calling session's exchanged capability token.
-   * @param peer - OS peer credentials observed on the Unix socket.
-   * @returns Public metadata for the authenticated session.
+   * @param peer - Verified OS peer credentials of the connecting process.
+   * @returns Public identity record.
+   * @task T15383
    */
-  whoami(
-    sessionToken: string,
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
-  ): SessionPublicIdentity {
-    const active = this.#authenticateSessionToken(sessionToken, peer);
-    const identity = this.#identities.get(active.sessionId);
-    if (!identity) {
-      // @sync-invariant none:local-only broker session lookup is device-local memory
+  async whoamiForPeer(
+    peer: SocketPeerCredentials | null | undefined,
+  ): Promise<SessionPublicIdentity> {
+    const identity = await this.resolveIdentityForPeer(peer);
+    if (identity.revokedAt !== null) {
+      // @sync-invariant none:local-only revoked session cannot authenticate
       throw new SigningBrokerError(
-        'E_SIGNING_SESSION_NOT_FOUND',
-        `E_SIGNING_SESSION_NOT_FOUND: session '${active.sessionId}' is not registered.`,
+        'E_SIGNING_SESSION_REVOKED',
+        `E_SIGNING_SESSION_REVOKED: signing identity for session '${identity.sessionId}' has been revoked.`,
       );
     }
     return identity;
   }
 
   /**
-   * Revoke a session's signing identity and destroy its private key material.
+   * Revoke a session's signing identity and zeroize its private key from broker
+   * memory. Permitted for the broker owner (`adminToken`), the session itself,
+   * or an active `lead`/`orchestrator`/`owner` revoking a child session.
    *
-   * @param token - Admin token or the target session's own capability token.
-   * @param targetSessionId - Session ID to revoke (optional for self-revoke).
-   * @param peer - OS peer credentials observed on the Unix socket.
-   * @returns The updated public identity record with `revokedAt` set.
+   * @param targetSessionId - Optional session ID to revoke (defaults to caller's own session).
+   * @param auth - Optional in-memory `adminToken` and verified OS `peer`.
+   * @returns Updated public identity with `revokedAt` set.
+   * @task T15383
    */
   async revokeSession(
-    token: string,
     targetSessionId?: string,
-    peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
+    auth: {
+      readonly adminToken?: string;
+      readonly peer?: SocketPeerCredentials | null;
+    } = {},
   ): Promise<SessionPublicIdentity> {
-    this.#assertPeerUid(peer);
+    const verifiedPeer = this.#assertPeerUid(auth.peer ?? this.#defaultPeer());
+    const hasAdmin = this.#isAdminToken(auth.adminToken);
     let sessionId: string;
-    if (this.#isAdminToken(token)) {
-      if (!targetSessionId) {
-        // @sync-invariant none:input-shape admin revoke requires target sessionId
+
+    if (hasAdmin) {
+      if (!targetSessionId || targetSessionId.trim().length === 0) {
+        // @sync-invariant none:input-shape sessionId required for admin revoke
         throw new SigningBrokerError(
           'E_SIGNING_BAD_REQUEST',
-          'E_SIGNING_BAD_REQUEST: admin revoke requires a target sessionId.',
+          'E_SIGNING_BAD_REQUEST: sessionId is required for admin revoke.',
         );
       }
-      sessionId = targetSessionId;
+      sessionId = targetSessionId.trim();
     } else {
-      const caller = this.#authenticateSessionToken(token, peer);
-      if (targetSessionId !== undefined && targetSessionId !== caller.sessionId) {
-        // @sync-invariant none:local-only broker cross-session revoke guard is device-local
+      const caller = await this.resolveIdentityForPeer(verifiedPeer);
+      const requested = targetSessionId?.trim() ?? caller.sessionId;
+      if (requested !== caller.sessionId && !REGISTRAR_ROLES.has(caller.role)) {
+        // @sync-invariant none:local-only non-admin session cannot revoke another session
         throw new SigningBrokerError(
           'E_SIGNING_ADMIN_REQUIRED',
-          `E_SIGNING_ADMIN_REQUIRED: session '${caller.sessionId}' cannot revoke foreign session '${targetSessionId}'.`,
+          `E_SIGNING_ADMIN_REQUIRED: session '${caller.sessionId}' cannot revoke session '${requested}'.`,
         );
       }
-      sessionId = caller.sessionId;
+      sessionId = requested;
     }
 
     const existing = this.#identities.get(sessionId);
     if (!existing) {
-      // @sync-invariant none:local-only broker session lookup is device-local memory
+      // @sync-invariant none:local-only session existence check is device-local
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_NOT_FOUND',
-        `E_SIGNING_SESSION_NOT_FOUND: session '${sessionId}' is not registered.`,
+        `E_SIGNING_SESSION_NOT_FOUND: unknown session '${sessionId}'.`,
       );
     }
 
     await this.#keyStore.deleteSeed(sessionId);
-    const activeTokenHash = this.#sessionToActiveTokenHash.get(sessionId);
-    if (activeTokenHash) {
-      this.#sessionTokenHashToRecord.delete(activeTokenHash);
-      this.#sessionToActiveTokenHash.delete(sessionId);
-    }
-    const bootstrapHash = this.#sessionToBootstrapHash.get(sessionId);
-    if (bootstrapHash) {
-      const pending = this.#bootstrapHashToRecord.get(bootstrapHash);
-      if (pending) pending.consumed = true;
+    const byStart = this.#rootsByPid.get(existing.rootPid);
+    if (byStart) {
+      if (byStart.get(existing.rootStartTime) === sessionId) {
+        byStart.delete(existing.rootStartTime);
+      }
+      if (byStart.size === 0) {
+        this.#rootsByPid.delete(existing.rootPid);
+      }
     }
 
-    const updated: SessionPublicIdentity =
-      existing.revokedAt !== null
-        ? existing
-        : { ...existing, revokedAt: this.#now().toISOString() };
+    const updated: SessionPublicIdentity = {
+      ...existing,
+      revokedAt: existing.revokedAt ?? this.#now().toISOString(),
+    };
     this.#identities.set(sessionId, updated);
     return updated;
   }
 
   /**
-   * Look up a registered session's public identity by `sessionId` (in-process).
+   * In-process lookup by session ID (for trusted in-process audit verifiers).
    *
-   * @param sessionId - CLEO session ID.
-   * @returns Public identity metadata, or `null` if unknown.
+   * @param sessionId - Session ID to inspect.
+   * @returns Public identity metadata, or `null`.
    */
   getIdentity(sessionId: string): SessionPublicIdentity | null {
     return this.#identities.get(sessionId) ?? null;
   }
 
   /**
-   * Reverse-look up a registered session's public identity by Ed25519 pubkey
-   * (in-process).
+   * Authenticated socket lookup by session ID (refuses unauthenticated callers).
+   *
+   * @param sessionId - Session ID to look up.
+   * @param auth - Verified OS `peer` and optional in-memory `adminToken`.
+   * @returns Public identity metadata, or `null`.
+   */
+  async getIdentityForCaller(
+    sessionId: string,
+    auth: { readonly peer?: SocketPeerCredentials | null; readonly adminToken?: string } = {},
+  ): Promise<SessionPublicIdentity | null> {
+    await this.#authenticateAnyCaller(auth.peer ?? this.#defaultPeer(), auth.adminToken);
+    return this.getIdentity(sessionId);
+  }
+
+  /**
+   * In-process reverse lookup by 64-char hex public key.
    *
    * @param pubkeyHex - 64-char lowercase hex Ed25519 public key.
-   * @returns Public identity metadata, or `null` if unknown.
+   * @returns Public identity metadata, or `null`.
    */
   lookupByPubkey(pubkeyHex: string): SessionPublicIdentity | null {
     const sessionId = this.#pubkeyToSession.get(pubkeyHex);
-    return sessionId ? (this.#identities.get(sessionId) ?? null) : null;
+    if (!sessionId) return null;
+    return this.#identities.get(sessionId) ?? null;
   }
 
   /**
-   * Return an immutable snapshot of every registered public identity (in-process).
-   * Over the Unix socket, `listIdentities` requires an authenticated caller.
+   * Authenticated socket reverse lookup by public key (refuses unauthenticated
+   * callers).
    *
-   * @returns All registered public identities in registration order.
+   * @param pubkeyHex - 64-char hex Ed25519 public key.
+   * @param auth - Verified OS `peer` and optional in-memory `adminToken`.
+   * @returns Public identity metadata, or `null`.
    */
-  listIdentities(): readonly SessionPublicIdentity[] {
-    return [...this.#identities.values()];
+  async lookupByPubkeyForCaller(
+    pubkeyHex: string,
+    auth: { readonly peer?: SocketPeerCredentials | null; readonly adminToken?: string } = {},
+  ): Promise<SessionPublicIdentity | null> {
+    await this.#authenticateAnyCaller(auth.peer ?? this.#defaultPeer(), auth.adminToken);
+    return this.lookupByPubkey(pubkeyHex);
   }
 
   /**
-   * Verify a signature envelope and attribute it to exactly one registered
-   * session in this broker.
+   * Authenticated listing of registered public identities. Refuses
+   * unauthenticated callers (`E_SIGNING_UNAUTHORIZED`) so arbitrary processes
+   * cannot enumerate active sessions.
    *
-   * @param payload - Original unsigned payload string.
-   * @param envelope - Signature envelope to verify and attribute.
-   * @param expectedSessionId - Optional session ID asserted by the outer record.
-   * @returns Structured attribution result.
+   * @param auth - Verified OS `peer` and optional in-memory `adminToken`.
+   * @returns Read-only list of registered public identities (zero secrets).
    */
-  async attributeSignedAct(
-    payload: string,
-    envelope: Pick<SessionSignatureEnvelope, 'sig' | 'pub'> &
-      Partial<Pick<SessionSignatureEnvelope, 'sessionId' | 'role' | 'mode'>>,
-    expectedSessionId?: string,
-  ): Promise<SignatureAttributionResult> {
-    return attributeSignatureWithRegistry(payload, envelope, this, expectedSessionId);
+  async listIdentitiesForCaller(
+    auth: { readonly peer?: SocketPeerCredentials | null; readonly adminToken?: string } = {},
+  ): Promise<readonly SessionPublicIdentity[]> {
+    await this.#authenticateAnyCaller(auth.peer ?? this.#defaultPeer(), auth.adminToken);
+    return Array.from(this.#identities.values());
   }
 
   /**
-   * Handle one decoded RPC request from {@link startSigningBrokerServer}.
+   * Clear all in-memory private keys (called when shutting down the broker).
+   */
+  clearMemoryKeys(): void {
+    if (this.#keyStore instanceof MemorySigningKeyStore) {
+      this.#keyStore.clear();
+    }
+  }
+
+  /**
+   * Verify whether a supplied `adminToken` matches this broker's in-memory
+   * owner token (used by server lifecycle ops `watchRoot` / `shutdown`).
    *
-   * @param req - Wire request.
-   * @param peer - OS peer credentials resolved for this connection.
-   * @returns Wire response (never throws).
+   * @param adminToken - Candidate in-memory admin token.
+   * @param peer - Verified OS peer credentials.
+   */
+  assertAdminCaller(adminToken: string, peer: SocketPeerCredentials | null | undefined): void {
+    this.#assertPeerUid(peer);
+    if (!this.#isAdminToken(adminToken)) {
+      // @sync-invariant none:local-only broker lifecycle ops require owner adminToken
+      throw new SigningBrokerError(
+        'E_SIGNING_ADMIN_REQUIRED',
+        'E_SIGNING_ADMIN_REQUIRED: this broker lifecycle operation requires the broker owner adminToken.',
+      );
+    }
+  }
+
+  /**
+   * Dispatch a single decoded RPC request frame with verified OS peer
+   * credentials.
+   *
+   * @param req - Wire request payload.
+   * @param peer - OS peer credentials observed on the accepted Unix socket.
+   * @param lifecycle - Optional server lifecycle hooks (`watchRoot`, `shutdown`).
+   * @returns Wire response envelope.
    */
   async handleRequest(
     req: SigningBrokerRequest,
     peer: SocketPeerCredentials | null | undefined = this.#defaultPeer(),
+    lifecycle?: {
+      readonly onWatchRoot?: (pid: number, startTime: string) => void;
+      readonly onShutdown?: () => void;
+    },
   ): Promise<SigningBrokerResponse> {
     try {
       switch (req.op) {
         case 'ping':
-          this.#assertPeerUid(peer);
           return { ok: true, op: 'ping', data: { pong: true } };
         case 'register':
           return {
             ok: true,
             op: 'register',
-            data: await this.registerSession(req.adminToken, req.input, peer),
-          };
-        case 'exchange':
-          return {
-            ok: true,
-            op: 'exchange',
-            data: this.exchangeBootstrapToken(req.bootstrapToken, peer),
-          };
-        case 'renew':
-          return {
-            ok: true,
-            op: 'renew',
-            data: this.renewSessionToken(req.token, peer),
+            data: await this.registerSession(req.input, {
+              adminToken: req.adminToken,
+              peer,
+            }),
           };
         case 'sign':
           return {
             ok: true,
             op: 'sign',
-            data: await this.signForToken(
-              req.token,
-              req.payload,
-              {
-                expectedSessionId: req.expectedSessionId,
-                mode: req.mode,
-              },
-              peer,
-            ),
+            data: await this.signForPeer(peer, req.payload, {
+              expectedSessionId: req.expectedSessionId,
+              mode: req.mode,
+            }),
           };
         case 'whoami':
-          return { ok: true, op: 'whoami', data: this.whoami(req.token, peer) };
+          return { ok: true, op: 'whoami', data: await this.whoamiForPeer(peer) };
         case 'revoke':
           return {
             ok: true,
             op: 'revoke',
-            data: await this.revokeSession(req.token, req.sessionId, peer),
+            data: await this.revokeSession(req.sessionId, {
+              adminToken: req.adminToken,
+              peer,
+            }),
           };
         case 'getIdentity':
-          this.#authenticateAnyCaller(req.token, peer);
-          return { ok: true, op: 'getIdentity', data: this.getIdentity(req.sessionId) };
+          return {
+            ok: true,
+            op: 'getIdentity',
+            data: await this.getIdentityForCaller(req.sessionId, {
+              adminToken: req.adminToken,
+              peer,
+            }),
+          };
         case 'lookupByPubkey':
-          this.#authenticateAnyCaller(req.token, peer);
-          return { ok: true, op: 'lookupByPubkey', data: this.lookupByPubkey(req.pubkeyHex) };
+          return {
+            ok: true,
+            op: 'lookupByPubkey',
+            data: await this.lookupByPubkeyForCaller(req.pubkeyHex, {
+              adminToken: req.adminToken,
+              peer,
+            }),
+          };
         case 'listIdentities':
-          this.#authenticateAnyCaller(req.token, peer);
-          return { ok: true, op: 'listIdentities', data: this.listIdentities() };
+          return {
+            ok: true,
+            op: 'listIdentities',
+            data: await this.listIdentitiesForCaller({
+              adminToken: req.adminToken,
+              peer,
+            }),
+          };
+        case 'watchRoot': {
+          this.assertAdminCaller(req.adminToken, peer);
+          if (
+            !Number.isInteger(req.pid) ||
+            req.pid <= 0 ||
+            typeof req.startTime !== 'string' ||
+            req.startTime.trim().length === 0
+          ) {
+            // @sync-invariant none:input-shape watchRoot pid/startTime validation
+            throw new SigningBrokerError(
+              'E_SIGNING_BAD_REQUEST',
+              'E_SIGNING_BAD_REQUEST: watchRoot requires a positive pid and non-empty startTime.',
+            );
+          }
+          lifecycle?.onWatchRoot?.(req.pid, req.startTime.trim());
+          return { ok: true, op: 'watchRoot', data: { watching: true } };
+        }
+        case 'shutdown': {
+          this.assertAdminCaller(req.adminToken, peer);
+          lifecycle?.onShutdown?.();
+          return { ok: true, op: 'shutdown', data: { closing: true } };
+        }
         default: {
-          const _exhaustive: never = req;
           return {
             ok: false,
-            // @sync-invariant none:input-shape unknown broker RPC op
+            // @sync-invariant none:input-shape broker RPC op dispatch validation
             code: 'E_SIGNING_BAD_REQUEST',
-            message: `Unsupported broker operation: ${String((_exhaustive as { op?: unknown }).op)}`,
+            message: `Unknown signing broker operation '${String((req as { op?: unknown }).op)}'.`,
           };
         }
       }
     } catch (err) {
       if (err instanceof SigningBrokerError) {
-        return { ok: false, code: err.code, message: err.message };
+        return {
+          ok: false,
+          // @sync-invariant none:local-only broker RPC error serialization is device-local
+          code: err.code,
+          message: err.message,
+        };
       }
-      const message = err instanceof Error ? err.message : String(err);
-      // @sync-invariant none:local-only broker RPC error envelope is device-local IPC
-      return { ok: false, code: 'E_SIGNING_BAD_REQUEST', message };
+      return {
+        ok: false,
+        // @sync-invariant none:local-only broker RPC fallback error serialization is device-local
+        code: 'E_SIGNING_BAD_REQUEST',
+        message: err instanceof Error ? err.message : String(err),
+      };
     }
-  }
-
-  /**
-   * Zeroize and clear all private keys and active tokens held by this broker.
-   */
-  async dispose(): Promise<void> {
-    await this.#keyStore.clear();
-    this.#bootstrapHashToRecord.clear();
-    this.#sessionToBootstrapHash.clear();
-    this.#sessionTokenHashToRecord.clear();
-    this.#sessionToActiveTokenHash.clear();
   }
 }
 
 /**
- * Create a {@link SigningBroker} together with its freshly generated
- * orchestrator `adminToken`.
+ * Create a {@link SigningBroker} with a freshly generated in-memory
+ * `adminToken` returned once to the launching orchestrator/daemon.
  *
- * @param options - Optional key store, explicit admin token, TTLs, or clock.
- * @returns The broker instance and its admin capability token.
+ * @param options - Optional broker configuration.
+ * @returns `{ broker, adminToken }`.
  * @task T15383
  */
 export function createSigningBroker(options: SigningBrokerOptions = {}): {
@@ -973,136 +970,67 @@ export function createSigningBroker(options: SigningBrokerOptions = {}): {
   return { broker, adminToken };
 }
 
+// ---------------------------------------------------------------------------
+// Signature verification & single-session attribution
+// ---------------------------------------------------------------------------
+
 /**
- * Verify and attribute a signed payload against any {@link SessionIdentityLookup}.
+ * Verify a {@link SessionSignatureEnvelope}'s Ed25519 signature over `payload`
+ * without requiring private keys or registry access.
  *
- * @param payload - Original unsigned payload string.
- * @param envelope - Signature envelope to verify.
- * @param registry - Authoritative public-key lookup.
- * @param expectedSessionId - Optional session ID asserted by the outer audit record.
- * @returns Structured attribution result.
+ * @param payload - Original payload string that was signed.
+ * @param envelope - Signature envelope produced by the broker.
+ * @returns `true` if the Ed25519 signature is cryptographically valid.
  * @task T15383
  */
-export async function attributeSignatureWithRegistry(
+export async function verifySessionSignatureEnvelope(
   payload: string,
-  envelope: Pick<SessionSignatureEnvelope, 'sig' | 'pub'> &
-    Partial<Pick<SessionSignatureEnvelope, 'sessionId' | 'role' | 'mode'>>,
-  registry: SessionIdentityLookup,
-  expectedSessionId?: string,
-): Promise<SignatureAttributionResult> {
-  if (
-    typeof envelope.sig !== 'string' ||
-    envelope.sig.length !== 128 ||
-    typeof envelope.pub !== 'string' ||
-    envelope.pub.length !== 64
-  ) {
-    return {
-      attributed: false,
-      signatureValid: false,
-      reason: 'invalid_signature',
-      detail: 'Malformed signature or public key length.',
-    };
+  envelope: SessionSignatureEnvelope,
+): Promise<boolean> {
+  if (!/^[0-9a-f]{128}$/.test(envelope.sig) || !/^[0-9a-f]{64}$/.test(envelope.pub)) {
+    return false;
   }
-
-  const mode: SigningMode = envelope.mode ?? 'raw';
-  if (mode === 'session-bound' && (!envelope.sessionId || !envelope.role)) {
-    return {
-      attributed: false,
-      signatureValid: false,
-      reason: 'missing_session',
-      detail: 'Session-bound signature envelope is missing sessionId or role.',
-    };
-  }
-
   const bytes =
-    mode === 'session-bound'
-      ? canonicalSessionSigningPayload(envelope.sessionId!, envelope.role!, payload)
+    envelope.mode === 'session-bound'
+      ? canonicalSessionSigningPayload(envelope.sessionId, envelope.role, payload)
       : new TextEncoder().encode(payload);
-
-  const signatureValid = await verifySignature(bytes, envelope.sig, envelope.pub);
-  if (!signatureValid) {
-    return {
-      attributed: false,
-      signatureValid: false,
-      reason: 'invalid_signature',
-      detail: 'Ed25519 signature failed cryptographic verification.',
-    };
-  }
-
-  const claimedSessionId = envelope.sessionId ?? expectedSessionId;
-  if (!claimedSessionId) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'missing_session',
-      detail: 'Signature carries no sessionId for audit attribution.',
-    };
-  }
-
-  if (
-    expectedSessionId !== undefined &&
-    envelope.sessionId !== undefined &&
-    envelope.sessionId !== expectedSessionId
-  ) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'session_mismatch',
-      detail: `Audit record claims session '${expectedSessionId}', but signature is bound to '${envelope.sessionId}'.`,
-    };
-  }
-
-  const registered = await registry.getIdentity(claimedSessionId);
-  if (!registered) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'unknown_session',
-      detail: `Session '${claimedSessionId}' is not registered in the signing identity registry.`,
-    };
-  }
-
-  if (registered.pubkeyHex !== envelope.pub) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'pubkey_session_mismatch',
-      detail: `Public key ${envelope.pub.slice(0, 12)}… does not match registered key ${registered.pubkeyHex.slice(0, 12)}… for session '${claimedSessionId}'.`,
-    };
-  }
-
-  const byPubkey = await registry.lookupByPubkey(envelope.pub);
-  if (!byPubkey || byPubkey.sessionId !== claimedSessionId) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'pubkey_session_mismatch',
-      detail: `Public key ${envelope.pub.slice(0, 12)}… does not uniquely map to session '${claimedSessionId}'.`,
-    };
-  }
-
-  if (envelope.role !== undefined && registered.role !== envelope.role) {
-    return {
-      attributed: false,
-      signatureValid: true,
-      reason: 'role_mismatch',
-      detail: `Signature claims role '${envelope.role}', but session '${claimedSessionId}' is bound as '${registered.role}'.`,
-    };
-  }
-
-  return {
-    attributed: true,
-    signatureValid: true,
-    identity: registered,
-  };
+  return verifySignature(bytes, envelope.sig, envelope.pub);
 }
 
 /**
- * Create an in-memory read-only {@link SessionIdentityLookup} from a public
- * identity snapshot.
+ * Cryptographically verify a signed act AND attribute it to ONE exact session
+ * using a {@link SessionIdentityLookup} registry (broker or authenticated
+ * client).
  *
- * @param identities - Public identity records (zero secrets).
- * @returns Read-only lookup for offline audit verification.
+ * @param payload - Original signed payload string.
+ * @param envelope - Signature envelope attached to the audit record.
+ * @param registry - Public session identity registry.
+ * @param expected - Optional expected `sessionId` and/or `role`.
+ * @returns Attribution result naming the single verified session or failure reason.
+ * @task T15383
+ */
+/**
+ * Enforce separation of duties: confirm that two signature envelopes were
+ * produced by DIFFERENT sessions with DIFFERENT Ed25519 keys.
+ *
+ * @param a - First signature envelope (e.g. producer).
+ * @param b - Second signature envelope (e.g. verifier / approver).
+ * @returns `true` only when both `pub` and `sessionId` are distinct.
+ * @task T15383
+ */
+export function areDistinctSigningIdentities(
+  a: Pick<SessionSignatureEnvelope, 'pub' | 'sessionId'>,
+  b: Pick<SessionSignatureEnvelope, 'pub' | 'sessionId'>,
+): boolean {
+  return a.pub !== b.pub && a.sessionId !== b.sessionId;
+}
+
+/**
+ * Create an immutable read-only {@link SessionIdentityLookup} snapshot from a
+ * list of public session identities (for offline audit verification).
+ *
+ * @param identities - Public identities exported from a broker.
+ * @returns Read-only lookup adapter.
  * @task T15383
  */
 export function createPublicIdentityLookup(
@@ -1115,95 +1043,109 @@ export function createPublicIdentityLookup(
     byPubkey.set(id.pubkeyHex, id);
   }
   return {
-    getIdentity: (sessionId) => bySession.get(sessionId) ?? null,
-    lookupByPubkey: (pubkeyHex) => byPubkey.get(pubkeyHex) ?? null,
+    getIdentity: (sessionId: string) => bySession.get(sessionId) ?? null,
+    lookupByPubkey: (pubkeyHex: string) => byPubkey.get(pubkeyHex) ?? null,
   };
 }
 
-/**
- * Separation-of-duties helper: returns `true` iff two signed acts were
- * produced by distinct sessions AND distinct cryptographic keys.
- *
- * @param producer - Signature envelope of the act that produced an artifact.
- * @param approver - Signature envelope of the act that blesses/approves/verifies it.
- * @returns `true` when session IDs and public keys are strictly disjoint.
- * @task T15383
- */
-export function areDistinctSigningIdentities(
-  producer: Pick<SessionSignatureEnvelope, 'sessionId' | 'pub'>,
-  approver: Pick<SessionSignatureEnvelope, 'sessionId' | 'pub'>,
-): boolean {
-  return producer.sessionId !== approver.sessionId && producer.pub !== approver.pub;
-}
-
-// ---------------------------------------------------------------------------
-// Unix domain socket server (hostable from lead, warm daemon, or cleo serve)
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the default Unix domain socket path for the signing broker under
- * `<cleoHome>/run/signing-broker.sock`.
- *
- * @param cleoHome - Optional CLEO home directory override.
- * @returns Absolute socket path.
- * @task T15383
- */
-export function defaultSigningBrokerSocketPath(cleoHome: string = getCleoHome()): string {
-  return join(cleoHome, 'run', 'signing-broker.sock');
-}
-
-/**
- * Options for {@link startSigningBrokerServer}.
- */
-export interface SigningBrokerServerOptions extends SigningBrokerOptions {
-  /** Unix socket path to listen on. Defaults to {@link defaultSigningBrokerSocketPath}. */
-  readonly socketPath?: string;
-  /** Optional existing {@link SigningBroker} instance to expose over the socket. */
-  readonly broker?: SigningBroker;
-  /**
-   * When `true`, closing the socket server leaves the injected `broker` alive.
-   * Defaults to `false`.
-   */
-  readonly preserveBrokerOnClose?: boolean;
-  /**
-   * Custom OS peer-credential resolver (defaults to
-   * {@link resolveSocketPeerCredentials} on POSIX). Injectable for deterministic
-   * tests of foreign UID / PID refusal.
-   */
-  readonly peerCredentialsResolver?: SocketPeerCredentialsResolver;
-}
-
-/**
- * Handle to a running Unix-socket signing broker server.
- */
-export interface SigningBrokerServerHandle {
-  /** Absolute Unix socket path the broker listens on. */
-  readonly socketPath: string;
-  /** Orchestrator/harness admin token (held in memory only, never on disk). */
-  readonly adminToken: string;
-  /** Underlying in-process {@link SigningBroker}. */
-  readonly broker: SigningBroker;
-  /** Stop accepting connections, unlink the socket if still a socket, and dispose keys. */
-  close(): Promise<void>;
-}
-
-/** Validate minimal JSON-RPC request shape. @internal */
-function parseBrokerRequest(line: string): SigningBrokerRequest | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
+export async function attributeSignatureWithRegistry(
+  payload: string,
+  envelope: SessionSignatureEnvelope,
+  registry: SessionIdentityLookup,
+  expected?: string | { readonly sessionId?: string; readonly role?: SigningAgentRole },
+): Promise<SignatureAttributionResult> {
+  const expectedObj = typeof expected === 'string' ? { sessionId: expected } : expected;
+  if (!envelope.sessionId || envelope.sessionId.trim().length === 0) {
+    return {
+      attributed: false,
+      signatureValid: false,
+      reason: 'missing_session',
+      detail: 'Signature envelope is missing a bound sessionId.',
+    };
   }
-  if (typeof parsed !== 'object' || parsed === null) return null;
-  const op = (parsed as { op?: unknown }).op;
-  if (typeof op !== 'string') return null;
-  return parsed as SigningBrokerRequest;
+
+  const signatureValid = await verifySessionSignatureEnvelope(payload, envelope);
+  if (!signatureValid) {
+    return {
+      attributed: false,
+      signatureValid: false,
+      reason: 'invalid_signature',
+      detail: `Ed25519 signature verification failed for session '${envelope.sessionId}'.`,
+    };
+  }
+
+  const bySession = await registry.getIdentity(envelope.sessionId);
+  if (!bySession) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'unknown_session',
+      detail: `Session '${envelope.sessionId}' is not registered in the signing identity registry.`,
+    };
+  }
+
+  if (bySession.pubkeyHex !== envelope.pub) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'pubkey_session_mismatch',
+      detail: `Public key ${envelope.pub.slice(0, 12)}… does not belong to session '${envelope.sessionId}' (expected ${bySession.pubkeyHex.slice(0, 12)}…).`,
+    };
+  }
+
+  const byPubkey = await registry.lookupByPubkey(envelope.pub);
+  if (!byPubkey || byPubkey.sessionId !== envelope.sessionId) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'pubkey_session_mismatch',
+      detail: `Public key ${envelope.pub.slice(0, 12)}… is bound to session '${byPubkey?.sessionId ?? 'unknown'}', not '${envelope.sessionId}'.`,
+    };
+  }
+
+  if (bySession.role !== envelope.role) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'role_mismatch',
+      detail: `Envelope claims role '${envelope.role}' but session '${envelope.sessionId}' is bound to role '${bySession.role}'.`,
+    };
+  }
+
+  if (expectedObj?.sessionId && expectedObj.sessionId !== bySession.sessionId) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'session_mismatch',
+      detail: `Expected act signed by session '${expectedObj.sessionId}', but signature belongs to '${bySession.sessionId}'.`,
+    };
+  }
+
+  if (expectedObj?.role && expectedObj.role !== bySession.role) {
+    return {
+      attributed: false,
+      signatureValid: true,
+      reason: 'role_mismatch',
+      detail: `Expected act signed by role '${expectedObj.role}', but session '${bySession.sessionId}' has role '${bySession.role}'.`,
+    };
+  }
+
+  return { attributed: true, signatureValid: true, identity: bySession };
+}
+
+// ---------------------------------------------------------------------------
+// Unix domain socket server + detached lifecycle
+// ---------------------------------------------------------------------------
+
+/** Default Unix domain socket path for the local signing broker. */
+export function defaultSigningBrokerSocketPath(): string {
+  return join(getCleoHome(), 'run', 'signing-broker', 'broker.sock');
 }
 
 /**
- * Unlink `socketPath` ONLY if `lstatSync` proves it is an existing Unix socket.
- * Refuses to delete regular files, symlinks, directories, or FIFOs.
+ * Safely unlink an existing Unix socket file at `socketPath`. Refuses to
+ * unlink regular files, directories, symlinks, or any non-socket path
+ * (prevents arbitrary file deletion via `CLEO_SIGNING_BROKER_SOCKET`).
  *
  * @internal
  */
@@ -1212,271 +1154,545 @@ function unlinkExistingSocketOnly(socketPath: string): void {
   try {
     stats = lstatSync(socketPath);
   } catch (err) {
-    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return;
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      return;
+    }
     throw err;
   }
   if (!stats.isSocket()) {
-    // @sync-invariant none:local-only refusing to unlink non-socket path is device-local safety
+    // @sync-invariant none:local-only refuse to delete non-socket path before binding broker
     throw new SigningBrokerError(
       'E_SIGNING_BAD_REQUEST',
-      `E_SIGNING_BAD_REQUEST: refusing to remove '${socketPath}' because it exists and is not a Unix domain socket.`,
+      `E_SIGNING_BAD_REQUEST: refusing to remove non-socket path '${socketPath}' before starting signing broker.`,
     );
   }
   unlinkSync(socketPath);
 }
 
+/** Options for {@link startSigningBrokerServer}. */
+export interface StartSigningBrokerServerOptions extends SigningBrokerOptions {
+  /** Unix socket path to bind. Defaults to `<cleoHome>/run/signing-broker/broker.sock`. */
+  readonly socketPath?: string;
+  /** Pre-constructed broker instance (otherwise created via {@link createSigningBroker}). */
+  readonly broker?: SigningBroker;
+  /**
+   * Optional custom peer-credential resolver (defaults to
+   * {@link resolveSocketPeerCredentials}).
+   */
+  readonly peerCredentialsResolver?: SocketPeerCredentialsResolver;
+  /**
+   * When `true`, `close()` removes the private `0o700` parent directory of
+   * `socketPath` after unlinking the socket (used for per-lead private broker
+   * directories). Defaults to `false`.
+   */
+  readonly removeDirOnClose?: boolean;
+  /**
+   * Optional watched root process `(pid, startTime)`. When set, the broker
+   * polls this root and automatically closes + cleans up when the root exits
+   * or its PID is reused with a different start time.
+   */
+  readonly watchRoot?: { readonly pid: number; readonly startTime: string };
+  /** Poll interval in ms for root liveness watching (default 1500ms). */
+  readonly watchIntervalMs?: number;
+  /** Keep the server/watcher ref'd in the event loop (true for detached daemon child). */
+  readonly keepEventLoopAlive?: boolean;
+  /** Optional callback invoked when `watchRoot` attaches a root process. */
+  readonly onWatchRootAttached?: () => void;
+}
+
+/** Alias for {@link StartSigningBrokerServerOptions}. */
+export type SigningBrokerServerOptions = StartSigningBrokerServerOptions;
+
+/** Handle to a running Unix-socket signing broker server. */
+export interface SigningBrokerServerHandle {
+  /** Listening Unix domain socket path (`0o600` in a `0o700` directory). */
+  readonly socketPath: string;
+  /** In-memory broker instance (null when wrapping a separate detached OS broker child). */
+  readonly broker: SigningBroker | null;
+  /**
+   * In-memory broker-owner admin capability token (NEVER export into any env
+   * var or serialize to stdout/logs).
+   */
+  readonly adminToken: string;
+  /** OS PID of the process hosting the signing broker. */
+  readonly pid: number;
+  /** Underlying `net.Server` when hosted in-process, or `null` for a detached child. */
+  readonly server: Server | null;
+  /**
+   * Attach a root process `(pid, startTime)` whose exit automatically shuts
+   * down this broker and removes its socket + private directory.
+   */
+  watchRoot(pid: number, startTime: string): Promise<void>;
+  /**
+   * Detach this handle from the launching CLI so the broker remains alive
+   * while its watched lead session runs (never closes the socket!).
+   */
+  detach(): void;
+  /** Close the broker, zeroize in-memory keys, and remove socket (+ private dir if configured). */
+  close(): Promise<void>;
+}
+
 /**
- * Start a signing broker listening on a private Unix domain socket (`0o700`
- * parent dir, `0o600` socket file on POSIX) with OS peer-credential
- * verification on every connection.
+ * Start a signing broker listening on a `0o600` Unix domain socket inside a
+ * `0o700` directory.
  *
- * Private keys stay exclusively inside the server process's RAM and are NEVER
- * written to any file or same-user-readable keychain.
- *
- * @param options - Socket path, key store, peer resolver, or existing broker.
- * @returns Live server handle with `socketPath`, `adminToken`, and `close()`.
+ * @param options - Socket path, key store, peer resolver, process-tree reader, and lifecycle options.
+ * @returns Running broker server handle.
  * @task T15383
  */
 export async function startSigningBrokerServer(
-  options: SigningBrokerServerOptions = {},
+  options: StartSigningBrokerServerOptions = {},
 ): Promise<SigningBrokerServerHandle> {
   const socketPath = options.socketPath ?? defaultSigningBrokerSocketPath();
-  const created = options.broker
-    ? { broker: options.broker, adminToken: options.adminToken ?? '' }
-    : createSigningBroker(options);
-  const { broker, adminToken } = created;
-  const resolvePeer: SocketPeerCredentialsResolver =
-    options.peerCredentialsResolver ?? resolveSocketPeerCredentials;
-
   const dir = dirname(socketPath);
   mkdirSync(dir, { recursive: true, mode: REQUIRED_KEY_DIR_MODE });
   if (process.platform !== 'win32') {
-    try {
-      chmodSync(dir, REQUIRED_KEY_DIR_MODE);
-    } catch {
-      // Best-effort if dir already owned with stricter mode.
-    }
+    chmodSync(dir, REQUIRED_KEY_DIR_MODE);
   }
 
-  // Only remove an existing stale Unix socket — NEVER delete regular files or symlinks.
   unlinkExistingSocketOnly(socketPath);
 
-  const sockets = new Set<Socket>();
-  const server: Server = createServer((socket) => {
-    sockets.add(socket);
-    socket.once('close', () => sockets.delete(socket));
+  const created = options.broker
+    ? { broker: options.broker, adminToken: options.adminToken ?? randomBytes(32).toString('hex') }
+    : createSigningBroker(options);
+  const { broker, adminToken } = created;
+  const peerResolver = options.peerCredentialsResolver ?? resolveSocketPeerCredentials;
+  const treeReader = options.processTreeReader ?? readProcessNodeInfo;
+  const watchIntervalMs = options.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
 
-    // Resolve OS peer credentials once per accepted connection before closing it.
-    const peerPromise = resolvePeer(socket, socketPath).catch(() => null);
+  let closed = false;
+  let watchTimer: ReturnType<typeof setInterval> | null = null;
 
-    let buffer = '';
-    let handled = false;
+  const stopWatch = (): void => {
+    if (watchTimer !== null) {
+      clearInterval(watchTimer);
+      watchTimer = null;
+    }
+  };
+
+  let closeServer: () => Promise<void> = async () => undefined;
+
+  const startWatchRoot = (pid: number, expectedStartTime: string): void => {
+    stopWatch();
+    options.onWatchRootAttached?.();
+    watchTimer = setInterval(() => {
+      void (async () => {
+        if (closed) {
+          stopWatch();
+          return;
+        }
+        const node = await treeReader(pid);
+        if (!node || node.startTime !== expectedStartTime) {
+          stopWatch();
+          await closeServer();
+        }
+      })();
+    }, watchIntervalMs);
+    if (!options.keepEventLoopAlive) {
+      watchTimer.unref();
+    }
+  };
+
+  const server = createServer((socket: Socket) => {
     socket.setEncoding('utf8');
+    let buffer = '';
+    const peerPromise = peerResolver(socket, socketPath).catch(() => null);
+
     socket.on('data', (chunk: string) => {
-      if (handled) return;
       buffer += chunk;
       if (Buffer.byteLength(buffer, 'utf8') > MAX_BROKER_REQUEST_BYTES) {
-        handled = true;
-        const errResp: SigningBrokerResponse = {
-          ok: false,
-          // @sync-invariant none:input-shape broker socket frame size cap
-          code: 'E_SIGNING_BAD_REQUEST',
-          message: 'Request exceeds maximum signing broker frame size.',
-        };
-        socket.end(`${JSON.stringify(errResp)}\n`);
+        socket.write(
+          `${JSON.stringify({
+            ok: false,
+            // @sync-invariant none:input-shape broker frame size cap is device-local IPC
+            code: 'E_SIGNING_BAD_REQUEST',
+            message: 'Request exceeds maximum signing broker frame size.',
+          })}\n`,
+        );
+        socket.end();
         return;
       }
-      const newlineIndex = buffer.indexOf('\n');
-      if (newlineIndex === -1) return;
-      handled = true;
-      const line = buffer.slice(0, newlineIndex).trim();
-      const request = parseBrokerRequest(line);
-      if (!request) {
-        const errResp: SigningBrokerResponse = {
-          ok: false,
-          // @sync-invariant none:input-shape malformed broker socket JSON
-          code: 'E_SIGNING_BAD_REQUEST',
-          message: 'Malformed JSON-RPC signing broker request.',
-        };
-        socket.end(`${JSON.stringify(errResp)}\n`);
-        return;
+
+      let newlineIdx = buffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx).trim();
+        buffer = buffer.slice(newlineIdx + 1);
+        if (line.length > 0) {
+          void (async () => {
+            let response: SigningBrokerResponse;
+            try {
+              const parsed = JSON.parse(line) as SigningBrokerRequest;
+              const peer = await peerPromise;
+              response = await broker.handleRequest(parsed, peer, {
+                onWatchRoot: (pid, startTime) => startWatchRoot(pid, startTime),
+                onShutdown: () => {
+                  setImmediate(() => void closeServer());
+                },
+              });
+            } catch {
+              response = {
+                ok: false,
+                // @sync-invariant none:input-shape malformed JSON frame on broker IPC socket
+                code: 'E_SIGNING_BAD_REQUEST',
+                message: 'Malformed JSON request.',
+              };
+            }
+            if (!socket.destroyed) {
+              socket.write(`${JSON.stringify(response)}\n`);
+            }
+          })();
+        }
+        newlineIdx = buffer.indexOf('\n');
       }
-      void peerPromise
-        .then((peer) => broker.handleRequest(request, peer))
-        .then((response) => {
-          if (!socket.destroyed) {
-            socket.end(`${JSON.stringify(response)}\n`);
-          }
-        });
     });
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(socketPath, () => {
-      server.off('error', reject);
+      server.removeListener('error', reject);
       if (process.platform !== 'win32') {
         try {
           chmodSync(socketPath, REQUIRED_KEY_FILE_MODE);
-        } catch {
-          // Best-effort on platforms that ignore chmod on sockets.
+        } catch (err) {
+          reject(err);
+          return;
         }
       }
       resolve();
     });
   });
 
-  let closed = false;
+  closeServer = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    stopWatch();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    broker.clearMemoryKeys();
+    try {
+      unlinkExistingSocketOnly(socketPath);
+    } catch {
+      // Already removed or absent.
+    }
+    if (options.removeDirOnClose) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort private dir cleanup.
+      }
+    }
+  };
+
+  if (options.watchRoot) {
+    startWatchRoot(options.watchRoot.pid, options.watchRoot.startTime);
+  }
+
   return {
     socketPath,
-    adminToken,
     broker,
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      for (const s of sockets) s.destroy();
-      sockets.clear();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-      try {
-        unlinkExistingSocketOnly(socketPath);
-      } catch {
-        // Ignore if already removed or replaced.
+    adminToken,
+    pid: process.pid,
+    server,
+    watchRoot: async (pid: number, startTime: string): Promise<void> => {
+      startWatchRoot(pid, startTime);
+    },
+    detach: (): void => {
+      server.unref();
+      watchTimer?.unref();
+    },
+    close: closeServer,
+  };
+}
+
+/**
+ * Entry point executed inside a detached OS broker child process spawned by
+ * {@link spawnDetachedSigningBroker}. Prints ONE JSON readiness line
+ * `{ ok: true, pid, socketPath, adminToken }` to the parent's private pipe
+ * (never to any file, env var, or argv) and stays alive until its watched
+ * lead root exits or `shutdown` / `SIGTERM` arrives.
+ *
+ * @param socketPath - Socket path to bind inside a private `0o700` dir.
+ * @param startupGraceMs - Shutdown timeout if no root binds after startup (default 60s).
+ * @task T15383
+ */
+export async function runDetachedSigningBrokerMain(
+  socketPath: string,
+  startupGraceMs = 60_000,
+): Promise<void> {
+  let boundRoot = false;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  const handle = await startSigningBrokerServer({
+    socketPath,
+    removeDirOnClose: true,
+    keepEventLoopAlive: true,
+    onWatchRootAttached: () => {
+      boundRoot = true;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
       }
-      if (!options.preserveBrokerOnClose) {
-        await broker.dispose();
+    },
+  });
+
+  graceTimer = setTimeout(() => {
+    if (!boundRoot) {
+      void handle.close().finally(() => process.exit(0));
+    }
+  }, startupGraceMs);
+  graceTimer.unref();
+
+  const onSignal = (): void => {
+    if (graceTimer) clearTimeout(graceTimer);
+    void handle.close().finally(() => process.exit(0));
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, pid: process.pid, socketPath: handle.socketPath, adminToken: handle.adminToken })}\n`,
+  );
+}
+
+/**
+ * Start a signing broker that survives the launching CLI process (used for
+ * `--detached` leads so the broker runs for the entire lead session and cleans
+ * up its `0o600` socket + `0o700` private dir when the lead exits).
+ *
+ * - In built ESM (`dist/*.js`), spawns a dedicated detached OS process running
+ *   {@link runDetachedSigningBrokerMain} whose `adminToken` is passed back
+ *   solely over a private stdout pipe (never env/argv/disk).
+ * - In dev/vitest (`.ts` source without a compiled `.js` sibling), starts an
+ *   unref-capable in-process broker with `removeDirOnClose: true` and root
+ *   liveness watching so tests can exercise detached lead signing end to end.
+ *
+ * @param options - Socket path and optional test overrides.
+ * @returns Running detached-capable broker handle.
+ * @task T15383
+ */
+export async function spawnDetachedSigningBroker(
+  options: StartSigningBrokerServerOptions & {
+    readonly forceInProcess?: boolean;
+  } = {},
+): Promise<SigningBrokerServerHandle> {
+  const socketPath = options.socketPath ?? defaultSigningBrokerSocketPath();
+  const canSpawnBuiltJs =
+    !options.forceInProcess &&
+    !options.peerCredentialsResolver &&
+    !options.processTreeReader &&
+    !options.broker &&
+    import.meta.url.endsWith('.js');
+
+  if (!canSpawnBuiltJs) {
+    return startSigningBrokerServer({
+      ...options,
+      socketPath,
+      removeDirOnClose: true,
+    });
+  }
+
+  const moduleUrl = import.meta.url;
+  const script = `import(${JSON.stringify(moduleUrl)}).then((m) => m.runDetachedSigningBrokerMain(process.argv[1])).catch((err) => { process.stdout.write(JSON.stringify({ ok: false, error: String(err) }) + '\\n'); process.exit(1); });`;
+  const child = spawn(process.execPath, ['-e', script, socketPath], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+
+  const ready = await new Promise<{ pid: number; socketPath: string; adminToken: string }>(
+    (resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(
+          new SigningBrokerError(
+            // @sync-invariant none:local-only detached broker startup timeout is device-local
+            'E_SIGNING_BROKER_REQUIRED',
+            'Timed out waiting for detached signing broker to start.',
+          ),
+        );
+      }, 10_000);
+
+      const rl = createInterface({ input: child.stdout! });
+      rl.once('line', (line) => {
+        clearTimeout(timer);
+        rl.close();
+        try {
+          const parsed = JSON.parse(line) as {
+            ok: boolean;
+            pid?: number;
+            socketPath?: string;
+            adminToken?: string;
+            error?: string;
+          };
+          if (parsed.ok && parsed.pid && parsed.socketPath && parsed.adminToken) {
+            resolve({
+              pid: parsed.pid,
+              socketPath: parsed.socketPath,
+              adminToken: parsed.adminToken,
+            });
+          } else {
+            reject(
+              new SigningBrokerError(
+                // @sync-invariant none:local-only detached broker startup failure is device-local
+                'E_SIGNING_BROKER_REQUIRED',
+                parsed.error ?? 'Detached signing broker failed to start.',
+              ),
+            );
+          }
+        } catch (err) {
+          reject(err);
+        }
+      });
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(
+          new SigningBrokerError(
+            // @sync-invariant none:local-only detached broker early exit is device-local
+            'E_SIGNING_BROKER_REQUIRED',
+            `Detached signing broker exited early with code ${String(code)}.`,
+          ),
+        );
+      });
+    },
+  );
+
+  // Stop holding the pipe open so parent can exit cleanly on detach.
+  child.stdout?.destroy();
+  child.unref();
+
+  const client = new SigningBrokerClient({
+    socketPath: ready.socketPath,
+    adminToken: ready.adminToken,
+  });
+
+  return {
+    socketPath: ready.socketPath,
+    broker: null,
+    adminToken: ready.adminToken,
+    pid: ready.pid,
+    server: null,
+    watchRoot: async (pid: number, startTime: string): Promise<void> => {
+      await client.watchRoot(pid, startTime, ready.adminToken);
+    },
+    detach: (): void => {
+      child.unref();
+    },
+    close: async (): Promise<void> => {
+      try {
+        await client.shutdown(ready.adminToken);
+      } catch {
+        try {
+          process.kill(ready.pid, 'SIGTERM');
+        } catch {
+          // Already dead.
+        }
       }
     },
   };
 }
 
 // ---------------------------------------------------------------------------
-// Unix domain socket client
+// In-process broker registry (warm daemon / lead host keeps admin capability)
 // ---------------------------------------------------------------------------
 
+/** In-process broker handle hosted by this process (e.g. warm daemon). */
+let inProcessBrokerHandle: SigningBrokerServerHandle | null = null;
+
 /**
- * Options for {@link SigningBrokerClient}.
+ * Record the signing broker hosted inside the current long-lived process
+ * (such as `cleo warm` daemon) so in-process callers keep admin capability
+ * strictly in RAM without ever exporting a token into `process.env`.
+ *
+ * @param handle - Running broker handle, or `null` on shutdown.
+ * @task T15383
  */
+export function setInProcessSigningBroker(handle: SigningBrokerServerHandle | null): void {
+  inProcessBrokerHandle = handle;
+}
+
+/**
+ * Retrieve the in-process signing broker hosted by this process (with its
+ * in-memory admin capability), or `null` when none is hosted here.
+ *
+ * @returns Active in-process broker handle, or `null`.
+ * @task T15383
+ */
+export function getInProcessSigningBroker(): SigningBrokerServerHandle | null {
+  return inProcessBrokerHandle;
+}
+
+// ---------------------------------------------------------------------------
+// Signing Broker Client (zero bearer tokens in env)
+// ---------------------------------------------------------------------------
+
+/** Options for constructing a {@link SigningBrokerClient}. */
 export interface SigningBrokerClientOptions {
-  /** Unix socket path of the signing broker. */
+  /** Unix domain socket path of the running signing broker. */
   readonly socketPath: string;
-  /** Exchanged short-lived session token (or admin token for admin/audit reads). */
-  readonly sessionToken?: string;
   /**
-   * Single-use bootstrap token to exchange automatically on first authenticated
-   * call. Cleared in memory once exchanged.
+   * Optional in-memory broker-owner `adminToken` (ONLY for the launching lead
+   * or warm daemon in-process; NEVER read from or written to `process.env`).
    */
-  readonly bootstrapToken?: string;
-  /**
-   * Optional env map whose `CLEO_SIGNING_BOOTSTRAP_TOKEN` should be cleared
-   * immediately upon successful one-time exchange.
-   */
-  readonly clearBootstrapFromEnv?: Record<string, string | undefined>;
-  /** Request timeout in milliseconds. Defaults to `10_000`. */
+  readonly adminToken?: string;
+  /** Per-request timeout in ms. Defaults to 10000ms. */
   readonly timeoutMs?: number;
 }
 
-/** Response payload type mapped cleanly by broker RPC op name. */
+/** Map from broker wire op name to its typed `data` payload. @internal */
 interface BrokerResponseDataByOp {
-  readonly ping: { readonly pong: true };
-  readonly register: ProvisionedSessionIdentity;
-  readonly exchange: ExchangedSessionToken;
-  readonly renew: ExchangedSessionToken;
-  readonly sign: SessionSignatureEnvelope;
-  readonly whoami: SessionPublicIdentity;
-  readonly revoke: SessionPublicIdentity;
-  readonly getIdentity: SessionPublicIdentity | null;
-  readonly lookupByPubkey: SessionPublicIdentity | null;
-  readonly listIdentities: readonly SessionPublicIdentity[];
+  ping: { readonly pong: true };
+  register: ProvisionedSessionIdentity;
+  sign: SessionSignatureEnvelope;
+  whoami: SessionPublicIdentity;
+  revoke: SessionPublicIdentity;
+  getIdentity: SessionPublicIdentity | null;
+  lookupByPubkey: SessionPublicIdentity | null;
+  listIdentities: readonly SessionPublicIdentity[];
+  watchRoot: { readonly watching: true };
+  shutdown: { readonly closing: true };
 }
 
 /**
- * Thin client for talking to a {@link startSigningBrokerServer} over its Unix
- * domain socket. Supports one-time bootstrap token exchange and implements
- * {@link SessionIdentityLookup} for authenticated audit verification.
+ * Client for communicating with the local signing broker over its Unix domain
+ * socket. Authenticates via OS kernel peer credentials + process-tree ancestry
+ * (no env bearer tokens).
  *
  * @task T15383
  */
 export class SigningBrokerClient implements SessionIdentityLookup {
   readonly #socketPath: string;
-  #sessionToken: string | undefined;
-  #pendingBootstrapToken: string | undefined;
-  readonly #clearBootstrapFromEnv: Record<string, string | undefined> | undefined;
+  readonly #adminToken: string | undefined;
   readonly #timeoutMs: number;
-  #exchangeInFlight: Promise<string> | null = null;
 
   /**
-   * Create a signing broker client.
+   * Construct a signing broker client.
    *
-   * @param options - Socket path, session or bootstrap token, and timeout.
+   * @param options - Socket path, optional in-memory adminToken, and timeout.
    */
   constructor(options: SigningBrokerClientOptions) {
     this.#socketPath = options.socketPath;
-    this.#sessionToken = options.sessionToken;
-    this.#pendingBootstrapToken = options.bootstrapToken;
-    this.#clearBootstrapFromEnv = options.clearBootstrapFromEnv;
+    this.#adminToken = options.adminToken;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS;
   }
 
-  /** Socket path this client connects to. */
+  /** Unix domain socket path targeted by this client. */
   get socketPath(): string {
     return this.#socketPath;
   }
 
-  /**
-   * Resolve the active auth token, automatically exchanging a pending one-time
-   * bootstrap token once if present.
-   *
-   * @internal
-   */
-  async #resolveAuthToken(): Promise<string> {
-    if (this.#sessionToken) return this.#sessionToken;
-    if (!this.#pendingBootstrapToken) return '';
-    if (!this.#exchangeInFlight) {
-      const bootstrap = this.#pendingBootstrapToken;
-      this.#exchangeInFlight = this.exchangeBootstrapToken(bootstrap)
-        .then((exchanged) => {
-          this.#sessionToken = exchanged.sessionToken;
-          this.#pendingBootstrapToken = undefined;
-          if (this.#clearBootstrapFromEnv) {
-            delete this.#clearBootstrapFromEnv[SIGNING_BOOTSTRAP_TOKEN_ENV];
-          }
-          return exchanged.sessionToken;
-        })
-        .finally(() => {
-          this.#exchangeInFlight = null;
-        });
-    }
-    return this.#exchangeInFlight;
-  }
-
-  /**
-   * Send one request over the Unix socket and parse the single-line response.
-   *
-   * @internal
-   */
-  #send<Op extends keyof BrokerResponseDataByOp>(
-    request: Extract<SigningBrokerRequest, { readonly op: Op }>,
-  ): Promise<BrokerResponseDataByOp[Op]> {
-    return new Promise<BrokerResponseDataByOp[Op]>((resolve, reject) => {
+  /** Send one JSON-RPC request line and parse one response line. @internal */
+  async #send<K extends SigningBrokerRequest['op']>(
+    req: Extract<SigningBrokerRequest, { op: K }>,
+  ): Promise<BrokerResponseDataByOp[K]> {
+    return new Promise<BrokerResponseDataByOp[K]>((resolve, reject) => {
       const socket = createConnection(this.#socketPath);
+      socket.setEncoding('utf8');
       let buffer = '';
       let settled = false;
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        socket.destroy();
-        reject(
-          new SigningBrokerError(
-            // @sync-invariant none:local-only broker socket timeout is device-local IPC
-            'E_SIGNING_BAD_REQUEST',
-            `Signing broker request '${request.op}' timed out after ${this.#timeoutMs}ms.`,
-          ),
-        );
-      }, this.#timeoutMs);
-      timer.unref();
 
       const finish = (fn: () => void): void => {
         if (settled) return;
@@ -1486,47 +1702,68 @@ export class SigningBrokerClient implements SessionIdentityLookup {
         fn();
       };
 
-      socket.setEncoding('utf8');
+      const timer = setTimeout(() => {
+        finish(() =>
+          reject(
+            new SigningBrokerError(
+              // @sync-invariant none:local-only broker IPC timeout is device-local
+              'E_SIGNING_BAD_REQUEST',
+              `Signing broker request '${req.op}' timed out after ${this.#timeoutMs}ms.`,
+            ),
+          ),
+        );
+      }, this.#timeoutMs);
+
       socket.once('error', (err) => {
-        finish(() => reject(err));
+        finish(() =>
+          reject(
+            new SigningBrokerError(
+              // @sync-invariant none:local-only broker IPC socket connection error is device-local
+              'E_SIGNING_BROKER_REQUIRED',
+              `E_SIGNING_BROKER_REQUIRED: failed to connect to signing broker at '${this.#socketPath}': ${err.message}`,
+            ),
+          ),
+        );
       });
+
       socket.once('connect', () => {
-        socket.write(`${JSON.stringify(request)}\n`, 'utf8');
+        socket.write(`${JSON.stringify(req)}\n`);
       });
+
       socket.on('data', (chunk: string) => {
         buffer += chunk;
-        const idx = buffer.indexOf('\n');
-        if (idx === -1) return;
-        const line = buffer.slice(0, idx).trim();
-        let parsed: SigningBrokerResponse;
+        const newlineIdx = buffer.indexOf('\n');
+        if (newlineIdx === -1) return;
+        const line = buffer.slice(0, newlineIdx).trim();
         try {
-          parsed = JSON.parse(line) as SigningBrokerResponse;
-        } catch {
+          const parsed = JSON.parse(line) as SigningBrokerResponse;
+          if (!parsed.ok) {
+            // @sync-invariant none:local-only broker RPC error propagation is device-local
+            finish(() => reject(new SigningBrokerError(parsed.code, parsed.message)));
+            return;
+          }
+          finish(() => resolve(parsed.data as BrokerResponseDataByOp[K]));
+        } catch (err) {
           finish(() =>
             reject(
               new SigningBrokerError(
-                // @sync-invariant none:local-only broker socket JSON parse error is device-local IPC
+                // @sync-invariant none:local-only broker RPC response decode error is device-local
                 'E_SIGNING_BAD_REQUEST',
-                'Invalid JSON response from signing broker.',
+                `Malformed signing broker response: ${err instanceof Error ? err.message : String(err)}`,
               ),
             ),
           );
-          return;
         }
-        if (!parsed.ok) {
-          finish(() => reject(new SigningBrokerError(parsed.code, parsed.message)));
-          return;
-        }
-        finish(() => resolve(parsed.data as BrokerResponseDataByOp[Op]));
       });
-      socket.once('end', () => {
+
+      socket.once('close', () => {
         if (!settled) {
           finish(() =>
             reject(
               new SigningBrokerError(
-                // @sync-invariant none:local-only broker socket unexpected EOF is device-local IPC
+                // @sync-invariant none:local-only broker IPC unexpected EOF is device-local
                 'E_SIGNING_BAD_REQUEST',
-                'Signing broker closed connection without responding.',
+                'Signing broker closed connection before sending a response.',
               ),
             ),
           );
@@ -1535,158 +1772,163 @@ export class SigningBrokerClient implements SessionIdentityLookup {
     });
   }
 
-  /** Check that the signing broker is reachable. */
+  /** Check whether the signing broker socket is reachable. */
   async ping(): Promise<boolean> {
-    const res = await this.#send<'ping'>({ op: 'ping' });
-    return res.pong === true;
+    try {
+      const res = await this.#send({ op: 'ping' });
+      return res.pong === true;
+    } catch {
+      return false;
+    }
   }
 
   /**
-   * Register a newly spawned session on the broker (requires orchestrator
-   * `adminToken`). Returns a single-use `bootstrapToken`.
+   * Register a newly spawned session's root process `(rootPid, rootStartTime)`
+   * on the broker. Uses either the supplied/configured in-memory `adminToken`
+   * OR peer-authenticated `lead`/`orchestrator` identity.
    *
-   * @param adminToken - Broker admin capability token.
-   * @param input - Session metadata bound at spawn.
+   * @param input - Session and root process metadata.
+   * @param adminToken - Optional in-memory broker-owner admin token.
    */
   async registerSession(
-    adminToken: string,
     input: RegisterSessionIdentityInput,
+    adminToken?: string,
   ): Promise<ProvisionedSessionIdentity> {
-    return this.#send<'register'>({ op: 'register', adminToken, input });
+    const token = adminToken ?? this.#adminToken;
+    return this.#send({
+      op: 'register',
+      ...(token ? { adminToken: token } : {}),
+      input,
+    });
   }
 
   /**
-   * Exchange a single-use `bootstrapToken` once over the Unix socket to bind
-   * this OS process's `(pid, uid)` and obtain a short-lived `sessionToken`.
-   *
-   * @param bootstrapToken - Single-use bootstrap token issued at spawn.
-   */
-  async exchangeBootstrapToken(bootstrapToken: string): Promise<ExchangedSessionToken> {
-    const exchanged = await this.#send<'exchange'>({ op: 'exchange', bootstrapToken });
-    this.#sessionToken = exchanged.sessionToken;
-    this.#pendingBootstrapToken = undefined;
-    return exchanged;
-  }
-
-  /**
-   * Rotate the active short-lived session token to a fresh token bound to the
-   * same `(sessionId, pid, uid)`.
-   */
-  async renewSessionToken(): Promise<ExchangedSessionToken> {
-    const token = await this.#resolveAuthToken();
-    const renewed = await this.#send<'renew'>({ op: 'renew', token });
-    this.#sessionToken = renewed.sessionToken;
-    return renewed;
-  }
-
-  /**
-   * Sign `payload` for the session bound to this client's token.
+   * Request a signature for `payload` under the caller's verified process-tree
+   * session identity.
    *
    * @param payload - Payload string to sign.
-   * @param options - Optional expected session ID guard and signing mode.
+   * @param options - Optional expectedSessionId and signing mode.
    */
   async sign(payload: string, options: SignPayloadOptions = {}): Promise<SessionSignatureEnvelope> {
-    const token = await this.#resolveAuthToken();
-    return this.#send<'sign'>({
+    return this.#send({
       op: 'sign',
-      token,
       payload,
-      ...(options.expectedSessionId !== undefined
-        ? { expectedSessionId: options.expectedSessionId }
-        : {}),
-      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options.expectedSessionId ? { expectedSessionId: options.expectedSessionId } : {}),
+      ...(options.mode ? { mode: options.mode } : {}),
     });
   }
 
-  /** Return public identity metadata for this client's bound session. */
+  /** Return the public identity bound to the caller's verified process tree. */
   async whoami(): Promise<SessionPublicIdentity> {
-    const token = await this.#resolveAuthToken();
-    return this.#send<'whoami'>({ op: 'whoami', token });
+    return this.#send({ op: 'whoami' });
   }
 
-  /**
-   * Revoke a session's signing identity (self-revoke with session token, or
-   * any session with `adminToken`).
-   *
-   * @param token - Admin token or session token (defaults to client's session token).
-   * @param sessionId - Target session ID (optional when self-revoking).
-   */
-  async revokeSession(token?: string, sessionId?: string): Promise<SessionPublicIdentity> {
-    const authToken = token ?? (await this.#resolveAuthToken());
-    return this.#send<'revoke'>({
+  /** Revoke the caller's own session or (with admin/lead auth) a target session. */
+  async revokeSession(sessionId?: string, adminToken?: string): Promise<SessionPublicIdentity> {
+    const token = adminToken ?? this.#adminToken;
+    return this.#send({
       op: 'revoke',
-      token: authToken,
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(token ? { adminToken: token } : {}),
+      ...(sessionId ? { sessionId } : {}),
     });
   }
 
-  /** {@inheritDoc SessionIdentityLookup.getIdentity} */
-  async getIdentity(sessionId: string): Promise<SessionPublicIdentity | null> {
-    const token = await this.#resolveAuthToken();
-    return this.#send<'getIdentity'>({ op: 'getIdentity', token, sessionId });
+  /** Authenticated lookup of public identity metadata by session ID. */
+  async getIdentity(sessionId: string, adminToken?: string): Promise<SessionPublicIdentity | null> {
+    const token = adminToken ?? this.#adminToken;
+    return this.#send({
+      op: 'getIdentity',
+      ...(token ? { adminToken: token } : {}),
+      sessionId,
+    });
   }
 
-  /** {@inheritDoc SessionIdentityLookup.lookupByPubkey} */
-  async lookupByPubkey(pubkeyHex: string): Promise<SessionPublicIdentity | null> {
-    const token = await this.#resolveAuthToken();
-    return this.#send<'lookupByPubkey'>({ op: 'lookupByPubkey', token, pubkeyHex });
+  /** Authenticated reverse lookup of public identity metadata by pubkey hex. */
+  async lookupByPubkey(
+    pubkeyHex: string,
+    adminToken?: string,
+  ): Promise<SessionPublicIdentity | null> {
+    const token = adminToken ?? this.#adminToken;
+    return this.#send({
+      op: 'lookupByPubkey',
+      ...(token ? { adminToken: token } : {}),
+      pubkeyHex,
+    });
   }
 
-  /** List all registered public identities (requires authenticated token). */
-  async listIdentities(): Promise<readonly SessionPublicIdentity[]> {
-    const token = await this.#resolveAuthToken();
-    return this.#send<'listIdentities'>({ op: 'listIdentities', token });
+  /** Authenticated listing of all registered public session identities. */
+  async listIdentities(adminToken?: string): Promise<readonly SessionPublicIdentity[]> {
+    const token = adminToken ?? this.#adminToken;
+    return this.#send({
+      op: 'listIdentities',
+      ...(token ? { adminToken: token } : {}),
+    });
+  }
+
+  /** Instruct a detached broker to watch `pid` + `startTime` and close on exit. */
+  async watchRoot(pid: number, startTime: string, adminToken?: string): Promise<void> {
+    const token = adminToken ?? this.#adminToken;
+    if (!token) {
+      // @sync-invariant none:local-only watchRoot requires owner adminToken
+      throw new SigningBrokerError(
+        'E_SIGNING_ADMIN_REQUIRED',
+        'E_SIGNING_ADMIN_REQUIRED: watchRoot requires the broker owner adminToken.',
+      );
+    }
+    await this.#send({ op: 'watchRoot', adminToken: token, pid, startTime });
+  }
+
+  /** Request graceful shutdown of a broker owned by this adminToken. */
+  async shutdown(adminToken?: string): Promise<void> {
+    const token = adminToken ?? this.#adminToken;
+    if (!token) {
+      // @sync-invariant none:local-only shutdown requires owner adminToken
+      throw new SigningBrokerError(
+        'E_SIGNING_ADMIN_REQUIRED',
+        'E_SIGNING_ADMIN_REQUIRED: shutdown requires the broker owner adminToken.',
+      );
+    }
+    await this.#send({ op: 'shutdown', adminToken: token });
   }
 }
 
 /**
- * Process-scoped cache of exchanged {@link SigningBrokerClient} instances keyed
- * by `socketPath` so a single-use `CLEO_SIGNING_BOOTSTRAP_TOKEN` exchanged once
- * in a process stays usable for subsequent in-process signing calls without
- * keeping any static secret in `process.env`.
- */
-const EXCHANGED_ENV_CLIENTS = new Map<string, SigningBrokerClient>();
-
-/**
- * Clear the in-process cached broker clients (intended for tests between runs).
+ * Resolve a {@link SigningBrokerClient} from the broker socket address
+ * (`CLEO_SIGNING_BROKER_SOCKET`, in-process broker, or default warm daemon
+ * socket when present on disk). Zero bearer tokens are ever read from env.
  *
- * @task T15383
- */
-export function resetResolvedBrokerClients(): void {
-  EXCHANGED_ENV_CLIENTS.clear();
-}
-
-/**
- * Resolve a {@link SigningBrokerClient} from the process environment when
- * `CLEO_SIGNING_BROKER_SOCKET` and either `CLEO_SIGNING_TOKEN` or a one-time
- * `CLEO_SIGNING_BOOTSTRAP_TOKEN` (or an already-exchanged client for this
- * socket) are present.
- *
- * @param env - Environment map to read (defaults to `process.env`).
- * @returns Configured broker client, or `null` when no broker env is present.
+ * @param env - Environment map (defaults to `process.env`).
+ * @param options - Optional `allowDefaultSocket` fallback to `<cleoHome>/run/signing-broker/broker.sock`.
+ * @returns Configured {@link SigningBrokerClient}, or `null` when no broker socket is known.
  * @task T15383
  */
 export function resolveBrokerClientFromEnv(
   env: Record<string, string | undefined> = process.env,
+  options: { readonly allowDefaultSocket?: boolean } = {},
 ): SigningBrokerClient | null {
-  const socketPath = env[SIGNING_BROKER_SOCKET_ENV];
-  if (!socketPath) return null;
-
-  const sessionToken = env[SIGNING_TOKEN_ENV];
-  if (sessionToken) {
-    return new SigningBrokerClient({ socketPath, sessionToken });
+  const socketPath = env[SIGNING_BROKER_SOCKET_ENV]?.trim();
+  if (socketPath) {
+    return new SigningBrokerClient({ socketPath });
   }
-
-  const bootstrapToken = env[SIGNING_BOOTSTRAP_TOKEN_ENV];
-  if (bootstrapToken) {
-    const client = new SigningBrokerClient({
-      socketPath,
-      bootstrapToken,
-      clearBootstrapFromEnv: env,
-    });
-    EXCHANGED_ENV_CLIENTS.set(socketPath, client);
-    return client;
+  if (inProcessBrokerHandle && existsSync(inProcessBrokerHandle.socketPath)) {
+    return new SigningBrokerClient({ socketPath: inProcessBrokerHandle.socketPath });
   }
+  if (options.allowDefaultSocket) {
+    const fallback = defaultSigningBrokerSocketPath();
+    if (existsSync(fallback)) {
+      return new SigningBrokerClient({ socketPath: fallback });
+    }
+  }
+  return null;
+}
 
-  return EXCHANGED_ENV_CLIENTS.get(socketPath) ?? null;
+/**
+ * No-op retained for test teardown symmetry (process-tree clients hold zero
+ * cached bearer tokens).
+ *
+ * @task T15383
+ */
+export function resetResolvedBrokerClients(): void {
+  // Clients are stateless; identity is resolved per connection by OS peer
+  // credentials + process-tree ancestry on the broker side.
 }

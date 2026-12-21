@@ -56,7 +56,9 @@ export function mergeSanitizedChildEnv(
   if (!childOverrides) return merged;
   for (const [key, value] of Object.entries(childOverrides)) {
     if (value === undefined) continue;
-    if (SENSITIVE_SIGNING_KEYS.has(key) && value === '') {
+    // T15383: never inject any bearer signing token into child environments;
+    // identity is strictly process-tree-bound via CLEO_SIGNING_BROKER_SOCKET.
+    if (SENSITIVE_SIGNING_KEYS.has(key)) {
       delete merged[key];
       continue;
     }

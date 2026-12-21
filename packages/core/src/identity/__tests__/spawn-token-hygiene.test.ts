@@ -1,20 +1,22 @@
 /**
- * Per-spawn-path token hygiene, broker startup, and key-file permission tests
- * covering every finding from adversarial review of PR #3381 (T15383).
+ * Broker lifecycle (detached lead, interactive lead, warm daemon admin
+ * retention), defensive env scrubbing, and remaining key-file `0600` +
+ * `O_NOFOLLOW` verification tests (T15383).
  *
- * Proves with real subprocesses and real store/adapter calls:
- * 1. `spawnCli` (native harness / pi / gemini-cli / opencode) strips ALL parent
- *    and admin signing tokens from real child process environments.
- * 2. `orcaLeadEnv` (Orca lead terminal) drops `CLEO_SIGNING_ADMIN_TOKEN` and
- *    explicitly unsets all parent signing secrets while keeping only a fresh
- *    child bootstrap token.
- * 3. `ClaudeCodeSpawnProvider` and `CodexSpawnProvider` env merging (via
- *    `mergeSanitizedChildEnv`) always strips parent signing tokens even when
- *    `options.env` is empty.
- * 4. `orchestrateSpawn` never leaks any signing token into JSON `worktreeEnv`.
- * 5. `orchestrateLead` starts a real `startSigningBrokerServer`, passes its
- *    `signingBroker` privately to `spawn`, and closes the socket on exit.
- * 6. `.cleo/audit/.audit-secret` (`docs-audit.ts`) and
+ * Covers:
+ * 1. `spawnCli` (native harness), Claude Code, Codex, and Orca env helpers
+ *    never export or inherit any bearer signing token — only
+ *    `CLEO_SIGNING_BROKER_SOCKET` (an address) is allowed.
+ * 2. Detached lead (`orchestrateLead(..., { mode: 'detached' })`) starts ONE
+ *    broker in a private `0o700` dir (`broker.sock` at `0o600`), KEEPS IT ALIVE
+ *    after `orchestrateLead` returns, binds the lead's root PID, and cleans up
+ *    on close.
+ * 3. Interactive lead closes its broker and removes its private `0o700` dir
+ *    when the session ends.
+ * 4. Warm daemon / in-process broker retains its full admin capability via
+ *    `setInProcessSigningBroker` / `getInProcessSigningBroker` without putting
+ *    any admin token in env.
+ * 5. `.cleo/audit/.audit-secret` (`docs-audit.ts`) and
  *    `<cleoHome>/keys/evidence-cache.key` (`gate-runner.ts`) refuse loose
  *    permissions (`0644`) and symlinks on load.
  *
@@ -29,17 +31,13 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import {
-  SIGNING_ADMIN_TOKEN_ENV,
-  SIGNING_BOOTSTRAP_TOKEN_ENV,
-  SIGNING_BROKER_SOCKET_ENV,
-  SIGNING_TOKEN_ENV,
-} from '@cleocode/contracts/signing-identity.js';
+import { dirname, join } from 'node:path';
+import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { orcaLeadEnv } from '../../../../adapters/src/providers/claude-code/lead-mcp.js';
 import { spawnCli } from '../../../../adapters/src/providers/shared/cli-spawn.js';
@@ -49,30 +47,36 @@ import {
 } from '../../../../adapters/src/providers/shared/signing-env.js';
 import { readAuditLog, writeAuditEntry } from '../../docs/docs-audit.js';
 import { orchestrateLead } from '../../orchestrate/lead.js';
+import { readLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { evidenceCacheKeyPath } from '../../tasks/gate-result-cache.js';
 import { probeTypedGateCache } from '../../tasks/gate-runner.js';
-import { provisionSpawnSigningIdentity, sanitizeChildSigningEnv } from '../session-signing.js';
+import { readProcessStartTimeForBroker } from '../peer-credentials.js';
+import { registerSpawnSigningRoot, sanitizeChildSigningEnv } from '../session-signing.js';
 import {
+  getInProcessSigningBroker,
   resetResolvedBrokerClients,
   SigningBrokerClient,
   type SigningBrokerServerHandle,
+  setInProcessSigningBroker,
   startSigningBrokerServer,
 } from '../signing-broker.js';
 
-describe('spawn token hygiene, lead broker startup, and remaining key-file checks (T15383)', () => {
+describe('detached lead broker lifecycle, env hygiene, and remaining key-file checks (T15383)', () => {
   let tmpDir: string;
   let broker: SigningBrokerServerHandle | null = null;
   let dbEnv: TestDbEnv | null = null;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), 'cleo-hygiene-'));
+    setInProcessSigningBroker(null);
     resetResolvedBrokerClients();
   });
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    setInProcessSigningBroker(null);
     resetResolvedBrokerClients();
     if (broker) {
       await broker.close();
@@ -85,10 +89,11 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('spawnCli (native harness path) strips parent & admin signing tokens from real child process env', async () => {
-    vi.stubEnv(SIGNING_ADMIN_TOKEN_ENV, 'leaked-admin-secret-never-inherit');
-    vi.stubEnv(SIGNING_TOKEN_ENV, 'leaked-parent-session-secret-never-inherit');
-    vi.stubEnv(SIGNING_BOOTSTRAP_TOKEN_ENV, 'leaked-parent-bootstrap-never-inherit');
+  it('spawnCli and Claude/Codex/Orca env helpers never pass bearer signing tokens (only CLEO_SIGNING_BROKER_SOCKET address)', async () => {
+    vi.stubEnv('CLEO_SIGNING_ADMIN_TOKEN', 'legacy-admin-secret');
+    vi.stubEnv('CLEO_SIGNING_TOKEN', 'legacy-session-secret');
+    vi.stubEnv('CLEO_SIGNING_BOOTSTRAP_TOKEN', 'legacy-bootstrap-secret');
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '/tmp/broker/broker.sock');
 
     const childEnvJson = await new Promise<string>((resolve, reject) => {
       const child = spawnCli(
@@ -99,6 +104,7 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
             admin: process.env.CLEO_SIGNING_ADMIN_TOKEN ?? null,
             token: process.env.CLEO_SIGNING_TOKEN ?? null,
             boot: process.env.CLEO_SIGNING_BOOTSTRAP_TOKEN ?? null,
+            sock: process.env.CLEO_SIGNING_BROKER_SOCKET ?? null,
           }))`,
         ],
         { stdio: ['ignore', 'pipe', 'pipe'] },
@@ -115,90 +121,53 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
       admin: null,
       token: null,
       boot: null,
+      sock: '/tmp/broker/broker.sock',
     });
-  });
 
-  it('Claude Code / Codex / Orca env helpers scrub ALL parent signing secrets even when options.env is empty', () => {
     const parentEnv: Record<string, string> = {
       HOME: '/tmp/home',
       PATH: '/usr/bin',
-      [SIGNING_ADMIN_TOKEN_ENV]: 'admin-secret',
-      [SIGNING_TOKEN_ENV]: 'lead-session-secret',
-      [SIGNING_BOOTSTRAP_TOKEN_ENV]: 'lead-bootstrap-secret',
-      [SIGNING_BROKER_SOCKET_ENV]: '/tmp/broker.sock',
+      CLEO_SIGNING_ADMIN_TOKEN: 'admin-secret',
+      CLEO_SIGNING_TOKEN: 'session-secret',
+      CLEO_SIGNING_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+      [SIGNING_BROKER_SOCKET_ENV]: '/tmp/broker/broker.sock',
     };
 
-    // Empty options.env MUST still scrub every parent signing secret (closes claude-code/spawn.ts:372 leak).
-    const emptyOverrides = mergeSanitizedChildEnv(parentEnv, {});
-    expect(emptyOverrides[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(emptyOverrides[SIGNING_TOKEN_ENV]).toBeUndefined();
-    expect(emptyOverrides[SIGNING_BOOTSTRAP_TOKEN_ENV]).toBeUndefined();
-
-    // Child with its own freshly minted bootstrap token receives ONLY its own token.
-    const withChildBootstrap = mergeSanitizedChildEnv(parentEnv, {
-      [SIGNING_ADMIN_TOKEN_ENV]: '',
-      [SIGNING_TOKEN_ENV]: '',
-      [SIGNING_BOOTSTRAP_TOKEN_ENV]: 'fresh-worker-bootstrap',
+    // Even if overrides attempt to set a bearer token, mergeSanitizedChildEnv drops all 3 legacy keys.
+    const merged = mergeSanitizedChildEnv(parentEnv, {
+      CLEO_SIGNING_ADMIN_TOKEN: 'injected-admin',
+      CLEO_SIGNING_TOKEN: 'injected-token',
+      CLEO_SIGNING_BOOTSTRAP_TOKEN: 'injected-bootstrap',
+      [SIGNING_BROKER_SOCKET_ENV]: '/tmp/broker/broker.sock',
     });
-    expect(withChildBootstrap[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(withChildBootstrap[SIGNING_TOKEN_ENV]).toBeUndefined();
-    expect(withChildBootstrap[SIGNING_BOOTSTRAP_TOKEN_ENV]).toBe('fresh-worker-bootstrap');
+    expect(merged['CLEO_SIGNING_ADMIN_TOKEN']).toBeUndefined();
+    expect(merged['CLEO_SIGNING_TOKEN']).toBeUndefined();
+    expect(merged['CLEO_SIGNING_BOOTSTRAP_TOKEN']).toBeUndefined();
+    expect(merged[SIGNING_BROKER_SOCKET_ENV]).toBe('/tmp/broker/broker.sock');
 
-    // Orca lead terminal env drops admin token and explicitly adds all signing secrets to `unset`.
+    // Orca lead terminal env drops ALL 3 legacy bearer keys and lists them in `unset`.
     const orca = orcaLeadEnv(
       {
-        [SIGNING_ADMIN_TOKEN_ENV]: 'must-never-export',
-        [SIGNING_TOKEN_ENV]: '',
-        [SIGNING_BOOTSTRAP_TOKEN_ENV]: 'fresh-lead-bootstrap',
-        [SIGNING_BROKER_SOCKET_ENV]: '/tmp/broker.sock',
+        CLEO_SIGNING_ADMIN_TOKEN: 'must-never-export',
+        CLEO_SIGNING_TOKEN: 'must-never-export',
+        CLEO_SIGNING_BOOTSTRAP_TOKEN: 'must-never-export',
+        [SIGNING_BROKER_SOCKET_ENV]: '/tmp/broker/broker.sock',
       },
       parentEnv,
     );
-    expect(orca.env[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-    expect(orca.env[SIGNING_TOKEN_ENV]).toBeUndefined();
-    expect(orca.env[SIGNING_BOOTSTRAP_TOKEN_ENV]).toBe('fresh-lead-bootstrap');
-    expect(orca.unset).toContain(SIGNING_ADMIN_TOKEN_ENV);
-    expect(orca.unset).toContain(SIGNING_TOKEN_ENV);
+    expect(orca.env['CLEO_SIGNING_ADMIN_TOKEN']).toBeUndefined();
+    expect(orca.env['CLEO_SIGNING_TOKEN']).toBeUndefined();
+    expect(orca.env['CLEO_SIGNING_BOOTSTRAP_TOKEN']).toBeUndefined();
+    expect(orca.env[SIGNING_BROKER_SOCKET_ENV]).toBe('/tmp/broker/broker.sock');
+    expect(orca.unset).toContain('CLEO_SIGNING_ADMIN_TOKEN');
+    expect(orca.unset).toContain('CLEO_SIGNING_TOKEN');
+    expect(orca.unset).toContain('CLEO_SIGNING_BOOTSTRAP_TOKEN');
 
-    // Non-admin caller + E_SIGNING_SESSION_EXISTS: stripSigningSecrets leaves zero secrets.
-    const stripped = stripSigningSecrets(parentEnv);
-    expect(JSON.stringify(stripped)).not.toContain('admin-secret');
-    expect(JSON.stringify(stripped)).not.toContain('lead-session-secret');
-    expect(JSON.stringify(stripped)).not.toContain('lead-bootstrap-secret');
-    expect(sanitizeChildSigningEnv(parentEnv)).toEqual(stripped);
+    expect(sanitizeChildSigningEnv(parentEnv)).toEqual(stripSigningSecrets(parentEnv));
   });
 
-  it('provisionSpawnSigningIdentity returns null on E_SIGNING_SESSION_EXISTS without leaking admin or existing token', async () => {
-    const socketPath = join(tmpDir, 'run', 'dup.sock');
-    const uid = process.getuid?.() ?? 0;
-    broker = await startSigningBrokerServer({
-      socketPath,
-      peerCredentialsResolver: async () => ({ pid: process.pid, uid }),
-    });
-
-    const first = await provisionSpawnSigningIdentity({
-      sessionId: 'ses_20261221110001_dup001',
-      agentId: 'agent-dup',
-      role: 'worker',
-      socketPath,
-      adminToken: broker.adminToken,
-    });
-    expect(first).not.toBeNull();
-    expect(first!.env[SIGNING_BOOTSTRAP_TOKEN_ENV]).toMatch(/^[0-9a-f]{64}$/);
-    expect(first!.env[SIGNING_ADMIN_TOKEN_ENV]).toBeUndefined();
-
-    // Second call for the same session returns null — never leaks adminToken or first token.
-    const second = await provisionSpawnSigningIdentity({
-      sessionId: 'ses_20261221110001_dup001',
-      agentId: 'agent-dup',
-      role: 'worker',
-      socketPath,
-      adminToken: broker.adminToken,
-    });
-    expect(second).toBeNull();
-  });
-
-  it('orchestrateLead starts a real signing broker, passes it privately to spawn, and closes it on exit', async () => {
+  it('detached lead keeps its signing broker alive after orchestrateLead returns, with 0700 dir + 0600 socket', async () => {
+    if (process.platform === 'win32') return;
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     dbEnv = await createTestDb();
@@ -214,21 +183,125 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
     };
     writeFileSync(cfgPath, JSON.stringify(existingCfg));
     await seedTasks(dbEnv.accessor, [
-      { id: 'T500', title: 'Broker launch epic', type: 'epic', status: 'active' },
+      { id: 'T501', title: 'Detached lead broker epic', type: 'epic', status: 'active' },
     ]);
     await dbEnv.accessor.upsertSingleSession({
-      id: 'ses_20261221110000_orch01',
+      id: 'ses_20261221120000_orch02',
       name: 'orchestrator',
       status: 'active',
       scope: { type: 'global' },
       taskWork: { taskId: null, setAt: null },
       startedAt: new Date().toISOString(),
     });
-    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221110000_orch01');
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221120000_orch02');
+
+    let observedSocketPath: string | null = null;
+    let observedAdminToken: string | null = null;
+
+    const refused = { ok: false as const, warning: 'offline-test' };
+    const result = await orchestrateLead('T501', {
+      mode: 'detached',
+      projectRoot: dbEnv.tempDir,
+      mbxClient: {
+        available: async () => true,
+        send: async () => refused,
+        inbox: async () => refused,
+        status: async () => refused,
+        holder: async () => ({ ok: true as const, value: null }),
+        claim: async (name) => ({
+          ok: true as const,
+          value: { name, state: 'bound' as const, unread: 0 },
+        }),
+        release: async () => ({
+          ok: true as const,
+          value: { name: null, state: 'unbound' as const, unread: 0 },
+        }),
+      },
+      spawn: async (_taskId, _adapter, _proto, _root, _tier, opts) => {
+        if (opts?.signingBroker) {
+          observedSocketPath = opts.signingBroker.socketPath;
+          observedAdminToken = opts.signingBroker.adminToken;
+        }
+        await opts?.lead?.onAdmitted?.({ cleoSessionId: 'ses_detached_lead_501' });
+        // Report this process PID as the detached lead root so the broker stays alive while we run.
+        opts?.lead?.onStarted?.(process.pid);
+        return {
+          success: true,
+          data: {
+            status: 'running',
+            ownership: { mode: 'pgid', pid: process.pid, pgid: process.pid },
+            leadMcp: { servers: ['cleo-lead', 'mbx'], mailbox: 'loaded' },
+          },
+        };
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(observedSocketPath).not.toBeNull();
+    expect(observedAdminToken).not.toBeNull();
+
+    // Broker MUST STILL BE ALIVE after orchestrateLead returns in detached mode!
+    expect(existsSync(observedSocketPath!)).toBe(true);
+    expect(statSync(dirname(observedSocketPath!)).mode & 0o777).toBe(0o700);
+    expect(statSync(observedSocketPath!).mode & 0o777).toBe(0o600);
+
+    // Lead record persists brokerSocketPath + brokerPid for reaping.
+    const record = readLeadRecord(dbEnv.tempDir, 'T501');
+    expect(record?.brokerSocketPath).toBe(observedSocketPath);
+
+    // The running detached lead can ping and sign AFTER orchestrateLead returned (zero bearer tokens!).
+    const leadClient = new SigningBrokerClient({ socketPath: observedSocketPath! });
+    expect(await leadClient.ping()).toBe(true);
+    const sig = await leadClient.sign('detached-lead-post-return-act');
+    expect(sig.sessionId).toBe('ses_detached_lead_501');
+    expect(sig.role).toBe('lead');
+
+    // JSON return value never exposes adminToken.
+    expect(JSON.stringify(result)).not.toContain(observedAdminToken!);
+
+    // Shutting down the detached broker cleanly removes socket and private 0700 dir.
+    const ownerClient = new SigningBrokerClient({
+      socketPath: observedSocketPath!,
+      adminToken: observedAdminToken!,
+    });
+    await ownerClient.shutdown();
+    // Allow close callback to finish unlinking.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(observedSocketPath!)).toBe(false);
+    expect(existsSync(dirname(observedSocketPath!))).toBe(false);
+  });
+
+  it('interactive lead closes its signing broker and removes its private 0700 dir on exit', async () => {
+    if (process.platform === 'win32') return;
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    dbEnv = await createTestDb();
+    vi.stubEnv('CLEO_HOME', join(tmpDir, 'cleo-home-int'));
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '');
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+
+    const cfgPath = join(dbEnv.cleoDir, 'config.json');
+    const existingCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    existingCfg['orchestrate'] = {
+      leadWorker: { v1: true },
+      leadMailbox: { name: 'testlead', projectId: 'p1', cli: 'claude' },
+    };
+    writeFileSync(cfgPath, JSON.stringify(existingCfg));
+    await seedTasks(dbEnv.accessor, [
+      { id: 'T500', title: 'Interactive lead broker epic', type: 'epic', status: 'active' },
+    ]);
+    await dbEnv.accessor.upsertSingleSession({
+      id: 'ses_20261221120000_orch01',
+      name: 'orchestrator',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221120000_orch01');
 
     let observedSocketPath: string | null = null;
     let brokerWasLiveDuringSpawn = false;
-    let leadSignedDuringSpawn = false;
 
     const refused = { ok: false as const, warning: 'offline-test' };
     const result = await orchestrateLead('T500', {
@@ -253,17 +326,6 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
           observedSocketPath = opts.signingBroker.socketPath;
           const client = new SigningBrokerClient({ socketPath: opts.signingBroker.socketPath });
           brokerWasLiveDuringSpawn = await client.ping();
-          const reg = await client.registerSession(opts.signingBroker.adminToken, {
-            sessionId: 'ses_20261221110099_lead99',
-            agentId: 'lead-t500',
-            role: 'lead',
-          });
-          const leadClient = new SigningBrokerClient({
-            socketPath: opts.signingBroker.socketPath,
-            bootstrapToken: reg.bootstrapToken,
-          });
-          const sig = await leadClient.sign('lead-bootstrap-proof');
-          leadSignedDuringSpawn = sig.sessionId === 'ses_20261221110099_lead99';
         }
         return { success: true, data: { status: 'completed' } };
       },
@@ -272,10 +334,41 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
     expect(result.success).toBe(true);
     expect(observedSocketPath).not.toBeNull();
     expect(brokerWasLiveDuringSpawn).toBe(true);
-    expect(leadSignedDuringSpawn).toBe(true);
-    // Broker socket is cleaned up on interactive lead exit, and admin token never leaks in JSON result.
     expect(existsSync(observedSocketPath!)).toBe(false);
-    expect(JSON.stringify(result)).not.toContain('adminToken');
+    expect(existsSync(dirname(observedSocketPath!))).toBe(false);
+  });
+
+  it('warm daemon in-process broker retains admin capability in memory without env tokens', async () => {
+    if (process.platform === 'win32') return;
+    const socketPath = join(tmpDir, 'warm-broker', 'broker.sock');
+    const rootStartTime = await readProcessStartTimeForBroker(process.pid);
+    expect(rootStartTime).toBeTruthy();
+
+    broker = await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
+    setInProcessSigningBroker(broker);
+    expect(getInProcessSigningBroker()?.adminToken).toBe(broker.adminToken);
+
+    // Without ANY env var set, registerSpawnSigningRoot uses the in-process daemon's admin capability.
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+    const registered = await registerSpawnSigningRoot({
+      sessionId: 'ses_warm_worker',
+      agentId: 'warm-worker',
+      role: 'worker',
+      rootPid: process.pid,
+      rootStartTime: rootStartTime!,
+    });
+    expect(registered).not.toBeNull();
+    expect(registered!.env).toEqual({ [SIGNING_BROKER_SOCKET_ENV]: socketPath });
+
+    // Duplicate registration returns null cleanly.
+    const dup = await registerSpawnSigningRoot({
+      sessionId: 'ses_warm_worker',
+      agentId: 'warm-worker',
+      role: 'worker',
+      rootPid: process.pid,
+      rootStartTime: rootStartTime!,
+    });
+    expect(dup).toBeNull();
   });
 
   it('AC3: docs-audit .audit-secret and gate-runner evidence-cache.key refuse loose 0644 permissions and symlinks', async () => {
@@ -355,7 +448,6 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
       expect(probe0644.reason).toContain('no readable machine key');
     }
 
-    // Symlink evidence-cache.key -> refused too.
     const symlinkTarget = join(tmpDir, 'real-cache-key');
     writeFileSync(symlinkTarget, 'd'.repeat(64), { mode: 0o600 });
     rmSync(cacheKeyPath);
@@ -366,8 +458,6 @@ describe('spawn token hygiene, lead broker startup, and remaining key-file check
       expect(probeSymlink.reason).toContain('no readable machine key');
     }
 
-    // Restoring a real regular file with mode 0600 passes readEvidenceCacheKey()
-    // (no longer refused for an unreadable/unsafe machine key).
     rmSync(cacheKeyPath);
     writeFileSync(cacheKeyPath, 'e'.repeat(64), { mode: 0o600 });
     chmodSync(cacheKeyPath, 0o600);

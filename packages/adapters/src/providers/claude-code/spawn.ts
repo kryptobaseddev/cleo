@@ -374,8 +374,12 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       // unref() so the parent process can exit without waiting for the child.
       // The containment scope/pgid ensures the child tree can still be reaped.
       child.unref();
-      // T14363: a detached lead's record names its own pid.
-      if (leadMcp !== undefined && child.pid !== undefined) context.onLeadStarted?.(child.pid);
+      // T14363 + T15383: register the launched root process pid with the lead
+      // record and signing broker as soon as it exists.
+      if (child.pid !== undefined) {
+        if (leadMcp !== undefined) context.onLeadStarted?.(child.pid);
+        await context.onProcessStarted?.(child.pid);
+      }
 
       // Resolve the ownership handle: for the pgid path the pgid is the same
       // as the pid when detached:true (Node sets the child as the group leader).

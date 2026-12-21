@@ -269,6 +269,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
           taskId: context.taskId,
           startTime,
         });
+        await context.onProcessStarted?.(child.pid);
       }
 
       const capturedTmpFile = tmpFile;

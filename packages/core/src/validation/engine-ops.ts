@@ -1314,6 +1314,47 @@ export async function validateGateVerify(
         }
       });
 
+    // T15383: fail closed BEFORE persisting any gate mutation when an agent
+    // write cannot reach an authenticated signing broker — never warn and
+    // proceed unsigned, and never fall back to the shared project key.
+    let activeAuditBroker: import('../identity/signing-broker.js').SigningBrokerClient | null =
+      null;
+    let isAgentAuditWrite = false;
+    if (action && action !== 'view') {
+      const { isAgentRoleForbidden } = await import('../security/owner-override-auth.js');
+      const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
+        '../identity/signing-broker.js'
+      );
+      isAgentAuditWrite = Boolean(process.env['CLEO_AGENT_ROLE']?.trim()) || isAgentRoleForbidden();
+      activeAuditBroker = resolveBrokerClientFromEnv(process.env, {
+        allowDefaultSocket: isAgentAuditWrite,
+      });
+      if (isAgentAuditWrite) {
+        if (!activeAuditBroker) {
+          // @sync-invariant none:local-only fail-closed broker check for agent gate verification
+          return engineError(
+            'E_SIGNING_BROKER_REQUIRED',
+            'E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit.',
+            {
+              exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+              fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and export CLEO_SIGNING_BROKER_SOCKET for this agent process tree.',
+            },
+          );
+        }
+        try {
+          await activeAuditBroker.whoami();
+        } catch (err) {
+          const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
+          const message = err instanceof Error ? err.message : String(err);
+          // @sync-invariant none:local-only fail-closed broker authentication check for agent gate verification
+          return engineError(code, message, {
+            exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+            fix: 'Ensure the signing broker is running and this agent root process is registered before writing verification gates.',
+          });
+        }
+      }
+    }
+
     if (typedExecution) {
       await worktreeScope.run(
         captureProjectScope(projectRoot, {
@@ -1352,20 +1393,17 @@ export async function validateGateVerify(
         override: override.override,
       };
 
-      const hasSigningBroker = Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET']);
       const writeGateAudit = async (entry: Parameters<typeof appendGateAuditLine>[1]) => {
-        if (hasSigningBroker) {
-          await appendSignedGateAuditLine(projectRoot, entry);
+        if (activeAuditBroker !== null) {
+          await appendSignedGateAuditLine(projectRoot, entry, activeAuditBroker);
         } else {
           await appendGateAuditLine(projectRoot, entry);
         }
       };
 
-      try {
-        // T12625: a multi-gate write logs one line per gate with that gate's
-        // own atoms, the shape every single-gate write already has.
-        // T15383: sign every gate audit line through the active signing broker
-        // when configured; never fall back to the shared project key.
+      // T15383: for agent writes, signed gate audit persistence fails closed
+      // (never silently swallowed into an unsigned fallback).
+      const writeAllGateAudits = async () => {
         if (multiTargets) {
           for (const g of multiTargets) {
             for (const attempt of perGateAtoms.get(g) ?? []) {
@@ -1377,15 +1415,29 @@ export async function validateGateVerify(
               });
             }
           }
-        } else await writeGateAudit(auditRecord);
-        if (!hasSigningBroker && process.env['CLEO_AGENT_ROLE']) {
-          const { pushWarning } = await import('../output.js');
-          pushWarning({
-            // @sync-invariant none:local-only diagnostic warning when no signing broker is active
-            code: 'W_AUDIT_UNSIGNED',
-            message:
-              'Gate audit entry was recorded unsigned because CLEO_SIGNING_BROKER_SOCKET is not configured. Start the signing broker (cleo orchestrate lead / warm daemon) for per-session signed audit attribution.',
+        } else {
+          await writeGateAudit(auditRecord);
+        }
+      };
+
+      if (isAgentAuditWrite) {
+        try {
+          await writeAllGateAudits();
+        } catch (err) {
+          const { SigningBrokerError } = await import('../identity/signing-broker.js');
+          const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
+          const message = err instanceof Error ? err.message : String(err);
+          // @sync-invariant none:local-only fail-closed signed gate audit enforcement for agent writes
+          return engineError(code, message, {
+            exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+            fix: 'Ensure the signing broker is running and reachable for this agent process tree.',
           });
+        }
+      }
+
+      try {
+        if (!isAgentAuditWrite) {
+          await writeAllGateAudits();
         }
         if (override.override && action !== 'reset') {
           // T1501: include sessionOverrideOrdinal in the force-bypass record.
