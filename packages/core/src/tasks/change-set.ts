@@ -41,7 +41,11 @@ import type {
 } from '@cleocode/contracts';
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
 import { boundedExecOptions } from '@cleocode/paths';
-import { resolveOriginDefault } from '../git/base-ref.js';
+import {
+  isLocalOnlyGitRepo,
+  resolveDefaultBranchRef,
+  resolveOriginDefault,
+} from '../git/base-ref.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { ghQueryTimeoutMs } from '../release/github-pr.js';
 import type { PrAtomResolution } from '../release/pr-evidence.js';
@@ -443,6 +447,22 @@ export { resolveOriginDefault };
 export function isLandedOnOriginDefault(root: string, sha: string): boolean {
   const base = resolveOriginDefault(root);
   return base !== null && isAncestorCommit(root, sha, base);
+}
+
+/**
+ * Whether `sha` has landed on the repository's default branch in `root`
+ * (`origin/<default>` when remotes exist, or the local default branch in a
+ * remote-less repository, T15353). Never falls back to a local branch when any
+ * remote is configured.
+ *
+ * @param root - Repository to ask.
+ * @param sha - Commit to test.
+ * @returns True when `sha` is an ancestor of the resolved default branch.
+ * @task T15353
+ */
+export function isLandedOnDefaultBranch(root: string, sha: string): boolean {
+  const base = resolveDefaultBranchRef(root);
+  return base !== null && isAncestorCommit(root, sha, base.ref);
 }
 
 /**
@@ -1597,11 +1617,14 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
     headRef = `task/${taskId}`;
   if (headRef === null) return false;
 
-  const baseRef = resolveOriginDefault(root);
-  if (baseRef === null) {
-    cs.warnings.push(`No origin default branch in ${root}; the branch diff has no base.`);
+  const resolvedBase = resolveDefaultBranchRef(root);
+  if (resolvedBase === null) {
+    cs.warnings.push(
+      `No ${isLocalOnlyGitRepo(root) ? 'local' : 'origin'} default branch in ${root}; the branch diff has no base.`,
+    );
     return false;
   }
+  const baseRef = resolvedBase.ref;
   const commitSha = git(root, ['rev-parse', headRef]);
   const mergeBase = git(root, ['merge-base', baseRef, headRef]);
   if (!commitSha || !mergeBase || commitSha === mergeBase) return false;
@@ -1619,6 +1642,9 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   cs.source = 'branch';
   cs.headRef = headRef;
   cs.baseRef = baseRef;
+  cs.baseRefMode = resolvedBase.mode;
+  cs.baseRefReason = resolvedBase.reason;
+  if (resolvedBase.mode === 'local') cs.mergeState = 'unmerged';
   cs.mergeBase = mergeBase;
   cs.commitSha = commitSha;
   cs.files = files;
@@ -1746,17 +1772,17 @@ async function searchOwnWork(
       return unreadable('the uncommitted changes');
     }
   }
-  const baseRef = resolveOriginDefault(root);
-  if (baseRef === null) {
-    return incomplete(`${root} has no origin default branch to search for ${taskId}'s work`);
+  const resolvedBase = resolveDefaultBranchRef(root);
+  if (resolvedBase === null) {
+    return incomplete(
+      `${root} has no ${isLocalOnlyGitRepo(root) ? 'local' : 'origin'} default branch to search for ${taskId}'s work`,
+    );
   }
+  const baseRef = resolvedBase.ref;
   // Local branches and origin's (T14006: a pushed branch with no local copy).
-  const refs = git(root, [
-    'for-each-ref',
-    '--format=%(refname:short)',
-    'refs/heads',
-    'refs/remotes/origin',
-  ]);
+  const refNamespaces =
+    resolvedBase.mode === 'local' ? ['refs/heads'] : ['refs/heads', 'refs/remotes/origin'];
+  const refs = git(root, ['for-each-ref', '--format=%(refname:short)', ...refNamespaces]);
   if (refs === null) return unreadable('its branches');
   for (const ref of refs.split('\n').filter(cites)) {
     // T14191: the branch's own commits, not a merge-base diff that a stale
@@ -1779,8 +1805,11 @@ async function searchOwnWork(
       return unreadable(`commit ${sha}`);
     }
   }
-  // Only a GitHub origin has PRs to find.
-  if (!/github\.com[:/]/.test(git(root, ['remote', 'get-url', 'origin']) ?? '')) {
+  // Local-only repos and non-GitHub origins have no GitHub PRs to find.
+  if (
+    resolvedBase.mode === 'local' ||
+    !/github\.com[:/]/.test(git(root, ['remote', 'get-url', 'origin']) ?? '')
+  ) {
     return { ok: true, paths: [...paths] };
   }
   const heads = await (deps.listMergedPrHeads ?? defaultListMergedPrHeads)(root);
@@ -1826,13 +1855,17 @@ function deriveCommitChangeSet(
       `--commit ${sha.slice(0, 12)} has no parent, so it has no diff to record.`,
       'Name the commit that made the change.',
     );
-  const baseRef = resolveOriginDefault(root);
-  if (baseRef === null || !isAncestorCommit(root, sha, baseRef)) {
+  const resolvedBase = resolveDefaultBranchRef(root);
+  if (resolvedBase === null || !isAncestorCommit(root, sha, resolvedBase.ref)) {
+    const targetName =
+      resolvedBase?.ref ??
+      (isLocalOnlyGitRepo(root) ? 'the local default branch' : "origin's default branch");
     return refuse(
-      `--commit ${sha.slice(0, 12)} has not landed on ${baseRef ?? "origin's default branch"}.`,
+      `--commit ${sha.slice(0, 12)} has not landed on ${targetName}.`,
       'Unmerged work is recorded from its task branch or PR; --commit names a commit already on the default branch.',
     );
   }
+  const baseRef = resolvedBase.ref;
   const { files, deleted } = parseNameStatus(
     git(root, ['diff', '--name-status', '--no-renames', parent, sha]) ?? '',
   );
@@ -1855,12 +1888,31 @@ function deriveCommitChangeSet(
       `Name the commit that implements ${taskId} (its message cites ${taskId}), or declare the task's files.`,
     );
   }
+  // T15353: when a branch commit was landed by a --no-ff merge on the default
+  // branch, mergeCommitSha records that landing commit for post-merge checks.
+  const landingSha = landingCommitOn(root, sha, baseRef) ?? sha;
+  if (resolvedBase.mode === 'local') {
+    const revert = checkLocalRevertOnBase(root, landingSha, baseRef, taskId);
+    if (!revert.ok) {
+      return refuse(
+        `Could not verify revert status of ${landingSha.slice(0, 12)} on ${baseRef}.`,
+        'Ensure git log succeeds on the local default branch and retry.',
+      );
+    }
+    if (revert.revertedBy !== null) {
+      return refuse(
+        `--commit ${sha.slice(0, 12)} (landed via ${landingSha.slice(0, 12)}) was reverted on ${baseRef} by ${revert.revertedBy.slice(0, 12)}.`,
+        `Re-land the fix for ${taskId} on ${baseRef} before recording completion evidence.`,
+      );
+    }
+  }
   cs.source = 'commit';
   cs.commitSha = sha;
-  // The commit landed directly: it is its own merge commit for carry checks.
-  cs.mergeCommitSha = sha;
+  cs.mergeCommitSha = landingSha;
   cs.headRef = sha;
   cs.baseRef = baseRef;
+  cs.baseRefMode = resolvedBase.mode;
+  cs.baseRefReason = resolvedBase.reason;
   cs.mergeBase = parent;
   cs.mergeState = 'merged';
   cs.files = files;
@@ -1869,6 +1921,245 @@ function deriveCommitChangeSet(
     files.length > 0
       ? `commit:${sha};files:${files.join(',')}`
       : `commit:${sha};note:${atomSafe(`removes ${deleted.length} file(s): ${deleted.join(' ')}`)}`;
+  return true;
+}
+
+/**
+ * Inspect first-parent history on `baseRef` after `landingSha` to detect
+ * whether `landingSha` (or a commit it merged) was reverted without a later
+ * re-apply. Fails closed (`ok: false`) if git cannot read the log.
+ */
+function checkLocalRevertOnBase(
+  root: string,
+  landingSha: string,
+  baseRef: string,
+  taskId: string,
+): { ok: true; revertedBy: string | null } | { ok: false } {
+  const log = git(root, [
+    'log',
+    '--first-parent',
+    '--format=%H%x00%s%x00%B%x01',
+    `${landingSha}..${baseRef}`,
+  ]);
+  if (log === null) return { ok: false };
+  if (log === '') return { ok: true, revertedBy: null };
+
+  const landingSubject = git(root, ['log', '-1', '--format=%s', landingSha]) ?? '';
+  const mergedSideCommits =
+    git(root, ['rev-parse', '--verify', '--quiet', `${landingSha}^2`]) !== null
+      ? (git(root, ['rev-list', '--no-merges', `${landingSha}^1..${landingSha}^2`]) ?? '')
+          .split('\n')
+          .filter(Boolean)
+      : [];
+  const targetShas = [landingSha, ...mergedSideCommits];
+
+  const entries = log
+    .split('\x01')
+    .map((raw) => raw.trim())
+    .filter(Boolean)
+    .reverse();
+
+  let revertedBy: string | null = null;
+  for (const entry of entries) {
+    const [revSha, subject, body] = entry.split('\x00');
+    if (!revSha || subject === undefined || body === undefined) continue;
+
+    const revertedMatch = /\bThis reverts (?:merge )?commit ([0-9a-f]{7,40})\b/i.exec(body);
+    const revertedTarget = revertedMatch?.[1]?.toLowerCase() ?? null;
+
+    if (revertedBy !== null && revertedTarget !== null && revertedBy.startsWith(revertedTarget)) {
+      revertedBy = null;
+      continue;
+    }
+
+    if (revertedTarget !== null && targetShas.some((sha) => sha.startsWith(revertedTarget))) {
+      revertedBy = revSha;
+      continue;
+    }
+
+    if (isRevertTitle(subject) && !subject.toLowerCase().startsWith('revert "revert ')) {
+      if (
+        citesTask(body.toUpperCase(), taskId.toUpperCase()) ||
+        (landingSubject.length > 0 && subject.includes(landingSubject))
+      ) {
+        revertedBy = revSha;
+      }
+    }
+  }
+
+  return { ok: true, revertedBy };
+}
+
+/**
+ * Derive a landed change set from the local default branch in a remote-less
+ * repository (T15353):
+ *
+ * 1. A task branch (`task/<id>` or checked-out branch citing `taskId`) whose
+ *    tip is already an ancestor of the local default branch — e.g. merged with
+ *    `git merge --no-ff task/<id>` where `git diff main task/<id>` is empty
+ *    and `merge-base(main, task/<id>) === tip` — locates the landing commit on
+ *    the local default branch's first-parent chain via {@link landingCommitOn},
+ *    requiring the merge to actually contain task-tied commits and not be
+ *    reverted.
+ * 2. Recorded `commit:<sha>` atoms that all landed on the local default branch
+ *    and were not reverted.
+ * 3. A first-parent merge commit on the local default branch whose message
+ *    cites the task and was not reverted (covers a deleted task branch after
+ *    `--no-ff` merge).
+ *
+ * Only runs when `resolveDefaultBranchRef` resolved with `mode === 'local'`
+ * (zero git remotes). Never runs in a repository that has any remote.
+ */
+function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boolean {
+  const root = cs.executionRoot;
+  const resolved = resolveDefaultBranchRef(root);
+  if (resolved === null || resolved.mode !== 'local') return false;
+  const taskId = task.id;
+  const baseRef = resolved.ref;
+  const recordedCommits = (task.verification?.evidence?.implemented?.atoms ?? []).flatMap((a) =>
+    a.kind === 'commit' ? [a.sha] : [],
+  );
+  // Step 1 auto-discovery requires an explicit task citation or recorded commit;
+  // file overlap with task.files alone must never claim an unrelated merge or main HEAD.
+  const isTiedToTask = (sha: string): boolean => {
+    if (recordedCommits.some((c) => c === sha)) return true;
+    const message = git(root, ['log', '-1', '--format=%B', sha]) ?? '';
+    return citesTask(message.toUpperCase(), taskId.toUpperCase());
+  };
+  const mergeContainsTaskWork = (
+    mergeSha: string,
+    tipSha: string,
+    files: readonly string[],
+    deleted: readonly string[],
+  ): boolean => {
+    if (files.length + deleted.length === 0) return false;
+    if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^2`]) === null) return false;
+    // Reject octopus merges (^3+ parents): M^1..M bundles unrelated files from ^3+ parents.
+    if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^3`]) !== null) return false;
+    // Tip must come from the merged side branch, never already on first-parent history before mergeSha.
+    if (isAncestorCommit(root, tipSha, `${mergeSha}^1`)) return false;
+    if (!isAncestorCommit(root, tipSha, `${mergeSha}^2`)) return false;
+    const sideCommits = (
+      git(root, ['rev-list', '--no-merges', `${mergeSha}^1..${mergeSha}^2`]) ?? ''
+    )
+      .split('\n')
+      .filter(Boolean);
+    if (sideCommits.length === 0) return false;
+    if (isTiedToTask(mergeSha)) return true;
+    return sideCommits.some((c) => isTiedToTask(c));
+  };
+
+  let landingSha: string | null = null;
+
+  // 1. Task branch already merged into local default branch (e.g. --no-ff merge).
+  const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  let branchRef: string | null = null;
+  if (current && current !== 'HEAD' && citesTask(current, taskId)) branchRef = 'HEAD';
+  else if (git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/task/${taskId}`]) !== null)
+    branchRef = `task/${taskId}`;
+  if (branchRef !== null) {
+    const tipSha = git(root, ['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`]);
+    if (tipSha && isAncestorCommit(root, tipSha, baseRef)) {
+      const candidate = landingCommitOn(root, tipSha, baseRef);
+      if (candidate !== null) {
+        const { files, deleted } = mergeCommitChanges(root, candidate);
+        if (candidate !== tipSha) {
+          // Genuine --no-ff merge commit landing the task branch on local default branch:
+          // must actually merge tipSha's side commits and be tied to the task.
+          if (mergeContainsTaskWork(candidate, tipSha, files, deleted)) {
+            landingSha = candidate;
+          }
+        } else {
+          // Fast-forward or branch still pointing at base: require explicit task citation
+          // or recorded commit so an untouched fresh branch at main never counts as landed work.
+          if (files.length + deleted.length > 0 && isTiedToTask(candidate)) {
+            landingSha = candidate;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Recorded implemented commit(s) that all reached the local default branch.
+  if (
+    landingSha === null &&
+    recordedCommits.length > 0 &&
+    recordedCommits.every((sha) => isAncestorCommit(root, sha, baseRef))
+  ) {
+    const newest = recordedCommits.find((c) =>
+      recordedCommits.every((o) => o === c || isAncestorCommit(root, o, c)),
+    );
+    if (newest) {
+      landingSha = landingCommitOn(root, newest, baseRef) ?? newest;
+    }
+  }
+
+  // 3. First-parent merge commit on local default branch citing the task
+  //    (covers a task branch deleted after `git merge --no-ff task/<id>`).
+  //    Single-parent direct commits on the default branch still use `--commit`
+  //    or recorded `commit:` atoms, matching remote repositories.
+  if (landingSha === null) {
+    const log = git(root, [
+      'log',
+      baseRef,
+      '--first-parent',
+      '--merges',
+      '-i',
+      `--grep=${taskId}`,
+      '--format=%H%x00%s%x00%B%x01',
+    ]);
+    if (log) {
+      for (const rawEntry of log.split('\x01')) {
+        const trimmed = rawEntry.trim();
+        if (!trimmed) continue;
+        const [sha, subject, body] = trimmed.split('\x00');
+        if (!sha || subject === undefined || body === undefined) continue;
+        if (!citesTask(body.toUpperCase(), taskId.toUpperCase())) continue;
+        if (isRevertTitle(subject)) break;
+        // Reject octopus merges (^3+ parents): M^1..M bundles unrelated files from ^3+ parents.
+        if (git(root, ['rev-parse', '--verify', '--quiet', `${sha}^3`]) !== null) continue;
+        landingSha = sha;
+        break;
+      }
+    }
+  }
+
+  if (landingSha === null) return false;
+
+  const revert = checkLocalRevertOnBase(root, landingSha, baseRef, taskId);
+  if (!revert.ok) return false;
+  if (revert.revertedBy !== null) {
+    cs.blockers.push(
+      blocker(
+        'no-change-set',
+        `Local merge ${landingSha.slice(0, 12)} on ${baseRef} was reverted by ${revert.revertedBy.slice(0, 12)}.`,
+        `git switch -c task/${taskId}`,
+        `Re-land the fix for ${taskId} on ${baseRef} before recording completion evidence.`,
+      ),
+    );
+    return true;
+  }
+
+  const parent = git(root, ['rev-parse', '--verify', '--quiet', `${landingSha}^1`]);
+  if (!parent) return false;
+  const { files, deleted } = mergeCommitChanges(root, landingSha);
+  if (files.length + deleted.length === 0) return false;
+
+  cs.source = 'commit';
+  cs.commitSha = landingSha;
+  cs.mergeCommitSha = landingSha;
+  cs.headRef = landingSha;
+  cs.baseRef = baseRef;
+  cs.baseRefMode = resolved.mode;
+  cs.baseRefReason = resolved.reason;
+  cs.mergeBase = parent;
+  cs.mergeState = 'merged';
+  cs.files = files;
+  cs.deletedFiles = deleted;
+  cs.implementedEvidence =
+    files.length > 0
+      ? `commit:${landingSha};files:${files.join(',')}`
+      : `commit:${landingSha};note:${atomSafe(`removes ${deleted.length} file(s): ${deleted.join(' ')}`)}`;
   return true;
 }
 
@@ -1973,12 +2264,16 @@ export async function deriveTaskChangeSet(
   // author's own code PR) must not turn it into a code change set that plans
   // a whole suite and a typecheck. An explicit --pr still wins, and so does a
   // PR merged from the task's OWN branch (T13463): that PR implements it.
+  // T15353: a local-only repository (zero remotes) skips PR discovery and
+  // proves change sets from local default-branch ancestry and git alone.
+  // Repos with any remote keep PR discovery and fail closed on lookup errors.
+  const localOnly = input.prNumber === undefined && isLocalOnlyGitRepo(root);
   const researchKind = input.task.kind === 'research' || input.task.kind === 'spike';
   const listMergedPrs = deps.listMergedPrs ?? defaultListMergedPrs;
   const docsFirst =
     researchKind &&
     input.prNumber === undefined &&
-    !(await hasOwnBranchMergedPr(input.task.id, root, listMergedPrs));
+    (localOnly || !(await hasOwnBranchMergedPr(input.task.id, root, listMergedPrs)));
   if (docsFirst && (await deriveDocsChangeSet(cs, input, docsDeps))) return cs;
 
   const prDeps: PrDeps = {
@@ -1989,7 +2284,7 @@ export async function deriveTaskChangeSet(
     ...(deps.landing ? { landing: deps.landing } : {}),
     ...(deps.fetchOrigin ? { fetchOrigin: deps.fetchOrigin } : {}),
   };
-  if (await derivePrChangeSet(cs, input, roots, prDeps)) return cs;
+  if (!localOnly && (await derivePrChangeSet(cs, input, roots, prDeps))) return cs;
   // A PR the pr: validator refused does not end the search: the task branch
   // still describes the work. The refusal survives as a warning when the
   // branch answers, and as the blocker when it does not.
@@ -2005,10 +2300,13 @@ export async function deriveTaskChangeSet(
     return cs;
   }
   if (refused.length > 0) return cs;
+  // T15353: in a local-only repo, work already merged into the local default
+  // branch (e.g. `git merge --no-ff task/<id>`) is derived from git ancestry.
+  if (localOnly && deriveLocalMergedChangeSet(cs, input.task)) return cs;
   // T13643: a commit-only carrier. The recorded implemented commit landed in
   // a merged PR that never cites the task (or IS that PR's merge commit);
   // GitHub's commit-to-PR association names it, verified like `--pr`.
-  if (input.prNumber === undefined) {
+  if (!localOnly && input.prNumber === undefined) {
     const carrier = await commitCarrierPr(
       input.task,
       root,

@@ -996,7 +996,9 @@ describe('typed results verified in a worktree complete from main after merge (T
     git(wt, ['add', 'src/a.ts']);
     git(wt, ['commit', '-q', '-m', `${id}: change a`]);
     const head = git(wt, ['rev-parse', 'HEAD']);
-    git(root, ['remote', 'remove', 'origin']);
+    // Keep `origin` configured while dropping its tracking refs so no origin default resolves (AC3).
+    git(root, ['symbolic-ref', '-d', 'refs/remotes/origin/HEAD']);
+    git(root, ['update-ref', '-d', 'refs/remotes/origin/main']);
     const before = process.cwd();
     process.chdir(wt);
     try {

@@ -75,7 +75,7 @@ import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger
 import { canSignalGroup } from '../resources/safe-signal.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
 import { isLocked, withLock } from '../store/lock.js';
-import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-packages.js';
+import { declaredEvidencePatterns, defaultBranchMergeBase } from './affected-packages.js';
 import {
   type HeavyToolSpawnPlan,
   planHeavyToolEnv,
@@ -1546,7 +1546,7 @@ interface RuntimePaths {
  */
 function resolveRuntimePaths(root: string, protectedInputs: readonly string[]): RuntimePaths {
   if (!declaresRuntimePaths(root)) return { globs: [], files: [] };
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const globs = mergeBase ? declaredEvidencePatterns(root, mergeBase, 'runtimePaths') : [];
   if (globs.length === 0) return { globs: [], files: [] };
   const files = execFileSync(

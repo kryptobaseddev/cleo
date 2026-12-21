@@ -75,7 +75,7 @@ import type {
 } from '@cleocode/contracts/resource-governor';
 import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/paths';
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
-import { resolveOriginDefault } from '../git/base-ref.js';
+import { resolveDefaultBranchRef } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
@@ -919,7 +919,7 @@ function captureTreeBinding(
   if (headSha === null || !/^[0-9a-f]{40}$/.test(headSha)) return undefined;
   const treeHash = gitOut(tree, ['rev-parse', `${headSha}^{tree}`]);
   const dirty = gitOut(tree, ['status', '--porcelain', '--untracked-files=no']);
-  const base = resolveOriginDefault(tree);
+  const base = resolveDefaultBranchRef(tree)?.ref ?? null;
   const baseSha = base ? gitOut(tree, ['merge-base', base, headSha]) : null;
   return {
     headSha,
