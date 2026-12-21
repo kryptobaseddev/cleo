@@ -3620,6 +3620,25 @@ export type {
   ReviewVerdict,
   TaskPrLink,
 } from './review-verdict.js';
+// === Per-agent signing identities & signing broker (T15383) ===
+export {
+  type ProvisionedSessionIdentity,
+  type RegisterSessionIdentityInput,
+  SESSION_SIGNING_DOMAIN,
+  type SessionIdentityLookup,
+  type SessionPublicIdentity,
+  type SessionSignatureEnvelope,
+  SIGNING_ADMIN_TOKEN_ENV,
+  SIGNING_BROKER_SOCKET_ENV,
+  SIGNING_TOKEN_ENV,
+  type SignatureAttributionFailureReason,
+  type SignatureAttributionResult,
+  type SigningAgentRole,
+  type SigningBrokerErrorCode,
+  type SigningBrokerRequest,
+  type SigningBrokerResponse,
+  type SigningMode,
+} from './signing-identity.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';
 export { isStorableTaskId, isTaskId, TASK_ID_REGEX, type TaskId } from './task-id.js';

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.38.0
+  version: 4.39.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-18
+  lastReviewed: 2026-12-21
   stability: stable
 ---
 
@@ -33,6 +33,13 @@ atomically by one resume; a replay, including after a crash, refuses with
 An old pending `resume:...` audit trace can be cleared by the owner using
 `cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
 it cannot approve or resume execution. New traces are already resolved.
+
+When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET` and
+`CLEO_SIGNING_ADMIN_TOKEN`), `orchestrateSpawn` and `orchestrateSpawnExecute`
+provision a unique per-session Ed25519 signing identity for each spawned lead
+or worker and pass only that child's `CLEO_SIGNING_BROKER_SOCKET` and
+`CLEO_SIGNING_TOKEN` in its spawn environment — never the admin token, another
+session's token, or any private key file.
 
 Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
 Orca automatically when the local runtime proves the session's coordinator

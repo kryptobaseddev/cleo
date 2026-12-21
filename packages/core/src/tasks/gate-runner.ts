@@ -77,6 +77,7 @@ import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/pa
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
+import { verifyKeyFilePermissionsSync } from '../identity/key-permissions.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
@@ -304,6 +305,8 @@ function loadEvidenceCacheKey(): Buffer | null {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
+    // T15383: verify exact 0600 permissions (and reject symlinks) on every load.
+    verifyKeyFilePermissionsSync(path);
     const hex = readFileSync(path, 'utf-8').trim();
     return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
   } catch {
@@ -313,11 +316,14 @@ function loadEvidenceCacheKey(): Buffer | null {
 
 /**
  * Read (never create) the per-machine evidence cache key, for a read-only
- * probe (T14138). `null` when it does not exist yet or cannot be read.
+ * probe (T14138). `null` when it does not exist yet, has unsafe permissions
+ * (T15383), or cannot be read.
  */
 function readEvidenceCacheKey(): Buffer | null {
   try {
-    const hex = readFileSync(evidenceCacheKeyPath(), 'utf-8').trim();
+    const path = evidenceCacheKeyPath();
+    verifyKeyFilePermissionsSync(path);
+    const hex = readFileSync(path, 'utf-8').trim();
     return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
   } catch {
     return null;

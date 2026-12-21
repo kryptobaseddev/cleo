@@ -373,15 +373,50 @@ export {
 export type { ProblemDetails } from './errors.js';
 // Errors
 export { CleoError } from './errors.js';
-// Identity (T947 / ADR-054 draft) — signing primitives for audit trails
+// Identity (T947 · T15383) — per-agent signing identities, broker & audit verification
 export {
   type AgentIdentity,
   type AuditSignature,
+  areDistinctSigningIdentities,
+  attributeSignatureWithRegistry,
   type CleoIdentityFile,
+  canonicalSessionSigningPayload,
+  createPublicIdentityLookup,
+  createSigningBroker,
+  defaultSigningBrokerSocketPath,
+  detectOsKeychainSupport,
   getCleoIdentity,
   getCleoIdentityPath,
+  KeyFilePermissionError,
+  type KeyPermissionCheckResult,
+  type KeyPermissionOptions,
+  type LoadCleoIdentityOptions,
+  MemorySigningKeyStore,
+  OsKeychainKeyStore,
+  type OsKeychainStoreOptions,
+  type ProvisionedSpawnSigningEnv,
+  type ProvisionSpawnSigningInput,
+  provisionSpawnSigningIdentity,
+  REQUIRED_KEY_DIR_MODE,
+  REQUIRED_KEY_FILE_MODE,
+  readCleoIdentity,
+  resolveBrokerClientFromEnv,
+  SigningBroker,
+  SigningBrokerClient,
+  type SigningBrokerClientOptions,
+  SigningBrokerError,
+  type SigningBrokerOptions,
+  type SigningBrokerServerHandle,
+  type SigningBrokerServerOptions,
+  type SigningKeyStore,
+  type SignPayloadOptions,
+  sanitizeChildSigningEnv,
   signAuditLine,
+  signPayloadForBoundSession,
+  startSigningBrokerServer,
   verifyAuditLine,
+  verifyKeyFilePermissions,
+  verifyKeyFilePermissionsSync,
 } from './identity/index.js';
 // Init — workflow scaffolder (T9531)
 export type {

@@ -23,6 +23,7 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, resolve as resolvePath } from 'node:path';
 
 import type { GateEvidence } from '@cleocode/contracts';
+import type { SessionIdentityLookup } from '@cleocode/contracts/signing-identity.js';
 import {
   type AgentIdentity,
   type AuditSignature,
@@ -30,6 +31,11 @@ import {
   signAuditLine,
   verifyAuditLine,
 } from '../identity/cleo-identity.js';
+import {
+  attributeSignatureWithRegistry,
+  resolveBrokerClientFromEnv,
+  SigningBrokerClient,
+} from '../identity/signing-broker.js';
 
 /**
  * One record appended to `.cleo/audit/gates.jsonl`.
@@ -228,30 +234,60 @@ function canonicalJson(record: GateAuditRecord): string {
  * Append a cryptographically-signed line to `.cleo/audit/gates.jsonl`.
  *
  * The on-disk line contains the same fields as {@link appendGateAuditLine}
- * plus a `_sig: { sig, pub }` envelope. The signature covers the canonical
- * (alphabetically-sorted) JSON bytes of the record **before** `_sig` is
- * attached — call {@link verifyAuditHistory} to validate a file after
- * writing.
+ * plus a `_sig` envelope. When a {@link SigningBrokerClient} is passed — or
+ * `CLEO_SIGNING_BROKER_SOCKET` and `CLEO_SIGNING_TOKEN` are present in the
+ * environment (T15383) — the broker signs with the calling session's own key
+ * (refusing any record whose `sessionId` disagrees with the bound token) and
+ * stamps `{ sig, pub, sessionId, agentId, role, mode, signedAt }` onto `_sig`.
  *
- * Backwards compatibility: consumers that encounter entries without `_sig`
- * MUST treat them as valid-but-unsigned (pre-T947 migration).
+ * Backwards compatibility: when no broker is configured (or an explicit
+ * {@link AgentIdentity} is passed), falls back to the persisted project key
+ * (whose `0o600` permissions are verified on every load). Consumers that
+ * encounter entries without `_sig` MUST treat them as valid-but-unsigned.
  *
  * @param projectRoot - Absolute path to the project root.
  * @param record - Audit record to sign and append.
- * @param identity - Optional pre-loaded identity (avoids repeated disk I/O).
+ * @param signer - Optional pre-loaded {@link AgentIdentity} or {@link SigningBrokerClient}.
  * @returns The signature envelope that was attached.
  *
  * @task T947
+ * @task T15383
  * @adr ADR-054 (draft)
  */
 export async function appendSignedGateAuditLine(
   projectRoot: string,
   record: GateAuditRecord,
-  identity?: AgentIdentity,
+  signer?: AgentIdentity | SigningBrokerClient,
 ): Promise<AuditSignature> {
-  const id = identity ?? (await getCleoIdentity(projectRoot));
   const canonical = canonicalJson(record);
-  const signature = await signAuditLine(id, canonical);
+  let signature: AuditSignature;
+
+  const brokerClient =
+    signer instanceof SigningBrokerClient
+      ? signer
+      : signer === undefined
+        ? resolveBrokerClientFromEnv()
+        : null;
+
+  if (brokerClient !== null) {
+    const envSig = await brokerClient.sign(canonical, {
+      mode: 'raw',
+      ...(record.sessionId !== null ? { expectedSessionId: record.sessionId } : {}),
+    });
+    signature = {
+      sig: envSig.sig,
+      pub: envSig.pub,
+      sessionId: envSig.sessionId,
+      agentId: envSig.agentId,
+      role: envSig.role,
+      mode: envSig.mode,
+      signedAt: envSig.signedAt,
+    };
+  } else {
+    const id = (signer as AgentIdentity | undefined) ?? (await getCleoIdentity(projectRoot));
+    signature = await signAuditLine(id, canonical);
+  }
+
   const signed: SignedGateAuditRecord = { ...record, _sig: signature };
 
   const path = getGateAuditPath(projectRoot);
@@ -262,53 +298,119 @@ export async function appendSignedGateAuditLine(
 }
 
 /**
+ * Single attribution failure recorded by {@link verifyAuditHistory} when a
+ * {@link SessionIdentityLookup} registry is supplied (T15383).
+ */
+export interface AuditAttributionFailure {
+  /** 1-based line number in `.cleo/audit/gates.jsonl`. */
+  readonly line: number;
+  /** Task ID from the audit record. */
+  readonly taskId: string;
+  /** Failure reason from {@link attributeSignatureWithRegistry}. */
+  readonly reason: string;
+  /** Human-readable detail. */
+  readonly detail: string;
+}
+
+/**
  * Counts returned by {@link verifyAuditHistory}.
  *
  * @task T947
+ * @task T15383
  */
 export interface AuditHistoryReport {
   /** Total parsed lines (invalid JSON lines are skipped silently). */
   total: number;
   /** Entries that carried a `_sig` field (valid or not). */
   signed: number;
-  /** Signed entries whose signature validated against the embedded `pub`. */
+  /**
+   * Signed entries whose signature validated cryptographically (and, when a
+   * `registry` is provided, also matched the registered session public key).
+   */
   verified: number;
   /** Entries with no `_sig` field (legacy / backwards-compat). */
   unsigned: number;
+  /** Signed entries verified AND attributed to one registered session (T15383). */
+  attributed: number;
+  /** Signed entries that could not be attributed to a registered session (T15383). */
+  unattributed: number;
+  /** Detailed attribution failures when a registry is provided (T15383). */
+  attributionFailures: AuditAttributionFailure[];
 }
 
 /**
- * Read `.cleo/audit/gates.jsonl` and report signature integrity.
+ * Options for {@link verifyAuditHistory}.
+ *
+ * @task T15383
+ */
+export interface VerifyAuditHistoryOptions {
+  /**
+   * Authoritative public-key registry (a {@link SigningBroker},
+   * {@link SigningBrokerClient}, or public snapshot) used to attribute every
+   * signed entry to its single registered session and reject forged
+   * cross-agent signatures.
+   */
+  readonly registry?: SessionIdentityLookup;
+}
+
+/**
+ * Read `.cleo/audit/gates.jsonl` and report signature integrity and
+ * per-session attribution (T947 · T15383).
  *
  * For every line:
  * - Lines without `_sig` increment `unsigned`.
- * - Lines with `_sig` increment `signed`; if the signature validates against
- *   the embedded `pub`, they additionally increment `verified`.
- * - Malformed JSON is silently skipped (neither signed nor unsigned).
+ * - Lines with `_sig` increment `signed`.
+ * - When `options.registry` is provided, each signed line is verified AND
+ *   attributed via {@link attributeSignatureWithRegistry}: a signature only
+ *   counts as `verified` and `attributed` when its Ed25519 signature is valid
+ *   AND its `pub` matches the registered public key for its `sessionId`.
+ * - Without `options.registry`, cryptographic verification runs via
+ *   {@link verifyAuditLine} (backwards-compatible with pre-T15383 callers).
  *
  * This helper is intentionally permissive: it is a **read-only report**, not
- * an enforcement gate. Policy enforcement (e.g. refuse to boot with unsigned
- * entries after a cutoff date) is the caller's responsibility.
+ * an enforcement gate. Policy enforcement is the caller's responsibility.
  *
  * @param projectRoot - Absolute path to the project root.
+ * @param options - Optional identity registry for per-session attribution.
  * @returns Aggregate counts across the entire file.
  *
  * @task T947
+ * @task T15383
  * @adr ADR-054 (draft)
  */
-export async function verifyAuditHistory(projectRoot: string): Promise<AuditHistoryReport> {
+export async function verifyAuditHistory(
+  projectRoot: string,
+  options: VerifyAuditHistoryOptions = {},
+): Promise<AuditHistoryReport> {
   const path = getGateAuditPath(projectRoot);
   let raw: string;
   try {
     raw = await readFile(path, 'utf-8');
   } catch {
-    return { total: 0, signed: 0, verified: 0, unsigned: 0 };
+    return {
+      total: 0,
+      signed: 0,
+      verified: 0,
+      unsigned: 0,
+      attributed: 0,
+      unattributed: 0,
+      attributionFailures: [],
+    };
   }
 
-  const report: AuditHistoryReport = { total: 0, signed: 0, verified: 0, unsigned: 0 };
+  const report: AuditHistoryReport = {
+    total: 0,
+    signed: 0,
+    verified: 0,
+    unsigned: 0,
+    attributed: 0,
+    unattributed: 0,
+    attributionFailures: [],
+  };
   const lines = raw.split('\n').filter((l) => l.length > 0);
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -328,12 +430,35 @@ export async function verifyAuditHistory(projectRoot: string): Promise<AuditHist
       typeof (sigHolder._sig as { pub?: unknown }).pub === 'string'
     ) {
       report.signed += 1;
-      // Reconstruct the unsigned canonical bytes.
       const { _sig, ...rest } = parsed as SignedGateAuditRecord;
-      const canonical = canonicalJson(rest as GateAuditRecord);
-      const ok = await verifyAuditLine(canonical, _sig!.sig, _sig!.pub);
-      if (ok) {
-        report.verified += 1;
+      const record = rest as GateAuditRecord;
+      const canonical = canonicalJson(record);
+
+      if (options.registry !== undefined) {
+        const attribution = await attributeSignatureWithRegistry(
+          canonical,
+          _sig!,
+          options.registry,
+          record.sessionId ?? undefined,
+        );
+        if (attribution.attributed) {
+          report.verified += 1;
+          report.attributed += 1;
+        } else {
+          report.unattributed += 1;
+          report.attributionFailures.push({
+            line: i + 1,
+            taskId: record.taskId,
+            reason: attribution.reason,
+            detail: attribution.detail,
+          });
+        }
+      } else {
+        const ok = await verifyAuditLine(canonical, _sig!.sig, _sig!.pub);
+        if (ok) {
+          report.verified += 1;
+        }
+        report.unattributed += 1;
       }
     } else {
       report.unsigned += 1;

@@ -86,6 +86,7 @@ import {
   RESOURCE_DEFERRED_CODE,
   RESOURCE_EXTERNAL_PRESSURE_CODE,
 } from '@cleocode/contracts/resource-governor.js';
+import { SIGNING_ADMIN_TOKEN_ENV } from '@cleocode/contracts/signing-identity.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   acquireWorktreeTaskLock,
@@ -103,6 +104,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { selectHarnessSpawnProvider } from '../harness/spawn-provider-selection.js';
 import type { HarnessSpawnCapability } from '../harness/types.js';
 import { hooks } from '../hooks/registry.js';
+import { provisionSpawnSigningIdentity } from '../identity/session-signing.js';
 import { getLogger } from '../logger.js';
 import type { HarnessHint } from '../orchestration/harness-hint.js';
 import type { SpawnPayload } from '../orchestration/spawn.js';
@@ -1230,10 +1232,25 @@ export async function orchestrateSpawnExecute(
     // `orchestrate.leadWorker.v1` on (or a `--base` asked for) the spawn is
     // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
+    const spawnRole = opts.lead ? 'lead' : 'worker';
+    const provisionedSigning = await provisionSpawnSigningIdentity({
+      sessionId: activeSessionId,
+      agentId: spawnAgentId,
+      role: spawnRole,
+      parentSessionId: coordinatorSessionId,
+      projectRoot: cwd,
+    });
+    const childSigningEnv: Record<string, string> = provisionedSigning
+      ? {
+          ...provisionedSigning.env,
+          ...(process.env[SIGNING_ADMIN_TOKEN_ENV] ? { [SIGNING_ADMIN_TOKEN_ENV]: '' } : {}),
+        }
+      : {};
     let agentEnvOverride: Record<string, string> = {
       CLEO_SESSION_ID: activeSessionId,
       CLEO_AGENT_ID: spawnAgentId,
-      CLEO_AGENT_ROLE: opts.lead ? 'lead' : 'worker',
+      CLEO_AGENT_ROLE: spawnRole,
+      ...childSigningEnv,
     };
     const leadWorkerV1 = await isLeadWorkerV1Enabled(cwd);
     const provisionWorktree = async () => {
@@ -1268,7 +1285,7 @@ export async function orchestrateSpawnExecute(
     if (isolationResolution.kind === 'isolated') {
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
-      agentEnvOverride = isolation.env;
+      agentEnvOverride = { ...isolation.env, ...childSigningEnv };
       // T14869: the worker's calls from its worktree resolve its own session.
       await bindSpawnWorktree(worktreeResult.path, activeSessionId, cwd);
       if (worktreeResult.lock) {
@@ -2545,9 +2562,25 @@ export async function orchestrateSpawn(
     // adapters that spawn from `worktreeEnv` inject the agent's OWN
     // `CLEO_SESSION_ID` / `CLEO_AGENT_ID`, not the orchestrator's. Only set
     // when non-empty so an unallocated identity never clobbers.
+    const provisionedSigning =
+      activeSessionId && spawnAgentId
+        ? await provisionSpawnSigningIdentity({
+            sessionId: activeSessionId,
+            agentId: spawnAgentId,
+            role: 'worker',
+            parentSessionId: coordinatorSessionId,
+            projectRoot: root,
+          })
+        : null;
     const identityEnv: Record<string, string> = {};
     if (activeSessionId) identityEnv.CLEO_SESSION_ID = activeSessionId;
     if (spawnAgentId) identityEnv.CLEO_AGENT_ID = spawnAgentId;
+    if (provisionedSigning) {
+      Object.assign(identityEnv, provisionedSigning.env);
+      if (process.env[SIGNING_ADMIN_TOKEN_ENV]) {
+        identityEnv[SIGNING_ADMIN_TOKEN_ENV] = '';
+      }
+    }
     const worktreeAdapterResult: import('@cleocode/contracts').WorktreeSpawnResult | null =
       sdkWorktreeResult
         ? {

@@ -9,11 +9,16 @@
  * @task T947
  */
 
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  KeyFilePermissionError,
+  verifyKeyFilePermissions,
+  verifyKeyFilePermissionsSync,
+} from '../key-permissions.js';
 
 // Guard: import the module under test behind a try/catch so peer-dep failures
 // downgrade to a skipped suite instead of a hard import error.
@@ -168,5 +173,76 @@ describeIfLoaded('cleo-identity (T947)', () => {
     if (mod === null) return;
     const ok = await mod.verifyAuditLine('{}', 'a'.repeat(128), 'short');
     expect(ok).toBe(false);
+  });
+
+  it('AC3: refuses to load cleo-identity.json when permissions are wider than 0600 (e.g. 0755) without overwriting it', async () => {
+    if (mod === null || process.platform === 'win32') return;
+    const original = await mod.getCleoIdentity(tmpDir);
+    const keyPath = mod.getCleoIdentityPath(tmpDir);
+    const beforeBytes = await readFile(keyPath, 'utf-8');
+
+    chmodSync(keyPath, 0o755);
+
+    await expect(mod.readCleoIdentity(tmpDir)).rejects.toMatchObject({
+      name: 'KeyFilePermissionError',
+      code: 'E_KEY_PERMISSIONS_UNSAFE',
+      actualMode: 0o755,
+      expectedMode: 0o600,
+    });
+    await expect(mod.getCleoIdentity(tmpDir)).rejects.toThrow(KeyFilePermissionError);
+    // File must remain untouched (never silently overwritten with a fresh key).
+    expect(await readFile(keyPath, 'utf-8')).toBe(beforeBytes);
+
+    // Explicit repair mode tightens permissions back to 0600 and recovers the original key.
+    const repaired = await mod.readCleoIdentity(tmpDir, { repairPermissions: true });
+    expect(repaired?.pubkeyHex).toBe(original.pubkeyHex);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+  });
+
+  it('AC3: refuses symbolic-link key files even when repairPermissions is true', async () => {
+    if (mod === null || process.platform === 'win32') return;
+    await mod.getCleoIdentity(tmpDir);
+    const keyPath = mod.getCleoIdentityPath(tmpDir);
+    const realTarget = join(tmpDir, 'external-target.json');
+    writeFileSync(realTarget, await readFile(keyPath, 'utf-8'), { mode: 0o600 });
+    rmSync(keyPath);
+    symlinkSync(realTarget, keyPath);
+
+    await expect(mod.readCleoIdentity(tmpDir)).rejects.toMatchObject({
+      code: 'E_KEY_SYMLINK_REFUSED',
+    });
+    await expect(mod.readCleoIdentity(tmpDir, { repairPermissions: true })).rejects.toMatchObject({
+      code: 'E_KEY_SYMLINK_REFUSED',
+    });
+  });
+
+  it('AC3: verifyKeyFilePermissions and verifyKeyFilePermissionsSync refuse or repair loose modes', async () => {
+    if (process.platform === 'win32') return;
+    const keyPath = join(tmpDir, 'cache.key');
+    writeFileSync(keyPath, 'a'.repeat(64), { mode: 0o644 });
+    chmodSync(keyPath, 0o644);
+
+    await expect(verifyKeyFilePermissions(keyPath)).rejects.toMatchObject({
+      code: 'E_KEY_PERMISSIONS_UNSAFE',
+      actualMode: 0o644,
+    });
+    expect(() => verifyKeyFilePermissionsSync(keyPath)).toThrow(KeyFilePermissionError);
+
+    const syncRepair = verifyKeyFilePermissionsSync(keyPath, { repair: true });
+    expect(syncRepair).toEqual({
+      ok: true,
+      repaired: true,
+      previousMode: 0o644,
+      currentMode: 0o600,
+    });
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+
+    const asyncCheck = await verifyKeyFilePermissions(keyPath);
+    expect(asyncCheck).toEqual({
+      ok: true,
+      repaired: false,
+      previousMode: 0o600,
+      currentMode: 0o600,
+    });
   });
 });
