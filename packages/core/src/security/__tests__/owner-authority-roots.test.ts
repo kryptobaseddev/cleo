@@ -1055,3 +1055,169 @@ describe('T15381 re-review regressions (ctx_a1613f978048)', () => {
     });
   });
 });
+
+describe('T15381 round-3 review regressions (ctx_5693f68b5028)', () => {
+  it('finding 1 (foxtrot merge bypass): refuses unsigned K2 introduced via pre-enrollment branch + git merge -s ours main fast-forwarded to main', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'pre-enrollment seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'C0 pre-enrollment');
+    const preEnrollSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf-8',
+      env: GIT_ENV,
+    }).trim();
+
+    // Legitimate owner enrolls K1 on main (C1).
+    expect((await enrollOwner(root, ownerCaller('owner-pw'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'C1 enroll K1');
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({ ok: true, ownerPubkey: k1 });
+
+    // Attacker branches from pre-enrollment C0, adds unsigned K2, runs
+    // `git merge -s ours main` (so M^1 = K2, M^2 = K1), and fast-forwards main.
+    git(root, 'checkout', '-q', '-b', 'evil', preEnrollSha);
+    rmSync(join(home, 'owner-enrollments.json'), { force: true });
+    const k2Salt = 'foxtrot-k2-salt';
+    const k2Key = await ownerKey('attacker-pw', k2Salt);
+    const k2File = {
+      schemaVersion: 1,
+      ownerPubkey: k2Key.pubkeyHex,
+      salt: k2Salt,
+      enrolledAt: new Date().toISOString(),
+      sessionId: 'ses_attacker',
+      tty: null,
+      parent: null,
+    };
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), JSON.stringify(k2File, null, 2));
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'B1 unsigned K2 on pre-enrollment branch');
+    git(
+      root,
+      'merge',
+      '-q',
+      '-s',
+      'ours',
+      'main',
+      '-m',
+      'M foxtrot merge hiding K1 on second parent',
+    );
+    git(root, 'checkout', '-q', 'main');
+    git(root, 'merge', '-q', '--ff-only', 'evil');
+
+    // Attacker aligns global enrollment record to K2 with no resetFrom.
+    writeFileSync(
+      join(home, 'owner-enrollments.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        projects: {
+          [projectKey(root)]: {
+            ownerPubkey: k2Key.pubkeyHex,
+            fingerprint: k2Key.pubkeyHex.slice(0, 12),
+            salt: k2Salt,
+            enrolledAt: k2File.enrolledAt,
+            sessionId: 'ses_attacker',
+            tty: null,
+            parent: null,
+          },
+        },
+      }),
+    );
+
+    // Must detect K1 on M^2 and refuse K2 as unsigned-rotation!
+    expect(await judgeOwnerState(root)).toMatchObject({
+      kind: 'unconfirmed',
+      reason: 'unsigned-rotation',
+    });
+    expect(await verifyOwnerAuthorityKey(root, k2Key.pubkeyHex)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await ownerEnrollmentStatus(root)).toMatchObject({ status: 'unconfirmed' });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+  });
+
+  it('finding 2 (batch history + ref-SHA cache): accepts legitimate --no-ff PR rotation merge, serves repeated checks from cache, and invalidates immediately when ref SHA advances', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'C0 seed');
+
+    // Enroll K1 on main (C1).
+    expect((await enrollOwner(root, ownerCaller('owner-pw'))).ok).toBe(true);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'C1 enroll K1');
+    const c1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf-8',
+      env: GIT_ENV,
+    }).trim();
+
+    // Legitimate --no-ff PR merge of a signed K1 -> K2 rotation (M^1 = C1(K1), M^2 = R1(K2)).
+    git(root, 'checkout', '-q', '-b', 'rotate-pr', c1);
+    expect((await enrollOwner(root, ownerCaller('owner-pw'), { reset: true })).ok).toBe(true);
+    const k2 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'R1 signed K1->K2');
+    git(root, 'checkout', '-q', 'main');
+    git(root, 'merge', '-q', '--no-ff', 'rotate-pr', '-m', 'M1 merge signed rotation PR');
+
+    // Also merge an older feature branch branched from C1 (still holding K1) into main (holding K2).
+    git(root, 'checkout', '-q', '-b', 'stale-feat', c1);
+    writeFileSync(join(root, 'README.md'), 'feature change\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'F1 unrelated change on stale branch');
+    git(root, 'checkout', '-q', 'main');
+    git(root, 'merge', '-q', '--no-ff', 'stale-feat', '-m', 'M2 merge stale branch');
+
+    // First check warms the ref-SHA cache; repeated calls must stay ok.
+    expect(await judgeOwnerState(root)).toMatchObject({ kind: 'ok' });
+    expect(await judgeOwnerState(root)).toMatchObject({ kind: 'ok' });
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({ ok: true, ownerPubkey: k2 });
+
+    // Advance default branch ref SHA with an unsigned K3 -> cache MUST invalidate immediately.
+    const k3Salt = 'unsigned-k3-after-cache';
+    const k3Key = await ownerKey('attacker-pw-3', k3Salt);
+    const k3File = {
+      schemaVersion: 1,
+      ownerPubkey: k3Key.pubkeyHex,
+      salt: k3Salt,
+      enrolledAt: new Date().toISOString(),
+      sessionId: 'ses_attacker',
+      tty: null,
+      parent: null,
+    };
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), JSON.stringify(k3File, null, 2));
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'unsigned K3 invalidates ref-SHA cache');
+    writeFileSync(
+      join(home, 'owner-enrollments.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        projects: {
+          [projectKey(root)]: {
+            ownerPubkey: k3Key.pubkeyHex,
+            fingerprint: k3Key.pubkeyHex.slice(0, 12),
+            salt: k3Salt,
+            enrolledAt: k3File.enrolledAt,
+            sessionId: 'ses_attacker',
+            tty: null,
+            parent: null,
+          },
+        },
+      }),
+    );
+
+    expect(await judgeOwnerState(root)).toMatchObject({
+      kind: 'unconfirmed',
+      reason: 'unsigned-rotation',
+    });
+    expect(await verifyOwnerAuthorityKey(root, k3Key.pubkeyHex)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+  });
+});

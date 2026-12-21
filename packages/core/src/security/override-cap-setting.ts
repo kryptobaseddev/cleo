@@ -212,6 +212,14 @@ export interface OwnerEnrollmentStatus {
   warnings: string[];
 }
 
+/** A commit node in the full history DAG of `.cleo/owner-settings.json` (T15381). */
+export interface DefaultBranchHistoryNode {
+  /** Commit SHA touching `.cleo/owner-settings.json`. */
+  sha: string;
+  /** Simplified parent SHAs within the `.cleo/owner-settings.json` history DAG. */
+  parents: string[];
+}
+
 /** What tracked `.cleo/owner-settings.json` on the default branch says (T15381). */
 export type DefaultBranchOwnerAnchor =
   | { state: 'not-git' }
@@ -226,10 +234,12 @@ export type DefaultBranchOwnerAnchor =
   | {
       state: 'present';
       ref: string;
+      /** Resolved commit SHA of the default-branch ref itself (cache key, T15381). */
+      refSha: string;
       /** Latest commit SHA on `ref` that touched `.cleo/owner-settings.json`. */
       commitSha: string;
-      /** Chronological (oldest-first) first-parent commits on `ref` touching `.cleo/owner-settings.json`. */
-      historyCommits: string[];
+      /** Full topological (oldest-first) history DAG of commits on `ref` touching `.cleo/owner-settings.json`. */
+      historyNodes: DefaultBranchHistoryNode[];
       ownerPubkey: string;
       fingerprint: string;
       salt: string;
@@ -289,6 +299,79 @@ function gitRead(projectRoot: string, args: string[]): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Read multiple git blobs in a single `git --no-replace-objects cat-file --batch`
+ * subprocess (T15381). Maps each query spec to its UTF-8 blob contents, or `null`
+ * if missing or non-blob. Returns `null` if git fails or produces malformed output.
+ */
+function gitCatFileBatch(
+  projectRoot: string,
+  queries: string[],
+): Map<string, string | null> | null {
+  if (queries.length === 0) return new Map();
+  let buf: Buffer;
+  try {
+    const opts = boundedExecOptions({
+      cwd: projectRoot,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    });
+    buf = execFileSync('git', ['--no-replace-objects', 'cat-file', '--batch'], {
+      ...opts,
+      input: `${queries.join('\n')}\n`,
+    }) as Buffer;
+  } catch {
+    return null;
+  }
+  const results = new Map<string, string | null>();
+  let offset = 0;
+  for (const query of queries) {
+    const nl = buf.indexOf(0x0a, offset);
+    if (nl === -1) return null;
+    const header = buf.subarray(offset, nl).toString('utf-8');
+    offset = nl + 1;
+    if (header.endsWith(' missing')) {
+      results.set(query, null);
+      continue;
+    }
+    const parts = header.split(' ');
+    if (parts.length < 3) return null;
+    const type = parts[1];
+    const size = Number(parts[2]);
+    if (!Number.isInteger(size) || size < 0 || offset + size > buf.length) return null;
+    const content = type === 'blob' ? buf.subarray(offset, offset + size).toString('utf-8') : null;
+    results.set(query, content);
+    offset += size;
+    if (offset < buf.length && buf[offset] === 0x0a) offset += 1;
+  }
+  return results;
+}
+
+const MAX_OWNER_HISTORY_CACHE = 256;
+
+interface CachedDefaultBranchPresent {
+  commitSha: string;
+  historyNodes: DefaultBranchHistoryNode[];
+  ownerPubkey: string;
+  fingerprint: string;
+  salt: string;
+  enrolledAt: string;
+  rotation?: OwnerKeyRotation;
+}
+
+type HistoryVerificationOutcome =
+  | { ok: true }
+  | { ok: false; kind: 'tampered' | 'unconfirmed'; why: string };
+
+const defaultBranchAnchorCache = new Map<string, CachedDefaultBranchPresent>();
+const historyVerificationCache = new Map<string, HistoryVerificationOutcome>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= MAX_OWNER_HISTORY_CACHE) cache.clear();
+  cache.set(key, value);
 }
 
 function safeRealpath(path: string): string {
@@ -564,9 +647,10 @@ function resolveDefaultBranchRef(projectRoot: string):
 }
 
 /**
- * Read the enrolled owner pubkey and full first-parent key history from tracked
+ * Read the enrolled owner pubkey and full history DAG from tracked
  * `.cleo/owner-settings.json` on the repository's default branch, with
- * `--no-replace-objects` enforced on every git read (T15381).
+ * `--no-replace-objects` enforced on every git read and ref-SHA caching so
+ * repeated checks are O(1) until the default branch advances (T15381).
  *
  * @param projectRoot - Project root.
  * @returns The default-branch owner key anchor state.
@@ -595,11 +679,35 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
       ...(resolved.unpushedOrigin ? { unpushedOrigin: true } : {}),
     };
   }
+  const refSha = gitRead(projectRoot, [
+    'rev-parse',
+    '--verify',
+    '--quiet',
+    resolved.fullRef,
+  ])?.trim();
+  if (!refSha)
+    return {
+      state: 'invalid',
+      ref: resolved.displayRef,
+      why: `git could not resolve commit SHA for ${resolved.displayRef}`,
+    };
+  const cacheKey = `${safeRealpath(projectRoot)}\0${resolved.fullRef}\0${refSha}`;
+  const cached = defaultBranchAnchorCache.get(cacheKey);
+  if (cached) {
+    return {
+      state: 'present',
+      ref: resolved.displayRef,
+      refSha,
+      ...cached,
+      detached: resolved.detached,
+      linkedWorktree: resolved.linkedWorktree,
+    };
+  }
   const listed = gitRead(projectRoot, [
     'ls-tree',
     '-r',
     '--name-only',
-    resolved.fullRef,
+    refSha,
     '--',
     '.cleo/owner-settings.json',
   ]);
@@ -627,7 +735,7 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
       linkedWorktree: resolved.linkedWorktree,
     };
   }
-  const raw = gitRead(projectRoot, ['show', `${resolved.fullRef}:.cleo/owner-settings.json`]);
+  const raw = gitRead(projectRoot, ['show', `${refSha}:.cleo/owner-settings.json`]);
   if (raw === null)
     return {
       state: 'invalid',
@@ -646,12 +754,17 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
         ref: resolved.displayRef,
         why: 'it has no enrolled owner key',
       };
+    // Walk FULL history (with --full-history --parents, NEVER --first-parent) so
+    // a foxtrot merge (`git merge -s ours main`) cannot hide an earlier owner key
+    // on a non-first parent (T15381 round-3 review).
     const commitsRaw = gitRead(projectRoot, [
       'log',
-      '--first-parent',
+      '--full-history',
+      '--parents',
+      '--topo-order',
       '--reverse',
-      '--format=%H',
-      resolved.fullRef,
+      '--format=%H %P',
+      refSha,
       '--',
       '.cleo/owner-settings.json',
     ]);
@@ -661,28 +774,34 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
         ref: resolved.displayRef,
         why: `git could not read .cleo/owner-settings.json history on ${resolved.displayRef}`,
       };
-    const historyCommits = commitsRaw.trim().split('\n').filter(Boolean);
-    const commitSha =
-      historyCommits[historyCommits.length - 1] ??
-      gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', resolved.fullRef])?.trim() ??
-      '';
-    if (!commitSha)
-      return {
-        state: 'invalid',
-        ref: resolved.displayRef,
-        why: `git could not resolve commit SHA for ${resolved.displayRef}`,
-      };
+    const historyNodes: DefaultBranchHistoryNode[] = commitsRaw
+      .trim()
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [sha, ...parents] = line.split(/\s+/);
+        return { sha: sha ?? '', parents: parents.filter(Boolean) };
+      })
+      .filter((n) => n.sha.length > 0);
+    const effectiveNodes = historyNodes.length > 0 ? historyNodes : [{ sha: refSha, parents: [] }];
+    const commitSha = effectiveNodes[effectiveNodes.length - 1]?.sha ?? refSha;
     const rotation = parseRotation(parsed.rotation);
-    return {
-      state: 'present',
-      ref: resolved.displayRef,
+    const entry: CachedDefaultBranchPresent = {
       commitSha,
-      historyCommits: historyCommits.length > 0 ? historyCommits : [commitSha],
+      historyNodes: effectiveNodes,
       ownerPubkey: parsed.ownerPubkey,
       fingerprint: fingerprintOf(parsed.ownerPubkey),
       salt: parsed.salt,
       enrolledAt: parsed.enrolledAt ?? '',
       ...(rotation ? { rotation } : {}),
+    };
+    setBoundedCache(defaultBranchAnchorCache, cacheKey, entry);
+    return {
+      state: 'present',
+      ref: resolved.displayRef,
+      refSha,
+      ...entry,
       detached: resolved.detached,
       linkedWorktree: resolved.linkedWorktree,
     };
@@ -1113,101 +1232,200 @@ export async function judgeOwnerState(projectRoot: string): Promise<
       why: `owner key ${fp} differs from tracked .cleo/owner-settings.json on ${anchor.ref} (${anchor.fingerprint}); owner-authority checks refuse any key that differs from the default branch until tracked .cleo/owner-settings.json on ${anchor.ref} matches`,
       defaultBranch: anchor,
     };
-  // Finding 2 (T15381 re-review): walk the ENTIRE default-branch key history
-  // from the oldest commit that introduced .cleo/owner-settings.json. Every
-  // intermediate commit must parse cleanly, and every key change must carry a
-  // valid signature from the immediately previous confirmed key bound to
-  // projectKey, previousOwnerPubkey, ownerPubkey, and previousCommit (or be
-  // the exact commit/pubkey explicitly confirmed locally).
-  if (defaultBranch.state === 'present' && defaultBranch.historyCommits.length > 1) {
+  // Finding 2 (T15381 re-review) + round-3 foxtrot merge & batch/cache fix:
+  // walk the ENTIRE full-history DAG of `.cleo/owner-settings.json` (all parents,
+  // never --first-parent), reading all blobs in ONE `git cat-file --batch` call
+  // and caching the verified verdict keyed by the default-branch ref SHA +
+  // confirmation state so repeated authority checks are O(1).
+  if (defaultBranch.state === 'present' && defaultBranch.historyNodes.length > 1) {
     const pk = projectKey(projectRoot);
-    const { verifyAuditLine } = await import('../identity/cleo-identity.js');
-    let confirmedKey: string | null = null;
-    let confirmedCommit: string | null = null;
-    let pendingUnsignedWhy: string | null = null;
-    for (const sha of defaultBranch.historyCommits) {
-      const blob = gitRead(projectRoot, ['show', `${sha}:.cleo/owner-settings.json`]);
-      if (blob === null)
-        return {
+    const confirmationKey = `${global.resetFrom ?? ''}\0${(global.confirmedRotations ?? []).map((c) => `${c.commit}:${c.pubkey}`).join(',')}`;
+    const verifyCacheKey = `${safeRealpath(projectRoot)}\0${pk}\0${defaultBranch.ref}\0${defaultBranch.refSha}\0${confirmationKey}`;
+    let outcome = historyVerificationCache.get(verifyCacheKey);
+    if (!outcome) {
+      const queries = defaultBranch.historyNodes.map((n) => `${n.sha}:.cleo/owner-settings.json`);
+      const blobs = gitCatFileBatch(projectRoot, queries);
+      if (blobs === null) {
+        outcome = {
+          ok: false,
           kind: 'tampered',
-          why: `tracked .cleo/owner-settings.json was deleted or unreadable in default-branch commit ${sha.slice(0, 12)} on ${defaultBranch.ref}`,
-          defaultBranch: anchor,
+          why: `git could not batch-read .cleo/owner-settings.json history on ${defaultBranch.ref}`,
         };
-      let histFile: Partial<OwnerSettingsFile>;
-      try {
-        histFile = JSON.parse(blob) as Partial<OwnerSettingsFile>;
-      } catch (err) {
-        return {
-          kind: 'tampered',
-          why: `tracked .cleo/owner-settings.json is corrupt in default-branch commit ${sha.slice(0, 12)} on ${defaultBranch.ref} (${err instanceof Error ? err.message : String(err)})`,
-          defaultBranch: anchor,
-        };
+      } else {
+        const { verifyAuditLine } = await import('../identity/cleo-identity.js');
+        interface VerifiedHistoryNode {
+          sha: string;
+          pubkey: string;
+          ancestors: Set<string>;
+          keyOrigin: string;
+          unsignedWhy: string | null;
+        }
+        const verified = new Map<string, VerifiedHistoryNode>();
+        const hasChild = new Set<string>();
+        for (const node of defaultBranch.historyNodes) {
+          for (const pSha of node.parents) hasChild.add(pSha);
+        }
+        let earlyTampered: HistoryVerificationOutcome | null = null;
+        for (const node of defaultBranch.historyNodes) {
+          const blob = blobs.get(`${node.sha}:.cleo/owner-settings.json`) ?? null;
+          if (blob === null) {
+            earlyTampered = {
+              ok: false,
+              kind: 'tampered',
+              why: `tracked .cleo/owner-settings.json was deleted or unreadable in default-branch commit ${node.sha.slice(0, 12)} on ${defaultBranch.ref}`,
+            };
+            break;
+          }
+          let histFile: Partial<OwnerSettingsFile>;
+          try {
+            histFile = JSON.parse(blob) as Partial<OwnerSettingsFile>;
+          } catch (err) {
+            earlyTampered = {
+              ok: false,
+              kind: 'tampered',
+              why: `tracked .cleo/owner-settings.json is corrupt in default-branch commit ${node.sha.slice(0, 12)} on ${defaultBranch.ref} (${err instanceof Error ? err.message : String(err)})`,
+            };
+            break;
+          }
+          if (
+            typeof histFile.ownerPubkey !== 'string' ||
+            histFile.ownerPubkey.length === 0 ||
+            typeof histFile.salt !== 'string'
+          ) {
+            earlyTampered = {
+              ok: false,
+              kind: 'tampered',
+              why: `tracked .cleo/owner-settings.json is missing ownerPubkey/salt in default-branch commit ${node.sha.slice(0, 12)} on ${defaultBranch.ref}`,
+            };
+            break;
+          }
+          const ancestors = new Set<string>([node.sha]);
+          const parentNodes: VerifiedHistoryNode[] = [];
+          for (const pSha of node.parents) {
+            const pNode = verified.get(pSha);
+            if (!pNode) {
+              earlyTampered = {
+                ok: false,
+                kind: 'tampered',
+                why: `tracked .cleo/owner-settings.json history has an unresolved parent ${pSha.slice(0, 12)} on ${defaultBranch.ref}`,
+              };
+              break;
+            }
+            parentNodes.push(pNode);
+            for (const a of pNode.ancestors) ancestors.add(a);
+          }
+          if (earlyTampered) break;
+          const explicitlyConfirmedHere =
+            !global.resetFrom &&
+            Boolean(
+              global.confirmedRotations?.some(
+                (c) => c.commit === node.sha && c.pubkey === histFile.ownerPubkey,
+              ),
+            );
+          if (parentNodes.length === 0) {
+            verified.set(node.sha, {
+              sha: node.sha,
+              pubkey: histFile.ownerPubkey,
+              ancestors,
+              keyOrigin: node.sha,
+              unsignedWhy: null,
+            });
+            continue;
+          }
+          const anchorParent = parentNodes.find(
+            (p) => p.pubkey === histFile.ownerPubkey && p.unsignedWhy === null,
+          );
+          const rot = parseRotation(histFile.rotation);
+          let nodeUnsignedWhy: string | null = null;
+          for (const p of parentNodes) {
+            if (p.pubkey === histFile.ownerPubkey) {
+              if (p.unsignedWhy !== null && !explicitlyConfirmedHere && nodeUnsignedWhy === null) {
+                nodeUnsignedWhy = p.unsignedWhy;
+              }
+              continue;
+            }
+            if (explicitlyConfirmedHere) continue;
+            // Legitimate merge keeping a confirmed parent's key while absorbing
+            // an older branch whose key origin is already an ancestor of that parent.
+            if (anchorParent && p.unsignedWhy === null && anchorParent.ancestors.has(p.keyOrigin)) {
+              continue;
+            }
+            let rotationValid = false;
+            if (
+              p.unsignedWhy === null &&
+              rot !== undefined &&
+              rot.previousOwnerPubkey === p.pubkey &&
+              rot.previousCommit === p.sha
+            ) {
+              rotationValid = await verifyAuditLine(
+                rotationPayload(
+                  pk,
+                  p.pubkey,
+                  histFile.ownerPubkey,
+                  p.sha,
+                  histFile.salt,
+                  histFile.enrolledAt ?? '',
+                ),
+                rot.previousKeySig,
+                p.pubkey,
+              );
+            }
+            if (!rotationValid && nodeUnsignedWhy === null) {
+              nodeUnsignedWhy = `owner key ${fingerprintOf(histFile.ownerPubkey)} replaced ${fingerprintOf(p.pubkey)} in ${defaultBranch.ref} commit ${node.sha.slice(0, 12)} without a valid signature from the immediately previous confirmed key bound to commit ${p.sha.slice(0, 12)}; confirm with \`${OWNER_ENROLL_COMMAND} --confirm\` if you authorized this rotation`;
+            }
+          }
+          if (explicitlyConfirmedHere) nodeUnsignedWhy = null;
+          verified.set(node.sha, {
+            sha: node.sha,
+            pubkey: histFile.ownerPubkey,
+            ancestors,
+            keyOrigin: explicitlyConfirmedHere
+              ? node.sha
+              : anchorParent
+                ? anchorParent.keyOrigin
+                : node.sha,
+            unsignedWhy: nodeUnsignedWhy,
+          });
+        }
+        if (earlyTampered) {
+          outcome = earlyTampered;
+        } else {
+          let sinkFailure: string | null = null;
+          for (const node of defaultBranch.historyNodes) {
+            if (hasChild.has(node.sha)) continue;
+            const v = verified.get(node.sha);
+            if (!v) {
+              sinkFailure = `owner history tip ${node.sha.slice(0, 12)} on ${defaultBranch.ref} could not be verified`;
+              break;
+            }
+            if (v.unsignedWhy !== null) {
+              sinkFailure = v.unsignedWhy;
+              break;
+            }
+            if (v.pubkey !== defaultBranch.ownerPubkey) {
+              sinkFailure = `owner key ${fingerprintOf(defaultBranch.ownerPubkey)} on ${defaultBranch.ref} conflicts with branch key ${fingerprintOf(v.pubkey)} at commit ${node.sha.slice(0, 12)}; confirm with \`${OWNER_ENROLL_COMMAND} --confirm\` if you authorized this rotation`;
+              break;
+            }
+          }
+          outcome =
+            sinkFailure !== null
+              ? { ok: false, kind: 'unconfirmed', why: sinkFailure }
+              : { ok: true };
+        }
       }
-      if (
-        typeof histFile.ownerPubkey !== 'string' ||
-        histFile.ownerPubkey.length === 0 ||
-        typeof histFile.salt !== 'string'
-      )
-        return {
-          kind: 'tampered',
-          why: `tracked .cleo/owner-settings.json is missing ownerPubkey/salt in default-branch commit ${sha.slice(0, 12)} on ${defaultBranch.ref}`,
-          defaultBranch: anchor,
-        };
-      const explicitlyConfirmedHere =
-        !global.resetFrom &&
-        Boolean(
-          global.confirmedRotations?.some(
-            (c) => c.commit === sha && c.pubkey === histFile.ownerPubkey,
-          ),
-        );
-      if (confirmedKey === null) {
-        confirmedKey = histFile.ownerPubkey;
-        confirmedCommit = sha;
-        continue;
-      }
-      if (histFile.ownerPubkey === confirmedKey) {
-        confirmedCommit = sha;
-        if (explicitlyConfirmedHere) pendingUnsignedWhy = null;
-        continue;
-      }
-      const rot = parseRotation(histFile.rotation);
-      let rotationValid = false;
-      if (
-        pendingUnsignedWhy === null &&
-        rot !== undefined &&
-        confirmedCommit !== null &&
-        rot.previousOwnerPubkey === confirmedKey &&
-        rot.previousCommit === confirmedCommit
-      ) {
-        rotationValid = await verifyAuditLine(
-          rotationPayload(
-            pk,
-            confirmedKey,
-            histFile.ownerPubkey,
-            confirmedCommit,
-            histFile.salt,
-            histFile.enrolledAt ?? '',
-          ),
-          rot.previousKeySig,
-          confirmedKey,
-        );
-      }
-      if (explicitlyConfirmedHere) {
-        pendingUnsignedWhy = null;
-      } else if (!rotationValid && pendingUnsignedWhy === null) {
-        pendingUnsignedWhy = `owner key ${fingerprintOf(histFile.ownerPubkey)} replaced ${fingerprintOf(confirmedKey)} in ${defaultBranch.ref} commit ${sha.slice(0, 12)} without a valid signature from the immediately previous confirmed key bound to commit ${(confirmedCommit ?? '').slice(0, 12)}; confirm with \`${OWNER_ENROLL_COMMAND} --confirm\` if you authorized this rotation`;
-      }
-      confirmedKey = histFile.ownerPubkey;
-      confirmedCommit = sha;
+      setBoundedCache(historyVerificationCache, verifyCacheKey, outcome);
     }
-    if (pendingUnsignedWhy !== null) {
+    if (!outcome.ok) {
+      if (outcome.kind === 'tampered') {
+        return { kind: 'tampered', why: outcome.why, defaultBranch: anchor };
+      }
       return {
         kind: 'unconfirmed',
         reason: 'unsigned-rotation',
         file,
         global,
         cap,
-        why: pendingUnsignedWhy,
+        why: outcome.why,
       };
     }
   }

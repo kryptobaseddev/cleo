@@ -1235,6 +1235,7 @@ export {
 } from './security/override-cap.js';
 // Owner override cap setting and authority root (T13787, T15381)
 export type {
+  DefaultBranchHistoryNode,
   DefaultBranchOwnerAnchor,
   OverrideCapResolution,
   OverrideCapSetResult,

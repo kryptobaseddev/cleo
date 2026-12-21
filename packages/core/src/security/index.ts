@@ -38,6 +38,7 @@ export {
 } from './override-cap.js';
 // Owner-authority root and override cap setting (T13787, T15381)
 export type {
+  DefaultBranchHistoryNode,
   DefaultBranchOwnerAnchor,
   OwnerAuthorityKeyCheck,
 } from './override-cap-setting.js';
