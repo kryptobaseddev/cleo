@@ -86,7 +86,6 @@ import {
   RESOURCE_DEFERRED_CODE,
   RESOURCE_EXTERNAL_PRESSURE_CODE,
 } from '@cleocode/contracts/resource-governor.js';
-import { SIGNING_ADMIN_TOKEN_ENV } from '@cleocode/contracts/signing-identity.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   acquireWorktreeTaskLock,
@@ -104,7 +103,6 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { selectHarnessSpawnProvider } from '../harness/spawn-provider-selection.js';
 import type { HarnessSpawnCapability } from '../harness/types.js';
 import { hooks } from '../hooks/registry.js';
-import { provisionSpawnSigningIdentity } from '../identity/session-signing.js';
 import { getLogger } from '../logger.js';
 import type { HarnessHint } from '../orchestration/harness-hint.js';
 import type { SpawnPayload } from '../orchestration/spawn.js';
@@ -1233,17 +1231,22 @@ export async function orchestrateSpawnExecute(
     // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
     const spawnRole = opts.lead ? 'lead' : 'worker';
-    const provisionedSigning = await provisionSpawnSigningIdentity({
-      sessionId: activeSessionId,
-      agentId: spawnAgentId,
-      role: spawnRole,
-      parentSessionId: coordinatorSessionId,
-      projectRoot: cwd,
-    });
+    const hasBrokerAdmin = Boolean(
+      process.env['CLEO_SIGNING_BROKER_SOCKET'] && process.env['CLEO_SIGNING_ADMIN_TOKEN'],
+    );
+    const provisionedSigning = hasBrokerAdmin
+      ? await (await import('../identity/session-signing.js')).provisionSpawnSigningIdentity({
+          sessionId: activeSessionId,
+          agentId: spawnAgentId,
+          role: spawnRole,
+          parentSessionId: coordinatorSessionId,
+          projectRoot: cwd,
+        })
+      : null;
     const childSigningEnv: Record<string, string> = provisionedSigning
       ? {
           ...provisionedSigning.env,
-          ...(process.env[SIGNING_ADMIN_TOKEN_ENV] ? { [SIGNING_ADMIN_TOKEN_ENV]: '' } : {}),
+          ...(process.env['CLEO_SIGNING_ADMIN_TOKEN'] ? { CLEO_SIGNING_ADMIN_TOKEN: '' } : {}),
         }
       : {};
     let agentEnvOverride: Record<string, string> = {
@@ -2563,8 +2566,11 @@ export async function orchestrateSpawn(
     // `CLEO_SESSION_ID` / `CLEO_AGENT_ID`, not the orchestrator's. Only set
     // when non-empty so an unallocated identity never clobbers.
     const provisionedSigning =
-      activeSessionId && spawnAgentId
-        ? await provisionSpawnSigningIdentity({
+      activeSessionId &&
+      spawnAgentId &&
+      process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+      process.env['CLEO_SIGNING_ADMIN_TOKEN']
+        ? await (await import('../identity/session-signing.js')).provisionSpawnSigningIdentity({
             sessionId: activeSessionId,
             agentId: spawnAgentId,
             role: 'worker',
@@ -2577,8 +2583,8 @@ export async function orchestrateSpawn(
     if (spawnAgentId) identityEnv.CLEO_AGENT_ID = spawnAgentId;
     if (provisionedSigning) {
       Object.assign(identityEnv, provisionedSigning.env);
-      if (process.env[SIGNING_ADMIN_TOKEN_ENV]) {
-        identityEnv[SIGNING_ADMIN_TOKEN_ENV] = '';
+      if (process.env['CLEO_SIGNING_ADMIN_TOKEN']) {
+        identityEnv['CLEO_SIGNING_ADMIN_TOKEN'] = '';
       }
     }
     const worktreeAdapterResult: import('@cleocode/contracts').WorktreeSpawnResult | null =

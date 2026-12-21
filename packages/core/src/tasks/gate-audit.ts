@@ -31,11 +31,7 @@ import {
   signAuditLine,
   verifyAuditLine,
 } from '../identity/cleo-identity.js';
-import {
-  attributeSignatureWithRegistry,
-  resolveBrokerClientFromEnv,
-  SigningBrokerClient,
-} from '../identity/signing-broker.js';
+import type { SigningBrokerClient } from '../identity/signing-broker.js';
 
 /**
  * One record appended to `.cleo/audit/gates.jsonl`.
@@ -262,12 +258,22 @@ export async function appendSignedGateAuditLine(
   const canonical = canonicalJson(record);
   let signature: AuditSignature;
 
-  const brokerClient =
-    signer instanceof SigningBrokerClient
-      ? signer
-      : signer === undefined
-        ? resolveBrokerClientFromEnv()
-        : null;
+  const isExplicitBrokerClient =
+    signer !== undefined &&
+    typeof signer === 'object' &&
+    'socketPath' in signer &&
+    typeof (signer as { socketPath?: unknown }).socketPath === 'string';
+  const hasBrokerEnv =
+    signer === undefined &&
+    Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET'] && process.env['CLEO_SIGNING_TOKEN']);
+
+  let brokerClient: SigningBrokerClient | null = null;
+  if (isExplicitBrokerClient) {
+    brokerClient = signer as SigningBrokerClient;
+  } else if (hasBrokerEnv) {
+    const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+    brokerClient = resolveBrokerClientFromEnv();
+  }
 
   if (brokerClient !== null) {
     const envSig = await brokerClient.sign(canonical, {
@@ -435,6 +441,7 @@ export async function verifyAuditHistory(
       const canonical = canonicalJson(record);
 
       if (options.registry !== undefined) {
+        const { attributeSignatureWithRegistry } = await import('../identity/signing-broker.js');
         const attribution = await attributeSignatureWithRegistry(
           canonical,
           _sig!,

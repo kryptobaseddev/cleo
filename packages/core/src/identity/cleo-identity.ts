@@ -34,11 +34,9 @@ import { dirname, join } from 'node:path';
 import type { SigningAgentRole, SigningMode } from '@cleocode/contracts/signing-identity.js';
 import { AgentIdentity, identityFromSeed, verifySignature } from 'llmtxt/identity';
 import { resolveCleoDir } from '../paths.js';
-import {
-  KeyFilePermissionError,
-  REQUIRED_KEY_DIR_MODE,
-  verifyKeyFilePermissions,
-} from './key-permissions.js';
+
+/** Required POSIX directory mode for key directories (`0o700`). */
+const KEY_DIR_MODE = 0o700;
 
 /**
  * Re-export the {@link AgentIdentity} class so callers can import everything
@@ -176,6 +174,9 @@ async function loadPersistedIdentity(
   keyPath: string,
   options: LoadCleoIdentityOptions = {},
 ): Promise<AgentIdentity | null> {
+  // Dynamic import keeps `key-permissions.js` off CLI startup graphs that never
+  // read a persisted project key (gate 39).
+  const { KeyFilePermissionError, verifyKeyFilePermissions } = await import('./key-permissions.js');
   try {
     await verifyKeyFilePermissions(keyPath, { repair: options.repairPermissions });
   } catch (err) {
@@ -244,7 +245,7 @@ async function generateAndPersistIdentity(keyPath: string): Promise<AgentIdentit
     pk: identity.pubkeyHex,
   };
 
-  await mkdir(dirname(keyPath), { recursive: true, mode: REQUIRED_KEY_DIR_MODE });
+  await mkdir(dirname(keyPath), { recursive: true, mode: KEY_DIR_MODE });
   const tmpPath = `${keyPath}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     await writeFile(tmpPath, JSON.stringify(file), { mode: 0o600 });

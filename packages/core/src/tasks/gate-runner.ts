@@ -30,6 +30,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -77,7 +78,6 @@ import { boundedExecOptions, findOnPath, getCleoScratchRoot } from '@cleocode/pa
 import { workerInstallCommand } from '@cleocode/worktree/worktree-pnpm.js';
 import { resolveOriginDefault } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
-import { verifyKeyFilePermissionsSync } from '../identity/key-permissions.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { DEFAULT_SCRATCH_TTL_MS, getProjectRoot } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
@@ -296,6 +296,18 @@ type GateCaptureContext = ProcessCaptureOptions & { readonly admissionReserveMs:
  * this key exists to stop. Returns `null` when the key cannot be established;
  * the cache is then simply not used.
  */
+/**
+ * Verify that `keyPath` is a regular file (never a symlink) with exact POSIX
+ * mode `0o600` before reading its key material (T15383). Inlined here to keep
+ * the gate-runner startup graph free of extra identity module loads (gate 39).
+ */
+function hasSafeEvidenceKeyPermissions(keyPath: string): boolean {
+  const stats = lstatSync(keyPath);
+  if (stats.isSymbolicLink()) return false;
+  if (process.platform === 'win32') return true;
+  return (stats.mode & 0o777) === 0o600;
+}
+
 function loadEvidenceCacheKey(): Buffer | null {
   const path = evidenceCacheKeyPath();
   try {
@@ -306,7 +318,7 @@ function loadEvidenceCacheKey(): Buffer | null {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     // T15383: verify exact 0600 permissions (and reject symlinks) on every load.
-    verifyKeyFilePermissionsSync(path);
+    if (!hasSafeEvidenceKeyPermissions(path)) return null;
     const hex = readFileSync(path, 'utf-8').trim();
     return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
   } catch {
@@ -322,7 +334,7 @@ function loadEvidenceCacheKey(): Buffer | null {
 function readEvidenceCacheKey(): Buffer | null {
   try {
     const path = evidenceCacheKeyPath();
-    verifyKeyFilePermissionsSync(path);
+    if (!hasSafeEvidenceKeyPermissions(path)) return null;
     const hex = readFileSync(path, 'utf-8').trim();
     return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
   } catch {
