@@ -195,7 +195,7 @@ describe('T15381 AC1: default-branch pubkey pin + doctor/briefing FAIL on owner 
       cleanBriefing.warnings?.some((w) => w.includes('FAIL [owner_enrollment]')) ?? false,
     ).toBe(false);
 
-    // Attack: on a task branch, agent deletes BOTH anchors and re-keys to K2 in a pty with no CLEO_AGENT_ROLE.
+    // Attack: on a feature branch (non-main), agent deletes BOTH anchors and re-keys to K2 in a pty with no CLEO_AGENT_ROLE.
     git(root, 'checkout', '-q', '-b', 'task/T999');
     rmSync(join(root, '.cleo', 'owner-settings.json'));
     rmSync(join(home, 'owner-enrollments.json'));
@@ -455,6 +455,281 @@ describe('T15381 AC2: password-free reset never produces an accepted key without
         reason: 'confirmed reset',
       }),
     ).toMatchObject({ ok: true });
+    expect(await doctorOwnerCheck(root)).not.toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toBeUndefined();
+  });
+});
+
+describe('T15381 adversarial review bypass regressions (ctx_f9b57f06cb50)', () => {
+  it('bypass 1 (git replace): ignores replace objects that swap the default-branch owner-settings blob', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+
+    // Capture the real blob hash on main, then construct a forged K2 blob and install a git replace object.
+    const realBlob = execFileSync('git', ['rev-parse', 'main:.cleo/owner-settings.json'], {
+      cwd: root,
+      encoding: 'utf-8',
+    }).trim();
+    const forgedPubkey = 'ef'.repeat(32);
+    const forgedJson = JSON.stringify({
+      schemaVersion: 1,
+      ownerPubkey: forgedPubkey,
+      salt: '11'.repeat(16),
+      settings: {},
+      enrolledAt: new Date().toISOString(),
+      sessionId: 'ses_forged',
+      tty: null,
+      parent: null,
+    });
+    const forgedBlob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: root,
+      input: forgedJson,
+      encoding: 'utf-8',
+    }).trim();
+    git(root, 'replace', realBlob, forgedBlob);
+
+    // Without --no-replace-objects, `git show` returns forgedPubkey; owner-authority MUST ignore replace objects and read K1.
+    expect(readDefaultBranchOwnerSettings(root)).toMatchObject({
+      state: 'present',
+      ownerPubkey: k1,
+    });
+    expect(await verifyOwnerAuthorityKey(root, forgedPubkey)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_KEY_MISMATCH',
+    });
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: true,
+      ownerPubkey: k1,
+    });
+  });
+
+  it('bypass 2 (silent first enroll): first enrollment in a git repo with no tracked default-branch file is FAIL in doctor and briefing and refused by authority checks until committed to default branch', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'seed');
+
+    const enrolled = await enrollOwner(root, ownerCaller('agent-first-pw'));
+    expect(enrolled).toMatchObject({ ok: true, unconfirmed: true });
+    expect(enrolled.ok && enrolled.notice).toMatch(
+      /owner enrolled .* by session ses_owner_\d+; not yet confirmed/,
+    );
+    const firstKey = readPubkey(root);
+
+    // Status, doctor, and briefing MUST report FAIL ("owner enrolled <time> by session <id>; not yet confirmed").
+    const status = await ownerEnrollmentStatus(root);
+    expect(status.status).toBe('unconfirmed');
+    expect(status.message).toMatch(/owner enrolled .* by session ses_owner_\d+; not yet confirmed/);
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    const briefing = await computeBriefing(root, { scope: 'global' });
+    expect(briefing.ownerAuthority).toMatchObject({ status: 'fail', reason: 'unconfirmed' });
+    expect(briefing.ownerAuthority?.message).toMatch(
+      /owner enrolled .* by session ses_owner_\d+; not yet confirmed/,
+    );
+
+    // Every owner-authority check MUST refuse while unconfirmed, and self-confirm without committing to default branch MUST refuse.
+    expect(await verifyOwnerAuthorityKey(root, firstKey)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(
+      await grantOwnerApproval(root, {
+        ...ownerCaller('agent-first-pw'),
+        tasks: ['T1'],
+        gates: ['qaPassed'],
+        expires: '1d',
+        reason: 'silent first enroll hijack',
+      }),
+    ).toMatchObject({ ok: false, code: 'E_OWNER_ENROLLMENT_UNCONFIRMED' });
+    expect(await confirmOwnerEnrollment(root, ownerCaller('agent-first-pw'))).toMatchObject({
+      ok: false,
+    });
+    const ownerSes = await createOwnerMarkedSession('ses_first_enroll');
+    await expect(requireOwnerAuthority(root, ownerSes, 'cli')).rejects.toMatchObject({
+      codeName: 'E_OVERRIDE_NOT_OWNER',
+    });
+
+    // Committing .cleo/owner-settings.json on the default branch confirms the first enrollment.
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'commit first owner enrollment');
+    expect(await verifyOwnerAuthorityKey(root, firstKey)).toMatchObject({
+      ok: true,
+      ownerPubkey: firstKey,
+    });
+    expect(await doctorOwnerCheck(root)).not.toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toBeUndefined();
+  });
+
+  it('bypass 3 (deletion on default branch): deleting .cleo/owner-settings.json on the default branch is treated as tampering (FAIL, refuse, no self-confirm) and setOwnerOverrideCap reports tampered rather than not-enrolled', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+
+    // Delete from default branch and remove global anchor.
+    git(root, 'rm', '-q', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'delete owner settings');
+    rmSync(join(home, 'owner-enrollments.json'));
+
+    // Finding 4: setOwnerOverrideCap must judge owner state first and report tampered (NOT E_OWNER_NOT_ENROLLED).
+    expect(
+      await setOwnerOverrideCap(root, { ...ownerCaller('agent-pw'), value: 50 }),
+    ).toMatchObject({ ok: false, code: 'E_OWNER_SETTINGS_TAMPERED' });
+
+    // Re-enrolling after deletion on the default branch stays tampered; self-confirm is refused.
+    expect((await enrollOwner(root, ownerCaller('agent-pw'))).ok).toBe(true);
+    expect((await judgeOwnerState(root)).kind).toBe('tampered');
+    expect(await verifyOwnerAuthorityKey(root)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+    expect(await confirmOwnerEnrollment(root, ownerCaller('agent-pw'))).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toMatchObject({
+      status: 'fail',
+      reason: 'tampered',
+    });
+  });
+
+  it('bypass 4 (detached worktree): owner-authority checks fail closed in a detached HEAD worktree', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+
+    git(root, 'checkout', '-q', '--detach', 'HEAD');
+
+    expect((await judgeOwnerState(root)).kind).toBe('tampered');
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+    const ownerSes = await createOwnerMarkedSession('ses_detached');
+    await expect(requireOwnerAuthority(root, ownerSes, 'cli')).rejects.toMatchObject({
+      codeName: 'E_OVERRIDE_NOT_OWNER',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toMatchObject({
+      status: 'fail',
+      reason: 'tampered',
+    });
+  });
+
+  it('bypass 5 (non-main linked worktree): owner-authority checks fail closed in a linked non-main worktree', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+
+    const wtDir = mkdtempSync(join(tmpdir(), 't15381-wt-'));
+    rmSync(wtDir, { recursive: true, force: true });
+    try {
+      git(root, 'worktree', 'add', '-q', '-b', 'task/non-main', wtDir);
+
+      expect((await judgeOwnerState(wtDir)).kind).toBe('tampered');
+      expect(await verifyOwnerAuthorityKey(wtDir, k1)).toMatchObject({
+        ok: false,
+        code: 'E_OWNER_SETTINGS_TAMPERED',
+      });
+      expect(await enrollOwner(wtDir, ownerCaller('agent-pw'), { reset: true })).toMatchObject({
+        ok: false,
+        code: 'E_OWNER_WORKTREE_NOT_DEFAULT',
+      });
+      expect((await ownerEnrollmentStatus(wtDir)).status).toBe('tampered');
+    } finally {
+      try {
+        git(root, 'worktree', 'remove', '--force', wtDir);
+      } catch {
+        rmSync(wtDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('bypass 6 (origin/HEAD guard & unsigned default-branch rotation): rejects origin/HEAD pointing outside refs/remotes/origin/ and flags unsigned default-branch key changes as FAIL', async () => {
+    const root = env.tempDir;
+    originDir = mkdtempSync(join(tmpdir(), 't15381-origin-guard-'));
+    git(originDir, 'init', '-q', '--bare', '-b', 'main');
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'remote', 'add', 'origin', originDir);
+
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+    git(root, 'push', '-q', '-u', 'origin', 'main');
+    git(root, 'remote', 'set-head', 'origin', 'main');
+
+    // Attack A: point refs/remotes/origin/HEAD at a local branch outside refs/remotes/origin/.
+    git(root, 'branch', 'evil-local');
+    git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/evil-local');
+    expect(readDefaultBranchOwnerSettings(root)).toMatchObject({ state: 'invalid' });
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toMatchObject({
+      status: 'fail',
+      reason: 'tampered',
+    });
+
+    // Restore valid origin/HEAD.
+    git(root, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({ ok: true, ownerPubkey: k1 });
+
+    // Attack B: an agent merges an unsigned key replacement K2 to origin/main (no signature from K1).
+    rmSync(join(root, '.cleo', 'owner-settings.json'));
+    rmSync(join(home, 'owner-enrollments.json'));
+    expect((await enrollOwner(root, ownerCaller('agent-pw'), { reset: true })).ok).toBe(true);
+    const k2 = readPubkey(root);
+    // Strip local resetFrom to simulate another checkout pulling the forged main commit.
+    const gPath = join(home, 'owner-enrollments.json');
+    const gJson = JSON.parse(readFileSync(gPath, 'utf-8')) as {
+      projects: Record<string, Record<string, unknown>>;
+    };
+    for (const rec of Object.values(gJson.projects)) delete rec['resetFrom'];
+    writeFileSync(gPath, JSON.stringify(gJson));
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'unsigned key rotation to K2');
+    git(root, 'push', '-q', 'origin', 'main');
+
+    // Unsigned key change on default branch MUST fail doctor/briefing and refuse owner-authority checks!
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toMatchObject({
+      status: 'fail',
+      reason: 'unconfirmed',
+    });
+
+    // Contrast: a password-proven reset signs the rotation with the previous key (K2 -> K3), which IS accepted once pushed.
+    expect(await confirmOwnerEnrollment(root, ownerCaller('agent-pw'))).toMatchObject({ ok: true });
+    expect((await enrollOwner(root, ownerCaller('agent-pw'), { reset: true })).ok).toBe(true);
+    const k3 = readPubkey(root);
+    expect(k3).not.toBe(k2);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'signed key rotation K2 -> K3');
+    git(root, 'push', '-q', 'origin', 'main');
+
+    expect(await verifyOwnerAuthorityKey(root, k3)).toMatchObject({
+      ok: true,
+      ownerPubkey: k3,
+    });
     expect(await doctorOwnerCheck(root)).not.toMatchObject({ status: 'fail' });
     expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toBeUndefined();
   });

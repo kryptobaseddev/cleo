@@ -101,6 +101,16 @@ export interface EnrollmentProvenance {
   parent: string | null;
 }
 
+/**
+ * Key-rotation attestation signed by the previous enrolled owner key (T15381).
+ */
+export interface OwnerKeyRotation {
+  /** Hex public key of the previous enrolled owner key. */
+  previousOwnerPubkey: string;
+  /** Ed25519 signature (hex) by `previousOwnerPubkey` over `rotationPayload`. */
+  previousKeySig: string;
+}
+
 /** `.cleo/owner-settings.json` (git-tracked). */
 export interface OwnerSettingsFile extends EnrollmentProvenance {
   schemaVersion: 1;
@@ -109,6 +119,8 @@ export interface OwnerSettingsFile extends EnrollmentProvenance {
   /** Per-project scrypt salt (hex). */
   salt: string;
   settings: Record<string, SealedSetting>;
+  /** Present on a password-proven `--reset`: signed by the previous owner key (T15381). */
+  rotation?: OwnerKeyRotation;
 }
 
 /** One project's record in `<cleoHome>/owner-enrollments.json`. */
@@ -130,8 +142,10 @@ export interface GlobalEnrollment extends EnrollmentProvenance {
   resetFrom?: 'tampered' | 'fresh-after-removal' | 'history-unavailable';
   /** The `resetFrom` state last audited as unconfirmed, so a read audits it once. */
   unconfirmedAudited?: string;
-  /** When the owner confirmed an unproven reset. */
+  /** When the owner confirmed an unproven reset or unsigned default-branch rotation. */
   confirmedAt?: string;
+  /** The exact owner pubkey confirmed by `confirmOwnerEnrollment` (T15381). */
+  confirmedPubkey?: string;
 }
 
 /** What the override cap resolves to for a project. */
@@ -159,7 +173,15 @@ export type OverrideCapSetResult =
 
 /** Outcome of an owner enrollment. */
 export type OwnerEnrollResult =
-  | { ok: true; fingerprint: string; reset: boolean }
+  | {
+      ok: true;
+      fingerprint: string;
+      reset: boolean;
+      /** True while the enrollment is not yet confirmed on the default branch or after an unproven reset (T15381). */
+      unconfirmed?: boolean;
+      /** Human-readable status when `unconfirmed` is true (T15381). */
+      notice?: string;
+    }
   | { ok: false; code: string; message: string };
 
 /** The owner caller: the password typed now and the bound session. */
@@ -189,8 +211,22 @@ export interface OwnerEnrollmentStatus {
 
 /** What tracked `.cleo/owner-settings.json` on the default branch says (T15381). */
 export type DefaultBranchOwnerAnchor =
-  | { state: 'none' }
-  | { state: 'present'; ref: string; ownerPubkey: string; fingerprint: string }
+  | { state: 'not-git' }
+  | { state: 'none'; ref: string; detached: boolean; linkedWorktree: boolean }
+  | {
+      state: 'present';
+      ref: string;
+      ownerPubkey: string;
+      fingerprint: string;
+      salt: string;
+      enrolledAt: string;
+      rotation?: OwnerKeyRotation;
+      /** Pubkey from the previous commit touching `.cleo/owner-settings.json` on `ref`, when different. */
+      previousOwnerPubkey?: string;
+      detached: boolean;
+      linkedWorktree: boolean;
+    }
+  | { state: 'deleted'; ref: string; why: string; detached: boolean; linkedWorktree: boolean }
   | { state: 'invalid'; ref: string; why: string };
 
 /**
@@ -221,24 +257,42 @@ const RECENT_ENROLLMENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** Parent commands that wrap a fake terminal around a process. */
 const PTY_WRAPPERS = /(^|\/)(script|expect|unbuffer)$/;
 
+/**
+ * Run a read-only git command for owner-authority inspection with replace
+ * objects disabled (`--no-replace-objects` + `GIT_NO_REPLACE_OBJECTS=1`) so
+ * `git replace` cannot swap blobs or commits behind a ref (T15381).
+ */
+function gitRead(projectRoot: string, args: string[]): string | null {
+  try {
+    return execFileSync(
+      'git',
+      ['--no-replace-objects', ...args],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+      }),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 /** Git's view of the project file, as `cleo doctor project-identity` checks identity files. */
 function trackingWarnings(projectRoot: string): string[] {
   const rel = '.cleo/owner-settings.json';
   const git = (args: string[]): { ok: boolean; out: string } => {
-    try {
-      const out = execFileSync(
-        'git',
-        args,
-        boundedExecOptions({
-          cwd: projectRoot,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      );
-      return { ok: true, out };
-    } catch {
-      return { ok: false, out: '' };
-    }
+    const out = gitRead(projectRoot, args);
+    return out === null ? { ok: false, out: '' } : { ok: true, out };
   };
   if (!git(['rev-parse', '--is-inside-work-tree']).ok) return [];
   if (git(['check-ignore', '-q', '--', rel]).ok)
@@ -265,25 +319,11 @@ function trackingWarnings(projectRoot: string): string[] {
  * project is not a git work tree at all.
  */
 function settingsHistory(projectRoot: string): 'none' | 'present' | 'unavailable' {
-  const git = (args: string[]): string | null => {
-    try {
-      return execFileSync(
-        'git',
-        args,
-        boundedExecOptions({
-          cwd: projectRoot,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      ).trim();
-    } catch {
-      return null;
-    }
-  };
-  if (git(['rev-parse', '--is-inside-work-tree']) !== 'true') return 'none';
-  const shallow = git(['rev-parse', '--is-shallow-repository']);
+  if (gitRead(projectRoot, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true')
+    return 'none';
+  const shallow = gitRead(projectRoot, ['rev-parse', '--is-shallow-repository'])?.trim();
   if (shallow !== 'false') return 'unavailable';
-  const log = git([
+  const log = gitRead(projectRoot, [
     'log',
     '--all',
     '--reflog',
@@ -294,84 +334,204 @@ function settingsHistory(projectRoot: string): 'none' | 'present' | 'unavailable
     '.cleo/owner-settings.json',
   ]);
   if (log === null) return 'unavailable';
-  return log === '' ? 'none' : 'present';
+  return log.trim() === '' ? 'none' : 'present';
 }
 
-/**
- * Resolve the repository's default branch ref without consulting editable
- * `.cleo/config.json` or the current feature branch `HEAD` (T15381).
- *
- * Prefers remote tracking refs (`origin/HEAD`, `origin/main`, `origin/master`)
- * over local branch refs (`main`, `master`).
- */
-function resolveDefaultBranchRef(
-  projectRoot: string,
-): { fullRef: string; displayRef: string } | null {
-  const git = (args: string[]): string | null => {
-    try {
-      return execFileSync(
-        'git',
-        args,
-        boundedExecOptions({
-          cwd: projectRoot,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      ).trim();
-    } catch {
-      return null;
+const SAFE_BRANCH_NAME = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+function readConfiguredDefaultBranch(projectRoot: string): string | null {
+  const configPath = join(projectRoot, '.cleo', 'config.json');
+  if (!existsSync(configPath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(configPath, 'utf-8')) as {
+      git?: { defaultBranch?: unknown };
+    };
+    const name = raw.git?.defaultBranch;
+    if (typeof name === 'string' && SAFE_BRANCH_NAME.test(name) && !name.includes('..')) {
+      return name;
     }
-  };
-  if (git(['rev-parse', '--is-inside-work-tree']) !== 'true') return null;
-  const originHead = git(['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']);
-  if (originHead && git(['rev-parse', '--verify', '--quiet', originHead]) !== null) {
-    return { fullRef: originHead, displayRef: originHead.replace(/^refs\/remotes\//, '') };
-  }
-  for (const fullRef of ['refs/remotes/origin/main', 'refs/remotes/origin/master']) {
-    if (git(['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
-      return { fullRef, displayRef: fullRef.replace(/^refs\/remotes\//, '') };
-    }
-  }
-  for (const fullRef of ['refs/heads/main', 'refs/heads/master']) {
-    if (git(['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
-      return { fullRef, displayRef: fullRef.replace(/^refs\/heads\//, '') };
-    }
+  } catch {
+    // malformed config falls through
   }
   return null;
 }
 
 /**
+ * Resolve the repository's default branch ref ONLY from
+ * `refs/remotes/origin/HEAD` (guarded to stay under `refs/remotes/origin/`) or
+ * the configured/standard default branch — NEVER from the current worktree
+ * `HEAD` (T15381). Also reports whether the current worktree is detached or a
+ * linked (non-main) worktree so callers fail closed there.
+ */
+function resolveDefaultBranchRef(projectRoot: string):
+  | { state: 'not-git' }
+  | {
+      state: 'ok';
+      fullRef: string;
+      displayRef: string;
+      unborn: boolean;
+      detached: boolean;
+      linkedWorktree: boolean;
+    }
+  | { state: 'invalid'; ref: string; why: string } {
+  if (gitRead(projectRoot, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true') {
+    return { state: 'not-git' };
+  }
+  const headSym = gitRead(projectRoot, ['symbolic-ref', '-q', 'HEAD'])?.trim() ?? null;
+  const detached = headSym === null;
+  const gitDir = gitRead(projectRoot, ['rev-parse', '--path-format=absolute', '--git-dir'])?.trim();
+  const commonDir = gitRead(projectRoot, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  ])?.trim();
+  const linkedWorktree = Boolean(
+    gitDir && commonDir && safeRealpath(gitDir) !== safeRealpath(commonDir),
+  );
+
+  // 1. refs/remotes/origin/HEAD — MUST point under refs/remotes/origin/ (never refs/heads/*).
+  const originHead =
+    gitRead(projectRoot, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'])?.trim() ?? null;
+  if (originHead !== null) {
+    const originPrefix = 'refs/remotes/origin/';
+    const shortName = originHead.startsWith(originPrefix)
+      ? originHead.slice(originPrefix.length)
+      : '';
+    if (!shortName || !SAFE_BRANCH_NAME.test(shortName) || shortName.includes('..')) {
+      return {
+        state: 'invalid',
+        ref: 'origin/HEAD',
+        why: `refs/remotes/origin/HEAD points to "${originHead}", outside refs/remotes/origin/`,
+      };
+    }
+    if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', originHead]) === null) {
+      return {
+        state: 'invalid',
+        ref: 'origin/HEAD',
+        why: `refs/remotes/origin/HEAD target "${originHead}" does not resolve`,
+      };
+    }
+    return {
+      state: 'ok',
+      fullRef: originHead,
+      displayRef: originHead.slice('refs/remotes/'.length),
+      unborn: false,
+      detached,
+      linkedWorktree,
+    };
+  }
+
+  // 2. Configured default branch or standard main/master (remote origin if configured, else local).
+  const configured = readConfiguredDefaultBranch(projectRoot);
+  const candidates = configured
+    ? [configured, ...['main', 'master'].filter((b) => b !== configured)]
+    : ['main', 'master'];
+  const hasOrigin = gitRead(projectRoot, ['remote', 'get-url', 'origin']) !== null;
+  const hasAnyCommit = gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
+  if (hasOrigin) {
+    for (const branch of candidates) {
+      const fullRef = `refs/remotes/origin/${branch}`;
+      if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
+        return {
+          state: 'ok',
+          fullRef,
+          displayRef: `origin/${branch}`,
+          unborn: false,
+          detached,
+          linkedWorktree,
+        };
+      }
+    }
+    if (
+      !hasAnyCommit &&
+      headSym !== null &&
+      candidates.some((branch) => headSym === `refs/heads/${branch}`)
+    ) {
+      const branch = headSym.slice('refs/heads/'.length);
+      return {
+        state: 'ok',
+        fullRef: `refs/remotes/origin/${branch}`,
+        displayRef: `origin/${branch}`,
+        unborn: true,
+        detached: false,
+        linkedWorktree,
+      };
+    }
+    return {
+      state: 'invalid',
+      ref: 'origin/HEAD',
+      why: 'remote origin is configured, but refs/remotes/origin/HEAD and default remote tracking branches cannot be resolved',
+    };
+  }
+
+  for (const branch of candidates) {
+    const fullRef = `refs/heads/${branch}`;
+    if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
+      return {
+        state: 'ok',
+        fullRef,
+        displayRef: branch,
+        unborn: false,
+        detached,
+        linkedWorktree,
+      };
+    }
+  }
+
+  // Unborn local repo (0 commits yet) whose unborn branch is the configured/standard default.
+  if (
+    !hasAnyCommit &&
+    headSym !== null &&
+    candidates.some((branch) => headSym === `refs/heads/${branch}`)
+  ) {
+    const branch = headSym.slice('refs/heads/'.length);
+    return {
+      state: 'ok',
+      fullRef: headSym,
+      displayRef: branch,
+      unborn: true,
+      detached: false,
+      linkedWorktree,
+    };
+  }
+
+  return {
+    state: 'invalid',
+    ref: 'default-branch',
+    why: 'cannot resolve default branch (no refs/remotes/origin/HEAD, no configured git.defaultBranch, and no main/master branch)',
+  };
+}
+
+/**
  * Read the enrolled owner pubkey from tracked `.cleo/owner-settings.json` on
- * the repository's default branch (T15381).
+ * the repository's default branch, with `--no-replace-objects` enforced on
+ * every git read (T15381).
  *
- * Returns `none` outside a git work tree, when no default branch exists yet, or
- * when `.cleo/owner-settings.json` is not tracked on the default branch.
- * Returns `invalid` when the tracked file exists on the default branch but
- * cannot be read or parsed (fail closed).
+ * Returns `not-git` outside a git work tree, `none` when no enrollment exists
+ * on the default branch or in git history, `deleted` when the default branch
+ * lacks the file but `settingsHistory` shows a prior owner enrollment,
+ * `present` when tracked on the default branch (along with any prior key in
+ * default-branch history for rotation verification), and `invalid` on any
+ * malformed ref, replace/read error, or unparseable JSON (fail closed).
  *
  * @param projectRoot - Project root.
- * @returns The default-branch owner key anchor, `none`, or `invalid`.
+ * @returns The default-branch owner key anchor state.
  * @task T15381
  */
 export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBranchOwnerAnchor {
   const resolved = resolveDefaultBranchRef(projectRoot);
-  if (resolved === null) return { state: 'none' };
-  const git = (args: string[]): string | null => {
-    try {
-      return execFileSync(
-        'git',
-        args,
-        boundedExecOptions({
-          cwd: projectRoot,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      );
-    } catch {
-      return null;
-    }
-  };
-  const listed = git([
+  if (resolved.state === 'not-git') return { state: 'not-git' };
+  if (resolved.state === 'invalid')
+    return { state: 'invalid', ref: resolved.ref, why: resolved.why };
+  if (resolved.unborn) {
+    return {
+      state: 'none',
+      ref: resolved.displayRef,
+      detached: resolved.detached,
+      linkedWorktree: resolved.linkedWorktree,
+    };
+  }
+  const listed = gitRead(projectRoot, [
     'ls-tree',
     '-r',
     '--name-only',
@@ -385,8 +545,25 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
       ref: resolved.displayRef,
       why: `git could not inspect .cleo/owner-settings.json on ${resolved.displayRef}`,
     };
-  if (listed.trim() === '') return { state: 'none' };
-  const raw = git(['show', `${resolved.fullRef}:.cleo/owner-settings.json`]);
+  if (listed.trim() === '') {
+    const history = settingsHistory(projectRoot);
+    if (history === 'present') {
+      return {
+        state: 'deleted',
+        ref: resolved.displayRef,
+        why: `.cleo/owner-settings.json is absent from ${resolved.displayRef}, but git history records a prior owner enrollment (deleted on default branch?)`,
+        detached: resolved.detached,
+        linkedWorktree: resolved.linkedWorktree,
+      };
+    }
+    return {
+      state: 'none',
+      ref: resolved.displayRef,
+      detached: resolved.detached,
+      linkedWorktree: resolved.linkedWorktree,
+    };
+  }
+  const raw = gitRead(projectRoot, ['show', `${resolved.fullRef}:.cleo/owner-settings.json`]);
   if (raw === null)
     return {
       state: 'invalid',
@@ -395,17 +572,57 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
     };
   try {
     const parsed = JSON.parse(raw) as Partial<OwnerSettingsFile>;
-    if (typeof parsed.ownerPubkey !== 'string' || parsed.ownerPubkey.length === 0)
+    if (
+      typeof parsed.ownerPubkey !== 'string' ||
+      parsed.ownerPubkey.length === 0 ||
+      typeof parsed.salt !== 'string'
+    )
       return {
         state: 'invalid',
         ref: resolved.displayRef,
         why: 'it has no enrolled owner key',
       };
+    // Check whether the previous commit touching .cleo/owner-settings.json on
+    // the default branch had a different owner pubkey (for signed rotation check).
+    let previousOwnerPubkey: string | undefined;
+    const commitsRaw = gitRead(projectRoot, [
+      'log',
+      '--format=%H',
+      '-n',
+      '2',
+      resolved.fullRef,
+      '--',
+      '.cleo/owner-settings.json',
+    ]);
+    const commits = commitsRaw?.trim().split('\n').filter(Boolean) ?? [];
+    if (commits.length >= 2 && commits[1]) {
+      const prevRaw = gitRead(projectRoot, ['show', `${commits[1]}:.cleo/owner-settings.json`]);
+      if (prevRaw) {
+        try {
+          const prevParsed = JSON.parse(prevRaw) as Partial<OwnerSettingsFile>;
+          if (
+            typeof prevParsed.ownerPubkey === 'string' &&
+            prevParsed.ownerPubkey.length > 0 &&
+            prevParsed.ownerPubkey !== parsed.ownerPubkey
+          ) {
+            previousOwnerPubkey = prevParsed.ownerPubkey;
+          }
+        } catch {
+          // unparseable previous commit cannot vouch for rotation
+        }
+      }
+    }
     return {
       state: 'present',
       ref: resolved.displayRef,
       ownerPubkey: parsed.ownerPubkey,
       fingerprint: fingerprintOf(parsed.ownerPubkey),
+      salt: parsed.salt,
+      enrolledAt: parsed.enrolledAt ?? '',
+      ...(parsed.rotation ? { rotation: parsed.rotation } : {}),
+      ...(previousOwnerPubkey ? { previousOwnerPubkey } : {}),
+      detached: resolved.detached,
+      linkedWorktree: resolved.linkedWorktree,
     };
   } catch (err) {
     return {
@@ -501,6 +718,22 @@ function sealPayload(
   ownerPubkey: string,
 ): string {
   return JSON.stringify({ key, value, setAt, salt, ownerPubkey });
+}
+
+/** The exact bytes a key-rotation signature from the previous owner key covers (T15381). */
+function rotationPayload(
+  previousOwnerPubkey: string,
+  ownerPubkey: string,
+  salt: string,
+  enrolledAt: string,
+): string {
+  return JSON.stringify({
+    kind: 'owner-key-rotation',
+    previousOwnerPubkey,
+    ownerPubkey,
+    salt,
+    enrolledAt,
+  });
 }
 
 /**
@@ -663,6 +896,7 @@ export async function judgeOwnerState(projectRoot: string): Promise<
     }
   | {
       kind: 'unconfirmed';
+      reason: 'reset' | 'not-on-default-branch' | 'unsigned-rotation';
       file: OwnerSettingsFile;
       global: GlobalEnrollment;
       cap: number | null;
@@ -681,7 +915,12 @@ export async function judgeOwnerState(projectRoot: string): Promise<
   if (defaultBranch.state === 'invalid')
     return {
       kind: 'tampered',
-      why: `tracked .cleo/owner-settings.json on ${defaultBranch.ref} is unreadable (${defaultBranch.why})`,
+      why: `tracked .cleo/owner-settings.json on ${defaultBranch.ref} cannot be verified (${defaultBranch.why})`,
+    };
+  if (defaultBranch.state === 'deleted')
+    return {
+      kind: 'tampered',
+      why: defaultBranch.why,
     };
   const anchor =
     defaultBranch.state === 'present'
@@ -691,6 +930,21 @@ export async function judgeOwnerState(projectRoot: string): Promise<
           fingerprint: defaultBranch.fingerprint,
         }
       : undefined;
+  const hasAnyEnrollment = read.state !== 'absent' || global !== null || anchor !== undefined;
+  if (defaultBranch.state !== 'not-git' && hasAnyEnrollment) {
+    if (defaultBranch.detached)
+      return {
+        kind: 'tampered',
+        why: 'owner authority checks fail closed in a detached HEAD worktree; run owner operations from the main checkout on the default branch',
+        ...(anchor ? { defaultBranch: anchor } : {}),
+      };
+    if (defaultBranch.linkedWorktree)
+      return {
+        kind: 'tampered',
+        why: 'owner authority checks fail closed in a non-main (linked) worktree; run owner operations from the main checkout on the default branch',
+        ...(anchor ? { defaultBranch: anchor } : {}),
+      };
+  }
   if (read.state === 'absent') {
     if (global)
       return {
@@ -756,11 +1010,26 @@ export async function judgeOwnerState(projectRoot: string): Promise<
       : `owner key ${global.fingerprint} replaced an earlier enrollment without proof of the previous owner (${global.resetFrom}); confirm with \`${OWNER_ENROLL_COMMAND} --confirm\``;
     return {
       kind: 'unconfirmed',
+      reason: 'reset',
       file,
       global,
       cap,
       why,
       ...(keyDiffersFromDefaultBranch ? { defaultBranch: anchor } : {}),
+    };
+  }
+  // Finding 2 (T15381): in a git repo with no tracked .cleo/owner-settings.json
+  // on the default branch yet, a first enrollment stays unconfirmed (FAIL in
+  // briefing and doctor; refused by all owner-authority checks) until committed
+  // to the default branch.
+  if (defaultBranch.state === 'none') {
+    return {
+      kind: 'unconfirmed',
+      reason: 'not-on-default-branch',
+      file,
+      global,
+      cap,
+      why: `owner enrolled ${global.enrolledAt} by session ${global.sessionId ?? 'unknown'}; not yet confirmed — commit .cleo/owner-settings.json to ${defaultBranch.ref}`,
     };
   }
   if (keyDiffersFromDefaultBranch)
@@ -769,6 +1038,41 @@ export async function judgeOwnerState(projectRoot: string): Promise<
       why: `owner key ${fp} differs from tracked .cleo/owner-settings.json on ${anchor.ref} (${anchor.fingerprint}); owner-authority checks refuse any key that differs from the default branch until tracked .cleo/owner-settings.json on ${anchor.ref} matches`,
       defaultBranch: anchor,
     };
+  // Finding 3 (T15381): when the key changed on the default branch since the
+  // previous commit touching .cleo/owner-settings.json, accept automatically
+  // ONLY when signed by the previous enrolled key; otherwise FAIL until the
+  // owner explicitly confirms this exact pubkey.
+  if (defaultBranch.state === 'present' && defaultBranch.previousOwnerPubkey) {
+    let rotationSigned = false;
+    if (
+      defaultBranch.rotation &&
+      defaultBranch.rotation.previousOwnerPubkey === defaultBranch.previousOwnerPubkey &&
+      typeof defaultBranch.rotation.previousKeySig === 'string'
+    ) {
+      const { verifyAuditLine } = await import('../identity/cleo-identity.js');
+      rotationSigned = await verifyAuditLine(
+        rotationPayload(
+          defaultBranch.previousOwnerPubkey,
+          defaultBranch.ownerPubkey,
+          defaultBranch.salt,
+          defaultBranch.enrolledAt,
+        ),
+        defaultBranch.rotation.previousKeySig,
+        defaultBranch.previousOwnerPubkey,
+      );
+    }
+    if (!rotationSigned && global.confirmedPubkey !== defaultBranch.ownerPubkey) {
+      const prevFp = fingerprintOf(defaultBranch.previousOwnerPubkey);
+      return {
+        kind: 'unconfirmed',
+        reason: 'unsigned-rotation',
+        file,
+        global,
+        cap,
+        why: `owner key ${fp} replaced ${prevFp} on ${defaultBranch.ref} without a signature from the previous enrolled key; confirm with \`${OWNER_ENROLL_COMMAND} --confirm\` if you authorized this rotation`,
+      };
+    }
+  }
   return { kind: 'ok', file, global, cap, defaultBranchRef: anchor?.ref ?? null };
 }
 
@@ -903,6 +1207,36 @@ export async function ownerEnrollmentStatus(projectRoot: string): Promise<OwnerE
     };
   if (state.kind === 'unconfirmed') {
     const g = state.global;
+    if (state.reason === 'not-on-default-branch') {
+      return {
+        status: 'unconfirmed',
+        message:
+          `${state.why}. Owner-authority checks refuse key ${g.fingerprint} and ` +
+          `${OVERRIDE_CAP_SETTING} stays ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until committed to the default branch.`,
+        fingerprint: g.fingerprint,
+        enrolledAt: g.enrolledAt,
+        sessionId: g.sessionId,
+        tty: g.tty,
+        parent: g.parent,
+        cap: DEFAULT_OVERRIDE_CAP_PER_SESSION,
+        warnings: trackingWarnings(projectRoot),
+      };
+    }
+    if (state.reason === 'unsigned-rotation') {
+      return {
+        status: 'unconfirmed',
+        message:
+          `${state.why}. Owner-authority checks refuse key ${g.fingerprint} and ` +
+          `${OVERRIDE_CAP_SETTING} stays ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until confirmed.`,
+        fingerprint: g.fingerprint,
+        enrolledAt: g.enrolledAt,
+        sessionId: g.sessionId,
+        tty: g.tty,
+        parent: g.parent,
+        cap: DEFAULT_OVERRIDE_CAP_PER_SESSION,
+        warnings: trackingWarnings(projectRoot),
+      };
+    }
     const branchNote = state.defaultBranch
       ? ` Tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} still pins owner key ${state.defaultBranch.fingerprint}; update ${state.defaultBranch.ref} before confirming.`
       : '';
@@ -928,7 +1262,7 @@ export async function ownerEnrollmentStatus(projectRoot: string): Promise<OwnerE
           }
         : {}),
       cap: DEFAULT_OVERRIDE_CAP_PER_SESSION,
-      warnings: [],
+      warnings: trackingWarnings(projectRoot),
     };
   }
   const g = state.global;
@@ -1054,6 +1388,19 @@ export async function enrollOwner(
   };
   const check = ownerCheck(caller);
   if (!check.ok) return refuse(check.code, check.message);
+  const worktreeRef = resolveDefaultBranchRef(projectRoot);
+  if (worktreeRef.state === 'ok' && (worktreeRef.detached || worktreeRef.linkedWorktree))
+    return refuse(
+      // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
+      'E_OWNER_WORKTREE_NOT_DEFAULT',
+      `Owner enrollment is refused in a ${worktreeRef.detached ? 'detached HEAD' : 'non-main (linked)'} worktree; enroll from the main checkout on the default branch.`,
+    );
+  if (worktreeRef.state === 'invalid')
+    return refuse(
+      // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
+      'E_OWNER_WORKTREE_NOT_DEFAULT',
+      `Cannot resolve the repository default branch (${worktreeRef.why}).`,
+    );
   const existing = readGlobal(projectRoot);
   const fileThere = readSettings(projectRoot).state !== 'absent';
   if ((existing || fileThere) && opts.reset !== true)
@@ -1067,6 +1414,7 @@ export async function enrollOwner(
   // deleted. Only with both anchors gone (the global one outside the repo) is
   // a reset password-free, and then it is recorded as unconfirmed.
   let resetFrom: GlobalEnrollment['resetFrom'];
+  let previousSigner: Awaited<ReturnType<typeof ownerKey>> | undefined;
   if (opts.reset === true) {
     if (existing) {
       const read = readSettings(projectRoot);
@@ -1075,15 +1423,17 @@ export async function enrollOwner(
         (read.state === 'read' && read.file.ownerPubkey === existing.ownerPubkey
           ? read.file.salt
           : undefined);
+      const candidateOldKey =
+        oldSalt !== undefined ? await ownerKey(caller.password, oldSalt) : undefined;
       const proven =
-        oldSalt !== undefined &&
-        (await ownerKey(caller.password, oldSalt)).pubkeyHex === existing.ownerPubkey;
+        candidateOldKey !== undefined && candidateOldKey.pubkeyHex === existing.ownerPubkey;
       if (!proven)
         return refuse(
           // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
           'E_OWNER_RESET_NOT_OWNER',
           `Resetting needs the current owner's password (key ${existing.fingerprint}, recorded in the global owner-enrollments.json). If it is lost, remove BOTH anchors deliberately (.cleo/owner-settings.json and this project's record in the global owner-enrollments.json, outside the repo) and enroll again.`,
         );
+      previousSigner = candidateOldKey;
     } else {
       resetFrom = fileThere ? 'tampered' : 'fresh-after-removal';
     }
@@ -1093,19 +1443,34 @@ export async function enrollOwner(
     // (present), or cannot tell (unavailable).
     const defaultBranch = readDefaultBranchOwnerSettings(projectRoot);
     const history = settingsHistory(projectRoot);
-    if (defaultBranch.state !== 'none' || history === 'present') resetFrom = 'fresh-after-removal';
+    if (
+      defaultBranch.state === 'present' ||
+      defaultBranch.state === 'deleted' ||
+      history === 'present'
+    )
+      resetFrom = 'fresh-after-removal';
     else if (history === 'unavailable') resetFrom = 'history-unavailable';
   }
   const salt = randomBytes(16).toString('hex');
   const key = await ownerKey(caller.password, salt);
   const prov = provenance(sessionId);
   const fingerprint = fingerprintOf(key.pubkeyHex);
+  let rotation: OwnerKeyRotation | undefined;
+  if (previousSigner) {
+    const { signAuditLine } = await import('../identity/cleo-identity.js');
+    const { sig } = await signAuditLine(
+      previousSigner,
+      rotationPayload(previousSigner.pubkeyHex, key.pubkeyHex, salt, prov.enrolledAt),
+    );
+    rotation = { previousOwnerPubkey: previousSigner.pubkeyHex, previousKeySig: sig };
+  }
   const file: OwnerSettingsFile = {
     schemaVersion: 1,
     ownerPubkey: key.pubkeyHex,
     salt,
     settings: {},
     ...prov,
+    ...(rotation ? { rotation } : {}),
   };
   await atomicWriteJson(settingsPath(projectRoot), file);
   await atomicWriteJson(globalPath(), {
@@ -1130,7 +1495,19 @@ export async function enrollOwner(
         ? `owner key RESET to ${fingerprint}${existing ? ` (was ${existing.fingerprint}, old password proven)` : ` without proof of a previous owner (${resetFrom})`}; earlier seals dropped (tty ${prov.tty ?? 'unknown'}, parent ${prov.parent ?? 'unknown'})`
         : `owner key ${fingerprint} enrolled (tty ${prov.tty ?? 'unknown'}, parent ${prov.parent ?? 'unknown'})`,
   });
-  return { ok: true, fingerprint, reset: opts.reset === true };
+  const isGitUnconfirmed = worktreeRef.state === 'ok' || resetFrom !== undefined;
+  const notice =
+    worktreeRef.state === 'ok'
+      ? `owner enrolled ${prov.enrolledAt} by session ${sessionId ?? 'unknown'}; not yet confirmed — commit .cleo/owner-settings.json to ${worktreeRef.displayRef}${resetFrom ? ` and run \`${OWNER_ENROLL_COMMAND} --confirm\`` : ''}`
+      : resetFrom
+        ? `owner enrolled ${prov.enrolledAt} by session ${sessionId ?? 'unknown'}; not yet confirmed (${resetFrom}) — run \`${OWNER_ENROLL_COMMAND} --confirm\``
+        : undefined;
+  return {
+    ok: true,
+    fingerprint,
+    reset: opts.reset === true,
+    ...(isGitUnconfirmed ? { unconfirmed: true, notice } : {}),
+  };
 }
 
 /**
@@ -1171,6 +1548,12 @@ export async function confirmOwnerEnrollment(
       'E_OWNER_KEY_MISMATCH_DEFAULT_BRANCH',
       `Owner key ${state.global.fingerprint} differs from tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} (${state.defaultBranch.fingerprint}). Update tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} before confirming, or restore it from ${state.defaultBranch.ref}.`,
     );
+  if (state.kind === 'unconfirmed' && state.reason === 'not-on-default-branch')
+    return refuse(
+      // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
+      'E_OWNER_KEY_NOT_ON_DEFAULT_BRANCH',
+      `Cannot confirm before .cleo/owner-settings.json is committed to the default branch (${state.why}).`,
+    );
   if ((await ownerKey(caller.password, state.file.salt)).pubkeyHex !== state.file.ownerPubkey)
     return refuse(
       BRANCH_LOCK_ERROR_CODES.E_OVERRIDE_TOKEN_INVALID,
@@ -1181,7 +1564,11 @@ export async function confirmOwnerEnrollment(
     schemaVersion: 1,
     projects: {
       ...readGlobalAll(),
-      [projectKey(projectRoot)]: { ...rest, confirmedAt: new Date().toISOString() },
+      [projectKey(projectRoot)]: {
+        ...rest,
+        confirmedAt: new Date().toISOString(),
+        confirmedPubkey: state.file.ownerPubkey,
+      },
     },
   });
   audit(projectRoot, 'owner-enroll-confirm', {
@@ -1228,24 +1615,25 @@ export async function setOwnerOverrideCap(
     return refuse('E_VALIDATION', `${OVERRIDE_CAP_SETTING} must be a positive integer.`);
   const check = ownerCheck(input);
   if (!check.ok) return refuse(check.code, check.message);
-  const read = readSettings(projectRoot);
-  const global = readGlobal(projectRoot);
-  if (read.state === 'absent' && !global)
+  // Finding 4 (T15381): always judge owner state first so deleted local anchors
+  // with a tracked default-branch key or prior git history report tampered,
+  // never E_OWNER_NOT_ENROLLED.
+  const state = await judgeOwnerState(projectRoot);
+  if (state.kind === 'none')
     return refuse(
       // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
       'E_OWNER_NOT_ENROLLED',
       `No owner is enrolled for this project; the owner enrolls first with \`${OWNER_ENROLL_COMMAND}\`.`,
     );
-  const state = await judgeOwnerState(projectRoot);
   if (
-    state.kind === 'none' ||
     state.kind === 'tampered' ||
-    (state.kind === 'unconfirmed' && state.defaultBranch)
+    (state.kind === 'unconfirmed' &&
+      (state.defaultBranch !== undefined || state.reason !== 'reset'))
   )
     return refuse(
       // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
       'E_OWNER_SETTINGS_TAMPERED',
-      `${state.kind === 'tampered' || state.kind === 'unconfirmed' ? state.why : 'owner settings are not usable'}.`,
+      `${state.why}.`,
     );
   const file = state.file;
   const key = await ownerKey(input.password, file.salt);

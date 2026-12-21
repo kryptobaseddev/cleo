@@ -965,8 +965,11 @@ export async function computeBriefing(
         warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
       }
     }
-  } catch {
-    // Best-effort — briefing must never fail on an unreadable owner store.
+  } catch (error) {
+    // Finding 4 (T15381): never swallow owner-authority errors silently.
+    warnings.push(
+      `Owner authority check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 
   // T13666: the brief codebase map, when `lean.map` is on (opt-in: it costs
@@ -1090,29 +1093,56 @@ export async function computeBriefing(
 
 /**
  * True when a local/global owner enrollment anchor exists or git history on
- * any ref has ever tracked `.cleo/owner-settings.json` (T15381). Keeps
- * unenrolled repos and cold `cleo init` sandboxes from loading the security
- * module (staying within the Gate 39 briefing module budget).
+ * any ref has ever tracked `.cleo/owner-settings.json` (T15381). Runs git with
+ * `--no-replace-objects` and `GIT_NO_REPLACE_OBJECTS=1` so `git replace`
+ * cannot hide history. Keeps unenrolled repos and cold `cleo init` sandboxes
+ * from loading the security module (staying within the Gate 39 briefing module
+ * budget) without swallowing unexpected git errors.
  */
 async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
   if (existsSync(join(projectRoot, '.cleo', 'owner-settings.json'))) return true;
   const { getCleoHome } = await import('../paths.js');
   if (existsSync(join(getCleoHome(), 'owner-enrollments.json'))) return true;
   const { boundedExecOptions } = await import('@cleocode/paths');
+  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
+  let insideWorkTree = false;
   try {
-    const rev = execFileSync(
-      'git',
-      ['log', '--all', '-n', '1', '--format=%H', '--', '.cleo/owner-settings.json'],
-      boundedExecOptions({
-        cwd: projectRoot,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
-    );
-    return rev.trim().length > 0;
+    insideWorkTree =
+      execFileSync(
+        'git',
+        ['--no-replace-objects', 'rev-parse', '--is-inside-work-tree'],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: gitEnv,
+        }),
+      ).trim() === 'true';
   } catch {
     return false;
   }
+  if (!insideWorkTree) return false;
+  const rev = execFileSync(
+    'git',
+    [
+      '--no-replace-objects',
+      'log',
+      '--all',
+      '--reflog',
+      '-n',
+      '1',
+      '--format=%H',
+      '--',
+      '.cleo/owner-settings.json',
+    ],
+    boundedExecOptions({
+      cwd: projectRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: gitEnv,
+    }),
+  );
+  return rev.trim().length > 0;
 }
 
 /**
