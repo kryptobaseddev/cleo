@@ -131,7 +131,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
-    "description": "session.status (query)",
+    "description": "Show current or selected session status without rebinding",
     "domain": "session",
     "gateway": "query",
     "operation": "status",
