@@ -359,7 +359,10 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     ).not.toHaveProperty('historicalHandoff');
   });
 
-  it('fits eight named roots with page reads, memory and the earlier writer (T15418)', async () => {
+  it.each([
+    false,
+    true,
+  ])('keeps all eight roots ahead of an optional writer, tight=%s (T15418)', async (tight) => {
     const roots = Array.from({ length: 8 }, (_, i) => ({
       reference: { kind: 'task', id: 'T' + i },
       status: 'resolved',
@@ -387,9 +390,30 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     const lesson = { id: 'O1', _next: { fetch: 'cleo memory fetch O1' } };
     const decision = { id: 'D1', _next: { fetch: 'cleo memory fetch D1' } };
     const resume = { projectAnchors, totals: { all: 4238 }, open: { ready: 2796 } };
+    if (tight) {
+      // At the first cut, adding commands overflows the receipt. One more
+      // cut fits all roots and commands, but leaves less than one preview.
+      const registeredJobs = {
+        preview: [{ hold: 'h'.repeat((start ? 7230 : 7420) - size(resume)) }],
+      };
+      const essentials = {
+        resume: { ...resume, registeredJobs },
+        lessons: [lesson],
+        currentGuidance: [decision],
+      };
+      const { view, data } = await dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, prior] },
+        ...essentials,
+      });
+      expect(view).toMatchObject(essentials);
+      expect(size(data)).toBeGreaterThan(8080);
+      expect(view).not.toHaveProperty('historicalHandoff');
+      return;
+    }
     // Exercise a narrow overrun after adding the fetch commands. The continuation
     // and root intentionally share one task, as they do in the resolver cache.
-    const { view } = await dispatch({
+    const input = {
       lastSession,
       projectHandoff: { workstreams: [worker, prior] },
       lessons: [{ ...lesson, rule: 'l'.repeat(190) }],
@@ -399,12 +423,16 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
         registeredJobs: { preview: [{ hold: 'h'.repeat(5850 - size(resume)) }] },
         claimChecks: [{ reason: 'c'.repeat(1000) }],
       },
-      warnings: ['w'.repeat(500)],
-    });
-    expect(view).toMatchObject({
-      resume,
-      lessons: [lesson],
-      currentGuidance: [decision],
+    };
+    const essentials = { resume, lessons: [lesson], currentGuidance: [decision] };
+    const { view } = await dispatch({ ...input, warnings: ['w'.repeat(500)] });
+    expect(view).toMatchObject(essentials);
+    // The additional start receipt leaves room only for the scoped read.
+    // A smaller warning leaves room for the complete preview as well.
+    if (start) expect(view).not.toHaveProperty('historicalHandoff');
+    const room = start ? (await dispatch({ ...input, warnings: ['w'.repeat(400)] })).view : view;
+    expect(room).toMatchObject({
+      ...essentials,
       historicalHandoff: { sessionId: prior.sessionId, blockers: prior.continuation.blockers },
     });
   });

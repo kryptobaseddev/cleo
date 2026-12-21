@@ -1060,6 +1060,16 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   if ('lastSession' in root) {
     reserveBriefing(root, reserve.paths, trimmed);
   }
+  const disclosure = {
+    _truncated: true,
+    _capped: {
+      capBytes,
+      originalBytes,
+      trimmed: ['/'],
+      trimmedCount: 1,
+      fullView: options.fullView,
+    },
+  };
   // Session start embeds a briefing and a separate, sometimes different predecessor.
   if (isRecord(root['briefing'])) {
     const prior = root['previousDebrief'];
@@ -1074,9 +1084,11 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     // Only the essential receipt competes with the briefing. The outer pass trims the rest.
     reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
     const receipt = Object.fromEntries(reserve.paths.map((path) => [path, root[path.slice(1)]]));
+    // Charge the actual minimal outer receipt before fitting the inner board.
+    const overhead = jsonBytes({ ...receipt, briefing: null, ...disclosure }) - jsonBytes(null);
     root['briefing'] = capEnvelopeData(root['briefing'], {
       fullView: 'cleo briefing --full',
-      capBytes: Math.max(1024, capBytes - jsonBytes(receipt) - 384),
+      capBytes: Math.max(1024, capBytes - overhead),
     }).data;
     trimmed.push('/briefing');
     reserve.paths.push('/briefing');
@@ -1100,16 +1112,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   // Each pass halves one value, so the loop is bounded by the payload's size.
   for (let pass = 0; pass < 10_000; pass++) {
     const excess = jsonBytes(stamped()) - capBytes;
-    // If the earlier writer was cut, spend already-truncated prose before
-    // losing a short blocker. Never cut a new field for an optional preview.
-    let gap = 0;
-    if (excess <= 0) {
-      if (!trimmed.some((path) => path.startsWith('/projectHandoff'))) break;
-      const preview = historicalHandoffPreview(data, root);
-      if (!preview) break;
-      gap = jsonBytes({ historicalHandoff: preview }) - 1 + excess;
-      if (gap <= 0) break;
-    }
+    if (excess <= 0) break;
     const candidates: Candidate[] = [];
     collect(root, '', false, null, '', candidates);
     // Unprotected fields go first only while cutting them alone can fit the
@@ -1123,17 +1126,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         )
       : candidates;
     const unprotected = eligible.filter((c) => !c.protectedField);
-    const pool =
-      gap > 0
-        ? eligible.filter(
-            (c) =>
-              trimmedPaths.has(c.path) &&
-              typeof (c.parent as Record<string | number, unknown>)[c.key] === 'string' &&
-              c.size / 2 >= gap + 32,
-          )
-        : unprotected.length > 0 && unprotectedBytes() > excess
-          ? unprotected
-          : eligible;
+    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : eligible;
     if (pool.length === 0) break;
     const largest = pool.reduce((a, b) => (b.size > a.size ? b : a));
     shorten(largest);
@@ -1147,10 +1140,6 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   let result = stamped();
   if (jsonBytes(result) > capBytes) {
     // Keep the entry point even if thousands of tiny siblings cannot shrink.
-    const disclosure = {
-      _truncated: true,
-      _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 },
-    };
     const essential: Record<string, unknown> = {};
     for (const path of reserve.paths) {
       const [, key, child] = path.split('/');

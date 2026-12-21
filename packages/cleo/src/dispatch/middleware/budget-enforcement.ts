@@ -179,17 +179,13 @@ async function noteWithheldRecovery(
   const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
   if (commands) record['_withheldFetch'] = commands;
   if (!commands || !original || original === root) return;
-  const preview = commands['projectHandoff'] && historicalHandoffPreview(original, record);
+  // Refit only for required fetch commands. The next cut may add a
+  // command, so report its actual cost each time. The preview comes last.
   if (Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP) {
-    // One exact retry before coarse shrinking. A small overrun can otherwise
-    // erase every task behind a project's root references. Never reserve an
-    // oversized optional preview at the expense of required commands.
-    const required = Buffer.byteLength(JSON.stringify({ _withheldFetch: commands })) - 1;
-    const optional = preview
-      ? Buffer.byteLength(JSON.stringify({ historicalHandoff: preview })) - 1
-      : 0;
-    return required + (optional <= 384 ? optional : 0);
+    return Buffer.byteLength(JSON.stringify({ _withheldFetch: commands })) - 1;
   }
+  if (!commands['projectHandoff']) return;
+  const preview = historicalHandoffPreview(original, record);
   if (!preview) return;
   // Try the complete receipt with scoped fetch commands before spending spare bytes.
   record['historicalHandoff'] = preview;
@@ -225,8 +221,8 @@ async function fitProjectBriefing(
     let capBytes = ENVELOPE_DATA_BYTE_CAP;
     capBytes >= 1024;
     capBytes =
-      capBytes === ENVELOPE_DATA_BYTE_CAP && reserve && reserve < capBytes * 0.2
-        ? capBytes - reserve
+      reserve && ENVELOPE_DATA_BYTE_CAP - reserve < capBytes
+        ? ENVELOPE_DATA_BYTE_CAP - reserve
         : Math.floor(capBytes * 0.8)
   ) {
     const cut = capEnvelopeData(original, { fullView, capBytes });
@@ -318,19 +314,19 @@ export function createBudgetEnforcement(): Middleware {
       applyByteCap(req, response, fullViewOverride);
       if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
         // Refit the original receipt only if the nested recovery commands put it over budget.
-        const reserve = await noteWithheldRecovery(req, response, original);
+        let reserve = await noteWithheldRecovery(req, response, original);
         let cap = ENVELOPE_DATA_BYTE_CAP;
         while (
           Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
           cap > 1024
         ) {
           cap =
-            cap === ENVELOPE_DATA_BYTE_CAP && reserve && reserve < cap * 0.1
-              ? cap - reserve
+            reserve && ENVELOPE_DATA_BYTE_CAP - reserve < cap
+              ? Math.max(1024, ENVELOPE_DATA_BYTE_CAP - reserve)
               : Math.max(1024, Math.floor(cap * 0.9));
           response.data = original;
           applyByteCap(req, response, fullViewOverride, cap);
-          await noteWithheldRecovery(req, response, original);
+          reserve = await noteWithheldRecovery(req, response, original);
         }
       }
       return response;
