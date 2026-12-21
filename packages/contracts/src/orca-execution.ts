@@ -111,6 +111,8 @@ export const orcaLaunchSchema = z.object({
   model: identifier.optional(),
   effort: identifier.optional(),
   accountId: identifier.optional(),
+  /** Unix socket address of the active signing broker (address only, zero secrets, T15383). */
+  signingBrokerSocket: identifier.optional(),
 });
 
 /** Input from canonical CLEO spawn preparation; Orca does not create its checkout. */
@@ -431,6 +433,7 @@ export type OrcaCommandRunner = (
   args: readonly string[],
   cwd: string,
   input?: string,
+  extraEnv?: Readonly<Record<string, string>>,
 ) => Promise<OrcaCommandResult>;
 
 const effectSchema = z.object({

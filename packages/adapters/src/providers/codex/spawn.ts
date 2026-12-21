@@ -37,6 +37,7 @@ import type {
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { LEAD_MAILBOX_MCP_SERVER } from '@cleocode/contracts/operations/orchestrate.js';
+import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 import {
   findOnPath,
   WORKER_MCP_CODEX_IGNORE,
@@ -46,6 +47,7 @@ import {
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
 
 /** A bare TOML table header `[mcp_servers.<name>]` in Codex's config. */
 const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \t]*(?:#.*)?$/gm;
@@ -241,7 +243,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
           if (typeof value === 'string') optionsEnv[key] = value;
         }
       }
-      const workerEnv = { ...process.env, ...optionsEnv };
+      const workerEnv = mergeSanitizedChildEnv(process.env, optionsEnv);
       const workerMcp = context.workerMcpServers
         ? codexWorkerMcp(context.workerMcpServers, workerEnv)
         : undefined;
@@ -250,28 +252,74 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: 'ignore',
+        // T15383: always pass the sanitized environment so parent signing
+        // secrets are never inherited even when optionsEnv is empty.
+        env: workerEnv,
       };
 
       if (context.workingDirectory) {
         spawnOpts.cwd = context.workingDirectory;
       }
-      // The worker runs with the environment its MCP profile was read from.
-      if (Object.keys(optionsEnv).length > 0) spawnOpts.env = workerEnv;
 
-      const child = spawnCli('codex', args, spawnOpts);
-      child.unref();
+      // T15383: pre-register before exec on POSIX so the worker root PID is
+      // bound on the signing broker before `codex` runs; kill and fail on error.
+      const execGate =
+        context.onProcessStarted && process.platform !== 'win32'
+          ? createSpawnExecGate('codex', args, context.scratch)
+          : null;
+      let child: ReturnType<typeof spawnCli> | undefined;
+      let gateReleased = false;
+      try {
+        child = execGate
+          ? spawnCli(execGate.command, execGate.args, spawnOpts)
+          : spawnCli('codex', args, spawnOpts);
+        child.unref();
 
-      if (child.pid) {
-        this.processMap.set(instanceId, {
-          pid: child.pid,
-          taskId: context.taskId,
-          startTime,
-        });
+        if (child.pid === undefined) {
+          throw new Error('Failed to obtain spawned Codex PID before broker registration.');
+        }
+
+        if (context.onProcessStarted) {
+          await context.onProcessStarted(child.pid);
+        }
+        if (execGate) {
+          await execGate.release();
+          gateReleased = true;
+        }
+      } catch (regErr) {
+        if (child?.pid !== undefined) {
+          try {
+            if (canSignalGroup(child.pid)) {
+              process.kill(-child.pid, 'SIGKILL');
+            } else {
+              child.kill('SIGKILL');
+            }
+          } catch {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Child already exited.
+            }
+          }
+        }
+        throw regErr;
+      } finally {
+        if (!gateReleased) {
+          execGate?.cleanup();
+        }
       }
 
+      this.processMap.set(instanceId, {
+        pid: child.pid,
+        taskId: context.taskId,
+        startTime,
+      });
+
       const capturedTmpFile = tmpFile;
+      const capturedGate = execGate;
       child.on('exit', async () => {
         this.processMap.delete(instanceId);
+        capturedGate?.cleanup();
         await removeSpawnPromptFile(capturedTmpFile);
       });
 

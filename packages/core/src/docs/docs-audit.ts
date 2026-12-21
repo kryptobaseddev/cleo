@@ -21,10 +21,16 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
+  chmodSync,
+  closeSync,
   existsSync,
+  constants as fsConstants,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -135,28 +141,88 @@ export interface AuditFinding {
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 /**
+ * Read `.cleo/audit/.audit-secret` via `O_RDONLY | O_NOFOLLOW` + `fstatSync`
+ * (`isFile()` + exact POSIX `0o600`), refusing symlinks, non-regular files,
+ * and loosely permissioned key files on every load (T15383).
+ *
+ * Returns `null` only on `ENOENT`; propagates permission/symlink/I/O errors so
+ * a broken or unsafe secret file is never silently overwritten.
+ *
+ * @internal
+ */
+function readVerifiedAuditSecret(secretPath: string): string | null {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = openSync(secretPath, fsConstants.O_RDONLY | noFollow);
+  } catch (err) {
+    if (err instanceof Error && 'code' in err) {
+      if (err.code === 'ENOENT') return null;
+      if (err.code === 'ELOOP' || err.code === 'EMLINK') {
+        // @sync-invariant none:local-only O_NOFOLLOW check on .audit-secret is device-local
+        throw new Error(
+          `E_KEY_SYMLINK_REFUSED: refusing to load ${secretPath} because it is a symbolic link.`,
+        );
+      }
+    }
+    throw err;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      // @sync-invariant none:local-only regular-file check on .audit-secret is device-local
+      throw new Error(
+        `E_KEY_NOT_REGULAR_FILE: refusing to load ${secretPath} because it is not a regular file.`,
+      );
+    }
+    if (process.platform !== 'win32') {
+      const mode = stats.mode & 0o777;
+      if (mode !== 0o600) {
+        // @sync-invariant none:local-only mode-0600 check on .audit-secret is device-local
+        throw new Error(
+          `E_KEY_PERMISSIONS_UNSAFE: key file ${secretPath} has unsafe permissions 0${mode.toString(8).padStart(3, '0')} (expected 0600). Fix with: chmod 600 "${secretPath}"`,
+        );
+      }
+    }
+    return readFileSync(fd, 'utf-8').trim();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Get or create the checkpoint secret for this project.
- * Stored at `.cleo/audit/.audit-secret` as 64 hex chars.
+ * Stored at `.cleo/audit/.audit-secret` as 64 hex chars with mode `0o600`
+ * verified on every load (T15383).
  */
 function getCheckpointSecret(projectRoot: string): Buffer {
   const auditDir = join(projectRoot, '.cleo', 'audit');
   const secretPath = join(auditDir, '.audit-secret');
 
-  mkdirSync(auditDir, { recursive: true });
+  mkdirSync(auditDir, { recursive: true, mode: 0o700 });
 
-  if (existsSync(secretPath)) {
-    const hex = readFileSync(secretPath, 'utf-8').trim();
-    if (hex.length === CHECKPOINT_SECRET_BYTES * 2) {
-      return Buffer.from(hex, 'hex');
-    }
-    // Corrupt secret — rotate it
+  const existingHex = readVerifiedAuditSecret(secretPath);
+  if (existingHex !== null && existingHex.length === CHECKPOINT_SECRET_BYTES * 2) {
+    return Buffer.from(existingHex, 'hex');
   }
 
   const secret = randomBytes(CHECKPOINT_SECRET_BYTES);
-  // Atomically write: tmp → rename
-  const tmpPath = join(auditDir, '.audit-secret.tmp');
-  writeFileSync(tmpPath, secret.toString('hex'), { encoding: 'utf-8', mode: 0o600 });
-  renameSync(tmpPath, secretPath);
+  // Atomically write: unique tmp (mode 0600 + explicit chmod) → rename.
+  const tmpPath = join(auditDir, `.audit-secret.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    writeFileSync(tmpPath, secret.toString('hex'), { encoding: 'utf-8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      chmodSync(tmpPath, 0o600);
+    }
+    renameSync(tmpPath, secretPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
+  }
   return secret;
 }
 

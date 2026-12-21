@@ -583,6 +583,28 @@ export const updateCommand = defineCommand({
     const ifMatch = args['if-match'] ?? args['expected-updated-at'];
     if (ifMatch !== undefined) params['expectedUpdatedAt'] = ifMatch;
 
+    // T15383: brokerless human owner CLI severity path authenticates via the
+    // T15381 enrolled owner key passed OUT-OF-BAND via AsyncLocalStorage
+    // (`withOwnerCaller`), NEVER inside dispatch `params` (which sync to
+    // `tasks_audit_log`).
+    if (
+      args.severity !== undefined &&
+      !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+      !process.env['CLEO_AGENT_ROLE'] &&
+      process.stdin.isTTY &&
+      process.stderr.isTTY
+    ) {
+      const [{ ownerCaller }, { withOwnerCaller }] = await Promise.all([
+        import('../lib/owner-override-cap.js'),
+        import('@cleocode/core/internal'),
+      ]);
+      const { caller } = await ownerCaller('severity attestation');
+      await withOwnerCaller(caller, () =>
+        dispatchFromCli('mutate', 'tasks', 'update', params, { command: 'update' }),
+      );
+      return;
+    }
+
     await dispatchFromCli('mutate', 'tasks', 'update', params, { command: 'update' });
   },
 });

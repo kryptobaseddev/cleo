@@ -46,6 +46,7 @@ import {
   workerMcpClaudeSettings,
 } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
+import { SIGNING_UNSET_ENV_KEYS } from '../shared/signing-env.js';
 
 /** One Claude Code MCP server entry, kept verbatim. */
 export type McpServerEntry = Readonly<Record<string, unknown>>;
@@ -585,8 +586,17 @@ export function orcaLeadEnv(
   spawnEnv: Readonly<Record<string, string>>,
   base: NodeJS.ProcessEnv = process.env,
 ): OrcaLeadEnv {
-  const env = { HOME: base.HOME || homedir(), ...spawnEnv };
-  return { env, unset: LEAD_TRUST_ENV_KEYS.filter((key) => !(key in env)) };
+  const safeSpawnEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(spawnEnv)) {
+    // T15383: never export any legacy bearer signing token into an Orca
+    // terminal env; identity is strictly process-tree-bound via the broker
+    // socket address. All legacy token keys stay in `unset`.
+    if (SIGNING_UNSET_ENV_KEYS.includes(key)) continue;
+    safeSpawnEnv[key] = value;
+  }
+  const env = { HOME: base.HOME || homedir(), ...safeSpawnEnv };
+  const unsetKeys = [...LEAD_TRUST_ENV_KEYS, ...SIGNING_UNSET_ENV_KEYS];
+  return { env, unset: unsetKeys.filter((key) => !(key in env)) };
 }
 
 /**

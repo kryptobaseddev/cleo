@@ -401,4 +401,70 @@ describe('createAudit middleware', () => {
       expect(mockInsert).not.toHaveBeenCalled();
     });
   });
+
+  describe('secret redaction on succeeded and failed mutations (T15383)', () => {
+    it('redacts ownerCaller, password, token, secret, and keyMaterial on BOTH succeeded and failed audit rows', async () => {
+      const middleware = createAudit();
+      const secretPassword = 'owner-plaintext-password-999';
+      const secretToken = 'scrypt$v1$00112233$44556677';
+      const secretKey = 'ed25519-private-key-material';
+
+      const baseParams = {
+        taskId: 'T15383',
+        title: 'Owner severity task',
+        severity: 'P1',
+        ownerCaller: {
+          password: secretPassword,
+          session: { id: 'ses_owner', name: 'owner', token: secretToken },
+        },
+        password: secretPassword,
+        ownerAuthToken: secretToken,
+        clientSecret: 'super-secret-value',
+        keyMaterial: secretKey,
+      };
+
+      // 1. Succeeded mutation
+      await middleware(
+        makeRequest({ params: baseParams }),
+        vi.fn(() => Promise.resolve(makeResponse())),
+      );
+      await settleWrite();
+
+      // 2. Failed mutation (still writes to tasks_audit_log!)
+      await middleware(
+        makeRequest({ operation: 'update', params: baseParams }),
+        vi.fn(() =>
+          Promise.resolve(
+            makeResponse({
+              success: false,
+              data: undefined,
+              error: {
+                code: 'E_OWNER_ONLY',
+                exitCode: 40,
+                message: `failed with --password=${secretPassword} Authorization: Bearer ${secretToken}`,
+              },
+            }),
+          ),
+        ),
+      );
+      await vi.waitFor(() => expect(mockInsertValues).toHaveBeenCalledTimes(2));
+
+      for (const call of mockInsertValues.mock.calls as Array<[Record<string, unknown>]>) {
+        const serialized = JSON.stringify(call[0]);
+        expect(serialized).not.toContain(secretPassword);
+        expect(serialized).not.toContain(secretToken);
+        expect(serialized).not.toContain('super-secret-value');
+        expect(serialized).not.toContain(secretKey);
+        const parsedDetails = JSON.parse(String(call[0]!['detailsJson'])) as Record<
+          string,
+          unknown
+        >;
+        expect(parsedDetails['ownerCaller']).toBe('[REDACTED]');
+        expect(parsedDetails['password']).toBe('[REDACTED]');
+        expect(parsedDetails['ownerAuthToken']).toBe('[REDACTED]');
+        expect(parsedDetails['clientSecret']).toBe('[REDACTED]');
+        expect(parsedDetails['keyMaterial']).toBe('[REDACTED]');
+      }
+    });
+  });
 });

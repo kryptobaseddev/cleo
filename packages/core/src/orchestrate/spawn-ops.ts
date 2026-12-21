@@ -109,7 +109,7 @@ import type { SpawnPayload } from '../orchestration/spawn.js';
 import { composeSpawnPayload } from '../orchestration/spawn.js';
 import { resolveEffectiveTier } from '../orchestration/tier-selector.js';
 import { validateSpawnReadiness } from '../orchestration/validate-spawn.js';
-import { getProjectRoot } from '../paths.js';
+import { allocateScratch, getProjectRoot, releaseScratch } from '../paths.js';
 import {
   type AgentSessionLease,
   releaseAgentLease,
@@ -900,6 +900,16 @@ export interface OrchestrateSpawnExecuteOpts {
    * gets no worker record, and is never auto-integrated.
    */
   lead?: LeadSpawnOptions;
+  /**
+   * T15383 — optional signing broker credentials held in memory by the
+   * orchestrator/lead launcher so `orchestrateSpawnExecute` can register the
+   * spawned child session and pass ONLY its own single-use bootstrap token.
+   * Never forwarded into child env, JSON responses, argv, or logs.
+   */
+  signingBroker?: {
+    readonly socketPath: string;
+    readonly adminToken: string;
+  };
 }
 
 /**
@@ -1230,10 +1240,98 @@ export async function orchestrateSpawnExecute(
     // `orchestrate.leadWorker.v1` on (or a `--base` asked for) the spawn is
     // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
+    const spawnRole = opts.lead ? 'lead' : 'worker';
+    const { getInProcessSigningBroker } = await import('../identity/signing-broker.js');
+    const inProcessBroker = getInProcessSigningBroker();
+    const brokerSocket =
+      opts.signingBroker?.socketPath ??
+      process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() ??
+      inProcessBroker?.socketPath;
+    // T15383: admin capability comes ONLY from an explicit in-process handle
+    // (lead host or warm daemon) — NEVER read from process.env! When running
+    // inside a spawned lead, peer-credential ancestry authenticates the lead
+    // to register child workers without any env token.
+    const brokerAdminToken =
+      opts.signingBroker?.adminToken ??
+      (inProcessBroker && inProcessBroker.socketPath === brokerSocket
+        ? inProcessBroker.adminToken
+        : undefined);
+    // T15383: zero bearer tokens in child env. Pass ONLY the broker socket
+    // address (`CLEO_SIGNING_BROKER_SOCKET`), and scrub any stray legacy
+    // bearer-token env vars defensively.
+    const childSigningScrub: Record<string, string> = {};
+    for (const secretKey of [
+      'CLEO_SIGNING_ADMIN_TOKEN',
+      'CLEO_SIGNING_TOKEN',
+      'CLEO_SIGNING_BOOTSTRAP_TOKEN',
+    ] as const) {
+      if (process.env[secretKey] !== undefined) {
+        childSigningScrub[secretKey] = '';
+      }
+    }
+    const childSigningEnv: Record<string, string> = {
+      ...childSigningScrub,
+      ...(brokerSocket ? { CLEO_SIGNING_BROKER_SOCKET: brokerSocket } : {}),
+    };
+    const brokerRegistrationsByPid = new Map<number, Promise<void>>();
+    const registerRootPidWithBroker = async (pid: number | null | undefined): Promise<void> => {
+      if (!brokerSocket) return;
+      if (!pid || !Number.isInteger(pid) || pid <= 0) {
+        const { SigningBrokerError } = await import('../identity/signing-broker.js');
+        // @sync-invariant none:local-only refuse unregistered spawn when broker is active
+        throw new SigningBrokerError(
+          'E_SIGNING_PEER_MISMATCH',
+          `E_SIGNING_PEER_MISMATCH: spawned process for ${taskId} reported no valid root PID to register on the signing broker.`,
+        );
+      }
+      const existing = brokerRegistrationsByPid.get(pid);
+      if (existing) return existing;
+      const promise = (async () => {
+        const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
+        // T15383: never swallow registration failures — a failed registration
+        // must kill the gated child and fail the spawn.
+        await registerSpawnSigningRoot({
+          sessionId: activeSessionId,
+          agentId: spawnAgentId,
+          role: spawnRole,
+          rootPid: pid,
+          parentSessionId: coordinatorSessionId,
+          projectRoot: cwd,
+          socketPath: brokerSocket,
+          adminToken: brokerAdminToken,
+        });
+      })();
+      brokerRegistrationsByPid.set(pid, promise);
+      return promise;
+    };
+    const extractOrcaWorkerPid = (receipt: string | null | undefined): number | null => {
+      if (!receipt) return null;
+      try {
+        const parsed = JSON.parse(receipt) as {
+          result?: {
+            pid?: unknown;
+            terminal?: { processId?: unknown; pid?: unknown };
+            worker?: { processId?: unknown; pid?: unknown };
+          };
+        };
+        const candidate =
+          parsed.result?.terminal?.processId ??
+          parsed.result?.terminal?.pid ??
+          parsed.result?.worker?.processId ??
+          parsed.result?.worker?.pid ??
+          parsed.result?.pid;
+        return typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0
+          ? candidate
+          : null;
+      } catch {
+        return null;
+      }
+    };
     let agentEnvOverride: Record<string, string> = {
       CLEO_SESSION_ID: activeSessionId,
       CLEO_AGENT_ID: spawnAgentId,
-      CLEO_AGENT_ROLE: opts.lead ? 'lead' : 'worker',
+      CLEO_AGENT_ROLE: spawnRole,
+      ...childSigningEnv,
     };
     const leadWorkerV1 = await isLeadWorkerV1Enabled(cwd);
     const provisionWorktree = async () => {
@@ -1268,7 +1366,20 @@ export async function orchestrateSpawnExecute(
     if (isolationResolution.kind === 'isolated') {
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
-      agentEnvOverride = isolation.env;
+      // T15383: strip any inherited signing secrets from isolation.env before
+      // applying only this child's scrubbed + freshly minted signing env.
+      const cleanIsolationEnv: Record<string, string> = {};
+      for (const [key, value] of Object.entries(isolation.env)) {
+        if (
+          key === 'CLEO_SIGNING_ADMIN_TOKEN' ||
+          key === 'CLEO_SIGNING_TOKEN' ||
+          key === 'CLEO_SIGNING_BOOTSTRAP_TOKEN'
+        ) {
+          continue;
+        }
+        cleanIsolationEnv[key] = value;
+      }
+      agentEnvOverride = { ...cleanIsolationEnv, ...childSigningEnv };
       // T14869: the worker's calls from its worktree resolve its own session.
       await bindSpawnWorktree(worktreeResult.path, activeSessionId, cwd);
       if (worktreeResult.lock) {
@@ -1389,6 +1500,8 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            // T15383: forward the broker socket address (not a bearer token) to Orca launch.
+            ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
           orca,
           opts.orca,
@@ -1412,6 +1525,19 @@ export async function orchestrateSpawnExecute(
             },
             fix: `Inspect cleo orchestrate worker show ${record.recordId}; recover its original issued request before dispatching another editor.`,
           });
+        }
+        // T15383: Orca launches worker terminals as children of the Orca app
+        // process, NOT as children of the lead process, so their OS parent
+        // chain never reaches the lead root. Before registration completes,
+        // any broker call from an unregistered Orca worker has zero registered
+        // ancestor and is refused (`E_SIGNING_UNAUTHORIZED`) — it never falls
+        // back to the lead or any sibling. Post-launch registration is
+        // therefore safe, and fails closed if the broker rejects registration.
+        const orcaRootPid = record.pid ?? extractOrcaWorkerPid(execution.lastReceipt);
+        if (orcaRootPid !== null) {
+          await registerRootPidWithBroker(orcaRootPid);
+        } else if (brokerSocket) {
+          await registerRootPidWithBroker(null);
         }
         return {
           success: true,
@@ -1516,7 +1642,26 @@ export async function orchestrateSpawnExecute(
       // T14363 — a lead spawn loses its denied tools; the bridge refuses a
       // provider that cannot strip them (T14357).
       ...(opts.lead !== undefined ? { leadDeniedTools: opts.lead.deniedTools } : {}),
-      ...(opts.lead?.onStarted ? { onLeadStarted: opts.lead.onStarted } : {}),
+      ...(opts.lead?.onStarted
+        ? {
+            onLeadStarted: (pid: number) => {
+              opts.lead?.onStarted?.(pid);
+            },
+          }
+        : {}),
+      // T15383: pre-register before exec whenever a signing broker is active,
+      // allocating pre-exec gate dirs through core's scratch API (gate 45).
+      ...(brokerSocket
+        ? {
+            onProcessStarted: async (pid: number) => {
+              await registerRootPidWithBroker(pid);
+            },
+            scratch: {
+              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              release: (dir: string) => releaseScratch(dir),
+            },
+          }
+        : {}),
       ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
     // T15065 — a worker loads only the MCP servers its task needs.
@@ -1609,6 +1754,11 @@ export async function orchestrateSpawnExecute(
 
     // Execute spawn
     const result = await adapter.spawn(cleoSpawnContext);
+    // T15383: idempotent post-spawn registration fallback for adapters that
+    // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
+    if (brokerSocket && result.status !== 'failed' && result.ownership?.pid !== undefined) {
+      await registerRootPidWithBroker(result.ownership.pid);
+    }
     // T15065 — a profile that could not be applied (no valid mbx) is said out loud.
     if (result.workerMcp?.warning) {
       getLogger('engine:orchestrate').warn(
@@ -2545,9 +2695,27 @@ export async function orchestrateSpawn(
     // adapters that spawn from `worktreeEnv` inject the agent's OWN
     // `CLEO_SESSION_ID` / `CLEO_AGENT_ID`, not the orchestrator's. Only set
     // when non-empty so an unallocated identity never clobbers.
+    // T15383: NEVER emit signing tokens (admin, session, or bootstrap) into
+    // `orchestrateSpawn`'s JSON `data.worktreeEnv` output, argv, or logs.
+    // Signing tokens are provisioned strictly on direct process execution
+    // (`orchestrateSpawnExecute`). Strip any signing secret from worktree env.
     const identityEnv: Record<string, string> = {};
     if (activeSessionId) identityEnv.CLEO_SESSION_ID = activeSessionId;
     if (spawnAgentId) identityEnv.CLEO_AGENT_ID = spawnAgentId;
+    const sanitizeJsonWorktreeEnv = (raw: Record<string, string>): Record<string, string> => {
+      const clean: Record<string, string> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (
+          key === 'CLEO_SIGNING_ADMIN_TOKEN' ||
+          key === 'CLEO_SIGNING_TOKEN' ||
+          key === 'CLEO_SIGNING_BOOTSTRAP_TOKEN'
+        ) {
+          continue;
+        }
+        clean[key] = value;
+      }
+      return clean;
+    };
     const worktreeAdapterResult: import('@cleocode/contracts').WorktreeSpawnResult | null =
       sdkWorktreeResult
         ? {
@@ -2560,7 +2728,7 @@ export async function orchestrateSpawn(
               createdAt: sdkWorktreeResult.createdAt,
               locked: sdkWorktreeResult.locked,
             },
-            envVars: { ...sdkWorktreeResult.envVars, ...identityEnv },
+            envVars: sanitizeJsonWorktreeEnv({ ...sdkWorktreeResult.envVars, ...identityEnv }),
             cwd: sdkWorktreeResult.path,
             preamble: sdkWorktreeResult.preamble,
           }

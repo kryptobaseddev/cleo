@@ -106,6 +106,9 @@ const SUBPATH_DIRS = [
   // T13793 — goal/v1 protocol ops (`cleo goal draft`/`close`), loaded through
   // @cleocode/core/goal/*.js.
   'goal',
+  // T15383 — per-agent signing identities, signing broker, OS keychain store,
+  // and key-file permission enforcement (`@cleocode/core/identity`).
+  'identity',
 ];
 
 

@@ -1262,6 +1262,8 @@ export {
   listOwnerApprovals,
   redeemOwnerApproval,
 } from './security/owner-approval.js';
+// Out-of-band T15381 owner caller context (T15383)
+export { getAmbientOwnerCaller, withOwnerCaller } from './security/owner-caller-context.js';
 // Owner-override auth (T1118 L4)
 export type { OverrideValidationResult } from './security/owner-override-auth.js';
 export {

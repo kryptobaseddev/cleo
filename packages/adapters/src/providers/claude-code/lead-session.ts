@@ -28,6 +28,7 @@ import {
   LEAD_ASK_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { findOnPath, pathDelimiterFor, pathEnvKey, splitPathEnv } from '@cleocode/paths';
+import { createSpawnExecGate, type SpawnScratchAllocator } from '../shared/signing-env.js';
 import { type LeadMcpSetup, leadAllowedTools } from './lead-mcp.js';
 
 /** The first user turn of a lead: its instructions are the appended system prompt. */
@@ -218,6 +219,14 @@ export function runInteractiveLead(
     readonly env?: NodeJS.ProcessEnv;
     /** Called with the lead's pid once it started (the lead record names it). */
     readonly onStart?: (pid: number) => void;
+    /**
+     * Async pre-exec registration callback (T15383): when supplied on POSIX,
+     * the interactive lead starts paused behind a pre-exec gate so its root
+     * PID is registered on the signing broker BEFORE `claude` runs.
+     */
+    readonly onBeforeExec?: (pid: number) => void | Promise<void>;
+    /** Core scratch allocator for the pre-exec gate directory (T15068 / T15383). */
+    readonly scratch?: SpawnScratchAllocator;
   },
 ): Promise<InteractiveLeadExit> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
@@ -228,14 +237,60 @@ export function runInteractiveLead(
     );
   }
   return new Promise((resolve, reject) => {
-    const child = nodeSpawn(command, [...args], {
-      stdio: 'inherit',
-      detached: false,
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.env ? { env: opts.env } : {}),
+    const execGate =
+      opts.onBeforeExec && process.platform !== 'win32'
+        ? createSpawnExecGate(command, args, opts.scratch)
+        : null;
+    const launchCommand = execGate ? execGate.command : command;
+    const launchArgs = execGate ? execGate.args : [...args];
+    let settled = false;
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      execGate?.cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    let child: ReturnType<typeof nodeSpawn>;
+    try {
+      child = nodeSpawn(launchCommand, launchArgs, {
+        stdio: 'inherit',
+        detached: false,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+      });
+    } catch (spawnErr) {
+      // T15383: release scratch gate dir on any synchronous spawn throw.
+      fail(spawnErr);
+      return;
+    }
+    child.once('error', fail);
+    child.once('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      execGate?.cleanup();
+      resolve({ pid: child.pid, exitCode: code });
     });
-    child.once('error', reject);
-    if (child.pid !== undefined) opts.onStart?.(child.pid);
-    child.once('exit', (code) => resolve({ pid: child.pid, exitCode: code }));
+    if (child.pid !== undefined) {
+      opts.onStart?.(child.pid);
+      if (opts.onBeforeExec) {
+        const childPid = child.pid;
+        void Promise.resolve(opts.onBeforeExec(childPid))
+          .then(async () => {
+            if (execGate) {
+              await execGate.release();
+            }
+          })
+          .catch((regErr) => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Already exited.
+            }
+            fail(regErr);
+          });
+      }
+    } else if (execGate) {
+      fail(new Error('Failed to obtain interactive lead PID before broker registration.'));
+    }
   });
 }

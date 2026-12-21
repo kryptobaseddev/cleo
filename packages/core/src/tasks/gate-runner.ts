@@ -28,9 +28,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  closeSync,
   constants,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -295,6 +298,32 @@ type GateCaptureContext = ProcessCaptureOptions & { readonly admissionReserveMs:
  * this key exists to stop. Returns `null` when the key cannot be established;
  * the cache is then simply not used.
  */
+/**
+ * Open `keyPath` with `O_RDONLY | O_NOFOLLOW`, verify `fstatSync` (`isFile()`
+ * and exact POSIX mode `0o600`), and read its UTF-8 hex bytes directly from
+ * the verified file descriptor (zero TOCTOU window, T15383). Inlined here to
+ * keep the gate-runner startup graph free of extra identity module loads
+ * (gate 39).
+ */
+function readVerifiedEvidenceCacheKeySync(keyPath: string): Buffer | null {
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = openSync(keyPath, constants.O_RDONLY | noFollow);
+  } catch {
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return null;
+    if (process.platform !== 'win32' && (stats.mode & 0o777) !== 0o600) return null;
+    const hex = readFileSync(fd, 'utf-8').trim();
+    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function loadEvidenceCacheKey(): Buffer | null {
   const path = evidenceCacheKeyPath();
   try {
@@ -304,8 +333,7 @@ function loadEvidenceCacheKey(): Buffer | null {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    const hex = readFileSync(path, 'utf-8').trim();
-    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+    return readVerifiedEvidenceCacheKeySync(path);
   } catch {
     return null;
   }
@@ -313,15 +341,11 @@ function loadEvidenceCacheKey(): Buffer | null {
 
 /**
  * Read (never create) the per-machine evidence cache key, for a read-only
- * probe (T14138). `null` when it does not exist yet or cannot be read.
+ * probe (T14138). `null` when it does not exist yet, is a symlink, has unsafe
+ * permissions (T15383), or cannot be read.
  */
 function readEvidenceCacheKey(): Buffer | null {
-  try {
-    const hex = readFileSync(evidenceCacheKeyPath(), 'utf-8').trim();
-    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
-  } catch {
-    return null;
-  }
+  return readVerifiedEvidenceCacheKeySync(evidenceCacheKeyPath());
 }
 
 /** What {@link probeTypedGateCache} found for one typed gate (T14138). */

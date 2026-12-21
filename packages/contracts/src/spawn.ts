@@ -144,6 +144,12 @@ export interface SpawnContext {
    * the lead record can name it (T14363). Lead spawns only.
    */
   onLeadStarted?: (pid: number) => void;
+  /**
+   * Called with the spawned root process's pid as soon as the provider starts
+   * it, so the signing broker can bind the session's identity to the worker's
+   * process tree (T15383).
+   */
+  onProcessStarted?: (pid: number) => void | Promise<void>;
   /** Host the already guarded Claude Code lead in a verified Orca terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
   /**
@@ -153,6 +159,16 @@ export interface SpawnContext {
    * these; absent means the harness loads every configured server.
    */
   workerMcpServers?: readonly string[];
+  /**
+   * Optional CLEO scratch-directory allocator/releaser supplied by core
+   * (T15068 / T15383) so spawn adapters allocate pre-exec gate directories
+   * through core's `allocateScratch`/`releaseScratch` API without depending
+   * on `@cleocode/core`.
+   */
+  scratch?: {
+    allocate: (owner: string, purpose: string) => string;
+    release: (dir: string) => void;
+  };
 }
 
 export interface SpawnResult {

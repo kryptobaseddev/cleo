@@ -26,6 +26,7 @@ import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
+import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -161,6 +162,11 @@ export interface UpdateTaskOptions {
    * @task T9073
    */
   severity?: TaskSeverity | null;
+  /**
+   * Optional T15381 owner caller credentials for brokerless human owner
+   * severity attestation (T15383).
+   */
+  ownerCaller?: OwnerCaller;
   /** What the task waits on (T14921); `null` clears it. */
   waitingOn?: TaskWaitingOn | null;
   /** The party or condition that ends the wait (T14997); `null` clears it. */
@@ -863,7 +869,7 @@ export async function updateTask(
               taskId: written.id,
               ...(written.parentId ? { epic: written.parentId } : {}),
             },
-            { cwd },
+            { cwd, ...(options.ownerCaller ? { ownerCaller: options.ownerCaller } : {}) },
           );
 
     await tx.upsertSingleTask(written);

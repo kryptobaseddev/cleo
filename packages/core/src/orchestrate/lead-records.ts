@@ -24,7 +24,15 @@
  * @epic T14351
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { LeadMode } from '@cleocode/contracts';
@@ -68,6 +76,12 @@ export interface LeadRecord {
   readonly tempDir: string | null;
   /** ISO start time. */
   readonly startedAt: string;
+  /** Signing broker Unix socket path owned by this lead (T15383). */
+  readonly brokerSocketPath?: string | null;
+  /** OS PID of the signing broker hosting this lead's keys (T15383). */
+  readonly brokerPid?: number | null;
+  /** Canonical OS start time of `brokerPid` verified before any SIGTERM (T15383). */
+  readonly brokerStartTime?: string | null;
 }
 
 /** Task ids are plain words; anything else never reaches a file name. */
@@ -121,6 +135,13 @@ function parseRecord(text: string): LeadRecord | null {
       mailbox: str('mailbox'),
       tempDir: str('tempDir'),
       startedAt: str('startedAt') ?? '',
+      ...(typeof get('brokerSocketPath') === 'string'
+        ? { brokerSocketPath: get('brokerSocketPath') as string }
+        : {}),
+      ...(typeof get('brokerPid') === 'number' ? { brokerPid: get('brokerPid') as number } : {}),
+      ...(typeof get('brokerStartTime') === 'string'
+        ? { brokerStartTime: get('brokerStartTime') as string }
+        : {}),
     };
   } catch {
     return null;
@@ -337,6 +358,52 @@ export async function reapDeadLeads(
     if (record.tempDir && isSpawnTempDir(record.tempDir)) {
       rmSync(record.tempDir, { recursive: true, force: true });
       tempDirRemoved = true;
+    }
+    // T15383: stop any leftover detached signing broker owned by this dead lead
+    // ONLY after proving `brokerPid` still matches its recorded `brokerStartTime`
+    // (never send SIGTERM to an unverified or recycled PID).
+    if (
+      record.brokerPid &&
+      record.brokerPid > 0 &&
+      record.brokerPid !== process.pid &&
+      typeof record.brokerStartTime === 'string' &&
+      record.brokerStartTime.trim().length > 0
+    ) {
+      let currentStart: string | null = null;
+      if (deps.probe) {
+        const probed = deps.probe(record.brokerPid);
+        currentStart = probed.alive ? probed.startedAt : null;
+      } else {
+        const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+        currentStart = await readProcessStartTimeForBroker(record.brokerPid);
+      }
+      if (currentStart !== null && currentStart === record.brokerStartTime) {
+        try {
+          process.kill(record.brokerPid, 'SIGTERM');
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+    if (record.brokerSocketPath && existsSync(record.brokerSocketPath)) {
+      try {
+        const brokerDir = dirname(record.brokerSocketPath);
+        const dirBase = basename(brokerDir);
+        const dirStats = lstatSync(brokerDir);
+        const uid = process.getuid?.();
+        if (
+          !dirStats.isSymbolicLink() &&
+          dirStats.isDirectory() &&
+          (process.platform === 'win32' || uid === undefined || dirStats.uid === uid) &&
+          (dirBase.startsWith('cleo-sb-') ||
+            dirBase.startsWith('sb-') ||
+            dirBase.startsWith('signing-broker-'))
+        ) {
+          rmSync(brokerDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort cleanup of dead broker socket dir.
+      }
     }
     removeLeadRecord(projectRoot, record.epicId);
     reaped.push({

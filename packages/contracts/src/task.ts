@@ -25,6 +25,7 @@ import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js'
 import type { AcRow } from './data-accessor.js';
 import type { CiScopeManifestRef } from './release/ci-scope-manifest.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
+import type { SigningMode } from './signing-identity.js';
 import type { CancellationKind, TaskStatus } from './status-registry.js';
 
 export type { TaskStatus };
@@ -1087,6 +1088,15 @@ export interface TaskVerification {
    * `cleo show` and `cleo verify` list them.
    */
   closedByWaiver?: ClosureWaiver[];
+  /**
+   * Per-gate cryptographic attestation class recorded on each gate write
+   * (T15383). Visible in `cleo show <id> --full` under `verification.attestation`.
+   * An `'unattested'` write carries no signature and no session attribution and
+   * is never counted as a signed agent act.
+   */
+  attestation?: Partial<
+    Record<VerificationGate, 'broker-attested' | 'owner-approved' | 'unattested'>
+  >;
 }
 
 /** Task provenance tracking. */
@@ -1492,6 +1502,16 @@ export interface SignedSeverityAttestation extends SeverityAttestation {
     sig: string;
     /** Hex-encoded signing public key, matching signerPub. */
     pub: string;
+    /** Bound session identifier attributed by the signing broker (T15383). */
+    sessionId?: string;
+    /** Bound agent identifier attributed by the signing broker (T15383). */
+    agentId?: string;
+    /** Bound agent role attributed by the signing broker (T15383). */
+    role?: string;
+    /** Signing mode used by the broker (`raw` for legacy canonical-JSON verification). */
+    mode?: SigningMode;
+    /** ISO-8601 timestamp when the broker produced the signature. */
+    signedAt?: string;
   };
 }
 

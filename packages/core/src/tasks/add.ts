@@ -30,6 +30,7 @@ import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
+import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { allocateNextTaskId } from '../sequence/index.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
@@ -195,6 +196,11 @@ export interface AddTaskOptions {
    * legitimately repeat a title leave it off. `forceDuplicate` overrides it.
    */
   retryWindowDedup?: boolean;
+  /**
+   * Optional T15381 owner caller credentials for brokerless human owner
+   * severity attestation (T15383).
+   */
+  ownerCaller?: OwnerCaller;
 }
 
 /** Result of adding a task. */
@@ -2349,7 +2355,7 @@ export async function addTask(
               taskId,
               ...(parentId ? { epic: parentId } : {}),
             },
-            { cwd },
+            { cwd, ...(options.ownerCaller ? { ownerCaller: options.ownerCaller } : {}) },
           );
 
     // Position shuffling via bulk SQL update (T025)

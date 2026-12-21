@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.11.0
+  version: 1.12.0
   tier: core
   install: harness
   covers:
@@ -11,7 +11,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-11-12
+  lastReviewed: 2026-12-21
   stability: stable
 ---
 
@@ -23,6 +23,30 @@ its OS-proven direct child (macOS uses a login parent); a mismatch refuses with
 the terminal handle and reported, supervisor and parent PIDs in error details.
 The terminal's start time must not follow the shell's; missing OS evidence refuses.
 Coded refusal diagnostics survive separately bundled provider entrypoints.
+
+`orchestrateLead` hosts one in-memory signing broker per lead in a private
+`0o700` directory (`broker.sock` at `0o600`, kept alive across `--detached`
+leads via `spawnDetachedSigningBroker` + `watchRoot`, cleaned up on interactive
+`SIGINT`/`SIGTERM` and exit, and reaped only after verifying `brokerStartTime`
+before `SIGTERM`). The broker keeps private Ed25519 keys strictly in broker RAM
+(never in `.cleo/keys/` or a same-user-readable keychain) and binds each
+session's identity to its harness root process `(rootPid, rootStartTime)`
+pre-registered before exec (for interactive, detached, and Orca leads as well
+as native workers) rather than a bearer token in env
+(`CLEO_SIGNING_BROKER_SOCKET` is purely an address). On every signing request,
+the broker resolves exact OS peer credentials and walks `pid -> ppid` checking
+exact kernel start time (Linux monotonic ticks / macOS `worktree-napi`
+`PROC_PIDTBSDINFO` microseconds, zero tolerance) on every hop to the nearest
+registered ancestor: a lead's `cleo` subprocesses sign as the lead, each
+worker's subprocesses hit its nearer worker root (and revoked roots stay as
+tombstones so lingering children get `E_SIGNING_SESSION_REVOKED`, never
+falling back to lead), and unregistered processes (including Orca workers
+before post-launch registration) are refused (`E_SIGNING_UNAUTHORIZED`). Lead
+revocations are scoped strictly to the lead's own child sessions. Missing agent
+env means `unattested` (never owner, visibly flagged in audit and `cleo show
+--full` verification); owner authority comes only from the T15381
+owner-approval/key path. On a single OS user account, a separate OS user per
+agent remains the only hard guarantee against OS-level tracing.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 

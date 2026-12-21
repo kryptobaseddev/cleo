@@ -651,6 +651,9 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
           'CLAUDE_CODE_CUSTOM_OAUTH_URL',
           'CLAUDE_CODE_SANDBOXED',
           'CLAUDE_CODE_IGNORE_PERSISTED_TRUST',
+          'CLEO_SIGNING_ADMIN_TOKEN',
+          'CLEO_SIGNING_TOKEN',
+          'CLEO_SIGNING_BOOTSTRAP_TOKEN',
         ]);
         expect(launch.args).toContain('--restricted');
         expect(launch.args).toContain('--strict-mcp-config');

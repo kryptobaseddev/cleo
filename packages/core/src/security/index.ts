@@ -47,6 +47,8 @@ export {
   readDefaultBranchOwnerSettings,
   verifyOwnerAuthorityKey,
 } from './override-cap-setting.js';
+// Out-of-band T15381 owner caller context (T15383)
+export { getAmbientOwnerCaller, withOwnerCaller } from './owner-caller-context.js';
 // Owner-override authentication (T1118 L4)
 export type { OverrideValidationResult } from './owner-override-auth.js';
 export {

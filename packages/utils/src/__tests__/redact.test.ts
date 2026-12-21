@@ -261,4 +261,33 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
   ])('redacts an argv token flag in %s', (argv, expected) => {
     expect(redactSecretFields({ argv })).toEqual({ argv: expected });
   });
+
+  it('redacts ownerCaller objects and keyMaterial/signingKey/privateKey fields (T15383)', () => {
+    const input = {
+      title: 'Fix auth',
+      severity: 'P1',
+      ownerCaller: {
+        password: 'super-secret-owner-password',
+        session: { id: 'ses_1', name: 'owner', token: 'scrypt$v1$deadbeef$cafebabe' },
+      },
+      signingKey: 'raw-signing-key-hex',
+      keyMaterial: { seed: 'abcdef' },
+      privateKey: 'pem-body',
+    };
+    const scrubbed = redactSecretFields(input);
+    const serialized = JSON.stringify(scrubbed);
+    expect(serialized).not.toContain('super-secret-owner-password');
+    expect(serialized).not.toContain('scrypt$v1$deadbeef$cafebabe');
+    expect(serialized).not.toContain('raw-signing-key-hex');
+    expect(serialized).not.toContain('abcdef');
+    expect(serialized).not.toContain('pem-body');
+    expect(scrubbed).toEqual({
+      title: 'Fix auth',
+      severity: 'P1',
+      ownerCaller: R,
+      signingKey: R,
+      keyMaterial: R,
+      privateKey: R,
+    });
+  });
 });

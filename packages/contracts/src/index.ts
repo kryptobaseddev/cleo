@@ -3636,6 +3636,25 @@ export type {
   ReviewVerdict,
   TaskPrLink,
 } from './review-verdict.js';
+// === Per-agent signing identities & signing broker (T15383) ===
+// Type-only re-export keeps the contracts barrel's runtime module count unchanged (gate 39);
+// runtime constants are imported from `@cleocode/contracts/signing-identity.js` (gate 40).
+export type {
+  ProcessNodeInfo,
+  ProvisionedSessionIdentity,
+  RegisterSessionIdentityInput,
+  SessionIdentityLookup,
+  SessionPublicIdentity,
+  SessionSignatureEnvelope,
+  SignatureAttributionFailureReason,
+  SignatureAttributionResult,
+  SigningAgentRole,
+  SigningBrokerErrorCode,
+  SigningBrokerRequest,
+  SigningBrokerResponse,
+  SigningMode,
+  SocketPeerCredentials,
+} from './signing-identity.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';
 export { isStorableTaskId, isTaskId, TASK_ID_REGEX, type TaskId } from './task-id.js';
