@@ -1201,7 +1201,16 @@ export function landedCarryTarget(
     for (const sha of commits) {
       const out = execFileSync(
         'git',
-        ['diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '--root', sha],
+        [
+          'diff-tree',
+          '--no-commit-id',
+          '--name-only',
+          '--no-renames',
+          '-r',
+          '--diff-merges=first-parent',
+          '--root',
+          sha,
+        ],
         boundedExecOptions({ cwd: root, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }),
       );
       for (const line of out.split('\n')) if (line) files.add(line);
@@ -1210,6 +1219,20 @@ export function landedCarryTarget(
     return null;
   }
   return { mergeCommitSha: newest, files: [...files], deletedFiles: [], executionRoot: root };
+}
+
+/** Whether `sha` is a merge commit (has a second parent) in `root`. */
+function isMergeCommit(root: string, sha: string): boolean {
+  try {
+    execFileSync(
+      'git',
+      ['rev-parse', '--verify', '--quiet', `${sha}^2`],
+      boundedExecOptions({ cwd: root, stdio: 'ignore' }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Git and `gh` probes {@link taskChangeMergeState} uses; injectable for tests. */
@@ -1610,7 +1633,9 @@ export async function taskChangeMergeState(
         ? (landingCommitOn(at, newest, baseLocal.defaultBranch) ?? newest)
         : null;
       const mergeTarget =
-        landingSha !== null && landingSha !== newest ? mergeCarryTarget(at, landingSha) : null;
+        landingSha !== null && (landingSha !== newest || isMergeCommit(at, landingSha))
+          ? mergeCarryTarget(at, landingSha)
+          : null;
       const landing = own(mergeTarget ?? landedCarryTarget(at, commits, probes.contains));
       return {
         state: 'merged',

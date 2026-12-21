@@ -31,8 +31,13 @@ import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
-import { taskChangeMergeState, testsPassedSupersededReason } from '../affected-scope.js';
-import { deriveTaskChangeSet } from '../change-set.js';
+import {
+  landedCarryTarget,
+  scopedRunStandsAfterRedCi,
+  taskChangeMergeState,
+  testsPassedSupersededReason,
+} from '../affected-scope.js';
+import { deriveTaskChangeSet, isAncestorCommit, isLandedOnDefaultBranch } from '../change-set.js';
 import { completeTask, completeTaskStrict } from '../complete.js';
 import { satisfyGatesFromMergedCi } from '../complete-ci.js';
 import { deriveTaskEvidence } from '../done-plan.js';
@@ -273,6 +278,20 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     git(root, ['commit', '-q', '-m', `feat(${taskId}): implement local feature`]);
     const implSha = git(root, ['rev-parse', 'HEAD']);
 
+    // Record a pre-merge test-run while still on task/<id> (before the merge into local main).
+    const preMergeReport = writeVitestReport(reportDir, 't019-pre-merge.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const preMergeRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${preMergeReport};satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(preMergeRes.success, preMergeRes.success ? undefined : preMergeRes.error.message).toBe(
+      true,
+    );
+
     // Switch back to main and perform a --no-ff merge (exact ancharr T019 shape: git diff main task/<id> is empty).
     git(root, ['switch', '-q', 'main']);
     git(root, ['merge', '-q', '--no-ff', `task/${taskId}`, '-m', `Merge branch 'task/${taskId}'`]);
@@ -303,6 +322,9 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     expect(plan.changeSet.baseRefMode).toBe('local');
     expect(plan.changeSet.mergeState).toBe('merged');
     expect(plan.changeSet.files.sort()).toEqual(['src/a.test.ts', 'src/a.ts']);
+    expect(plan.changeSet.implementedEvidence).toBe(
+      `commit:${mergeSha};files:src/a.test.ts,src/a.ts`,
+    );
     expect(plan.blockers.map((b) => b.code)).not.toContain('no-change-set');
 
     // 2. done --plan --commit also accepts the landed implementation commit on local main.
@@ -319,23 +341,77 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     expect(commitPlan.changeSet.baseRefMode).toBe('local');
     expect(commitPlan.changeSet.mergeState).toBe('merged');
 
-    // 3. Record implemented citing implSha (the commit on task/<id> reachable from local main).
+    // 3. Record implemented using the EXACT planned commit:<mergeSha> (as ancharr records it).
     const implRes = await validateGateVerify(root, {
       taskId,
       gate: 'implemented',
-      evidence: `commit:${implSha};files:src/a.ts,src/a.test.ts;satisfies:${taskId}#AC1`,
+      evidence: `${plan.changeSet.implementedEvidence};satisfies:${taskId}#AC1`,
       agent: 'worker',
     });
     expect(implRes.success, implRes.success ? undefined : implRes.error.message).toBe(true);
 
-    // 4. Advance local main with a later commit touching a test input (package.json) so byte-identity
-    //    carry from pre-merge cannot hold; a post-merge test-run that omits src/a.test.ts MUST be refused.
+    // P0 regression check: merge carry target & landedCarryTarget both report the merge's real files (never []).
+    const mergeTask = (await accessor.loadSingleTask(taskId))!;
+    const mergeVerdict = await taskChangeMergeState(mergeTask, root, { executionRoot: root });
+    expect(mergeVerdict.state).toBe('merged');
+    expect(mergeVerdict.landing?.mergeCommitSha).toBe(mergeSha);
+    expect(mergeVerdict.landing?.files.slice().sort()).toEqual(['src/a.test.ts', 'src/a.ts']);
+    expect(landedCarryTarget(root, [mergeSha], isAncestorCommit)?.files.slice().sort()).toEqual([
+      'src/a.test.ts',
+      'src/a.ts',
+    ]);
+
+    // 4a. Pre-merge test-run (recorded at implSha before mergeSha) does NOT stand as a post-merge run.
+    const preMergeStandIn = scopedRunStandsAfterRedCi(
+      mergeTask.verification?.evidence?.testsPassed?.atoms ?? [],
+      mergeVerdict.landing ?? null,
+      await captureTreeHash(root),
+      isLandedOnDefaultBranch,
+    );
+    expect(preMergeStandIn.ok).toBe(false);
+    if (!preMergeStandIn.ok) {
+      expect(preMergeStandIn.why).toMatch(/does not descend from merge commit/i);
+    }
+
+    // 4b. A test-run recorded on a commit OFF the local default branch does NOT stand in.
+    git(root, ['switch', '-q', '-c', 'side-off-main']);
+    writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 99;\n');
+    git(root, ['commit', '-q', '-am', 'chore: off-default-branch commit']);
+    const offBranchReport = writeVitestReport(reportDir, 't019-off-branch.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const offBranchRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${offBranchReport};satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(
+      offBranchRes.success,
+      offBranchRes.success ? undefined : offBranchRes.error.message,
+    ).toBe(true);
+    const afterOffBranch = (await accessor.loadSingleTask(taskId))!;
+    const offBranchStandIn = scopedRunStandsAfterRedCi(
+      afterOffBranch.verification?.evidence?.testsPassed?.atoms ?? [],
+      mergeVerdict.landing ?? null,
+      await captureTreeHash(root),
+      isLandedOnDefaultBranch,
+    );
+    expect(offBranchStandIn.ok).toBe(false);
+    if (!offBranchStandIn.ok) {
+      expect(offBranchStandIn.why).toMatch(/is not on the local default branch/i);
+    }
+
+    // Return to local main at mergeSha.
+    git(root, ['switch', '-q', 'main']);
+
+    // 4c. Advance main with a test-input edit (package.json) so pre-merge carry cannot hold,
+    //     then confirm a post-merge test-run omitting src/a.test.ts is refused.
     writeFileSync(
       join(root, 'package.json'),
       JSON.stringify({ name: 'local-fixture', type: 'module', version: '1.0.1' }, null, 2),
     );
     git(root, ['commit', '-q', '-am', 'chore: bump version on main after merge']);
-
     const badReport = writeVitestReport(reportDir, 't019-uncovered.json', [
       join(root, 'src', 'other.test.ts'),
     ]);
@@ -359,7 +435,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     );
     expect(badSuperseded).toMatch(/did not run the change's test file|src\/a\.test\.ts/);
 
-    // 5. A scoped test-run recorded AT OR AFTER the local merge commit on local main covering src/a.test.ts
+    // 5. A scoped test-run recorded AT OR AFTER commit:<mergeSha> on local main covering src/a.test.ts
     //    satisfies testsPassed without requiring a whole-suite tool:test run!
     const postMergeReport = writeVitestReport(reportDir, 't019-post-merge.json', [
       join(root, 'src', 'a.test.ts'),
@@ -391,6 +467,13 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       reason: expect.stringMatching(/no git remotes/i),
       mergeCommitSha: mergeSha,
     });
+    if (completed.receipt) {
+      expect(completed.receipt).toMatchObject({
+        ancestryMode: 'local-ancestry',
+        defaultBranch: 'main',
+        mergeCommitSha: mergeSha,
+      });
+    }
 
     const stored = await accessor.loadSingleTask(taskId);
     expect(stored?.verification?.evidence?.testsPassed?.standIn).toMatchObject({
@@ -404,6 +487,221 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       defaultBranch: 'main',
       mergeCommitSha: mergeSha,
     });
+  });
+
+  it('AC2 + AC4: refuses pre-merge and off-default-branch test-runs and accepts a test-run recorded at commit:<mergeSha>', async () => {
+    initLocalOnlyRepo(root);
+    const taskId = await createTask('Local merge ancestry gate enforcement', [
+      'src/a.ts verified at merge commit on local main',
+    ]);
+
+    // 1. Implement on task/<id> and record a pre-merge test-run while on task/<id>.
+    git(root, ['switch', '-q', '-c', `task/${taskId}`]);
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 21;\n');
+    writeFileSync(join(root, 'src', 'a.test.ts'), `import './a.js'; // ${taskId}\n`);
+    git(root, ['commit', '-q', '-am', `feat(${taskId}): implement change`]);
+
+    const preMergeReport = writeVitestReport(reportDir, 'pre-merge-refused.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const preRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${preMergeReport};satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(preRes.success, preRes.success ? undefined : preRes.error.message).toBe(true);
+
+    // 2. Advance local main on a test input (package.json) before merging so pre-merge tree differs from mergeSha.
+    git(root, ['switch', '-q', 'main']);
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'local-fixture', type: 'module', version: '2.0.0' }, null, 2),
+    );
+    git(root, ['commit', '-q', '-am', 'chore: update package.json on main before merge']);
+    git(root, ['merge', '-q', '--no-ff', `task/${taskId}`, '-m', `Merge branch 'task/${taskId}'`]);
+    const mergeSha = git(root, ['rev-parse', 'HEAD']);
+
+    // Record implemented with commit:<mergeSha> (the exact planned evidence).
+    const implRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'implemented',
+      evidence: `commit:${mergeSha};files:src/a.ts,src/a.test.ts;satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(implRes.success, implRes.success ? undefined : implRes.error.message).toBe(true);
+
+    // 3. Pre-merge test-run MUST be refused by testsPassedSupersededReason AND completeTaskStrict.
+    const afterMerge = (await accessor.loadSingleTask(taskId))!;
+    const preSuperseded = await testsPassedSupersededReason(
+      afterMerge.verification?.evidence?.testsPassed?.atoms ?? [],
+      {
+        mergeState: () => taskChangeMergeState(afterMerge, root, { executionRoot: root }),
+        currentTree: () => captureTreeHash(root),
+        root: () => root,
+      },
+    );
+    expect(preSuperseded).toMatch(
+      /differ between the tree it was recorded on.*package\.json|does not descend from merge commit/i,
+    );
+    const preComplete = await completeTaskStrict(root, taskId);
+    expect(preComplete.success).toBe(false);
+
+    // 4. A test-run recorded on a commit OFF the local default branch MUST be refused.
+    git(root, ['switch', '-q', '-c', 'side-unmerged']);
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'local-fixture', type: 'module', version: '2.0.1-side' }, null, 2),
+    );
+    git(root, ['commit', '-q', '-am', 'chore: side branch commit off local main']);
+    const offBranchReport = writeVitestReport(reportDir, 'off-branch-refused.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const offRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${offBranchReport};satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(offRes.success, offRes.success ? undefined : offRes.error.message).toBe(true);
+    const afterOff = (await accessor.loadSingleTask(taskId))!;
+    const offSuperseded = await testsPassedSupersededReason(
+      afterOff.verification?.evidence?.testsPassed?.atoms ?? [],
+      {
+        mergeState: () => taskChangeMergeState(afterOff, root, { executionRoot: root }),
+        currentTree: () => captureTreeHash(root),
+        root: () => root,
+      },
+    );
+    expect(offSuperseded).toMatch(/is not on the local default branch/i);
+    const offComplete = await completeTaskStrict(root, taskId);
+    expect(offComplete.success).toBe(false);
+
+    // 5. Switch back to local main AT commit:<mergeSha> and record a covering test-run: ACCEPTED!
+    git(root, ['switch', '-q', 'main']);
+    expect(git(root, ['rev-parse', 'HEAD'])).toBe(mergeSha);
+    const atMergeReport = writeVitestReport(reportDir, 'at-merge-accepted.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const atMergeRes = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${atMergeReport};satisfies:${taskId}#AC1`,
+      agent: 'worker',
+    });
+    expect(atMergeRes.success, atMergeRes.success ? undefined : atMergeRes.error.message).toBe(
+      true,
+    );
+
+    const afterAtMerge = (await accessor.loadSingleTask(taskId))!;
+    const atMergeSuperseded = await testsPassedSupersededReason(
+      afterAtMerge.verification?.evidence?.testsPassed?.atoms ?? [],
+      {
+        mergeState: () => taskChangeMergeState(afterAtMerge, root, { executionRoot: root }),
+        currentTree: () => captureTreeHash(root),
+        root: () => root,
+      },
+    );
+    expect(atMergeSuperseded).toBeNull();
+
+    const okComplete = await completeTaskStrict(root, taskId);
+    expect(okComplete.success, okComplete.success ? undefined : okComplete.error.message).toBe(
+      true,
+    );
+    if (!okComplete.success) throw new Error(okComplete.error.message);
+    expect(okComplete.data.task.status).toBe('done');
+    expect(okComplete.data.localAncestry?.mergeCommitSha).toBe(mergeSha);
+  });
+
+  it('AC2: refuses unrelated merges and reverted merges on local default branch', async () => {
+    initLocalOnlyRepo(root);
+    const planDeps = {
+      listMergedPrs: vi.fn(async () => ({ ok: false as const, reason: 'must not run gh' })),
+      listTaskDocs: async () => [],
+      listTaskDecisions: async () => [],
+      env: {},
+    };
+
+    // --- Unrelated merge ---
+    // Land an unrelated --no-ff merge on local main.
+    git(root, ['switch', '-q', '-c', 'feat/unrelated']);
+    writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 42;\n');
+    git(root, ['commit', '-q', '-am', 'feat: unrelated work']);
+    const unrelatedTip = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['switch', '-q', 'main']);
+    git(root, ['merge', '-q', '--no-ff', 'feat/unrelated', '-m', "Merge branch 'feat/unrelated'"]);
+
+    // Create a task whose branch points at the unrelated merge's side-branch tip
+    // (so landingCommitOn(root, tip, 'main') returns the unrelated merge commit !== tip).
+    const unrelatedTaskId = await createTask('Unrelated merge guard', ['src/a.ts changed']);
+    git(root, ['branch', `task/${unrelatedTaskId}`, unrelatedTip]);
+
+    const unrelatedTask = (await accessor.loadSingleTask(unrelatedTaskId))!;
+    const unrelatedCs = await deriveTaskChangeSet(
+      { task: unrelatedTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(unrelatedCs.source).toBe('none');
+    expect(unrelatedCs.mergeCommitSha).toBeUndefined();
+    expect(unrelatedCs.implementedEvidence).toBeNull();
+    expect(unrelatedCs.blockers.map((b) => b.code)).toContain('no-change-set');
+
+    // --- Reverted merge ---
+    const revertedTaskId = await createTask('Reverted merge guard', ['src/a.ts updated']);
+    git(root, ['switch', '-q', '-c', `task/${revertedTaskId}`]);
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 77;\n');
+    git(root, ['commit', '-q', '-am', `feat(${revertedTaskId}): implement feature`]);
+    const revertedImplSha = git(root, ['rev-parse', 'HEAD']);
+    git(root, ['switch', '-q', 'main']);
+    git(root, [
+      'merge',
+      '-q',
+      '--no-ff',
+      `task/${revertedTaskId}`,
+      '-m',
+      `Merge branch 'task/${revertedTaskId}'`,
+    ]);
+    const revertedMergeSha = git(root, ['rev-parse', 'HEAD']);
+
+    // Sanity: before revert, local merge derivation recognizes the landing.
+    const revertedTask = (await accessor.loadSingleTask(revertedTaskId))!;
+    const beforeRevert = await deriveTaskChangeSet(
+      { task: revertedTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(beforeRevert.source).toBe('commit');
+    expect(beforeRevert.mergeCommitSha).toBe(revertedMergeSha);
+
+    // Revert the merge commit on local main.
+    git(root, ['revert', '--no-edit', '-m', '1', revertedMergeSha]);
+
+    // Step 1 (task branch still exists) MUST refuse the reverted merge.
+    const afterRevertStep1 = await deriveTaskChangeSet(
+      { task: revertedTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(afterRevertStep1.source).toBe('none');
+    expect(afterRevertStep1.implementedEvidence).toBeNull();
+    expect(afterRevertStep1.blockers[0]?.message).toMatch(/reverted/i);
+
+    // Explicit --commit MUST also refuse the reverted merge.
+    const afterRevertCommit = await deriveTaskChangeSet(
+      { task: revertedTask, storeRoot: root, cwd: root, commit: revertedImplSha },
+      planDeps,
+    );
+    expect(afterRevertCommit.source).toBe('none');
+    expect(afterRevertCommit.implementedEvidence).toBeNull();
+    expect(afterRevertCommit.blockers[0]?.message).toMatch(/reverted/i);
+
+    // Step 3 (task branch deleted) MUST also refuse the reverted merge.
+    git(root, ['branch', '-D', `task/${revertedTaskId}`]);
+    const afterRevertStep3 = await deriveTaskChangeSet(
+      { task: revertedTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(afterRevertStep3.source).toBe('none');
+    expect(afterRevertStep3.implementedEvidence).toBeNull();
+    expect(afterRevertStep3.blockers.map((b) => b.code)).toContain('no-change-set');
   });
 
   it('AC2: done --plan --commit honors init.defaultBranch and rejects commits not landed on it', async () => {

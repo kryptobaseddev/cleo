@@ -229,14 +229,43 @@ export function resolveDefaultBranch(
     }
   }
 
-  // 3. Check configured remotes and any remote-tracking refs (never fall back to local if present).
-  const remotesOut = git(root, ['remote']) ?? '';
+  // 3. Check configured remotes and any remote-tracking refs (never fall back to local if present,
+  //    and fail closed on any git error: local mode requires positive proof of zero remotes).
+  const remotesOut = git(root, ['remote']);
+  if (remotesOut === null) {
+    return {
+      kind: 'none',
+      notGit: false,
+      hasRemotes: true,
+      reason: 'git remote failed; refusing local default-branch fallback',
+    };
+  }
   const remotes = remotesOut === '' ? [] : remotesOut.split('\n').filter(Boolean);
   const hasOrigin = remotes.includes('origin');
-  const anyOriginRef =
-    (git(root, ['for-each-ref', '--count=1', 'refs/remotes/origin']) ?? '') !== '';
-  const anyRemoteRef =
-    anyOriginRef || (git(root, ['for-each-ref', '--count=1', 'refs/remotes']) ?? '') !== '';
+
+  const originRefsOut = git(root, ['for-each-ref', '--count=1', 'refs/remotes/origin']);
+  if (originRefsOut === null) {
+    return {
+      kind: 'none',
+      notGit: false,
+      hasRemotes: true,
+      reason: 'git for-each-ref refs/remotes/origin failed; refusing local default-branch fallback',
+    };
+  }
+  const anyOriginRef = originRefsOut !== '';
+
+  const remoteRefsOut = anyOriginRef
+    ? originRefsOut
+    : git(root, ['for-each-ref', '--count=1', 'refs/remotes']);
+  if (remoteRefsOut === null) {
+    return {
+      kind: 'none',
+      notGit: false,
+      hasRemotes: true,
+      reason: 'git for-each-ref refs/remotes failed; refusing local default-branch fallback',
+    };
+  }
+  const anyRemoteRef = anyOriginRef || remoteRefsOut !== '';
   const hasAnyCommit = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
   const headSym = git(root, ['symbolic-ref', '--quiet', 'HEAD']);
 

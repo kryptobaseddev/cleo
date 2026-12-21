@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -257,5 +257,58 @@ describe('base ref (T14007)', () => {
       hasRemotes: true,
     });
     expect(resolveDefaultBranchRef(withOtherRemote)).toBeNull();
+  });
+
+  it('fails closed when git remote or git for-each-ref fails in a repo with a remote (never falls back to local, T15353)', () => {
+    const withOrigin = join(dir, 'failing-remote');
+    repo(withOrigin, 2);
+    git(withOrigin, ['remote', 'add', 'origin', 'https://example.invalid/repo.git']);
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+    const savedPath = process.env['PATH'] ?? '';
+
+    const runWithFailingSubcommand = (failSubcmd: string, fn: () => void): void => {
+      const binDir = join(dir, `fake-bin-${failSubcmd}`);
+      mkdirSync(binDir, { recursive: true });
+      const shimPath = join(binDir, 'git');
+      writeFileSync(
+        shimPath,
+        `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "${failSubcmd}" ]; then\n    exit 128\n  fi\ndone\nexec "${realGit}" "$@"\n`,
+      );
+      chmodSync(shimPath, 0o755);
+      process.env['PATH'] = `${binDir}:${savedPath}`;
+      try {
+        fn();
+      } finally {
+        process.env['PATH'] = savedPath;
+      }
+    };
+
+    runWithFailingSubcommand('remote', () => {
+      expect(isLocalOnlyGitRepo(withOrigin)).toBe(false);
+      expect(resolveDefaultBranch(withOrigin)).toMatchObject({
+        kind: 'none',
+        notGit: false,
+        hasRemotes: true,
+        reason: expect.stringMatching(/git remote failed/i),
+      });
+      expect(resolveDefaultBranchRef(withOrigin)).toBeNull();
+      expect(defaultBranchMergeBase(withOrigin)).toBeNull();
+    });
+
+    // Even if `git remote` returned empty, a failing `git for-each-ref` must also refuse local mode.
+    const localRepo = join(dir, 'failing-for-each-ref');
+    repo(localRepo, 2);
+    runWithFailingSubcommand('for-each-ref', () => {
+      expect(isLocalOnlyGitRepo(localRepo)).toBe(false);
+      expect(resolveDefaultBranch(localRepo)).toMatchObject({
+        kind: 'none',
+        notGit: false,
+        hasRemotes: true,
+        reason: expect.stringMatching(/for-each-ref.*failed/i),
+      });
+      expect(resolveDefaultBranchRef(localRepo)).toBeNull();
+      expect(defaultBranchMergeBase(localRepo)).toBeNull();
+    });
   });
 });

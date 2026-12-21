@@ -192,6 +192,8 @@ export interface TaskCompletionReceiptSummary {
   ancestryMode?: 'local-ancestry';
   /** Local default branch used for local-ancestry verification (T15353). */
   defaultBranch?: string;
+  /** Local merge commit SHA when the task landed on the local default branch (T15353). */
+  mergeCommitSha?: string;
 }
 
 /** Result of completing a task. */
@@ -1689,7 +1691,13 @@ export async function completeTask(
           receiptId: receipt.sessionId,
           ...(receipt.signature ? { signature: receipt.signature } : {}),
           ...(localAncestry
-            ? { ancestryMode: localAncestry.mode, defaultBranch: localAncestry.defaultBranch }
+            ? {
+                ancestryMode: localAncestry.mode,
+                defaultBranch: localAncestry.defaultBranch,
+                ...(localAncestry.mergeCommitSha
+                  ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                  : {}),
+              }
             : {}),
         }
       : undefined;
