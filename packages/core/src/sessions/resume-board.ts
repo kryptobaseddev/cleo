@@ -449,6 +449,11 @@ async function readProjectAnchors(
             : declaration.reason,
       };
 
+    const anchors = declaration.anchors;
+    const continuationId = anchors.continuation?.kind === 'task' ? anchors.continuation.id : null;
+    // A session can stop after a task update without writing a handoff (T15339).
+    // Read only that task's notes alongside its metadata, even if a root resolves it first.
+    let continuationNotes: string | null = null;
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
       reference: ResumeProjectAnchorReference,
@@ -467,15 +472,18 @@ async function readProjectAnchors(
               .prepare(
                 `WITH ${boardCte(now)} SELECT t.id, t.title,
                   ${derivedStatusSqlAt('t', now)} AS status, b.state,
+                  CASE WHEN t.id = ? THEN t.notes_json END AS continuation_notes,
                   t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.verification_json,
                   CASE WHEN ${before}'${now}'${after} AND EXISTS
                     (SELECT 1 FROM tasks_sessions s WHERE s.id = t.claimed_by_session
                       AND s.status = 'active') THEN 1 ELSE 0 END AS live
                   FROM tasks_tasks t LEFT JOIN board b ON b.id = t.id WHERE t.id = ?`,
               )
-              .get(reference.id);
+              .get(continuationId, reference.id);
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
+            if (reference.id === continuationId)
+              continuationNotes = textOrNull(row, 'continuation_notes');
             const { linkedPrsFor } = await import('../tasks/pr-link.js');
             const sessionId = textOrNull(row, 'claimed_by_session');
             return {
@@ -560,8 +568,7 @@ async function readProjectAnchors(
       resolved.set(key, pending);
       return pending;
     };
-    const anchors = declaration.anchors;
-    return {
+    const result: ResumeProjectAnchors = {
       ...origin,
       status: 'valid',
       roots: await Promise.all(
@@ -571,6 +578,18 @@ async function readProjectAnchors(
       ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
       source: await resolveReference(anchors.source),
     };
+    if (result.continuation?.task && continuationNotes) {
+      const { noteIntent } = await import('./resume-intent.js');
+      const note = noteIntent(continuationNotes);
+      if (note?.text) {
+        // Never mutate the cached resolution shared with other anchor roles.
+        result.continuation = {
+          ...result.continuation,
+          latestNote: { ...note, ref: result.continuation.task.id },
+        };
+      }
+    }
+    return result;
   } catch (error) {
     return { ...origin, reason: error instanceof Error ? error.message : String(error) };
   }
