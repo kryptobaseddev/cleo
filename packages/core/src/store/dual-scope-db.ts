@@ -759,35 +759,43 @@ function getDatabaseSyncCtor(): DatabaseSyncCtor {
 let _extensionLoadingUnsupported = false;
 
 /**
- * Construct a chokepoint connection, apply its pragmas and install the
- * schema-write guard (T12687) on it, whichever handle the open produced. It
+ * Open a chokepoint connection only while no restore is replacing the file
+ * (T13258), then apply its pragmas and install the schema-write guard (T12687)
+ * on it, whichever handle the open produced. Only the constructor calls run
+ * inside {@link openUnlessRestoring}, so no pragma (`journal_mode=WAL` creates
+ * the `-wal`/`-shm` sidecars) and no schema read runs before its re-check. It
  * asks for extension loading (the brain domain loads `sqlite-vec` on the
  * shared handle, T11522), unless this process's SQLite library is built with
  * `SQLITE_OMIT_LOAD_EXTENSION` (Bun's system SQLite on macOS). That refusal
  * reopens the file plain, once, and is remembered, so every later open is plain
  * and the brain reports vector search unavailable. Any other construction error
  * (a corrupt or unreadable file) is rethrown unchanged. A pragma or guard
- * failure closes the handle before rethrowing.
+ * failure closes the handle (ignoring a close error) and rethrows the failure.
  */
 function constructNativeDb(path: string): DatabaseSync {
   const DatabaseSyncCtor = getDatabaseSyncCtor();
-  let nativeDb: DatabaseSync | undefined;
-  if (!_extensionLoadingUnsupported) {
-    try {
-      nativeDb = new DatabaseSyncCtor(path, { allowExtension: true });
-    } catch (err) {
-      if (!(err instanceof Error) || !err.message.includes('SQLITE_OMIT_LOAD_EXTENSION')) throw err;
-      _extensionLoadingUnsupported = true;
+  // Then T11829 bounds per-connection memory and T12687 denies a foreign store's DDL.
+  const nativeDb = openUnlessRestoring(path, () => {
+    if (!_extensionLoadingUnsupported) {
+      try {
+        return new DatabaseSyncCtor(path, { allowExtension: true });
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.includes('SQLITE_OMIT_LOAD_EXTENSION'))
+          throw err;
+        _extensionLoadingUnsupported = true;
+      }
     }
-  }
-  nativeDb ??= new DatabaseSyncCtor(path);
+    return new DatabaseSyncCtor(path);
+  });
   try {
-    // T11829: bound per-connection memory for one-shot/CLI opens (full SSoT for daemon).
     applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
-    // T12687: deny a foreign store's DDL on this handle before any schema code runs.
     installSchemaWriteGuard(nativeDb);
   } catch (err) {
-    nativeDb.close();
+    try {
+      nativeDb.close();
+    } catch {
+      // The pragma or guard failure is the error to report.
+    }
     throw err;
   }
   return nativeDb;
@@ -1226,8 +1234,8 @@ async function openDedicatedDualScopeDb(
   }
 
   execution?.assertActive();
-  // T13258: never open a store file a restore is replacing (before and after the open).
-  const nativeDb = openUnlessRestoring(dbPath, () => constructNativeDb(dbPath));
+  // T13258: constructNativeDb never opens a store file a restore is replacing.
+  const nativeDb = constructNativeDb(dbPath);
 
   // Every operation after construction is wrapped so any exception —
   // pragmas, Drizzle wrapping, migration-folder resolution, lease, or
@@ -1533,8 +1541,8 @@ export async function openDualScopeDbAtPath(
       // SQLite library omits extension loading (Bun's system SQLite on macOS),
       // the open falls back to a plain handle (T15378, constructNativeDb).
       execution?.assertActive();
-      // T13258: never open a store file a restore is replacing (before and after the open).
-      const nativeDb = openUnlessRestoring(normalizedPath, () => constructNativeDb(normalizedPath));
+      // T13258: constructNativeDb never opens a store file a restore is replacing.
+      const nativeDb = constructNativeDb(normalizedPath);
       openingNative = nativeDb;
 
       // constructNativeDb applied the canonical pragmas (T11829) and the T12687

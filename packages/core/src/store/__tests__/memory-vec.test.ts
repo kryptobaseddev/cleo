@@ -12,7 +12,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Check if sqlite-vec native extension is available in this environment. */
 function isSqliteVecAvailable(): boolean {
@@ -263,6 +263,61 @@ describe('extension-loading capability fallback (T15378)', () => {
     closeDb();
     await getDb();
     expect(asks).toEqual([true, false, false]);
+  });
+
+  it('a restore marker that appears during the open blocks it before any pragma or guard runs (T13258)', async () => {
+    const { existsSync, mkdirSync, writeFileSync } = await import('node:fs');
+    const { hostname } = await import('node:os');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const { RESTORE_MARKER_SUFFIX } = await import('../restore-marker.js');
+    vi.stubEnv('CLEO_RESTORE_WAIT_MS', '50');
+    const store = join(dir, '.cleo', 'cleo.db');
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+    const calls: string[] = [];
+    let opens = 0;
+    // The restore (another live process) takes the marker while this open is in flight.
+    class RacedOpen extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        super(path, options ?? {});
+        opens++;
+        writeFileSync(
+          path + RESTORE_MARKER_SUFFIX,
+          JSON.stringify({
+            pid: process.ppid,
+            host: hostname(),
+            startedAt: new Date().toISOString(),
+            kind: 'restore',
+          }),
+        );
+      }
+      override exec(sql: string): void {
+        calls.push(`exec:${sql}`);
+        super.exec(sql);
+      }
+      override prepare(sql: string) {
+        calls.push(`prepare:${sql}`);
+        return super.prepare(sql);
+      }
+      override setAuthorizer(...args: Parameters<DatabaseSync['setAuthorizer']>): void {
+        calls.push('setAuthorizer');
+        super.setAuthorizer(...args);
+      }
+    }
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    _setDatabaseSyncCtorForTest(RacedOpen);
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
+    setWorktreeBuildGuardForTests({ provenance: { linkedWorktree: dir } });
+
+    const { getDb } = await import('../sqlite.js');
+    await expect(getDb()).rejects.toThrow(/E_STORE_RESTORING/);
+    expect(opens).toBe(1);
+    // No pragma, no schema read and no guard ran on the handle the re-check closed.
+    expect(calls).toEqual([]);
+    expect(existsSync(`${store}-wal`)).toBe(false);
+    expect(existsSync(`${store}-shm`)).toBe(false);
+    vi.unstubAllEnvs();
   });
 
   it('rethrows any other open error instead of falling back to a plain handle', async () => {
