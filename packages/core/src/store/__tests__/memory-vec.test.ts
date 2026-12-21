@@ -204,9 +204,11 @@ describe('extension-loading capability fallback (T15378)', () => {
     const { closeBrainDb } = await import('../memory-sqlite.js');
     const { closeDb } = await import('../sqlite.js');
     const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
     closeBrainDb();
     closeDb();
     _setDatabaseSyncCtorForTest(undefined);
+    setWorktreeBuildGuardForTests(null);
     delete process.env['CLEO_DIR'];
     await rm(dir, { recursive: true, force: true });
   });
@@ -216,6 +218,7 @@ describe('extension-loading capability fallback (T15378)', () => {
       'node:sqlite',
     ) as typeof import('node:sqlite');
     const asks: boolean[] = [];
+    const guarded = new Set<object>();
     // Simulates Bun's macOS system SQLite (built with SQLITE_OMIT_LOAD_EXTENSION).
     class OmitLoadExtension extends DatabaseSync {
       constructor(path: string, options?: { allowExtension?: boolean }) {
@@ -225,14 +228,24 @@ describe('extension-loading capability fallback (T15378)', () => {
         }
         super(path, options ?? {});
       }
+      override setAuthorizer(...args: Parameters<DatabaseSync['setAuthorizer']>): void {
+        guarded.add(this);
+        super.setAuthorizer(...args);
+      }
     }
     const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
     _setDatabaseSyncCtorForTest(OmitLoadExtension);
+    // T12687: act as a worktree build (whose worktree holds the store), so the
+    // schema-write guard installs its authorizer on every writable open.
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
+    setWorktreeBuildGuardForTests({ provenance: { linkedWorktree: dir } });
 
     const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import('../memory-sqlite.js');
     await getBrainDb();
     expect(asks).toEqual([true, false]);
     expect(getBrainNativeDb()?.isOpen).toBe(true);
+    // The reopened plain handle carries the schema-write guard.
+    expect(guarded.has(getBrainNativeDb() as object)).toBe(true);
     expect(isBrainVecLoaded()).toBe(false);
 
     // The memory search's vector status names the reason.

@@ -759,26 +759,38 @@ function getDatabaseSyncCtor(): DatabaseSyncCtor {
 let _extensionLoadingUnsupported = false;
 
 /**
- * Construct a chokepoint connection. It asks for extension loading (the brain
- * domain loads `sqlite-vec` on the shared handle, T11522), unless this
- * process's SQLite library is built with `SQLITE_OMIT_LOAD_EXTENSION` (Bun's
- * system SQLite on macOS). That refusal reopens the file plain, once, and is
- * remembered, so every later open is plain and the brain reports vector search
- * unavailable. Any other construction error is rethrown.
+ * Construct a chokepoint connection, apply its pragmas and install the
+ * schema-write guard (T12687) on it, whichever handle the open produced. It
+ * asks for extension loading (the brain domain loads `sqlite-vec` on the
+ * shared handle, T11522), unless this process's SQLite library is built with
+ * `SQLITE_OMIT_LOAD_EXTENSION` (Bun's system SQLite on macOS). That refusal
+ * reopens the file plain, once, and is remembered, so every later open is plain
+ * and the brain reports vector search unavailable. Any other construction error
+ * (a corrupt or unreadable file) is rethrown unchanged. A pragma or guard
+ * failure closes the handle before rethrowing.
  */
 function constructNativeDb(path: string): DatabaseSync {
   const DatabaseSyncCtor = getDatabaseSyncCtor();
+  let nativeDb: DatabaseSync | undefined;
   if (!_extensionLoadingUnsupported) {
     try {
-      return new DatabaseSyncCtor(path, { allowExtension: true });
+      nativeDb = new DatabaseSyncCtor(path, { allowExtension: true });
     } catch (err) {
-      // Only this refusal falls back; any other open error (a corrupt or
-      // unreadable file) is rethrown unchanged.
       if (!(err instanceof Error) || !err.message.includes('SQLITE_OMIT_LOAD_EXTENSION')) throw err;
       _extensionLoadingUnsupported = true;
     }
   }
-  return new DatabaseSyncCtor(path);
+  nativeDb ??= new DatabaseSyncCtor(path);
+  try {
+    // T11829: bound per-connection memory for one-shot/CLI opens (full SSoT for daemon).
+    applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
+    // T12687: deny a foreign store's DDL on this handle before any schema code runs.
+    installSchemaWriteGuard(nativeDb);
+  } catch (err) {
+    nativeDb.close();
+    throw err;
+  }
+  return nativeDb;
 }
 
 /**
@@ -1221,12 +1233,7 @@ async function openDedicatedDualScopeDb(
   // pragmas, Drizzle wrapping, migration-folder resolution, lease, or
   // migration — closes the native handle before rethrow.
   try {
-    // T11829: bound per-connection memory for one-shot/CLI opens (full SSoT for daemon).
-    applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
-    // T12687: a worktree build may not change a foreign store's schema — deny
-    // every DDL on this handle before any schema code runs.
-    installSchemaWriteGuard(nativeDb);
-
+    // constructNativeDb applied the pragmas and the T12687 schema-write guard.
     const drizzle = loadNodeSqliteDrizzle();
     // biome-ignore lint/suspicious/noExplicitAny: dual-scope handle is untyped at construction; typed via DualScopeDbHandle<TScope>
     const db = drizzle({ client: nativeDb }) as NodeSQLiteDatabase<any>;
@@ -1530,12 +1537,8 @@ export async function openDualScopeDbAtPath(
       const nativeDb = openUnlessRestoring(normalizedPath, () => constructNativeDb(normalizedPath));
       openingNative = nativeDb;
 
-      // Apply canonical pragma set (specs/sqlite-pragmas.json SSoT), bounding
-      // per-connection memory for one-shot/CLI opens (full SSoT for daemon) — T11829.
-      applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
-      // T12687: a worktree build may not change a foreign store's schema — deny
-      // every DDL on this handle before any schema code runs.
-      installSchemaWriteGuard(nativeDb);
+      // constructNativeDb applied the canonical pragmas (T11829) and the T12687
+      // schema-write guard, on whichever handle the open produced.
 
       // Create the Drizzle ORM wrapper.
       const drizzle = loadNodeSqliteDrizzle();
