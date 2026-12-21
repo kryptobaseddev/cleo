@@ -585,7 +585,9 @@ export async function bindBrainDomain(
     (nativeDb, store) => {
       // Load the sqlite-vec extension for vector similarity search (T5157). The
       // dual-scope handle is opened with `allowExtension: true`, so loading is
-      // permitted. Non-fatal if unavailable — vec0 tables simply won't be created.
+      // permitted, except on a SQLite built without extension loading, where the
+      // handle is plain (T15378). Non-fatal if unavailable — vec0 tables simply
+      // won't be created.
       const vecLoaded = loadSqliteVecExtension(nativeDb);
 
       const drizzle = establishBrainSchema(nativeDb, store.dbPath);
