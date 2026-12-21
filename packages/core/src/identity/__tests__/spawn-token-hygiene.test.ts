@@ -40,6 +40,7 @@ import { dirname, join } from 'node:path';
 import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { orcaLeadEnv } from '../../../../adapters/src/providers/claude-code/lead-mcp.js';
+import { runInteractiveLead } from '../../../../adapters/src/providers/claude-code/lead-session.js';
 import { spawnCli } from '../../../../adapters/src/providers/shared/cli-spawn.js';
 import {
   createSpawnExecGate,
@@ -429,6 +430,28 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     expect(readFileSync(markerFile, 'utf8')).toBe(String(spawnedPid));
     expect(allocated).toHaveLength(2);
     expect(released).toEqual(allocated);
+
+    // Case 3 (Round-5): synchronous spawn throw in runInteractiveLead releases scratch dir cleanly (no leak!).
+    const savedInTty = process.stdin.isTTY;
+    const savedOutTty = process.stdout.isTTY;
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    try {
+      await expect(
+        runInteractiveLead(process.execPath, ['-e', ''], {
+          // Null byte in cwd triggers a synchronous ERR_INVALID_ARG_VALUE throw from child_process.spawn.
+          cwd: '/tmp/\0invalid-sync-throw',
+          onBeforeExec: async () => undefined,
+          scratch,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      Object.defineProperty(process.stdin, 'isTTY', { value: savedInTty, configurable: true });
+      Object.defineProperty(process.stdout, 'isTTY', { value: savedOutTty, configurable: true });
+    }
+    expect(allocated).toHaveLength(3);
+    expect(released).toEqual(allocated);
+    expect(existsSync(allocated[2]!)).toBe(false);
   });
 
   it('reapDeadLeads verifies brokerStartTime before sending SIGTERM (refuses missing or recycled PIDs)', async () => {

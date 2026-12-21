@@ -43,8 +43,11 @@ vi.hoisted(() => {
 });
 
 import { enrollOwner } from '../../security/override-cap-setting.js';
+import { withOwnerCaller } from '../../security/owner-caller-context.js';
 import { createOwnerAuthVerifier } from '../../security/owner-override-auth.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { tasksAuditLog } from '../../store/schema/cleo-project/audit.js';
+import { getDb } from '../../store/sqlite.js';
 import { addTask } from '../../tasks/add.js';
 import {
   appendSignedGateAuditLine,
@@ -855,37 +858,87 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
       expect(ownerSev._sig.sig).toMatch(/^[0-9a-f]{128}$/);
       expect(ownerSev._sig.role).toBe('owner');
 
-      // Finding 4: brokerless owner can run `addTask --severity` AND `updateTask --severity` via `ownerCaller`!
+      // Finding 4 + Round-5: owner can run `addTask --severity` AND `updateTask --severity`
+      // via out-of-band `withOwnerCaller` EVEN WHEN a live signing broker socket exists on disk,
+      // and ZERO password or owner-auth token bytes ever appear in `tasks_audit_log` (on success OR failure)!
       dbEnv = await createTestDb();
       vi.stubEnv('CLEO_DIR', dbEnv.cleoDir);
       const enrolledDb = await enrollOwner(dbEnv.tempDir, makeOwnerCaller());
       expect(enrolledDb.ok).toBe(true);
-      const ownerAdd = await addTask(
-        {
-          title: 'Brokerless owner severity add',
-          description: 'Signed with T15381 ownerCaller without a broker',
-          type: 'saga',
-          severity: 'P1',
-          ownerCaller: makeOwnerCaller(),
-        },
-        dbEnv.tempDir,
-        dbEnv.accessor,
-      );
-      expect(ownerAdd.task.severity).toBe('P1');
-      const ownerUpd = await updateTask(
-        {
-          taskId: ownerAdd.task.id,
-          severity: 'P2',
-          ownerCaller: makeOwnerCaller(),
-        },
-        dbEnv.tempDir,
-        dbEnv.accessor,
-      );
-      expect(ownerUpd.task.severity).toBe('P2');
-      // Without ownerCaller (env stripped, no broker), addTask/updateTask --severity still fail closed!
-      await expect(
-        updateTask({ taskId: ownerAdd.task.id, severity: 'P3' }, dbEnv.tempDir, dbEnv.accessor),
-      ).rejects.toThrow(/E_SIGNING_BROKER_REQUIRED/);
+
+      const liveBrokerSock = join(tmpDir, 'live-owner-test-broker', 'broker.sock');
+      const liveUid = process.getuid?.() ?? 0;
+      const liveBroker = await startSigningBrokerServer({
+        socketPath: liveBrokerSock,
+        removeDirOnClose: true,
+        peerCredentialsResolver: async () => ({ pid: 99999, uid: liveUid, pidStartTime: '1' }),
+        processTreeReader: () => ({ pid: 99999, ppid: 1, startTime: '1', uid: liveUid }),
+      });
+      try {
+        vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, liveBrokerSock);
+
+        const addCaller = makeOwnerCaller();
+        const ownerAdd = await withOwnerCaller(addCaller, () =>
+          addTask(
+            {
+              title: 'Owner severity add with live broker present',
+              description: 'Signed with out-of-band T15381 ownerCaller',
+              type: 'saga',
+              severity: 'P1',
+            },
+            dbEnv!.tempDir,
+            dbEnv!.accessor,
+          ),
+        );
+        expect(ownerAdd.task.severity).toBe('P1');
+
+        const updCaller = makeOwnerCaller();
+        const ownerUpd = await withOwnerCaller(updCaller, () =>
+          updateTask(
+            {
+              taskId: ownerAdd.task.id,
+              severity: 'P2',
+            },
+            dbEnv!.tempDir,
+            dbEnv!.accessor,
+          ),
+        );
+        expect(ownerUpd.task.severity).toBe('P2');
+
+        // Failed owner attempt (wrong password) fails cleanly and writes zero password/token bytes.
+        const badCaller = {
+          password: 'wrong-owner-password-secret',
+          session: updCaller.session,
+        };
+        await expect(
+          withOwnerCaller(badCaller, () =>
+            updateTask(
+              { taskId: ownerAdd.task.id, severity: 'P3' },
+              dbEnv!.tempDir,
+              dbEnv!.accessor,
+            ),
+          ),
+        ).rejects.toThrow(/E_OVERRIDE_TOKEN_INVALID/);
+
+        // Inspect EVERY row of synced `tasks_audit_log`: zero plaintext passwords or tokens!
+        const db = await getDb(dbEnv!.tempDir);
+        const auditRows = await db.select().from(tasksAuditLog).all();
+        const dump = JSON.stringify(auditRows);
+        expect(dump).not.toContain('owner-secret-pw');
+        expect(dump).not.toContain('wrong-owner-password-secret');
+        expect(dump).not.toContain(addCaller.session.token);
+        expect(dump).not.toContain(updCaller.session.token);
+
+        // Owner TTY call WITHOUT `ownerCaller` and WITHOUT explicit `CLEO_SIGNING_BROKER_SOCKET`
+        // does NOT default-dial an unrelated broker socket (fails with E_SIGNING_BROKER_REQUIRED).
+        delete process.env[SIGNING_BROKER_SOCKET_ENV];
+        await expect(
+          updateTask({ taskId: ownerAdd.task.id, severity: 'P3' }, dbEnv!.tempDir, dbEnv!.accessor),
+        ).rejects.toThrow(/E_SIGNING_BROKER_REQUIRED/);
+      } finally {
+        delete process.env[SIGNING_BROKER_SOCKET_ENV];
+        await liveBroker.close();
+      }
     } finally {
       Object.defineProperty(process.stdin, 'isTTY', { value: savedStdinTty, configurable: true });
       Object.defineProperty(process.stderr, 'isTTY', { value: savedStderrTty, configurable: true });

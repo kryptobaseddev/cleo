@@ -1444,6 +1444,13 @@ pub fn read_process_bsd_info(pid: u32) -> Option<ProcessBsdInfoNapi> {
             ])
         };
 
+        // Darwin sys/proc.h: SIDL=1, SRUN=2, SSLEEP=3, SSTOP=4, SZOMB=5.
+        // Reject zombie processes (dead but unreaped) so they are never treated as live.
+        const SZOMB: u32 = 5;
+        let pbi_status = read_u32(4);
+        if pbi_status == SZOMB {
+            return None;
+        }
         let pbi_pid = read_u32(12);
         if pbi_pid != pid {
             return None;
@@ -1844,5 +1851,29 @@ mod tests {
         assert!(info.start_tvsec.parse::<u64>().unwrap() > 1_700_000_000);
         assert!(info.start_tvusec < 1_000_000);
         assert!(read_process_bsd_info(0).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_process_bsd_info_rejects_zombie_process() {
+        // Spawn a process that exits immediately without waiting, turning it into a zombie
+        // until `child.wait()` reaps it. Wait briefly for exit, then assert `None` (dead).
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let zombie_pid = child.id();
+        let mut saw_none = false;
+        for _ in 0..50 {
+            if read_process_bsd_info(zombie_pid).is_none() {
+                saw_none = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.wait();
+        assert!(
+            saw_none,
+            "expected read_process_bsd_info to return None for exited/zombie child pid {zombie_pid}"
+        );
     }
 }

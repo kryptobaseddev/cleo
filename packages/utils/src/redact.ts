@@ -225,11 +225,19 @@ export type JsonLike = string | number | boolean | null | JsonLike[] | { [key: s
 
 /**
  * Field names whose string value is a secret, matched case-insensitively on
- * the name's END so `refreshToken`, `client_secret` and `apiKey` match while
- * `tokenId`, `maxTokens`, `idempotencyKey` and `keyword` do not.
+ * the name's END so `refreshToken`, `client_secret`, `apiKey`, `keyMaterial`,
+ * and `signingKey` match while `tokenId`, `maxTokens`, `idempotencyKey`, and
+ * `keyword` do not.
  */
 const SECRET_FIELD_RE =
-  /(?:token|secret|password|passwd|passphrase|credentials?|authorization|api[_-]?key|private[_-]?key|access[_-]?key|code[_-]?verifier)$/i;
+  /(?:token|secret|password|passwd|passphrase|credentials?|authorization|api[_-]?key|private[_-]?key|signing[_-]?key|access[_-]?key|key[_-]?material|code[_-]?verifier|owner[_-]?caller)$/i;
+
+/**
+ * Field names whose ENTIRE value (including nested objects such as
+ * `{ password, session: { token } }`) represents secret-bearing caller
+ * credentials and must be collapsed to `[REDACTED]` (T15383).
+ */
+const SECRET_OBJECT_FIELD_RE = /(?:owner[_-]?caller|credentials?|key[_-]?material)$/i;
 
 /**
  * Credential shapes in free text that keep their label and lose only the
@@ -307,7 +315,12 @@ export function redactSecretFields(value: JsonLike): JsonLike {
   const next: { [key: string]: JsonLike } = {};
   for (const [key, child] of Object.entries(value)) {
     const secret = SECRET_FIELD_RE.test(key) || (key === 'value' && namesSecret);
-    const scrubbed = typeof child === 'string' && secret ? REDACTED : redactSecretFields(child);
+    const collapseObject =
+      child !== null && typeof child === 'object' && SECRET_OBJECT_FIELD_RE.test(key);
+    const scrubbed =
+      collapseObject || (typeof child === 'string' && secret)
+        ? REDACTED
+        : redactSecretFields(child);
     if (scrubbed !== child) changed = true;
     next[key] = scrubbed;
   }

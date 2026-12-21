@@ -266,35 +266,42 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
         context.onProcessStarted && process.platform !== 'win32'
           ? createSpawnExecGate('codex', args, context.scratch)
           : null;
-      const child = execGate
-        ? spawnCli(execGate.command, execGate.args, spawnOpts)
-        : spawnCli('codex', args, spawnOpts);
-      child.unref();
-
-      if (child.pid === undefined) {
-        execGate?.cleanup();
-        throw new Error('Failed to obtain spawned Codex PID before broker registration.');
-      }
-
+      let child: ReturnType<typeof spawnCli> | undefined;
+      let gateReleased = false;
       try {
+        child = execGate
+          ? spawnCli(execGate.command, execGate.args, spawnOpts)
+          : spawnCli('codex', args, spawnOpts);
+        child.unref();
+
+        if (child.pid === undefined) {
+          throw new Error('Failed to obtain spawned Codex PID before broker registration.');
+        }
+
         if (context.onProcessStarted) {
           await context.onProcessStarted(child.pid);
         }
         if (execGate) {
           await execGate.release();
+          gateReleased = true;
         }
       } catch (regErr) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {
+        if (child?.pid !== undefined) {
           try {
-            child.kill('SIGKILL');
+            process.kill(-child.pid, 'SIGKILL');
           } catch {
-            // Child already exited.
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Child already exited.
+            }
           }
         }
-        execGate?.cleanup();
         throw regErr;
+      } finally {
+        if (!gateReleased) {
+          execGate?.cleanup();
+        }
       }
 
       this.processMap.set(instanceId, {

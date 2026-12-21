@@ -426,21 +426,7 @@ export const addCommand = defineCommand({
     // T944/T9072: --kind is canonical; wire format uses 'kind'.
     if (args.kind !== undefined) params['kind'] = args.kind;
     if (args.scope !== undefined) params['scope'] = args.scope;
-    if (args.severity !== undefined) {
-      params['severity'] = args.severity;
-      // T15383: brokerless human owner CLI severity path authenticates via the
-      // T15381 enrolled owner key (`ownerCaller`), never via missing env vars.
-      if (
-        !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
-        !process.env['CLEO_AGENT_ROLE'] &&
-        process.stdin.isTTY &&
-        process.stderr.isTTY
-      ) {
-        const { ownerCaller } = await import('../lib/owner-override-cap.js');
-        const { caller } = await ownerCaller('severity attestation');
-        params['ownerCaller'] = caller;
-      }
-    }
+    if (args.severity !== undefined) params['severity'] = args.severity;
     if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     // T1633: BRAIN duplicate-bypass flag
     if (args['force-duplicate'] !== undefined) params['forceDuplicate'] = args['force-duplicate'];
@@ -501,7 +487,27 @@ export const addCommand = defineCommand({
     }
     const parentInferenceMeta = inferred.parentInference;
 
-    const response = await dispatchRaw('mutate', 'tasks', 'add', params);
+    // T15383: brokerless human owner CLI severity path authenticates via the
+    // T15381 enrolled owner key passed OUT-OF-BAND via AsyncLocalStorage
+    // (`withOwnerCaller`), NEVER inside dispatch `params` (which sync to
+    // `tasks_audit_log`).
+    let response: Awaited<ReturnType<typeof dispatchRaw>>;
+    if (
+      args.severity !== undefined &&
+      !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+      !process.env['CLEO_AGENT_ROLE'] &&
+      process.stdin.isTTY &&
+      process.stderr.isTTY
+    ) {
+      const [{ ownerCaller }, { withOwnerCaller }] = await Promise.all([
+        import('../lib/owner-override-cap.js'),
+        import('@cleocode/core/internal'),
+      ]);
+      const { caller } = await ownerCaller('severity attestation');
+      response = await withOwnerCaller(caller, () => dispatchRaw('mutate', 'tasks', 'add', params));
+    } else {
+      response = await dispatchRaw('mutate', 'tasks', 'add', params);
+    }
 
     if (!response.success) {
       handleRawError(response, { command: 'add', operation: 'tasks.add' });

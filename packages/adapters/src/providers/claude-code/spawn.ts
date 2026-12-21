@@ -391,37 +391,44 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       const launchCommand = execGate ? execGate.command : spawnBuild.command;
       const launchArgs = execGate ? execGate.args : spawnBuild.args;
 
-      const child = nodeSpawn(launchCommand, launchArgs, spawnOpts);
-      // unref() so the parent process can exit without waiting for the child.
-      // The containment scope/pgid ensures the child tree can still be reaped.
-      child.unref();
-
-      if (child.pid === undefined) {
-        execGate?.cleanup();
-        throw new Error('Failed to obtain spawned child PID before broker registration.');
-      }
-
+      let child: ReturnType<typeof nodeSpawn> | undefined;
+      let gateReleased = false;
       try {
+        child = nodeSpawn(launchCommand, launchArgs, spawnOpts);
+        // unref() so the parent process can exit without waiting for the child.
+        // The containment scope/pgid ensures the child tree can still be reaped.
+        child.unref();
+
+        if (child.pid === undefined) {
+          throw new Error('Failed to obtain spawned child PID before broker registration.');
+        }
+
         if (leadMcp !== undefined) context.onLeadStarted?.(child.pid);
         if (context.onProcessStarted) {
           await context.onProcessStarted(child.pid);
         }
         if (execGate) {
           await execGate.release();
+          gateReleased = true;
         }
       } catch (regErr) {
-        try {
-          if (!isSystemd) process.kill(-child.pid, 'SIGKILL');
-          else child.kill('SIGKILL');
-        } catch {
+        if (child?.pid !== undefined) {
           try {
-            child.kill('SIGKILL');
+            if (!isSystemd) process.kill(-child.pid, 'SIGKILL');
+            else child.kill('SIGKILL');
           } catch {
-            // Child already exited.
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Child already exited.
+            }
           }
         }
-        execGate?.cleanup();
         throw regErr;
+      } finally {
+        if (!gateReleased) {
+          execGate?.cleanup();
+        }
       }
 
       // Resolve the ownership handle: for the pgid path the pgid is the same

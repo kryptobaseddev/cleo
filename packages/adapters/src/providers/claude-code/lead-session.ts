@@ -243,12 +243,6 @@ export function runInteractiveLead(
         : null;
     const launchCommand = execGate ? execGate.command : command;
     const launchArgs = execGate ? execGate.args : [...args];
-    const child = nodeSpawn(launchCommand, launchArgs, {
-      stdio: 'inherit',
-      detached: false,
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.env ? { env: opts.env } : {}),
-    });
     let settled = false;
     const fail = (err: unknown): void => {
       if (settled) return;
@@ -256,6 +250,19 @@ export function runInteractiveLead(
       execGate?.cleanup();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
+    let child: ReturnType<typeof nodeSpawn>;
+    try {
+      child = nodeSpawn(launchCommand, launchArgs, {
+        stdio: 'inherit',
+        detached: false,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+      });
+    } catch (spawnErr) {
+      // T15383: release scratch gate dir on any synchronous spawn throw.
+      fail(spawnErr);
+      return;
+    }
     child.once('error', fail);
     child.once('exit', (code) => {
       if (settled) return;

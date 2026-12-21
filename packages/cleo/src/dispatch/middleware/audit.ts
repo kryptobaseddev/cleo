@@ -13,6 +13,7 @@
  * @task T4844
  */
 
+import { redactAuditParams, redactJsonText } from '@cleocode/core/audit';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectInfoSync } from '@cleocode/core/project-info';
 import { resolveSessionIdFromEnv } from '@cleocode/core/sessions/session-id';
@@ -111,13 +112,14 @@ async function writeToSqlite(
     const { AuditLogInsertSchema } = await import('@cleocode/core/store/audit-log-schema');
     const { randomUUID } = await import('node:crypto');
 
+    const scrubbedDetails = redactJsonText(JSON.stringify(redactAuditParams(entry.params)));
     const payload = {
       id: randomUUID(),
       timestamp: entry.timestamp,
       action: entry.operation,
       taskId: entry.metadata.taskId ?? 'system',
       actor: entry.metadata.userId ?? 'agent',
-      detailsJson: JSON.stringify(entry.params),
+      detailsJson: scrubbedDetails,
       // Dispatch-level columns (ADR-019)
       domain: entry.domain,
       operation: entry.operation,
@@ -131,16 +133,18 @@ async function writeToSqlite(
       success: entry.result.success ? 1 : 0,
       source: entry.metadata.source,
       gateway: entry.metadata.gateway ?? null,
-      errorMessage: entry.error ?? null,
+      errorMessage: entry.error ? redactJsonText(entry.error) : null,
       afterJson:
         typeof entry.params['idempotencyKey'] === 'string' && response
-          ? JSON.stringify({
-              success: response.success,
-              ...(response.data !== undefined ? { data: response.data } : {}),
-              ...(response.page !== undefined ? { page: response.page } : {}),
-              ...(response.partial !== undefined ? { partial: response.partial } : {}),
-              ...(response.error !== undefined ? { error: response.error } : {}),
-            })
+          ? redactJsonText(
+              JSON.stringify({
+                success: response.success,
+                ...(response.data !== undefined ? { data: response.data } : {}),
+                ...(response.page !== undefined ? { page: response.page } : {}),
+                ...(response.partial !== undefined ? { partial: response.partial } : {}),
+                ...(response.error !== undefined ? { error: response.error } : {}),
+              }),
+            )
           : null,
       // Project correlation (T5337)
       projectHash: resolveProjectHash(),
@@ -187,23 +191,28 @@ export function createAudit(): Middleware {
     const config = getConfig();
     if (!config.auditLog) return response;
 
+    // T15383: redact secret-bearing params (password, token, secret, keyMaterial,
+    // ownerCaller, etc.) through the shared redaction helper BEFORE creating the
+    // audit entry, Pino log, or SQLite tasks_audit_log row (even on failure).
+    const safeParams = redactAuditParams(req.params || {});
+    const safeError = response.error?.message ? redactJsonText(response.error.message) : undefined;
     const entry: AuditEntry = {
       timestamp: new Date().toISOString(),
       sessionId: currentSessionId,
       domain: req.domain,
       operation: req.operation,
-      params: req.params || {},
+      params: safeParams,
       result: {
         success: response.success,
         exitCode: response.error?.exitCode || 0,
         duration: Date.now() - startTime,
       },
       metadata: {
-        taskId: (req.params?.taskId as string) || (req.params?.parent as string),
+        taskId: (safeParams.taskId as string) || (safeParams.parent as string),
         source: req.source,
         gateway: req.gateway as 'mutate' | 'query',
       },
-      error: response.error?.message,
+      error: safeError,
     };
 
     // Pino structured log (immediate, non-blocking)
