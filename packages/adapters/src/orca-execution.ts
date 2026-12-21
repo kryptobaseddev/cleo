@@ -216,8 +216,9 @@ export class OrcaExecutionError extends Error {
 }
 
 /** Bounded argv-only process runner; stdin carries the prepared prompt unchanged. */
-export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input) =>
+export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input, extraEnv) =>
   new Promise((resolve) => {
+    const baseEnv = stripSigningSecrets(process.env);
     const child = execFile(
       executable,
       [...args],
@@ -226,8 +227,9 @@ export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input) 
         encoding: 'utf8',
         timeout: 90_000,
         maxBuffer: 4 * 1024 * 1024,
-        // T15383: never leak parent or admin signing tokens into Orca CLI subprocesses.
-        env: stripSigningSecrets(process.env),
+        // T15383: never leak parent or admin signing tokens into Orca CLI subprocesses;
+        // forward non-secret signing broker address when supplied for the launched worker.
+        env: extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv,
       },
       (error, stdout, stderr) =>
         resolve({
@@ -1238,10 +1240,14 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
     try {
       await this.verifyRuntime(launch.projectRoot, attempt.context, launch.model !== undefined);
       sent = true;
+      const extraEnv = launch.signingBrokerSocket
+        ? { CLEO_SIGNING_BROKER_SOCKET: launch.signingBrokerSocket }
+        : undefined;
       const reply = await this.invoke(
         args,
         launch.projectRoot,
         binding.orcaTaskId ? undefined : launch.prompt,
+        extraEnv,
       );
       if (
         requestId &&
@@ -1586,19 +1592,23 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
     return reply;
   }
 
-  private async invoke(args: string[], cwd: string, input?: string): Promise<OrcaCommandReply> {
-    const result: OrcaCommandResult = await this.runner(
-      this.executable,
-      [
-        ...args,
-        '--environment',
-        'local',
-        '--json',
-        ...(args[0] === 'orchestration' ? ['--full'] : []),
-      ],
-      cwd,
-      input,
-    );
+  private async invoke(
+    args: string[],
+    cwd: string,
+    input?: string,
+    extraEnv?: Readonly<Record<string, string>>,
+  ): Promise<OrcaCommandReply> {
+    const fullArgs = [
+      ...args,
+      '--environment',
+      'local',
+      '--json',
+      ...(args[0] === 'orchestration' ? ['--full'] : []),
+    ];
+    const result: OrcaCommandResult =
+      extraEnv !== undefined
+        ? await this.runner(this.executable, fullArgs, cwd, input, extraEnv)
+        : await this.runner(this.executable, fullArgs, cwd, input);
     if (result.stdout.length > MAX_RECEIPT_LENGTH) {
       throw new OrcaExecutionError(
         'E_ORCA_RECEIPT',

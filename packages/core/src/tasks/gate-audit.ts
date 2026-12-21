@@ -54,6 +54,14 @@ export interface GateAuditRecord {
   passed: boolean;
   /** True when CLEO_OWNER_OVERRIDE was set. */
   override: boolean;
+  /**
+   * Cryptographic attestation status of this audit record (T15383):
+   * - `'broker-attested'`: signed by an authenticated per-session signing broker.
+   * - `'owner-approved'`: authorized via T15381 cryptographic owner approval / key.
+   * - `'unattested'`: written without a signing broker or owner proof (missing
+   *   agent env NEVER implies owner and is never counted as an agent attestation).
+   */
+  attestation?: 'broker-attested' | 'owner-approved' | 'unattested';
 }
 
 /**
@@ -154,7 +162,11 @@ export async function appendGateAuditLine(
 ): Promise<void> {
   const path = getGateAuditPath(projectRoot);
   await mkdir(dirname(path), { recursive: true });
-  const line = `${JSON.stringify(record)}\n`;
+  const stamped: GateAuditRecord = {
+    ...record,
+    attestation: record.attestation ?? 'unattested',
+  };
+  const line = `${JSON.stringify(stamped)}\n`;
   await appendFile(path, line, { encoding: 'utf-8' });
 }
 
@@ -249,7 +261,8 @@ export async function appendSignedGateAuditLine(
   record: GateAuditRecord,
   signer?: SigningBrokerClient,
 ): Promise<AuditSignature> {
-  const canonical = canonicalJson(record);
+  const attestedRecord: GateAuditRecord = { ...record, attestation: 'broker-attested' };
+  const canonical = canonicalJson(attestedRecord);
   const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
     '../identity/signing-broker.js'
   );
@@ -278,7 +291,7 @@ export async function appendSignedGateAuditLine(
     signedAt: envSig.signedAt,
   };
 
-  const signed: SignedGateAuditRecord = { ...record, _sig: signature };
+  const signed: SignedGateAuditRecord = { ...attestedRecord, _sig: signature };
 
   const path = getGateAuditPath(projectRoot);
   await mkdir(dirname(path), { recursive: true });
@@ -318,8 +331,10 @@ export interface AuditHistoryReport {
    * `registry` is provided, also matched the registered session public key).
    */
   verified: number;
-  /** Entries with no `_sig` field (legacy / backwards-compat). */
+  /** Entries with no `_sig` field (legacy / unattested). */
   unsigned: number;
+  /** Entries explicitly labelled `attestation: 'unattested'` or lacking a signature (T15383). */
+  unattested: number;
   /** Signed entries verified AND attributed to one registered session (T15383). */
   attributed: number;
   /** Signed entries that could not be attributed to a registered session (T15383). */
@@ -341,6 +356,12 @@ export interface VerifyAuditHistoryOptions {
    * cross-agent signatures.
    */
   readonly registry?: SessionIdentityLookup;
+  /**
+   * When true, refuse (throw `SigningBrokerError('E_SIGNING_BROKER_REQUIRED')`)
+   * if any gate audit entry is unattested or fails signature/session attribution
+   * (T15383).
+   */
+  readonly requireAttestation?: boolean;
 }
 
 /**
@@ -382,6 +403,7 @@ export async function verifyAuditHistory(
       signed: 0,
       verified: 0,
       unsigned: 0,
+      unattested: 0,
       attributed: 0,
       unattributed: 0,
       attributionFailures: [],
@@ -393,6 +415,7 @@ export async function verifyAuditHistory(
     signed: 0,
     verified: 0,
     unsigned: 0,
+    unattested: 0,
     attributed: 0,
     unattributed: 0,
     attributionFailures: [],
@@ -431,7 +454,16 @@ export async function verifyAuditHistory(
       const record = rest as GateAuditRecord;
       const canonical = canonicalJson(record);
 
-      if (registry !== undefined) {
+      if (record.attestation === 'unattested') {
+        report.unattested += 1;
+        report.unattributed += 1;
+        report.attributionFailures.push({
+          line: i + 1,
+          taskId: record.taskId,
+          reason: 'unregistered_session',
+          detail: 'Audit record is explicitly marked unattested and never counts as attested.',
+        });
+      } else if (registry !== undefined) {
         const { attributeSignatureWithRegistry } = await import('../identity/signing-broker.js');
         const attribution = await attributeSignatureWithRegistry(
           canonical,
@@ -459,8 +491,26 @@ export async function verifyAuditHistory(
         report.unattributed += 1;
       }
     } else {
+      const record = parsed as GateAuditRecord;
       report.unsigned += 1;
+      if (record.attestation !== 'owner-approved') {
+        report.unattested += 1;
+      }
     }
+  }
+
+  if (
+    options.requireAttestation &&
+    (report.unattested > 0 ||
+      report.attributionFailures.length > 0 ||
+      report.verified < report.signed)
+  ) {
+    const { SigningBrokerError } = await import('../identity/signing-broker.js');
+    // @sync-invariant none:local-only read-only attestation enforcement check
+    throw new SigningBrokerError(
+      'E_SIGNING_BROKER_REQUIRED',
+      `E_SIGNING_BROKER_REQUIRED: audit history contains unattested or unverified gate entries (unattested=${report.unattested}, attributionFailures=${report.attributionFailures.length}, signed=${report.signed}, verified=${report.verified}).`,
+    );
   }
 
   return report;

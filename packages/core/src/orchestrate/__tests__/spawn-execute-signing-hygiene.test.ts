@@ -288,6 +288,11 @@ describe('orchestrateSpawn & orchestrateSpawnExecute process-tree registration &
     });
     expect(res.success).toBe(true);
     expect(launchRoutedOrcaWorker).toHaveBeenCalledTimes(1);
+    // Finding 4: CLEO_SIGNING_BROKER_SOCKET is forwarded into launchRoutedOrcaWorker.
+    const launchArg = launchRoutedOrcaWorker.mock.calls[0]?.[0] as
+      | { signingBrokerSocket?: string }
+      | undefined;
+    expect(launchArg?.signingBrokerSocket).toBe(socketPath);
 
     // The Orca-dispatched worker (process.pid) can now sign directly via the broker — as its OWN worker key, NOT the lead!
     const workerClient = new SigningBrokerClient({ socketPath });
@@ -296,6 +301,20 @@ describe('orchestrateSpawn & orchestrateSpawnExecute process-tree registration &
     expect(workerSig.pub).not.toBe(leadId.identity.pubkeyHex);
     expect(workerSig.sessionId).not.toBe(leadId.identity.sessionId);
     void uid;
+  });
+
+  it('fails the spawn instead of swallowing errors when signing-broker root registration fails (T15383)', async () => {
+    if (process.platform === 'win32') return;
+    const socketPath = join(sockDir, 'fail-reg-broker', 'broker.sock');
+    broker = await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
+
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    // Supply a WRONG adminToken so broker root registration rejects with E_SIGNING_ADMIN_REQUIRED.
+    const res = await orchestrateSpawnExecute('T001', 'fake-adapter', undefined, env.tempDir, 0, {
+      skipSessionCheck: true,
+      signingBroker: { socketPath, adminToken: 'wrong-admin-token-0000000000' },
+    });
+    expect(res.success).toBe(false);
   });
 
   it('orchestrateSpawn JSON payload never leaks signing tokens in data.worktreeEnv', async () => {

@@ -42,12 +42,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { orcaLeadEnv } from '../../../../adapters/src/providers/claude-code/lead-mcp.js';
 import { spawnCli } from '../../../../adapters/src/providers/shared/cli-spawn.js';
 import {
+  createSpawnExecGate,
   mergeSanitizedChildEnv,
   stripSigningSecrets,
 } from '../../../../adapters/src/providers/shared/signing-env.js';
 import { readAuditLog, writeAuditEntry } from '../../docs/docs-audit.js';
 import { orchestrateLead } from '../../orchestrate/lead.js';
-import { readLeadRecord } from '../../orchestrate/lead-records.js';
+import { readLeadRecord, reapDeadLeads, writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { evidenceCacheKeyPath } from '../../tasks/gate-result-cache.js';
@@ -245,9 +246,10 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     expect(statSync(dirname(observedSocketPath!)).mode & 0o777).toBe(0o700);
     expect(statSync(observedSocketPath!).mode & 0o777).toBe(0o600);
 
-    // Lead record persists brokerSocketPath + brokerPid for reaping.
+    // Lead record persists brokerSocketPath + brokerPid + brokerStartTime for safe reaping.
     const record = readLeadRecord(dbEnv.tempDir, 'T501');
     expect(record?.brokerSocketPath).toBe(observedSocketPath);
+    expect(record?.brokerStartTime).toBeTruthy();
 
     // The running detached lead can ping and sign AFTER orchestrateLead returned (zero bearer tokens!).
     const leadClient = new SigningBrokerClient({ socketPath: observedSocketPath! });
@@ -360,15 +362,197 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     expect(registered).not.toBeNull();
     expect(registered!.env).toEqual({ [SIGNING_BROKER_SOCKET_ENV]: socketPath });
 
-    // Duplicate registration returns null cleanly.
-    const dup = await registerSpawnSigningRoot({
-      sessionId: 'ses_warm_worker',
-      agentId: 'warm-worker',
-      role: 'worker',
-      rootPid: process.pid,
-      rootStartTime: rootStartTime!,
+    // Duplicate registration FAILS CLOSED (never swallowed as null).
+    await expect(
+      registerSpawnSigningRoot({
+        sessionId: 'ses_warm_worker',
+        agentId: 'warm-worker',
+        role: 'worker',
+        rootPid: process.pid,
+        rootStartTime: rootStartTime!,
+      }),
+    ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_EXISTS' });
+  });
+
+  it('pre-exec spawn gate holds child before target exec, kills on registration failure, and preserves PID on release (T15383)', async () => {
+    if (process.platform === 'win32') return;
+    const markerFile = join(tmpDir, 'target-executed.txt');
+
+    // Case 1: registration fails -> kill paused child BEFORE target binary runs; markerFile is never created.
+    const gateFail = createSpawnExecGate(process.execPath, [
+      '-e',
+      `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`,
+      markerFile,
+    ]);
+    const failingChild = spawnCli(gateFail.command, gateFail.args, { stdio: 'ignore' });
+    expect(typeof failingChild.pid).toBe('number');
+    // Simulate broker registration failure before releasing the gate.
+    failingChild.kill('SIGKILL');
+    await new Promise<void>((resolve) => failingChild.once('exit', () => resolve()));
+    gateFail.cleanup();
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Case 2: registration succeeds -> release gate -> target execs in-place with the EXACT SAME PID!
+    const gateOk = createSpawnExecGate(process.execPath, [
+      '-e',
+      `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`,
+      markerFile,
+    ]);
+    const okChild = spawnCli(gateOk.command, gateOk.args, { stdio: 'ignore' });
+    const spawnedPid = okChild.pid!;
+    // While held behind the gate, target has not executed yet.
+    expect(existsSync(markerFile)).toBe(false);
+    gateOk.release();
+    await new Promise<void>((resolve) => okChild.once('exit', () => resolve()));
+    gateOk.cleanup();
+    expect(existsSync(markerFile)).toBe(true);
+    expect(readFileSync(markerFile, 'utf8')).toBe(String(spawnedPid));
+  });
+
+  it('reapDeadLeads verifies brokerStartTime before sending SIGTERM (refuses missing or recycled PIDs)', async () => {
+    const fakeProj = join(tmpDir, 'reap-proj');
+    mkdirSync(join(fakeProj, '.cleo'), { recursive: true });
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const noopMbx = {
+      available: async () => true,
+      send: async () => ({ ok: false as const, warning: 'noop' }),
+      inbox: async () => ({ ok: false as const, warning: 'noop' }),
+      status: async () => ({ ok: false as const, warning: 'noop' }),
+      holder: async () => ({ ok: true as const, value: null }),
+      claim: async (name: string) => ({
+        ok: true as const,
+        value: { name, state: 'bound' as const, unread: 0 },
+      }),
+      release: async () => ({
+        ok: true as const,
+        value: { name: null, state: 'unbound' as const, unread: 0 },
+      }),
+    };
+    const commonBase = {
+      processes: [{ role: 'lead' as const, pid: 90001, startedAt: '100' }],
+      mode: 'detached' as const,
+      cleoSessionId: 'ses_dead_lead',
+      providerSessionId: 'prov_dead',
+      providerCli: 'claude',
+      mailbox: null,
+      tempDir: null,
+      startedAt: new Date().toISOString(),
+    };
+
+    // 1. Missing brokerStartTime -> MUST NOT kill brokerPid!
+    writeLeadRecord(fakeProj, {
+      ...commonBase,
+      epicId: 'T701',
+      brokerPid: 91001,
     });
-    expect(dup).toBeNull();
+    // 2. Recycled brokerPid (probe returns different startTime) -> MUST NOT kill brokerPid!
+    writeLeadRecord(fakeProj, {
+      ...commonBase,
+      epicId: 'T702',
+      brokerPid: 91002,
+      brokerStartTime: '1797858505.000100',
+    });
+    // 3. Matching brokerStartTime -> sends SIGTERM to brokerPid!
+    writeLeadRecord(fakeProj, {
+      ...commonBase,
+      epicId: 'T703',
+      brokerPid: 91003,
+      brokerStartTime: '1797858505.000200',
+    });
+
+    await reapDeadLeads(fakeProj, {
+      mbxClient: noopMbx,
+      readSession: async (id) =>
+        ({ id, status: 'ended' }) as Awaited<
+          ReturnType<NonNullable<Parameters<typeof reapDeadLeads>[1]>['readSession']>
+        >,
+      probe: (pid) => {
+        if (pid === 91001) return { alive: true, startedAt: '1797858505.000050' };
+        if (pid === 91002) return { alive: true, startedAt: '1797858505.999999' }; // recycled!
+        if (pid === 91003) return { alive: true, startedAt: '1797858505.000200' }; // exact match!
+        return { alive: false, startedAt: null };
+      },
+    });
+
+    expect(killSpy).toHaveBeenCalledTimes(1);
+    expect(killSpy).toHaveBeenCalledWith(91003, 'SIGTERM');
+  });
+
+  it('interactive lead cleans up its signing broker on SIGINT/SIGTERM (T15383)', async () => {
+    if (process.platform === 'win32') return;
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    dbEnv = await createTestDb();
+    vi.stubEnv('CLEO_HOME', join(tmpDir, 'cleo-home-sig'));
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '');
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+
+    const cfgPath = join(dbEnv.cleoDir, 'config.json');
+    const existingCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    existingCfg['orchestrate'] = {
+      leadWorker: { v1: true },
+      leadMailbox: { name: 'testlead-sig', projectId: 'p1', cli: 'claude' },
+    };
+    writeFileSync(cfgPath, JSON.stringify(existingCfg));
+    await seedTasks(dbEnv.accessor, [
+      { id: 'T502', title: 'Interactive SIGINT cleanup epic', type: 'epic', status: 'active' },
+    ]);
+    await dbEnv.accessor.upsertSingleSession({
+      id: 'ses_20261221120000_orch03',
+      name: 'orchestrator',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221120000_orch03');
+
+    let observedSocketPath: string | null = null;
+    let sigintListenerAdded = false;
+    let sigtermListenerAdded = false;
+    const beforeSigint = process.listenerCount('SIGINT');
+    const beforeSigterm = process.listenerCount('SIGTERM');
+    const refused = { ok: false as const, warning: 'offline-test' };
+
+    const result = await orchestrateLead('T502', {
+      projectRoot: dbEnv.tempDir,
+      mbxClient: {
+        available: async () => true,
+        send: async () => refused,
+        inbox: async () => refused,
+        status: async () => refused,
+        holder: async () => ({ ok: true as const, value: null }),
+        claim: async (name) => ({
+          ok: true as const,
+          value: { name, state: 'bound' as const, unread: 0 },
+        }),
+        release: async () => ({
+          ok: true as const,
+          value: { name: null, state: 'unbound' as const, unread: 0 },
+        }),
+      },
+      spawn: async (_taskId, _adapter, _proto, _root, _tier, opts) => {
+        observedSocketPath = opts?.signingBroker?.socketPath ?? null;
+        sigintListenerAdded = process.listenerCount('SIGINT') === beforeSigint + 1;
+        sigtermListenerAdded = process.listenerCount('SIGTERM') === beforeSigterm + 1;
+        // Invoke the newly installed SIGTERM handler directly and verify broker closes immediately.
+        const listeners = process.listeners('SIGTERM');
+        const handler = listeners[listeners.length - 1] as (() => void) | undefined;
+        handler?.();
+        await new Promise((r) => setTimeout(r, 80));
+        return { success: true, data: { status: 'completed' } };
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(sigintListenerAdded).toBe(true);
+    expect(sigtermListenerAdded).toBe(true);
+    // Listeners removed cleanly in finally.
+    expect(process.listenerCount('SIGINT')).toBe(beforeSigint);
+    expect(process.listenerCount('SIGTERM')).toBe(beforeSigterm);
+    expect(observedSocketPath).not.toBeNull();
+    expect(existsSync(observedSocketPath!)).toBe(false);
+    expect(existsSync(dirname(observedSocketPath!))).toBe(false);
   });
 
   it('AC3: docs-audit .audit-secret and gate-runner evidence-cache.key refuse loose 0644 permissions and symlinks', async () => {

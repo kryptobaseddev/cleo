@@ -30,7 +30,7 @@ import { OrcaExecutionError } from '../../orca-execution.js';
 import { buildAgentSpawnArgs } from '../shared/agent-spawn-wrapper.js';
 import { leadDeniedTools } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
-import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
 import {
   type LeadMcpSetup,
   orcaLeadEnv,
@@ -370,15 +370,47 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       const optionsEnv = context.options?.env as Record<string, string> | undefined;
       spawnOpts.env = mergeSanitizedChildEnv(process.env, optionsEnv);
 
-      const child = nodeSpawn(spawnBuild.command, spawnBuild.args, spawnOpts);
+      // T15383: pre-register before exec. When a signing broker registration
+      // callback (`onProcessStarted`) is supplied on POSIX, spawn the child
+      // behind a pre-exec release-file gate (preserving PID + startTime across
+      // `exec "$@"`), register the root PID first, then release; on failure,
+      // SIGKILL the child and fail the spawn without swallowing the error.
+      const execGate =
+        context.onProcessStarted && process.platform !== 'win32'
+          ? createSpawnExecGate(spawnBuild.command, spawnBuild.args)
+          : null;
+      const launchCommand = execGate ? execGate.command : spawnBuild.command;
+      const launchArgs = execGate ? execGate.args : spawnBuild.args;
+
+      const child = nodeSpawn(launchCommand, launchArgs, spawnOpts);
       // unref() so the parent process can exit without waiting for the child.
       // The containment scope/pgid ensures the child tree can still be reaped.
       child.unref();
-      // T14363 + T15383: register the launched root process pid with the lead
-      // record and signing broker as soon as it exists.
-      if (child.pid !== undefined) {
+
+      if (child.pid === undefined) {
+        execGate?.cleanup();
+        throw new Error('Failed to obtain spawned child PID before broker registration.');
+      }
+
+      try {
         if (leadMcp !== undefined) context.onLeadStarted?.(child.pid);
-        await context.onProcessStarted?.(child.pid);
+        if (context.onProcessStarted) {
+          await context.onProcessStarted(child.pid);
+        }
+        execGate?.release();
+      } catch (regErr) {
+        try {
+          if (!isSystemd) process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Child already exited.
+          }
+        }
+        execGate?.cleanup();
+        throw regErr;
       }
 
       // Resolve the ownership handle: for the pgid path the pgid is the same
@@ -402,8 +434,10 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       }
 
       const capturedTmpFile = tmpFile;
+      const capturedGate = execGate;
       child.on('exit', async () => {
         this.processMap.delete(instanceId);
+        capturedGate?.cleanup();
         await removeSpawnPromptFile(capturedTmpFile);
       });
 

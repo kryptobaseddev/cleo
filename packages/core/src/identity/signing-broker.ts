@@ -363,6 +363,18 @@ export class SigningBroker implements SessionIdentityLookup {
         if (matchedSessionId !== undefined) {
           const identity = this.#identities.get(matchedSessionId);
           if (identity) {
+            // T15383: A caller whose nearest registered ancestor is a lead (or
+            // orchestrator/owner) NEVER inherits the lead identity unless the
+            // caller IS that exact process (`hop === 0`, verified by pid +
+            // startTime). Prevents an unregistered child/worker from inheriting
+            // lead authority during spawn or on registration failure.
+            if (REGISTRAR_ROLES.has(identity.role) && hop > 0) {
+              // @sync-invariant none:local-only lead identity cannot be inherited by child processes
+              throw new SigningBrokerError(
+                'E_SIGNING_UNAUTHORIZED',
+                `E_SIGNING_UNAUTHORIZED: caller pid=${verifiedPeer.pid} is a descendant of ${identity.role} root pid=${identity.rootPid} and has no registered worker root; lead signing identity cannot be inherited by child processes.`,
+              );
+            }
             return identity;
           }
         }
@@ -692,12 +704,34 @@ export class SigningBroker implements SessionIdentityLookup {
     } else {
       const caller = await this.resolveIdentityForPeer(verifiedPeer);
       const requested = targetSessionId?.trim() ?? caller.sessionId;
-      if (requested !== caller.sessionId && !REGISTRAR_ROLES.has(caller.role)) {
-        // @sync-invariant none:local-only non-admin session cannot revoke another session
-        throw new SigningBrokerError(
-          'E_SIGNING_ADMIN_REQUIRED',
-          `E_SIGNING_ADMIN_REQUIRED: session '${caller.sessionId}' cannot revoke session '${requested}'.`,
-        );
+      if (requested !== caller.sessionId) {
+        if (!REGISTRAR_ROLES.has(caller.role)) {
+          // @sync-invariant none:local-only non-admin session cannot revoke another session
+          throw new SigningBrokerError(
+            'E_SIGNING_ADMIN_REQUIRED',
+            `E_SIGNING_ADMIN_REQUIRED: session '${caller.sessionId}' cannot revoke session '${requested}'.`,
+          );
+        }
+        const target = this.#identities.get(requested);
+        if (!target) {
+          // @sync-invariant none:local-only session existence check is device-local
+          throw new SigningBrokerError(
+            'E_SIGNING_SESSION_NOT_FOUND',
+            `E_SIGNING_SESSION_NOT_FOUND: unknown session '${requested}'.`,
+          );
+        }
+        // T15383: scope lead revocations strictly to the lead's OWN children
+        // (matching `parentSessionId` and non-registrar child role).
+        if (
+          caller.role === 'lead' &&
+          (target.parentSessionId !== caller.sessionId || !LEAD_CHILD_ROLES.has(target.role))
+        ) {
+          // @sync-invariant none:local-only lead may revoke only its own child sessions
+          throw new SigningBrokerError(
+            'E_SIGNING_ADMIN_REQUIRED',
+            `E_SIGNING_ADMIN_REQUIRED: lead session '${caller.sessionId}' may revoke only its own child sessions, not '${requested}'.`,
+          );
+        }
       }
       sessionId = requested;
     }

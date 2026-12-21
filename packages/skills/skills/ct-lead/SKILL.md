@@ -26,18 +26,23 @@ Coded refusal diagnostics survive separately bundled provider entrypoints.
 
 `orchestrateLead` hosts one in-memory signing broker per lead in a private
 `0o700` directory (`broker.sock` at `0o600`, kept alive across `--detached`
-leads via `spawnDetachedSigningBroker` + `watchRoot` and removed on exit).
-The broker keeps private Ed25519 keys strictly in broker RAM (never in
-`.cleo/keys/` or a same-user-readable keychain) and binds each session's
-identity to its harness root process `(rootPid, rootStartTime)` rather than a
-bearer token in env (`CLEO_SIGNING_BROKER_SOCKET` is purely an address). On
-every signing request, the broker resolves exact OS peer credentials and walks
-`pid -> ppid` checking start time on every hop so consecutive `cleo`
-subprocesses from one worker sign as that worker while siblings, racing
-unregistered processes, and recycled PIDs are refused. On a single OS user
-account, a separate OS user per agent remains the only hard guarantee against
-OS-level tracing; process-tree-bound broker custody, start-time verification on
-every hop, and fail-closed agent signing are what this boundary enforces.
+leads via `spawnDetachedSigningBroker` + `watchRoot`, cleaned up on interactive
+`SIGINT`/`SIGTERM` and exit, and reaped only after verifying `brokerStartTime`
+before `SIGTERM`). The broker keeps private Ed25519 keys strictly in broker RAM
+(never in `.cleo/keys/` or a same-user-readable keychain) and binds each
+session's identity to its harness root process `(rootPid, rootStartTime)`
+pre-registered before exec rather than a bearer token in env
+(`CLEO_SIGNING_BROKER_SOCKET` is purely an address). On every signing request,
+the broker resolves exact OS peer credentials and walks `pid -> ppid` checking
+exact kernel start time (Linux monotonic ticks / macOS `PROC_PIDTBSDINFO`
+microseconds, zero tolerance) on every hop so consecutive `cleo` subprocesses
+from one worker sign as that worker while siblings, unregistered children of
+the lead (`hop > 0` never inherits lead identity), racing processes, and
+recycled PIDs are refused. Lead revocations are scoped strictly to the lead's
+own child sessions. Missing agent env means `unattested` (never owner); owner
+authority comes only from the T15381 owner-approval/key path. On a single OS
+user account, a separate OS user per agent remains the only hard guarantee
+against OS-level tracing.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 

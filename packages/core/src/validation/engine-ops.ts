@@ -362,11 +362,24 @@ export interface GateVerifyParams {
    * skipped.
    */
   preview?: boolean;
+  /**
+   * When true, refuse unattested gate writes (missing signing broker AND no
+   * verified T15381 owner approval/override). Missing agent env NEVER counts
+   * as owner authority (T15383).
+   */
+  requireAttestation?: boolean;
 }
 
 export interface GateVerifyResult {
   /** Coverage assessed when evidence is recorded, independent of gate success. */
   knowledgeCoverage?: KnowledgeCoverage;
+  /**
+   * Cryptographic attestation class recorded for this write (T15383):
+   * - `'broker-attested'`: signed by an authenticated per-session signing broker.
+   * - `'owner-approved'`: authorized via T15381 owner approval or owner-marked TTY override.
+   * - `'unattested'`: no signing broker and no T15381 owner proof (missing env NEVER implies owner).
+   */
+  attestation?: 'broker-attested' | 'owner-approved' | 'unattested';
   taskId: string;
   title?: string;
   status?: string;
@@ -1315,11 +1328,23 @@ export async function validateGateVerify(
       });
 
     // T15383: fail closed BEFORE persisting any gate mutation when an agent
-    // write cannot reach an authenticated signing broker — never warn and
-    // proceed unsigned, and never fall back to the shared project key.
+    // write (or any attestation-required write) cannot reach an authenticated
+    // signing broker. Missing agent env (`env -u CLEO_AGENT_ROLE -u
+    // CLEO_SIGNING_BROKER_SOCKET`) NEVER proves owner identity: without a
+    // broker or verified T15381 owner approval/override it is recorded as
+    // `'unattested'` (never signed with `.cleo/keys/cleo-identity.json`, never
+    // counted as an agent attestation, and refused whenever attestation is
+    // required).
     let activeAuditBroker: import('../identity/signing-broker.js').SigningBrokerClient | null =
       null;
     let isAgentAuditWrite = false;
+    let auditAttestation: 'broker-attested' | 'owner-approved' | 'unattested' = 'unattested';
+    const explicitBrokerSocket = Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim());
+    const requireAttestation =
+      params.requireAttestation === true || process.env['CLEO_REQUIRE_ATTESTATION'] === '1';
+    const isVerifiedOwnerApproval = Boolean(
+      override.override && authority.requested && authority.allowed,
+    );
     if (action && action !== 'view') {
       const { isAgentRoleForbidden } = await import('../security/owner-override-auth.js');
       const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
@@ -1327,10 +1352,33 @@ export async function validateGateVerify(
       );
       isAgentAuditWrite = Boolean(process.env['CLEO_AGENT_ROLE']?.trim()) || isAgentRoleForbidden();
       activeAuditBroker = resolveBrokerClientFromEnv(process.env, {
-        allowDefaultSocket: isAgentAuditWrite,
+        allowDefaultSocket: true,
       });
-      if (isAgentAuditWrite) {
-        if (!activeAuditBroker) {
+      if (activeAuditBroker !== null) {
+        try {
+          await activeAuditBroker.whoami();
+          auditAttestation = 'broker-attested';
+        } catch (err) {
+          if (
+            isAgentAuditWrite ||
+            explicitBrokerSocket ||
+            (requireAttestation && !isVerifiedOwnerApproval)
+          ) {
+            const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
+            const message = err instanceof Error ? err.message : String(err);
+            // @sync-invariant none:local-only fail-closed broker authentication check for gate verification
+            return engineError(code, message, {
+              exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+              fix: 'Ensure the signing broker is running and this agent root process is registered before writing verification gates.',
+            });
+          }
+          // Caller has no agent env, no explicit socket, and isn't registered
+          // on an unrelated default broker: fall through to unattested / owner-approved.
+          activeAuditBroker = null;
+        }
+      }
+      if (activeAuditBroker === null) {
+        if (isAgentAuditWrite) {
           // @sync-invariant none:local-only fail-closed broker check for agent gate verification
           return engineError(
             'E_SIGNING_BROKER_REQUIRED',
@@ -1341,16 +1389,21 @@ export async function validateGateVerify(
             },
           );
         }
-        try {
-          await activeAuditBroker.whoami();
-        } catch (err) {
-          const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
-          const message = err instanceof Error ? err.message : String(err);
-          // @sync-invariant none:local-only fail-closed broker authentication check for agent gate verification
-          return engineError(code, message, {
-            exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
-            fix: 'Ensure the signing broker is running and this agent root process is registered before writing verification gates.',
-          });
+        if (isVerifiedOwnerApproval) {
+          auditAttestation = 'owner-approved';
+        } else {
+          auditAttestation = 'unattested';
+          if (requireAttestation) {
+            // @sync-invariant none:local-only fail-closed attestation check when caller has neither broker nor T15381 owner proof
+            return engineError(
+              'E_SIGNING_BROKER_REQUIRED',
+              'E_SIGNING_BROKER_REQUIRED: unattested gate verification refused; missing agent env is unattested (never owner) and never falls back to .cleo/keys/cleo-identity.json.',
+              {
+                exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+                fix: 'Authenticate through the signing broker (CLEO_SIGNING_BROKER_SOCKET) or the T15381 owner-approval path (CLEO_OWNER_APPROVAL / owner-marked TTY override).',
+              },
+            );
+          }
         }
       }
     }
@@ -1391,6 +1444,7 @@ export async function validateGateVerify(
         sessionId,
         passed: verification.passed,
         override: override.override,
+        attestation: auditAttestation,
       };
 
       const writeGateAudit = async (entry: Parameters<typeof appendGateAuditLine>[1]) => {
@@ -1420,14 +1474,14 @@ export async function validateGateVerify(
         }
       };
 
-      if (isAgentAuditWrite) {
+      if (isAgentAuditWrite || explicitBrokerSocket || requireAttestation) {
         try {
           await writeAllGateAudits();
         } catch (err) {
           const { SigningBrokerError } = await import('../identity/signing-broker.js');
           const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
           const message = err instanceof Error ? err.message : String(err);
-          // @sync-invariant none:local-only fail-closed signed gate audit enforcement for agent writes
+          // @sync-invariant none:local-only fail-closed signed gate audit enforcement
           return engineError(code, message, {
             exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
             fix: 'Ensure the signing broker is running and reachable for this agent process tree.',
@@ -1436,7 +1490,7 @@ export async function validateGateVerify(
       }
 
       try {
-        if (!isAgentAuditWrite) {
+        if (!(isAgentAuditWrite || explicitBrokerSocket || requireAttestation)) {
           await writeAllGateAudits();
         }
         if (override.override && action !== 'reset') {
@@ -1516,6 +1570,7 @@ export async function validateGateVerify(
       requiredGates: configGates,
       missingGates: missing,
       action,
+      ...(action !== 'view' ? { attestation: auditAttestation } : {}),
     };
 
     if (action === 'set_gate') {

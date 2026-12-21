@@ -315,6 +315,7 @@ export async function orchestrateLead(
   // `spawnDetachedSigningBroker` so the broker survives CLI exit and closes
   // automatically once the lead root process exits (watched via `watchRoot`).
   let leadBroker: SigningBrokerServerHandle | null = null;
+  let leadBrokerStartTime: string | null = null;
   if (!process.env['CLEO_SIGNING_BROKER_SOCKET']) {
     try {
       const { spawnDetachedSigningBroker, startSigningBrokerServer } = await import(
@@ -330,8 +331,11 @@ export async function orchestrateLead(
         mode === 'detached'
           ? await spawnDetachedSigningBroker({ socketPath })
           : await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
+      const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+      leadBrokerStartTime = (await readProcessStartTimeForBroker(leadBroker.pid)) ?? null;
     } catch {
       leadBroker = null;
+      leadBrokerStartTime = null;
     }
   }
   const closeLeadBroker = async (): Promise<void> => {
@@ -342,13 +346,14 @@ export async function orchestrateLead(
   };
   const bindLeadRootOnBroker = async (pid: number): Promise<void> => {
     if (!leadBroker) return;
+    const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+    const startTime = await readProcessStartTimeForBroker(pid);
+    if (!startTime) return;
+    const held = state.record;
+    const cleoSessionId = held?.cleoSessionId ?? sessionId;
+    const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
+    const { SigningBrokerError } = await import('../identity/signing-broker.js');
     try {
-      const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
-      const startTime = (await readProcessStartTimeForBroker(pid)) ?? readProcessStartTime(pid);
-      if (!startTime) return;
-      const held = state.record;
-      const cleoSessionId = held?.cleoSessionId ?? sessionId;
-      const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
       await registerSpawnSigningRoot({
         sessionId: cleoSessionId,
         agentId: `lead-${epicId.toLowerCase()}`,
@@ -359,10 +364,13 @@ export async function orchestrateLead(
         socketPath: leadBroker.socketPath,
         adminToken: leadBroker.adminToken,
       });
-      await leadBroker.watchRoot(pid, startTime);
-    } catch {
-      // Best-effort if spawn-ops already registered the same root.
+    } catch (err) {
+      // spawn-ops already registered this exact lead session on the same broker.
+      if (!(err instanceof SigningBrokerError && err.code === 'E_SIGNING_SESSION_EXISTS')) {
+        throw err;
+      }
     }
+    await leadBroker.watchRoot(pid, startTime);
   };
   const onAdmitted = async (lead: {
     cleoSessionId: string;
@@ -381,7 +389,13 @@ export async function orchestrateLead(
       mailbox: mailboxName,
       tempDir: null,
       startedAt: new Date().toISOString(),
-      ...(leadBroker ? { brokerSocketPath: leadBroker.socketPath, brokerPid: leadBroker.pid } : {}),
+      ...(leadBroker
+        ? {
+            brokerSocketPath: leadBroker.socketPath,
+            brokerPid: leadBroker.pid,
+            ...(leadBrokerStartTime ? { brokerStartTime: leadBrokerStartTime } : {}),
+          }
+        : {}),
     };
     writeLeadRecord(root, state.record);
   };
@@ -393,12 +407,15 @@ export async function orchestrateLead(
         ...held,
         processes: [...held.processes, lead],
         ...(leadBroker
-          ? { brokerSocketPath: leadBroker.socketPath, brokerPid: leadBroker.pid }
+          ? {
+              brokerSocketPath: leadBroker.socketPath,
+              brokerPid: leadBroker.pid,
+              ...(leadBrokerStartTime ? { brokerStartTime: leadBrokerStartTime } : {}),
+            }
           : {}),
       };
       writeLeadRecord(root, state.record);
     }
-    void bindLeadRootOnBroker(pid);
   };
   /** Give back what the lead held: mailbox, CLEO session (the epic claim), record, broker. */
   const settle = async (endLeadSession: boolean): Promise<void> => {
@@ -413,25 +430,50 @@ export async function orchestrateLead(
   };
 
   const spawn = options.spawn ?? orchestrateSpawnExecute;
-  const result = await spawn(epicId, options.adapterId, undefined, root, 1, {
-    ...(options.orca ? { orca: options.orca } : {}),
-    ...(leadBroker
-      ? {
-          signingBroker: {
-            socketPath: leadBroker.socketPath,
-            adminToken: leadBroker.adminToken,
-          },
-        }
-      : {}),
-    lead: {
-      deniedTools: LEAD_DENIED_TOOLS,
-      sessionId,
-      mode,
-      promptAppendix: `${mailboxPrompt}\n\n${leadModePrompt(mode)}`,
-      onAdmitted,
-      onStarted,
-    },
-  });
+  // T15383: interactive lead owns its in-process signing broker; install
+  // SIGINT/SIGTERM cleanup handlers so the broker socket and private 0o700
+  // directory are always removed on signal termination, then remove the
+  // listeners once spawn settles.
+  let onInteractiveSignal: (() => void) | null = null;
+  if (mode === 'interactive' && leadBroker !== null) {
+    onInteractiveSignal = () => {
+      void closeLeadBroker();
+    };
+    process.once('SIGINT', onInteractiveSignal);
+    process.once('SIGTERM', onInteractiveSignal);
+  }
+  let result: Awaited<ReturnType<typeof orchestrateSpawnExecute>>;
+  try {
+    result = await spawn(epicId, options.adapterId, undefined, root, 1, {
+      ...(options.orca ? { orca: options.orca } : {}),
+      ...(leadBroker
+        ? {
+            signingBroker: {
+              socketPath: leadBroker.socketPath,
+              adminToken: leadBroker.adminToken,
+            },
+          }
+        : {}),
+      lead: {
+        deniedTools: LEAD_DENIED_TOOLS,
+        sessionId,
+        mode,
+        promptAppendix: `${mailboxPrompt}\n\n${leadModePrompt(mode)}`,
+        onAdmitted,
+        onStarted,
+      },
+    });
+  } catch (err) {
+    if (mode === 'interactive') {
+      await closeLeadBroker();
+    }
+    throw err;
+  } finally {
+    if (onInteractiveSignal !== null) {
+      process.off('SIGINT', onInteractiveSignal);
+      process.off('SIGTERM', onInteractiveSignal);
+    }
+  }
   const data =
     result.success && typeof result.data === 'object' && result.data !== null ? result.data : {};
   const started = result.success && 'status' in data && data.status !== 'failed';

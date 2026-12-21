@@ -36,21 +36,25 @@ it cannot approve or resume execution. New traces are already resolved.
 
 When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET`, in-process
 warm daemon broker, or passed privately from `orchestrateLead`),
-`orchestrateSpawnExecute` (both native adapters and Orca worker dispatch)
-registers the launched harness root process `(rootPid, rootStartTime)` on the
-broker with its own in-memory Ed25519 keypair. No bearer token is ever placed
-in any agent environment (`CLEO_SIGNING_BROKER_SOCKET` is purely a socket
-address), every spawn adapter defensively scrubs legacy signing-token env vars,
-and `orchestrateSpawn` never emits signing tokens in JSON `worktreeEnv`, argv,
-or logs. Every signing request authenticates via exact OS peer credentials and
-a start-time-verified parent-chain walk to the nearest registered root; agent
-gate verifications and agent severity attestations fail closed
-(`E_SIGNING_BROKER_REQUIRED`) when no broker is reachable (while human owner
-CLI paths continue through the separate owner-key path). Honest limit: when
-agents share one OS user, a separate OS user per agent remains the only hard
-isolation guarantee against OS-level tracing; this enforces process-tree-bound
-broker custody, start-time verification on every hop, and fail-closed agent
-signing.
+`orchestrateSpawnExecute` (both native adapters and Orca worker dispatch,
+forwarding `CLEO_SIGNING_BROKER_SOCKET` into `launchRoutedOrcaWorker`)
+pre-registers each launched harness root process `(rootPid, rootStartTime)` on
+the broker behind a pre-exec barrier before releasing exec (killing the child
+and failing the spawn if registration fails — never swallowing errors). No
+bearer token is ever placed in any agent environment, every spawn adapter
+defensively scrubs legacy signing-token env vars, and `orchestrateSpawn` never
+emits signing tokens in JSON `worktreeEnv`, argv, or logs. Every signing
+request authenticates via exact OS peer credentials and a zero-tolerance
+start-time-verified parent-chain walk (Linux monotonic ticks / macOS
+`PROC_PIDTBSDINFO` microseconds); an unregistered descendant of a lead never
+inherits lead identity (`hop === 0` only), and lead `revokeSession` is scoped
+to the lead's own child sessions. Missing agent env (`env -u CLEO_AGENT_ROLE`)
+means `unattested` (never owner): severity attestations never fall back to
+`.cleo/keys/cleo-identity.json`, unattested gate writes are labelled
+`unattested` (refused whenever attestation is required), and owner authority
+comes only from the T15381 owner-approval/key path. Honest limit: when agents
+share one OS user, a separate OS user per agent remains the only hard isolation
+guarantee against OS-level tracing.
 
 Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
 Orca automatically when the local runtime proves the session's coordinator

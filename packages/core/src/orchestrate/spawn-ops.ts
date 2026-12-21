@@ -1273,13 +1273,23 @@ export async function orchestrateSpawnExecute(
       ...childSigningScrub,
       ...(brokerSocket ? { CLEO_SIGNING_BROKER_SOCKET: brokerSocket } : {}),
     };
-    const registeredBrokerPids = new Set<number>();
+    const brokerRegistrationsByPid = new Map<number, Promise<void>>();
     const registerRootPidWithBroker = async (pid: number | null | undefined): Promise<void> => {
-      if (!brokerSocket || !pid || !Number.isInteger(pid) || pid <= 0) return;
-      if (registeredBrokerPids.has(pid)) return;
-      registeredBrokerPids.add(pid);
-      try {
+      if (!brokerSocket) return;
+      if (!pid || !Number.isInteger(pid) || pid <= 0) {
+        const { SigningBrokerError } = await import('../identity/signing-broker.js');
+        // @sync-invariant none:local-only refuse unregistered spawn when broker is active
+        throw new SigningBrokerError(
+          'E_SIGNING_PEER_MISMATCH',
+          `E_SIGNING_PEER_MISMATCH: spawned process for ${taskId} reported no valid root PID to register on the signing broker.`,
+        );
+      }
+      const existing = brokerRegistrationsByPid.get(pid);
+      if (existing) return existing;
+      const promise = (async () => {
         const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
+        // T15383: never swallow registration failures — a failed registration
+        // must kill the gated child and fail the spawn.
         await registerSpawnSigningRoot({
           sessionId: activeSessionId,
           agentId: spawnAgentId,
@@ -1290,12 +1300,9 @@ export async function orchestrateSpawnExecute(
           socketPath: brokerSocket,
           adminToken: brokerAdminToken,
         });
-      } catch (err) {
-        getLogger('engine:orchestrate').warn(
-          { taskId, pid, err: err instanceof Error ? err.message : String(err) },
-          'T15383 failed to register spawned root pid on signing broker',
-        );
-      }
+      })();
+      brokerRegistrationsByPid.set(pid, promise);
+      return promise;
     };
     const extractOrcaWorkerPid = (receipt: string | null | undefined): number | null => {
       if (!receipt) return null;
@@ -1493,6 +1500,8 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            // T15383: forward the broker socket address (not a bearer token) to Orca launch.
+            ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
           orca,
           opts.orca,
@@ -1520,7 +1529,9 @@ export async function orchestrateSpawnExecute(
         // T15383: register the Orca-dispatched worker's root process with the
         // signing broker (same process-tree binding as native spawn paths).
         const orcaRootPid = record.pid ?? extractOrcaWorkerPid(execution.lastReceipt);
-        await registerRootPidWithBroker(orcaRootPid);
+        if (orcaRootPid !== null) {
+          await registerRootPidWithBroker(orcaRootPid);
+        }
         return {
           success: true,
           data: {
@@ -1628,13 +1639,17 @@ export async function orchestrateSpawnExecute(
         ? {
             onLeadStarted: (pid: number) => {
               opts.lead?.onStarted?.(pid);
-              void registerRootPidWithBroker(pid);
             },
           }
         : {}),
-      onProcessStarted: async (pid: number) => {
-        await registerRootPidWithBroker(pid);
-      },
+      // T15383: pre-register before exec whenever a signing broker is active.
+      ...(brokerSocket
+        ? {
+            onProcessStarted: async (pid: number) => {
+              await registerRootPidWithBroker(pid);
+            },
+          }
+        : {}),
       ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
     // T15065 — a worker loads only the MCP servers its task needs.
@@ -1729,7 +1744,9 @@ export async function orchestrateSpawnExecute(
     const result = await adapter.spawn(cleoSpawnContext);
     // T15383: idempotent post-spawn registration fallback for adapters that
     // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
-    await registerRootPidWithBroker(result.ownership?.pid);
+    if (brokerSocket && result.status !== 'failed' && result.ownership?.pid !== undefined) {
+      await registerRootPidWithBroker(result.ownership.pid);
+    }
     // T15065 — a profile that could not be applied (no valid mbx) is said out loud.
     if (result.workerMcp?.warning) {
       getLogger('engine:orchestrate').warn(

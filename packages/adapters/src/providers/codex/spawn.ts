@@ -46,7 +46,7 @@ import {
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
-import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
 
 /** A bare TOML table header `[mcp_servers.<name>]` in Codex's config. */
 const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \t]*(?:#.*)?$/gm;
@@ -260,21 +260,52 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
         spawnOpts.cwd = context.workingDirectory;
       }
 
-      const child = spawnCli('codex', args, spawnOpts);
+      // T15383: pre-register before exec on POSIX so the worker root PID is
+      // bound on the signing broker before `codex` runs; kill and fail on error.
+      const execGate =
+        context.onProcessStarted && process.platform !== 'win32'
+          ? createSpawnExecGate('codex', args)
+          : null;
+      const child = execGate
+        ? spawnCli(execGate.command, execGate.args, spawnOpts)
+        : spawnCli('codex', args, spawnOpts);
       child.unref();
 
-      if (child.pid) {
-        this.processMap.set(instanceId, {
-          pid: child.pid,
-          taskId: context.taskId,
-          startTime,
-        });
-        await context.onProcessStarted?.(child.pid);
+      if (child.pid === undefined) {
+        execGate?.cleanup();
+        throw new Error('Failed to obtain spawned Codex PID before broker registration.');
       }
 
+      try {
+        if (context.onProcessStarted) {
+          await context.onProcessStarted(child.pid);
+        }
+        execGate?.release();
+      } catch (regErr) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Child already exited.
+          }
+        }
+        execGate?.cleanup();
+        throw regErr;
+      }
+
+      this.processMap.set(instanceId, {
+        pid: child.pid,
+        taskId: context.taskId,
+        startTime,
+      });
+
       const capturedTmpFile = tmpFile;
+      const capturedGate = execGate;
       child.on('exit', async () => {
         this.processMap.delete(instanceId);
+        capturedGate?.cleanup();
         await removeSpawnPromptFile(capturedTmpFile);
       });
 

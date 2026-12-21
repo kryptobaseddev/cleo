@@ -13,33 +13,39 @@ each agent's verified OS process tree (zero bearer tokens in env):
   (`packages/core/src/identity/signing-broker.ts`, `peer-credentials.ts`, `keychain-store.ts`):
   leads, workers, and verifiers each receive a distinct Ed25519 keypair in
   broker RAM (zeroized on revoke/close; never written to disk or same-user
-  keychain). At spawn, the lead registers the launched harness root process
-  `(rootPid, rootStartTime)` with the broker. On every signing or registry
-  request, the broker resolves exact OS socket peer credentials `(pid, uid)`
-  (macOS `lsof` kernel socket pointer; Linux `/proc/self/fd` + `/proc/net/unix`
-  + bidirectional `ss` peer inode verified against `/proc/<pid>/fd`, failing
-  closed without guessing) and walks `pid -> ppid -> ...` checking process
-  start time on every hop until reaching the nearest registered root.
-  Consecutive `cleo` subprocesses from one worker sign as that worker;
-  workers cannot sign as their lead or siblings; unregistered same-user
-  processes and recycled PIDs with mismatched start times are refused.
-  No bearer token is ever placed in env (`CLEO_SIGNING_BROKER_SOCKET` is
-  purely an address).
+  keychain). At spawn, native adapters gate the child behind a pre-exec barrier
+  (`createSpawnExecGate`) so the lead registers `(rootPid, rootStartTime)`
+  before target exec and kills the child on any registration failure (never
+  swallowing errors). On every signing or registry request, the broker resolves
+  exact OS socket peer credentials `(pid, uid)` (macOS `lsof` kernel socket
+  pointer + kernel `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond start times
+  with zero tolerance; Linux space-safe `/proc/self/fd` + `/proc/net/unix` +
+  bidirectional `ss` peer inode verified against `/proc/<pid>/fd` + monotonic
+  `/proc/<pid>/stat` field 22, failing closed without guessing) and walks
+  `pid -> ppid -> ...` checking exact start time on every hop. An unregistered
+  child of a lead (`hop > 0`) never inherits lead identity (only the exact lead
+  process at `hop === 0` signs as lead), and lead `revokeSession` is scoped
+  strictly to the lead's own child sessions. No bearer token is ever placed in
+  env (`CLEO_SIGNING_BROKER_SOCKET` is purely an address).
 - **Broker lifecycle across interactive leads, detached leads, warm daemon, and Orca**
-  (`lead.ts`, `lead-records.ts`, `warm/daemon.ts`, `spawn-ops.ts`): each lead
-  hosts one broker in a private `0o700` directory with its socket at `0o600`,
-  surviving CLI exit for `--detached` leads (`spawnDetachedSigningBroker` +
-  `watchRoot`) and removing its socket and private directory on lead exit.
-  The warm daemon retains its full in-process broker handle (with admin
-  capability in RAM). Native and Orca worker dispatches register the worker's
-  root PID with the broker.
-- **Fail-closed agent signing with separate owner CLI path**
+  (`lead.ts`, `lead-records.ts`, `warm/daemon.ts`, `spawn-ops.ts`, `orca-execution.ts`):
+  each lead hosts one broker in a private `0o700` directory with its socket at
+  `0o600`, surviving CLI exit for `--detached` leads
+  (`spawnDetachedSigningBroker` + `watchRoot`), installing `SIGINT`/`SIGTERM`
+  cleanup on interactive leads, and verifying `brokerStartTime` before sending
+  `SIGTERM` during `reapDeadLeads`. The warm daemon retains its full in-process
+  broker handle in RAM. Native and Orca worker dispatches forward
+  `CLEO_SIGNING_BROKER_SOCKET` and register the worker's root PID with the
+  broker.
+- **No env-unset owner bypass; fail-closed agent signing with T15381 owner path**
   (`gate-audit.ts`, `validation/engine-ops.ts`, `severity-attestation.ts`):
-  agent gate verifications and agent severity attestations fail closed with
-  `E_SIGNING_BROKER_REQUIRED` when no signing broker is reachable (never
-  warning and proceeding unsigned, and never falling back to
-  `.cleo/keys/cleo-identity.json`). Human owner CLI paths without an agent role
-  continue to work through the separate owner-key path (T15381).
+  missing agent env (`env -u CLEO_AGENT_ROLE -u CLEO_SIGNING_BROKER_SOCKET`)
+  means `unattested` — NEVER owner. Severity attestation removes the shared
+  `.cleo/keys/cleo-identity.json` fallback entirely and requires either an
+  active signing broker or verified T15381 cryptographic `ownerCaller`
+  authentication. Unattested gate writes are labelled `attestation: 'unattested'`
+  (never counted as agent attestations and refused whenever attestation is
+  required), while T15381 owner-approved writes continue to work.
 - **Strict `0600` + `O_NOFOLLOW` + `isFile()` verification on remaining key files**
   (`key-permissions.ts`, `cleo-identity.ts`, `docs-audit.ts`, `gate-runner.ts`):
   checks `.cleo/keys/cleo-identity.json`, `.cleo/audit/.audit-secret`, and

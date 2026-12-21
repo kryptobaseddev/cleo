@@ -8,20 +8,23 @@
  *
  * - **macOS (`darwin`)**: queries `lsof` on the accepted server fd for its
  *   kernel `DEVICE` pointer and matches the unique `n-><DEVICE>` peer endpoint,
- *   then reads `(ppid, lstart)` via `ps -o ppid=,lstart=` in `LC_ALL=C TZ=UTC`.
+ *   and reads exact microsecond `(pbi_ppid, pbi_uid, pbi_start_tvsec,
+ *   pbi_start_tvusec)` via kernel `proc_pidinfo(PROC_PIDTBSDINFO)` (never 1s
+ *   `ps lstart`, zero tolerance; fails closed if unavailable).
  * - **Linux (`linux`)**: reads `<proc>/self/fd/<fd>` for `serverInode`, checks
- *   `<proc>/net/unix` for `St=03` on `socketPath`, resolves the **exact 1-to-1**
- *   bidirectional `(serverInode <-> peerInode)` pairing from `ss -x -p -n`,
- *   verifies ownership of `socket:[<peerInode>]` in `<proc>/<pid>/fd/*`, and
- *   reads `Uid:` from `<proc>/<pid>/status` plus `(ppid, starttime)` from
- *   `<proc>/<pid>/stat` field 22. Never guesses from path-wide socket scans;
- *   fails closed (`null`) if exact pairing cannot be proven.
+ *   `<proc>/net/unix` (space-safe) for `St=03` on `socketPath`, resolves the
+ *   **exact 1-to-1** bidirectional `(serverInode <-> peerInode)` pairing from
+ *   `ss -x -p -n` (space-safe), verifies ownership of `socket:[<peerInode>]`
+ *   in `<proc>/<pid>/fd/*`, and reads `Uid:` from `<proc>/<pid>/status` plus
+ *   monotonic `(ppid, starttime)` from `<proc>/<pid>/stat` field 22. Never
+ *   guesses from path-wide socket scans; fails closed (`null`) if exact
+ *   pairing cannot be proven.
  *
  * Honest security boundary: on a single OS user account, a separate OS user
  * per agent remains the only hard isolation guarantee against OS-level process
- * tracing/debugging. Within one OS user, exact peer resolution and start-time-
- * verified ancestry prevent sibling/racing same-user spoofing and PID-reuse
- * inheritance.
+ * tracing/debugging. Within one OS user, exact peer resolution and microsecond
+ * / monotonic start-time verification on every hop prevent sibling/racing
+ * same-user spoofing and PID-reuse inheritance.
  *
  * @module core/identity/peer-credentials
  * @task T15383
@@ -40,8 +43,27 @@ import { boundedExecOptions } from '@cleocode/paths';
 
 const execFileAsync = promisify(execFile);
 
-/** Stable POSIX locale/UTC env matching `@cleocode/worktree` `PS_STABLE_ENV`. */
-const PS_STABLE_ENV = { LC_ALL: 'C', TZ: 'UTC' } as const;
+/**
+ * macOS kernel `proc_pidinfo(PROC_PIDTBSDINFO=3)` reader returning exact
+ * microsecond `(pid, ppid, uid, pbi_start_tvsec, pbi_start_tvusec)`.
+ * Never falls back to 1-second `ps lstart`; exits non-zero (fail closed) if
+ * `proc_pidinfo` fails.
+ *
+ * `struct proc_bsdinfo` layout on macOS (arm64 & x86_64, 136 bytes):
+ * 12×uint32 (`pbi_flags..rfu_1`), `pbi_comm[16]`, `pbi_name[32]`,
+ * 5×uint32 (`pbi_nfiles..e_tpgid`), int32 (`pbi_nice`),
+ * uint64 (`pbi_start_tvsec`), uint64 (`pbi_start_tvusec`).
+ */
+const MACOS_PROC_BSDINFO_PY = [
+  'import ctypes, json, struct, sys',
+  'pid = int(sys.argv[1])',
+  'lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")',
+  'buf = ctypes.create_string_buffer(256)',
+  'n = lib.proc_pidinfo(pid, 3, 0, buf, 136)',
+  'if n < 136: sys.exit(2)',
+  'f = struct.unpack_from("<12I16s32s5IiQQ", buf, 0)',
+  'print(json.dumps({"pid": f[3], "ppid": f[4], "uid": f[5], "tvsec": f[20], "tvusec": f[21]}))',
+].join('\n');
 
 /** Socket with Node's internal libuv stream handle fd exposed on POSIX. */
 interface SocketWithHandle extends Socket {
@@ -105,8 +127,8 @@ function readLinuxProcessUid(pid: number, procRoot = '/proc'): number | null {
 
 /**
  * Read `(pid, ppid, startTime, uid)` for a Linux process from
- * `<procRoot>/<pid>/stat` (field 4 = `ppid`, field 22 = `starttime` in clock
- * ticks since boot) and `<procRoot>/<pid>/status`.
+ * `<procRoot>/<pid>/stat` (field 4 = `ppid`, field 22 = monotonic `starttime`
+ * in kernel clock ticks since boot) and `<procRoot>/<pid>/status`.
  *
  * Handles arbitrary `comm` filenames containing spaces or parentheses by
  * anchoring on the LAST `)` in `/proc/<pid>/stat`.
@@ -151,29 +173,62 @@ export function readLinuxProcessNodeFromProc(
 }
 
 /**
- * Read `(pid, ppid, startTime)` on macOS using `ps -o ppid=,lstart= -p <pid>`
- * with `LC_ALL=C TZ=UTC`.
+ * Format macOS `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond start time as a
+ * canonical `<tvsec>.<tvusec(6 digits)>` string.
+ *
+ * @param tvsec - Whole seconds from `pbi_start_tvsec`.
+ * @param tvusec - Microseconds `[0, 999999]` from `pbi_start_tvusec`.
+ * @returns Canonical microsecond start time string.
+ * @task T15383
+ */
+export function formatMicrosecondStartTime(tvsec: number, tvusec: number): string {
+  return `${tvsec}.${String(tvusec).padStart(6, '0')}`;
+}
+
+/**
+ * Read exact microsecond `(pid, ppid, startTime, uid)` on macOS using kernel
+ * `proc_pidinfo(PROC_PIDTBSDINFO)`. Fails closed (`null`) if unavailable —
+ * never falls back to 1-second `ps -o lstart=`.
  *
  * @internal
  */
 async function readMacOsProcessNode(pid: number): Promise<ProcessNodeInfo | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
-    const { stdout } = await execFileAsync('ps', ['-o', 'ppid=,lstart=', '-p', String(pid)], {
-      ...boundedExecOptions({
-        timeout: 2_000,
-        env: { ...process.env, ...PS_STABLE_ENV },
-      }),
+    const { stdout } = await execFileAsync('python3', ['-c', MACOS_PROC_BSDINFO_PY, String(pid)], {
+      ...boundedExecOptions({ timeout: 2_000 }),
       encoding: 'utf8',
     });
-    const trimmed = stdout.trim();
-    if (!trimmed) return null;
-    const match = /^(\d+)\s+(.+)$/.exec(trimmed);
-    if (!match?.[1] || !match[2]) return null;
-    const ppid = Number.parseInt(match[1], 10);
-    const startTime = match[2].replace(/\s+/g, ' ').trim();
-    if (!Number.isInteger(ppid) || ppid < 0 || !startTime) return null;
-    return { pid, ppid, startTime };
+    const parsed = JSON.parse(stdout.trim()) as {
+      pid?: number;
+      ppid?: number;
+      uid?: number;
+      tvsec?: number;
+      tvusec?: number;
+    };
+    if (
+      parsed.pid !== pid ||
+      typeof parsed.ppid !== 'number' ||
+      !Number.isInteger(parsed.ppid) ||
+      parsed.ppid < 0 ||
+      typeof parsed.tvsec !== 'number' ||
+      !Number.isInteger(parsed.tvsec) ||
+      parsed.tvsec < 0 ||
+      typeof parsed.tvusec !== 'number' ||
+      !Number.isInteger(parsed.tvusec) ||
+      parsed.tvusec < 0 ||
+      parsed.tvusec >= 1_000_000
+    ) {
+      return null;
+    }
+    return {
+      pid,
+      ppid: parsed.ppid,
+      startTime: formatMicrosecondStartTime(parsed.tvsec, parsed.tvusec),
+      ...(typeof parsed.uid === 'number' && Number.isInteger(parsed.uid) && parsed.uid >= 0
+        ? { uid: parsed.uid }
+        : {}),
+    };
   } catch {
     return null;
   }
@@ -181,7 +236,8 @@ async function readMacOsProcessNode(pid: number): Promise<ProcessNodeInfo | null
 
 /**
  * Read `(pid, ppid, startTime, uid?)` for one OS process on the current
- * platform. Returns `null` on Windows or when the process cannot be inspected.
+ * platform. Returns `null` on Windows or when kernel process metadata cannot
+ * be inspected (fail closed).
  *
  * @param pid - Positive OS process ID.
  * @returns Process node snapshot, or `null`.
@@ -200,8 +256,9 @@ export async function readProcessNodeInfo(pid: number): Promise<ProcessNodeInfo 
 
 /**
  * Read the canonical process start time for `pid` in the exact format used by
- * {@link SigningBroker} process-tree verification (`ps -o lstart=` in UTC on
- * macOS, `/proc/<pid>/stat` field 22 ticks on Linux).
+ * {@link SigningBroker} process-tree verification (exact microsecond
+ * `pbi_start_tvsec.pbi_start_tvusec` from `PROC_PIDTBSDINFO` on macOS, or
+ * monotonic `/proc/<pid>/stat` field 22 ticks on Linux).
  *
  * @param pid - Positive OS process ID.
  * @param reader - Optional custom process-tree reader (defaults to {@link readProcessNodeInfo}).
@@ -216,34 +273,52 @@ export async function readProcessStartTimeForBroker(
   return node?.startTime ?? null;
 }
 
+/** Parse a canonical start-time string into an exact integer comparable via `BigInt`. @internal */
+function parseExactStartTimeBigInt(
+  value: string,
+): { kind: 'ticks' | 'micros'; value: bigint } | null {
+  if (/^\d+$/.test(value)) {
+    return { kind: 'ticks', value: BigInt(value) };
+  }
+  const microMatch = /^(\d+)\.(\d{6})$/.exec(value);
+  if (microMatch?.[1] && microMatch[2]) {
+    return {
+      kind: 'micros',
+      value: BigInt(microMatch[1]) * 1_000_000n + BigInt(microMatch[2]),
+    };
+  }
+  return null;
+}
+
 /**
- * Determine whether `parentStart` is provably AFTER `childStart` (which is
- * impossible unless `ppid` was recycled by the OS after the child forked).
+ * Determine whether `parentStart` is strictly AFTER `childStart` (which proves
+ * `ppid` was recycled by the OS after the child forked), with ZERO tolerance.
  *
- * Handles both Linux `/proc/<pid>/stat` monotonic integer ticks and macOS
- * `ps -o lstart=` UTC timestamps (with a 1-second tolerance for `lstart`
- * second-level granularity).
+ * Accepts ONLY exact kernel integers:
+ * - Linux monotonic `/proc/<pid>/stat` field 22 ticks (`/^\d+$/`)
+ * - macOS microsecond `PROC_PIDTBSDINFO` (`<tvsec>.<tvusec(6)>`)
+ *
+ * Any unparseable or mixed-format start time fails closed (returns `true`).
  *
  * @param parentStart - Parent process start time string.
  * @param childStart - Child process start time string.
- * @returns `true` if the parent provably started AFTER the child (PID reuse).
+ * @returns `true` if parent is newer than child OR start times cannot be compared strictly.
  * @task T15383
  */
 export function isParentNewerThanChild(parentStart: string, childStart: string): boolean {
-  if (/^\d+$/.test(parentStart) && /^\d+$/.test(childStart)) {
-    return BigInt(parentStart) > BigInt(childStart);
+  const p = parseExactStartTimeBigInt(parentStart);
+  const c = parseExactStartTimeBigInt(childStart);
+  if (!p || !c || p.kind !== c.kind) {
+    // Fail closed on non-monotonic / low-resolution / unparseable timestamps.
+    return true;
   }
-  const parentMs = Date.parse(`${parentStart} UTC`);
-  const childMs = Date.parse(`${childStart} UTC`);
-  if (!Number.isNaN(parentMs) && !Number.isNaN(childMs)) {
-    return parentMs - childMs > 1_000;
-  }
-  return false;
+  return p.value > c.value;
 }
 
 /**
  * Resolve peer `(pid, uid, pidStartTime)` on macOS using `lsof` kernel socket
- * pointers (`n-><DEVICE>` exact 1-to-1 `unpcb` match).
+ * pointers (`n-><DEVICE>` exact 1-to-1 `unpcb` match) + kernel
+ * `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond start time.
  *
  * @internal
  */
@@ -285,10 +360,11 @@ async function resolveMacOsPeerCredentials(fd: number): Promise<SocketPeerCreden
         currentUid !== null
       ) {
         const node = await readMacOsProcessNode(currentPid);
+        if (!node) return null;
         return {
           pid: currentPid,
           uid: currentUid,
-          ...(node ? { pidStartTime: node.startTime } : {}),
+          pidStartTime: node.startTime,
         };
       }
     }
@@ -333,9 +409,64 @@ async function defaultExecLinuxSs(): Promise<string | null> {
 }
 
 /**
+ * Parse a single `ss -x -p -n --no-header` row without breaking when
+ * `socketPath` contains spaces.
+ *
+ * Row shape:
+ * `<Netid> <State> <Recv-Q> <Send-Q> <LocalAddr> <LocalPort> <PeerAddr> <PeerPort> [users:(...)]`
+ *
+ * @internal
+ */
+function parseSsUnixRow(
+  row: string,
+  socketPath: string,
+): { readonly localPort: string; readonly peerPort: string; readonly users: string } | null {
+  const usersIdx = row.indexOf(' users:(');
+  const body = (usersIdx === -1 ? row : row.slice(0, usersIdx)).trim();
+  const users = usersIdx === -1 ? '' : row.slice(usersIdx + 1).trim();
+
+  const headerMatch = /^\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(body);
+  if (!headerMatch?.[1]) return null;
+  const rest = headerMatch[1].trim();
+
+  const peerPortMatch = /^(.*)\s+(\d+|\*)$/.exec(rest);
+  if (!peerPortMatch?.[1] || !peerPortMatch[2]) return null;
+  const beforePeerPort = peerPortMatch[1].trimEnd();
+  const peerPort = peerPortMatch[2];
+
+  let localPort: string | null = null;
+  if (
+    beforePeerPort.endsWith(socketPath) &&
+    beforePeerPort.length > socketPath.length &&
+    /\s/.test(beforePeerPort[beforePeerPort.length - socketPath.length - 1] ?? '')
+  ) {
+    const beforePeerAddr = beforePeerPort
+      .slice(0, beforePeerPort.length - socketPath.length)
+      .trimEnd();
+    const lpMatch = /(\d+|\*)$/.exec(beforePeerAddr);
+    localPort = lpMatch?.[1] ?? null;
+  } else if (
+    beforePeerPort.startsWith(socketPath) &&
+    beforePeerPort.length > socketPath.length &&
+    /\s/.test(beforePeerPort[socketPath.length] ?? '')
+  ) {
+    const afterLocalAddr = beforePeerPort.slice(socketPath.length).trimStart();
+    const lpMatch = /^(\d+|\*)\s+/.exec(afterLocalAddr);
+    localPort = lpMatch?.[1] ?? null;
+  } else {
+    const fallbackMatch = /^\S+\s+(\d+|\*)\s+\S+$/.exec(beforePeerPort);
+    localPort = fallbackMatch?.[1] ?? null;
+  }
+
+  if (!localPort) return null;
+  return { localPort, peerPort, users };
+}
+
+/**
  * Resolve exact peer `(pid, uid, pidStartTime)` on Linux from procfs +
  * `ss -x -p -n` bidirectional `(serverInode <-> peerInode)` pairing.
  *
+ * Handles socket paths containing spaces in both `/proc/net/unix` and `ss`.
  * Never guesses from path-wide `/proc/net/unix` scans: if the exact connected
  * peer inode cannot be proven and matched to a unique PID in
  * `<procRoot>/<pid>/fd/*`, returns `null` (fail closed).
@@ -365,16 +496,16 @@ export async function resolveLinuxPeerCredentialsFromProc(
   if (!serverInode) return null;
 
   // Verify `serverInode` is genuinely a connected (`St === '03'`) socket bound
-  // to `socketPath` in `<procRoot>/net/unix`.
+  // to `socketPath` in `<procRoot>/net/unix` (space-safe path capture).
   let serverRowVerified = false;
   try {
     const unixTable = readFileSync(join(procRoot, 'net', 'unix'), 'utf8');
     for (const line of unixTable.split('\n').slice(1)) {
-      const parts = line.trim().split(/\s+/);
-      // Columns: Num RefCount Protocol Flags Type St Inode [Path]
-      const state = parts[5];
-      const inode = parts[6];
-      const path = parts[7];
+      const m = /^\s*\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)\s+(\d+)(?:\s+(.*))?$/.exec(line);
+      if (!m) continue;
+      const state = m[1];
+      const inode = m[2];
+      const path = (m[3] ?? '').trim();
       if (inode === serverInode && state === '03' && path === socketPath) {
         serverRowVerified = true;
         break;
@@ -386,43 +517,37 @@ export async function resolveLinuxPeerCredentialsFromProc(
   if (!serverRowVerified) return null;
 
   // Resolve the EXACT 1-to-1 bidirectional `(serverInode <-> peerInode)` pair
-  // from kernel netlink `ss -x -p -n`. Never guess from path-wide candidates.
+  // from kernel netlink `ss -x -p -n` (space-safe). Never guess.
   const ssOut = await execSs();
   if (!ssOut) return null;
 
-  const rows = ssOut.split('\n').filter((line) => line.trim().length > 0);
+  const parsedRows = ssOut
+    .split('\n')
+    .map((line) => parseSsUnixRow(line, socketPath))
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
   let peerInode: string | null = null;
-  for (const row of rows) {
-    // Columns: Netid State Recv-Q Send-Q LocalAddress Port PeerAddress Port [Process]
-    const cols = row.trim().split(/\s+/);
-    const localPort = cols[5];
-    const peerPort = cols[7];
+  for (const row of parsedRows) {
     if (
-      localPort === serverInode &&
-      peerPort &&
-      /^\d+$/.test(peerPort) &&
-      peerPort !== serverInode
+      row.localPort === serverInode &&
+      /^\d+$/.test(row.peerPort) &&
+      row.peerPort !== serverInode
     ) {
-      peerInode = peerPort;
+      peerInode = row.peerPort;
       break;
     }
   }
   if (!peerInode) return null;
 
   // Confirm the reciprocal row pairs `peerInode` back to `serverInode`.
-  let peerRow: string | null = null;
-  for (const row of rows) {
-    const cols = row.trim().split(/\s+/);
-    if (cols[5] === peerInode && cols[7] === serverInode) {
-      peerRow = row;
-      break;
-    }
-  }
+  const peerRow = parsedRows.find(
+    (row) => row.localPort === peerInode && row.peerPort === serverInode,
+  );
   if (!peerRow) return null;
 
   // Verify owner PID against `<procRoot>/<pid>/fd/*` holding `socket:[<peerInode>]`.
   let verifiedPid: number | null = null;
-  const pidMatch = /pid=(\d+)/.exec(peerRow);
+  const pidMatch = /pid=(\d+)/.exec(peerRow.users);
   if (pidMatch?.[1]) {
     const candidatePid = Number.parseInt(pidMatch[1], 10);
     if (
@@ -434,8 +559,8 @@ export async function resolveLinuxPeerCredentialsFromProc(
     }
   }
 
-  // If `ss` omitted `users:(...)` (e.g. restricted format), scan `<procRoot>/<pid>/fd`
-  // strictly for the EXACT `peerInode` — refuse if 0 or >1 PIDs match.
+  // If `ss` omitted `users:(...)`, scan `<procRoot>/<pid>/fd` strictly for the
+  // EXACT `peerInode` — refuse if 0 or >1 PIDs match.
   if (verifiedPid === null) {
     const owners: number[] = [];
     try {

@@ -72,6 +72,8 @@ export interface LeadRecord {
   readonly brokerSocketPath?: string | null;
   /** OS PID of the signing broker hosting this lead's keys (T15383). */
   readonly brokerPid?: number | null;
+  /** Canonical OS start time of `brokerPid` verified before any SIGTERM (T15383). */
+  readonly brokerStartTime?: string | null;
 }
 
 /** Task ids are plain words; anything else never reaches a file name. */
@@ -129,6 +131,9 @@ function parseRecord(text: string): LeadRecord | null {
         ? { brokerSocketPath: get('brokerSocketPath') as string }
         : {}),
       ...(typeof get('brokerPid') === 'number' ? { brokerPid: get('brokerPid') as number } : {}),
+      ...(typeof get('brokerStartTime') === 'string'
+        ? { brokerStartTime: get('brokerStartTime') as string }
+        : {}),
     };
   } catch {
     return null;
@@ -346,12 +351,30 @@ export async function reapDeadLeads(
       rmSync(record.tempDir, { recursive: true, force: true });
       tempDirRemoved = true;
     }
-    // T15383: stop any leftover detached signing broker owned by this dead lead.
-    if (record.brokerPid && record.brokerPid > 0 && record.brokerPid !== process.pid) {
-      try {
-        process.kill(record.brokerPid, 'SIGTERM');
-      } catch {
-        // Already exited.
+    // T15383: stop any leftover detached signing broker owned by this dead lead
+    // ONLY after proving `brokerPid` still matches its recorded `brokerStartTime`
+    // (never send SIGTERM to an unverified or recycled PID).
+    if (
+      record.brokerPid &&
+      record.brokerPid > 0 &&
+      record.brokerPid !== process.pid &&
+      typeof record.brokerStartTime === 'string' &&
+      record.brokerStartTime.trim().length > 0
+    ) {
+      let currentStart: string | null = null;
+      if (deps.probe) {
+        const probed = deps.probe(record.brokerPid);
+        currentStart = probed.alive ? probed.startedAt : null;
+      } else {
+        const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+        currentStart = await readProcessStartTimeForBroker(record.brokerPid);
+      }
+      if (currentStart !== null && currentStart === record.brokerStartTime) {
+        try {
+          process.kill(record.brokerPid, 'SIGTERM');
+        } catch {
+          // Already exited.
+        }
       }
     }
     if (record.brokerSocketPath && existsSync(record.brokerSocketPath)) {

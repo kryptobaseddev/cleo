@@ -169,36 +169,32 @@ export async function registerSpawnSigningRoot(
     input.rootStartTime ??
     (await readProcessStartTimeForBroker(input.rootPid, input.processTreeReader));
   if (!rootStartTime) {
-    // Cannot verify start time of the spawned root — refuse to register a weak PID-only binding.
-    return null;
+    // @sync-invariant none:local-only refuse weak PID-only registration when start time is unreadable
+    throw new SigningBrokerError(
+      'E_SIGNING_PEER_MISMATCH',
+      `E_SIGNING_PEER_MISMATCH: could not read canonical process start time for spawned root pid=${input.rootPid}; refusing to register weak PID-only identity.`,
+    );
   }
 
   const client = new SigningBrokerClient({ socketPath, adminToken });
-  try {
-    const provisioned = await client.registerSession(
-      {
-        sessionId: input.sessionId,
-        agentId: input.agentId,
-        role: input.role,
-        rootPid: input.rootPid,
-        rootStartTime,
-        parentSessionId: input.parentSessionId ?? null,
-        projectRoot: input.projectRoot ?? null,
-      },
-      adminToken,
-    );
-    return {
-      identity: provisioned.identity,
-      env: {
-        [SIGNING_BROKER_SOCKET_ENV]: socketPath,
-      },
-    };
-  } catch (err) {
-    if (err instanceof SigningBrokerError && err.code === 'E_SIGNING_SESSION_EXISTS') {
-      return null;
-    }
-    throw err;
-  }
+  const provisioned = await client.registerSession(
+    {
+      sessionId: input.sessionId,
+      agentId: input.agentId,
+      role: input.role,
+      rootPid: input.rootPid,
+      rootStartTime,
+      parentSessionId: input.parentSessionId ?? null,
+      projectRoot: input.projectRoot ?? null,
+    },
+    adminToken,
+  );
+  return {
+    identity: provisioned.identity,
+    env: {
+      [SIGNING_BROKER_SOCKET_ENV]: socketPath,
+    },
+  };
 }
 
 /**
