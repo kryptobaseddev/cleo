@@ -460,8 +460,8 @@ export interface ResumeRespawn {
   agentId: string | null;
   /** Its session. */
   sessionId: string;
-  /** Why it is not live. */
-  reason: 'lease-expired' | 'session-ended';
+  /** Why the claim is paused. Expiry alone does not prove that the worker stopped. */
+  reason: 'lease-expired' | 'session-ended' | 'holder-unverified';
   /** A restart command only when the previous holder is known to have ended. */
   spawn: string | null;
   /** Read-only retry if ownership needs confirmation. */

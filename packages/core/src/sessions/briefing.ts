@@ -642,9 +642,9 @@ export async function computeBriefing(
     const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
     const report = await listUnownedClaims(projectRoot);
     if (report.items.length > 0) {
- const { recoveryClaims }=await import('./resume-board.js');
- unownedClaims = recoveryClaims(report);
-}
+      const { recoveryClaims } = await import('./resume-board.js');
+      unownedClaims = recoveryClaims(report);
+    }
   } catch (error) {
     knowledgeWarnings.push(
       `Unowned claims unavailable: ${error instanceof Error ? error.message : String(error)}`,

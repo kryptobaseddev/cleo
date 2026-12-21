@@ -606,7 +606,9 @@ async function summarize(
   paused = pausedPreview(db, now, open.paused),
   incomplete?: 'deadline' | 'failed',
 ): Promise<ResumeSummary> {
-  const checks = paused.filter(row => !canRestart(row,now,incomplete)).map(row => checkClaim(row.id));
+  const checks = paused
+    .filter((row) => !canRestart(row, now, incomplete))
+    .map((row) => checkClaim(row.id));
   const totals: ResumeSummary['totals'] = { all: 0 };
   const rows = db
     .prepare(
@@ -624,8 +626,13 @@ async function summarize(
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open,
-    respawn: paused.filter(row => canRestart(row,now,incomplete)).map(row => row.id),
-    ...((incomplete || checks.length) && {claimChecks:{reason: incomplete ?? 'unverified', commands: checks.length ? checks : ['cleo unclaim --unowned --dry-run']}}),
+    respawn: paused.filter((row) => canRestart(row, now, incomplete)).map((row) => row.id),
+    ...((incomplete || checks.length) && {
+      claimChecks: {
+        reason: incomplete ?? 'unverified',
+        commands: checks.length ? checks : ['cleo unclaim --unowned --dry-run'],
+      },
+    }),
     waitingOn: waitingOnGroups(db, now, 20),
     waitingOnOwner: open['waiting-on-owner'] ? topIds(db, now, 'waiting-on-owner', 20) : [],
     ready: ready.slice(0, 10),
@@ -1414,22 +1421,22 @@ function parseVerification(json: string | null): TaskVerification | null {
 
 /** One prefix serves both the briefing and the board. No per-claim session reads. */
 function pausedPreview(db: DatabaseSync, now: string, count: number): PageRow[] {
-  return count ? readPage(db,now,{state:'paused',limit:20,evidence:false}).rows : [];
+  return count ? readPage(db, now, { state: 'paused', limit: 20, evidence: false }).rows : [];
 }
 
 /** A lease can lapse while a worker is still running. */
-function expired(lease:string|null,now:string):boolean {
- if(!lease)return false;
- const time=Date.parse(lease);
- return time<=Date.parse(now) && new Date(time).toISOString()===lease;
+function expired(lease: string | null, now: string): boolean {
+  if (!lease) return false;
+  const time = Date.parse(lease);
+  return time <= Date.parse(now) && new Date(time).toISOString() === lease;
 }
 
 /** Check the holder and lease from the same board snapshot. */
-function canRestart(row: PageRow,now:string, incomplete?: 'deadline' | 'failed'): boolean {
+function canRestart(row: PageRow, now: string, incomplete?: 'deadline' | 'failed'): boolean {
   return !incomplete && row.ended && row.live === 0 && expired(row.lease_expires_at, now);
 }
 
-function checkClaim(id:string):string {
+function checkClaim(id: string): string {
   return `cleo claim show ${id}`;
 }
 
@@ -1442,23 +1449,43 @@ function checkClaim(id:string):string {
  * @param limit - Optional board preview size.
  * @returns The safe release preview used by both briefing and resume.
  */
-export function recoveryClaims(report: UnownedClaimsReport,now=claimClockNow(),incomplete=false,limit?:number):ResumeBoard['unowned']{
- const previewOnly = incomplete || !report.items.length || report.items.some(item=>item.sessionStatus!=='ended'||!expired(item.leaseExpiresAt,now));
- return {
-      ...report,
-      ...(previewOnly && {reassign:report.reassign+' --dry-run'}),
-      items: report.items.slice(0, limit).map(item=>previewOnly?{...item,spawn:null,checkClaim:checkClaim(item.taskId)}:item),
-    };
+export function recoveryClaims(
+  report: UnownedClaimsReport,
+  now = claimClockNow(),
+  incomplete = false,
+  limit?: number,
+): ResumeBoard['unowned'] {
+  const previewOnly =
+    incomplete ||
+    !report.items.length ||
+    report.items.some(
+      (item) => item.sessionStatus !== 'ended' || !expired(item.leaseExpiresAt, now),
+    );
+  return {
+    ...report,
+    ...(previewOnly && { reassign: report.reassign + ' --dry-run' }),
+    items: report.items
+      .slice(0, limit)
+      .map((item) =>
+        previewOnly ? { ...item, spawn: null, checkClaim: checkClaim(item.taskId) } : item,
+      ),
+  };
 }
 
 /** The same ownership gate applies to a paused row, the summary and the command list. */
-function respawnOf(row: PageRow,now:string, incomplete?: 'deadline' | 'failed'): ResumeRespawn {
+function respawnOf(row: PageRow, now: string, incomplete?: 'deadline' | 'failed'): ResumeRespawn {
   return {
     taskId: row.id,
     agentId: row.claimed_by_agent,
     sessionId: row.claimed_by_session ?? '',
-    reason: row.live === 1 ? 'session-ended' : 'lease-expired',
-    ...(canRestart(row,now,incomplete) ? {spawn: spawnCommand(row.id)} : {spawn:null,checkClaim:checkClaim(row.id)}),
+    reason: expired(row.lease_expires_at, now)
+      ? 'lease-expired'
+      : row.ended
+        ? 'session-ended'
+        : 'holder-unverified',
+    ...(canRestart(row, now, incomplete)
+      ? { spawn: spawnCommand(row.id) }
+      : { spawn: null, checkClaim: checkClaim(row.id) }),
   };
 }
 
@@ -1619,7 +1646,7 @@ async function readResumeBoardSnapshot(
       const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
       // One prefix supplies both summary.ready and the longer spawn list.
       const ready = open.ready ? topIds(db, now, 'ready', 20) : [];
-      const paused = pausedPreview(db,now,open.paused);
+      const paused = pausedPreview(db, now, open.paused);
       return { ...result, open, revision, ready, paused };
     } finally {
       db.exec('RELEASE resume_page');
@@ -1666,7 +1693,7 @@ async function readResumeBoardSnapshot(
             reconcileDeadline,
           );
           if (typeof result === 'symbol') {
-            reconcileTimedOut=true;
+            reconcileTimedOut = true;
             // @sync-invariant none:local-only bounded recovery timeout degrades with a warning
             throw new Error('deadline exceeded');
           }
@@ -1682,7 +1709,11 @@ async function readResumeBoardSnapshot(
   }
   // A timed-out pass can lose its result after a write or a concurrent renewal.
   // Read the counts, keyset and paused preview together again before offering work.
-  const incomplete = reconcileTimedOut ? 'deadline' : options.reconcile && (!recovery || recovery.failed.length) ? 'failed' : undefined;
+  const incomplete = reconcileTimedOut
+    ? 'deadline'
+    : options.reconcile && (!recovery || recovery.failed.length)
+      ? 'failed'
+      : undefined;
   const recoveryMutated =
     !!recovery &&
     (recovery.closed.length > 0 ||
@@ -1941,12 +1972,18 @@ async function readResumeBoardSnapshot(
       lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
       branch: branches.get(row.id) ?? null,
       linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-      spawn: row.state === 'ready' || (row.state === 'paused' && canRestart(row,now,incomplete)) ? spawnCommand(row.id) : null,
-      ...(row.state === 'paused' && !canRestart(row,now,incomplete) && {checkClaim:checkClaim(row.id)}),
+      spawn:
+        row.state === 'ready' || (row.state === 'paused' && canRestart(row, now, incomplete))
+          ? spawnCommand(row.id)
+          : null,
+      ...(row.state === 'paused' &&
+        !canRestart(row, now, incomplete) && { checkClaim: checkClaim(row.id) }),
     };
   });
 
-  const respawn = page.paused.slice(0, RESUME_SECTION_LIMIT).map(row => respawnOf(row,now,incomplete));
+  const respawn = page.paused
+    .slice(0, RESUME_SECTION_LIMIT)
+    .map((row) => respawnOf(row, now, incomplete));
   const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
     total,
     returned,
@@ -2007,8 +2044,11 @@ async function readResumeBoardSnapshot(
     orphans,
     ...(recovery ? { recovery } : {}),
     respawn,
-    unowned: recoveryClaims(unowned,now,!!incomplete,RESUME_SECTION_LIMIT),
-    spawnCommands: [...respawn.flatMap((r) => r.spawn ? [r.spawn] : []), ...page.ready.map(spawnCommand)].slice(0, 20),
+    unowned: recoveryClaims(unowned, now, !!incomplete, RESUME_SECTION_LIMIT),
+    spawnCommands: [
+      ...respawn.flatMap((r) => (r.spawn ? [r.spawn] : [])),
+      ...page.ready.map(spawnCommand),
+    ].slice(0, 20),
     continuity,
     projectHandoff: {
       ...projectHandoff,

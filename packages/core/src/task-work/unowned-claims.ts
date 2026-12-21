@@ -22,7 +22,11 @@ import type {
   UnownedClaimSkip,
   UnownedClaimsReport,
 } from '@cleocode/contracts';
-import { SESSION_STATUSES, TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import {
+  SESSION_STATUSES,
+  TASK_STATUSES,
+  TERMINAL_TASK_STATUSES,
+} from '@cleocode/contracts/status-registry.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -89,8 +93,8 @@ export interface UnownedClaimOptions {
 }
 
 /** Only the activity and status fields used by the offline check. */
-type Holder = Pick<Session,'status'|'startedAt'|'endedAt'|'lastActivity'>;
-type ClaimedTask = Pick<Task, 'id' | 'title' | 'status' | 'claim'> & {holder?: Holder};
+type Holder = Pick<Session, 'status' | 'startedAt' | 'endedAt' | 'lastActivity'>;
+type ClaimedTask = Pick<Task, 'id' | 'title' | 'status' | 'claim'> & { holder?: Holder };
 
 /**
  * The claimed open tasks, read with SQL on the claim columns so a board that
@@ -102,13 +106,13 @@ async function readClaimed(projectRoot: string, accessor: DataAccessor): Promise
   const db = getNativeTasksDb(projectRoot);
   if (!db) {
     const { tasks } = await accessor.queryTasks({ excludeStatus: terminal, summary: true });
-    const claimed = tasks.filter(task=>task.claim);
-    const sessions=new Map<string,Session|undefined>();
+    const claimed = tasks.filter((task) => task.claim);
+    const sessions = new Map<string, Session | undefined>();
     for (const task of claimed) {
-      const id=task.claim?.sessionId;
-      if(id && !sessions.has(id)) sessions.set(id,(await accessor.loadSessions({id}))[0]);
+      const id = task.claim?.sessionId;
+      if (id && !sessions.has(id)) sessions.set(id, (await accessor.loadSessions({ id }))[0]);
     }
-    return claimed.map(task=>({...task,holder:sessions.get(task.claim?.sessionId??'')}));
+    return claimed.map((task) => ({ ...task, holder: sessions.get(task.claim?.sessionId ?? '') }));
   }
   const text = (value: SQLOutputValue | undefined): string | null =>
     typeof value === 'string' ? value : null;
@@ -122,19 +126,26 @@ async function readClaimed(projectRoot: string, accessor: DataAccessor): Promise
     )
     .all(...terminal)
     .map((row) => {
-      const status=SESSION_STATUSES.find(candidate=>candidate===row.holder_status);
+      const status = SESSION_STATUSES.find((candidate) => candidate === row.holder_status);
       return {
-      holder: status ? {status,startedAt:text(row.started_at)??'',lastActivity:text(row.last_activity)??undefined,endedAt:text(row.ended_at)??undefined}:undefined,
-      id: text(row.id) ?? '',
-      title: text(row.title) ?? '',
-      status: TASK_STATUSES.find((status) => status === row.status) ?? 'pending',
-      claim: claimFromColumns({
-        claimedBySession: text(row.claimed_by_session),
-        claimedByAgent: text(row.claimed_by_agent),
-        claimedAt: text(row.claimed_at),
-        leaseExpiresAt: text(row.lease_expires_at),
-      }),
-    };
+        holder: status
+          ? {
+              status,
+              startedAt: text(row.started_at) ?? '',
+              lastActivity: text(row.last_activity) ?? undefined,
+              endedAt: text(row.ended_at) ?? undefined,
+            }
+          : undefined,
+        id: text(row.id) ?? '',
+        title: text(row.title) ?? '',
+        status: TASK_STATUSES.find((status) => status === row.status) ?? 'pending',
+        claim: claimFromColumns({
+          claimedBySession: text(row.claimed_by_session),
+          claimedByAgent: text(row.claimed_by_agent),
+          claimedAt: text(row.claimed_at),
+          leaseExpiresAt: text(row.lease_expires_at),
+        }),
+      };
     });
 }
 
@@ -220,11 +231,11 @@ export async function listUnownedClaims(
 export async function releaseUnownedClaims(
   projectRoot: string,
   options: UnownedClaimOptions & {
- taskIds?: readonly string[];
- /** Reconciliation may only release the exact leases whose holders it checked. */
- confirmed?: ReadonlyMap<string,Pick<UnownedClaim,'sessionId'|'leaseExpiresAt'>>;
- deadline?: number;
- } = {},
+    taskIds?: readonly string[];
+    /** Reconciliation may only release the exact leases whose holders it checked. */
+    confirmed?: ReadonlyMap<string, Pick<UnownedClaim, 'sessionId' | 'leaseExpiresAt'>>;
+    deadline?: number;
+  } = {},
 ): Promise<UnownedClaimRelease> {
   const thresholdMs = unownedThresholdMs(options.offlineMinutes);
   const accessor = await getTaskAccessor(projectRoot);
@@ -253,15 +264,18 @@ export async function releaseUnownedClaims(
     }
     // The holder may have come back since the read (T14996): release only the
     // lease that was read; one renewed or replaced since stays, atomically.
-    const confirmed=options.confirmed?.get(taskId);
- if(options.confirmed && (confirmed?.sessionId!==item.sessionId || confirmed.leaseExpiresAt!==item.leaseExpiresAt)){
- skipped.push({taskId,reason:'claim changed since liveness was checked'});
- continue;
- }
- if(options.deadline!==undefined && Date.now()>=options.deadline){
- skipped.push({taskId,reason:'recovery deadline exceeded'});
- continue;
- }
+    const confirmed = options.confirmed?.get(taskId);
+    if (
+      options.confirmed &&
+      (confirmed?.sessionId !== item.sessionId || confirmed.leaseExpiresAt !== item.leaseExpiresAt)
+    ) {
+      skipped.push({ taskId, reason: 'claim changed since liveness was checked' });
+      continue;
+    }
+    if (options.deadline !== undefined && Date.now() >= options.deadline) {
+      skipped.push({ taskId, reason: 'recovery deadline exceeded' });
+      continue;
+    }
     const expect = { sessionId: item.sessionId, leaseExpiresAt: item.leaseExpiresAt };
     if (
       await accessor.unclaimTask(taskId, { sessionId: claimant.sessionId, force: true, expect })

@@ -252,63 +252,92 @@ const queue: ResumeMergeQueue = {
 };
 
 describe('T15342: verify ownership before offering a restart', () => {
- const options = {prs:false,mbx:false,gitPage:false};
- it('keeps paused work visible and returns read-only checks across all projections on a deadline',async()=>{
- const board=await computeResumeBoard(root,{...options,reconcile:true,reconcileOptions:{deadline:Date.now()-1}});
- expect(board.warnings).toContain('session recovery: deadline exceeded');
- expect((await fitResumeBoard(board)).board.summary?.claimChecks).toEqual(board.summary.claimChecks);
- expect(board.summary.open.paused).toBe(1);
- expect(board.summary.claimChecks).toEqual({reason:'deadline', commands:['cleo claim show T9002']});
- expect(board.summary.respawn).toEqual([]);
- expect(board.respawn?.[0]).toMatchObject({taskId:'T9002',spawn:null,checkClaim:'cleo claim show T9002'});
- expect(board.tasks?.items.find(t=>t.id==='T9002')).toMatchObject({stateClass:'paused',spawn:null,checkClaim:'cleo claim show T9002'});
- expect(board.spawnCommands).toContain('cleo orchestrate spawn T9005');
- expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
- expect(board.unowned?.reassign).toContain('--dry-run');
- expect(board.unowned?.items.find(t=>t.taskId==='T9002')?.spawn).toBeNull();
- expect((await (await getTaskAccessor(root)).loadSingleTask('T9002'))?.claim?.sessionId).toBe('ses_gone');
- });
- it('uses the same safe advice on read-only and reconciling reads when the session is active but the lease expired',async()=>{
- const db=getNativeTasksDb(root)!;
- db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live' WHERE id='T9002'").run();
- for (const reconcile of [false,true]){
- const board=await computeResumeBoard(root,{...options,reconcile,reconcileOptions:{callerSessionId:'ses_live',keys:[]}});
- expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
- expect(board.tasks.items.find(t=>t.id==='T9002')?.spawn).toBeNull();
- expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
- expect(board.respawn[0]?.checkClaim).toBe('cleo claim show T9002');
- }
- expect((await computeResumeSummary(root)).respawn).toEqual([]);
- const { computeBriefing } = await import('../briefing.js');
- const briefing=await computeBriefing(root,{});
- expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
- expect(briefing.unownedClaims?.items.find(item=>item.taskId==='T9002')?.spawn).toBeNull();
- });
- it('refuses ambiguous expiry and a still-live lease even when the holder row says ended',async()=>{
- const db=getNativeTasksDb(root)!;
- for (const lease of [null,'bad',FUTURE]){
- db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(lease);
- const board=await computeResumeBoard(root,{...options,state:'paused',limit:1});
- expect(board.tasks.items[0]).toMatchObject({id:'T9002',spawn:null,checkClaim:'cleo claim show T9002'});
- expect(board.summary.respawn).toEqual([]);
- }
- });
- it('refreshes the snapshot when a holder renews 24 claims during an incomplete pass',async()=>{
- const db=getNativeTasksDb(root)!;
- const ids=Array.from({length:24},(_,i)=>'T'+(20000+i));
- const update=db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live', claimed_at=?,lease_expires_at=? WHERE id=?");
- for (const id of ids)update.run(AT,PAST,id);
- const recovery=await import('../orphan-recovery.js');
- vi.spyOn(recovery,'reconcileOnResume').mockImplementationOnce(async (_root,opts)=>{
- for (const id of ids)update.run(AT,FUTURE,id);
- opts?.onDeadlineExceeded?.();
- return {closed:[],kept:[],failed:[],continued:null,released:[]};
- });
- const board=await computeResumeBoard(root,{...options,reconcile:true});
- expect(board.summary.open).toMatchObject({active:25,paused:1});
- expect(board.tasks.items.filter(t=>ids.includes(t.id)&&t.claim?.live)).toHaveLength(24);
- expect(board.summary.claimChecks?.commands).toEqual(['cleo claim show T9002']);
- });
+  const options = { prs: false, mbx: false, gitPage: false };
+  it('keeps paused work visible and returns read-only checks across all projections on a deadline', async () => {
+    const board = await computeResumeBoard(root, {
+      ...options,
+      reconcile: true,
+      reconcileOptions: { deadline: Date.now() - 1 },
+    });
+    expect(board.warnings).toContain('session recovery: deadline exceeded');
+    expect((await fitResumeBoard(board)).board.summary?.claimChecks).toEqual(
+      board.summary.claimChecks,
+    );
+    expect(board.summary.open.paused).toBe(1);
+    expect(board.summary.claimChecks).toEqual({
+      reason: 'deadline',
+      commands: ['cleo claim show T9002'],
+    });
+    expect(board.summary.respawn).toEqual([]);
+    expect(board.respawn?.[0]).toMatchObject({
+      taskId: 'T9002',
+      spawn: null,
+      checkClaim: 'cleo claim show T9002',
+    });
+    expect(board.tasks?.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
+      spawn: null,
+      checkClaim: 'cleo claim show T9002',
+    });
+    expect(board.spawnCommands).toContain('cleo orchestrate spawn T9005');
+    expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
+    expect(board.unowned?.reassign).toContain('--dry-run');
+    expect(board.unowned?.items.find((t) => t.taskId === 'T9002')?.spawn).toBeNull();
+    expect((await (await getTaskAccessor(root)).loadSingleTask('T9002'))?.claim?.sessionId).toBe(
+      'ses_gone',
+    );
+  });
+  it('uses the same safe advice on read-only and reconciling reads when the session is active but the lease expired', async () => {
+    const db = getNativeTasksDb(root)!;
+    db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live' WHERE id='T9002'").run();
+    for (const reconcile of [false, true]) {
+      const board = await computeResumeBoard(root, {
+        ...options,
+        reconcile,
+        reconcileOptions: { callerSessionId: 'ses_live', keys: [] },
+      });
+      expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
+      expect(board.tasks.items.find((t) => t.id === 'T9002')?.spawn).toBeNull();
+      expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
+      expect(board.respawn[0]?.checkClaim).toBe('cleo claim show T9002');
+    }
+    expect((await computeResumeSummary(root)).respawn).toEqual([]);
+    const { computeBriefing } = await import('../briefing.js');
+    const briefing = await computeBriefing(root, {});
+    expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
+    expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
+  });
+  it('refuses ambiguous expiry and a still-live lease even when the holder row says ended', async () => {
+    const db = getNativeTasksDb(root)!;
+    for (const lease of [null, 'bad', FUTURE]) {
+      db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(lease);
+      const board = await computeResumeBoard(root, { ...options, state: 'paused', limit: 1 });
+      expect(board.tasks.items[0]).toMatchObject({
+        id: 'T9002',
+        spawn: null,
+        checkClaim: 'cleo claim show T9002',
+      });
+      expect(board.summary.respawn).toEqual([]);
+    }
+  });
+  it('refreshes the snapshot when a holder renews 24 claims during an incomplete pass', async () => {
+    const db = getNativeTasksDb(root)!;
+    const ids = Array.from({ length: 24 }, (_, i) => 'T' + (20000 + i));
+    const update = db.prepare(
+      "UPDATE tasks_tasks SET claimed_by_session='ses_live', claimed_at=?,lease_expires_at=? WHERE id=?",
+    );
+    for (const id of ids) update.run(AT, PAST, id);
+    const recovery = await import('../orphan-recovery.js');
+    vi.spyOn(recovery, 'reconcileOnResume').mockImplementationOnce(async (_root, opts) => {
+      for (const id of ids) update.run(AT, FUTURE, id);
+      opts?.onDeadlineExceeded?.();
+      return { closed: [], kept: [], failed: [], continued: null, released: [] };
+    });
+    const board = await computeResumeBoard(root, { ...options, reconcile: true });
+    expect(board.summary.open).toMatchObject({ active: 25, paused: 1 });
+    expect(board.tasks.items.filter((t) => ids.includes(t.id) && t.claim?.live)).toHaveLength(24);
+    expect(board.summary.claimChecks?.commands).toEqual(['cleo claim show T9002']);
+  });
 });
 
 beforeEach(async () => {
@@ -1909,7 +1938,6 @@ it('runs orphan reconciliation asynchronously with its own deadline without bloc
     const board = await pending;
     expect(syncSpy).not.toHaveBeenCalled();
     expect(board.warnings).toContain('session recovery: deadline exceeded');
- expect((await fitResumeBoard(board)).board.summary?.claimChecks).toEqual(board.summary.claimChecks);
     expect(board.tasks.items).toHaveLength(50);
     expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
   } finally {
