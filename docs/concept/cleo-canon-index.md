@@ -101,6 +101,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [AgentMBX transport modernization](../research/agentmbx-nats-transport-modernization.md) — measured message-path inventory and NATS-inspired local, relay and edge design constraints, without a NATS runtime dependency.
 - [BRAIN recall benchmark](../research/brain-recall-benchmark.md) — the measured baseline for whether a fresh agent recalls sourced BRAIN facts, after a crash and after a restore; every later BRAIN change is measured against it.
 - [Owner brain gap matrix](../research/owner-brain-gap-matrix.md) — every clause of the owner vision D11287 mapped to current code, existing tasks and gaps, with the build order (local owner brain first) and MCP and CLI parity gaps.
+- [Runtime and language strategy benchmarks](../research/runtime-language-strategy-benchmarks.md) — fixed-workload Node vs Bun vs Rust measurements and staged migration analysis behind [ADR-101](../adr/adr-101-runtime-and-language-strategy-rust-hot-path-kernel-with.md).
 - [Roblox field-lessons 100x improvement plan](../plan/roblox-field-lessons-improvement-plan.md) — deduplicated 4-wave sequence across 16 tasks covering all seven Roblox field lessons (T15238), sibling codebase defects, expected improvements and owner decisions.
 
 ---
