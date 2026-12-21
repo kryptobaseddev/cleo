@@ -2,7 +2,7 @@
 slug: agentmbx-nats-transport-modernization
 type: research
 blobSha: 73ecfd13ae88f57ebf7b92a0adcd8239a5904d1409abd9b945b7234622cb10a0
-createdAt: 2026-12-21T00:51:05.468Z
+createdAt: 2026-12-21T00:52:51.339Z
 ---
 # AgentMBX and NATS transport modernization inventory
 
