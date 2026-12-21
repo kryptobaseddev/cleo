@@ -398,11 +398,25 @@ const handoffCommand = defineCommand({
   },
 });
 
-/** cleo session status — show current session status */
+/** cleo session status — inspect a session without rebinding. */
 const statusCommand = defineCommand({
-  meta: { name: 'status', description: 'Show current session status' },
-  async run() {
-    const response = await dispatchRaw('query', 'session', 'status');
+  meta: { name: 'status', description: 'Show current or selected session status' },
+  args: {
+    session: { type: 'string', description: 'Inspect a specific session ID without rebinding' },
+  },
+  async run({ args }) {
+    const sessionId = args.session;
+    const response = await dispatchRaw(
+      'query',
+      'session',
+      'status',
+      sessionId === undefined
+        ? {}
+        : {
+            sessionId,
+            _capView: `cleo session status --session ${sessionId} --full`,
+          },
+    );
     if (!response.success) {
       handleRawError(response, { command: 'session', operation: 'session.status' });
     }

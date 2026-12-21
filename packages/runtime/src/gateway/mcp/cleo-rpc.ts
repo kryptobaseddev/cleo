@@ -178,7 +178,6 @@ const CLEO_RPC_PARAMLESS_OPERATIONS: ReadonlySet<string> = new Set([
   'tasks.current',
   'tasks.saga.list',
   'tasks.label.list',
-  'session.status',
   'docs.status',
 ]);
 

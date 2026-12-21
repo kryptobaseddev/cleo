@@ -1114,12 +1114,20 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'query',
     domain: 'session',
     operation: 'status',
-    description: 'session.status (query)',
+    description: 'Show current or selected session status without rebinding',
     tier: 0,
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'sessionId',
+        type: 'string',
+        required: false,
+        description: 'Session ID to inspect',
+        cli: { flag: 'session' },
+      },
+    ],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {

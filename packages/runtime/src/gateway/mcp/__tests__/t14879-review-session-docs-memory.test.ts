@@ -198,10 +198,30 @@ describe('T14879 over cleo-rpc', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('keeps an explicit status target separate from the connected caller', async () => {
+    const { handler, calls } = gateway();
+    const sessionId = 'ses_20261213000000_abcdef';
+    const target = 'ses_20261212000000_abcdef';
+    const client = createCleoRpcHandler(
+      handler,
+      opts({ resolveSession: () => sessionId, isSessionLive: () => true }),
+    );
+    const res = await client.handle(
+      rpc(
+        'session.status',
+        { sessionId: target },
+        { caller: caller({ scopes: ['cleo:read'], owner_certified: false }) },
+      ),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls[0]).toMatchObject({ sessionId, params: { sessionId: target } });
+  });
+
   it.each([
     'session.status',
     'docs.status',
-  ])('%s takes no params over cleo-rpc: any param is refused (#3143 nit)', async (key) => {
+  ])('%s refuses undeclared params over cleo-rpc (#3143 nit)', async (key) => {
     const { handler, calls } = gateway();
     const res = await createCleoRpcHandler(handler, opts()).handle(
       rpc(key, { taskId: 'T1' }),

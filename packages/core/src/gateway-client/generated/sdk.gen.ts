@@ -366,9 +366,16 @@ export const queryTasksCurrent = <ThrowOnError extends boolean = false>(options?
 export const queryTasksLabelList = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksLabelListData, ThrowOnError>): RequestResult<QueryTasksLabelListResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksLabelListResponses, unknown, ThrowOnError>({ url: '/v1/tasks/label.list', ...options });
 
 /**
- * session.status (query)
+ * Show current or selected session status without rebinding
  */
-export const querySessionStatus = <ThrowOnError extends boolean = false>(options?: Options<QuerySessionStatusData, ThrowOnError>): RequestResult<QuerySessionStatusResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QuerySessionStatusResponses, unknown, ThrowOnError>({ url: '/v1/session/status', ...options });
+export const querySessionStatus = <ThrowOnError extends boolean = false>(options?: Options<QuerySessionStatusData, ThrowOnError>): RequestResult<QuerySessionStatusResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QuerySessionStatusResponses, unknown, ThrowOnError>({
+    url: '/v1/session/status',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * session.list (query)
