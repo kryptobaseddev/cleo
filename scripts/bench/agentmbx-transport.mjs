@@ -147,12 +147,18 @@ function assertSummary(name, actual, count) {
     throw new Error(`${name} has an invalid expected sample count`);
   }
   for (const key of ['p50Ms', 'p95Ms', 'p99Ms', 'meanMs']) {
+    if (!Number.isFinite(actual[key]) || !Number.isFinite(expected[key])) {
+      throw new Error(`${name} ${key} is not finite`);
+    }
     if (Math.abs(actual[key] - expected[key]) > 0.0010001) {
       throw new Error(`${name} ${key} does not match its retained samples`);
     }
   }
   const throughputTolerance = Math.max(0.0010001, expected.messagesPerSecond * 0.001);
-  if (Math.abs(actual.messagesPerSecond - expected.messagesPerSecond) > throughputTolerance) {
+  if (
+    !Number.isFinite(actual.messagesPerSecond) ||
+    Math.abs(actual.messagesPerSecond - expected.messagesPerSecond) > throughputTolerance
+  ) {
     throw new Error(`${name} messagesPerSecond does not match its retained samples`);
   }
 }
@@ -172,14 +178,22 @@ function validateLatency(name, scenario, runs) {
   ) {
     throw new Error('replay has fewer page samples than its retained messages require');
   }
-  if (Math.abs(scenario.coldStartMs - latency.samplesMs[0]) > 0.0010001) {
-    throw new Error(`${name} cold start does not match its first sample`);
+  if (
+    !Number.isFinite(scenario.coldStartMs) ||
+    Math.abs(scenario.coldStartMs - latency.samplesMs[0]) > 0.0010001
+  ) {
+    throw new Error(`${name} cold start is not finite or does not match its first sample`);
   }
   const steady = latency.samplesMs.length > 1 ? latency.samplesMs.slice(1) : null;
   if ((scenario.steadyState === null) !== (steady === null)) {
     throw new Error(`${name} has an invalid steady-state contract`);
   }
-  if (steady) assertSummary(`${name} steady state`, scenario.steadyState, steady.length);
+  if (steady) {
+    assertSummary(`${name} steady state`, scenario.steadyState, steady.length);
+    if (JSON.stringify(scenario.steadyState.samplesMs) !== JSON.stringify(steady)) {
+      throw new Error(`${name} steady-state samples do not align with the retained samples`);
+    }
+  }
 }
 
 function validateCoverage(report) {
@@ -190,6 +204,20 @@ function validateCoverage(report) {
     }
   }
   if (configuration.history < configuration.backlog) throw new Error('invalid history/backlog');
+  if (typeof configuration.durability !== 'string' || !configuration.durability.trim()) {
+    throw new Error('configuration durability is required');
+  }
+  for (const key of ['node', 'platform', 'arch', 'cpu']) {
+    if (typeof report.environment?.[key] !== 'string' || !report.environment[key].trim()) {
+      throw new Error(`environment ${key} is required`);
+    }
+  }
+  if (
+    !Number.isSafeInteger(report.environment?.totalMemoryBytes) ||
+    report.environment.totalMemoryBytes <= 0
+  ) {
+    throw new Error('environment totalMemoryBytes must be a positive integer');
+  }
   for (const name of REQUIRED_SCENARIOS) {
     if (!report.scenarios?.[name]) throw new Error(`missing required scenario ${name}`);
   }

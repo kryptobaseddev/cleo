@@ -231,10 +231,53 @@ describe('AgentMBX baseline comparison', () => {
           candidate.scenarios['inbox-1k-unread-cli'].counters.backlog = 0;
         },
       },
+      {
+        want: /meanMs is not finite/,
+        change: (candidate) => {
+          delete candidate.scenarios['local-direct-cli'].counters.notifyLatency.meanMs;
+        },
+      },
+      {
+        want: /local-group-cli p95Ms is not finite/,
+        change: (candidate) => {
+          delete candidate.scenarios['local-group-cli'].latency.p95Ms;
+        },
+      },
+      {
+        want: /cold start is not finite/,
+        change: (candidate) => {
+          delete candidate.scenarios['local-group-cli'].coldStartMs;
+        },
+      },
+      {
+        want: /steady-state samples do not align/,
+        change: (candidate) => {
+          const steady = candidate.scenarios['local-direct-cli'].steadyState;
+          steady.samplesMs = steady.samplesMs.map((sample) => sample * 0.5);
+          Object.assign(steady, summarize(steady.samplesMs));
+        },
+      },
     ];
     for (const { change, want } of cases) {
       expect(() => compareScenarios(artifact, tampered(change))).toThrow(want);
     }
+    const p95Only = structuredClone(artifact);
+    p95Only.scenarios['local-direct-cli'].latency.p95Ms /= 2;
+    expect(() => compareScenarios(artifact, p95Only)).toThrow(/p95Ms does not match/);
+    for (const field of ['node', 'platform', 'arch', 'cpu', 'totalMemoryBytes']) {
+      const beforeMissing = structuredClone(artifact);
+      const candidateMissing = structuredClone(artifact);
+      delete beforeMissing.environment[field];
+      delete candidateMissing.environment[field];
+      expect(() => compareScenarios(beforeMissing, candidateMissing)).toThrow(/environment/);
+    }
+    const beforeNoDurability = structuredClone(artifact);
+    const candidateNoDurability = structuredClone(artifact);
+    delete beforeNoDurability.configuration.durability;
+    delete candidateNoDurability.configuration.durability;
+    expect(() => compareScenarios(beforeNoDurability, candidateNoDurability)).toThrow(
+      'configuration durability is required',
+    );
     const before = structuredClone(artifact);
     delete before.scenarios['replay-10k-history-cli'];
     const candidate = structuredClone(artifact);
