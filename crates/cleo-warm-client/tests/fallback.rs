@@ -553,11 +553,10 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         "Native fixture\n"
     );
 
-    // 1. Project/worktree env overrides MUST fall back to Node (exit 7).
+    // 1. Disallowed project env overrides MUST fall back to Node (exit 7).
     let proj_str = project.to_string_lossy().into_owned();
     let cleo_dir_str = project.join(".cleo").to_string_lossy().into_owned();
     for (var, val) in [
-        ("CLEO_WORKTREE_ROOT", proj_str.as_str()),
         ("CLEO_DIR", cleo_dir_str.as_str()),
         ("CLEO_ROOT", proj_str.as_str()),
         ("CLEO_PROJECT_ROOT", proj_str.as_str()),
@@ -570,11 +569,9 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         );
     }
 
-    // 2. Session-binding env inputs MUST fall back to Node (exit 7).
+    // 2. Unprovable session-binding env inputs MUST fall back to Node (exit 7).
     for (var, val) in [
         ("CLEO_AGENT_ID", "agent-1"),
-        ("CLAUDE_CODE_SESSION_ID", "claude-sess-1"),
-        ("TMUX_PANE", "%1"),
         ("CLEO_SESSION_ID", "ses_does_not_exist"),
     ] {
         let out = run_clean(&project, &["show", "T1"], &[(var, val)]);
@@ -585,7 +582,7 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         );
     }
 
-    // 3. Linked git worktree (.git file -> <main>/.git/worktrees/wt1) MUST fall back.
+    // 3. Linked git worktree (.git file -> <main>/.git/worktrees/wt1) NOW answers natively (T15414).
     let linked_wt = f.root.join("linked-wt");
     std::fs::create_dir_all(linked_wt.join("sub")).unwrap();
     std::fs::create_dir_all(project.join(".git/worktrees/wt1")).unwrap();
@@ -594,12 +591,49 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         format!("gitdir: {}\n", project.join(".git/worktrees/wt1").display()),
     )
     .unwrap();
-    let linked_out = run_clean(&linked_wt.join("sub"), &["show", "T1"], &[]);
+    let linked_out = run_clean(
+        &linked_wt.join("sub"),
+        &["show", "T1", "--field", "/data/task/title"],
+        &[],
+    );
     assert_eq!(
         linked_out.status.code(),
-        Some(7),
-        "linked git worktree must fall back to Node"
+        Some(0),
+        "linked git worktree must answer natively (stderr={})",
+        String::from_utf8_lossy(&linked_out.stderr)
     );
+    assert_eq!(
+        String::from_utf8_lossy(&linked_out.stdout),
+        "Native fixture\n"
+    );
+
+    // 3b. CLEO_WORKTREE_ROOT pointing at the linked worktree answers natively.
+    let wt_str = linked_wt.to_string_lossy().into_owned();
+    let wt_env_out = run_clean(
+        &project,
+        &["show", "T1", "--field", "/data/task/title"],
+        &[("CLEO_WORKTREE_ROOT", wt_str.as_str())],
+    );
+    assert_eq!(wt_env_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&wt_env_out.stdout),
+        "Native fixture\n"
+    );
+
+    // 3c. Unbound terminal-key env vars (Claude Code, tmux) answer natively with no sessionId.
+    for (var, val) in [
+        ("CLAUDE_CODE_SESSION_ID", "claude-sess-1"),
+        ("TMUX_PANE", "%1"),
+    ] {
+        let out = run_clean(&project, &["show", "T1"], &[(var, val)]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected native answer for unbound {var}"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(parsed["meta"].get("sessionId").is_none());
+    }
 
     // 4. Bare-repo worktree (.git file -> <bare>.git/worktrees/wt1) MUST fall back.
     let bare_repo = f.root.join("app.git");

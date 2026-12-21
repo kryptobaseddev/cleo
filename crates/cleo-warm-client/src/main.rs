@@ -20,10 +20,11 @@
 //! found, which falls back.
 
 use cleo_store::ordered_json::is_json_pointer;
+use cleo_store::project::resolve_project_paths;
 use cleo_store::show::{ShowRequest, execute_show};
 use cleo_store::{ProjectStore, utc_rfc3339_millis};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
@@ -135,166 +136,6 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
     })
 }
 
-/// Resolved store directory and display root for native reads.
-struct ProjectPaths {
-    cleo_dir: PathBuf,
-    display_root: Option<String>,
-}
-
-/// Collapse `root` against `HOME` as `~/...` matching `createCliMeta`.
-fn collapse_home(root: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = home
-        && !home.as_os_str().is_empty()
-        && root != home
-        && let Ok(rest) = root.strip_prefix(&home)
-    {
-        return Some(format!("~/{}", rest.to_str()?));
-    }
-    root.to_str().map(str::to_owned)
-}
-
-/// Whether `dir` looks like a linked worktree gitlink (`.git` is a non-directory),
-/// a bare-repo worktree hub (`.bare`), or a bare git repository itself (`HEAD` +
-/// `config` + `objects/`).
-fn is_worktree_or_bare_git_dir(dir: &Path) -> bool {
-    let git_path = dir.join(".git");
-    if let Ok(meta) = std::fs::symlink_metadata(&git_path) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return true;
-        }
-        // Reject a `.git` directory configured as `bare = true`.
-        if let Ok(cfg) = std::fs::read_to_string(git_path.join("config"))
-            && cfg.lines().any(|l| {
-                let t = l.trim().to_ascii_lowercase();
-                t == "bare = true" || t == "bare=true"
-            })
-        {
-            return true;
-        }
-    }
-    if std::fs::symlink_metadata(dir.join(".bare")).is_ok() {
-        return true;
-    }
-    dir.join("HEAD").is_file() && dir.join("config").is_file() && dir.join("objects").is_dir()
-}
-
-/// Return `true` when `dir` has a `.cleo-moved.json` relocation tombstone
-/// (T12558). Any presence — valid or invalid — forces a fallback to Node so
-/// `E_PROJECT_MOVED` or `W_TOMBSTONE_IGNORED` is emitted identically.
-fn has_project_tombstone(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(".cleo-moved.json")).is_ok()
-}
-
-/// Validate `candidate` identically to `validateProjectRoot` in
-/// `packages/core/src/project-scope.ts:464` (primary `project-info.json` with
-/// non-empty string `projectId`, or a real `.git/` directory sibling when
-/// `CLEO_DEBUG` is unset so no legacy stderr debug warning is suppressed).
-fn validate_project_root_strict(candidate: &Path) -> bool {
-    let cleo_dir = candidate.join(".cleo");
-    if !cleo_dir.is_dir() {
-        return false;
-    }
-    // Reject any gitlink / bare worktree layout.
-    if is_worktree_or_bare_git_dir(candidate) {
-        return false;
-    }
-    // Primary path: `.cleo/project-info.json` with a non-empty string `projectId`.
-    let info_path = cleo_dir.join("project-info.json");
-    if let Ok(raw) = std::fs::read_to_string(&info_path)
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
-        && parsed
-            .get("projectId")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    {
-        return true;
-    }
-    // Legacy / tracked-id path requires a real `.git/` directory sibling.
-    // When `CLEO_DEBUG` is set, Node emits a legacy fallback stderr warning, so
-    // bail out to Node instead of suppressing it.
-    if std::env::var_os("CLEO_DEBUG").is_some_and(|v| !v.is_empty()) {
-        return false;
-    }
-    std::fs::symlink_metadata(candidate.join(".git")).is_ok_and(|m| m.is_dir())
-}
-
-/// Resolve the project `.cleo` directory ONLY on the simple, provable path
-/// where native resolution is guaranteed identical to Node's `getProjectRoot`
-/// and `resolveCleoDir` (`project-scope.ts` / `paths.ts`):
-///
-/// - None of `CLEO_WORKTREE_ROOT`, `CLEO_DIR`, `CLEO_ROOT`, `CLEO_PROJECT_ROOT`
-///   are set.
-/// - Not inside a linked git worktree, bare-repo worktree, or bare repository.
-/// - No `.cleo-moved.json` relocation tombstone at any walked ancestor.
-/// - The resolved root passes `validateProjectRoot` and holds `.cleo/cleo.db`.
-///
-/// In every other case, returns `None` so Node resolves the project.
-fn resolve_project_paths() -> Option<ProjectPaths> {
-    // 1. Any explicit project/worktree env override falls back to Node.
-    for var in [
-        "CLEO_WORKTREE_ROOT",
-        "CLEO_DIR",
-        "CLEO_ROOT",
-        "CLEO_PROJECT_ROOT",
-    ] {
-        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
-            return None;
-        }
-    }
-
-    let cwd = std::env::current_dir().ok()?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut found_root: Option<&Path> = None;
-
-    // 2. Walk ancestors from cwd toward `/` (stopping before `/` and `$HOME`).
-    for dir in cwd.ancestors() {
-        if dir.parent().is_none() || Some(dir) == home.as_deref() {
-            break;
-        }
-        if has_project_tombstone(dir) || is_worktree_or_bare_git_dir(dir) {
-            return None;
-        }
-        if let Some(candidate) = found_root {
-            // Confirm no enclosing ancestor above a non-.git project root is a
-            // linked/bare worktree or tombstone (which would alter Node's
-            // worktree terminal key or relocation checks). Stop once we hit a
-            // real `.git/` directory boundary.
-            if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir()) {
-                return Some(ProjectPaths {
-                    cleo_dir: candidate.join(".cleo"),
-                    display_root: collapse_home(candidate),
-                });
-            }
-            continue;
-        }
-        if dir.join(".cleo").is_dir() {
-            if !validate_project_root_strict(dir) || !dir.join(".cleo").join("cleo.db").is_file() {
-                return None;
-            }
-            // If `dir` itself has a real `.git/` directory, it is provably not
-            // inside an enclosing linked/bare worktree — return immediately.
-            if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir()) {
-                return Some(ProjectPaths {
-                    cleo_dir: dir.join(".cleo"),
-                    display_root: collapse_home(dir),
-                });
-            }
-            found_root = Some(dir);
-            continue;
-        }
-        // Real `.git/` without `.cleo/` stops the walk (Node throws E_NOT_INITIALIZED).
-        if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir()) {
-            return None;
-        }
-    }
-
-    found_root.map(|root| ProjectPaths {
-        cleo_dir: root.join(".cleo"),
-        display_root: collapse_home(root),
-    })
-}
-
 /// Attempt to serve the command natively via `cleo-store`.
 /// Returns `None` before writing any output whenever fallback is required.
 fn try_native(args: &[String]) -> Option<u8> {
@@ -317,6 +158,7 @@ fn try_native(args: &[String]) -> Option<u8> {
         field_pointer: parsed.field_pointer,
         project_root_display: paths.display_root.as_deref(),
         cleo_dir: &paths.cleo_dir,
+        caller_worktree_root: paths.caller_worktree_root.as_deref(),
     };
     let response = match execute_show(&store, &req) {
         Ok(response) => response,

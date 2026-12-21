@@ -5,8 +5,17 @@
 //! schema-version gating, ordered JSON pointer extraction, and `cleo show`.
 
 use cleo_store::ordered_json::{OrderedJson, extract_by_json_pointer, serialize_pointer_value};
+use cleo_store::project::{
+    linked_worktree_root_of, resolve_main_repo_from_gitlink, resolve_project_paths_with_env,
+    validate_project_root,
+};
+use cleo_store::session::{
+    AncestorKind, ProcessRow, classify_ancestor_anchor, is_command_string_shell, program_name,
+    resolve_env_terminal_keys,
+};
 use cleo_store::show::{
-    ShowRequest, execute_show_with_env, execute_show_with_hooks, normalize_task_id,
+    ShowRequest, execute_show_with_all_hooks, execute_show_with_env, execute_show_with_hooks,
+    normalize_task_id,
 };
 use cleo_store::{ProjectStore, StoreError, restore_marker_path, schema_versions, wal_path_for};
 use rusqlite::Connection;
@@ -265,6 +274,7 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         },
         |_| None,
     )
@@ -277,52 +287,543 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
 }
 
 #[test]
-fn falls_back_when_github_run_id_or_terminal_key_env_is_set()
--> Result<(), Box<dyn std::error::Error>> {
+fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = tempfile::tempdir()?;
     let cleo_dir = dir.path().join(".cleo");
     std::fs::create_dir_all(&cleo_dir)?;
     let db_path = cleo_dir.join("cleo.db");
+    let wt_path = dir.path().join("linked-wt");
+    std::fs::create_dir_all(&wt_path)?;
+    let wt_str = wt_path.to_string_lossy().into_owned();
     {
         let conn = seed_migrated_project_db(&db_path)?;
         conn.execute(
             "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
-             VALUES ('T1', 'CI env test', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
+             VALUES ('T1', 'Binding test', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
             [],
         )?;
+        for (sid, status, handle) in [
+            ("ses_agent", "active", Some("agent-1")),
+            ("ses_wt", "active", None),
+            ("ses_claude", "active", None),
+            ("ses_codex", "active", None),
+            ("ses_tmux", "active", None),
+            ("ses_iterm", "active", None),
+            ("ses_term", "active", None),
+            ("ses_gha", "active", None),
+            ("ses_gitlab", "active", None),
+            ("ses_ended", "ended", None),
+            ("ses_proc", "active", None),
+        ] {
+            conn.execute(
+                "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle)
+                 VALUES (?1, ?2, 0, ?3)",
+                rusqlite::params![sid, status, handle],
+            )?;
+        }
+        let bindings = [
+            (
+                "env:CLAUDE_CODE_SESSION_ID=claude-1|agent:agent-1".to_owned(),
+                "CLAUDE_CODE_SESSION_ID",
+                "agent",
+                "ses_agent",
+                1,
+            ),
+            (format!("worktree:{wt_str}"), "cwd", "worktree", "ses_wt", 1),
+            (
+                "env:CLAUDE_CODE_SESSION_ID=claude-1".to_owned(),
+                "CLAUDE_CODE_SESSION_ID",
+                "provider",
+                "ses_claude",
+                1,
+            ),
+            (
+                "env:CODEX_THREAD_ID=codex-1".to_owned(),
+                "CODEX_THREAD_ID",
+                "provider",
+                "ses_codex",
+                1,
+            ),
+            (
+                "env:TMUX_PANE=/tmp/tmux-1,10,0|%3".to_owned(),
+                "TMUX_PANE",
+                "multiplexer",
+                "ses_tmux",
+                0,
+            ),
+            (
+                "env:ITERM_SESSION_ID=iterm-1".to_owned(),
+                "ITERM_SESSION_ID",
+                "terminal",
+                "ses_iterm",
+                0,
+            ),
+            (
+                "env:TERM_SESSION_ID=term-1".to_owned(),
+                "TERM_SESSION_ID",
+                "terminal",
+                "ses_term",
+                0,
+            ),
+            (
+                "env:GITHUB_RUN_ID=2|test-job|9001".to_owned(),
+                "GITHUB_RUN_ID",
+                "terminal",
+                "ses_gha",
+                0,
+            ),
+            (
+                "env:CI_JOB_ID=777".to_owned(),
+                "CI_JOB_ID",
+                "terminal",
+                "ses_gitlab",
+                0,
+            ),
+            (
+                "env:CLAUDE_CODE_SESSION_ID=claude-proc".to_owned(),
+                "CLAUDE_CODE_SESSION_ID",
+                "provider",
+                "ses_proc",
+                1,
+            ),
+            (
+                "harness:claude:99999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=claude-proc"
+                    .to_owned(),
+                "process",
+                "harness",
+                "ses_proc",
+                1,
+            ),
+        ];
+        for (key, src, kind, sid, by_prov) in bindings {
+            conn.execute(
+                "INSERT INTO main.session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![key, src, kind, sid, by_prov],
+            )?;
+        }
     }
+
     let store = ProjectStore::open_readonly(&db_path)?;
-    let req = ShowRequest {
-        raw_task_id: "T1",
-        full: false,
-        field_pointer: None,
-        project_root_display: Some("~/fixture"),
-        cleo_dir: &cleo_dir,
+    let run_session = |wt: Option<&Path>,
+                       env_pairs: &[(&str, &str)],
+                       ancestor: AncestorKind|
+     -> Result<Option<String>, StoreError> {
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+            caller_worktree_root: wt,
+        };
+        let resp = execute_show_with_all_hooks(
+            &store,
+            &req,
+            |k| {
+                env_pairs
+                    .iter()
+                    .find(|(ek, _)| *ek == k)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            || ancestor,
+            || {},
+        )?;
+        let parsed =
+            OrderedJson::parse(&resp.stdout).map_err(|e| StoreError::Json(e.to_string()))?;
+        Ok(extract_by_json_pointer(&parsed, "/meta/sessionId")
+            .and_then(OrderedJson::as_str)
+            .map(str::to_owned))
     };
 
-    // Node's terminal-identity.ts binds GITHUB_RUN_ID as a terminal key; native must fall back.
-    let gh_err = execute_show_with_env(&store, &req, |k| {
-        (k == "GITHUB_RUN_ID").then(|| "156859100814".to_owned())
-    })
-    .err();
+    // 1. Agent key beats worktree, provider, pane, tab.
+    assert_eq!(
+        run_session(
+            Some(&wt_path),
+            &[
+                ("CLEO_AGENT_ID", "agent-1"),
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+                ("TMUX_PANE", "%3"),
+                ("TMUX", "/tmp/tmux-1,10,0"),
+            ],
+            AncestorKind::Shell,
+        )?
+        .as_deref(),
+        Some("ses_agent")
+    );
+    // Unbound agent key NEVER falls through to shared provider/worktree session.
+    assert_eq!(
+        run_session(
+            Some(&wt_path),
+            &[
+                ("CLEO_AGENT_ID", "agent-other"),
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+            ],
+            AncestorKind::Shell,
+        )?,
+        None
+    );
+
+    // 2. Worktree beats provider, pane, tab.
+    assert_eq!(
+        run_session(
+            Some(&wt_path),
+            &[
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+                ("TMUX_PANE", "%3"),
+                ("TMUX", "/tmp/tmux-1,10,0"),
+            ],
+            AncestorKind::Shell,
+        )?
+        .as_deref(),
+        Some("ses_wt")
+    );
+
+    // 3. Provider precedence: Claude Code > Codex > tmux > iTerm > Terminal > GHA > GitLab.
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+                ("CODEX_THREAD_ID", "codex-1"),
+                ("TMUX_PANE", "%3"),
+                ("TMUX", "/tmp/tmux-1,10,0"),
+            ],
+            AncestorKind::None,
+        )?
+        .as_deref(),
+        Some("ses_claude")
+    );
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("CODEX_THREAD_ID", "codex-1"),
+                ("ITERM_SESSION_ID", "iterm-1"),
+            ],
+            AncestorKind::None,
+        )?
+        .as_deref(),
+        Some("ses_codex")
+    );
+
+    // 4. Multiplexer (pane) beats terminal (tab); unbound pane NEVER falls through to tab.
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("TMUX_PANE", "%3"),
+                ("TMUX", "/tmp/tmux-1,10,0"),
+                ("ITERM_SESSION_ID", "iterm-1"),
+            ],
+            AncestorKind::Shell,
+        )?
+        .as_deref(),
+        Some("ses_tmux")
+    );
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("TMUX_PANE", "%99"),
+                ("TMUX", "/tmp/tmux-1,10,0"),
+                ("ITERM_SESSION_ID", "iterm-1"),
+            ],
+            AncestorKind::Shell,
+        )?,
+        None
+    );
+
+    // 5. Terminal tab precedence: iTerm > Terminal > GitHub Actions > GitLab CI.
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("ITERM_SESSION_ID", "iterm-1"),
+                ("TERM_SESSION_ID", "term-1"),
+                ("GITHUB_RUN_ID", "9001"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_JOB", "test-job"),
+            ],
+            AncestorKind::Shell,
+        )?
+        .as_deref(),
+        Some("ses_iterm")
+    );
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("TERM_SESSION_ID", "term-1"),
+                ("GITHUB_RUN_ID", "9001"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_JOB", "test-job"),
+            ],
+            AncestorKind::Shell,
+        )?
+        .as_deref(),
+        Some("ses_term")
+    );
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("GITHUB_RUN_ID", "9001"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_JOB", "test-job"),
+                ("CI_JOB_ID", "777"),
+            ],
+            AncestorKind::None,
+        )?
+        .as_deref(),
+        Some("ses_gha")
+    );
+    assert_eq!(
+        run_session(None, &[("CI_JOB_ID", "777")], AncestorKind::None)?.as_deref(),
+        Some("ses_gitlab")
+    );
+
+    // 6. Required fallbacks (AC4):
+    // (a) CLEO_AGENT_ID without provider or worktree -> fallback.
     assert!(matches!(
-        gh_err,
-        Some(StoreError::Unsupported("terminal-key-env-present"))
+        run_session(None, &[("CLEO_AGENT_ID", "agent-1")], AncestorKind::Shell),
+        Err(StoreError::Unsupported(
+            "agent-id-without-provider-or-worktree"
+        ))
+    ));
+    // (b) Unbound provider over adoptable human tab/pane -> fallback (write side effect).
+    assert!(matches!(
+        run_session(
+            None,
+            &[
+                ("CLAUDE_CODE_SESSION_ID", "claude-unbound"),
+                ("ITERM_SESSION_ID", "iterm-1"),
+            ],
+            AncestorKind::Shell,
+        ),
+        Err(StoreError::Unsupported("provider-adoption-write"))
+    ));
+    // (c) Provider bound to a session with a process-anchored binding -> fallback (crash-resume check).
+    assert!(matches!(
+        run_session(
+            None,
+            &[("CLAUDE_CODE_SESSION_ID", "claude-proc")],
+            AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("provider-crash-resume-check"))
+    ));
+    // (d) KNOWN_HARNESSES ancestor under coarse pane/tab (no provider key) -> fallback.
+    assert!(matches!(
+        run_session(
+            None,
+            &[("TMUX_PANE", "%3"), ("TMUX", "/tmp/tmux-1,10,0")],
+            AncestorKind::Harness,
+        ),
+        Err(StoreError::Unsupported("harness-ancestor-present"))
+    ));
+    // (e) Unverifiable ancestor probe under coarse pane/tab -> fallback.
+    assert!(matches!(
+        run_session(
+            None,
+            &[("ITERM_SESSION_ID", "iterm-1")],
+            AncestorKind::Unverifiable
+        ),
+        Err(StoreError::Unsupported("ancestor-probe-unavailable"))
+    ));
+    // (f) Explicit CLEO_SESSION_ID with matching CLEO_AGENT_ID answers natively; mismatched falls back.
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("CLEO_SESSION_ID", "ses_agent"),
+                ("CLEO_AGENT_ID", "agent-1"),
+            ],
+            AncestorKind::None,
+        )?
+        .as_deref(),
+        Some("ses_agent")
+    );
+    assert!(matches!(
+        run_session(
+            None,
+            &[
+                ("CLEO_SESSION_ID", "ses_agent"),
+                ("CLEO_AGENT_ID", "agent-mismatch"),
+            ],
+            AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("agent-id-redirect-check"))
     ));
 
-    // CLEO_AGENT_ID also triggers fallback.
-    let agent_err = execute_show_with_env(&store, &req, |k| {
-        (k == "CLEO_AGENT_ID").then(|| "agent-1".to_owned())
-    })
-    .err();
-    assert!(matches!(
-        agent_err,
-        Some(StoreError::Unsupported("agent-id-present"))
-    ));
+    // 7. Verify env-key formatting & ancestor helpers match terminal-identity.ts.
+    let keys = resolve_env_terminal_keys(&|k| match k {
+        "GITHUB_RUN_ID" => Some("42".to_owned()),
+        "GITHUB_RUN_ATTEMPT" => Some("1".to_owned()),
+        "GITHUB_JOB" => Some("ci".to_owned()),
+        "SSH_TTY" => Some("/dev/pts/1".to_owned()),
+        "SSH_CONNECTION" => Some("1.2.3.4 5 6.7.8.9 22".to_owned()),
+        _ => None,
+    });
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].1, "env:GITHUB_RUN_ID=1|ci|42");
+    assert_eq!(keys[1].1, "env:SSH_TTY=1.2.3.4 5 6.7.8.9 22|/dev/pts/1");
 
-    // With terminal-key env vars cleared, the exact same store answers natively.
-    let ok = execute_show_with_env(&store, &req, |_| None)?;
-    assert_eq!(ok.exit_code, 0);
+    assert_eq!(program_name("/usr/bin/python3.12 -m aider --yes"), "aider");
+    assert_eq!(program_name("node /usr/local/bin/claude.mjs"), "claude");
+    assert!(is_command_string_shell("/bin/bash -lc 'cleo show T1'"));
+    assert!(!is_command_string_shell("-zsh"));
+    assert_eq!(
+        classify_ancestor_anchor(20, &|pid| match pid {
+            20 => Some(ProcessRow {
+                ppid: 10,
+                command: "bash".to_owned(),
+                args: Some("/bin/bash -c cleo show T1".to_owned()),
+            }),
+            10 => Some(ProcessRow {
+                ppid: 1,
+                command: "kimi".to_owned(),
+                args: Some("kimi --agent".to_owned()),
+            }),
+            _ => None,
+        }),
+        AncestorKind::Harness
+    );
+    assert_eq!(
+        classify_ancestor_anchor(20, &|pid| match pid {
+            20 => Some(ProcessRow {
+                ppid: 10,
+                command: "bash".to_owned(),
+                args: Some("/bin/bash -c cleo show T1".to_owned()),
+            }),
+            10 => Some(ProcessRow {
+                ppid: 1,
+                command: "zsh".to_owned(),
+                args: Some("-zsh".to_owned()),
+            }),
+            _ => None,
+        }),
+        AncestorKind::Shell
+    );
+
+    Ok(())
+}
+
+#[test]
+fn project_resolution_handles_linked_worktrees_and_rejects_wrong_projects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let main_repo = home.join("repo");
+    std::fs::create_dir_all(main_repo.join(".cleo"))?;
+    std::fs::create_dir_all(main_repo.join(".git/worktrees/wt1"))?;
+    std::fs::write(
+        main_repo.join(".cleo/project-info.json"),
+        r#"{"projectId":"proj_1"}"#,
+    )?;
+    std::fs::write(main_repo.join(".cleo/cleo.db"), b"stub")?;
+
+    let wt = home.join("wt1");
+    std::fs::create_dir_all(wt.join("packages/core"))?;
+    std::fs::write(
+        wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main_repo.join(".git/worktrees/wt1").display()
+        ),
+    )?;
+
+    assert!(validate_project_root(&main_repo, false));
+    assert!(!validate_project_root(&wt, false));
+    assert_eq!(
+        resolve_main_repo_from_gitlink(&wt, false),
+        Some(main_repo.clone())
+    );
+    assert_eq!(
+        linked_worktree_root_of(&wt.join("packages/core")),
+        Some(std::fs::canonicalize(&wt)?)
+    );
+
+    // Linked worktree subdir resolves to main_repo/.cleo and displays ~/repo.
+    let resolved =
+        resolve_project_paths_with_env(&wt.join("packages/core"), Some(&home), &|_| None)
+            .ok_or("expected linked worktree resolution")?;
+    assert_eq!(resolved.cleo_dir, main_repo.join(".cleo"));
+    assert_eq!(resolved.display_root.as_deref(), Some("~/repo"));
+    assert_eq!(
+        resolved.caller_worktree_root,
+        Some(std::fs::canonicalize(&wt)?)
+    );
+
+    // CLEO_WORKTREE_ROOT pointing to linked worktree opens main_repo/.cleo and displays ~/wt1.
+    let wt_str = wt.to_string_lossy().into_owned();
+    let wt_env_resolved = resolve_project_paths_with_env(&main_repo, Some(&home), &|k| {
+        (k == "CLEO_WORKTREE_ROOT").then(|| wt_str.clone())
+    })
+    .ok_or("expected CLEO_WORKTREE_ROOT resolution")?;
+    assert_eq!(wt_env_resolved.cleo_dir, main_repo.join(".cleo"));
+    assert_eq!(wt_env_resolved.display_root.as_deref(), Some("~/wt1"));
+    assert_eq!(wt_env_resolved.caller_worktree_root, None);
+
+    // CLEO_DIR always falls back.
+    assert!(
+        resolve_project_paths_with_env(&wt, Some(&home), &|k| {
+            (k == "CLEO_DIR").then(|| main_repo.join(".cleo").to_string_lossy().into_owned())
+        })
+        .is_none()
+    );
+
+    // Relative gitdir inside linked worktree also resolves cleanly.
+    let rel_wt = home.join("rel-wt");
+    std::fs::create_dir_all(&rel_wt)?;
+    std::fs::write(rel_wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt1\n")?;
+    let rel_resolved = resolve_project_paths_with_env(&rel_wt, Some(&home), &|_| None)
+        .ok_or("expected relative gitdir worktree resolution")?;
+    assert_eq!(rel_resolved.cleo_dir, main_repo.join(".cleo"));
+
+    // Bare repo worktree falls back.
+    let bare = home.join("app.git");
+    std::fs::create_dir_all(bare.join("worktrees/wt1"))?;
+    std::fs::create_dir_all(bare.join("objects"))?;
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(bare.join("config"), "[core]\n\tbare = true\n")?;
+    let bare_wt = home.join("bare-wt");
+    std::fs::create_dir_all(&bare_wt)?;
+    std::fs::write(
+        bare_wt.join(".git"),
+        format!("gitdir: {}\n", bare.join("worktrees/wt1").display()),
+    )?;
+    assert!(resolve_project_paths_with_env(&bare_wt, Some(&home), &|_| None).is_none());
+
+    // Submodule gitlink falls back.
+    let sub = home.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(
+        sub.join(".git"),
+        format!("gitdir: {}\n", main_repo.join(".git/modules/sub").display()),
+    )?;
+    assert!(resolve_project_paths_with_env(&sub, Some(&home), &|_| None).is_none());
+
+    // Tombstone on main repo causes linked worktree to fall back.
+    std::fs::write(main_repo.join(".cleo-moved.json"), "{}")?;
+    assert!(resolve_project_paths_with_env(&wt, Some(&home), &|_| None).is_none());
+    std::fs::remove_file(main_repo.join(".cleo-moved.json"))?;
+
+    // Unrelated parent .cleo/ above a worktree without its own .cleo/ falls back.
+    let foreign = home.join("foreign");
+    std::fs::create_dir_all(foreign.join(".cleo"))?;
+    let nested_wt = foreign.join("wt");
+    std::fs::create_dir_all(&nested_wt)?;
+    std::fs::write(
+        nested_wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main_repo.join(".git/worktrees/wt1").display()
+        ),
+    )?;
+    assert!(resolve_project_paths_with_env(&nested_wt, Some(&home), &|_| None).is_none());
+
     Ok(())
 }
 
@@ -352,6 +853,7 @@ fn optimistic_read_falls_back_when_restore_marker_appears_between_read_and_emit(
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         };
         let err = execute_show_with_hooks(
             &store,
@@ -378,6 +880,7 @@ fn optimistic_read_falls_back_when_restore_marker_appears_between_read_and_emit(
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         };
         let err = execute_show_with_hooks(
             &store,
@@ -423,6 +926,7 @@ fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         };
         let tmp_db = cleo_dir.join("cleo.db.new");
         let err = execute_show_with_hooks(
@@ -463,6 +967,7 @@ fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         };
         let tmp_wal = cleo_dir.join("cleo.db-wal.new");
         let err = execute_show_with_hooks(
@@ -493,6 +998,7 @@ fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         };
         let err = execute_show_with_hooks(
             &store,
@@ -534,6 +1040,7 @@ fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &delete_cleo,
+            caller_worktree_root: None,
         };
         let err = execute_show_with_hooks(
             &store,
@@ -598,6 +1105,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         },
         |_| None,
     )?;
@@ -624,6 +1132,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: Some("/data/task/description"),
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         },
         |_| None,
     )?;
@@ -638,6 +1147,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         },
         |_| None,
     )?;
@@ -660,6 +1170,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
         },
         |_| None,
     )?;

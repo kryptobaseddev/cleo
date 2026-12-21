@@ -1,34 +1,51 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 kryptobaseddev
 //
-//! Read-only bound session resolution for `cleo-store`.
+//! Read-only bound session resolution for `cleo-store` (ADR-101 Stage 1).
 //!
-//! Mirrors the narrow, provable read-only paths of
-//! `packages/core/src/store/session-store.ts` (`resolveBoundSessionId`) and
+//! Mirrors the provable read-only paths of
+//! `packages/core/src/sessions/terminal-identity.ts` (`TERMINAL_KEY_SOURCES`,
+//! `resolveTerminalKeys`, `resolveAncestor`, `programName`,
+//! `isCommandStringShell`), `packages/core/src/store/session-store.ts`
+//! (`resolveBoundSession`, `splitTerminalKeys`, `resolveTerminalBinding`,
+//! `sessionHoldsStaleClaim`), and
 //! `packages/cleo/src/dispatch/middleware/session-resolver.ts` without writing
 //! any binding row, heartbeat, or audit record:
 //!
-//! 1. An explicit env session ID (`CLEO_SESSION_ID` & co.) found in
-//!    `main.tasks_sessions` with NO `CLEO_AGENT_ID`, NO grade mode, and NO
-//!    half-elapsed claim lease due for renewal. (In `resolveBoundSession`,
-//!    that returns `{ session: byEnv, via: 'env' }` immediately without
-//!    consulting terminal bindings.)
-//! 2. Completely unbound: NO env session ID, NO `CLEO_AGENT_ID`, NO
-//!    `TERMINAL_KEY_SOURCES` env var set, AND `main.session_terminal_bindings`
-//!    is empty.
+//! 1. Explicit env session ID (`CLEO_SESSION_ID` & co.) found in
+//!    `main.tasks_sessions` (with no `CLEO_AGENT_ID` mismatch, no grade mode,
+//!    and no stale claim lease due for renewal).
+//! 2. Read-only `main.session_terminal_bindings` lookup following the exact
+//!    `terminal-identity.ts` + `splitTerminalKeys` precedence:
+//!    - `agent` (`<provider|worktree>|agent:<CLEO_AGENT_ID>`)
+//!    - `worktree` (`worktree:<realpath>`)
+//!    - `provider` (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
+//!      `GEMINI_SESSION_ID`, `CURSOR_CONVERSATION_ID`)
+//!    - `pane` (`TMUX_PANE`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`)
+//!    - `tab` (`WT_SESSION`, `ITERM_SESSION_ID`, `TERM_SESSION_ID`,
+//!      `KITTY_WINDOW_ID`, `GNOME_TERMINAL_SCREEN`, `KONSOLE_DBUS_SESSION`,
+//!      `GITHUB_RUN_ID`, `CI_JOB_ID`, `SSH_TTY`)
 //!
-//! Every other session-binding input (agent override, provider/multiplexer/
-//! terminal env vars without an env session ID, non-empty terminal bindings
-//! table, unknown env session ID, grade mode, or due claim-lease heartbeat)
-//! falls back to Node so native output never diverges from Node.
+//! Every case that could mutate the DB (provider adoption write, crash-resume
+//! audit receipt, claim-lease heartbeat) or depend on process-table state that
+//! cannot be proven equal to Node (`CLEO_AGENT_ID` without provider/worktree,
+//! `KNOWN_HARNESSES` ancestor shadowing a coarse pane/tab key, sessions with
+//! process-anchored bindings, `process`/`ppid` binding rows, unknown env
+//! session ID, grade mode) falls back to Node cleanly before any stdout bytes
+//! are emitted.
 
 use crate::{StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 /// Default task claim lease duration (30 minutes), matching
 /// `DEFAULT_TASK_CLAIM_LEASE_MS` in `packages/core/src/store/task-claim.ts`.
 const DEFAULT_CLAIM_LEASE_MS: u64 = 30 * 60 * 1000;
+
+/// Maximum ancestor depth walked by `resolveAncestor` (`PPID_CHAIN_MAX_DEPTH`
+/// in `packages/core/src/sessions/terminal-identity.ts`).
+const PPID_CHAIN_MAX_DEPTH: usize = 12;
 
 /// Environment keys consulted for an explicit CLEO session ID, in precedence
 /// order (`SESSION_ENV_KEY_PRECEDENCE` in `packages/core/src/sessions/session-id.ts`).
@@ -39,25 +56,159 @@ const SESSION_ENV_KEYS: [&str; 4] = [
     "AIDER_SESSION_ID",
 ];
 
-/// Every provider / multiplexer / terminal environment variable in
-/// `TERMINAL_KEY_SOURCES` (`packages/core/src/sessions/terminal-identity.ts`).
-const TERMINAL_KEY_ENV_VARS: [&str; 16] = [
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "GEMINI_SESSION_ID",
-    "CURSOR_CONVERSATION_ID",
-    "TMUX_PANE",
-    "ZELLIJ_PANE_ID",
-    "WEZTERM_PANE",
-    "WT_SESSION",
-    "ITERM_SESSION_ID",
-    "TERM_SESSION_ID",
-    "KITTY_WINDOW_ID",
-    "GNOME_TERMINAL_SCREEN",
-    "KONSOLE_DBUS_SESSION",
-    "GITHUB_RUN_ID",
-    "CI_JOB_ID",
-    "SSH_TTY",
+/// Category of an environment-derived terminal identity key
+/// (`TerminalKeySource.kind` in `packages/core/src/sessions/terminal-identity.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalKeyKind {
+    /// Agent harness session (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...).
+    Provider,
+    /// Terminal multiplexer pane (`TMUX_PANE`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`).
+    Multiplexer,
+    /// Terminal tab, CI job, or SSH login (`ITERM_SESSION_ID`, `TERM_SESSION_ID`, `GITHUB_RUN_ID`, ...).
+    Terminal,
+}
+
+/// One row of `TERMINAL_KEY_SOURCES` (`packages/core/src/sessions/terminal-identity.ts`).
+#[derive(Debug, Clone, Copy)]
+struct TerminalKeySource {
+    env_var: &'static str,
+    kind: TerminalKeyKind,
+    qualifiers: &'static [&'static str],
+}
+
+/// Exact mirror of `TERMINAL_KEY_SOURCES` in
+/// `packages/core/src/sessions/terminal-identity.ts`, in precedence order.
+const TERMINAL_KEY_SOURCES: [TerminalKeySource; 16] = [
+    TerminalKeySource {
+        env_var: "CLAUDE_CODE_SESSION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "CODEX_THREAD_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "GEMINI_SESSION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "CURSOR_CONVERSATION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "TMUX_PANE",
+        kind: TerminalKeyKind::Multiplexer,
+        qualifiers: &["TMUX"],
+    },
+    TerminalKeySource {
+        env_var: "ZELLIJ_PANE_ID",
+        kind: TerminalKeyKind::Multiplexer,
+        qualifiers: &["ZELLIJ_SESSION_NAME"],
+    },
+    TerminalKeySource {
+        env_var: "WEZTERM_PANE",
+        kind: TerminalKeyKind::Multiplexer,
+        qualifiers: &["WEZTERM_UNIX_SOCKET"],
+    },
+    TerminalKeySource {
+        env_var: "WT_SESSION",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "ITERM_SESSION_ID",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "TERM_SESSION_ID",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "KITTY_WINDOW_ID",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &["KITTY_PID"],
+    },
+    TerminalKeySource {
+        env_var: "GNOME_TERMINAL_SCREEN",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "KONSOLE_DBUS_SESSION",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &["KONSOLE_DBUS_SERVICE"],
+    },
+    TerminalKeySource {
+        env_var: "GITHUB_RUN_ID",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &["GITHUB_RUN_ATTEMPT", "GITHUB_JOB"],
+    },
+    TerminalKeySource {
+        env_var: "CI_JOB_ID",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "SSH_TTY",
+        kind: TerminalKeyKind::Terminal,
+        qualifiers: &["SSH_CONNECTION"],
+    },
+];
+
+/// Exact mirror of `KNOWN_HARNESSES` in `terminal-identity.ts`.
+const KNOWN_HARNESSES: [&str; 7] = [
+    "claude",
+    "codex",
+    "aider",
+    "gemini",
+    "kimi",
+    "cursor-agent",
+    "amp",
+];
+
+/// Exact mirror of `OWNER_PROCESS_SHELLS` in `terminal-identity.ts`.
+const OWNER_PROCESS_SHELLS: [&str; 12] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "tcsh",
+    "csh",
+    "pwsh",
+    "powershell",
+    "nu",
+    "xonsh",
+];
+
+/// Exact mirror of `ANCESTOR_WRAPPERS` in `terminal-identity.ts`.
+const ANCESTOR_WRAPPERS: [&str; 21] = [
+    "env", "timeout", "gtimeout", "nohup", "nice", "time", "xargs", "stdbuf", "sudo", "doas",
+    "npm", "npm-cli", "npx", "npx-cli", "pnpm", "pnpx", "yarn", "bunx", "corepack", "mise", "cleo",
+];
+
+/// Exact mirror of `INIT_PROCESSES` in `terminal-identity.ts`.
+const INIT_PROCESSES: [&str; 3] = ["launchd", "systemd", "init"];
+
+/// Shell options whose next token is their argument (`SHELL_OPTIONS_WITH_ARGUMENT`).
+const SHELL_OPTIONS_WITH_ARGUMENT: [&str; 6] = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
+
+/// `PowerShell` command-string switches (`PWSH_COMMAND_SWITCHES`).
+const PWSH_COMMAND_SWITCHES: [&str; 7] = [
+    "-c",
+    "-command",
+    "-commandwithargs",
+    "-cwa",
+    "-e",
+    "-ec",
+    "-encodedcommand",
 ];
 
 /// Resolved session identity and lineage inputs for LAFS envelope `meta`.
@@ -73,7 +224,32 @@ pub struct ResolvedSession {
     pub execution_override: Option<String>,
 }
 
-/// Read the first non-empty env var from `keys` using `get_env`.
+/// One process-table entry used by the read-only ancestor guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    /// Parent process ID.
+    pub ppid: u32,
+    /// Executable base name (without leading `-`).
+    pub command: String,
+    /// Full command line, if readable.
+    pub args: Option<String>,
+}
+
+/// Classification of the caller's ancestor anchor when `CLEO_AGENT_ID` is unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AncestorKind {
+    /// No anchor (init, generic host like `node`/`vitest`, or Windows).
+    None,
+    /// A long-lived interactive or script shell (`zsh`, `bash`, ...).
+    Shell,
+    /// A recognized single-agent harness (`claude`, `codex`, `kimi`, ...).
+    Harness,
+    /// Process table could not be inspected reliably -> must fall back.
+    Unverifiable,
+}
+
+/// Read the first non-empty env var from `keys` without trimming
+/// (matching `resolveSessionIdFromEnv` in `packages/core/src/sessions/session-id.ts`).
 fn first_env<F>(keys: &[&str], get_env: &F) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
@@ -82,14 +258,292 @@ where
         .find_map(|key| get_env(key).filter(|v| !v.is_empty()))
 }
 
-/// Whether any provider / multiplexer / terminal identity env var is set.
-fn has_any_terminal_key_env<F>(get_env: &F) -> bool
+/// Read a trimmed, non-empty env var value (matching `envValue` in
+/// `packages/core/src/sessions/terminal-identity.ts`).
+fn env_value<F>(key: &str, get_env: &F) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    TERMINAL_KEY_ENV_VARS
-        .iter()
-        .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()))
+    get_env(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Derive all environment-backed terminal identity keys in exact
+/// `TERMINAL_KEY_SOURCES` precedence order.
+#[must_use]
+pub fn resolve_env_terminal_keys<F>(get_env: &F) -> Vec<(TerminalKeyKind, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut keys = Vec::new();
+    for source in TERMINAL_KEY_SOURCES {
+        let Some(value) = env_value(source.env_var, get_env) else {
+            continue;
+        };
+        let mut parts: Vec<String> = source
+            .qualifiers
+            .iter()
+            .filter_map(|q| env_value(q, get_env))
+            .collect();
+        parts.push(value);
+        keys.push((
+            source.kind,
+            format!("env:{}={}", source.env_var, parts.join("|")),
+        ));
+    }
+    keys
+}
+
+/// Base name of a path-like token without a leading login-shell `-`.
+fn base_name(token: &str) -> &str {
+    let name = token.rsplit('/').next().unwrap_or(token);
+    name.strip_prefix('-').unwrap_or(name)
+}
+
+/// Mirror `RUNTIME_PATTERN` in `terminal-identity.ts`:
+/// `/^(node|nodejs|bun|deno|python[0-9.]*|pypy[0-9.]*|ruby|java|php|perl)$/`.
+fn is_runtime_name(head: &str) -> bool {
+    if matches!(
+        head,
+        "node" | "nodejs" | "bun" | "deno" | "ruby" | "java" | "php" | "perl"
+    ) {
+        return true;
+    }
+    for prefix in ["python", "pypy"] {
+        if let Some(rest) = head.strip_prefix(prefix)
+            && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip `.js`, `.cjs`, `.mjs`, `.ts`, `.cts`, `.mts`, or `.py` suffix.
+fn strip_script_ext(name: &str) -> &str {
+    for ext in [".cjs", ".mjs", ".cts", ".mts", ".js", ".ts", ".py"] {
+        if let Some(stem) = name.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    name
+}
+
+/// Mirror `programName` in `packages/core/src/sessions/terminal-identity.ts`.
+#[must_use]
+pub fn program_name(command_line: &str) -> String {
+    let tokens: Vec<&str> = command_line.split_whitespace().collect();
+    let head = base_name(tokens.first().copied().unwrap_or(""));
+    if !is_runtime_name(head) {
+        return head.to_owned();
+    }
+    let mut i = 1;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token == "-m" {
+            let next = tokens.get(i + 1).copied().unwrap_or(head);
+            return next.split('.').next().unwrap_or(head).to_owned();
+        }
+        if token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return strip_script_ext(base_name(token)).to_owned();
+    }
+    head.to_owned()
+}
+
+/// Mirror `isCommandStringShell` in `packages/core/src/sessions/terminal-identity.ts`.
+#[must_use]
+pub fn is_command_string_shell(args: &str) -> bool {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let shell = program_name(args);
+    let mut first = 1usize;
+    if is_runtime_name(base_name(tokens.first().copied().unwrap_or(""))) {
+        while first < tokens.len() && tokens[first].starts_with('-') {
+            first += 1;
+        }
+        first += 1;
+    }
+    let rest = tokens.get(first..).unwrap_or(&[]);
+    if shell == "pwsh" || shell == "powershell" {
+        return rest
+            .iter()
+            .any(|t| PWSH_COMMAND_SWITCHES.contains(&t.to_ascii_lowercase().as_str()));
+    }
+    let mut i = 0;
+    while i < rest.len() {
+        let token = rest[i];
+        if token == "--" {
+            return false;
+        }
+        if token == "--command" || token == "--commands" {
+            return true;
+        }
+        if SHELL_OPTIONS_WITH_ARGUMENT.contains(&token) {
+            i += 2;
+            continue;
+        }
+        if token.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        let bytes = token.as_bytes();
+        if bytes.len() < 2
+            || (bytes[0] != b'-' && bytes[0] != b'+')
+            || !bytes[1..].iter().all(u8::is_ascii_alphabetic)
+        {
+            return false;
+        }
+        if bytes[0] == b'-' && token[1..].contains('c') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Classify the caller's ancestor anchor (when `CLEO_AGENT_ID` is unset) using
+/// an injectable process-row reader so tests can exercise every branch
+/// deterministically.
+#[must_use]
+pub fn classify_ancestor_anchor<F>(start_ppid: u32, read_row: &F) -> AncestorKind
+where
+    F: Fn(u32) -> Option<ProcessRow>,
+{
+    let mut pid = start_ppid;
+    for depth in 0..PPID_CHAIN_MAX_DEPTH {
+        if pid <= 1 {
+            return AncestorKind::None;
+        }
+        let Some(row) = read_row(pid) else {
+            // If we cannot inspect even our immediate parent on Unix, we cannot
+            // prove no harness sits above us -> fall back conservatively.
+            return if depth == 0 {
+                AncestorKind::Unverifiable
+            } else {
+                AncestorKind::None
+            };
+        };
+        let program = program_name(row.args.as_deref().unwrap_or(&row.command));
+        if INIT_PROCESSES.contains(&program.as_str())
+            || INIT_PROCESSES.contains(&row.command.as_str())
+        {
+            return AncestorKind::None;
+        }
+        if OWNER_PROCESS_SHELLS.contains(&program.as_str()) {
+            let Some(ref args) = row.args else {
+                return AncestorKind::None;
+            };
+            if !is_command_string_shell(args) {
+                return AncestorKind::Shell;
+            }
+        } else if !ANCESTOR_WRAPPERS.contains(&program.as_str()) {
+            if KNOWN_HARNESSES.contains(&program.as_str()) {
+                return AncestorKind::Harness;
+            }
+            return AncestorKind::None;
+        }
+        pid = row.ppid;
+    }
+    AncestorKind::None
+}
+
+/// Read one process-table row natively on Linux via `/proc/<pid>/stat` and
+/// `/proc/<pid>/cmdline` (zero spawns, zero `unsafe`).
+#[cfg(target_os = "linux")]
+fn read_live_process_row(pid: u32) -> Option<ProcessRow> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = base_name(&stat[open + 1..close]).to_owned();
+    let after = stat.get(close + 1..)?.trim_start();
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let args = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|bytes| {
+            let trimmed = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+            if trimmed.is_empty() {
+                return None;
+            }
+            let joined = trimmed
+                .split(|&b| b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then_some(joined)
+        });
+    let command = args
+        .as_deref()
+        .and_then(|a| a.split_whitespace().next())
+        .map(|t| base_name(t).to_owned())
+        .unwrap_or(comm);
+    Some(ProcessRow {
+        ppid,
+        command,
+        args,
+    })
+}
+
+/// Read one process-table row on non-Linux Unix (e.g. macOS) via `ps` with the
+/// exact pinned locale used by `terminal-identity.ts`. Only consulted on the
+/// coarse (`pane`/`tab`) fallback tier when no worktree or provider key resolved.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_live_process_row(pid: u32) -> Option<ProcessRow> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_ws = trimmed.find(char::is_whitespace);
+    let (ppid_str, args_str) = match first_ws {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let ppid: u32 = ppid_str.parse().ok()?;
+    let args = (!args_str.is_empty()).then(|| args_str.to_owned());
+    let command = args
+        .as_deref()
+        .and_then(|a| a.split_whitespace().next())
+        .map(|t| base_name(t).to_owned())
+        .unwrap_or_default();
+    Some(ProcessRow {
+        ppid,
+        command,
+        args,
+    })
+}
+
+/// Inspect the live process's ancestor anchor (zero spawns on Linux via
+/// `/proc`, `AncestorKind::None` on Windows matching Node's `win32` return).
+#[must_use]
+pub fn detect_live_ancestor_anchor() -> AncestorKind {
+    #[cfg(unix)]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        classify_ancestor_anchor(ppid, &read_live_process_row)
+    }
+    #[cfg(not(unix))]
+    {
+        // Matches `if (process.platform === 'win32') return null` in terminal-identity.ts.
+        AncestorKind::None
+    }
 }
 
 /// Resolve the configured claim lease length in milliseconds.
@@ -120,25 +574,114 @@ where
     utc_rfc3339_millis(cutoff)
 }
 
-/// Look up a session's `grade_mode` flag by id.
-fn load_session_grade_mode(
+/// Session row fields consulted during read-only session resolution.
+struct SessionMetaRow {
+    status: String,
+    grade_mode: bool,
+    agent_handle: Option<String>,
+    agent_identifier: Option<String>,
+}
+
+/// Look up a session row by id in `main.tasks_sessions`.
+fn load_session_meta(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<bool>, StoreError> {
+) -> Result<Option<SessionMetaRow>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT COALESCE(grade_mode, 0)
+            "SELECT status, COALESCE(grade_mode, 0), agent_handle, agent_identifier
              FROM main.tasks_sessions
              WHERE id = ?1
              LIMIT 1",
             [session_id],
             |r| {
-                let grade_mode: i64 = r.get(0)?;
-                Ok(grade_mode != 0)
+                let status: String = r.get(0)?;
+                let grade_mode: i64 = r.get(1)?;
+                let agent_handle: Option<String> = r.get(2)?;
+                let agent_identifier: Option<String> = r.get(3)?;
+                Ok(SessionMetaRow {
+                    status,
+                    grade_mode: grade_mode != 0,
+                    agent_handle,
+                    agent_identifier,
+                })
             },
         )
         .optional()?;
     Ok(row)
+}
+
+/// One row from `main.session_terminal_bindings`.
+struct BindingRow {
+    session_id: String,
+    bound_by_provider: bool,
+}
+
+/// Read one terminal binding row by `binding_key`.
+fn read_binding(conn: &Connection, binding_key: &str) -> Result<Option<BindingRow>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT session_id, COALESCE(bound_by_provider, 0)
+             FROM main.session_terminal_bindings
+             WHERE binding_key = ?1
+             LIMIT 1",
+            [binding_key],
+            |r| {
+                let session_id: String = r.get(0)?;
+                let bound_by_provider: i64 = r.get(1)?;
+                Ok(BindingRow {
+                    session_id,
+                    bound_by_provider: bound_by_provider != 0,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Whether `session_id` has any process-anchored binding row (`harness:...`,
+/// `proc:...`, or `ppid:...`). When `false`, `isSessionProvenGone(session_id)`
+/// is provably `false` without querying the OS process table.
+fn session_has_process_binding(conn: &Connection, session_id: &str) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM main.session_terminal_bindings
+             WHERE session_id = ?1
+               AND (
+                 binding_key LIKE 'harness:%'
+                 OR binding_key LIKE 'proc:%'
+                 OR binding_key LIKE 'ppid:%'
+               )
+             LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+/// Whether another provider key (`binding_key != own_key`) explicitly owns
+/// `session_id` (`key_kind = 'provider'` and `bound_by_provider = 1`).
+fn owned_by_other_provider(
+    conn: &Connection,
+    session_id: &str,
+    own_provider_key: &str,
+) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM main.session_terminal_bindings
+             WHERE session_id = ?1
+               AND key_kind = 'provider'
+               AND COALESCE(bound_by_provider, 0) != 0
+               AND binding_key != ?2
+             LIMIT 1",
+            rusqlite::params![session_id, own_provider_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
 }
 
 /// Check whether `main.session_terminal_bindings` contains any row at all.
@@ -155,12 +698,30 @@ fn has_any_terminal_binding_row(conn: &Connection) -> Result<bool, StoreError> {
     Ok(exists.is_some())
 }
 
-/// Check whether `session_id` holds a live claim lease that is >50% elapsed
-/// and therefore due for a read-side heartbeat renewal (T14546).
+/// Check whether `main.session_terminal_bindings` contains any `process` or
+/// legacy `ppid` binding row that a bare shell anchor could match.
+fn has_any_process_binding_row(conn: &Connection) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM main.session_terminal_bindings
+             WHERE key_kind IN ('process', 'ppid')
+                OR binding_key LIKE 'proc:%'
+                OR binding_key LIKE 'ppid:%'
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+/// Check whether `session_id` holds a task claim lease that is >50% elapsed or
+/// already lapsed/null, matching `sessionHoldsStaleClaim` in
+/// `packages/core/src/store/session-store.ts` (T14546).
 fn has_stale_claim_lease(
     conn: &Connection,
     session_id: &str,
-    now_iso: &str,
     half_cutoff_iso: &str,
 ) -> Result<bool, StoreError> {
     let due: Option<i64> = conn
@@ -168,64 +729,106 @@ fn has_stale_claim_lease(
             "SELECT 1
              FROM main.tasks_tasks
              WHERE claimed_by_session = ?1
-               AND lease_expires_at IS NOT NULL
-               AND lease_expires_at > ?2
-               AND lease_expires_at <= ?3
+               AND (lease_expires_at IS NULL OR lease_expires_at < ?2)
              LIMIT 1",
-            rusqlite::params![session_id, now_iso, half_cutoff_iso],
+            rusqlite::params![session_id, half_cutoff_iso],
             |r| r.get(0),
         )
         .optional()?;
     Ok(due.is_some())
 }
 
+/// Load an active session row for a binding, returning `Ok(Some((id, grade_mode)))`
+/// when the session exists and has `status == "active"`, else `Ok(None)`.
+fn load_active_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(String, bool)>, StoreError> {
+    let Some(meta) = load_session_meta(conn, session_id)? else {
+        return Ok(None);
+    };
+    if meta.status != "active" {
+        return Ok(None);
+    }
+    Ok(Some((session_id.to_owned(), meta.grade_mode)))
+}
+
 /// Resolve the caller's session strictly read-only, falling back to Node
-/// whenever any session-binding input or side effect is present that cannot be
-/// proven identical to Node.
+/// whenever any session-binding input or side effect cannot be proven
+/// identical to Node.
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Unsupported` when grade mode, `CLEO_AGENT_ID`, an
-/// unknown env session ID, a terminal/provider key env var, a terminal binding
-/// row, or a claim lease renewal requires the Node pipeline; returns
+/// Returns `StoreError::Unsupported` when grade mode, an unprovable agent/
+/// process/crash-resume/adoption binding case, an unknown env session ID, or a
+/// due claim-lease heartbeat requires the Node pipeline; returns
 /// `StoreError::Sqlite` on `SQLite` query failure.
 pub fn resolve_session_readonly(
     conn: &Connection,
     now: SystemTime,
     now_iso: &str,
+    caller_worktree_root: Option<&Path>,
 ) -> Result<ResolvedSession, StoreError> {
-    resolve_session_readonly_with_env(conn, now, now_iso, &|k| std::env::var(k).ok())
+    resolve_session_readonly_with_hooks(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        &|k| std::env::var(k).ok(),
+        &detect_live_ancestor_anchor,
+    )
 }
 
-/// Same as [`resolve_session_readonly`], reading environment variables through
-/// `get_env` for deterministic, runner-independent unit tests.
+/// Same as [`resolve_session_readonly`], injecting an explicit environment
+/// reader (using the live ancestor probe when needed) for tests.
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Unsupported` when grade mode, `CLEO_AGENT_ID`, an
-/// unknown env session ID, a terminal/provider key env var, a terminal binding
-/// row, or a claim lease renewal requires the Node pipeline; returns
-/// `StoreError::Sqlite` on `SQLite` query failure.
+/// Same as [`resolve_session_readonly`].
 pub fn resolve_session_readonly_with_env<F>(
     conn: &Connection,
     now: SystemTime,
     now_iso: &str,
+    caller_worktree_root: Option<&Path>,
     get_env: &F,
 ) -> Result<ResolvedSession, StoreError>
 where
     F: Fn(&str) -> Option<String>,
 {
+    resolve_session_readonly_with_hooks(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        get_env,
+        &detect_live_ancestor_anchor,
+    )
+}
+
+/// Same as [`resolve_session_readonly`], injecting both the environment reader
+/// and ancestor anchor classifier for deterministic, runner-independent tests.
+///
+/// # Errors
+///
+/// Same as [`resolve_session_readonly`].
+pub fn resolve_session_readonly_with_hooks<FEnv, FAncestor>(
+    conn: &Connection,
+    now: SystemTime,
+    _now_iso: &str,
+    caller_worktree_root: Option<&Path>,
+    get_env: &FEnv,
+    detect_ancestor: &FAncestor,
+) -> Result<ResolvedSession, StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FAncestor: Fn() -> AncestorKind,
+{
     if get_env("CLEO_SESSION_GRADE").as_deref() == Some("true") {
         return Err(StoreError::Unsupported("grade-mode"));
     }
 
-    // Any CLEO_AGENT_ID can trigger provider/agent binding override in
-    // terminal-identity.ts:984 and session-store.ts:2067 — always fall back.
-    if get_env("CLEO_AGENT_ID").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(StoreError::Unsupported("agent-id-present"));
-    }
-
     let env_session_id = first_env(&SESSION_ENV_KEYS, get_env);
+    let agent_id = env_value("CLEO_AGENT_ID", get_env);
     let origin_override = first_env(
         &["CLEO_ORIGIN_SESSION_ID", "CLEO_SESSION_ORIGIN_ID"],
         get_env,
@@ -236,25 +839,34 @@ where
     );
 
     let (bound_session_id, grade_mode) = if let Some(ref env_id) = env_session_id {
-        // Explicit env session ID: provably identical to Node when the row
-        // exists and CLEO_AGENT_ID is unset (resolveBoundSession returns
-        // `{ session: byEnv, via: 'env' }` without touching terminal bindings).
-        // When the row is absent, Node falls through to terminal bindings, so
-        // fall back.
-        let Some(gm) = load_session_grade_mode(conn, env_id)? else {
+        // Tier 1: Explicit env session ID (`CLEO_SESSION_ID` & co.).
+        // Matches `resolveBoundSession` in session-store.ts:2061.
+        let Some(meta) = load_session_meta(conn, env_id)? else {
             return Err(StoreError::Unsupported("env-session-not-found"));
         };
-        (Some(env_id.clone()), gm)
+        if let Some(ref aid) = agent_id {
+            let by_env_agent = meta
+                .agent_handle
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| meta.agent_identifier.as_deref().filter(|s| !s.is_empty()));
+            if by_env_agent != Some(aid.as_str()) {
+                // Mismatched CLEO_AGENT_ID can redirect to a child agent
+                // session via terminal bindings — fall back to Node.
+                return Err(StoreError::Unsupported("agent-id-redirect-check"));
+            }
+        }
+        (Some(env_id.clone()), meta.grade_mode)
     } else {
-        // Unbound fast path: only provable when NO terminal/provider env var is
-        // set AND session_terminal_bindings has zero rows.
-        if has_any_terminal_key_env(get_env) {
-            return Err(StoreError::Unsupported("terminal-key-env-present"));
-        }
-        if has_any_terminal_binding_row(conn)? {
-            return Err(StoreError::Unsupported("terminal-bindings-present"));
-        }
-        (None, false)
+        // Tier 2: Read-only `session_terminal_bindings` lookup matching
+        // `resolveTerminalKeys` + `splitTerminalKeys` + `resolveTerminalBinding`.
+        resolve_terminal_binding_readonly(
+            conn,
+            caller_worktree_root,
+            agent_id.as_deref(),
+            get_env,
+            detect_ancestor,
+        )?
     };
 
     if grade_mode {
@@ -262,11 +874,11 @@ where
     }
 
     // Preserve read-side claim-lease heartbeat (T14546): if this session holds
-    // a lease whose remaining lifetime is <= half the lease TTL, let Node run
-    // one read to renew it so the claim does not lapse silently.
+    // a lease whose remaining lifetime is < half the lease TTL (or null/lapsed),
+    // let Node run one read to renew it so the claim does not lapse silently.
     if let Some(ref sid) = bound_session_id {
         let half_cutoff = half_lease_cutoff_iso(now, get_env);
-        if has_stale_claim_lease(conn, sid, now_iso, &half_cutoff)? {
+        if has_stale_claim_lease(conn, sid, &half_cutoff)? {
             return Err(StoreError::Unsupported("claim-heartbeat-due"));
         }
     }
@@ -277,4 +889,149 @@ where
         origin_override,
         execution_override,
     })
+}
+
+/// Mirror `resolveTerminalBinding` (`packages/core/src/store/session-store.ts`)
+/// strictly read-only. Returns `Ok((Some(session_id), grade_mode))` when
+/// provably bound, `Ok((None, false))` when provably unbound, or
+/// `Err(StoreError::Unsupported(_))` whenever Node must handle the case.
+fn resolve_terminal_binding_readonly<FEnv, FAncestor>(
+    conn: &Connection,
+    caller_worktree_root: Option<&Path>,
+    agent_id: Option<&str>,
+    get_env: &FEnv,
+    detect_ancestor: &FAncestor,
+) -> Result<(Option<String>, bool), StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FAncestor: Fn() -> AncestorKind,
+{
+    let env_keys = resolve_env_terminal_keys(get_env);
+    let provider_key = env_keys
+        .iter()
+        .find(|(k, _)| *k == TerminalKeyKind::Provider)
+        .map(|(_, v)| v.as_str());
+    let multiplexer_key = env_keys
+        .iter()
+        .find(|(k, _)| *k == TerminalKeyKind::Multiplexer)
+        .map(|(_, v)| v.as_str());
+    let terminal_key = env_keys
+        .iter()
+        .find(|(k, _)| *k == TerminalKeyKind::Terminal)
+        .map(|(_, v)| v.as_str());
+
+    let worktree_key = match caller_worktree_root {
+        Some(wt) => {
+            let wt_str = wt
+                .to_str()
+                .ok_or(StoreError::Unsupported("non-utf8-worktree-root"))?;
+            Some(format!("worktree:{wt_str}"))
+        }
+        None => None,
+    };
+
+    // 0a. Explicit `CLEO_AGENT_ID` tier (T14269).
+    //     When a provider or worktree key exists, Node builds
+    //     `<provider|worktree>|agent:<id>` deterministically (independent of
+    //     the ancestor walk) and NEVER falls through to shared keys.
+    //     Without a provider or worktree key, `resolveAnchor` anchors on any
+    //     non-wrapper ancestor (`harness:<prog>:<pid>@<lstart>#agent=<id>`),
+    //     so fall back to Node.
+    if let Some(aid) = agent_id {
+        let shared = provider_key.or(worktree_key.as_deref());
+        let Some(shared_key) = shared else {
+            return Err(StoreError::Unsupported(
+                "agent-id-without-provider-or-worktree",
+            ));
+        };
+        let agent_key = format!("{shared_key}|agent:{aid}");
+        let Some(row) = read_binding(conn, &agent_key)? else {
+            return Ok((None, false));
+        };
+        let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
+            return Ok((None, false));
+        };
+        return Ok((Some(sid), gm));
+    }
+
+    // 0b. Linked worktree tier (T14869): outranks provider/pane/tab when bound
+    //     to an active session that is not proven gone; falls through when
+    //     unbound or bound to an ended session.
+    if let Some(ref wt_key) = worktree_key
+        && let Some(row) = read_binding(conn, wt_key)?
+        && let Some((sid, gm)) = load_active_session(conn, &row.session_id)?
+    {
+        if session_has_process_binding(conn, &sid)? {
+            return Err(StoreError::Unsupported("session-has-process-binding"));
+        }
+        return Ok((Some(sid), gm));
+    }
+
+    // 1. Provider tier (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...).
+    //    When a provider key is set, `resolveEnvAndAncestorKeys` only appends
+    //    a `harnessProcess` record (never a pane/tab override), so coarse
+    //    resolution uses `multiplexer_key ?? terminal_key` directly.
+    if let Some(prov_key) = provider_key {
+        if let Some(row) = read_binding(conn, prov_key)?
+            && let Some((sid, gm)) = load_active_session(conn, &row.session_id)?
+        {
+            if row.bound_by_provider && session_has_process_binding(conn, &sid)? {
+                return Err(StoreError::Unsupported("provider-crash-resume-check"));
+            }
+            return Ok((Some(sid), gm));
+        }
+        // Unbound (or ended) provider falls through to `coarse = pane ?? tab`.
+        if let Some(coarse_key) = multiplexer_key.or(terminal_key)
+            && let Some(row) = read_binding(conn, coarse_key)?
+            && !row.bound_by_provider
+            && let Some((sid, _)) = load_active_session(conn, &row.session_id)?
+            && !owned_by_other_provider(conn, &sid, prov_key)?
+        {
+            // Node would adopt the human tab/pane session AND write a provider
+            // binding row (`upsertBinding(..., false)`). Fall back so native
+            // stays strictly read-only without dropping Node's write.
+            return Err(StoreError::Unsupported("provider-adoption-write"));
+        }
+        return Ok((None, false));
+    }
+
+    // 2 & 3. Coarse tier (`pane ?? tab`, no provider key).
+    //        A `KNOWN_HARNESSES` ancestor (e.g. `kimi` inside `tmux`) would
+    //        produce a `harness:...` pane key that shadows `multiplexer`/`tab`,
+    //        so verify via the ancestor guard before trusting coarse env keys.
+    if let Some(coarse_key) = multiplexer_key.or(terminal_key) {
+        match detect_ancestor() {
+            AncestorKind::None | AncestorKind::Shell => {}
+            AncestorKind::Harness => {
+                return Err(StoreError::Unsupported("harness-ancestor-present"));
+            }
+            AncestorKind::Unverifiable => {
+                return Err(StoreError::Unsupported("ancestor-probe-unavailable"));
+            }
+        }
+        let Some(row) = read_binding(conn, coarse_key)? else {
+            return Ok((None, false));
+        };
+        let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
+            return Ok((None, false));
+        };
+        return Ok((Some(sid), gm));
+    }
+
+    // 4. No env keys at all (and worktree absent or unbound).
+    if !has_any_terminal_binding_row(conn)? {
+        return Ok((None, false));
+    }
+    match detect_ancestor() {
+        AncestorKind::None => Ok((None, false)),
+        AncestorKind::Shell => {
+            if has_any_process_binding_row(conn)? {
+                Err(StoreError::Unsupported("process-binding-lookup"))
+            } else {
+                Ok((None, false))
+            }
+        }
+        AncestorKind::Harness => Err(StoreError::Unsupported("harness-ancestor-present")),
+        AncestorKind::Unverifiable => Err(StoreError::Unsupported("ancestor-probe-unavailable")),
+    }
 }

@@ -224,6 +224,7 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
     for (const required of [
       'bare:version',
       'bare:show',
+      'bare:show-agent',
       'bare:find',
       'bare:list',
       'bare:current',
@@ -236,6 +237,7 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
       'bare:verify-plan',
       'bare:orchestrate-status',
       'native:show',
+      'native:show-agent',
       'warm:version',
       'warm:show',
       'warm:find',

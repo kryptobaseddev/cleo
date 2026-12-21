@@ -15,6 +15,7 @@
 //! returns an error so the caller (`cleo-native`) falls back to Node unchanged.
 
 pub mod ordered_json;
+pub mod project;
 pub mod session;
 pub mod show;
 
