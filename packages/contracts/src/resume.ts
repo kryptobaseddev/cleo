@@ -809,17 +809,21 @@ export interface ResumeBudgetFit {
 
 /** A reference within the same returned board. The fragment starts at the board, inside data. */
 export interface ResumeBoardReference {
-  /** RFC 6901 fragment. Only the two fixed, same-section targets below are emitted. */
-  readonly $ref: '#/projectHandoff/openBlockers' | `#/tasks/items/${number}/intent/sources/0`;
+  /** RFC 6901 fragment. Every target remains inline on this fitted page. */
+  readonly $ref:
+    | '#/projectHandoff/openBlockers'
+    | `#/continuity/${number}/note`
+    | `#/tasks/items/${number}/intent/sources/0`;
 }
 
 /** Opt-in wire projection of a fitted page. The default board remains fully inline. */
 export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
-  /** Resolve references only at workstream.openBlockers and task.intent.latest. */
+  /** Resolve references only at workstream.note, workstream.openBlockers and task.intent.latest. */
   board: Omit<ResumeBudgetFit['board'], 'projectHandoff' | 'tasks'> & {
     projectHandoff?: Omit<ProjectHandoff, 'workstreams'> & {
       workstreams: Array<
-        Omit<ProjectHandoffWorkstream, 'openBlockers'> & {
+        Omit<ProjectHandoffWorkstream, 'openBlockers' | 'note'> & {
+          note: ProjectHandoffWorkstream['note'] | ResumeBoardReference;
           openBlockers: string[] | ResumeBoardReference;
         }
       >;

@@ -718,8 +718,8 @@ function jsonBytes(value: unknown): number {
 }
 
 /**
- * Share identical records only after all page selection and budget cuts. Targets
- * stay in the same task or handoff as their references. Never rewrite user text.
+ * Share identical records only after all page selection and budget cuts.
+ * Every reference targets a retained inline value. Never rewrite user text.
  *
  * @param fit - The final inline page from computeFittedResumeBoard.
  * @returns The same page with smaller repeated values and an updated estimate.
@@ -731,20 +731,35 @@ export function compactResumeBoard(fit: ResumeBudgetFit): CompactResumeBudgetFit
   let changed = false;
   const handoff = board.projectHandoff;
   if (handoff) {
-    const ref = { $ref: '#/projectHandoff/openBlockers' } as const;
     const ids = handoff.openBlockers;
-    if (jsonBytes(ids) > jsonBytes(ref)) {
-      const workstreams = handoff.workstreams.map((row) => {
-        if (
-          row.openBlockers.length !== ids.length ||
-          !ids.every((id, i) => row.openBlockers[i] === id)
-        )
-          return row;
-        changed = true;
-        return { ...row, openBlockers: ref };
-      });
-      projected.projectHandoff = { ...handoff, workstreams };
-    }
+    const blockers = { $ref: '#/projectHandoff/openBlockers' } as const;
+    const shareBlockers = jsonBytes(ids) > jsonBytes(blockers);
+    const workstreams = handoff.workstreams.map((row) => {
+      const openBlockers =
+        shareBlockers &&
+        row.openBlockers.length === ids.length &&
+        ids.every((id, i) => row.openBlockers[i] === id)
+          ? blockers
+          : row.openBlockers;
+      // Continuity and workstreams are capped independently. Match the writer
+      // and exact text in the returned rows, never by position in the history.
+      const index =
+        row.note && board.continuity
+          ? board.continuity.findIndex(
+              (s) =>
+                s.id === row.sessionId &&
+                s.endedAt === row.endedAt &&
+                s.agent === row.agent &&
+                s.note === row.note,
+            )
+          : -1;
+      const ref = { $ref: `#/continuity/${index}/note` } as const;
+      const note = index >= 0 && jsonBytes(row.note) > jsonBytes(ref) ? ref : row.note;
+      if (note === row.note && openBlockers === row.openBlockers) return row;
+      changed = true;
+      return { ...row, openBlockers, note };
+    });
+    if (changed) projected.projectHandoff = { ...handoff, workstreams };
   }
   if (board.tasks) {
     const items = board.tasks.items.map((row, i) => {

@@ -1184,6 +1184,53 @@ it('T15303 compact boards round-trip exact duplicates in place without changing 
   expect(truncated.truncated).toBe(true);
 });
 
+it('T15305 resolves only matching notes in the returned continuity rows, independent of order', async () => {
+  const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+  const stream = board.projectHandoff.workstreams[0];
+  const session = board.continuity[0];
+  if (!stream || !session) throw new Error('Missing handoff fixture');
+  const note = 'Verify the new PR head before resuming. '.repeat(12);
+  const source = { ...session, note, endedAt: AT, agent: 'lead' };
+  const target = { ...stream, sessionId: source.id, note, endedAt: AT, agent: source.agent };
+  board.continuity = [{ ...source, id: 'other', note: 'short' }, source];
+  board.projectHandoff.workstreams = [
+    target,
+    { ...target, sessionId: 'missing' },
+    { ...target, note: note.trimEnd() },
+    { ...target, endedAt: '2025-01-01T00:00:00.000Z' },
+    { ...target, agent: 'different' },
+    { ...target, sessionId: 'other', note: 'short' },
+    { ...target, note: null },
+  ];
+  const fit = await fitResumeBoard(board);
+  const original = JSON.stringify(fit);
+  const compact = compactResumeBoard(fit);
+  expect(JSON.stringify(fit)).toBe(original);
+  expect(compact.estimatedTokens).toBeLessThan(fit.estimatedTokens);
+  expect(compact.estimatedTokens).toBe(estimateTokens(compact.board));
+  const copy = structuredClone(compact.board);
+  const row = copy.projectHandoff?.workstreams[0];
+  if (!row?.note || typeof row.note === 'string') throw new Error('Expected a note reference');
+  expect(row.note.$ref).toBe('#/continuity/1/note');
+  const { extractByJsonPointer } = await import('../../dispatch/projection.js');
+  const resolved = extractByJsonPointer(copy, row.note.$ref.slice(1));
+  if (typeof resolved !== 'string') throw new Error('Missing standalone note');
+  row.note = resolved;
+  expect(JSON.stringify(copy)).toBe(JSON.stringify(fit.board));
+
+  const { continuity, projectHandoff, ...rest } = fit.board;
+  for (const retained of [
+    { continuity },
+    { projectHandoff },
+    { projectHandoff, continuity: continuity?.slice(0, 1) },
+  ]) {
+    const partial = { ...rest, ...retained, _truncated: true as const };
+    const capped = compactResumeBoard({ ...fit, board: partial, truncated: true });
+    expect(capped.board.projectHandoff).toEqual(partial.projectHandoff);
+    expect(capped.board.continuity).toEqual(partial.continuity);
+  }
+});
+
 it('T15303 compact boards leave short, empty or absent values inline', async () => {
   const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
   board.projectHandoff.openBlockers = ['T1'];
