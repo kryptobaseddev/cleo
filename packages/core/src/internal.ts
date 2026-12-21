@@ -1233,10 +1233,13 @@ export {
   WORKTREE_PATH_SEGMENT,
   writeSessionOverrideCount,
 } from './security/override-cap.js';
-// Owner override cap setting (T13787)
+// Owner override cap setting and authority root (T13787, T15381)
 export type {
+  DefaultBranchHistoryNode,
+  DefaultBranchOwnerAnchor,
   OverrideCapResolution,
   OverrideCapSetResult,
+  OwnerAuthorityKeyCheck,
   OwnerCaller,
   OwnerEnrollmentStatus,
   OwnerEnrollResult,
@@ -1244,11 +1247,14 @@ export type {
 export {
   confirmOwnerEnrollment,
   enrollOwner,
+  judgeOwnerState,
   OWNER_ENROLL_COMMAND,
   ownerEnrollmentStatus,
+  readDefaultBranchOwnerSettings,
   refuseOverrideCapWrite,
   resolveOverrideCap,
   setOwnerOverrideCap,
+  verifyOwnerAuthorityKey,
 } from './security/override-cap-setting.js';
 // T14928: owner-signed approval a lead redeems per task and gate
 export {

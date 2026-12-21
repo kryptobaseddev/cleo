@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.40.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.42.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -131,6 +131,8 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |
+| Save a project rule | `cleo memory observe "why" --type lesson --scope project --title "rule"` | — |
+| Save an owner rule across projects | `cleo memory observe "why" --type lesson --scope global --title "rule"` | — |
 | LLM status | `cleo memory llm-status` | 50 |
 | Ground-truth promote | `cleo memory verify <id>` (owner only) | 50 |
 
@@ -324,40 +326,40 @@ CLEO_OWNER_OVERRIDE=1 \ CLEO_OWNER_OVERRIDE_REASON="incident 1234 hotfix" \ cleo
 
 All overrides append a line to `.cleo/audit/force-bypass.jsonl`. Use sparingly.
 
-**Owner only (owner decision 2026-10-16, T13790).** The override has no password prompt; CLEO honours it only from the owner. It is refused with `E_OVERRIDE_NOT_OWNER` (or `E_OVERRIDE_FORBIDDEN_AGENT_ROLE`), and every refusal is audited. The owner is the caller for whom all three hold:
+**Owner only (owner decision 2026-10-16, T13790; authority roots T15381).** The **owner-auth password** (which derives the enrolled Ed25519 key via scrypt) is the **only owner secret**. TTY presence (`isTtyPresent`) and `CLEO_AGENT_ROLE` are same-OS-user guardrails against accidental agent use, **not** authority: an agent inside a pty (such as Orca's) passes `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role fence.
+
+The password-free `CLEO_OWNER_OVERRIDE=1` switch is a guardrail checked against:
 1. The process does not run as `worker`, `lead` or `subagent` (`CLEO_AGENT_ROLE`, as at bootstrap).
-2. The bound session is owner-marked: you started it yourself with `cleo session start --scope global --name owner --owner`.
-   - The mark is password-free.
-   - `--owner` is refused without an interactive terminal, or when any `CLEO_AGENT_ROLE` is set.
-   - No env var sets the mark, so a parent cannot hand it down. An agent with no `CLEO_AGENT_ROLE` therefore has no mark, and is fenced like a worker.
-   - `--owner-auth` and its password are only for the cap below; they do not mark a session.
-3. The call runs on your own terminal (stdin and stderr are a TTY).
+2. The bound session is owner-marked: you started it yourself with `cleo session start --scope global --name owner --owner` (refused without an interactive terminal or with any `CLEO_AGENT_ROLE` set; no env var sets the mark; `--owner-auth` does not mark a session).
+3. The call runs on a TTY (stdin and stderr are a TTY).
+4. When an owner is enrolled (or `.cleo/owner-settings.json` is tracked on the default branch), the enrollment is confirmed and matches tracked `.cleo/owner-settings.json` on the default branch (T15381); tampered, unconfirmed, or mismatched enrollments are refused.
 
-An agent spawned from your owner session binds to that same session, but its tool shell has no terminal, so it is not the owner by default.
+Every refusal is audited to `.cleo/audit/force-bypass.jsonl`. Because TTY and role are not authority against a hostile same-OS-user process (a pty wrapper or Orca pty passes TTY, and an unset role passes the role fence), cryptographic owner authority relies exclusively on the owner-auth password deriving the enrolled key pinned on the default branch.
 
-These are same-OS-user checks. A process that emulates a terminal (`script`, `expect`) can mark a session and pass the TTY check. A process that writes the session row directly is not stopped either. The owner accepted that trade-off for a password-free switch.
+**Per-session cap and owner enrollment (T13787, T15381).** A session may use at most `evidence.overrideCapPerSession` overrides (default 10, maximum 100). Past the cap, `E_OVERRIDE_CAP_EXCEEDED` names the setting. The old `CLEO_OWNER_OVERRIDE_WAIVER` file no longer lifts the cap: any agent could write one, so a set waiver is ignored and audited.
 
-**Per-session cap (owner decision 2026-10-16, T13787).** A session may use at most `evidence.overrideCapPerSession` overrides (default 10, maximum 100). Past the cap, `E_OVERRIDE_CAP_EXCEEDED` names the setting. The old `CLEO_OWNER_OVERRIDE_WAIVER` file no longer lifts the cap: any agent could write one, so a set waiver is ignored and audited.
+Only the owner changes the cap or signs owner approvals and authorizations. Both commands below require a session started with `cleo session start --scope global --name owner --owner-auth` and the owner-auth password matching the session's slow scrypt verifier (plus the TTY and role guardrails). A session started before T13787, which holds a bare HMAC, must start a new `--owner-auth` session. The first `cleo session start` on this build clears those old tokens, and `cleo doctor` warns while any remain.
+1. **Enroll once, explicitly:** `cleo config owner-enroll`. It derives an Ed25519 key from your password and anchors it in `.cleo/owner-settings.json` (git-tracked on the default branch like `.cleo/project.json`) and in the global store (`owner-enrollments.json` under the CLEO home). Commit `.cleo/owner-settings.json` to the default branch. A set never enrolls. Re-enrolling needs `cleo config owner-enroll --reset`. While the global record is intact, `--reset` needs the current owner's password, even if the project file is gone, because the global record keeps the key's salt.
 
-Only the owner changes the cap. Both commands below require the T1118 owner-auth checks, run yourself in an interactive terminal, in a session started with `cleo session start --scope global --name owner --owner-auth`: no restricted agent role, a TTY, and the password matching the session's owner-auth verifier. That verifier is a slow scrypt record. A session started before T13787, which holds a bare HMAC, must start a new `--owner-auth` session. The first `cleo session start` on this build clears those old tokens, and `cleo doctor` warns while any remain.
-1. **Enroll once, explicitly:** `cleo config owner-enroll`. It derives a key from your password and anchors it twice: in `.cleo/owner-settings.json` and in the global store (`owner-enrollments.json` under the CLEO home). The project file is tracked in git like `.cleo/project.json`, so commit it. A set never enrolls. Re-enrolling needs `cleo config owner-enroll --reset`. While the global record is intact, `--reset` needs the current owner's password, even if the project file is gone, because the global record keeps the key's salt.
-
-A password-free reset needs **both** anchors deliberately removed, including the global record outside the repo. That is also the only route after a lost password. A reset like that, or a plain enroll while git still holds a committed enrollment, is recorded as unproven (`resetFrom`). `cleo doctor` then **fails**, and the cap stays at 10, until you run `cleo config owner-enroll --confirm` with the current password. Any copy in git history counts, even one a later commit deleted or one left only in the reflog. A shallow clone, or git failing inside the work tree, cannot prove there was none, so the enrollment is unconfirmed too (`history-unavailable`). An agent that did the reset could confirm it too, so this is visibility, not prevention.
+**Default-branch pubkey pin, first enrollment, and password-free resets (T15381).** Every owner-authority check (overrides, owner approvals, release authorizations, owner settings, `goals.owner.*`, delegation) resolves the default branch from `refs/remotes/origin/HEAD` (guarded under `refs/remotes/origin/`) or existing `origin/main`/`origin/master` (or local `main`/`master` in a no-remote repo, never from editable `.cleo/config.json` or the current worktree), with `--no-replace-objects` (`GIT_NO_REPLACE_OBJECTS=1`), fails closed in detached or linked (non-main) worktrees, and refuses any key that differs from tracked `.cleo/owner-settings.json` on the default branch. A first enrollment in a git repository stays **unconfirmed** (`FAIL` in `cleo doctor` and `cleo briefing`, refused by all owner-authority checks) until `.cleo/owner-settings.json` is committed (and pushed when `origin` exists) to the default branch. Deleting `.cleo/owner-settings.json` on the default branch while git history holds a prior owner is treated as **tampering** (`FAIL`, refused, no self-confirm). A password-free reset (after removing both local anchors) stays sticky across repeated resets (`--reset` never clears `resetFrom` and an unconfirmed key never signs a rotation), and can **never** produce a key that owner-authority checks accept until tracked `.cleo/owner-settings.json` on the default branch matches and the owner runs `cleo config owner-enroll --confirm`. On read, the full default-branch history of `.cleo/owner-settings.json` is verified from the first commit: every key change must carry a signature from the immediately previous confirmed key bound to `projectKey`, previous key, new key, and previous commit SHA; any unsigned change, replay, or corrupt intermediate commit is marked `FAIL`.
 
 Every reset is audited loudly and drops earlier values.
 2. **Set:** `cleo config set evidence.overrideCapPerSession <n>`. The value is sealed with your key and never written to `config.json`.
 
-The cap falls back to 10, with a warning and an audit line, whenever owner state looks tampered:
-- `.cleo/owner-settings.json` is missing or unreadable while the global store has an enrollment;
-- the file names a key the global store never enrolled, or a different one;
+Owner-authority checks fail closed (and the cap falls back to 10, with a warning and an audit line) whenever owner state is unconfirmed or tampered:
+- `.cleo/owner-settings.json` is missing or unreadable while the global store, default branch, or git history has an enrollment;
+- the local file names a key the global store never enrolled, or differs from the global store;
+- the local key differs from tracked `.cleo/owner-settings.json` on the default branch, or the default-branch file was deleted after an earlier enrollment;
+- a first enrollment in a git repo has not yet been committed to the default branch, or an enrollment is an unconfirmed password-free reset (`resetFrom` set) or an unsigned default-branch rotation;
+- the check runs in a detached HEAD or linked (non-main) worktree, or `refs/remotes/origin/HEAD` points outside `refs/remotes/origin/`;
 - a value's seal does not verify.
 
-`cleo doctor` reports the enrollment (key fingerprint, when, which session, which terminal and parent process), or why it is ignored. It warns when any of these holds:
+`cleo doctor` reports the enrollment (key fingerprint, when, which session, which terminal and parent process), or FAILs on any key change, uncommitted first enrollment, unconfirmed reset, or tampering. `cleo briefing` also surfaces any owner key failure as FAIL until confirmed. `cleo doctor` warns when:
 - the enrollment or reset is less than 7 days old;
 - the enrolling parent was a terminal-faking wrapper (`script`, `expect`);
 - `.cleo/owner-settings.json` is git-ignored, untracked or uncommitted. Every enrollment, set and refused attempt goes to `force-bypass.jsonl` with old and new values.
 
-Threat model: against an agent running as the same OS user, tampering is **detectable, not preventable**. Such an agent can rewrite any local file, and a pty (`script`) passes the TTY check. So an agent could enroll first in a project nobody has enrolled. That is why enrollment is explicit, git-tracked and shown by `cleo doctor`. Check the fingerprint, and `--reset` it yourself if you did not enroll it. Who may use `CLEO_OWNER_OVERRIDE` at all is the owner-only rule above (T13790).
+Threat model and honest limits: the **owner-auth password is the only owner secret**; **TTY and `CLEO_AGENT_ROLE` are not authority**. Against an agent running as the same OS user, this design does **not** prevent every local or git takeover: anything an agent can merge to the default branch (for example, where branch protection requires 0 reviews) or rewrite locally with `git update-ref` alongside editing `<cleoHome>/owner-enrollments.json` is trusted once confirmed locally, and an agent on the same OS account can edit local git refs or files. Pinning to the default branch with `--no-replace-objects`, requiring previous-key rotation signatures for silent default-branch key changes, failing closed in detached/non-main worktrees, and reporting any uncommitted first enrollment or unsigned key change as `FAIL` in both `cleo doctor` and `cleo briefing` turn re-keying into visible detection and fail-closed refusal rather than claiming hard same-OS-user prevention.
 
 ### Tool resolution + result cache (ADR-061)
 

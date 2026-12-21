@@ -393,6 +393,261 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
+describe('T15395 historical PR revisions', () => {
+  const offline = {
+    mbx: false,
+    readMergeQueue: async (): Promise<ResumeMergeQueue> => {
+      throw new Error('offline');
+    },
+  };
+  const first = {
+    number: 41,
+    headSha: 'a'.repeat(40),
+    tasks: ['T9005'],
+    review: 'ready',
+    action: 'merge',
+    reason: 'private review details',
+  };
+  const second = {
+    number: 42,
+    headSha: 'b'.repeat(40),
+    tasks: ['T9004'],
+    review: null,
+    action: 'skip',
+    reason: 'Merge-After: #41 has not merged',
+  };
+  const live: ResumeMergeQueue = { listing: 'live', available: true, prs: [first, second] };
+  const observe = (queue: ResumeMergeQueue, reconcile = true) =>
+    computeResumeBoard(root, { mbx: false, reconcile, readMergeQueue: async () => queue });
+  beforeEach(() => {
+    vi.stubEnv('GH_REPO', undefined);
+  });
+
+  it('recovers full heads and waits after a project-only restore without live decisions', async () => {
+    const { exportPortableBundle } = await import('../../store/portable-bundle.js');
+    const { importPortableBundle } = await import('../../store/portable-bundle-import.js');
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    const original = await observe(live);
+    expect(original.mergeQueue.order?.others).toEqual([
+      { pr: 41, after: [] },
+      { pr: 42, after: [41] },
+    ]);
+    expect(original.mergeQueue.lastSeen).toBeUndefined();
+    await closeAllDatabases();
+    const temp = await mkdtemp(join(tmpdir(), 'cleo-pr-history-'));
+    try {
+      const bundlePath = join(temp, 'project.cleobundle.tar.gz');
+      const target = join(temp, 'restored');
+      await exportPortableBundle({
+        scope: 'project',
+        projectRoot: root,
+        outputPath: bundlePath,
+        label: 'history',
+        cleoHome: join(temp, 'home'),
+        configHome: join(temp, 'config'),
+      });
+      const imported = await importPortableBundle({
+        bundlePath,
+        target,
+        cwd: temp,
+        cleoHome: join(temp, 'clean'),
+        configHome: join(temp, 'clean-config'),
+      });
+      expect(imported.lossless).toBe(true);
+      const fit = await computeFittedResumeBoard(target, offline);
+      expect(fit.withinBudget).toBe(true);
+      expect(fit.board.mergeQueue).toMatchObject({
+        available: false,
+        listing: 'unavailable',
+        prs: [],
+      });
+      expect(fit.board.mergeQueue?.lastSeen).toEqual({
+        historical: true,
+        source: 'github',
+        observedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+        prs: [
+          { number: 41, headSha: first.headSha, waitsOn: [] },
+          { number: 42, headSha: second.headSha, waitsOn: [41], held: true },
+        ],
+        order: { migrations: [], others: [41, 42] },
+      });
+      expect(fit.board.mergeQueue?.order).toBeUndefined();
+      expect(fit.board.warnings?.join(' ')).toContain('Verify live heads');
+      expect(fit.board.spawnCommands).toEqual(
+        (await computeResumeBoard(target, { mbx: false, prs: false })).spawnCommands,
+      );
+    } finally {
+      await closeAllDatabases();
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('never refreshes history from disabled, failed, read-only, cached, malformed or incomplete reads', async () => {
+    await observe(live, false);
+    const previous = async () => (await computeResumeBoard(root, offline)).mergeQueue.lastSeen;
+    expect(await previous()).toBeUndefined();
+    await observe({ ...live, available: false, prs: [first] });
+    const snapshot = await previous();
+    expect(snapshot).toMatchObject({
+      order: null,
+      prs: [{ headSha: first.headSha, waitsOn: null }],
+    });
+    expect(
+      (await computeResumeBoard(root, { prs: false, mbx: false })).mergeQueue.lastSeen,
+    ).toBeUndefined();
+    await observe({ ...live, prs: [] }, false);
+    await observe({ ...live, listing: 'cached', prs: [] });
+    await observe({ ...live, possiblyTruncated: true, prs: [second] });
+    await observe({ ...live, prs: [{ ...second, headSha: 'short' }] });
+    vi.stubEnv('GH_REPO', 'other/repository');
+    await observe({ ...live, prs: [] });
+    expect(await previous()).toBeUndefined();
+    vi.stubEnv('GH_REPO', undefined);
+    await computeResumeBoard(root, { ...offline, reconcile: true });
+    expect(await previous()).toEqual(snapshot);
+    await observe({ ...live, prs: [] });
+    expect(await previous()).toMatchObject({
+      historical: true,
+      prs: [],
+      order: { migrations: [], others: [] },
+    });
+  });
+
+  it('withholds expired and future heads and lets a fresh empty listing clear both', async () => {
+    const accessor = await getTaskAccessor(root);
+    await observe(live);
+    const saved = (await computeResumeBoard(root, offline)).mergeQueue.lastSeen;
+    expect(saved?.prs).toHaveLength(2);
+    for (const days of [-8, 1]) {
+      const observedAt = new Date(Date.now() + days * 86400000).toISOString();
+      await accessor.setMetaValue('resume.github.last-listing.v1', { ...saved, observedAt });
+      const unavailable = await computeResumeBoard(root, offline);
+      expect(unavailable.mergeQueue.lastSeen).toBeUndefined();
+      expect(unavailable.warnings.join(' ')).toContain('too old or dated in the future');
+      await observe({ ...live, prs: [] });
+      expect((await computeResumeBoard(root, offline)).mergeQueue.lastSeen?.prs).toEqual([]);
+    }
+  });
+
+  it('keeps heads across many migration folders and never infers complete waits from one directive', async () => {
+    const { resumeQueueHistory } = await import('../resume-merge-order.js');
+    const accessor = await getTaskAccessor(root);
+    const order = {
+      migrations: Array.from({ length: 105 }, (_, i) => ({
+        pr: first.number,
+        directory: 'folder' + i,
+        tags: [],
+        when: new Date().toISOString(),
+        prevId: null,
+        waitsOn: null,
+        rechain: false,
+        reason: 'first',
+      })),
+      others: [{ pr: second.number, after: [first.number] }],
+      missing: [],
+      cycle: [],
+    };
+    const store = async (queue: ResumeMergeQueue) => {
+      await resumeQueueHistory(accessor, queue, new Date().toISOString());
+      return resumeQueueHistory(accessor, { listing: 'unavailable', available: false, prs: [] });
+    };
+    expect((await store({ ...live, order }))?.order).toEqual({ migrations: [41], others: [42] });
+    const gap = { pr: second.number, taskId: null, dependsOn: null, reason: 'unknown' };
+    for (const queue of [
+      { ...live, order, migrationsUnread: 'offline' },
+      { ...live, order: { ...order, cycle: [42] } },
+      { ...live, order: { ...order, missing: [gap] } },
+    ]) {
+      const saved = await store(queue);
+      expect(saved?.prs[1]).toMatchObject({ number: 42, waitsOn: null, held: true });
+      expect(saved?.order).toBeNull();
+    }
+  });
+
+  it('bounds a dense board and rejects corrupt or out-of-order updates', async () => {
+    const { resumeQueueHistory } = await import('../resume-merge-order.js');
+    const accessor = await getTaskAccessor(root);
+    const prs = Array.from({ length: 99 }, (_, i) => ({
+      ...first,
+      number: i + 1,
+      headSha: (i + 1).toString(16).padStart(40, '0'),
+    }));
+    const others = prs.map((p) => ({
+      pr: p.number,
+      after: prs.filter((q) => q.number < p.number).map((q) => q.number),
+    }));
+    const observedAt = new Date(Date.now() - 1000).toISOString();
+    await resumeQueueHistory(
+      accessor,
+      { ...live, prs, order: { migrations: [], others, missing: [], cycle: [] } },
+      observedAt,
+    );
+    await resumeQueueHistory(
+      accessor,
+      { ...live, prs: [] },
+      new Date(Date.now() - 2000).toISOString(),
+    );
+    const fit = await computeFittedResumeBoard(root, offline);
+    const snapshot = fit.board.mergeQueue?.lastSeen;
+    expect(fit.withinBudget).toBe(true);
+    expect(snapshot?.observedAt).toBe(observedAt);
+    expect(snapshot?.prs.map((p) => p.headSha)).toEqual(prs.map((p) => p.headSha));
+    expect(snapshot?.prs.at(-1)?.waitsOn).toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThan(16000);
+    await accessor.setMetaValue('resume.github.last-listing.v1', { ...snapshot, action: 'merge' });
+    const invalid = await computeResumeBoard(root, offline);
+    expect(invalid.mergeQueue.lastSeen).toBeUndefined();
+    expect(invalid.warnings.join(' ')).toContain('Invalid historical PR listing');
+  });
+});
+
+it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
+  const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const options = { prs: false, mbx: false, limit: 1 };
+  const job = {
+    sessionId: 'previous',
+    command: 'private-command',
+    purpose: 'x'.repeat(1024),
+    restartHint: 'private-hint',
+  };
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, job);
+  await registerBackgroundJob(root, { ...job, purpose: 'deploy', pid: process.pid });
+  const beforeBoot = { isAlive: () => false, bootAtMs: () => 1 };
+  const watch = await registerBackgroundJob(root, { ...job, purpose: 'merge' }, beforeBoot);
+  await holdBackgroundJob(root, watch.id, 'Wait for release');
+  const summary = await computeResumeSummary(root);
+  const board = await computeResumeBoard(root, options);
+  expect(board.summary.registeredJobs).toEqual(summary.registeredJobs);
+  expect(summary.registeredJobs).toMatchObject({
+    available: true,
+    truncated: true,
+    counts: { held: 1, running: 1, unknown: 6, gone: 0 },
+    cli: 'cleo session job list',
+    mcp: 'cleo_session_job_list {}',
+  });
+  expect(summary.registeredJobs?.preview).toHaveLength(4);
+  expect(summary.registeredJobs?.preview.slice(0, 2)).toMatchObject([
+    { id: watch.id, state: 'gone', holdReason: 'Wait for release' },
+    { purpose: 'deploy', state: 'running' },
+  ]);
+  expect(board.stoppedJobs).toEqual([]);
+  expect(JSON.stringify(summary.registeredJobs)).not.toMatch(/private-|x{100}/);
+  const stopped = await registerBackgroundJob(root, { ...job, purpose: 'restartable' }, beforeBoot);
+  expect((await computeResumeBoard(root, options)).stoppedJobs.map((j) => j.id)).toEqual([
+    stopped.id,
+  ]);
+});
+
+it('T15362: an unreadable registry does not imply that the project has no holds', async () => {
+  const { BACKGROUND_JOBS_FILE } = await import('../background-jobs.js');
+  await writeFile(join(root, BACKGROUND_JOBS_FILE), '{');
+  expect((await computeResumeSummary(root)).registeredJobs?.available).toBe(false);
+  const board = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(board.summary.registeredJobs?.available).toBe(false);
+  expect(board.warnings.some((w) => w.startsWith('registered jobs:'))).toBe(true);
+  expect(board.stoppedJobs).toEqual([]);
+});
+
 it('counts stale jobs separately and pages every problem without taking ownership (T15279)', async () => {
   const db = getNativeTasksDb(root);
   if (!db) throw new Error('no store');
@@ -2766,6 +3021,7 @@ esac
   });
 
   it('retries incomplete checks and reuses the parent listing and completed queue (T15291)', async () => {
+    vi.stubEnv('GH_REPO', undefined);
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
@@ -2828,6 +3084,16 @@ process.send({ready:true});
       expect(await read()).toEqual(complete);
       expect(fork).toHaveBeenCalledTimes(2);
       expect((await readFile(calls, 'utf8')).trim()).toBe('pr list');
+      // T15395: a read-only MCP hit must not prevent the following CLI from capturing the listing.
+      const history = async () =>
+        (await getTaskAccessor(root)).getMetaValue('resume.github.last-listing.v1');
+      expect(await history()).toBeNull();
+      const reconcile = async () =>
+        (await computeResumeBoard(root, { mbx: false, reconcile: true })).mergeQueue;
+      expect((await reconcile()).listing).toBe('live');
+      expect(await history()).toMatchObject({ prs: [{ number: 42, headSha: head }] });
+      expect((await reconcile()).listing).toBe('cached');
+      expect((await readFile(calls, 'utf8')).trim().split('\n')).toEqual(['pr list', 'pr list']);
     } finally {
       vi.doUnmock('node:child_process');
     }

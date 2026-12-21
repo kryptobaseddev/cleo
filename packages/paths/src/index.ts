@@ -32,6 +32,7 @@
 export { isAbsolutePath, isVaultRemotePath, VAULT_REMOTE_PATH_PREFIX } from './abs-path.js';
 export {
   _resetCleoPlatformPathsCache,
+  BACKGROUND_JOBS_FILE,
   canonicalizePath,
   computeCanonicalProjectId,
   computePathFingerprintId,
@@ -44,6 +45,8 @@ export {
   getCleoSystemInfo,
   getCleoTemplatesTildePath,
   getDefaultCleoHome,
+  getGlobalConfigPath,
+  getLegacyGlobalConfigPaths,
   legacyAliasClaimants,
   legacyProjectId,
   type RecordedProjectPath,

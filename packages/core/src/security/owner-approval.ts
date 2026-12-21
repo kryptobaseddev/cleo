@@ -8,11 +8,13 @@
  *   cleo config owner-approve --tasks T1,T2 --gates qaPassed,documented --expires 7d --reason "<why>"
  *
  * Granting goes through the same owner check as `cleo release authorize`
- * (T14141): not a restricted agent role, a TTY, the owner-auth password, an
- * `ok` owner enrollment, and the password deriving the enrolled key, which
- * signs the record. The record lives in `.cleo/owner-approvals.json` AND in
- * `<cleoHome>/owner-approvals.json`; it counts only when both copies agree and
- * the signature verifies against the enrolled key.
+ * (T14141): the owner-auth password deriving the confirmed enrolled owner key
+ * (which must match tracked `.cleo/owner-settings.json` on the default branch,
+ * T15381), plus the TTY and role guardrails (not authority on their own). The
+ * record lives in `.cleo/owner-approvals.json` AND in
+ * `<cleoHome>/owner-approvals.json`; it counts only when both copies agree,
+ * the owner enrollment is `ok` (confirmed and matching the default branch),
+ * and the signature verifies against that enrolled key.
  *
  * A lead redeems it with `CLEO_OWNER_APPROVAL=<id> cleo verify <task> --gate <gate>`.
  * Only a lead process redeems (the T13790 role fence snapshot). Each refusal,
@@ -161,7 +163,7 @@ export async function listOwnerApprovals(
       why = 'the project and global copies differ or one is missing';
     } else if (owner.kind !== 'ok') {
       state = 'tampered';
-      why = owner.kind === 'tampered' ? owner.why : 'no owner is enrolled';
+      why = owner.kind === 'none' ? 'no owner is enrolled' : owner.why;
     } else if (
       approval.ownerPubkey !== owner.file.ownerPubkey ||
       !(await verifyAuditLine(
@@ -224,10 +226,14 @@ export async function grantOwnerApproval(
   const state = await judgeOwnerState(projectRoot);
   if (state.kind !== 'ok')
     return refuse(
-      'E_OWNER_NOT_ENROLLED', // @sync-invariant none:local-only owner approvals are device-local owner files; refused before any write
-      state.kind === 'tampered'
-        ? `Owner settings are not usable: ${state.why}`
-        : 'No owner is enrolled for this project; the owner enrolls first with `cleo config owner-enroll`.',
+      state.kind === 'none'
+        ? 'E_OWNER_NOT_ENROLLED' // @sync-invariant none:local-only owner approvals are device-local owner files; refused before any write
+        : state.kind === 'unconfirmed'
+          ? 'E_OWNER_ENROLLMENT_UNCONFIRMED' // @sync-invariant none:local-only owner approvals are device-local owner files; refused before any write
+          : 'E_OWNER_SETTINGS_TAMPERED', // @sync-invariant none:local-only owner approvals are device-local owner files; refused before any write
+      state.kind === 'none'
+        ? 'No owner is enrolled for this project; the owner enrolls first with `cleo config owner-enroll`.'
+        : `Owner settings are not usable: ${state.why}`,
     );
   const key = await ownerKey(input.password, state.file.salt);
   if (key.pubkeyHex !== state.file.ownerPubkey)

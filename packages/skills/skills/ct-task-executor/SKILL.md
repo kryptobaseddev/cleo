@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.21.0
+version: 2.22.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.21.0
+  version: 2.22.0
   tier: core
   install: harness
   covers:
@@ -106,7 +106,7 @@ Context injection for implementation tasks spawned via cleo-subagent. Provides d
 5. Record output: `cleo docs add {{TASK_ID}} --content - --type note --slug {{TOPIC_SLUG}}`
    - Update before create (T14109): when a doc on the topic exists, `cleo docs update <slug>` it. `cleo docs add` refuses a likely duplicate with `E_DOC_DUPLICATE` and names the existing doc; pass `--new-because "<why>"` only for a truly new doc.
 6. Record the manifest entry: `cleo manifest append --task {{TASK_ID}} --type implementation --content "<one-paragraph summary>"`
-7. Complete task: `{{TASK_COMPLETE_CMD}} {{TASK_ID}}`
+7. Complete task: `{{TASK_COMPLETE_CMD}} {{TASK_ID}}` (in a local-only git repository with zero remotes, completion resolves local default-branch ancestry without a remote PR lookup and records `localAncestry` on the completion receipt)
 8. Return summary message
 
 ---

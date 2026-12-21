@@ -10,7 +10,7 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
-import type { SessionBackgroundJobStatus } from './operations/session.js';
+import type { SessionBackgroundJobStatus, SessionRegisteredJobs } from './operations/session.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
@@ -430,6 +430,26 @@ export interface ResumeMergeQueue {
   migrationsUnread?: string;
   /** The derived merge order (T14998). */
   order?: ResumeMergeOrder;
+  /** Last complete listing up to seven days old, only on a GitHub outage. Never merge evidence. */
+  lastSeen?: {
+    /** Always historical, including a previously empty queue. */
+    historical: true;
+    /** Where the heads came from. */
+    source: 'github';
+    /** UTC start of the listing read, never renewed by cache hits. */
+    observedAt: string;
+    /** Previously observed heads without reviews, actions or PR bodies. */
+    prs: Array<{
+      number: number;
+      headSha: string;
+      /** Previously observed PR dependencies. Null means incomplete or unknown. */
+      waitsOn: number[] | null;
+      /** A hold was observed. Absence grants no permission to proceed. */
+      held?: true;
+    }>;
+    /** Previous migration slots and dependency order, or null for incomplete ordering evidence. */
+    order: { migrations: number[]; others: number[] } | null;
+  };
 }
 
 /** A non-terminal background job no live executor holds. */
@@ -630,6 +650,8 @@ export interface ProjectHandoffWorkstream {
   note: string | null;
   /** Next action, when written. */
   nextAction: string | null;
+  /** Structured handoff including written blockers, separate from blocked task IDs. */
+  continuation?: SessionContinuation;
   /** Suggested next tasks at the time. */
   nextSuggested: string[];
   /** Tasks with blockers at the time. */
@@ -758,6 +780,8 @@ export interface ResumeProjectAnchors {
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
+  /** Registered process state and intentional restart holds, when present. */
+  registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
   /** Every task in the store per stored status (archived included), uncapped. */
@@ -871,7 +895,7 @@ export interface ResumeBoard {
   /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**
-   * Registered session jobs (loops, watchers, builders) whose process is gone,
+   * Registered session jobs whose process is gone and restart is not on hold,
    * each with its restart hint; `nonDurable` flags a job whose script lives in
    * a session scratchpad or temp directory (T14996).
    */

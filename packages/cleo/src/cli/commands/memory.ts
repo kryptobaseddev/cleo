@@ -423,7 +423,7 @@ const observeCommand = defineCommand({
     scope: {
       type: 'string',
       description:
-        'Store to write: project (default) or global (the main brain, synced across your devices)',
+        'Lessons default to global (owner memory across projects). Use --scope project to keep rules with this project. Other observations default to project.',
     },
   },
   async run({ args }) {
@@ -2634,7 +2634,7 @@ const diaryWriteCommand = makeMemorySubcommand({
 const lessonsCommand = makeMemorySubcommand({
   name: 'lessons',
   description:
-    'List lessons (one-line rule + why) newest first, superseded hidden. Write one with: cleo memory observe "<why>" --type lesson --title "<rule>"',
+    'List current lessons newest first. Save project rules with cleo memory observe "<why>" --type lesson --scope project --title "<rule>". Lessons default to global.',
   args: {
     scope: {
       type: 'string',

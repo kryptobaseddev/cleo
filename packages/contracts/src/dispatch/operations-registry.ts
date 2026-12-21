@@ -1209,6 +1209,27 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'job.list',
+    description:
+      'Inspect local registered jobs, process state and restart holds. Use id for one job.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'id', type: 'string', required: false, description: 'Registered job id' },
+      {
+        name: 'gone',
+        type: 'boolean',
+        required: false,
+        description: 'Only jobs whose process is gone, including held jobs',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'board',
     description:
       'Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.',
@@ -4622,6 +4643,48 @@ export const OPERATIONS: OperationDef[] = [
     requiredParams: [],
     params: [],
   },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.hold',
+    description:
+      'Withhold a local job from restart suggestions until explicitly released. Leaves the process alone.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why to wait and what to verify before release, up to 300 characters',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.release',
+    description:
+      'Clear the observed local restart hold after verifying its condition. Does not start a process.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'holdId'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'holdId',
+        type: 'string',
+        required: true,
+        description: 'The current restartHold.id from session job list',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
   // T9975 — per-agent session isolation: adopt rebinds env to a specific session.
   {
     gateway: 'mutate',
@@ -4906,14 +4969,27 @@ export const OPERATIONS: OperationDef[] = [
         name: 'text',
         type: 'string',
         required: true,
-        description: 'text parameter',
+        description: 'Observation text. For a lesson, explain why the rule applies.',
         cli: { positional: true },
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Observation category. Use lesson to save a reusable rule.',
+      },
+      {
+        name: 'title',
+        type: 'string',
+        required: false,
+        description: 'Short title. A lesson requires a one-line rule here.',
       },
       {
         name: 'scope',
         type: 'string',
         required: false,
-        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
+        description:
+          'Lessons default to global (owner memory across projects). Use project for project rules. Other observations default to project.',
       },
     ] satisfies ParamDef[],
   },

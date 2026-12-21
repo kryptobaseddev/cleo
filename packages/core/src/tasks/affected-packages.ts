@@ -35,7 +35,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, matchesGlob, relative } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { boundedExecOptions } from '@cleocode/paths';
-import { originDefaultMergeBase } from '../git/base-ref.js';
+import { defaultBranchMergeBase, originDefaultMergeBase } from '../git/base-ref.js';
 import { pushWarning } from '../output.js';
 import { isCiDocumentPath, readCiSatisfies } from '../release/ci-evidence.js';
 import { LIGHT_FOOTPRINT_BYTES } from '../resources/admission-ledger.js';
@@ -407,7 +407,7 @@ export function typecheckOnlyPackages(
   changed: readonly string[],
   workspace: readonly WorkspacePackage[],
 ): Set<string> {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const declared = mergeBase
     ? declaredEvidencePatterns(root, mergeBase, 'typecheckOnlyDependents')
     : [];
@@ -839,8 +839,8 @@ function untrackedChangePaths(root: string): string[] | null {
   });
 }
 
-// T14007: one home for origin's default branch (git/base-ref.ts); re-exported for callers.
-export { originDefaultMergeBase };
+// T14007, T15353: one home for default-branch merge-base (git/base-ref.ts); re-exported for callers.
+export { defaultBranchMergeBase, originDefaultMergeBase };
 
 /**
  * Files CLEO itself writes into a project for its harness hooks (T12983,
@@ -904,7 +904,7 @@ export function evidenceProjectContext(
   root: string,
 ): Record<string, unknown> | null {
   const working = readRawProjectContext(storeRoot);
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   if (!mergeBase) return working;
   const raw = git(root, ['show', `${mergeBase}:./.cleo/project-context.json`]);
   if (raw === null) {
@@ -1012,7 +1012,7 @@ export const MAX_UNTRACKED_SET_ASIDE = 500;
  * @task T14125
  */
 export function scopedChangedPaths(root: string): ScopedChangedPaths | null {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   if (!mergeBase) return null;
   // A git failure is not an empty diff (T12657): no answer, so no scoped run.
   const committed = git(root, ['diff', '--name-only', '--no-renames', mergeBase, 'HEAD']);

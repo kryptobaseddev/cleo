@@ -43,6 +43,7 @@ export type MemoryEntryType = 'observation' | 'decision' | 'pattern' | 'learning
 
 /** Memory observation subtype categories (from `brain_observations.type`). */
 export type MemoryObservationKind =
+  | 'lesson'
   | 'discovery'
   | 'change'
   | 'feature'
@@ -785,7 +786,7 @@ export interface MemoryObserveParams {
   attachmentRefs?: string[];
   /** Cross-reference to other memory or external IDs (T794). */
   crossRef?: string[];
-  /** Store to write: `project` (default) or `global`, the synced main brain (T13720). */
+  /** Lessons default to global. Use project for project rules. Other observations default to project. */
   scope?: MemoryScope;
 }
 /** Result of `memory.observe`. */

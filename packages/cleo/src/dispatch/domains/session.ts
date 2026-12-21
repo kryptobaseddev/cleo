@@ -18,6 +18,7 @@
  */
 
 import type {
+  SessionOps as SessionContracts,
   SessionEndParams,
   SessionGcParams,
   SessionHandoffShowParams,
@@ -26,6 +27,7 @@ import type {
   SessionResumeParams,
   SessionShowParams,
   SessionStartParams,
+  SessionStatusParams,
   SessionSuspendParams,
 } from '@cleocode/contracts';
 import { getLogger } from '@cleocode/core/logger';
@@ -107,8 +109,8 @@ const sessionSuspend = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionSuspend,
 );
 
-async function sessionStatusOp() {
-  return sessionStatus(getProjectRoot());
+async function sessionStatusOp(params: SessionStatusParams) {
+  return sessionStatus(getProjectRoot(), params.sessionId);
 }
 
 async function sessionListOp(params: NonNullable<Parameters<typeof sessionList>[1]>) {
@@ -357,7 +359,54 @@ async function sessionLintOp(params: SessionLintParams) {
   }
 }
 
+async function sessionJobListOp(
+  params: SessionContracts['job.list'][0],
+): Promise<SessionContracts['job.list'][1]> {
+  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const jobs = await listBackgroundJobs(getProjectRoot());
+  // Agent inspection omits launch arguments and log paths. The board provides
+  // recovery instructions for unheld jobs whose processes have exited.
+  return {
+    jobs: jobs
+      .filter(
+        (job) =>
+          (params.id === undefined || params.id === job.id) &&
+          (!params.gone || job.state === 'gone'),
+      )
+      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
+        id,
+        purpose,
+        pid,
+        sessionId,
+        state,
+        goneReason,
+        nonDurable,
+        restartHold,
+      })),
+  };
+}
+
+async function sessionJobHoldOp(
+  params: SessionContracts['job.hold'][0],
+): Promise<SessionContracts['job.hold'][1]> {
+  const { holdBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+  return {
+    id: params.id,
+    restartHold: await holdBackgroundJob(getProjectRoot(), params.id, params.reason),
+  };
+}
+
+async function sessionJobReleaseOp(
+  params: SessionContracts['job.release'][0],
+): Promise<SessionContracts['job.release'][1]> {
+  const { releaseBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+  return releaseBackgroundJob(getProjectRoot(), params.id, params.holdId);
+}
+
 const coreOps = {
+  'job.list': sessionJobListOp,
+  'job.hold': sessionJobHoldOp,
+  'job.release': sessionJobReleaseOp,
   status: sessionStatusOp,
   list: sessionListOp,
   show: sessionShowOp,
@@ -390,14 +439,17 @@ type SessionOps = OpsFromCore<typeof coreOps>;
 // ---------------------------------------------------------------------------
 
 const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
+  'job.list': async (params) => lafsSuccess(await coreOps['job.list'](params), 'job.list'),
+  'job.hold': async (params) => lafsSuccess(await coreOps['job.hold'](params), 'job.hold'),
+  'job.release': async (params) => lafsSuccess(await coreOps['job.release'](params), 'job.release'),
   // -------------------------------------------------------------------------
   // Query ops
   // -------------------------------------------------------------------------
 
   // Engine guarantees data on success; fallback mirrors empty-state shape.
   // overrideCount included per T1501 / P0-5.
-  status: async (_params: SessionOps['status'][0]) =>
-    wrapCoreResult(await coreOps.status(), 'status', {
+  status: async (params: SessionOps['status'][0]) =>
+    wrapCoreResult(await coreOps.status(params), 'status', {
       hasActiveSession: false as const,
       session: null,
       taskWork: null,
@@ -626,26 +678,21 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       return lafsError('E_NOT_FOUND', `Session ${params.sessionId} not found`, 'resume');
     }
     if (result.success && result.data) {
-      // T14923 — list the registered background jobs whose process is gone
-      // (a reboot killed them), each with its restart hint. Jobs of EVERY
-      // session are listed, not only the resumed one's: after a reboot the
-      // resuming agent restarts them all. An unreadable registry never fails
-      // the resume; it is reported as `backgroundJobsWarning`.
-      const { listGoneBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-      try {
-        const goneBackgroundJobs = await listGoneBackgroundJobs(getProjectRoot());
-        return lafsSuccess({ ...result.data, goneBackgroundJobs }, 'resume');
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        return lafsSuccess(
-          {
-            ...result.data,
-            goneBackgroundJobs: [],
-            backgroundJobsWarning: `Background job registry .cleo/background-jobs.json is unreadable (${reason}); gone jobs are not listed. Inspect or delete the file, then re-register jobs with cleo session job add.`,
-          },
-          'resume',
-        );
-      }
+      const { registeredJobRecovery } = await import('@cleocode/core/sessions/background-jobs.js');
+      const warnings: string[] = [];
+      const { registeredJobs, stoppedJobs } = await registeredJobRecovery(
+        getProjectRoot(),
+        warnings,
+      );
+      return lafsSuccess(
+        {
+          ...result.data,
+          goneBackgroundJobs: stoppedJobs,
+          ...(registeredJobs && { registeredJobs }),
+          ...(warnings.length && { backgroundJobsWarning: warnings[0] }),
+        },
+        'resume',
+      );
     }
     return wrapCoreResult(result, 'resume');
   },
@@ -736,10 +783,13 @@ const QUERY_OPS = new Set<string>([
   'handoff.show',
   'briefing.show',
   'board',
+  'job.list',
   'lint',
 ]);
 
 const MUTATE_OPS = new Set<string>([
+  'job.hold',
+  'job.release',
   'start',
   'end',
   'resume',
@@ -848,20 +898,7 @@ export class SessionHandler implements DomainHandler {
 
   /** Declared operations for introspection and validation. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return {
-      query: [
-        'status',
-        'list',
-        'show',
-        'find',
-        'decision.log',
-        'context.drift',
-        'handoff.show',
-        'briefing.show',
-        'board',
-      ],
-      mutate: ['start', 'end', 'resume', 'suspend', 'gc', 'record.decision', 'record.assumption'],
-    };
+    return { query: [...QUERY_OPS], mutate: [...MUTATE_OPS] };
   }
 }
 

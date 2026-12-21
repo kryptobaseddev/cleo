@@ -278,7 +278,7 @@ export class Cleo {
     return {
       start: (p) => startSession(root, { name: p.name, scope: p.scope, startTask: p.startTask }),
       end: (p) => endSession(root, { note: p?.note }),
-      status: () => sessionStatus(root, {}),
+      status: (params) => sessionStatus(root, params),
       resume: (id) => resumeSession(root, { sessionId: id }),
       list: (p) => listSessions(root, { status: p?.status, limit: p?.limit }),
       find: (p) =>

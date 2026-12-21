@@ -1027,20 +1027,33 @@ export interface GateEvidence {
 }
 
 /**
- * A recorded post-merge stand-in (T14163): a manifest-only workspace change
- * (root `package.json` dependency fields and the pnpm lockfile) scoped by the
- * lockfile importers its merge changed.
+ * A recorded stand-in or local-ancestry completion proof written onto
+ * `verification.evidence.testsPassed.standIn` by `cleo complete` so the
+ * reason outlives the command's output (T14163, T15353).
  */
-export interface GateStandIn {
-  /** The stand-in rule that applied. */
-  kind: 'manifest-scoped';
-  /** The merge commit whose lockfile diff was read. */
-  mergeCommit: string;
-  /** Lockfile importers the merge changed; `.` is the root, every package. */
-  importers: string[];
-  /** ISO 8601 time `cleo complete` recorded it. */
-  recordedAt: string;
-}
+export type GateStandIn =
+  | {
+      /** Manifest-only workspace change scoped by its merge's lockfile importers (T14163). */
+      kind: 'manifest-scoped';
+      /** The merge commit whose lockfile diff was read. */
+      mergeCommit: string;
+      /** Lockfile importers the merge changed; `.` is the root, every package. */
+      importers: string[];
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    }
+  | {
+      /** Local-only repository completed with local default-branch ancestry (T15353). */
+      kind: 'local-ancestry';
+      /** Local default branch used to prove ancestry (e.g. `'main'`). */
+      defaultBranch: string;
+      /** Why {@link defaultBranch} was chosen. */
+      reason: string;
+      /** Local merge or landing commit on {@link defaultBranch}, when landed. */
+      mergeCommit?: string;
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    };
 
 /** Task verification state. */
 export interface TaskVerification {

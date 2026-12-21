@@ -285,7 +285,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
     dispatches: ['admin.config.presets', 'admin.config.set-preset'],
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },
@@ -692,6 +692,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
+  },
+  {
+    name: 'spotlight',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
   },
   {
     name: 'superseded-store',
@@ -1493,7 +1501,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
     dispatches: [],
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
@@ -1566,6 +1574,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'session.find',
       'session.gc',
       'session.handoff.show',
+      'session.job.hold',
+      'session.job.release',
       'session.lint',
       'session.list',
       'session.record.assumption',

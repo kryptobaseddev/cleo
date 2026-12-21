@@ -18,6 +18,9 @@
  * @epic T4914
  */
 
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   AttachmentMetadata,
   BrainCompactHit,
@@ -370,6 +373,21 @@ export interface SessionBriefing {
    * @epic T1611
    */
   docsContext?: BriefingDocsContext;
+  /**
+   * Owner authority failure state (T15381): present only when the project's
+   * owner key differs from tracked `.cleo/owner-settings.json` on the default
+   * branch, is unconfirmed after a password-free reset, or is tampered.
+   * Absent when no owner is enrolled or the enrolled key is confirmed and
+   * matches the default branch.
+   */
+  ownerAuthority?: {
+    status: 'fail';
+    reason: 'unconfirmed' | 'tampered';
+    message: string;
+    fingerprint?: string;
+    defaultBranchRef?: string;
+    defaultBranchFingerprint?: string;
+  };
   /**
    * Contract violations detected during briefing computation (T1905 / BBTT-W1-3).
    *
@@ -920,6 +938,40 @@ export async function computeBriefing(
     );
   }
 
+  // T15381: report any owner key change, unconfirmed reset, or tampered owner
+  // enrollment as FAIL in briefing (matching `cleo doctor`) until tracked
+  // `.cleo/owner-settings.json` on the default branch matches and the owner
+  // confirms it. Skip loading the security module when neither local/global
+  // anchor nor any git branch ref exists (keeps cold-sandbox briefing under
+  // its Gate 39 module budget).
+  let ownerAuthority: SessionBriefing['ownerAuthority'];
+  try {
+    if (await hasPotentialOwnerAnchor(projectRoot)) {
+      const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
+      const owner = await ownerEnrollmentStatus(projectRoot);
+      if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
+        ownerAuthority = {
+          status: 'fail',
+          reason: owner.status,
+          message: owner.message,
+          ...(owner.fingerprint ? { fingerprint: owner.fingerprint } : {}),
+          ...(owner.defaultBranch
+            ? {
+                defaultBranchRef: owner.defaultBranch.ref,
+                defaultBranchFingerprint: owner.defaultBranch.fingerprint,
+              }
+            : {}),
+        };
+        warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
+      }
+    }
+  } catch (error) {
+    // Finding 4 (T15381): never swallow owner-authority errors silently.
+    warnings.push(
+      `Owner authority check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
   // T13666: the brief codebase map, when `lean.map` is on (opt-in: it costs
   // up to ~2,000 characters per briefing). Nexus graph only: a briefing never
   // walks the tree. Best-effort.
@@ -941,18 +993,18 @@ export async function computeBriefing(
 
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
+    ...(resume && { resume }),
+    ...(unownedClaims && { unownedClaims }),
+    lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
     ...(lessons.length > 0 && { lessons }),
     corrections: compactKnowledgeCorrections(corrections),
     nextTasks,
-    lastSession: cleanedLastSession,
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
-    ...(resume && { resume }),
     ...(stuckAgents.length > 0 && { stuckAgents }),
-    ...(unownedClaims && { unownedClaims }),
     ...(projectHandoff && { projectHandoff }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
@@ -967,6 +1019,7 @@ export async function computeBriefing(
     ...(bundle && { bundle }),
     ...(docsContext && { docsContext }),
     ...(codebaseMap && { codebaseMap }),
+    ...(ownerAuthority && { ownerAuthority }),
   };
 
   // T1905 / BBTT-W1-3: Evaluate default briefing contract.
@@ -1036,6 +1089,60 @@ export async function computeBriefing(
   }
 
   return briefing;
+}
+
+/**
+ * True when a local/global owner enrollment anchor exists or git history on
+ * any ref has ever tracked `.cleo/owner-settings.json` (T15381). Runs git with
+ * `--no-replace-objects` and `GIT_NO_REPLACE_OBJECTS=1` so `git replace`
+ * cannot hide history. Keeps unenrolled repos and cold `cleo init` sandboxes
+ * from loading the security module (staying within the Gate 39 briefing module
+ * budget) without swallowing unexpected git errors.
+ */
+async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
+  if (existsSync(join(projectRoot, '.cleo', 'owner-settings.json'))) return true;
+  const { getCleoHome } = await import('../paths.js');
+  if (existsSync(join(getCleoHome(), 'owner-enrollments.json'))) return true;
+  const { boundedExecOptions } = await import('@cleocode/paths');
+  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
+  let insideWorkTree = false;
+  try {
+    insideWorkTree =
+      execFileSync(
+        'git',
+        ['--no-replace-objects', 'rev-parse', '--is-inside-work-tree'],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: gitEnv,
+        }),
+      ).trim() === 'true';
+  } catch {
+    return false;
+  }
+  if (!insideWorkTree) return false;
+  const rev = execFileSync(
+    'git',
+    [
+      '--no-replace-objects',
+      'log',
+      '--all',
+      '--reflog',
+      '-n',
+      '1',
+      '--format=%H',
+      '--',
+      '.cleo/owner-settings.json',
+    ],
+    boundedExecOptions({
+      cwd: projectRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: gitEnv,
+    }),
+  );
+  return rev.trim().length > 0;
 }
 
 /**

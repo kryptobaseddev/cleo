@@ -68,8 +68,10 @@ export async function runOwnerEnroll(reset: boolean, confirm = false): Promise<v
     {
       fingerprint: result.fingerprint,
       reset: result.reset,
+      ...(result.unconfirmed ? { unconfirmed: true } : {}),
+      ...(result.notice ? { notice: result.notice } : {}),
       file: '.cleo/owner-settings.json',
-      next: 'Commit .cleo/owner-settings.json so a delete or forge shows in git.',
+      next: 'Commit .cleo/owner-settings.json to the default branch so owner-authority checks accept this key.',
     },
     { command: 'config-owner-enroll', operation: 'config.owner-enroll' },
   );

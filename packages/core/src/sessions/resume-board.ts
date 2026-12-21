@@ -18,6 +18,8 @@
  */
 
 import { hash } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
@@ -44,7 +46,6 @@ import type {
   ResumeTask,
   ResumeWaitingOnGroups,
   Session,
-  SessionBackgroundJobStatus,
   TaskPriority,
   TaskStatus,
   TaskType,
@@ -57,7 +58,7 @@ import type {
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -65,13 +66,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import {
-  aggregateProjectHandoff,
-  normalizeContinuation,
-  readDebriefHandoff,
-  readHandoffWindow,
-  selectHandoffWorkstreams,
-} from './handoff.js';
+import { aggregateProjectHandoff, readHandoffWindow, selectHandoffWorkstreams } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -668,7 +663,26 @@ async function summarize(
  */
 export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
   await getTaskAccessor(projectRoot); // opens the store
-  return summarize(projectRoot, nativeDb(projectRoot), claimClockNow());
+  const [summary, jobs] = await Promise.all([
+    summarize(projectRoot, nativeDb(projectRoot), claimClockNow()),
+    readRegisteredJobs(projectRoot, []),
+  ]);
+  if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
+  return summary;
+}
+
+async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+  // Keep the registry and its lock machinery off the normal briefing startup graph.
+  // Other failures go through the reader so inaccessible jobs stay visible.
+  try {
+    await access(join(projectRoot, BACKGROUND_JOBS_FILE));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return { stoppedJobs: [], registeredJobs: undefined };
+    }
+  }
+  const { registeredJobRecovery } = await import('./background-jobs.js');
+  return registeredJobRecovery(projectRoot, warnings);
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -1169,6 +1183,7 @@ interface QueueMessage {
 async function readQueueSource(
   root: string,
   reader: ResumeBoardOptions['readMergeQueue'],
+  reconcile = false,
 ): Promise<QueueSnapshot> {
   const { withDeadline, killTree } = await import('../git/bounded-git.js');
   if (reader) {
@@ -1192,7 +1207,9 @@ async function readQueueSource(
     import('../release/github-pr.js'),
     import('../tasks/merge-train.js'),
   ]);
-  const cache = resumePrCache(root, prCacheScope());
+  // A read-only board cannot seed project history. The first reconciling read needs a live listing.
+  const scope = prCacheScope();
+  const cache = resumePrCache(root, reconcile ? [...scope, 'reconcile'] : scope);
   const cached = await cache.read(decodeCachedPrs);
   let open: TrainPr[];
   if (cached?.open) {
@@ -1392,18 +1409,8 @@ async function readContinuity(
     continuation: null,
   });
   const notes: ResumeSessionNote[] = [];
-  for (const { session, handoff } of rows) {
-    const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
-    const continuation = normalizeContinuation(handoff?.continuation);
-    // A partial primary handoff can coexist with richer debrief fields.
-    const fallback =
-      session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
-    const entry: ResumeSessionNote = {
-      ...marker(session),
-      note:
-        note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
-      continuation: continuation ?? normalizeContinuation(fallback?.continuation),
-    };
+  for (const { session, note, continuation } of rows) {
+    const entry: ResumeSessionNote = { ...marker(session), note, continuation };
     if (entry.note || entry.continuation) notes.push(entry);
     if (notes.length === 5) break;
   }
@@ -1571,12 +1578,13 @@ async function readResumeBoardSnapshot(
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
 
   // Launch GitHub and Git reads immediately, overlapping with store open and module imports (T15265).
+  const listingStarted = options.reconcile ? new Date().toISOString() : undefined;
   const queuePending =
     options.prs !== false
       ? guarded<QueueSnapshot>(
           warnings,
           'merge queue',
-          () => readQueueSource(projectRoot, options.readMergeQueue),
+          () => readQueueSource(projectRoot, options.readMergeQueue, options.reconcile),
           {
             queue: {
               available: false,
@@ -1780,7 +1788,7 @@ async function readResumeBoardSnapshot(
     async () => readContinuity(accessor, await handoffs),
     [],
   );
-  const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
+  const [summary, owner, projectHandoff, orphans, registered, unowned, epicRollups] =
     await Promise.all([
       summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
       guarded<ResumeOwnerItem[]>(
@@ -1809,15 +1817,7 @@ async function readResumeBoardSnapshot(
         },
         [],
       ),
-      guarded<SessionBackgroundJobStatus[]>(
-        warnings,
-        'registered jobs',
-        async () => {
-          const { listGoneBackgroundJobs } = await import('./background-jobs.js');
-          return listGoneBackgroundJobs(projectRoot);
-        },
-        [],
-      ),
+      readRegisteredJobs(projectRoot, warnings),
       // T14926: claims whose agent went offline past the threshold, with the one release command.
       guarded(
         warnings,
@@ -1830,6 +1830,7 @@ async function readResumeBoardSnapshot(
       ),
       rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT),
     ]);
+  if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
   const decisionOf = new Map(
@@ -2050,7 +2051,7 @@ async function readResumeBoardSnapshot(
     mergeQueue,
     ownerInput: owner,
     backgroundJobs: jobPreview?.backgroundJobs ?? [],
-    stoppedJobs,
+    stoppedJobs: registered.stoppedJobs,
     orphans,
     ...(recovery ? { recovery } : {}),
     respawn,
@@ -2117,6 +2118,28 @@ async function readResumeBoardSnapshot(
         pageBlockers(db, [...new Set(board.mergeQueue.prs.flatMap((pr) => pr.tasks))]),
       ),
     };
+  }
+  // Never mix an explicitly overridden repository with project-owned history.
+  const listing = board.mergeQueue.listing;
+  if (
+    !process.env.GH_REPO &&
+    (listing === 'unavailable' || (listingStarted && listing === 'live'))
+  ) {
+    const lastSeen = await guarded(
+      warnings,
+      'PR history',
+      async () => {
+        const { resumeQueueHistory } = await import('./resume-merge-order.js');
+        return resumeQueueHistory(accessor, board.mergeQueue, listingStarted);
+      },
+      undefined,
+    );
+    if (lastSeen) {
+      board.mergeQueue = { ...board.mergeQueue, lastSeen };
+      warnings.push(
+        `Historical PR heads at mergeQueue.lastSeen (${lastSeen.observedAt}). If withheld, run cleo resume --limit 1. Verify live heads and holds before acting.`,
+      );
+    }
   }
   return {
     board,

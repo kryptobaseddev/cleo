@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.40.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.42.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -10,16 +10,16 @@ Version: 2.40.0 | CLI-only dispatch | `cleo <command> [args]`
 3. **Inspect evidence.** Before editing, inspect impact and its coverage. `UNKNOWN` means assessment is incomplete; `NONE` means no impact detected in the assessed graph. Static analysis cannot prove all runtime callers. Resolve ambiguous symbols by qualified candidate identifiers, verified against source.
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
 5. **Verify.** Run relevant checks, record validated evidence, then complete. Report unresolved and failed findings and missing coverage instead of claiming success.
-6. **Learn.** Log incidents (source, project, revision, observation, correction, verification) via `cleo memory observe`; rules as `--type lesson`. Preserve historical handoffs; present corrections separately. Avoid empty completion traces.
+6. **Learn.** Log incidents via `cleo memory observe` (source, project, revision, observation, correction, verification). Lessons default to global. Use `--type lesson --scope project` for project rules. Preserve historical handoffs and present corrections separately. Avoid empty completion traces.
 7. **Ask the owner.** Every owner answer, decision, approval or choice goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, each stating what happens and trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. No ask tool or answer yet: park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` (`--via ask-tool` when relaying) returns it to pending.
 8. **Reply lean.** Answer first: line one is the result, answer or decision; then only the evidence the reader needs and what was skipped or unverified. No preamble, recap or routine status chatter: report when done or when a decision is needed. Owner questions go only through the ask tool (step 7), with 2-4 populated options.
 
-Use `cleo <command> --help` and `ct-cleo` for details. Bare `cleo show <id>` withholds description and verification, listed in `_withheld`; use `cleo show <id> --full`. No `_withheld` means the record is complete.
+See `cleo <command> --help` and `ct-cleo`. `cleo show <id>` lists hidden description and verification in `_withheld`. Use `cleo show <id> --full`. No `_withheld` means a complete record.
 <!-- /CLEO-INJECTION:section=session-start -->
 
 ## On-demand reference
 
-Everything else is one command away — print a section with `cleo briefing inject --section <name>` before acting there:
+Before acting, run `cleo briefing inject --section <name>` for the relevant section.
 
 | Section | Load it when you |
 |---------|------------------|

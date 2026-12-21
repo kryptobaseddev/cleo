@@ -284,6 +284,9 @@ export const doctorCommand = defineCommand({
     'memory-guard': doctorMemoryGuardCommand,
     // T13435 — machine + project health: ranked findings with exact remedies (read-only)
     system: doctorSystemCommand,
+    // T15350 — macOS Spotlight indexing audit across high-churn CLEO/agent/dev paths (read-only).
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    spotlight: async () => (await import('./doctor-spotlight.js')).doctorSpotlightCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
     'goal-runtime': doctorGoalRuntimeCommand,
     // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)

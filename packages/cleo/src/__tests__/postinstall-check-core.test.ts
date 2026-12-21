@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { posix, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -131,19 +131,40 @@ describe('postinstall-check-core', () => {
       expect(res.stderr).toBe('');
     });
 
-    it('exits 0 and prints the missing-core message when run outside a monorepo without @cleocode/core', () => {
+    it.each([
+      'installed',
+      'import-only',
+      'broken',
+      'missing',
+      'NODE_PATH',
+    ] as const)('checks the CLI’s ESM core entry without loading it (%s)', (scenario) => {
       const isolatedDir = mkdtempSync(resolve(tmpdir(), 'cleo-postinstall-'));
       tempDirs.push(isolatedDir);
       const copiedScript = resolve(isolatedDir, 'postinstall-check-core.mjs');
       copyFileSync(SCRIPT_PATH, copiedScript);
-
+      const other = resolve(isolatedDir, 'other');
+      if (scenario !== 'missing') {
+        const core = resolve(
+          scenario === 'NODE_PATH' ? other : resolve(isolatedDir, 'node_modules'),
+          '@cleocode/core',
+        );
+        mkdirSync(core, { recursive: true });
+        const entry = scenario === 'import-only' ? { import: './index.js' } : './index.js';
+        writeFileSync(resolve(core, 'package.json'), JSON.stringify({ exports: { '.': entry } }));
+        if (scenario !== 'broken')
+          writeFileSync(resolve(core, 'index.js'), 'throw Error("do not load the runtime")');
+      }
       const res = spawnSync(process.execPath, [copiedScript], {
+        env: { ...process.env, NODE_PATH: other },
         cwd: isolatedDir,
         encoding: 'utf8',
         timeout: 10_000,
       });
-
       expect(res.status).toBe(0);
+      if (scenario === 'installed' || scenario === 'import-only') {
+        expect(res.stderr).toBe('');
+        return;
+      }
       expect(res.stderr).toContain('Missing Dependency');
       expect(res.stderr).toContain('@cleocode/cleo requires @cleocode/core');
     });

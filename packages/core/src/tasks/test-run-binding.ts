@@ -85,6 +85,7 @@ import { discoveryEnv } from '../git/work-tree.js';
 import { TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import {
   cleoConfigSchemaFor,
+  defaultBranchMergeBase,
   dependentsClosure,
   deriveAffectedPackages,
   inPackageDir,
@@ -245,7 +246,7 @@ function dirtyTracked(root: string): string[] {
 
 /** The newest committer time among HEAD and the branch's own commits. */
 function newestChangeCommit(root: string): { sha: string; at: number } | null {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const rows = [
     ...lines(git(root, ['log', '-n', '1', '--format=%H %ct', 'HEAD'])),
     ...(mergeBase
@@ -758,7 +759,7 @@ const MIGRATION_FILE =
 export function isMigrationArtifact(
   root: string,
   path: string,
-  base: string | null = originDefaultMergeBase(root),
+  base: string | null = defaultBranchMergeBase(root),
 ): boolean {
   if (!MIGRATION_FILE.test(path)) return false;
   if (MIGRATIONS_DIR.test(path)) return true;
@@ -808,7 +809,7 @@ export function migrationReceiptCoversChange(
   });
   const configPaths = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
   const code = changed.filter((p) => cleoConfigSchemaFor(p) === null);
-  const base = originDefaultMergeBase(root);
+  const base = defaultBranchMergeBase(root);
   const other = code.filter((p) => !isMigrationArtifact(root, p, base));
   if (other.length > 0)
     return refuse(

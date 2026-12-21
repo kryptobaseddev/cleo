@@ -67,7 +67,12 @@ describe('vitest.setup.ts harness write guard (T12688)', () => {
     };
     // This fork's own sandbox values would otherwise be read as the "real"
     // roots: the child must capture from the fixture HOME.
-    for (const name of ['CLEO_TEST_PROTECTED_DATA_ROOTS', 'CLEO_HOME', 'AGENTS_HOME'])
+    for (const name of [
+      'CLEO_TEST_PROTECTED_DATA_ROOTS',
+      'CLEO_HOME',
+      'CLEO_CONFIG_HOME',
+      'AGENTS_HOME',
+    ])
       delete env[name];
     return env;
   };
@@ -198,4 +203,20 @@ describe('vitest.setup.ts harness write guard (T12688)', () => {
       expect(readdirSync(join(root, 'home', '.agents', 'skills'))).toEqual(['sentinel']);
     },
   );
+
+  it('refuses a planted write into the real platform CLEO config dir (T15338)', () => {
+    const configRel =
+      process.platform === 'darwin'
+        ? 'Library/Preferences/cleo'
+        : process.platform === 'win32'
+          ? 'AppData/Roaming/cleo/Config'
+          : '.config/cleo';
+    mkdirSync(join(root, 'home', configRel), { recursive: true });
+    writeFileSync(join(root, 'home', configRel, 'sentinel'), 'real config bytes');
+    const codes = runOps({
+      configWrite: `fs.writeFileSync(path.join(home, ${JSON.stringify(configRel)}, 'config.json'), '{}')`,
+    });
+    expect(codes).toEqual({ configWrite: 'E_TEST_REAL_DATA_WRITE' });
+    expect(readdirSync(join(root, 'home', configRel))).toEqual(['sentinel']);
+  });
 });

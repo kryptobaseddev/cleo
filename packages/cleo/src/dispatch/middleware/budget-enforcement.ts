@@ -92,11 +92,12 @@ function applyByteCap(
   req: DispatchRequest,
   response: DispatchResponse,
   fullViewOverride: string | undefined,
+  capBytes = ENVELOPE_DATA_BYTE_CAP,
 ): void {
   if (!isByteCapped(req)) return;
   const fullView =
     fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
-  const { data, capped } = capEnvelopeData(response.data, { fullView });
+  const { data, capped } = capEnvelopeData(response.data, { fullView, capBytes });
   if (capped) response.data = data;
 }
 
@@ -127,7 +128,10 @@ function isByteCapped(req: DispatchRequest): boolean {
 function wantsFullView(req: DispatchRequest): boolean {
   return (
     ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
-    getProjectionOptOut() &&
+    (getProjectionOptOut() ||
+      (req.domain === 'session' &&
+        req.operation === 'briefing.show' &&
+        getFieldContext().field?.startsWith('/') === true)) &&
     req.params?.['_budget'] === undefined
   );
 }
@@ -147,8 +151,12 @@ async function noteWithheldRecovery(
   req: DispatchRequest,
   response: DispatchResponse,
 ): Promise<void> {
-  if (req.domain !== 'session' || req.operation !== 'briefing.show') return;
-  const data = response.data;
+  if (req.domain !== 'session' || !['briefing.show', 'start'].includes(req.operation)) return;
+  const root = response.data;
+  const data =
+    req.operation === 'start'
+      ? root && typeof root === 'object' && 'briefing' in root && root.briefing
+      : root;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   const record = data as Record<string, unknown>;
   if (!record['_withheld'] && !record['_capped']) return;
@@ -170,9 +178,12 @@ async function fitProjectBriefing(
   fullView: string,
 ) {
   const original = response.data;
-  if (!original || typeof original !== 'object' || !('resume' in original)) return;
-  const resume = original.resume;
-  if (!resume || typeof resume !== 'object' || !('projectAnchors' in resume)) return;
+  if (!original || typeof original !== 'object') return;
+  const resume = 'resume' in original && original.resume;
+  const last = 'lastSession' in original && original.lastSession;
+  const hasBoard = resume && typeof resume === 'object' && 'projectAnchors' in resume;
+  const hasHandoff = last && typeof last === 'object' && 'handoff' in last && last.handoff;
+  if (!hasBoard && !hasHandoff) return;
   for (
     let capBytes = ENVELOPE_DATA_BYTE_CAP;
     capBytes >= 1024;
@@ -180,7 +191,9 @@ async function fitProjectBriefing(
   ) {
     const cut = capEnvelopeData(original, { fullView, capBytes });
     // A bare cap disclosure cannot serve as a project briefing.
-    if (!cut.data || typeof cut.data !== 'object' || !('resume' in cut.data)) continue;
+    if (!cut.data || typeof cut.data !== 'object') continue;
+    if (hasBoard && !('resume' in cut.data)) continue;
+    if (hasHandoff && !('lastSession' in cut.data)) continue;
     const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
     await noteWithheldRecovery(req, candidate);
     if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)
@@ -261,7 +274,22 @@ export function createBudgetEnforcement(): Middleware {
     // Only enforce on successful responses with a payload.
     if (!response.success || response.data === undefined) return response;
     if (!policy) {
+      const original = response.data;
       applyByteCap(req, response, fullViewOverride);
+      if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
+        // Refit the original receipt only if the nested recovery commands put it over budget.
+        await noteWithheldRecovery(req, response);
+        let cap = ENVELOPE_DATA_BYTE_CAP;
+        while (
+          Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
+          cap > 1024
+        ) {
+          cap = Math.max(1024, Math.floor(cap * 0.9));
+          response.data = original;
+          applyByteCap(req, response, fullViewOverride, cap);
+          await noteWithheldRecovery(req, response);
+        }
+      }
       return response;
     }
 

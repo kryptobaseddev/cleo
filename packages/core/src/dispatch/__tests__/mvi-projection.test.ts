@@ -18,6 +18,31 @@ import {
   WITHHELD_KEY,
 } from '../mvi-projection.js';
 
+it('keeps session identity and live focus intact under a large history (T15400)', () => {
+  const options = { fullView: 'cleo session status --full' };
+  const identity = {
+    hasActiveSession: true,
+    unbound: true,
+    overrideCount: 2,
+    session: { id: 'ses_123', status: 'active', taskWork: { taskId: 'T2', setAt: null } },
+    taskWork: { currentTask: 'T1' },
+  };
+  expect(capEnvelopeData(identity, options).data).toBe(identity);
+  const history = JSON.stringify({ note: '界'.repeat(10000) });
+  const large = {
+    ...identity,
+    session: { handoffJson: history, debriefJson: history, ...identity.session },
+    taskWork: { sessionNotes: Array(3000).fill('past work'), ...identity.taskWork },
+  };
+  const result = capEnvelopeData(large, options);
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject(identity);
+  expect(result.data).not.toHaveProperty('session.debriefJson');
+  expect(result.data).not.toHaveProperty('session.handoffJson');
+  expect(large.session.debriefJson).toBe(history);
+  expect(large.taskWork.sessionNotes).toHaveLength(3000);
+});
+
 it('reserves project evidence before unrelated diagnostics in the byte cap (T15163)', () => {
   const anchorInput = {
     projectAnchors: {
@@ -150,13 +175,30 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
     projectId: 'axiom',
     roots: [{ reference: { id: 'T12' } }],
     index: { reference: { slug: 'all-work' }, status: 'resolved' },
-    continuation: { reference: { id: 'T18' }, status: 'resolved' },
+    continuation: {
+      reference: { id: 'T18' },
+      status: 'resolved',
+      task: { title: 'A'.repeat(96) + ' · cleo show T18 --field /data/task/notes/25' },
+    },
   };
   const essential = {
     projectAnchors,
     totals: { all: 4206 },
     open: { active: 19 },
     next: 'cleo resume',
+    registeredJobs: {
+      available: true,
+      counts: { held: 4, running: 1, unknown: 0, gone: 0 },
+      preview: Array.from({ length: 4 }, (_, i) => ({
+        id: 'job_' + i,
+        state: 'gone',
+        purpose: 'p'.repeat(96),
+        holdReason: 'r'.repeat(96),
+      })),
+      truncated: true,
+      cli: 'cleo session job list',
+      mcp: 'cleo_session_job_list {}',
+    },
   };
   const ready = Array.from({ length: 900 }, (_, i) => 'T' + i);
   const resume = { ...essential, ready, waitingOn: { owner: { total: 900, ids: ready } } };
@@ -169,6 +211,138 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
     expect(cut.data).toMatchObject({ resume: essential, _truncated: true });
     expect(ready).toHaveLength(900);
   }
+  const tight = capEnvelopeData({ resume }, { fullView: 'cleo briefing --full', capBytes: 1200 });
+  expect(tight.bytes).toBeLessThanOrEqual(1200);
+  expect(tight.data).toMatchObject({
+    resume: { ...essential, registeredJobs: { ...essential.registeredJobs, preview: [] } },
+  });
+  expect(essential.registeredJobs.preview).toHaveLength(4);
+});
+
+it('keeps ranked memory and whole fetch commands through both startup paths (T15394)', () => {
+  const lesson = {
+    id: 'O-17',
+    rule: 'Check ownership before restarting the watcher',
+    scope: 'project',
+    _next: { fetch: 'cleo memory fetch O-17' },
+  };
+  const ref = { id: 'D42', scope: 'global', _next: { fetch: 'cleo memory fetch D42' } };
+  const input = {
+    lastSession: { handoff: { note: 'Keep the hold' } },
+    lessons: [lesson, { rule: 'history'.repeat(4000) }],
+    currentGuidance: [{ ...ref, title: '長'.repeat(2000) }],
+  };
+  const expected = { lessons: [lesson], currentGuidance: [ref], lastSession: input.lastSession };
+  const direct = capEnvelopeData(input, { fullView: 'cleo briefing --full' });
+  const nested = capEnvelopeData({ id: 's', briefing: input }, { fullView: 'cleo session show' });
+  expect(direct.data).toMatchObject(expected);
+  expect(nested.data).toMatchObject({ id: 's', briefing: expected });
+  const crowded = {
+    ...input,
+    lessons: [{ ...lesson, rule: 'a'.repeat(260) }],
+    currentGuidance: [{ ...ref, title: 'b'.repeat(245) }],
+    history: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i, true])),
+  };
+  const tight = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 680 });
+  expect(tight.data).toMatchObject({
+    lessons: [{ id: lesson.id, _next: lesson._next }],
+    currentGuidance: [ref],
+    lastSession: input.lastSession,
+  });
+  expect(tight.bytes).toBeLessThanOrEqual(680);
+  const smaller = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 370 });
+  expect(smaller.data).toMatchObject({
+    lastSession: input.lastSession,
+    _capped: { trimmed: expect.arrayContaining(['/lessons', '/currentGuidance']) },
+  });
+  expect(smaller.bytes).toBeLessThanOrEqual(370);
+  for (const key of ['lessons', 'currentGuidance']) {
+    expect(smaller.data).not.toHaveProperty(key);
+  }
+  expect(direct.bytes).toBeLessThanOrEqual(8192);
+  expect(nested.bytes).toBeLessThanOrEqual(8192);
+  expect(input.lessons).toHaveLength(2);
+});
+
+it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
+  const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
+  const handoff = { note: 'Lead checkpoint', nextAction: 'Check queue', continuation };
+  const stored = { knowledgeCoverage: { reasons: ['x'.repeat(3_600_000)] }, ...handoff };
+  const roots = Array.from({ length: 8 }, (_, i) => ({ reference: { id: 'T' + i } }));
+  const resume = {
+    projectAnchors: { roots },
+    totals: { all: 4233 },
+    open: { ready: 2803 },
+    ready: ['T12'],
+  };
+  const knowledgeCoverage = {
+    status: 'stale',
+    reasonCount: 20000,
+    detailsCommand: 'cleo doctor knowledge',
+  };
+  const briefing = {
+    knowledgeCoverage: { ...knowledgeCoverage, reasons: ['y'.repeat(2100)] },
+    lastSession: { endedAt: '2026-12-21', handoff: stored },
+    resume,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }, { taskId: 'T2' }] },
+  };
+  const expected = {
+    resume,
+    lastSession: { handoff },
+    knowledgeCoverage,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }] },
+  };
+  const plain = capEnvelopeData(briefing, { fullView: 'cleo briefing --full', capBytes: 6553 });
+  expect(plain.data).toMatchObject(expected);
+  expect(plain.bytes).toBeLessThanOrEqual(6553);
+  const start = capEnvelopeData(
+    { id: 'session', briefing, previousDebrief: { handoff: stored } },
+    { fullView: 'cleo session show' },
+  );
+  expect(start.data).toMatchObject({
+    id: 'session',
+    briefing: expected,
+    previousDebrief: { handoff },
+  });
+  expect(start.bytes).toBeLessThanOrEqual(8192);
+  const { resume: _missing, ...noBoard } = briefing;
+  const degraded = capEnvelopeData(
+    {
+      id: 'session',
+      instructionDelivery: { log: 'x'.repeat(50_000) },
+      briefing: noBoard,
+      previousHandoff: stored,
+    },
+    { fullView: 'cleo session show' },
+  );
+  expect(degraded.data).toMatchObject({
+    id: 'session',
+    briefing: { lastSession: { handoff }, unownedClaims: expected.unownedClaims },
+    previousHandoff: handoff,
+  });
+  expect(degraded.bytes).toBeLessThanOrEqual(8192);
+  const heavyRoots = roots.map((root) => ({
+    ...root,
+    status: 'resolved',
+    task: {
+      linkedPrs: Array.from({ length: 20 }, (_, prNumber) => ({
+        prNumber,
+        headSha: 'a'.repeat(40),
+      })),
+    },
+  }));
+  const crowded = capEnvelopeData(
+    { ...briefing, resume: { ...resume, projectAnchors: { roots: heavyRoots } } },
+    { fullView: 'cleo briefing --full', capBytes: 6553 },
+  );
+  expect(crowded.data).toMatchObject({ ...expected, _capped: { trimmed: ['/'] } });
+  expect(Object.keys(crowded.data as object).slice(0, 3)).toEqual([
+    'resume',
+    'unownedClaims',
+    'lastSession',
+  ]);
+  expect(heavyRoots[0]?.task.linkedPrs).toHaveLength(20);
+  expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
 });
 
 const FULL_TASK = {

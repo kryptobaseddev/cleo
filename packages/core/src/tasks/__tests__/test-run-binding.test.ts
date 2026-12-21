@@ -218,6 +218,10 @@ describe('a report must be fresher than the change and cover it (T12965 review)'
   });
 
   it('accepts a report that started after the last edit, before any commit', async () => {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fixture' }));
+    writeFileSync(join(root, 'src', 'a.test.ts'), "import './a.js';\n");
+    git(root, ['add', 'package.json', 'src/a.test.ts']);
+    git(root, ['commit', '-q', '-m', 'add test']);
     writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 9;\n');
     const path = report([join(root, 'src', 'a.test.ts')], Date.now() + 5_000);
     const r = await validateAtom({ kind: 'test-run', path }, root);

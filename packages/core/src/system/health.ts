@@ -510,6 +510,25 @@ export async function getSystemHealth(
     });
   }
 
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    const spotlight = await checkSpotlightWorktreeRoots();
+    const incomplete = spotlight.status === 'info' && spotlight.details['incomplete'] === true;
+    checks.push({
+      name: spotlight.id,
+      status: incomplete
+        ? 'info'
+        : spotlight.status === 'passed'
+          ? 'pass'
+          : spotlight.status === 'warning'
+            ? 'warn'
+            : 'fail',
+      message: spotlight.fix ? `${spotlight.message}. Fix: ${spotlight.fix}` : spotlight.message,
+      details: spotlight.details,
+    });
+  }
+
   // T13125: is tool:test evidence scoped to the affected packages, or does
   // every verify run the whole workspace suite? An `info` proposal (a derived
   // affectedCommand to pin) passes; a workspace with no scope at all warns.
@@ -1526,6 +1545,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkTrackedCleoRuntime(projectRoot)));
   checks.push(mapCheckResult(checkRuntimeFileHistory(projectRoot)));
   checks.push(mapCheckResult(checkCloudSyncedProject(projectRoot)));
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    checks.push(mapCheckResult(await checkSpotlightWorktreeRoots()));
+  }
   checks.push(mapCheckResult(checkCoreFilesNotIgnored(projectRoot)));
   checks.push(mapCheckResult(checkLegacyAgentOutputs(projectRoot)));
   // ADR-045: canonical RCASD paths (T708)
