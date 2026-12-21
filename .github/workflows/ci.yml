@@ -378,7 +378,10 @@ jobs:
               - 'scripts/native-source-hash.mjs'
               - '.github/workflows/worktree-napi-prebuild.yml'
             warm_client:
+              - 'crates/cleo-store/**'
               - 'crates/cleo-warm-client/**'
+              - 'packages/core/migrations/drizzle-cleo-project/**'
+              - 'packages/core/migrations/drizzle-cleo-global/**'
               - 'packages/cleo/bin/**'
               - 'packages/cleo/src/cli/warm/**'
               - 'packages/cleo/src/cli/help-renderer.ts'
@@ -386,7 +389,10 @@ jobs:
               - 'scripts/render-warm-help.sh'
               - '.github/workflows/cleo-warm-prebuild.yml'
             supervisor_smoke:
+              - 'crates/cleo-store/**'
               - 'crates/cleo-warm-client/**'
+              - 'packages/core/migrations/drizzle-cleo-project/**'
+              - 'packages/core/migrations/drizzle-cleo-global/**'
               - 'packages/cleo/bin/launcher.sh'
               - 'crates/cleo-supervisor/**'
               - 'rust-toolchain.toml'

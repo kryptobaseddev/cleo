@@ -291,7 +291,7 @@ export function collectBuildInfo(cliDir, warmClientMode) {
  * @param {string} resumeCursor - `data.tasks.coverage.nextCursor` from page 1
  * @returns {Array<{
  *   id: string,
- *   mode: 'bare' | 'warm' | 'mcp',
+ *   mode: 'bare' | 'native' | 'warm' | 'mcp',
  *   command: string,
  *   args?: string[],
  *   mcpTool?: string,
@@ -456,6 +456,15 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
       },
     },
 
+    // Native cold CLI (zero daemon, zero Node — ADR-101 Stage 1)
+    {
+      id: 'native:show',
+      mode: 'native',
+      command: `cleo show ${targets.taskId} (native)`,
+      args: ['show', targets.taskId],
+      verify: verifyShow,
+    },
+
     // Warm (warm daemon running, native cleo-warm when present else Node warm client)
     {
       id: 'warm:version',
@@ -527,6 +536,37 @@ function runCheckedTimed(exe, args, opts) {
     `command \`${exe} ${args.join(' ')}\` exited ${res.status}:\n${String(res.stdout ?? '').slice(0, 400)}\n${String(res.stderr ?? '').slice(0, 400)}`,
   );
   return { wallMs, stdout: res.stdout };
+}
+
+/**
+ * Parse peak RSS in KiB from `/usr/bin/time -v` (Linux) or `/usr/bin/time -l` (macOS).
+ *
+ * @param {string} stderr
+ * @param {string} [platform]
+ * @returns {number | null}
+ */
+export function parsePeakRssKb(stderr, platform = process.platform) {
+  const text = String(stderr ?? '');
+  if (platform === 'darwin') {
+    const m = /^\s*(\d+)\s+maximum resident set size\b/im.exec(text);
+    return m ? Math.round(Number(m[1]) / 1024) : null;
+  }
+  const m = /Maximum resident set size \(kbytes\):\s*(\d+)/i.exec(text);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Measure single-run peak RSS (in KiB) for one command invocation via `/usr/bin/time`.
+ * Returns `null` on platforms without `/usr/bin/time` (e.g. Windows).
+ */
+function measurePeakRssKb(exe, args, opts) {
+  if (process.platform !== 'linux' && process.platform !== 'darwin') return null;
+  const timeBin = '/usr/bin/time';
+  if (!existsSync(timeBin)) return null;
+  const flag = process.platform === 'darwin' ? '-l' : '-v';
+  const res = spawnSync(timeBin, [flag, exe, ...args], opts);
+  if (res.error || res.status !== 0) return null;
+  return parsePeakRssKb(res.stderr, process.platform);
 }
 
 /** Parse a spawn tracer JSONL log into `{ child, commands }`. */
@@ -846,6 +886,11 @@ export async function runScorecard(opts = {}) {
       );
       w.verify(traceRes.stdout, build.cleoVersion);
       const { child, commands } = parseSpawnLog(spawnLog);
+      const peakRssKb = measurePeakRssKb(
+        process.execPath,
+        [...bareBaseArgs, ...w.args],
+        bareExecOpts,
+      );
       const wall = summarize(samples);
       workloads[w.id] = {
         id: w.id,
@@ -853,17 +898,65 @@ export async function runScorecard(opts = {}) {
         command: w.command,
         iterations: runs,
         wallMs: { p50: wall.p50, p95: wall.p95, samples },
+        ...(peakRssKb !== null ? { peakRssKb } : {}),
         spawns: { total: 1 + child, outer: 1, child, commands },
         bytes: Buffer.byteLength(lastStdout, 'utf8'),
         o200kTokens: countO200kTokens(lastStdout),
       };
     }
 
+    // 1b. Native cold workloads (zero daemon, zero Node — ADR-101 Stage 1).
+    if (warmClient.mode === 'native') {
+      const nativeOpts = {
+        cwd: sandbox.project,
+        env: {
+          ...sandbox.env,
+          CLEO_WARM: '0',
+          CLEO_WARM_AUTOSTART: '0',
+          CLEO_NATIVE: '1',
+          CLEO_WARM_DIRECT: join(cli, 'bin'),
+        },
+        encoding: 'utf8',
+        timeout: 30_000,
+        maxBuffer: 64 * 1024 * 1024,
+      };
+      for (const w of catalog.filter((entry) => entry.mode === 'native')) {
+        process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
+        for (let i = 0; i < warmup; i++) {
+          const { stdout } = runCheckedTimed(warmClient.path, w.args, nativeOpts);
+          w.verify(stdout, build.cleoVersion);
+        }
+        const samples = [];
+        let lastStdout = '';
+        for (let i = 0; i < runs; i++) {
+          const { wallMs, stdout } = runCheckedTimed(warmClient.path, w.args, nativeOpts);
+          w.verify(stdout, build.cleoVersion);
+          samples.push(roundTo(wallMs, 2));
+          lastStdout = stdout;
+        }
+        const peakRssKb = measurePeakRssKb(warmClient.path, w.args, nativeOpts);
+        const wall = summarize(samples);
+        workloads[w.id] = {
+          id: w.id,
+          mode: w.mode,
+          command: w.command,
+          iterations: runs,
+          wallMs: { p50: wall.p50, p95: wall.p95, samples },
+          ...(peakRssKb !== null ? { peakRssKb } : {}),
+          spawns: { total: 1, outer: 1, child: 0, commands: {} },
+          bytes: Buffer.byteLength(lastStdout, 'utf8'),
+          o200kTokens: countO200kTokens(lastStdout),
+        };
+      }
+    }
+
     // 2. Warm workloads (untraced daemon for wall time + 1 traced daemon pass for child spawns).
+    // CLEO_NATIVE=0 ensures warm:show measures the warm daemon path rather than short-circuiting natively.
     const warmEnv = {
       ...sandbox.env,
       CLEO_WARM: '1',
       CLEO_WARM_AUTOSTART: '0',
+      CLEO_NATIVE: '0',
       CLEO_WARM_DIRECT: join(cli, 'bin'),
     };
     const warmOpts = {
@@ -1016,6 +1109,26 @@ export async function runScorecard(opts = {}) {
       };
     }
 
+    const bareShow = workloads['bare:show'];
+    const nativeShow = workloads['native:show'];
+    const nativeShowComparison =
+      bareShow && nativeShow
+        ? {
+            bareP50Ms: bareShow.wallMs.p50,
+            nativeP50Ms: nativeShow.wallMs.p50,
+            speedupP50: roundTo(bareShow.wallMs.p50 / Math.max(nativeShow.wallMs.p50, 0.01), 2),
+            ...(typeof bareShow.peakRssKb === 'number' &&
+            typeof nativeShow.peakRssKb === 'number' &&
+            nativeShow.peakRssKb > 0
+              ? {
+                  barePeakRssKb: bareShow.peakRssKb,
+                  nativePeakRssKb: nativeShow.peakRssKb,
+                  rssReductionRatio: roundTo(bareShow.peakRssKb / nativeShow.peakRssKb, 2),
+                }
+              : {}),
+          }
+        : undefined;
+
     const entries = Object.values(workloads);
     const summary = {
       workloadCount: entries.length,
@@ -1033,6 +1146,7 @@ export async function runScorecard(opts = {}) {
       totalSpawns: entries.reduce((s, w) => s + w.spawns.total, 0),
       totalBytes: entries.reduce((s, w) => s + w.bytes, 0),
       totalO200kTokens: entries.reduce((s, w) => s + w.o200kTokens, 0),
+      ...(nativeShowComparison ? { nativeShowComparison } : {}),
     };
 
     const scorecard = {
@@ -1405,18 +1519,30 @@ export function formatScorecardMarkdown(scorecard) {
     `- **Runtime**: Node \`${scorecard.runtime.nodeVersion}\` · heap cap \`${scorecard.runtime.heapCapMb} MB\` · ${scorecard.config.runs} runs (+${scorecard.config.warmupRuns} warmup) · node floor p50 \`${scorecard.summary.nodeFloorMs.p50} ms\``,
     `- **Citation**: \`${scorecard.citation}\``,
     '',
-    '| Workload | Mode | p50 (ms) | p95 (ms) | Spawns | Bytes | o200k Tokens |',
-    '| --- | --- | ---: | ---: | ---: | ---: | ---: |',
+    '| Workload | Mode | p50 (ms) | p95 (ms) | Peak RSS (MiB) | Spawns | Bytes | o200k Tokens |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   for (const w of Object.values(scorecard.workloads)) {
+    const rssCell = typeof w.peakRssKb === 'number' ? (w.peakRssKb / 1024).toFixed(1) : '—';
     lines.push(
-      `| \`${w.id}\` | ${w.mode} | ${w.wallMs.p50.toFixed(1)} | ${w.wallMs.p95.toFixed(1)} | ${w.spawns.total} | ${w.bytes} | ${w.o200kTokens} |`,
+      `| \`${w.id}\` | ${w.mode} | ${w.wallMs.p50.toFixed(1)} | ${w.wallMs.p95.toFixed(1)} | ${rssCell} | ${w.spawns.total} | ${w.bytes} | ${w.o200kTokens} |`,
     );
   }
   lines.push(
-    `| **Summary (geomean ms / totals)** | all (${scorecard.summary.workloadCount}) | **${scorecard.summary.geometricMeanP50Ms.toFixed(2)}** | **${(scorecard.summary.geometricMeanP95Ms ?? scorecard.summary.totalP95Ms).toFixed(2)}** | **${scorecard.summary.totalSpawns}** | **${scorecard.summary.totalBytes}** | **${scorecard.summary.totalO200kTokens}** |`,
+    `| **Summary (geomean ms / totals)** | all (${scorecard.summary.workloadCount}) | **${scorecard.summary.geometricMeanP50Ms.toFixed(2)}** | **${(scorecard.summary.geometricMeanP95Ms ?? scorecard.summary.totalP95Ms).toFixed(2)}** | — | **${scorecard.summary.totalSpawns}** | **${scorecard.summary.totalBytes}** | **${scorecard.summary.totalO200kTokens}** |`,
     '',
   );
+  if (scorecard.summary.nativeShowComparison) {
+    const nsc = scorecard.summary.nativeShowComparison;
+    const rssPart =
+      typeof nsc.rssReductionRatio === 'number'
+        ? `, peak RSS **${(nsc.nativePeakRssKb / 1024).toFixed(1)} MiB** vs **${(nsc.barePeakRssKb / 1024).toFixed(1)} MiB** (**${nsc.rssReductionRatio.toFixed(1)}x** less)`
+        : '';
+    lines.push(
+      `- **Cold native \`cleo show\` vs Node**: **${nsc.nativeP50Ms.toFixed(1)} ms** vs **${nsc.bareP50Ms.toFixed(1)} ms** (**${nsc.speedupP50.toFixed(1)}x** faster at p50${rssPart})`,
+      '',
+    );
+  }
   return lines.join('\n');
 }
 

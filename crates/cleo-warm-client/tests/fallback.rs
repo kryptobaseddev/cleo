@@ -49,7 +49,7 @@ impl Fixture {
         self.root.join("home/run/warm.sock")
     }
 
-    /// Run `cleo-warm <args>` against this home.
+    /// Run `cleo-warm <args>` against this home (testing the warm-daemon path).
     fn run(&self, args: &[&str]) -> Output {
         let path = format!(
             "{}:{}",
@@ -62,6 +62,7 @@ impl Fixture {
             .env("CLEO_WARM_DIRECT", self.root.join("pkg-bin"))
             .env("CLEO_WARM_FIRST_FRAME_MS", "200")
             .env("CLEO_WARM", "1")
+            .env("CLEO_NATIVE", "0")
             .env("PATH", path)
             .output()
             .unwrap()
@@ -327,6 +328,7 @@ fn supervised_fallback_reports_sigabrt_as_cli_aborted_envelope() {
         .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
         .env("CLEO_LAUNCH_HEAP_MB", "512")
         .env("CLEO_WARM", "0")
+        .env("CLEO_NATIVE", "0")
         .env("PATH", path)
         .output()
         .unwrap();
@@ -370,4 +372,54 @@ fn help_matches_colour_policy() {
         cmd.env("NO_COLOR", "yes").output().unwrap().stdout,
         b"CLEO (cleo v1.0.0)\n"
     );
+}
+
+#[test]
+fn native_show_falls_back_on_unsupported_flags_disabled_corrupt_or_missing_db() {
+    let f = Fixture::new();
+    let project = f.root.join("proj");
+    std::fs::create_dir_all(project.join(".cleo")).unwrap();
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_native = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+        cmd.args(args)
+            .current_dir(&project)
+            .env("CLEO_HOME", f.root.join("home"))
+            .env("CLEO_ROOT", &project)
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env("CLEO_WARM", "0")
+            .env("PATH", &path);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Missing cleo.db -> falls back to direct node (exit 7).
+    let missing = run_native(&["show", "T1"], &[]);
+    assert_eq!(missing.status.code(), Some(7));
+
+    // 2. Corrupt cleo.db -> falls back cleanly to direct node (exit 7).
+    std::fs::write(project.join(".cleo/cleo.db"), b"not-a-sqlite-file").unwrap();
+    let corrupt = run_native(&["show", "T1"], &[]);
+    assert_eq!(corrupt.status.code(), Some(7));
+
+    // 3. Unsupported flags & verbs -> fall back cleanly to direct node (exit 7).
+    for args in [
+        &["show", "T1", "--human"][..],
+        &["show", "T1", "--history"][..],
+        &["show", "T1", "T2"][..],
+        &["list"][..],
+    ] {
+        let out = run_native(args, &[]);
+        assert_eq!(out.status.code(), Some(7), "expected fallback for {args:?}");
+    }
+
+    // 4. CLEO_NATIVE=0 -> falls back cleanly to direct node (exit 7).
+    let disabled = run_native(&["show", "T1"], &[("CLEO_NATIVE", "0")]);
+    assert_eq!(disabled.status.code(), Some(7));
 }

@@ -222,6 +222,11 @@ async function benchmark(root, dir, report) {
     join(pkg, 'bin/native', `warm-${p}`, p.startsWith('win32') ? 'cleo-warm.exe' : 'cleo-warm');
   const sizes = platforms.map((p) => statSync(client(p)).size);
   assert.ok(sizes.every((n) => n > 0));
+  const totalNativeUnpacked = sizes.reduce((a, b) => a + b, 0);
+  assert.ok(
+    totalNativeUnpacked <= 15 * 1024 * 1024,
+    `Bundled native binaries exceed 15 MiB unpacked cap: ${totalNativeUnpacked} bytes`,
+  );
   assert.deepEqual(
     readFileSync(join(pkg, 'bin/cleo-warm')),
     readFileSync(client(`${process.platform}-${process.arch}`)),
@@ -252,6 +257,43 @@ async function benchmark(root, dir, report) {
     normalizeVersionEnvelope(nodeVersionOut),
     'Offline native --version output must be byte-identical to Node',
   );
+  // Prove cold native `cleo show` (MVI, --full, --field, not-found) is byte-identical to Node.
+  const normalizeShowEnvelope = (stdout) =>
+    stdout
+      .replace(/"requestId":"[^"]+"/g, '"requestId":"<id>"')
+      .replace(/"timestamp":"[^"]+"/g, '"timestamp":"<ts>"')
+      .replace(/"duration_ms":\d+/g, '"duration_ms":0');
+  const showActiveId = reads[0][0][1];
+  const showParityOpts = {
+    ...options,
+    env: { ...env, CLEO_EXECUTION_SESSION_ID: 'warm-bench-show-exec', CLEO_WARM: '0' },
+  };
+  for (const args of [
+    ['show', showActiveId],
+    ['show', showActiveId, '--full'],
+    ['show', showActiveId, '--field', '/data/task/title'],
+    ['show', showActiveId, '--field', '/data/task/description'],
+    ['show', 'T999999'],
+  ]) {
+    const nodeRes = spawnSync(process.execPath, [join(pkg, 'bin/cleo.js'), ...args], {
+      ...showParityOpts,
+      env: { ...showParityOpts.env, CLEO_NATIVE: '0' },
+    });
+    const nativeRes = spawnSync(bin, args, {
+      ...showParityOpts,
+      env: { ...showParityOpts.env, CLEO_NATIVE: '1' },
+    });
+    assert.equal(
+      nativeRes.status,
+      nodeRes.status,
+      `Native show exit mismatch for ${args.join(' ')}: native=${nativeRes.status} node=${nodeRes.status}`,
+    );
+    assert.equal(
+      normalizeShowEnvelope(nativeRes.stdout),
+      normalizeShowEnvelope(nodeRes.stdout),
+      `Native show output must be byte-identical to Node for ${args.join(' ')}`,
+    );
+  }
   // Let the shell resolve readlink normally, but make an unexpected Node fallback fail.
   writeFileSync(join(root, 'node'), '#!/bin/sh\necho "Unexpected Node fallback" >&2\nexit 91\n', {
     mode: 0o755,
@@ -294,12 +336,64 @@ async function benchmark(root, dir, report) {
   }
   measurePair(['--version'], (out) => assert.equal(data(out).version, version), 15);
   measurePair(['--help'], (out) => assert.equal(out, help), 15);
+
+  // ADR-101 Stage 1: cold native `cleo show` with zero daemon and fake node (exit 91).
+  const [showArgs, verifyShow] = reads[0];
+  const nativeOnlyOpts = {
+    ...options,
+    env: { ...env, CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0', CLEO_NATIVE: '1' },
+  };
+  const nativeShowLauncherMs = (() => {
+    const samples = [];
+    for (let i = 0; i < 10; i++) {
+      const t = performance.now();
+      const out = runChecked(bin, showArgs, nativeOnlyOpts);
+      samples.push(performance.now() - t);
+      verifyShow(out);
+    }
+    return median(samples);
+  })();
+  const nativeShowDirectMs = (() => {
+    const samples = [];
+    for (let i = 0; i < 10; i++) {
+      const t = performance.now();
+      const out = runChecked(nativeBin, showArgs, nativeOnlyOpts);
+      samples.push(performance.now() - t);
+      verifyShow(out);
+    }
+    return median(samples);
+  })();
+  lines.push(
+    `| cleo ${showArgs.join(' ')} (cold native) | ${nativeShowLauncherMs.toFixed(2)} | ${nativeShowDirectMs.toFixed(2)} | < 20 |`,
+  );
+
+  // Warm-daemon benchmark exercises all 5 warm-daemon verbs explicitly (`CLEO_NATIVE=0`).
+  const warmDaemonOpts = { ...options, env: { ...env, CLEO_NATIVE: '0' } };
   const slow = [];
-  await withDaemon(pkg, options, false, async (check) => {
+  await withDaemon(pkg, warmDaemonOpts, false, async (check) => {
     for (const [args, verify] of reads) {
-      verify(runChecked(bin, args, options));
+      verify(runChecked(bin, args, warmDaemonOpts));
       await check(1);
-      if (measurePair(args, verify, 30) >= 30) slow.push([args, verify]);
+      const launcherSamples = [];
+      const directSamples = [];
+      for (let i = 0; i < 10; i++) {
+        const t = performance.now();
+        const out = runChecked(bin, args, warmDaemonOpts);
+        launcherSamples.push(performance.now() - t);
+        verify(out);
+      }
+      for (let i = 0; i < 10; i++) {
+        const t = performance.now();
+        const out = runChecked(nativeBin, args, warmDaemonOpts);
+        directSamples.push(performance.now() - t);
+        verify(out);
+      }
+      const launcherMs = median(launcherSamples);
+      const directMs = median(directSamples);
+      lines.push(
+        `| cleo ${args.join(' ')} | ${launcherMs.toFixed(2)} | ${directMs.toFixed(2)} | < 30 |`,
+      );
+      if (launcherMs >= 30) slow.push([args, verify]);
       await check(20);
     }
   });

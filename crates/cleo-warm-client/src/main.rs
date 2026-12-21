@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 kryptobaseddev
 //
-//! Native thin client of the warm CLI daemon (T15090 prototype).
+//! Native CLI front door (`cleo-native` / `cleo-warm`, ADR-101 Stage 1).
 //!
-//! Speaks the protocol of `packages/cleo/src/cli/warm/protocol.ts`: one JSON
-//! request line (token, version, argv, cwd, env, ppid and its start time, TTY
-//! flags), then frames
-//! of `[kind u8][len u32 BE][payload]` back: 1 stdout, 2 stderr, 3 exit code,
-//! 4 refusal before any output.
-//!
-//! Whenever the warm path cannot answer before the first output byte (no
-//! daemon, no token, a refusal, an unbindable socket path, no first frame in
-//! time, a non-UTF-8 argument or variable) it `exec`s the direct path,
-//! `node <dir>/cleo.js <args>` (only dead listeners allow autostart). The caller sees
-//! the same bytes and exit code either way. `<dir>` is this binary's own
-//! directory (it is installed beside `bin/cleo.js`), or `CLEO_WARM_DIRECT`.
+//! 1. Answers `--version` and `--help` offline with zero daemon and zero Node.
+//! 2. Serves read-only `cleo show <id>` (plus `--full`/`--verbose` and
+//!    `--field <ptr>`) directly through `cleo-store` (`SQLITE_OPEN_READONLY`,
+//!    zero daemon, zero Node boot), unless `CLEO_NATIVE=0` or a schema-version
+//!    mismatch / unsupported flag / native error occurs.
+//! 3. Speaks the warm daemon protocol (`packages/cleo/src/cli/warm/protocol.ts`)
+//!    for remaining warm-eligible reads when a warm daemon is listening.
+//! 4. Falls back transparently to `node <dir>/cleo.js <args>` before emitting
+//!    any stdout bytes on any unsupported verb/flag, mismatch, or error.
 //!
 //! The socket lives at `<cleoHome>/run/warm.sock`. `<cleoHome>` is
 //! `CLEO_HOME`, else the platform data directory `@cleocode/paths` resolves
@@ -22,8 +19,11 @@
 //! `${XDG_DATA_HOME:-~/.local/share}/cleo`). A mismatch only means no socket is
 //! found, which falls back.
 
+use cleo_store::ordered_json::is_json_pointer;
+use cleo_store::show::{ShowRequest, execute_show};
+use cleo_store::{ProjectStore, utc_rfc3339_millis};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
@@ -58,6 +58,11 @@ fn main() -> ExitCode {
         {
             return ExitCode::from(std::io::stdout().write_all(output.as_bytes()).is_err() as u8);
         }
+        if native_enabled()
+            && let Some(code) = try_native(args)
+        {
+            return ExitCode::from(code);
+        }
         if warm_enabled()
             && let Some(code) = warm(args, started_ms, &mut prime)
         {
@@ -65,6 +70,232 @@ fn main() -> ExitCode {
         }
     }
     direct(prime)
+}
+
+/// Whether the native read-only hot path is enabled.
+/// `CLEO_NATIVE=0` always disables it and forces fallback to warm/Node.
+fn native_enabled() -> bool {
+    std::env::var_os("CLEO_NATIVE").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+/// Parsed CLI arguments for native `cleo show`.
+#[derive(Debug, PartialEq, Eq)]
+struct NativeShowArgs<'a> {
+    raw_task_id: &'a str,
+    full: bool,
+    field_pointer: Option<&'a str>,
+}
+
+/// Parse `cleo show` arguments strictly: return `None` on any unsupported verb,
+/// flag, extra positional ID, or non-pointer `--field`, so Node handles it.
+fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
+    if args.first()?.as_str() != "show" {
+        return None;
+    }
+    let mut raw_task_id: Option<&str> = None;
+    let mut full = false;
+    let mut field_pointer: Option<&str> = None;
+    let mut idx = 1;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "--full" | "--verbose" => full = true,
+            "--json" => {}
+            "--field" => {
+                let val = args.get(idx + 1)?.as_str();
+                if field_pointer.is_some() || !is_json_pointer(val) {
+                    return None;
+                }
+                field_pointer = Some(val);
+                idx += 1;
+            }
+            _ if arg.starts_with("--field=") => {
+                let val = arg.strip_prefix("--field=")?;
+                if field_pointer.is_some() || !is_json_pointer(val) {
+                    return None;
+                }
+                field_pointer = Some(val);
+            }
+            _ if arg.starts_with('-') => return None,
+            _ => {
+                if raw_task_id.is_some() {
+                    return None;
+                }
+                raw_task_id = Some(arg);
+            }
+        }
+        idx += 1;
+    }
+
+    Some(NativeShowArgs {
+        raw_task_id: raw_task_id?,
+        full,
+        field_pointer,
+    })
+}
+
+/// Resolved store directory and display root for native reads.
+struct ProjectPaths {
+    cleo_dir: PathBuf,
+    display_root: Option<String>,
+    worktree_root: Option<PathBuf>,
+}
+
+/// If `dir` is a linked git worktree root (`.git` file pointing to
+/// `<main>/.git/worktrees/<name>`), return the canonical main checkout path.
+fn main_repo_from_gitlink(dir: &Path) -> Option<PathBuf> {
+    let git = dir.join(".git");
+    if !git.is_file() {
+        return None;
+    }
+    let marker = std::fs::read_to_string(git).ok()?;
+    let link = dir.join(marker.strip_prefix("gitdir:")?.trim());
+    let worktrees = link.parent()?;
+    if !worktrees.ends_with("worktrees") {
+        return None;
+    }
+    let main = worktrees.parent()?.parent()?;
+    main.canonicalize().ok()
+}
+
+/// Find the linked worktree root containing `start`, if any.
+fn linked_worktree_root(start: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for dir in start.ancestors() {
+        if dir.parent().is_none() || Some(dir) == home.as_deref() {
+            break;
+        }
+        if main_repo_from_gitlink(dir).is_some() {
+            return Some(dir.to_owned());
+        }
+        if dir.join(".git").is_dir() {
+            break;
+        }
+    }
+    None
+}
+
+/// Collapse `root` against `HOME` as `~/...` matching `createCliMeta`.
+fn collapse_home(root: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home
+        && !home.as_os_str().is_empty()
+        && root != home
+        && let Ok(rest) = root.strip_prefix(&home)
+    {
+        return Some(format!("~/{}", rest.to_str()?));
+    }
+    root.to_str().map(str::to_owned)
+}
+
+/// Resolve the project `.cleo` directory, display root, and linked worktree
+/// root matching `resolveCleoDir` / `getProjectRoot` in `@cleocode/core`.
+fn resolve_project_paths() -> Option<ProjectPaths> {
+    let cwd = std::env::current_dir().ok()?;
+    let worktree_root = linked_worktree_root(&cwd);
+
+    // 1. Absolute CLEO_DIR override.
+    if let Some(raw_dir) = std::env::var_os("CLEO_DIR").filter(|v| !v.is_empty()) {
+        let cleo_dir = PathBuf::from(raw_dir);
+        if cleo_dir.is_absolute() {
+            let mut root = cleo_dir.clone();
+            if root.ends_with(".cleo") {
+                root.pop();
+            }
+            return Some(ProjectPaths {
+                cleo_dir,
+                display_root: collapse_home(&root),
+                worktree_root,
+            });
+        }
+    }
+
+    // 2. Explicit CLEO_ROOT / CLEO_PROJECT_ROOT override.
+    if let Some(raw_root) = ["CLEO_ROOT", "CLEO_PROJECT_ROOT"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+    {
+        let root_path = PathBuf::from(raw_root);
+        let owner = main_repo_from_gitlink(&root_path).unwrap_or(root_path);
+        return Some(ProjectPaths {
+            cleo_dir: owner.join(".cleo"),
+            display_root: collapse_home(&owner),
+            worktree_root,
+        });
+    }
+
+    // 3. Nearest ancestor with `.cleo/` or gitlink to main repo.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for dir in cwd.ancestors() {
+        if dir.parent().is_none() || Some(dir) == home.as_deref() {
+            break;
+        }
+        if let Some(main) = main_repo_from_gitlink(dir)
+            && main.join(".cleo").is_dir()
+        {
+            return Some(ProjectPaths {
+                cleo_dir: main.join(".cleo"),
+                display_root: collapse_home(&main),
+                worktree_root: Some(dir.to_owned()),
+            });
+        }
+        if dir.join(".cleo").is_dir() {
+            let owner = main_repo_from_gitlink(dir).unwrap_or_else(|| dir.to_owned());
+            return Some(ProjectPaths {
+                cleo_dir: owner.join(".cleo"),
+                display_root: collapse_home(&owner),
+                worktree_root,
+            });
+        }
+        if dir.join(".git").is_dir() {
+            break;
+        }
+    }
+
+    None
+}
+
+/// Attempt to serve the command natively via `cleo-store`.
+/// Returns `None` before writing any output whenever fallback is required.
+fn try_native(args: &[String]) -> Option<u8> {
+    let debug = std::env::var_os("CLEO_NATIVE_DEBUG").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let parsed = parse_native_show_args(args)?;
+    let paths = resolve_project_paths()?;
+    let db_path = paths.cleo_dir.join("cleo.db");
+    let store = match ProjectStore::open_readonly(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            if debug {
+                eprintln!("[cleo-native] fallback on open: {err}");
+            }
+            return None;
+        }
+    };
+    let req = ShowRequest {
+        raw_task_id: parsed.raw_task_id,
+        full: parsed.full,
+        field_pointer: parsed.field_pointer,
+        project_root_display: paths.display_root.as_deref(),
+        cleo_dir: &paths.cleo_dir,
+        worktree_root: paths.worktree_root.as_deref(),
+    };
+    let response = match execute_show(&store, &req) {
+        Ok(response) => response,
+        Err(err) => {
+            if debug {
+                eprintln!("[cleo-native] fallback on show: {err}");
+            }
+            return None;
+        }
+    };
+    if std::io::stdout()
+        .write_all(response.stdout.as_bytes())
+        .is_err()
+    {
+        return Some(1);
+    }
+    Some(response.exit_code)
 }
 
 /// Mirror `warmEnabled` in `packages/cleo/bin/warm-client.js`:
@@ -83,35 +314,6 @@ fn warm_enabled() -> bool {
         || non_empty("NODE_TEST_CONTEXT")
         || non_empty("JEST_WORKER_ID")
         || std::env::var_os("NODE_ENV").as_deref() == Some(std::ffi::OsStr::new("test")))
-}
-
-/// Format a UTC `SystemTime` as `YYYY-MM-DDTHH:MM:SS.mmmZ` without linking
-/// `chrono` / `iana-time-zone` (which pulls `CoreFoundation` and `libiconv` on macOS).
-fn utc_rfc3339_millis(time: std::time::SystemTime) -> String {
-    let dur = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs();
-    let millis = dur.subsec_millis();
-    let days = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let hour = sod / 3_600;
-    let min = (sod % 3_600) / 60;
-    let sec = sod % 60;
-    // Howard Hinnant's civil_from_days (days since 1970-01-01).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
 /// Mirror createCliMeta's project disclosure without opening a store.
@@ -640,8 +842,66 @@ fn is_tty(fd: i32) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{read_frame, utc_rfc3339_millis};
+    use super::{NativeShowArgs, parse_native_show_args, read_frame, utc_rfc3339_millis};
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn parses_only_supported_native_show_invocations() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T15412"])),
+            Some(NativeShowArgs {
+                raw_task_id: "T15412",
+                full: false,
+                field_pointer: None,
+            })
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T15412", "--full"])),
+            Some(NativeShowArgs {
+                raw_task_id: "T15412",
+                full: true,
+                field_pointer: None,
+            })
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T15412", "--field", "/data/task/title"])),
+            Some(NativeShowArgs {
+                raw_task_id: "T15412",
+                full: false,
+                field_pointer: Some("/data/task/title"),
+            })
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "--field=/data/task/title", "T15412"])),
+            Some(NativeShowArgs {
+                raw_task_id: "T15412",
+                full: false,
+                field_pointer: Some("/data/task/title"),
+            })
+        );
+        // Unsupported verbs, flags, batch IDs, and legacy non-pointer --field fall back to Node.
+        assert_eq!(parse_native_show_args(&s(&["find", "T15412"])), None);
+        assert_eq!(parse_native_show_args(&s(&["show", "T1", "T2"])), None);
+        assert_eq!(parse_native_show_args(&s(&["show", "T1", "--human"])), None);
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--history"])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--relations"])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--output", "id"])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--field", "title"])),
+            None
+        );
+        assert_eq!(parse_native_show_args(&s(&["show", "--help"])), None);
+    }
 
     #[test]
     fn rejects_truncated_and_oversized_frames() {

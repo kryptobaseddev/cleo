@@ -803,6 +803,9 @@ jobs:
           bash ../../scripts/render-warm-help.sh
           npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-after.json"
           jq -e '[.[0].files[].path | select(startswith("bin/native/warm-"))] | length == 5' "$RUNNER_TEMP/cli-after.json"
+          native_unpacked=$(jq -r '[.[0].files[] | select(.path | startswith("bin/native/warm-")) | .size] | add' "$RUNNER_TEMP/cli-after.json")
+          echo "Total unpacked native binaries size: ${native_unpacked} bytes (cap: 15728640 bytes / 15 MiB)"
+          test "$native_unpacked" -le 15728640
           jq -rs '"Native clients and offline help add \(.[1][0].size - .[0][0].size) bytes packed and \(.[1][0].unpackedSize - .[0][0].unpackedSize) bytes unpacked."' \
             "$RUNNER_TEMP/cli-before.json" "$RUNNER_TEMP/cli-after.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
