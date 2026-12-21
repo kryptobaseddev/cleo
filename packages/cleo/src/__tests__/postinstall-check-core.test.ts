@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { posix, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -129,6 +129,28 @@ describe('postinstall-check-core', () => {
 
       expect(res.status).toBe(0);
       expect(res.stderr).toBe('');
+    });
+
+    it('resolves the public core entry without loading it or requiring exported metadata', () => {
+      const isolatedDir = mkdtempSync(resolve(tmpdir(), 'cleo-postinstall-'));
+      tempDirs.push(isolatedDir);
+      const copiedScript = resolve(isolatedDir, 'postinstall-check-core.mjs');
+      copyFileSync(SCRIPT_PATH, copiedScript);
+      const core = resolve(isolatedDir, 'node_modules/@cleocode/core');
+      mkdirSync(core, { recursive: true });
+      writeFileSync(
+        resolve(core, 'package.json'),
+        JSON.stringify({ exports: { '.': './index.js' } }),
+      );
+      writeFileSync(resolve(core, 'index.js'), 'throw Error("do not load the runtime")');
+
+      const result = spawnSync(process.execPath, [copiedScript], {
+        cwd: isolatedDir,
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
     });
 
     it('exits 0 and prints the missing-core message when run outside a monorepo without @cleocode/core', () => {

@@ -51,13 +51,12 @@ export function isInsideMonorepo(
 }
 
 /**
- * Attempt to resolve @cleocode/core package.json using require.resolve.
- * Returns true if core is installed and resolvable, false otherwise.
+ * Resolve the public entry without loading core. Its package metadata is private.
  */
 function isCoreInstalled() {
   try {
     const req = createRequire(import.meta.url);
-    req.resolve('@cleocode/core/package.json');
+    req.resolve('@cleocode/core');
     return true;
   } catch {
     // ENOTFOUND, MODULE_NOT_FOUND, etc. — core is not installed
