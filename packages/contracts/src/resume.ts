@@ -19,7 +19,7 @@ import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
  * Where an open task stands.
  *
  * - `active`: a live agent claim holds it.
- * - `paused`: an agent claimed it and left (lease lapsed or session ended); respawn it.
+ * - `paused`: a lease lapsed or its session ended. Check ownership before restarting.
  * - `waiting-on-owner`: parked on an open owner question (`cleo ask`).
  * - `blocked`: blocked, or waiting on an unfinished dependency.
  * - `ready`: pending with every dependency done; spawn it.
@@ -390,8 +390,10 @@ export interface ResumeTask {
    * and verdicts, each flagged stale when recorded on another head (`staleVerdictCount`).
    */
   linkedPrs: LinkedPr[];
-  /** `cleo orchestrate spawn <id>` for ready and paused work; null otherwise. */
+  /** Spawn only for ready work or confirmed ended holders with expired leases. */
   spawn: string | null;
+  /** Read the current lease before taking any action on this paused task. */
+  checkClaim?: string;
 }
 
 /** Open-work rollup for one epic, with completion over ALL its descendants. */
@@ -450,7 +452,7 @@ export interface ResumeBackgroundJob {
   taskId: string | null;
 }
 
-/** An agent to respawn: claimed work whose agent is gone. */
+/** A paused claim. An expired lease alone says nothing about process liveness. */
 export interface ResumeRespawn {
   /** The task. */
   taskId: string;
@@ -458,10 +460,12 @@ export interface ResumeRespawn {
   agentId: string | null;
   /** Its session. */
   sessionId: string;
-  /** Why it is not live. */
-  reason: 'lease-expired' | 'session-ended';
-  /** The command that respawns it. */
-  spawn: string;
+  /** Why the claim is paused. Expiry alone does not prove that the worker stopped. */
+  reason: 'lease-expired' | 'session-ended' | 'holder-unverified';
+  /** A restart command only when the previous holder is known to have ended. */
+  spawn: string | null;
+  /** Read-only retry if ownership needs confirmation. */
+  checkClaim?: string;
 }
 
 /**
@@ -750,8 +754,13 @@ export interface ResumeSummary {
   totals: Partial<Record<TaskStatus, number>> & { all: number };
   /** Every open task per state class, uncapped. */
   open: ResumeStateCounts;
-  /** Paused tasks whose agent is gone (respawn them), up to 20. */
+  /** Restartable tasks among the first 20 paused claims. */
   respawn: string[];
+  /** Partial or uncertain ownership. Check current leases before taking over. */
+  claimChecks?: {
+    reason: 'deadline' | 'failed' | 'unverified';
+    commands: string[];
+  };
   /**
    * Open tasks grouped by their stored waiting-on value (T14921): every value
    * with its count and up to 20 ids in board order.
@@ -860,13 +869,12 @@ export interface ResumeBoard {
   orphans: ResumeOrphanSession[];
   /** What this call reconciled before reading, when asked to (`cleo resume`, T14996). */
   recovery?: ResumeRecovery;
-  /** Agents to respawn, capped (see `sections.respawn`). */
+  /** Paused claims to inspect, capped (see `sections.respawn`). */
   respawn: ResumeRespawn[];
-  /**
-   * Claims whose agent has been offline past the threshold (T14926): release
-   * them all with `unowned.reassign`, then spawn each task again.
-   */
-  unowned: UnownedClaimsReport;
+  /** Offline claims. Reassignment is preview-only if any holder is unverified. */
+  unowned: Omit<UnownedClaimsReport, 'items'> & {
+    items: Array<Omit<UnownedClaim, 'spawn'> & Pick<ResumeTask, 'spawn' | 'checkClaim'>>;
+  };
   /** `cleo orchestrate spawn` commands: respawns first, then ready work. */
   spawnCommands: string[];
   /** Recently ended sessions, newest first. */

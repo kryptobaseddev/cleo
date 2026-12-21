@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.20.0
+version: 2.21.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.20.0
+  version: 2.21.0
   tier: core
   install: harness
   covers:
@@ -30,7 +30,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-18
+  lastReviewed: 2026-12-21
   stability: stable
 ---
 
@@ -390,18 +390,23 @@ cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audi
 Never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
 
-A claim whose agent has shown no sign of life past a threshold (default 60
-minutes, `CLEO_UNOWNED_AFTER_MINUTES`) is **unowned** (T14926): `cleo briefing`
-warns `W_UNOWNED_CLAIMS` and `cleo resume` lists it under `unowned`. The lead
-releases every unowned claim in one audited command, then respawns each task:
+After 60 minutes of silence by default (`CLEO_UNOWNED_AFTER_MINUTES`),
+`cleo briefing` warns `W_UNOWNED_CLAIMS` and `cleo resume` lists the claim
+under `unowned` (T14926). A worker can still be running after its lease expires.
 
-```bash
-cleo unclaim --unowned --dry-run           # list them, release nothing
-cleo unclaim --unowned                     # release all; prints the spawn commands
-cleo unclaim T1234 --unowned --offline-minutes 90   # one task, another threshold
-```
+Start with `cleo unclaim --unowned --dry-run`. It shares the `recoveryClaims`
+check with briefing and resume (T15342). If any offline holder may still be
+running, the preview withholds spawn commands and keeps `reassign` in dry-run
+mode. When resume reports `holder-unverified` or incomplete recovery, follow
+`checkClaim` or `summary.claimChecks.commands`. Read the lease with
+`cleo claim show T1234` and check the worker and session before acting.
+If ownership remains uncertain, leave the claim alone.
 
-A crash or a forgotten `session end` loses nothing (T14996). A session whose
+After confirming the worker stopped, the lead can release an eligible task
+with `cleo unclaim T1234 --unowned`. Use `cleo unclaim --unowned` only after
+checking every affected holder. Restart only tasks the release actually returned.
+
+After a crash, CLEO can recover recorded work (T14996). A session whose
 harness process is proven gone is closed by the next unbound mutation or
 `cleo resume`: CLEO first writes the handoff a clean end would, with a
 continuation derived from the audit log, its claims, branch commits and linked

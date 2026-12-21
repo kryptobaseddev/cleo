@@ -277,8 +277,7 @@ async function findOrphanedSessions(
     const idleMs = now - sessionLastSeenMs(session);
     if (verdict === 'liveness-unknown') {
       if (opts.explicit || idleMs >= offlineMs) {
-        const claims = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
-        kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims });
+        kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       }
       continue;
     }
@@ -292,8 +291,15 @@ async function findOrphanedSessions(
       }
     } else if (opts.explicit || (idleMs >= offlineMs && !liveClaims.has(session.id))) {
       // No binding records a process: silence is not proof of death. Report only.
-      const claims = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
-      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims });
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
+    }
+  }
+  // Reporting unknown holders is a single read even on a board with many
+  // dormant workers. Candidate closure still checks its own leases afresh.
+  if (kept.length) {
+    const byHolder = new Map(kept.map((row) => [row.sessionId, row.claims] as const));
+    for (const row of await heldBySessions(projectRoot, [...byHolder.keys()])) {
+      if (row.holder) byHolder.get(row.holder)?.push(row.id);
     }
   }
   return { candidates, kept };
@@ -311,17 +317,27 @@ export interface HeldTask {
 
 /** Open tasks claimed by `sessionId`, in id order. */
 async function heldTasks(projectRoot: string, sessionId: string): Promise<HeldTask[]> {
-  const { and, eq, notInArray } = await import('drizzle-orm');
+  return heldBySessions(projectRoot, [sessionId]);
+}
+
+/** Open tasks of the named holders, ordered by id within each holder. */
+async function heldBySessions(projectRoot: string, sessionIds: string[]) {
+  const { and, inArray, notInArray } = await import('drizzle-orm');
   const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
   const { getDb } = await import('../store/sqlite.js');
   const schema = await import('../store/tasks-schema.js');
   const db = await getDb(projectRoot);
   return db
-    .select({ id: schema.tasks.id, title: schema.tasks.title, status: schema.tasks.status })
+    .select({
+      holder: schema.tasks.claimedBySession,
+      id: schema.tasks.id,
+      title: schema.tasks.title,
+      status: schema.tasks.status,
+    })
     .from(schema.tasks)
     .where(
       and(
-        eq(schema.tasks.claimedBySession, sessionId),
+        inArray(schema.tasks.claimedBySession, sessionIds),
         notInArray(schema.tasks.status, [...TERMINAL_TASK_STATUSES]),
       ),
     )
@@ -1267,7 +1283,9 @@ export async function reconcileOnResume(
   if (isExpired()) return expire();
   const holders = [...new Set(unowned.map((c) => c.sessionId))];
   const { sessionsHeldByAgents } = await import('./index.js');
-  const byAgent = await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive);
+  const byAgent = holders.length
+    ? await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive)
+    : new Set<string>();
   if (isExpired()) return expire();
   const gone = new Set<string>();
   const kept = [...outcome.kept];
@@ -1290,11 +1308,22 @@ export async function reconcileOnResume(
     }
   }
   if (isExpired()) return expire(kept);
-  const taskIds = unowned.filter((c) => gone.has(c.sessionId)).map((c) => c.taskId);
+  const confirmed = new Map(
+    unowned.filter((c) => gone.has(c.sessionId)).map((c) => [c.taskId, c] as const),
+  );
+  const taskIds = [...confirmed.keys()];
   const released =
     taskIds.length > 0
-      ? (await releaseUnownedClaims(projectRoot, { ...window, taskIds })).released
+      ? (
+          await releaseUnownedClaims(projectRoot, {
+            ...window,
+            taskIds,
+            confirmed,
+            deadline: opts.deadline,
+          })
+        ).released
       : [];
+  if (isExpired()) opts.onDeadlineExceeded?.();
   return {
     closed: outcome.closed.map((r) => r.view),
     kept,
