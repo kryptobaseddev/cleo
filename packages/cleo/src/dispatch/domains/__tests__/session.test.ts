@@ -1,11 +1,13 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
+import { Cleo } from '@cleocode/core';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { sessionStatus } from '@cleocode/core/sessions';
 import { generateSessionId } from '@cleocode/core/sessions/session-id.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { createStoreProvider } from '@cleocode/core/store/provider';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { expect, it, vi } from 'vitest';
 import { SessionHandler } from '../session.js';
@@ -54,11 +56,22 @@ it('dispatch and the session reader honor an explicit session without changing t
       status: 'ended',
     });
     const missing = generateSessionId();
-    expect(await sessionStatus(root, { sessionId: missing })).toBeNull();
-    for (const id of [missing, '', null]) {
+    const api = Cleo.forProject(root).sessions;
+    const provider = await createStoreProvider('sqlite', root);
+    for (const status of [api.status, provider.sessionStatus]) {
+      expect(await status({ sessionId })).toMatchObject({ id: sessionId, status: 'ended' });
+      for (const id of [missing, '', null, [sessionId]]) {
+        expect(await status({ sessionId: id as string })).toBeNull();
+      }
+      expect(await status()).toMatchObject({ id: caller.id });
+    }
+    for (const id of [missing, '', null, [sessionId]]) {
       expect(await handler.query('status', { sessionId: id })).toMatchObject({
         success: false,
-        error: { fix: 'cleo session list --all' },
+        error: {
+          code: id === missing ? 'E_NOT_FOUND' : 'E_INVALID_INPUT',
+          fix: 'cleo session list --all',
+        },
       });
     }
     expect((await handler.query('status')).data).toEqual(own.data);

@@ -540,7 +540,9 @@ export async function sessionStatus(
   params: SessionStatusParams = {},
 ): Promise<Session | null> {
   if (params.sessionId !== undefined) {
-    return isValidSessionId(params.sessionId) ? getSession(params.sessionId, projectRoot) : null;
+    return typeof params.sessionId === 'string' && isValidSessionId(params.sessionId)
+      ? getSession(params.sessionId, projectRoot)
+      : null;
   }
   // T12500: the caller's BOUND session first. Only when unbound does this fall
   // back to the newest active row — acceptable here because every caller is
