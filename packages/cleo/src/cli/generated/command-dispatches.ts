@@ -694,6 +694,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
   },
   {
+    name: 'spotlight',
+    description: 'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths ',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
+  },
+  {
     name: 'superseded-store',
     description:
       'Report pre-dual-scope store files (.cleo/tasks.db, .cleo/brain.db) still on disk under ',
@@ -1493,7 +1500,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
     dispatches: [],
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },

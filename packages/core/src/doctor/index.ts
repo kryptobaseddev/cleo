@@ -69,6 +69,33 @@ export {
   PRAGMA_VALUE_NORMALISERS,
 } from './pragma-ssot.js';
 export { auditSagaHierarchy } from './saga-audit.js';
+// T15350 — macOS Spotlight indexing audit across high-churn CLEO/agent/dev paths.
+export type {
+  ResolveSpotlightTargetsOptions,
+  SpotlightAuditOptions,
+  SpotlightAuditReport,
+  SpotlightAuditScope,
+  SpotlightAuditSummary,
+  SpotlightCommandOutcome,
+  SpotlightMdsProcess,
+  SpotlightMdsSummary,
+  SpotlightPathGroup,
+  SpotlightPathResult,
+  SpotlightPathStatus,
+  SpotlightPathTarget,
+  SpotlightRemedy,
+} from './spotlight.js';
+export {
+  auditSpotlight,
+  buildSpotlightRemedy,
+  checkSpotlightWorktreeRoots,
+  countMdlsIndexedSamples,
+  DEFAULT_SPOTLIGHT_TIMEOUT_MS,
+  parseMdsProcesses,
+  resolveSpotlightTargets,
+  SPOTLIGHT_MDFIND_QUERY,
+  SPOTLIGHT_MEASUREMENT_METHOD,
+} from './spotlight.js';
 // T12095 — pre-dual-scope store files still on disk under their old LIVE names.
 export type { SupersededStoreEntry, SupersededStoreScanResult } from './superseded-store.js';
 export {

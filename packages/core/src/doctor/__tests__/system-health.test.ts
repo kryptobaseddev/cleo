@@ -590,6 +590,90 @@ describe('assessSystemHealth on macOS (the 2026-10-10 incident)', () => {
     ).toBe(1234);
   });
 
+  it('flags mds CPU and machine-wide Spotlight findings from high-churn CLEO paths (T15350)', async () => {
+    const mdsLine = psRow(
+      134,
+      1,
+      114_224,
+      66.0,
+      '2-00:00:00',
+      '/System/Library/Frameworks/CoreServices.framework/Support/mds',
+    );
+    const snap = await darwinSnapshot({
+      ps: `${mdsLine}\n`,
+      indexing: {
+        projectRoot: null,
+        timeMachine: null,
+        spotlightCount: null,
+        spotlight: {
+          supported: true,
+          platform: 'darwin',
+          sampledAt: new Date(NOW).toISOString(),
+          measurementMethod: 'mdfind-content-type+mdls-sample',
+          query: 'kMDItemContentType == "*"',
+          scope: 'all',
+          readOnly: true,
+          mdsProcesses: [
+            { pid: 134, name: 'mds', cpuPercent: 66, rssBytes: 1_100 * 1024 * 1024, rssMib: 1100 },
+          ],
+          mdsSummary: {
+            processCount: 1,
+            totalCpuPercent: 66,
+            totalRssBytes: 1_100 * 1024 * 1024,
+            totalRssMib: 1100,
+          },
+          paths: [
+            {
+              id: 'worktrees-root',
+              label: 'CLEO worktree root',
+              path: '/Users/u/Worktrees.noindex',
+              group: 'cleo',
+              exists: true,
+              status: 'indexed',
+              indexed: true,
+              indexedCount: 1_890_261,
+              countTimedOut: false,
+              mdlsSampled: 3,
+              mdlsIndexed: 3,
+              hasNoindexSuffix: true,
+              hasNeverIndexMarker: true,
+              durationMs: 42,
+              remedy: {
+                summary: 'Exclude /Users/u/Worktrees.noindex in Spotlight Privacy.',
+                privacySetting:
+                  'System Settings > Spotlight > Search Privacy… -> add /Users/u/Worktrees.noindex.',
+                commands: ['sudo mdutil -E /'],
+                verifyCommand:
+                  "mdfind -onlyin '/Users/u/Worktrees.noindex' -count 'kMDItemContentType == \"*\"'",
+                needsOwnerChoice: true,
+                requiresManualOrSudo: true,
+              },
+            },
+          ],
+          summary: {
+            checked: 1,
+            indexed: 1,
+            clean: 0,
+            missing: 0,
+            unknown: 0,
+            timedOut: 0,
+            totalIndexedEntries: 1_890_261,
+          },
+          ok: false,
+        },
+      },
+    });
+    const r = assessSystemHealth(snap);
+    expect(r.findings.find((f) => f.id === 'indexing-cpu:mds:134')).toBeDefined();
+    const wt = r.findings.find((f) => f.id === 'spotlight:worktrees-root');
+    expect(wt?.severity).toBe('warning');
+    expect(wt?.evidence.indexedCount).toBe(1_890_261);
+    expect(wt?.evidence.mdsCpuPercent).toBe(66);
+    expect(wt?.needsOwnerChoice).toBe(true);
+    expect(wt?.remedy?.command).toBeNull();
+    expect(wt?.remedy?.description).toContain('sudo mdutil -E /');
+  });
+
   it('a calm machine reports nothing for memory, and missing sources are coverage, not health', async () => {
     const r = assessSystemHealth(
       await darwinSnapshot({ sample: null, loadAvg1: 2, ps: null, docker: null, indexing: null }),
