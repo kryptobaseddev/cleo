@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.42.0
+  version: 2.43.0
   tier: core
   install: harness
   covers:
@@ -149,7 +149,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 
 | Need | Command |
 |------|---------|
-| Start session | `cleo session status` → `cleo briefing` (`session start` returns the session record; `--briefing` embeds it) |
+| Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. |
 | End session (optional; nothing is lost without it) | `cleo session end --session <id>` |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |

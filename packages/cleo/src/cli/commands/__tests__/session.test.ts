@@ -13,6 +13,7 @@ import { parseSoleEnvelope } from '../../__tests__/helpers/envelope.js';
 describe('session status explicit selection', () => {
   const caller = generateSessionId();
   const target = generateSessionId();
+  const debriefJson = JSON.stringify({ handoff: { note: '界'.repeat(10000) } });
   const cli = resolve(import.meta.dirname, '../../../../dist/cli/index.js');
   let root: string;
   let home: string;
@@ -40,6 +41,7 @@ describe('session status explicit selection', () => {
       name: 'target',
       status: 'ended',
       endedAt: session.startedAt,
+      debriefJson,
     });
     await awaitBackgroundOps();
     await closeAllDatabases();
@@ -67,10 +69,12 @@ describe('session status explicit selection', () => {
       },
     });
     expect(r.error).toBeUndefined();
-    return { exit: r.status, ...parseSoleEnvelope(r.stdout) };
+    return { exit: r.status, bytes: Buffer.byteLength(r.stdout), ...parseSoleEnvelope(r.stdout) };
   }
   it('selects an ended row over the active caller', () => {
-    expect(status('--session', target)).toMatchObject({
+    const compact = status('--session', target);
+    expect(compact.bytes).toBeLessThan(9000);
+    expect(compact).toMatchObject({
       exit: 0,
       success: true,
       data: {
@@ -78,6 +82,10 @@ describe('session status explicit selection', () => {
           session: { id: target, status: 'ended' },
           callerSessionId: caller,
           hasActiveSession: false,
+          _capped: {
+            fullView: `cleo session status --session ${target} --full`,
+            trimmed: ['/session/debriefJson'],
+          },
         },
       },
     });
@@ -97,7 +105,7 @@ describe('session status explicit selection', () => {
   it('leaves no-selector behavior unchanged after a full read', () => {
     expect(status('--session', target, '--full')).toMatchObject({
       exit: 0,
-      data: { session: { session: { id: target } } },
+      data: { session: { session: { id: target, debriefJson } } },
     });
     expect(status()).toMatchObject({
       exit: 0,

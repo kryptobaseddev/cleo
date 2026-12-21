@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.42.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.43.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -67,8 +67,8 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 
 | Goal | Command |
 |------|---------|
-| Check session | `cleo session status` |
-| Resume context | `cleo resume` |
+| Check session | `cleo session status` for the caller. `cleo session status --session <id>` inspects a specific session without rebinding. Add `--full` for the complete debrief. |
+| Resume context | `cleo briefing` shows the project anchors. If another worker finished last, follow `_withheldFetch.projectHandoff`. Treat earlier blockers as historical. `cleo resume` can release claims of offline agents. |
 | Start session | `cleo session start --scope global --name "<what you are doing>"` (flags have defaults) |
 | End session (optional) | `cleo session end` |
 
