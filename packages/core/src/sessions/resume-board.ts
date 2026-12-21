@@ -448,8 +448,12 @@ async function readProjectAnchors(
     const anchors = declaration.anchors;
     const continuationId = anchors.continuation?.kind === 'task' ? anchors.continuation.id : null;
     // A session can stop after a task update without writing a handoff (T15339).
-    // Read only that task's notes alongside its metadata, even if a root resolves it first.
-    let continuationNotes: string | null = null;
+    // Resolve once per task, even when a root doubles as the continuation. Retain only
+    // a page selector for secondary roots. A task title is never a read instruction.
+    type NoteRead = NonNullable<ResumeProjectAnchors['rootNotes']>['items'][number];
+    const reads = new Map<string, NoteRead>();
+    let preview: ResumeIntentEntry | undefined;
+    const { latestTaskNote } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
       reference: ResumeProjectAnchorReference,
@@ -463,23 +467,33 @@ async function readProjectAnchors(
       const read = async (): Promise<ResumeProjectAnchorResolution> => {
         try {
           if (reference.kind === 'task') {
+            const taskId = reference.id;
+            const withNotes = taskId === continuationId || anchors.rootTaskIds.includes(taskId);
             const [before, after] = liveClaimSqlParts('t');
             const row = db
               .prepare(
                 `WITH ${boardCte(now)} SELECT t.id, t.title,
                   ${derivedStatusSqlAt('t', now)} AS status, b.state,
-                  CASE WHEN t.id = ? THEN t.notes_json END AS continuation_notes,
+                  CASE WHEN ? THEN t.notes_json END AS anchor_notes,
                   t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.verification_json,
                   CASE WHEN ${before}'${now}'${after} AND EXISTS
                     (SELECT 1 FROM tasks_sessions s WHERE s.id = t.claimed_by_session
                       AND s.status = 'active') THEN 1 ELSE 0 END AS live
                   FROM tasks_tasks t LEFT JOIN board b ON b.id = t.id WHERE t.id = ?`,
               )
-              .get(continuationId, reference.id);
+              .get(Number(withNotes), taskId);
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
-            if (reference.id === continuationId)
-              continuationNotes = textOrNull(row, 'continuation_notes');
+            const note = latestTaskNote(textOrNull(row, 'anchor_notes'));
+            if (note?.entry.text) {
+              const { beforeNote, total } = note;
+              reads.set(taskId, {
+                total,
+                params: { taskId, recentNotes: 1, beforeNote },
+                cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
+              });
+              if (taskId === continuationId) preview = note.entry;
+            }
             const { linkedPrsFor } = await import('../tasks/pr-link.js');
             const sessionId = textOrNull(row, 'claimed_by_session');
             return {
@@ -574,22 +588,25 @@ async function readProjectAnchors(
       ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
       source: await resolveReference(anchors.source),
     };
-    if (result.continuation?.task && continuationNotes) {
-      const { latestTaskNote } = await import('./resume-intent.js');
-      const note = latestTaskNote(continuationNotes);
-      if (note?.entry.text) {
-        const taskId = result.continuation.task.id;
-        const { beforeNote, total } = note;
+    const items = result.roots.flatMap(({ task }) => {
+      const read = task && task.id !== continuationId && reads.get(task.id);
+      return read ? [read] : [];
+    });
+    if (items.length) result.rootNotes = { mcp: 'cleo_tasks_show', items };
+    if (result.continuation?.task && preview) {
+      const taskId = result.continuation.task.id;
+      const read = reads.get(taskId);
+      if (read) {
         // Never mutate the cached resolution shared with other anchor roles.
         result.continuation = {
           ...result.continuation,
           latestNote: {
-            ...note.entry,
+            ...preview,
             ref: taskId,
             fetch: {
-              total,
-              cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
-              mcp: `cleo_tasks_show ${JSON.stringify({ taskId, recentNotes: 1, beforeNote })}`,
+              total: read.total,
+              cli: read.cli,
+              mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
             },
           },
         };

@@ -885,6 +885,7 @@ function reserveResume(
   };
   shortenText(anchors, 'reason');
   const roots = Array.isArray(anchors['roots']) ? anchors['roots'] : [];
+  const continuation = anchors['continuation'];
   for (const resolution of [
     ...roots,
     anchors['index'],
@@ -895,9 +896,11 @@ function reserveResume(
     shortenText(resolution, 'reason');
     const task = resolution['task'];
     if (!isRecord(task)) continue;
-    // A continuation title can end with the precise command to read the latest checkpoint.
+    // The continuation can share a task object with a root. Never shorten its
+    // checkpoint command through the other role.
     if (
-      resolution !== anchors['continuation'] ||
+      !isRecord(continuation) ||
+      task !== continuation['task'] ||
       (typeof task['title'] === 'string' && task['title'].length > 256)
     )
       shortenText(task, 'title');
@@ -1057,6 +1060,16 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   if ('lastSession' in root) {
     reserveBriefing(root, reserve.paths, trimmed);
   }
+  const disclosure = {
+    _truncated: true,
+    _capped: {
+      capBytes,
+      originalBytes,
+      trimmed: ['/'],
+      trimmedCount: 1,
+      fullView: options.fullView,
+    },
+  };
   // Session start embeds a briefing and a separate, sometimes different predecessor.
   if (isRecord(root['briefing'])) {
     const prior = root['previousDebrief'];
@@ -1071,9 +1084,11 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     // Only the essential receipt competes with the briefing. The outer pass trims the rest.
     reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
     const receipt = Object.fromEntries(reserve.paths.map((path) => [path, root[path.slice(1)]]));
+    // Charge the actual minimal outer receipt before fitting the inner board.
+    const overhead = jsonBytes({ ...receipt, briefing: null, ...disclosure }) - jsonBytes(null);
     root['briefing'] = capEnvelopeData(root['briefing'], {
       fullView: 'cleo briefing --full',
-      capBytes: Math.max(1024, capBytes - jsonBytes(receipt) - 384),
+      capBytes: Math.max(1024, capBytes - overhead),
     }).data;
     trimmed.push('/briefing');
     reserve.paths.push('/briefing');
@@ -1125,10 +1140,6 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   let result = stamped();
   if (jsonBytes(result) > capBytes) {
     // Keep the entry point even if thousands of tiny siblings cannot shrink.
-    const disclosure = {
-      _truncated: true,
-      _capped: { ...marker, trimmed: ['/'], trimmedCount: 1 },
-    };
     const essential: Record<string, unknown> = {};
     for (const path of reserve.paths) {
       const [, key, child] = path.split('/');
@@ -1143,6 +1154,18 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     const minimal: Record<string, unknown> = { ...essential, ...disclosure };
     const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const anchors = summary['projectAnchors'];
+    // Try exact memory links before discarding every root task. If they don't
+    // buy enough space, keep the original previews for the fallback below.
+    const links: Record<string, unknown> = {};
+    if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
+      for (const key of ['lessons', 'currentGuidance']) {
+        const rows = essential[key];
+        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+        const { id, scope, _next } = rows[0];
+        if (isRecord(_next)) links[key] = [{ id, scope, _next }];
+      }
+      if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
+    }
     // Retain root identity and resolution before sacrificing any startup instructions.
     if (
       'lastSession' in essential &&
@@ -1156,12 +1179,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
-      for (const key of ['lessons', 'currentGuidance']) {
-        const rows = essential[key];
-        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
-        const { id, scope, _next } = rows[0];
-        if (isRecord(_next)) minimal[key] = [{ id, scope, _next }];
-      }
+      Object.assign(minimal, links);
       if (jsonBytes(minimal) > capBytes) {
         for (const key of ['lessons', 'currentGuidance']) {
           if (key in essential) {

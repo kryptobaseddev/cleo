@@ -157,13 +157,14 @@ function wantsFullView(req: DispatchRequest): boolean {
  * @param response - The projected briefing or session start receipt.
  * @param original - The source before projection, for optional historical context.
  * @param policy - The briefing token ceiling, when applicable.
+ * @returns Bytes for the recovery fields if adding their commands requires a refit.
  */
 async function noteWithheldRecovery(
   req: DispatchRequest,
   response: DispatchResponse,
   original?: unknown,
   policy?: BudgetPolicy,
-): Promise<void> {
+): Promise<number | undefined> {
   if (req.domain !== 'session' || !['briefing.show', 'start'].includes(req.operation)) return;
   const root = response.data;
   const data =
@@ -177,7 +178,13 @@ async function noteWithheldRecovery(
   const scope = req.params?.['scope'];
   const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
   if (commands) record['_withheldFetch'] = commands;
-  if (!commands?.['projectHandoff'] || !original || original === root) return;
+  if (!commands || !original || original === root) return;
+  // Refit only for required fetch commands. The next cut may add a
+  // command, so report its actual cost each time. The preview comes last.
+  if (Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP) {
+    return Buffer.byteLength(JSON.stringify({ _withheldFetch: commands })) - 1;
+  }
+  if (!commands['projectHandoff']) return;
   const preview = historicalHandoffPreview(original, record);
   if (!preview) return;
   // Try the complete receipt with scoped fetch commands before spending spare bytes.
@@ -188,6 +195,7 @@ async function noteWithheldRecovery(
   ) {
     Reflect.deleteProperty(record, 'historicalHandoff');
   }
+  return undefined;
 }
 
 /**
@@ -208,10 +216,14 @@ async function fitProjectBriefing(
   const hasBoard = resume && typeof resume === 'object' && 'projectAnchors' in resume;
   const hasHandoff = last && typeof last === 'object' && 'handoff' in last && last.handoff;
   if (!hasBoard && !hasHandoff) return;
+  let reserve: number | undefined;
   for (
     let capBytes = ENVELOPE_DATA_BYTE_CAP;
     capBytes >= 1024;
-    capBytes = Math.floor(capBytes * 0.8)
+    capBytes =
+      reserve && ENVELOPE_DATA_BYTE_CAP - reserve < capBytes
+        ? ENVELOPE_DATA_BYTE_CAP - reserve
+        : Math.floor(capBytes * 0.8)
   ) {
     const cut = capEnvelopeData(original, { fullView, capBytes });
     // A bare cap disclosure cannot serve as a project briefing.
@@ -219,7 +231,7 @@ async function fitProjectBriefing(
     if (hasBoard && !('resume' in cut.data)) continue;
     if (hasHandoff && !('lastSession' in cut.data)) continue;
     const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
-    await noteWithheldRecovery(req, candidate, original, policy);
+    reserve = await noteWithheldRecovery(req, candidate, original, policy);
     if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)
       continue;
     const check = enforceBudget(
@@ -302,16 +314,19 @@ export function createBudgetEnforcement(): Middleware {
       applyByteCap(req, response, fullViewOverride);
       if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
         // Refit the original receipt only if the nested recovery commands put it over budget.
-        await noteWithheldRecovery(req, response, original);
+        let reserve = await noteWithheldRecovery(req, response, original);
         let cap = ENVELOPE_DATA_BYTE_CAP;
         while (
           Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
           cap > 1024
         ) {
-          cap = Math.max(1024, Math.floor(cap * 0.9));
+          cap =
+            reserve && ENVELOPE_DATA_BYTE_CAP - reserve < cap
+              ? Math.max(1024, ENVELOPE_DATA_BYTE_CAP - reserve)
+              : Math.max(1024, Math.floor(cap * 0.9));
           response.data = original;
           applyByteCap(req, response, fullViewOverride, cap);
-          await noteWithheldRecovery(req, response, original);
+          reserve = await noteWithheldRecovery(req, response, original);
         }
       }
       return response;
