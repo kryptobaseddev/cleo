@@ -14,21 +14,25 @@
  *    criterion on the gate it demonstrates, via {@link GoalCriterion.proves}.
  *
  * The shapes mirror CLEO Goal's `src/contract/types.ts` field for field, in CLEO Goal's
- * snake_case YAML spelling, so one file means the same thing on both sides.
- * The only addition is the optional per-criterion `proves` list.
+ * snake_case YAML spelling, so one file means the same thing on both sides,
+ * including `workstreams` (T169) and `autonomy.level` (T170), ported under
+ * ADR-097 A1 §3 (T15397). The zod schema and published JSON Schema live in
+ * `goal-contract-schema.ts`; parse, render, lock and the ADR guard live in
+ * `@cleocode/core/goal` (`core/goal/contract`).
  *
  * Relation to `GoalRecord` (`goal.ts`): a GoalRecord is CLEO's own
  * per-agent, turn-budgeted loop state, whose criteria are free text. A goal/v1
  * contract is the portable, hash-locked agreement a runtime executes; its
  * criteria carry checks. They share no fields.
  *
- * Types only (gate 10): parsing and validation live in core.
+ * Types and const data only (gate 10): parsing and validation live in core.
  *
  * @packageDocumentation
  * @module @cleocode/contracts/goal-contract
  *
  * @epic T13791
  * @task T13792
+ * @task T15397
  */
 
 import type { GoalRuntimeStatus } from './goal-runtime.js';
@@ -134,6 +138,9 @@ export type GoalCheckKind = GoalCheck['kind'];
 /** Check kinds the host itself runs; invariants may use only these. */
 export const GOAL_HOST_CHECK_KINDS = ['command', 'file', 'contains', 'absent', 'diff'] as const;
 
+/** Every check kind, host kinds first (CLEO Goal `CHECK_KINDS`). */
+export const GOAL_CHECK_KINDS = [...GOAL_HOST_CHECK_KINDS, 'verifier', 'human'] as const;
+
 /**
  * A CLEO acceptance-criterion reference: exactly the three target forms of a
  * `satisfies:` evidence atom (`evidence-atom-schema.ts`, ADR-079-r2 §2.1).
@@ -206,6 +213,9 @@ export interface GoalStep {
 /** Optional goal priority; absent sorts last. */
 export type GoalPriority = 'low' | 'medium' | 'high';
 
+/** The priorities a contract may declare (T061). */
+export const GOAL_PRIORITIES = ['low', 'medium', 'high'] as const satisfies readonly GoalPriority[];
+
 /**
  * Run budget. In YAML, `wall` is a duration (`"90m"`) and `tokens` a count
  * (`400k`); the parsed form holds milliseconds and integers.
@@ -224,6 +234,52 @@ export interface GoalBudget {
 /** Contract changes the owner lets the agent apply to its own contract. */
 export type GoalAmendClass = 'timeout' | 'budget' | 'plan' | 'recover';
 
+/** Every amendment class, in policy order. */
+export const GOAL_AMEND_CLASSES = [
+  'timeout',
+  'budget',
+  'plan',
+  'recover',
+] as const satisfies readonly GoalAmendClass[];
+
+/**
+ * The owner-set autonomy ceiling (T170). A level is a CEILING, never a grant:
+ * an explicit flag in the same block may narrow it, never widen it. Absent
+ * means the legacy per-flag behaviour exactly. No level touches the safety
+ * stops (a human criterion, an outward or destructive act, a real blocker, a
+ * contract or oracle change).
+ */
+export type GoalAutonomyLevel = 'conservative' | 'standard' | 'full';
+
+/** Every autonomy level, least autonomous first. */
+export const GOAL_AUTONOMY_LEVELS = [
+  'conservative',
+  'standard',
+  'full',
+] as const satisfies readonly GoalAutonomyLevel[];
+
+/** What one autonomy level chooses by default; explicit flags may only narrow it. */
+export interface GoalAutonomyLevelPolicy {
+  /** What the stall detector does under this level. */
+  on_stall: 'pause' | 'continue';
+  /** Amendment classes this level lets the agent apply. */
+  amend: readonly GoalAmendClass[];
+}
+
+/**
+ * The policy of each autonomy level (CLEO Goal `AUTONOMY_LEVEL_POLICY`):
+ * `conservative` is today's defaults, `standard` drops the routine stall pause
+ * and allows the reversible routine changes, `full` adds budget and plan
+ * additions inside the contract's own bounds.
+ */
+export const GOAL_AUTONOMY_LEVEL_POLICY: Readonly<
+  Record<GoalAutonomyLevel, GoalAutonomyLevelPolicy>
+> = {
+  conservative: { on_stall: 'pause', amend: [] },
+  standard: { on_stall: 'continue', amend: ['timeout', 'recover'] },
+  full: { on_stall: 'continue', amend: ['timeout', 'budget', 'plan', 'recover'] },
+};
+
 /** Owner-set autonomy policy. */
 export interface GoalAutonomy {
   /** Whether the agent may ask the owner questions mid-run (`defer` queues them). */
@@ -232,10 +288,16 @@ export interface GoalAutonomy {
   on_user_message: 'steer' | 'pause';
   /** What an interrupt does. */
   on_interrupt: 'pause' | 'resume-on-message';
+  /** The owner-set autonomy ceiling (T170). Absent means legacy flag behaviour. */
+  level?: GoalAutonomyLevel;
   /** Amendment classes the agent may apply itself (default none). */
   amend: GoalAmendClass[];
   /** What the stall detector does. */
   on_stall: 'pause' | 'continue';
+  /** A first visit to a project this loop never worked in does not stop it (default false). */
+  visit_new_projects?: boolean;
+  /** An exhausted budget does not stop the loop (default false). */
+  continue_past_budget?: boolean;
 }
 
 /** How completion is decided. */
@@ -243,6 +305,13 @@ export type GoalVerificationMode = 'host' | 'host+verifier' | 'strict';
 
 /** The CLEO evidence gates a goal can declare evidence for. */
 export type GoalCleoGate = 'implemented' | 'testsPassed' | 'qaPassed';
+
+/** Every CLEO gate a goal can declare evidence for (CLEO Goal `CLEO_GATES`). */
+export const GOAL_CLEO_GATES = [
+  'implemented',
+  'testsPassed',
+  'qaPassed',
+] as const satisfies readonly GoalCleoGate[];
 
 /**
  * A CLEO task the goal serves (CLEO Goal `CleoTaskLink`).
@@ -257,6 +326,48 @@ export interface GoalTaskLink {
   id: string;
   /** Per-gate AC aliases (`AC1`, …) the gate's evidence proves. */
   acs?: Partial<Record<GoalCleoGate, string[]>>;
+}
+
+/**
+ * The optional CLEO block (CLEO Goal `CleoLinks`). `saga` and `epics` name
+ * the read-only rollup scope (T171); evidence still goes through `cleo verify`.
+ */
+export interface GoalCleoLinks {
+  /** Saga the goal's work lands in (`T123`). */
+  saga?: string;
+  /** Epics the goal's work lands in. */
+  epics?: string[];
+  /** Tasks the goal serves. */
+  tasks: GoalTaskLink[];
+}
+
+/**
+ * One declared workstream (T169): a CLEO task under this goal, a named worker
+ * to do it, and what that worker must return to be believed.
+ */
+export interface GoalWorkstream {
+  /** Stable lowercase kebab-case handle, unique inside the goal. */
+  id: string;
+  /** What the workstream does. */
+  title: string;
+  /** The CLEO task it drives; also declared in `cleo.tasks`. */
+  task: string;
+  /** Explicit worker address (`agent@host`); wildcards are rejected. */
+  worker: string;
+  /** What the worker must return, in words the owner can check. */
+  done_when: string;
+  /** Gates this workstream owns; defaults to the task link's declared gates. */
+  gates?: GoalCleoGate[];
+}
+
+/** One validation finding from parsing a goal/v1 contract. */
+export interface GoalContractIssue {
+  /** An error refuses the contract; a warning is advisory. */
+  level: 'error' | 'warning';
+  /** Dotted path of the field (`criteria[0].check.kind`); empty for the whole file. */
+  path: string;
+  /** What is wrong, in words the author can act on. */
+  message: string;
 }
 
 /** A goal/v1 contract: written by the owner (or `cleo goal draft`), locked by hash when a run starts. */
@@ -289,8 +400,10 @@ export interface GoalContract {
   invariants: GoalCriterion[];
   /** Root-relative execution workspace (default: project root). */
   workspace?: string;
-  /** The CLEO tasks this goal serves. Absent means no CLEO behaviour. */
-  cleo?: { tasks: GoalTaskLink[] };
+  /** The CLEO tasks this goal serves and its rollup scope. Absent means no CLEO behaviour. */
+  cleo?: GoalCleoLinks;
+  /** Declared workstreams (T169). Absent means a single-threaded goal. */
+  workstreams?: GoalWorkstream[];
   /** Paths the agent must not modify. */
   protect: string[];
   /** Decisions made without the owner. */

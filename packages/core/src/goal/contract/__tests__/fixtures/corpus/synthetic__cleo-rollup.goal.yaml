@@ -1,0 +1,63 @@
+schema: goal/v1
+id: cleo-rollup
+title: CLEO rollup scope and proves map
+priority: high
+supersedes: checkout-latency@0123abcd
+intent:
+  verbatim: "prove the saga rollup renders"
+outcome: the rollup names T100 and T101 with their bound criteria
+why: the worker needs the criterion to task map
+scope:
+  in: [src/**]
+  out: []
+non_goals: [rewriting the bridge]
+constraints: [no new dependencies]
+workspace: packages/app
+criteria:
+  - id: C1
+    statement: the suite SHALL exit 0
+    check: {kind: command, run: "pnpm test", expect: {exit: 0, stdout_contains: "passed"}, runs: 2}
+    proves: ["T100#AC1", "T101#0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"]
+  - id: C2
+    statement: README.md SHALL mention the rollup
+    check: {kind: contains, path: README.md, regex: "roll ?up"}
+    proves: ["T101#AC2@20261221000000"]
+  - id: C3
+    statement: the lint SHALL pass
+    check: {kind: command, run: "pnpm lint"}
+  - id: C4
+    statement: docs/old.md SHALL be removed
+    essential: false
+    check: {kind: file, path: docs/old.md, exists: false}
+  - id: C5
+    statement: the owner signs the rollup off
+    essential: false
+    check: {kind: human, ask: "Does the rollup read right?"}
+invariants:
+  - id: I1
+    statement: no TODO markers remain in src
+    check: {kind: absent, pattern: "TODO", paths: [src]}
+  - id: I2
+    statement: the oracle tests are unchanged
+    check: {kind: diff, paths: ["test/oracle/**"]}
+cleo:
+  saga: T90
+  epics: [T95, T96]
+  tasks:
+    - T100
+    - id: T101
+      acs: {qaPassed: [AC3]}
+protect: ["test/oracle/**"]
+assumptions:
+  - {id: A1, text: the bridge stays read-only, rationale: ADR-097, reversible: true}
+  - {id: A2, text: vetoed idea, status: vetoed}
+plan:
+  - {id: S1, title: Wire the rollup, proves: [C1]}
+  - {id: S2, title: Document it, proves: [C2], depends_on: [S1]}
+budget: {turns: 12, wall: 1h30m, tokens: 400k, cost_usd: 2.5}
+stop:
+  when: every essential criterion passes
+  escalate_when: [the bridge needs a write path]
+verification: {mode: strict, max_rejections: 5, read: [docs, src], model: "anthropic/claude#high", effort: high}
+execution: {agent: build}
+meta: {owner: lead, tags: [rollup, cleo], nested: {n: 1}}
