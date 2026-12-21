@@ -223,6 +223,7 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
 }
 
 function invalidPlacement(): never {
+  // @sync-invariant none:local-only Archive and filesystem preflight refuses placement before any replicated rows change.
   throw new PortableBundleError(
     'E_BUNDLE_INTEGRITY',
     'Unsafe bundle path or symbolic link in restore destination',
