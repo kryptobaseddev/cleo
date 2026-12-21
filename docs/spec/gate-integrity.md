@@ -273,18 +273,33 @@ assert on the string code (`error.codeName`), not the numeric exit.
 
 ---
 
-## 6. Owner Override (`CLEO_OWNER_OVERRIDE=1`)
+## 6. Owner Override (`CLEO_OWNER_OVERRIDE=1`) and Owner Authority Roots (T15381)
+
+The **owner-auth password** (which derives the enrolled Ed25519 key in
+`packages/core/src/security/override-cap-setting.ts`) is the **only owner secret**.
+TTY presence (`isTtyPresent`) and the `CLEO_AGENT_ROLE` fence are same-OS-user guardrails
+against accidental agent use, **not** authority: an agent running inside a pty (such as Orca's)
+passes `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role fence.
+
+Every owner-authority check (overrides, owner approvals, release authorizations, sealed owner
+settings, `goals.owner.*`, delegation) MUST refuse any key that differs from the pubkey in
+tracked `.cleo/owner-settings.json` on the default branch, and MUST refuse any unconfirmed
+password-free reset (`resetFrom`). Both `cleo doctor` and `cleo briefing` MUST report any owner
+key change or unconfirmed reset as `FAIL` until tracked `.cleo/owner-settings.json` on the
+default branch matches and the owner runs `cleo config owner-enroll --confirm`.
 
 The emergency path is `CLEO_OWNER_OVERRIDE=1` (with `CLEO_OWNER_OVERRIDE_REASON=<reason>`) on
-`cleo verify`. It is honoured only for the owner
-(`packages/core/src/security/owner-override-authority.ts:1-30`):
+`cleo verify`. It checks these guardrails plus the owner enrollment root
+(`packages/core/src/security/owner-override-authority.ts`):
 
-1. **Role fence**: refused when `CLEO_AGENT_ROLE` is `worker`, `lead` or `subagent` (at bootstrap
-   or since).
-2. **Owner-marked session**: the bound session was started with
+1. **Role fence (guardrail, not authority)**: refused when `CLEO_AGENT_ROLE` is `worker`, `lead`
+   or `subagent` (at bootstrap or since).
+2. **Owner-marked session (guardrail, not authority)**: the bound session was started with
    `cleo session start --scope global --name <n> --owner` (refused without an interactive
    terminal or with `CLEO_AGENT_ROLE` set).
-3. **Owner's terminal**: the override call itself runs on a TTY.
+3. **TTY check (guardrail, not authority)**: the override call itself runs on a TTY.
+4. **Default-branch owner key root**: when an owner is enrolled (or tracked on the default
+   branch), tampered, unconfirmed, or default-branch-mismatched enrollments are refused.
 
 Every refusal is appended to `.cleo/audit/force-bypass.jsonl`.
 

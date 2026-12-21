@@ -36,6 +36,17 @@ export {
   WORKTREE_PATH_SEGMENT,
   writeSessionOverrideCount,
 } from './override-cap.js';
+// Owner-authority root and override cap setting (T13787, T15381)
+export type {
+  DefaultBranchHistoryNode,
+  DefaultBranchOwnerAnchor,
+  OwnerAuthorityKeyCheck,
+} from './override-cap-setting.js';
+export {
+  judgeOwnerState,
+  readDefaultBranchOwnerSettings,
+  verifyOwnerAuthorityKey,
+} from './override-cap-setting.js';
 // Owner-override authentication (T1118 L4)
 export type { OverrideValidationResult } from './owner-override-auth.js';
 export {
