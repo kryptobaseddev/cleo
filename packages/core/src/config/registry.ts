@@ -33,9 +33,13 @@ import {
   PROJECT_INFO_MANIFEST,
 } from '@cleocode/contracts/config/manifest.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { getCleoHome, readProjectManifest } from '@cleocode/paths';
+import { getGlobalConfigPath, readProjectManifest } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
-import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
+import {
+  ensureGlobalConfigMigrated,
+  GLOBAL_CONFIG_FILE_MODE,
+  readGlobalConfigSync,
+} from '../llm/global-config-migration.js';
 import type { ProjectResumeAnchorsSnapshot } from '../project-info.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './legacy-keys.js';
@@ -126,10 +130,14 @@ export interface DriftResult {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Resolve the absolute path to the global `.cleo/config.json` (XDG canonical).
+ * Read the effective global `config.json` without mutating disk (T15338):
+ * resolves the canonical OS config path and falls back in memory to legacy
+ * locations, applying legacy key migrations in memory.
  */
-function resolveGlobalConfigPath(): string {
-  return join(getCleoHome(), 'config.json');
+function readGlobalConfigForRegistry(): Record<string, unknown> | null {
+  const parsed = readGlobalConfigSync({ throwOnMalformed: true });
+  if (parsed !== null) migrateLegacyConfigKeys(parsed);
+  return parsed;
 }
 
 /**
@@ -265,7 +273,7 @@ export async function resolveCleoConfig(opts: {
   const { scope, projectRoot } = opts;
 
   if (scope === 'global') {
-    return (await readConfigJsonOrNull(resolveGlobalConfigPath())) ?? {};
+    return readGlobalConfigForRegistry() ?? {};
   }
   if (scope === 'project') {
     return (
@@ -302,7 +310,7 @@ async function loadEntryFile(
   projectRoot: string,
 ): Promise<Record<string, unknown> | null> {
   if (entry.scope === 'global') {
-    return readConfigJsonOrNull(resolveGlobalConfigPath());
+    return readGlobalConfigForRegistry();
   }
   const fileName = entry.path.replace(/^\.cleo\//, '');
   return readConfigJsonOrNull(resolveProjectFilePath(projectRoot, fileName));
@@ -528,8 +536,9 @@ export async function unsetConfigValue(
     throw projectResumeAnchorsRefusal(`${key} cannot be unset; set it with anchors null to clear.`);
   }
   const scope: 'project' | 'global' = opts.global ? 'global' : 'project';
+  if (opts.global) ensureGlobalConfigMigrated();
   const configPath = opts.global
-    ? resolveGlobalConfigPath()
+    ? getGlobalConfigPath()
     : resolveProjectFilePath(opts.projectRoot, CLEO_CONFIG_MANIFEST.path.replace(/^\.cleo\//, ''));
 
   const existing = await readJsonOrNull(configPath);

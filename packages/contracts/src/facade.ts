@@ -23,6 +23,7 @@ import type {
   TaskType,
 } from './index.js';
 import type { AdminExportParams, AdminImportParams } from './operations/admin.js';
+import type { SessionStatusParams } from './operations/session.js';
 
 // ============================================================================
 // Supporting types (previously scattered across core modules)
@@ -348,8 +349,8 @@ export interface SessionsAPI {
   }): Promise<unknown>;
   /** End the current session. */
   end(params?: { note?: string }): Promise<unknown>;
-  /** Get current session status. */
-  status(): Promise<unknown>;
+  /** Inspect a named session or get current session status. */
+  status(params?: SessionStatusParams): Promise<unknown>;
   /** Resume an existing session. */
   resume(sessionId: string): Promise<unknown>;
   /** List sessions with optional filters. */

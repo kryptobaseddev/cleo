@@ -489,6 +489,7 @@ export interface LiveFocus {
  * @param known - Tasks the caller already loaded (e.g. the briefing's task
  *   map): a pointer found there skips the extra lookup (T12698). A pointer
  *   absent from it (archived tasks are not listed) is still looked up.
+ * @param options - Disable legacy focus adoption when inspecting a different session.
  * @returns The blob, the live current task, and the stale pointer if any.
  * @task T12684
  */
@@ -496,8 +497,12 @@ export async function readLiveFocus(
   accessor: LiveFocusAccessor,
   sessionId: string | null | undefined,
   known?: ReadonlyMap<string, { status: string }>,
+  options?: { adoptLegacy: boolean },
 ): Promise<LiveFocus> {
-  const state = await readFocusState(accessor, sessionId);
+  const state =
+    options?.adoptLegacy === false
+      ? await accessor.getMetaValue<TaskWorkState>(focusStateKey(sessionId))
+      : await readFocusState(accessor, sessionId);
   const pointer = state?.currentTask ?? null;
   if (!pointer) return { state, currentTask: null, staleFocus: null };
   const staleFocus = staleFocusPointer(

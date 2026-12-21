@@ -40,6 +40,7 @@ import { E_CWD_WALKUP_FORBIDDEN, ExitCode } from '@cleocode/contracts/exit-codes
 import {
   getCanonicalTemplatesTildePath as _getCanonicalTemplatesTildePath,
   getCleoTemplatesTildePath as _getCleoTemplatesTildePath,
+  getGlobalConfigPath as _getGlobalConfigPath,
   isAbsolutePath as _isAbsolutePath,
   resolveProjectByCwd as _pathsResolveProjectByCwd,
   readDeclaredProjectIdentity as _readDeclaredProjectIdentity,
@@ -1167,12 +1168,13 @@ export function getBackupDir(cwd?: string): string {
 }
 
 /**
- * Get the global config file path.
+ * Get the canonical global config file path.
  *
- * @returns Absolute path to the global config.json in CLEO home
+ * @returns Absolute path to the global `config.json` in the OS config directory
  *
  * @remarks
- * Returns `{cleoHome}/config.json` for global CLEO configuration.
+ * Delegates to `@cleocode/paths` `getGlobalConfigPath()` (`<platformPaths.config>/config.json`,
+ * overridden by `CLEO_CONFIG_HOME`).
  *
  * @example
  * ```typescript
@@ -1180,7 +1182,7 @@ export function getBackupDir(cwd?: string): string {
  * ```
  */
 export function getGlobalConfigPath(): string {
-  return join(getCleoHome(), 'config.json');
+  return _getGlobalConfigPath();
 }
 
 // ============================================================================

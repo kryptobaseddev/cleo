@@ -1,4 +1,4 @@
-# install.ps1 — CLEO one-line installer for Windows (PowerShell 5.1+ or PowerShell 7+)
+﻿# install.ps1 — CLEO one-line installer for Windows (PowerShell 5.1+ or PowerShell 7+)
 #
 # Usage (one-liner from an elevated or user PowerShell terminal):
 #   iwr -useb https://raw.githubusercontent.com/kryptobaseddev/cleocode/main/scripts/install.ps1 | iex
@@ -272,11 +272,12 @@ Write-Host "  WSL2 (Ubuntu) is recommended for native Linux-equivalent support."
 # ── First-install wizard hand-off ────────────────────────────────────────────
 if ($firstInstall -and -not $SkipWizard) {
     Write-Section "First install — starting setup wizard"
-    $configFile = Join-Path $env:APPDATA 'cleo\config.json'
-    # Also check XDG_CONFIG_HOME on Windows (some tools set it)
-    $xdgConfig = $env:XDG_CONFIG_HOME
-    if ($xdgConfig) {
-        $configFile = Join-Path $xdgConfig 'cleo\config.json'
+    # Align with @cleocode/paths getGlobalConfigPath():
+    # CLEO_CONFIG_HOME override, else env-paths Windows config dir (%APPDATA%\cleo\Config\config.json).
+    if ($env:CLEO_CONFIG_HOME) {
+        $configFile = Join-Path $env:CLEO_CONFIG_HOME 'config.json'
+    } else {
+        $configFile = Join-Path $env:APPDATA 'cleo\Config\config.json'
     }
 
     if ($DryRun) {

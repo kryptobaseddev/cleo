@@ -73,10 +73,10 @@ function makeTempRoot(): { root: string; projectRoot: string } {
   process.env['XDG_DATA_HOME'] = join(root, 'data');
   process.env['XDG_CONFIG_HOME'] = join(root, 'config');
   process.env['CLEO_HOME'] = join(root, 'cleo-home');
+  process.env['CLEO_CONFIG_HOME'] = join(root, 'config', 'cleo');
   process.env['HOME'] = root;
   delete process.env['CLEO_DIR'];
   delete process.env['CLEO_ROOT'];
-  delete process.env['CLEO_CONFIG_HOME'];
 
   _resetCleoPlatformPathsCache();
   _resetCredentialPoolSingletonForTests();
@@ -478,7 +478,7 @@ describe('llm section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('added anthropic:my-ant-key');
     // Consent must be persisted to auth.poolSeedingConsent in global config.
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       auth?: { poolSeedingConsent?: boolean };
     };
     expect(cfg.auth?.poolSeedingConsent).toBe(true);
@@ -510,7 +510,7 @@ describe('llm section', () => {
       label: 'consent-test',
       poolSeedingConsent: false,
     });
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       auth?: { poolSeedingConsent?: boolean };
     };
     expect(cfg.auth?.poolSeedingConsent).toBe(false);
@@ -544,7 +544,7 @@ describe('identity section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set agent.name');
 
-    const globalCfgPath = join(root, 'cleo-home', 'config.json');
+    const globalCfgPath = join(root, 'config', 'cleo', 'config.json');
     expect(existsSync(globalCfgPath)).toBe(true);
     const cfg = JSON.parse(readFileSync(globalCfgPath, 'utf-8')) as {
       agent?: { name?: string };
@@ -774,7 +774,7 @@ describe('harness section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set harness.active=claude-code');
 
-    const globalCfgPath = join(root, 'cleo-home', 'config.json');
+    const globalCfgPath = join(root, 'config', 'cleo', 'config.json');
     expect(existsSync(globalCfgPath)).toBe(true);
     const cfg = JSON.parse(readFileSync(globalCfgPath, 'utf-8')) as {
       harness?: { active?: string };
@@ -807,7 +807,9 @@ describe('harness section', () => {
       expect(result.summary).toContain('set harness.active=claude-code');
       expect(result.summary).toContain('was pi');
       // Persisted to global config.
-      const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+      const cfg = JSON.parse(
+        readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8'),
+      ) as {
         harness?: { active?: string };
       };
       expect(cfg.harness?.active).toBe('claude-code');
@@ -848,7 +850,7 @@ describe('harness section', () => {
     const result = await runner.runSection('harness', io, { projectRoot });
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set harness.piUrl=http://localhost:9999');
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       harness?: { piUrl?: string };
     };
     expect(cfg.harness?.piUrl).toBe('http://localhost:9999');
@@ -863,7 +865,7 @@ describe('harness section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('used default');
     expect(io.warns.some((m) => m.includes('Invalid Pi URL'))).toBe(true);
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       harness?: { piUrl?: string };
     };
     expect(cfg.harness?.piUrl).toBe('http://localhost:7800');
@@ -892,7 +894,7 @@ describe('brain section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set brain.memoryBridge.mode=file');
 
-    const globalCfgPath = join(root, 'cleo-home', 'config.json');
+    const globalCfgPath = join(root, 'config', 'cleo', 'config.json');
     expect(existsSync(globalCfgPath)).toBe(true);
     const cfg = JSON.parse(readFileSync(globalCfgPath, 'utf-8')) as {
       brain?: { memoryBridge?: { mode?: string } };
@@ -911,7 +913,7 @@ describe('brain section', () => {
     });
     expect(result.changed).toBe(true);
 
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       brain?: { memoryBridge?: { mode?: string } };
     };
     expect(cfg.brain?.memoryBridge?.mode).toBe('cli');
@@ -926,7 +928,7 @@ describe('brain section', () => {
       brainBridgeMode: 'disabled',
       projectRoot,
     });
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       brain?: { memoryBridge?: { mode?: string } };
     };
     expect(cfg.brain?.memoryBridge?.mode).toBe('disabled');
@@ -974,7 +976,7 @@ describe('brain section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set brain.retention.days=30');
 
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       brain?: { retention?: { days?: number } };
     };
     expect(cfg.brain?.retention?.days).toBe(30);
@@ -992,7 +994,7 @@ describe('brain section', () => {
     expect(result.changed).toBe(true);
     expect(result.summary).toContain('set brain.embedding.enabled=true');
 
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       brain?: { embedding?: { enabled?: boolean } };
     };
     expect(cfg.brain?.embedding?.enabled).toBe(true);
@@ -1013,7 +1015,7 @@ describe('brain section', () => {
     expect(result.summary).toContain('set brain.retention.days=7');
     expect(result.summary).toContain('set brain.embedding.enabled=false');
 
-    const cfg = JSON.parse(readFileSync(join(root, 'cleo-home', 'config.json'), 'utf-8')) as {
+    const cfg = JSON.parse(readFileSync(join(root, 'config', 'cleo', 'config.json'), 'utf-8')) as {
       brain?: { retention?: { days?: number }; embedding?: { enabled?: boolean } };
     };
     expect(cfg.brain?.retention?.days).toBe(7);
