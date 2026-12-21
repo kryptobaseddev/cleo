@@ -43,6 +43,10 @@ describe('session resume lists gone background jobs (T14923)', () => {
       { bootAtMs: () => 0, isAlive: () => false },
     );
     const handler = new SessionHandler();
+    expect(handler.getSupportedOperations().query).toContain('job.list');
+    expect(handler.getSupportedOperations().mutate).toEqual(
+      expect.arrayContaining(['job.hold', 'job.release']),
+    );
     const reason = 'Wait for deployment';
     expect((await handler.query('job.hold', { id, reason })).success).toBe(false);
     expect((await handler.mutate('job.hold', { id, reason })).success).toBe(true);

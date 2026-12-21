@@ -29,12 +29,12 @@ import type {
   SessionBackgroundJobStatus,
   SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
+import { BACKGROUND_JOBS_FILE } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
 
-/** Registry file, relative to the project root. */
-export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
+export { BACKGROUND_JOBS_FILE };
 
 /**
  * Two boot times closer than this are the same boot: the boot time derived

@@ -765,6 +765,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "gc",
       "record.decision",
       "record.assumption",
+      "job.hold",
+      "job.release",
       "adopt",
     ],
     "query": [
@@ -774,6 +776,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "decision.log",
       "context.drift",
       "handoff.show",
+      "job.list",
       "board",
       "briefing.show",
       "find",
@@ -911,7 +914,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `348`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `351`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1391,6 +1394,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "gc",
       "record.decision",
       "record.assumption",
+      "job.hold",
+      "job.release",
       "adopt",
     ],
     "query": [
@@ -1400,6 +1405,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "decision.log",
       "context.drift",
       "handoff.show",
+      "job.list",
       "board",
       "briefing.show",
       "find",
@@ -1556,4 +1562,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `473`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `476`;

@@ -897,20 +897,7 @@ export class SessionHandler implements DomainHandler {
 
   /** Declared operations for introspection and validation. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return {
-      query: [
-        'status',
-        'list',
-        'show',
-        'find',
-        'decision.log',
-        'context.drift',
-        'handoff.show',
-        'briefing.show',
-        'board',
-      ],
-      mutate: ['start', 'end', 'resume', 'suspend', 'gc', 'record.decision', 'record.assumption'],
-    };
+    return { query: [...QUERY_OPS], mutate: [...MUTATE_OPS] };
   }
 }
 

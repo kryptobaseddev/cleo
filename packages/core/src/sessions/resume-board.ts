@@ -18,6 +18,8 @@
  */
 
 import { hash } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
@@ -56,7 +58,7 @@ import type {
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -676,6 +678,15 @@ export async function computeResumeSummary(projectRoot: string): Promise<ResumeS
 }
 
 async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+  // Keep the registry and its lock machinery off the normal briefing startup graph.
+  // Other failures go through the reader so inaccessible jobs stay visible.
+  try {
+    await access(join(projectRoot, BACKGROUND_JOBS_FILE));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return { stoppedJobs: [], registeredJobs: undefined };
+    }
+  }
   const { registeredJobRecovery } = await import('./background-jobs.js');
   return registeredJobRecovery(projectRoot, warnings);
 }

@@ -873,6 +873,8 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // Keep holds, counts and the registry lookup together, including in the minimal fallback.
+  if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
   // Leave room for the cut marker and native section commands.
   const allowance = cap - 1024;
   if (jsonBytes(summary) <= allowance) return { paths };
@@ -893,7 +895,12 @@ function reserveResume(
     shortenText(resolution, 'reason');
     const task = resolution['task'];
     if (!isRecord(task)) continue;
-    shortenText(task, 'title');
+    // A continuation title can end with the precise command to read the latest checkpoint.
+    if (
+      resolution !== anchors['continuation'] ||
+      (typeof task['title'] === 'string' && task['title'].length > 256)
+    )
+      shortenText(task, 'title');
     const evidence = task['lastEvidence'];
     if (
       isRecord(evidence) &&
@@ -1020,6 +1027,12 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       } else essential[key] = source;
     }
     const minimal = { ...essential, ...disclosure };
+    const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
+    const jobs = summary['registeredJobs'];
+    if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
+      jobs['preview'] = [];
+      jobs['truncated'] = true;
+    }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
