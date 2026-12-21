@@ -1,0 +1,843 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GoalContract",
+  "description": "A parsed goal/v1 contract (CLEO Goal src/contract/types.ts, field for field)",
+  "$comment": "Describes the normalised contract core/goal/contract parseContract returns (wallMs, integer tokens, defaults filled), not the laxer raw goal.yaml; the lock is the sha256 of the raw goal.yaml bytes.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "goal/v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "priority": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "supersedes": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}@[0-9a-f]{8,64}$"
+    },
+    "intent": {
+      "type": "object",
+      "properties": {
+        "verbatim": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "verbatim"
+      ],
+      "additionalProperties": false
+    },
+    "outcome": {
+      "type": "string",
+      "minLength": 1
+    },
+    "why": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "in": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "out": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "in",
+        "out"
+      ],
+      "additionalProperties": false
+    },
+    "non_goals": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "criteria": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^C\\d+$"
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 1
+          },
+          "essential": {
+            "type": "boolean"
+          },
+          "check": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "command"
+                  },
+                  "run": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "expect": {
+                    "type": "object",
+                    "properties": {
+                      "exit": {
+                        "type": "number"
+                      },
+                      "stdout_contains": {
+                        "type": "string"
+                      },
+                      "stdout_regex": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "timeout": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "runs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10
+                  },
+                  "live": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kind",
+                  "run"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "file"
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "exists": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "contains"
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "absent"
+                  },
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pattern"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "diff"
+                  },
+                  "paths": {
+                    "minItems": 1,
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "paths"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "verifier"
+                  },
+                  "ask": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "ask"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "human"
+                  },
+                  "ask": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "ask"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "proves": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^T\\d+#(?:AC\\d{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:@\\d{14})?$"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "statement",
+          "essential",
+          "check"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "invariants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^I\\d+$"
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 1
+          },
+          "essential": {
+            "type": "boolean",
+            "const": true
+          },
+          "check": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "command"
+                  },
+                  "run": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "expect": {
+                    "type": "object",
+                    "properties": {
+                      "exit": {
+                        "type": "number"
+                      },
+                      "stdout_contains": {
+                        "type": "string"
+                      },
+                      "stdout_regex": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "timeout": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "runs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10
+                  },
+                  "live": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kind",
+                  "run"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "file"
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "exists": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "contains"
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "absent"
+                  },
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pattern"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "diff"
+                  },
+                  "paths": {
+                    "minItems": 1,
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "paths"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "proves": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^T\\d+#(?:AC\\d{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:@\\d{14})?$"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "statement",
+          "essential",
+          "check"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "workspace": {
+      "type": "string"
+    },
+    "cleo": {
+      "type": "object",
+      "properties": {
+        "saga": {
+          "type": "string",
+          "pattern": "^[A-Z]{1,4}\\d+$"
+        },
+        "epics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z]{1,4}\\d+$"
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Z]{1,4}\\d+$"
+              },
+              "acs": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "enum": [
+                    "implemented",
+                    "testsPassed",
+                    "qaPassed"
+                  ]
+                },
+                "additionalProperties": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^AC\\d+$"
+                  }
+                }
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "additionalProperties": false
+    },
+    "workstreams": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "task": {
+            "type": "string",
+            "pattern": "^[A-Z]{1,4}\\d+$"
+          },
+          "worker": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,39}@[a-z0-9][a-z0-9.-]{1,63}$"
+          },
+          "done_when": {
+            "type": "string",
+            "minLength": 1
+          },
+          "gates": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "implemented",
+                "testsPassed",
+                "qaPassed"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "task",
+          "worker",
+          "done_when"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "protect": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^A\\d+$"
+          },
+          "text": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "reversible": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "assumed",
+              "confirmed",
+              "vetoed"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "status"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "plan": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^S\\d+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "proves": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "proves",
+          "depends_on"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "turns": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "wallMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "tokens": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cost_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "stop": {
+      "type": "object",
+      "properties": {
+        "when": {
+          "type": "string"
+        },
+        "escalate_when": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "escalate_when"
+      ],
+      "additionalProperties": false
+    },
+    "autonomy": {
+      "type": "object",
+      "properties": {
+        "questions": {
+          "type": "string",
+          "enum": [
+            "defer",
+            "allow"
+          ]
+        },
+        "on_user_message": {
+          "type": "string",
+          "enum": [
+            "steer",
+            "pause"
+          ]
+        },
+        "on_interrupt": {
+          "type": "string",
+          "enum": [
+            "pause",
+            "resume-on-message"
+          ]
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "conservative",
+            "standard",
+            "full"
+          ]
+        },
+        "amend": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "timeout",
+              "budget",
+              "plan",
+              "recover"
+            ]
+          }
+        },
+        "on_stall": {
+          "type": "string",
+          "enum": [
+            "pause",
+            "continue"
+          ]
+        },
+        "visit_new_projects": {
+          "type": "boolean",
+          "const": true
+        },
+        "continue_past_budget": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "questions",
+        "on_user_message",
+        "on_interrupt",
+        "amend",
+        "on_stall"
+      ],
+      "additionalProperties": false
+    },
+    "verification": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "host",
+            "host+verifier",
+            "strict"
+          ]
+        },
+        "max_rejections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "read": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "max_rejections",
+        "read"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "meta": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "title",
+    "intent",
+    "outcome",
+    "scope",
+    "non_goals",
+    "constraints",
+    "criteria",
+    "invariants",
+    "protect",
+    "assumptions",
+    "plan",
+    "budget",
+    "stop",
+    "autonomy",
+    "verification",
+    "execution",
+    "meta"
+  ],
+  "additionalProperties": false
+}

@@ -285,7 +285,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
     dispatches: ['admin.config.presets', 'admin.config.set-preset'],
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },
@@ -692,6 +692,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
+  },
+  {
+    name: 'spotlight',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
   },
   {
     name: 'superseded-store',

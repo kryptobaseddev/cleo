@@ -54,10 +54,15 @@ function owner() {
   return { password: 'pw', session: { id, name: id, token: createOwnerAuthVerifier('pw') } };
 }
 
-/** Owner phase: enroll and sign an approval for TASK / qaPassed. */
+/** Owner phase: enroll, commit on the default branch (T15381), and sign an approval for TASK / qaPassed. */
 async function ownerApproves(): Promise<string> {
   const enrolled = await enrollOwner(root, owner());
   if (!enrolled.ok) throw new Error(enrolled.message);
+  execFileSync('git', ['add', '.cleo/owner-settings.json'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-q', '-m', 'commit owner enrollment'], {
+    cwd: root,
+    stdio: 'ignore',
+  });
   const granted = await grantOwnerApproval(root, {
     ...owner(),
     tasks: [TASK],

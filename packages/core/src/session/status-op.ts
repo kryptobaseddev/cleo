@@ -14,8 +14,13 @@ import type { Session, TaskWorkState } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { focusSessionIdFromRead, readLiveFocus } from '../sessions/focus-state-store.js';
+import { isValidSessionId } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveSessionForRead } from '../store/session-store.js';
+import {
+  getSession,
+  resolveBoundSessionId,
+  resolveSessionForRead,
+} from '../store/session-store.js';
 
 /**
  * Get current session status.
@@ -25,12 +30,16 @@ import { resolveSessionForRead } from '../store/session-store.js';
  * the active session (T1501 / P0-5).
  *
  * @param projectRoot - Absolute path to the project root
+ * @param sessionId - Inspect this session without binding it to the caller.
  * @returns EngineResult with active session flag, session record, task work
  *   state, and `overrideCount` for the active session.
  *
  * @task T1573
  */
-export async function sessionStatus(projectRoot: string): Promise<
+export async function sessionStatus(
+  projectRoot: string,
+  sessionId?: string,
+): Promise<
   EngineResult<{
     hasActiveSession: boolean;
     session?: Session | null;
@@ -43,23 +52,39 @@ export async function sessionStatus(projectRoot: string): Promise<
      * the session is the caller's own.
      */
     unbound?: true;
+    /** On explicit reads only, the caller's own binding, if any. */
+    callerSessionId?: string | null;
   }>
 > {
   try {
+    const explicit = sessionId !== undefined;
+    const fix = 'cleo session list --all';
+    if (explicit && (typeof sessionId !== 'string' || !isValidSessionId(sessionId))) {
+      // @sync-invariant none:input-shape reject malformed read selectors before opening the store
+      return engineError('E_INVALID_INPUT', 'Invalid session ID', { fix });
+    }
     const accessor = await getTaskAccessor(projectRoot);
     // T11344 — env-first identity resolution. The CALLER's session
     // (`CLEO_SESSION_ID`) wins over the DB's most-recent active row so a
     // spawned agent's `cleo session status` reports ITS own session.
     // T12500 — read-only: an unbound caller may still SEE the newest active
     // row, but the envelope labels it `unbound: true`.
-    const read = await resolveSessionForRead(projectRoot);
+    const read = explicit
+      ? { session: await getSession(sessionId, projectRoot), unbound: false }
+      : await resolveSessionForRead(projectRoot);
     const { session: active, unbound } = read;
+    if (explicit && !active) {
+      // @sync-invariant none:local-only the requested row was absent during a read, no session was written
+      return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`, { fix });
+    }
     // T11345 — read the per-session focus_state key for the resolved session.
     // T12684: the live focus — a finished task is reported as staleFocus.
     // T12501: keyed by THE focus-key rule, the one `cleo start` writes — never
     // the newest active row's key for an unbound caller. Derived from the one
     // resolution above (same bound tiers), not resolved twice.
-    const liveFocus = await readLiveFocus(accessor, focusSessionIdFromRead(read));
+    const liveFocus = await readLiveFocus(accessor, focusSessionIdFromRead(read), undefined, {
+      adoptLegacy: !explicit,
+    });
     const focusState = liveFocus.state
       ? { ...liveFocus.state, currentTask: liveFocus.currentTask }
       : null;
@@ -77,6 +102,13 @@ export async function sessionStatus(projectRoot: string): Promise<
       taskWork: focusState,
       ...(liveFocus.staleFocus ? { staleFocus: liveFocus.staleFocus } : {}),
       overrideCount,
+      ...(explicit
+        ? {
+            callerSessionId: await resolveBoundSessionId(projectRoot, undefined, {
+              readOnly: true,
+            }),
+          }
+        : {}),
       ...(unbound ? { unbound: true as const } : {}),
     });
   } catch (err) {

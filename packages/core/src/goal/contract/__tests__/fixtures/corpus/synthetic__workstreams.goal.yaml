@@ -1,0 +1,26 @@
+schema: goal/v1
+id: demo
+title: demo goal
+intent:
+  verbatim: "x"
+outcome: the engine reports T169 evidence
+non_goals: [z]
+criteria:
+  - id: C1
+    statement: proof.txt SHALL exist
+    check: {kind: file, path: proof.txt}
+cleo:
+  tasks:
+    - id: T169
+      acs: {implemented: [AC1], testsPassed: [AC2]}
+workstreams:
+  - id: engine
+    title: the engine work
+    task: T169
+    worker: builder@macbook
+    done_when: T169 evidence is returned with atoms
+  - id: docs
+    title: the docs work
+    task: T169
+    worker: writer@macbook
+    done_when: the note carries the new block

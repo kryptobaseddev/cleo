@@ -18,6 +18,31 @@ import {
   WITHHELD_KEY,
 } from '../mvi-projection.js';
 
+it('keeps session identity and live focus intact under a large history (T15400)', () => {
+  const options = { fullView: 'cleo session status --full' };
+  const identity = {
+    hasActiveSession: true,
+    unbound: true,
+    overrideCount: 2,
+    session: { id: 'ses_123', status: 'active', taskWork: { taskId: 'T2', setAt: null } },
+    taskWork: { currentTask: 'T1' },
+  };
+  expect(capEnvelopeData(identity, options).data).toBe(identity);
+  const history = JSON.stringify({ note: '界'.repeat(10000) });
+  const large = {
+    ...identity,
+    session: { handoffJson: history, debriefJson: history, ...identity.session },
+    taskWork: { sessionNotes: Array(3000).fill('past work'), ...identity.taskWork },
+  };
+  const result = capEnvelopeData(large, options);
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject(identity);
+  expect(result.data).not.toHaveProperty('session.debriefJson');
+  expect(result.data).not.toHaveProperty('session.handoffJson');
+  expect(large.session.debriefJson).toBe(history);
+  expect(large.taskWork.sessionNotes).toHaveLength(3000);
+});
+
 it('reserves project evidence before unrelated diagnostics in the byte cap (T15163)', () => {
   const anchorInput = {
     projectAnchors: {
@@ -192,6 +217,51 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
     resume: { ...essential, registeredJobs: { ...essential.registeredJobs, preview: [] } },
   });
   expect(essential.registeredJobs.preview).toHaveLength(4);
+});
+
+it('keeps ranked memory and whole fetch commands through both startup paths (T15394)', () => {
+  const lesson = {
+    id: 'O-17',
+    rule: 'Check ownership before restarting the watcher',
+    scope: 'project',
+    _next: { fetch: 'cleo memory fetch O-17' },
+  };
+  const ref = { id: 'D42', scope: 'global', _next: { fetch: 'cleo memory fetch D42' } };
+  const input = {
+    lastSession: { handoff: { note: 'Keep the hold' } },
+    lessons: [lesson, { rule: 'history'.repeat(4000) }],
+    currentGuidance: [{ ...ref, title: '長'.repeat(2000) }],
+  };
+  const expected = { lessons: [lesson], currentGuidance: [ref], lastSession: input.lastSession };
+  const direct = capEnvelopeData(input, { fullView: 'cleo briefing --full' });
+  const nested = capEnvelopeData({ id: 's', briefing: input }, { fullView: 'cleo session show' });
+  expect(direct.data).toMatchObject(expected);
+  expect(nested.data).toMatchObject({ id: 's', briefing: expected });
+  const crowded = {
+    ...input,
+    lessons: [{ ...lesson, rule: 'a'.repeat(260) }],
+    currentGuidance: [{ ...ref, title: 'b'.repeat(245) }],
+    history: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i, true])),
+  };
+  const tight = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 680 });
+  expect(tight.data).toMatchObject({
+    lessons: [{ id: lesson.id, _next: lesson._next }],
+    currentGuidance: [ref],
+    lastSession: input.lastSession,
+  });
+  expect(tight.bytes).toBeLessThanOrEqual(680);
+  const smaller = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 370 });
+  expect(smaller.data).toMatchObject({
+    lastSession: input.lastSession,
+    _capped: { trimmed: expect.arrayContaining(['/lessons', '/currentGuidance']) },
+  });
+  expect(smaller.bytes).toBeLessThanOrEqual(370);
+  for (const key of ['lessons', 'currentGuidance']) {
+    expect(smaller.data).not.toHaveProperty(key);
+  }
+  expect(direct.bytes).toBeLessThanOrEqual(8192);
+  expect(nested.bytes).toBeLessThanOrEqual(8192);
+  expect(input.lessons).toHaveLength(2);
 });
 
 it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {

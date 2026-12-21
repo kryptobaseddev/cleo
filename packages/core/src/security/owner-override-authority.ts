@@ -20,13 +20,18 @@
  *     by default.
  * Every refusal is appended to `.cleo/audit/force-bypass.jsonl`.
  *
- * Limits: these are same-OS-user checks. They fence default and accidental
- * agent use; a process that emulates a terminal (`script`, `expect`) can mark a
- * session and pass the TTY check, and a process that writes the session row
- * directly is not stopped. The owner accepted that trade-off for a
- * password-free switch.
+ * Limits (T15381): the **owner-auth password** (which derives the enrolled
+ * Ed25519 key) is the **only owner secret**. TTY presence (`isTtyPresent`) and
+ * the `CLEO_AGENT_ROLE` fence are same-OS-user guardrails against accidental
+ * agent use, **not** authority: an agent inside a pty (such as Orca's) passes
+ * `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role
+ * fence. When an owner is enrolled (or tracked in `.cleo/owner-settings.json`
+ * on the default branch), {@link requireOwnerAuthority} and
+ * {@link resolveOwnerOverride} also refuse any tampered, unconfirmed, or
+ * default-branch-mismatched owner key state.
  *
  * @task T13790
+ * @task T15381
  */
 
 import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
@@ -124,6 +129,13 @@ export async function requireOwnerAuthority(
     return refuse(
       BRANCH_LOCK_ERROR_CODES.E_OVERRIDE_NOT_OWNER,
       `this call has no terminal: it runs inside owner-marked session ${sessionId} but not from the owner's own TTY (an agent spawned from the owner's session is not the owner).`,
+    );
+  const { judgeOwnerState } = await import('./override-cap-setting.js');
+  const ownerState = await judgeOwnerState(projectRoot);
+  if (ownerState.kind === 'tampered' || ownerState.kind === 'unconfirmed')
+    return refuse(
+      BRANCH_LOCK_ERROR_CODES.E_OVERRIDE_NOT_OWNER,
+      `owner enrollment is ${ownerState.kind}: ${ownerState.why}`,
     );
   return sessionId;
 }

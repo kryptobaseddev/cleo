@@ -377,23 +377,30 @@ export class StudioSupervisor {
 // ---------------------------------------------------------------------------
 
 /**
- * Read the `daemon.superviseStudio` flag from `~/.cleo/config.json`.
+ * Read the `daemon.superviseStudio` flag from the global CLEO `config.json`.
  *
  * Returns `true` (default on) when the flag is absent or when the config
- * file cannot be read. Callers can explicitly set `false` to disable:
+ * file cannot be read. When `globalConfigPath` is omitted, reads the canonical
+ * config path with read-only fallback to legacy locations (no disk writes).
  *
  * ```json
  * { "daemon": { "superviseStudio": false } }
  * ```
  *
- * @param globalConfigPath - Absolute path to `~/.cleo/config.json`.
+ * @param globalConfigPath - Optional explicit path to a `config.json` file.
  * @returns Whether the daemon should supervise Studio.
  */
-export async function readSuperviseStudioConfig(globalConfigPath: string): Promise<boolean> {
+export async function readSuperviseStudioConfig(globalConfigPath?: string): Promise<boolean> {
   try {
-    const raw = await readFile(globalConfigPath, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const daemonCfg = parsed['daemon'];
+    let parsed: Record<string, unknown> | null;
+    if (globalConfigPath) {
+      const raw = await readFile(globalConfigPath, 'utf-8');
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } else {
+      const { readGlobalConfigSync } = await import('../llm/global-config-migration.js');
+      parsed = readGlobalConfigSync();
+    }
+    const daemonCfg = parsed?.['daemon'];
     if (typeof daemonCfg === 'object' && daemonCfg !== null) {
       const flag = (daemonCfg as Record<string, unknown>)['superviseStudio'];
       if (typeof flag === 'boolean') return flag;
@@ -478,12 +485,18 @@ export const DEFAULT_CURATOR_CONFIG: CuratorConfig = {
  * @param globalConfigPath - Absolute path to `~/.cleo/config.json`.
  * @returns The resolved curator config (always populated).
  */
-export async function readCuratorConfig(globalConfigPath: string): Promise<CuratorConfig> {
+export async function readCuratorConfig(globalConfigPath?: string): Promise<CuratorConfig> {
   const resolved: CuratorConfig = { ...DEFAULT_CURATOR_CONFIG };
   try {
-    const raw = await readFile(globalConfigPath, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const daemonCfg = parsed['daemon'];
+    let parsed: Record<string, unknown> | null;
+    if (globalConfigPath) {
+      const raw = await readFile(globalConfigPath, 'utf-8');
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } else {
+      const { readGlobalConfigSync } = await import('../llm/global-config-migration.js');
+      parsed = readGlobalConfigSync();
+    }
+    const daemonCfg = parsed?.['daemon'];
     if (typeof daemonCfg !== 'object' || daemonCfg === null) return resolved;
     const curatorCfg = (daemonCfg as Record<string, unknown>)['curator'];
     if (typeof curatorCfg !== 'object' || curatorCfg === null) return resolved;
@@ -797,11 +810,8 @@ export async function bootstrapDaemon(
   if (typeof opts.superviseStudio === 'boolean') {
     shouldSuperviseStudio = opts.superviseStudio;
   } else {
-    // Resolve global config path: ~/.cleo/config.json
-    const { getCleoHome } = await import('../paths.js');
-    const defaultConfigPath = join(getCleoHome(), 'config.json');
-    const configPath = opts.globalConfigPath ?? defaultConfigPath;
-    shouldSuperviseStudio = await readSuperviseStudioConfig(configPath);
+    // Read-only: canonical global config path with legacy fallback (T15338).
+    shouldSuperviseStudio = await readSuperviseStudioConfig(opts.globalConfigPath);
   }
 
   let studioSupervisor: StudioSupervisor | null = null;
@@ -947,11 +957,9 @@ export async function bootstrapDaemon(
 
   // Skill curator tick (T9682) — opt-in, default off.
   // Reads `daemon.curator.enabled` + `daemon.curator.runEveryHours` from
-  // ~/.cleo/config.json. When disabled, no cron is scheduled.
+  // the canonical global config.json. When disabled, no cron is scheduled.
   {
-    const { getCleoHome } = await import('../paths.js');
-    const curatorConfigPath = opts.globalConfigPath ?? join(getCleoHome(), 'config.json');
-    const curatorCfg = await readCuratorConfig(curatorConfigPath);
+    const curatorCfg = await readCuratorConfig(opts.globalConfigPath);
 
     if (curatorCfg.enabled) {
       const expr = curatorCronExpression(curatorCfg.runEveryHours);
@@ -1275,10 +1283,8 @@ export async function getSentientDaemonStatus(projectRoot: string): Promise<Sent
     }
   }
 
-  // T1683: resolve Studio supervision flag from global config.
-  const { getCleoHome } = await import('../paths.js');
-  const globalConfigPath = join(getCleoHome(), 'config.json');
-  const supervisesStudio = await readSuperviseStudioConfig(globalConfigPath);
+  // T1683 / T15338: read Studio supervision flag read-only (canonical with legacy fallback).
+  const supervisesStudio = await readSuperviseStudioConfig();
 
   return {
     running,

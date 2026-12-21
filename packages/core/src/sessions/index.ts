@@ -31,6 +31,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
   findSessionStartConflicts,
+  getSession,
   requireOwnedSessionForEnd,
   resolveBoundSession,
   sessionLastSeenMs,
@@ -42,7 +43,7 @@ import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
 import { writeFocusState } from './focus-state-store.js';
-import { resolveParentSessionIdFromEnv } from './session-id.js';
+import { isValidSessionId, resolveParentSessionIdFromEnv } from './session-id.js';
 
 // Auto-register hook handlers
 import '../hooks/handlers/index.js';
@@ -536,13 +537,13 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
  */
 export async function sessionStatus(
   projectRoot: string,
-  _params: SessionStatusParams,
+  params: SessionStatusParams = {},
 ): Promise<Session | null> {
-  // SessionStatusParams is `Record<string, never>` per the contract — there are
-  // no fields to read. The parameter is declared to satisfy ADR-057 D1's uniform
-  // `(projectRoot, params)` Core API surface; the underscore prefix is the
-  // documented TypeScript convention for an intentionally-unused parameter
-  // required by an API contract (TS6133 honors `_`-prefix exemption).
+  if (params.sessionId !== undefined) {
+    return typeof params.sessionId === 'string' && isValidSessionId(params.sessionId)
+      ? getSession(params.sessionId, projectRoot)
+      : null;
+  }
   // T12500: the caller's BOUND session first. Only when unbound does this fall
   // back to the newest active row — acceptable here because every caller is
   // read-only (SDK `sessions.status()`, `status`) or an existence check

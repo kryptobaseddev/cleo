@@ -34,7 +34,13 @@ import {
 import { ensureInjection } from './injection.js';
 import { detectLegacyAgentOutputs, migrateAgentOutputs } from './migration/agent-outputs.js';
 import type { MbxRunner } from './orchestrate/agentmbx.js';
-import { getCleoHome, getConfigPath, getProjectRoot, resolveCleoDir } from './paths.js';
+import {
+  getCleoHome,
+  getConfigPath,
+  getGlobalConfigPath,
+  getProjectRoot,
+  resolveCleoDir,
+} from './paths.js';
 import { readProjectInfoAtDirectory } from './project-scope.js';
 import {
   createUpgradeFileJournal,
@@ -738,6 +744,51 @@ export async function runUpgrade(
     } catch {
       // Global check is best-effort
     }
+  }
+
+  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
+  try {
+    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
+      await import('./llm/global-config-migration.js');
+    if (isDryRun) {
+      if (hasPendingGlobalConfigMigration()) {
+        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
+        actions.push({
+          action: 'global_config_migration',
+          status: 'preview',
+          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
+        });
+      }
+    } else {
+      const mig = migrateGlobalConfig();
+      if (mig.migrated) {
+        const conflictNote =
+          mig.conflicts.length > 0
+            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
+            : '';
+        actions.push({
+          action: 'global_config_migration',
+          status: 'applied',
+          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
+        });
+      } else if (mig.skippedReason === 'error') {
+        actions.push({
+          action: 'global_config_migration',
+          status: 'error',
+          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
+          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
+        });
+        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
+      }
+    }
+  } catch (err) {
+    actions.push({
+      action: 'global_config_migration',
+      status: 'skipped',
+      details: 'Global config migration did not run',
+      reason: err instanceof Error ? err.message : String(err),
+      fix: 'cleo config migrate',
+    });
   }
 
   // ── Step 3b: system-tier orchestrator registration (T15166) ──────

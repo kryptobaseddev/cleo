@@ -401,6 +401,11 @@
       "import": "./dist/tasks/*.js",
       "require": "./dist/tasks/*.js"
     },
+    "./goal": {
+      "types": "./dist/goal/api.d.ts",
+      "import": "./dist/goal/api.js",
+      "require": "./dist/goal/api.js"
+    },
     "./goal/*.js": {
       "types": "./dist/goal/*.d.ts",
       "import": "./dist/goal/*.js",

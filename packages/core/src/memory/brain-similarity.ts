@@ -19,6 +19,12 @@ import { isCurrentMemoryEntry } from './eligibility.js';
 // Types
 // ============================================================================
 
+/**
+ * The `unavailable` reason when this process's SQLite library cannot load
+ * extensions, so sqlite-vec never loads (T15378).
+ */
+export const SQLITE_WITHOUT_EXTENSIONS_REASON = 'SQLite built without extension loading';
+
 export interface SimilarityResult {
   id: string;
   distance: number;
@@ -94,6 +100,11 @@ export async function searchSimilarWithStatus(
   limit?: number,
 ): Promise<SimilaritySearch> {
   if (!query?.trim()) return { results: [] };
+  // T15378: the most basic missing piece comes first; no provider can fix it.
+  const { sqliteExtensionLoadingUnsupported } = await import('../store/dual-scope-db.js');
+  if (sqliteExtensionLoadingUnsupported()) {
+    return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
+  }
   if (!isEmbeddingAvailable()) return { results: [], unavailable: 'no embedding provider' };
 
   const maxResults = limit ?? 10;
@@ -115,7 +126,12 @@ export async function searchSimilarWithStatus(
 
   // Require sqlite-vec for KNN queries
   if (!isBrainVecLoaded(projectRoot)) {
-    return { results: [], unavailable: 'sqlite-vec extension not loaded' };
+    return {
+      results: [],
+      unavailable: sqliteExtensionLoadingUnsupported()
+        ? SQLITE_WITHOUT_EXTENSIONS_REASON
+        : 'sqlite-vec extension not loaded',
+    };
   }
 
   // Run KNN query against vec0 table
