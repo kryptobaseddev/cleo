@@ -645,6 +645,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
   },
   {
+    exportName: 'doctorSpotlightCommand',
+    name: 'spotlight',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
+  },
+  {
     exportName: 'doctorSupersededStoreCommand',
     name: 'superseded-store',
     description:
