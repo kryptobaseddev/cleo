@@ -1089,9 +1089,10 @@ export async function computeBriefing(
 }
 
 /**
- * True when a local/global owner enrollment anchor exists or the repository
- * has at least one branch ref that could track `.cleo/owner-settings.json`
- * (T15381). Keeps cold/uncommitted sandboxes from loading the security module.
+ * True when a local/global owner enrollment anchor exists or git history on
+ * any ref has ever tracked `.cleo/owner-settings.json` (T15381). Keeps
+ * unenrolled repos and cold `cleo init` sandboxes from loading the security
+ * module (staying within the Gate 39 briefing module budget).
  */
 async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
   if (existsSync(join(projectRoot, '.cleo', 'owner-settings.json'))) return true;
@@ -1099,16 +1100,16 @@ async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
   if (existsSync(join(getCleoHome(), 'owner-enrollments.json'))) return true;
   const { boundedExecOptions } = await import('@cleocode/paths');
   try {
-    const refs = execFileSync(
+    const rev = execFileSync(
       'git',
-      ['for-each-ref', '--count=1', 'refs/heads', 'refs/remotes/origin'],
+      ['log', '--all', '-n', '1', '--format=%H', '--', '.cleo/owner-settings.json'],
       boundedExecOptions({
         cwd: projectRoot,
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
       }),
     );
-    return refs.trim().length > 0;
+    return rev.trim().length > 0;
   } catch {
     return false;
   }
