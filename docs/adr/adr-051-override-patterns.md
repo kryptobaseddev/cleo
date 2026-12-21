@@ -13,8 +13,16 @@ ADR-051 ("Evidence-Based Gate Integrity") establishes that every task completion
 **ADR-051 override requires**:
 1. A valid reason (not arbitrary)
 2. An audit trail (all overrides logged to `.cleo/audit/force-bypass.jsonl`)
-3. Owner-level authorization (via environment variable)
+3. Owner-level authorization (via environment variable, or an R1 owner-signed approval)
 4. Documentation (reason must be captured)
+
+> **Authority root (T15381):** The owner-auth password that derives the enrolled Ed25519 key
+> (pinned in tracked `.cleo/owner-settings.json` on the default branch) is the **only owner
+> secret**. TTY presence (`isTtyPresent`) and `CLEO_AGENT_ROLE` are guardrails against
+> accidental agent use, **not** authority — an agent inside a pty (such as Orca's) passes the
+> TTY check, and a shell without `CLEO_AGENT_ROLE` passes the role fence. Owner-authority checks
+> refuse any key differing from tracked `.cleo/owner-settings.json` on the default branch and
+> any unconfirmed password-free reset.
 
 ### Trigger Conditions
 

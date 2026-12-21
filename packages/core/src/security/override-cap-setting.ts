@@ -3,47 +3,54 @@
  * 2026-10-16): `evidence.overrideCapPerSession` replaces the fixed cap of 10
  * per session, and ONLY the owner may change it.
  *
- * ## Threat model
+ * ## Threat model (updated T15381)
  *
- * An agent running as the same OS user can rewrite any local file, so no
- * local check is tamper-proof. The goal is narrower and achievable: an agent
- * cannot raise the cap through the supported path, and cannot raise it
- * silently. Tampering is detectable, not preventable.
+ * The **owner-auth password** (which derives the enrolled Ed25519 key via
+ * scrypt) is the **only owner secret**. TTY presence (`isTtyPresent`) and the
+ * `CLEO_AGENT_ROLE` fence are same-OS-user guardrails against accidental agent
+ * use, **not** authority: an agent running in a pty (such as Orca's) passes
+ * `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role
+ * fence.
  *
- * ## Enrollment (explicit, owner-only, anchored twice)
+ * An agent running as the same OS user also has filesystem access to both
+ * `.cleo/owner-settings.json` and `<cleoHome>/owner-enrollments.json`. To stop
+ * an agent from re-keying the owner by deleting both local anchors:
+ *  - Every owner-authority check (`judgeOwnerState`, `verifyOwnerAuthorityKey`,
+ *    overrides, approvals, release authorizations, `goals.owner.*`, delegation)
+ *    refuses any key that differs from the pubkey in tracked
+ *    `.cleo/owner-settings.json` on the default branch.
+ *  - A password-free reset (`resetFrom` unconfirmed) never produces a key that
+ *    owner-authority checks accept until tracked `.cleo/owner-settings.json` on
+ *    the default branch matches and the owner runs `cleo config owner-enroll --confirm`.
+ *  - Both `cleo doctor` and `cleo briefing` report any owner key change or
+ *    unconfirmed reset as FAIL until confirmed.
+ *
+ * ## Enrollment (explicit, owner-only, anchored in git default branch + global store)
  *
  * `cleo config owner-enroll` (never a side effect of a set) derives an Ed25519
  * key from the owner-auth password (scrypt over a fresh per-project salt) and
  * records its public key in two places a single file edit cannot reset:
  *  - `.cleo/owner-settings.json`, which is tracked in git like
- *    `.cleo/project.json` (ADR-094), so a delete or forge shows in
- *    `git status` and PR diffs;
+ *    `.cleo/project.json` (ADR-094), so the default branch pins the owner key
+ *    and a delete or forge shows in `git status` and PR diffs;
  *  - the global store (`<cleoHome>/owner-enrollments.json`), keyed by project
  *    id, with when, which session and which terminal enrolled it.
  * Re-enrolling over an existing record needs `--reset`, which is audited.
- * `cleo doctor` reports the enrollment and any mismatch.
- *
- * ## Who may enroll or set
- *
- * T1118 L4 as built: not a restricted agent role, stdin and stderr a TTY, and
- * the password typed now matching the bound session's owner-auth verifier
- * (`cleo session start --scope global --name owner --owner-auth`). A pty
- * (`script`) passes the TTY check, so an agent CAN enroll in a project that has
- * no enrollment yet — which is why enrollment is explicit, recorded with its
- * terminal, and shown by `cleo doctor` and git.
+ * `cleo doctor` and `cleo briefing` report any mismatch or unconfirmed key change.
  *
  * ## Reading
  *
- * The cap is the sealed value only when the project file and the global record
- * agree on the key and the seal verifies. A missing or unreadable file with a
- * global record, a file with no global record, a key mismatch or a bad seal
- * each fall back to {@link DEFAULT_OVERRIDE_CAP_PER_SESSION}, with a warning and
- * an audit line in `.cleo/audit/force-bypass.jsonl`. Every set and every
- * refused attempt is audited there with the old and new value. Who may use
- * `CLEO_OWNER_OVERRIDE=1` at all is decided by `owner-override-authority.ts`
- * (T13790).
+ * The cap is the sealed value only when the project file, the global record,
+ * and (when tracked) `.cleo/owner-settings.json` on the default branch agree
+ * on the key, the enrollment is confirmed, and the seal verifies. Any mismatch,
+ * unconfirmed reset, or bad seal falls back to {@link DEFAULT_OVERRIDE_CAP_PER_SESSION},
+ * with a warning and an audit line in `.cleo/audit/force-bypass.jsonl`. Every
+ * set and every refused attempt is audited there with the old and new value.
+ * Who may use `CLEO_OWNER_OVERRIDE=1` at all is decided by
+ * `owner-override-authority.ts` (T13790, T15381).
  *
  * @task T13787
+ * @task T15381
  */
 
 import { execFileSync } from 'node:child_process';
@@ -161,7 +168,7 @@ export interface OwnerCaller {
   session: { id: string; name: string | null; token: string | null } | null;
 }
 
-/** The enrollment state `cleo doctor` reports. */
+/** The enrollment state `cleo doctor` and `cleo briefing` report. */
 export interface OwnerEnrollmentStatus {
   status: 'none' | 'enrolled' | 'unconfirmed' | 'tampered';
   message: string;
@@ -170,6 +177,8 @@ export interface OwnerEnrollmentStatus {
   sessionId?: string | null;
   tty?: string | null;
   parent?: string | null;
+  /** Default-branch tracked `.cleo/owner-settings.json` anchor when it differs or is missing locally (T15381). */
+  defaultBranch?: { ref: string; fingerprint: string };
   cap: number;
   /**
    * Why the owner should look (review-2253 round 2): a recent enrollment, a
@@ -177,6 +186,34 @@ export interface OwnerEnrollmentStatus {
    */
   warnings: string[];
 }
+
+/** What tracked `.cleo/owner-settings.json` on the default branch says (T15381). */
+export type DefaultBranchOwnerAnchor =
+  | { state: 'none' }
+  | { state: 'present'; ref: string; ownerPubkey: string; fingerprint: string }
+  | { state: 'invalid'; ref: string; why: string };
+
+/**
+ * Outcome of verifying a project's owner enrollment (and optional presented key)
+ * against the default-branch anchor and confirmation state (T15381).
+ */
+export type OwnerAuthorityKeyCheck =
+  | {
+      ok: true;
+      ownerPubkey: string;
+      fingerprint: string;
+      /** Default-branch ref pinning `.cleo/owner-settings.json`, or null when untracked there. */
+      defaultBranchRef: string | null;
+    }
+  | {
+      ok: false;
+      code:
+        | 'E_OWNER_NOT_ENROLLED'
+        | 'E_OWNER_SETTINGS_TAMPERED'
+        | 'E_OWNER_ENROLLMENT_UNCONFIRMED'
+        | 'E_OWNER_KEY_MISMATCH';
+      message: string;
+    };
 
 /** An enrollment younger than this is reported as a doctor WARN. */
 const RECENT_ENROLLMENT_MS = 7 * 24 * 60 * 60 * 1000;
@@ -258,6 +295,125 @@ function settingsHistory(projectRoot: string): 'none' | 'present' | 'unavailable
   ]);
   if (log === null) return 'unavailable';
   return log === '' ? 'none' : 'present';
+}
+
+/**
+ * Resolve the repository's default branch ref without consulting editable
+ * `.cleo/config.json` or the current feature branch `HEAD` (T15381).
+ *
+ * Prefers remote tracking refs (`origin/HEAD`, `origin/main`, `origin/master`)
+ * over local branch refs (`main`, `master`).
+ */
+function resolveDefaultBranchRef(
+  projectRoot: string,
+): { fullRef: string; displayRef: string } | null {
+  const git = (args: string[]): string | null => {
+    try {
+      return execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
+    } catch {
+      return null;
+    }
+  };
+  if (git(['rev-parse', '--is-inside-work-tree']) !== 'true') return null;
+  const originHead = git(['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']);
+  if (originHead && git(['rev-parse', '--verify', '--quiet', originHead]) !== null) {
+    return { fullRef: originHead, displayRef: originHead.replace(/^refs\/remotes\//, '') };
+  }
+  for (const fullRef of ['refs/remotes/origin/main', 'refs/remotes/origin/master']) {
+    if (git(['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
+      return { fullRef, displayRef: fullRef.replace(/^refs\/remotes\//, '') };
+    }
+  }
+  for (const fullRef of ['refs/heads/main', 'refs/heads/master']) {
+    if (git(['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
+      return { fullRef, displayRef: fullRef.replace(/^refs\/heads\//, '') };
+    }
+  }
+  return null;
+}
+
+/**
+ * Read the enrolled owner pubkey from tracked `.cleo/owner-settings.json` on
+ * the repository's default branch (T15381).
+ *
+ * Returns `none` outside a git work tree, when no default branch exists yet, or
+ * when `.cleo/owner-settings.json` is not tracked on the default branch.
+ * Returns `invalid` when the tracked file exists on the default branch but
+ * cannot be read or parsed (fail closed).
+ *
+ * @param projectRoot - Project root.
+ * @returns The default-branch owner key anchor, `none`, or `invalid`.
+ * @task T15381
+ */
+export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBranchOwnerAnchor {
+  const resolved = resolveDefaultBranchRef(projectRoot);
+  if (resolved === null) return { state: 'none' };
+  const git = (args: string[]): string | null => {
+    try {
+      return execFileSync(
+        'git',
+        args,
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      );
+    } catch {
+      return null;
+    }
+  };
+  const listed = git([
+    'ls-tree',
+    '-r',
+    '--name-only',
+    resolved.fullRef,
+    '--',
+    '.cleo/owner-settings.json',
+  ]);
+  if (listed === null)
+    return {
+      state: 'invalid',
+      ref: resolved.displayRef,
+      why: `git could not inspect .cleo/owner-settings.json on ${resolved.displayRef}`,
+    };
+  if (listed.trim() === '') return { state: 'none' };
+  const raw = git(['show', `${resolved.fullRef}:.cleo/owner-settings.json`]);
+  if (raw === null)
+    return {
+      state: 'invalid',
+      ref: resolved.displayRef,
+      why: `git could not read .cleo/owner-settings.json on ${resolved.displayRef}`,
+    };
+  try {
+    const parsed = JSON.parse(raw) as Partial<OwnerSettingsFile>;
+    if (typeof parsed.ownerPubkey !== 'string' || parsed.ownerPubkey.length === 0)
+      return {
+        state: 'invalid',
+        ref: resolved.displayRef,
+        why: 'it has no enrolled owner key',
+      };
+    return {
+      state: 'present',
+      ref: resolved.displayRef,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprint: fingerprintOf(parsed.ownerPubkey),
+    };
+  } catch (err) {
+    return {
+      state: 'invalid',
+      ref: resolved.displayRef,
+      why: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function settingsPath(projectRoot: string): string {
@@ -481,34 +637,80 @@ export async function writeSealedOwnerSetting(
 }
 
 /**
- * The project's owner state, judged without auditing: the sealed cap, or why
- * stored state is ignored. The standing release authorization (T14141) trusts
- * a grant only when this is `ok`.
+ * The project's owner state, judged without auditing: `none`, `ok` (confirmed
+ * and matching tracked `.cleo/owner-settings.json` on the default branch when
+ * present), `unconfirmed` (replaced without proof of the previous owner), or
+ * `tampered` (missing/mismatched anchors, bad seal, or key differing from the
+ * tracked default branch).
+ *
+ * Every owner-authority check (overrides, owner approvals, release
+ * authorizations, `goals.owner.*`, delegation) trusts a key ONLY when this
+ * returns `ok` (T15381).
  *
  * @param projectRoot - Project root.
- * @returns `none`, `ok` with the enrollment, or `tampered` with why.
+ * @returns `none`, `ok`, `unconfirmed`, or `tampered` with why.
  * @task T13787
+ * @task T15381
  */
-export async function judgeOwnerState(
-  projectRoot: string,
-): Promise<
+export async function judgeOwnerState(projectRoot: string): Promise<
   | { kind: 'none' }
-  | { kind: 'ok'; file: OwnerSettingsFile; global: GlobalEnrollment; cap: number | null }
-  | { kind: 'tampered'; why: string }
+  | {
+      kind: 'ok';
+      file: OwnerSettingsFile;
+      global: GlobalEnrollment;
+      cap: number | null;
+      defaultBranchRef: string | null;
+    }
+  | {
+      kind: 'unconfirmed';
+      file: OwnerSettingsFile;
+      global: GlobalEnrollment;
+      cap: number | null;
+      why: string;
+      defaultBranch?: { ref: string; ownerPubkey: string; fingerprint: string };
+    }
+  | {
+      kind: 'tampered';
+      why: string;
+      defaultBranch?: { ref: string; ownerPubkey: string; fingerprint: string };
+    }
 > {
   const read = readSettings(projectRoot);
   const global = readGlobal(projectRoot);
-  if (read.state === 'absent')
-    return global
+  const defaultBranch = readDefaultBranchOwnerSettings(projectRoot);
+  if (defaultBranch.state === 'invalid')
+    return {
+      kind: 'tampered',
+      why: `tracked .cleo/owner-settings.json on ${defaultBranch.ref} is unreadable (${defaultBranch.why})`,
+    };
+  const anchor =
+    defaultBranch.state === 'present'
       ? {
-          kind: 'tampered',
-          why: `.cleo/owner-settings.json is missing, but the global store records owner key ${global.fingerprint} for this project (deleted? restore it from git, or the owner re-enrolls with \`${OWNER_ENROLL_COMMAND} --reset\`)`,
+          ref: defaultBranch.ref,
+          ownerPubkey: defaultBranch.ownerPubkey,
+          fingerprint: defaultBranch.fingerprint,
         }
-      : { kind: 'none' };
+      : undefined;
+  if (read.state === 'absent') {
+    if (global)
+      return {
+        kind: 'tampered',
+        why: `.cleo/owner-settings.json is missing, but the global store records owner key ${global.fingerprint} for this project (deleted? restore it from git, or the owner re-enrolls with \`${OWNER_ENROLL_COMMAND} --reset\`)`,
+        ...(anchor ? { defaultBranch: anchor } : {}),
+      };
+    if (anchor)
+      return {
+        kind: 'tampered',
+        why: `.cleo/owner-settings.json is missing, but tracked .cleo/owner-settings.json on ${anchor.ref} pins owner key ${anchor.fingerprint} (deleted? restore it from git, or the owner re-enrolls with \`${OWNER_ENROLL_COMMAND} --reset\`)`,
+        defaultBranch: anchor,
+      };
+    return { kind: 'none' };
+  }
   if (read.state === 'bad')
     return {
       kind: 'tampered',
       why: `.cleo/owner-settings.json is unreadable (${read.why}); restore it from git, or the owner re-enrolls with \`${OWNER_ENROLL_COMMAND} --reset\``,
+      ...(anchor ? { defaultBranch: anchor } : {}),
     };
   const file = read.file;
   const fp = fingerprintOf(file.ownerPubkey);
@@ -516,38 +718,122 @@ export async function judgeOwnerState(
     return {
       kind: 'tampered',
       why: `.cleo/owner-settings.json names owner key ${fp}, which the global store never enrolled for this project (forged or copied in?)`,
+      ...(anchor ? { defaultBranch: anchor } : {}),
     };
   if (global.ownerPubkey !== file.ownerPubkey)
     return {
       kind: 'tampered',
       why: `.cleo/owner-settings.json names owner key ${fp}, but the global store enrolled ${global.fingerprint} for this project`,
+      ...(anchor ? { defaultBranch: anchor } : {}),
     };
   const entry = file.settings[OVERRIDE_CAP_SETTING];
-  if (!entry) return { kind: 'ok', file, global, cap: null };
-  const { verifyAuditLine } = await import('../identity/cleo-identity.js');
-  const valid =
-    Number.isInteger(entry.value) &&
-    entry.value >= 1 &&
-    entry.value <= MAX_OVERRIDE_CAP_PER_SESSION &&
-    typeof entry.sig === 'string' &&
-    (await verifyAuditLine(
-      sealPayload(OVERRIDE_CAP_SETTING, entry.value, entry.setAt, file.salt, file.ownerPubkey),
-      entry.sig,
-      file.ownerPubkey,
-    ));
-  if (!valid)
+  let cap: number | null = null;
+  if (entry) {
+    const { verifyAuditLine } = await import('../identity/cleo-identity.js');
+    const valid =
+      Number.isInteger(entry.value) &&
+      entry.value >= 1 &&
+      entry.value <= MAX_OVERRIDE_CAP_PER_SESSION &&
+      typeof entry.sig === 'string' &&
+      (await verifyAuditLine(
+        sealPayload(OVERRIDE_CAP_SETTING, entry.value, entry.setAt, file.salt, file.ownerPubkey),
+        entry.sig,
+        file.ownerPubkey,
+      ));
+    if (!valid)
+      return {
+        kind: 'tampered',
+        why: `${OVERRIDE_CAP_SETTING} in .cleo/owner-settings.json is not sealed by the enrolled owner key (edited by hand?)`,
+        ...(anchor ? { defaultBranch: anchor } : {}),
+      };
+    cap = entry.value;
+  }
+  const keyDiffersFromDefaultBranch =
+    anchor !== undefined && file.ownerPubkey !== anchor.ownerPubkey;
+  if (global.resetFrom) {
+    const why = keyDiffersFromDefaultBranch
+      ? `owner key ${global.fingerprint} differs from tracked .cleo/owner-settings.json on ${anchor.ref} (${anchor.fingerprint}) and replaced an earlier enrollment without proof of the previous owner (${global.resetFrom}); update tracked .cleo/owner-settings.json on ${anchor.ref} and confirm with \`${OWNER_ENROLL_COMMAND} --confirm\``
+      : `owner key ${global.fingerprint} replaced an earlier enrollment without proof of the previous owner (${global.resetFrom}); confirm with \`${OWNER_ENROLL_COMMAND} --confirm\``;
+    return {
+      kind: 'unconfirmed',
+      file,
+      global,
+      cap,
+      why,
+      ...(keyDiffersFromDefaultBranch ? { defaultBranch: anchor } : {}),
+    };
+  }
+  if (keyDiffersFromDefaultBranch)
     return {
       kind: 'tampered',
-      why: `${OVERRIDE_CAP_SETTING} in .cleo/owner-settings.json is not sealed by the enrolled owner key (edited by hand?)`,
+      why: `owner key ${fp} differs from tracked .cleo/owner-settings.json on ${anchor.ref} (${anchor.fingerprint}); owner-authority checks refuse any key that differs from the default branch until tracked .cleo/owner-settings.json on ${anchor.ref} matches`,
+      defaultBranch: anchor,
     };
-  return { kind: 'ok', file, global, cap: entry.value };
+  return { kind: 'ok', file, global, cap, defaultBranchRef: anchor?.ref ?? null };
+}
+
+/**
+ * Verify that `projectRoot` has a confirmed owner enrollment matching tracked
+ * `.cleo/owner-settings.json` on the default branch, and — when
+ * `presentedPubkey` is supplied — that it equals that enrolled owner public key
+ * (T15381).
+ *
+ * Shared owner-authority root check for overrides, owner approvals, release
+ * authorizations, `goals.owner.*`, and delegation. A password-free reset
+ * (`resetFrom` unconfirmed) or any key differing from the tracked default
+ * branch pubkey is always refused.
+ *
+ * @param projectRoot - Project root.
+ * @param presentedPubkey - Optional hex public key presented by a signed record or caller.
+ * @returns Ok with the authoritative owner pubkey, or a refusal with code and reason.
+ * @task T15381
+ */
+export async function verifyOwnerAuthorityKey(
+  projectRoot: string,
+  presentedPubkey?: string,
+): Promise<OwnerAuthorityKeyCheck> {
+  const state = await judgeOwnerState(projectRoot);
+  if (state.kind === 'none')
+    return {
+      ok: false,
+      // @sync-invariant none:local-only owner authority check refuses before any write
+      code: 'E_OWNER_NOT_ENROLLED',
+      message: `No owner is enrolled for this project; the owner enrolls first with \`${OWNER_ENROLL_COMMAND}\`.`,
+    };
+  if (state.kind === 'tampered')
+    return {
+      ok: false,
+      // @sync-invariant none:local-only owner authority check refuses before any write
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+      message: `Owner settings are not usable: ${state.why}`,
+    };
+  if (state.kind === 'unconfirmed')
+    return {
+      ok: false,
+      // @sync-invariant none:local-only owner authority check refuses before any write
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+      message: `Owner enrollment is unconfirmed: ${state.why}`,
+    };
+  if (presentedPubkey !== undefined && presentedPubkey !== state.file.ownerPubkey)
+    return {
+      ok: false,
+      // @sync-invariant none:local-only owner authority check refuses before any write
+      code: 'E_OWNER_KEY_MISMATCH',
+      message: `Owner key ${fingerprintOf(presentedPubkey)} differs from the enrolled owner key ${state.global.fingerprint}${state.defaultBranchRef ? ` pinned in tracked .cleo/owner-settings.json on ${state.defaultBranchRef}` : ''}.`,
+    };
+  return {
+    ok: true,
+    ownerPubkey: state.file.ownerPubkey,
+    fingerprint: state.global.fingerprint,
+    defaultBranchRef: state.defaultBranchRef,
+  };
 }
 
 /**
  * The per-session override cap in force for a project: the owner's sealed
  * `evidence.overrideCapPerSession`, or {@link DEFAULT_OVERRIDE_CAP_PER_SESSION}.
- * Stored state that is missing, unanchored, mismatched or unsealed is ignored,
- * warned about and audited (see the module doc).
+ * Stored state that is missing, unanchored, mismatched, unconfirmed or unsealed
+ * is ignored, warned about and audited (see the module doc).
  *
  * @param projectRoot - Project root.
  * @returns The cap, its source, and a warning when stored state was ignored.
@@ -555,10 +841,10 @@ export async function judgeOwnerState(
  */
 export async function resolveOverrideCap(projectRoot: string): Promise<OverrideCapResolution> {
   const state = await judgeOwnerState(projectRoot);
-  // T13829: an enrollment that replaced another without proof of the previous
-  // owner sets no cap until the owner confirms it.
-  if (state.kind === 'ok' && state.global.resetFrom) {
-    const warning = `owner key ${state.global.fingerprint} replaced an earlier enrollment without proof of the previous owner (${state.global.resetFrom}); ${OVERRIDE_CAP_SETTING} falls back to ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until \`${OWNER_ENROLL_COMMAND} --confirm\`.`;
+  // T13829 / T15381: an enrollment that replaced another without proof of the
+  // previous owner sets no cap until confirmed (and aligned with default branch).
+  if (state.kind === 'unconfirmed') {
+    const warning = `${state.why}; ${OVERRIDE_CAP_SETTING} falls back to ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until \`${OWNER_ENROLL_COMMAND} --confirm\`.`;
     // Audited once per unconfirmed state, not on every read.
     const stateKey = `${state.global.fingerprint}:${state.global.resetFrom}:${state.global.enrolledAt}`;
     if (state.global.unconfirmedAudited !== stateKey) {
@@ -582,12 +868,14 @@ export async function resolveOverrideCap(projectRoot: string): Promise<OverrideC
 }
 
 /**
- * The project's owner enrollment for `cleo doctor`: none, enrolled (with
- * fingerprint, when, which session and terminal), or tampered (why).
+ * The project's owner enrollment for `cleo doctor` and `cleo briefing`: none,
+ * enrolled (with fingerprint, when, which session and terminal), unconfirmed,
+ * or tampered (why).
  *
  * @param projectRoot - Project root.
  * @returns The status, with the cap in force.
  * @task T13787
+ * @task T15381
  */
 export async function ownerEnrollmentStatus(projectRoot: string): Promise<OwnerEnrollmentStatus> {
   const state = await judgeOwnerState(projectRoot);
@@ -602,28 +890,49 @@ export async function ownerEnrollmentStatus(projectRoot: string): Promise<OwnerE
     return {
       status: 'tampered',
       message: `Owner settings ignored: ${state.why}. ${OVERRIDE_CAP_SETTING} is ${DEFAULT_OVERRIDE_CAP_PER_SESSION}.`,
+      ...(state.defaultBranch
+        ? {
+            defaultBranch: {
+              ref: state.defaultBranch.ref,
+              fingerprint: state.defaultBranch.fingerprint,
+            },
+          }
+        : {}),
       cap: DEFAULT_OVERRIDE_CAP_PER_SESSION,
       warnings: [],
     };
-  const g = state.global;
-  const cap = state.cap ?? DEFAULT_OVERRIDE_CAP_PER_SESSION;
-  if (g.resetFrom)
+  if (state.kind === 'unconfirmed') {
+    const g = state.global;
+    const branchNote = state.defaultBranch
+      ? ` Tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} still pins owner key ${state.defaultBranch.fingerprint}; update ${state.defaultBranch.ref} before confirming.`
+      : '';
     return {
       status: 'unconfirmed',
       message:
         `Owner key ${g.fingerprint} replaced an earlier enrollment WITHOUT proof of the previous owner ` +
         `(${g.resetFrom}) at ${g.enrolledAt}, by session ${g.sessionId ?? 'unknown'} on tty ${g.tty ?? 'unknown'} ` +
-        `(parent ${g.parent ?? 'unknown'}); ${OVERRIDE_CAP_SETTING} stays ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until confirmed. If you did this, confirm it with ` +
+        `(parent ${g.parent ?? 'unknown'}); owner-authority checks refuse this key and ${OVERRIDE_CAP_SETTING} stays ${DEFAULT_OVERRIDE_CAP_PER_SESSION} until confirmed.${branchNote} If you did this, confirm it with ` +
         `\`${OWNER_ENROLL_COMMAND} --confirm\`; if not, restore .cleo/owner-settings.json from git and re-enroll. ` +
-        'An agent that did the reset could also confirm it: this is visibility, not prevention.',
+        'The password is the only owner secret (TTY and role are not authority): visibility, not prevention on untracked trees.',
       fingerprint: g.fingerprint,
       enrolledAt: g.enrolledAt,
       sessionId: g.sessionId,
       tty: g.tty,
       parent: g.parent,
+      ...(state.defaultBranch
+        ? {
+            defaultBranch: {
+              ref: state.defaultBranch.ref,
+              fingerprint: state.defaultBranch.fingerprint,
+            },
+          }
+        : {}),
       cap: DEFAULT_OVERRIDE_CAP_PER_SESSION,
       warnings: [],
     };
+  }
+  const g = state.global;
+  const cap = state.cap ?? DEFAULT_OVERRIDE_CAP_PER_SESSION;
   const enrolledMs = Date.parse(g.enrolledAt);
   const warnings = [
     ...(Number.isFinite(enrolledMs) && Date.now() - enrolledMs < RECENT_ENROLLMENT_MS
@@ -779,10 +1088,12 @@ export async function enrollOwner(
       resetFrom = fileThere ? 'tampered' : 'fresh-after-removal';
     }
   } else if (!existing && !fileThere) {
-    // Both anchors gone: git history decides whether a plain enroll replaces an
-    // owner it never proved (present), or cannot tell (unavailable).
+    // Both anchors gone: tracked default-branch enrollment or git history
+    // decides whether a plain enroll replaces an owner it never proved
+    // (present), or cannot tell (unavailable).
+    const defaultBranch = readDefaultBranchOwnerSettings(projectRoot);
     const history = settingsHistory(projectRoot);
-    if (history === 'present') resetFrom = 'fresh-after-removal';
+    if (defaultBranch.state !== 'none' || history === 'present') resetFrom = 'fresh-after-removal';
     else if (history === 'unavailable') resetFrom = 'history-unavailable';
   }
   const salt = randomBytes(16).toString('hex');
@@ -824,14 +1135,17 @@ export async function enrollOwner(
 
 /**
  * Confirm an enrollment that replaced another without proof of the previous
- * owner (review-2253 round 3): the owner proves the CURRENT key's password and
- * the `resetFrom` mark that makes `cleo doctor` FAIL is cleared, audited. An
- * agent that did the reset could confirm it too — visibility, not prevention.
+ * owner (review-2253 round 3, hardened T15381): the owner proves the CURRENT
+ * key's password AND, when tracked `.cleo/owner-settings.json` exists on the
+ * default branch, the tracked default-branch pubkey must already match the
+ * enrolled key before confirmation is accepted. Only then is the `resetFrom`
+ * mark cleared, audited.
  *
  * @param projectRoot - Project root.
  * @param caller - The password typed at the TTY and the bound session.
  * @returns The confirmed key's fingerprint, or why it was refused.
  * @task T13787
+ * @task T15381
  */
 export async function confirmOwnerEnrollment(
   projectRoot: string,
@@ -845,11 +1159,17 @@ export async function confirmOwnerEnrollment(
   const check = ownerCheck(caller);
   if (!check.ok) return refuse(check.code, check.message);
   const state = await judgeOwnerState(projectRoot);
-  if (state.kind !== 'ok')
+  if (state.kind === 'none' || state.kind === 'tampered')
     return refuse(
       // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
       'E_OWNER_SETTINGS_TAMPERED',
       state.kind === 'tampered' ? `${state.why}.` : 'No owner is enrolled for this project.',
+    );
+  if (state.kind === 'unconfirmed' && state.defaultBranch)
+    return refuse(
+      // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
+      'E_OWNER_KEY_MISMATCH_DEFAULT_BRANCH',
+      `Owner key ${state.global.fingerprint} differs from tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} (${state.defaultBranch.fingerprint}). Update tracked .cleo/owner-settings.json on ${state.defaultBranch.ref} before confirming, or restore it from ${state.defaultBranch.ref}.`,
     );
   if ((await ownerKey(caller.password, state.file.salt)).pubkeyHex !== state.file.ownerPubkey)
     return refuse(
@@ -917,11 +1237,15 @@ export async function setOwnerOverrideCap(
       `No owner is enrolled for this project; the owner enrolls first with \`${OWNER_ENROLL_COMMAND}\`.`,
     );
   const state = await judgeOwnerState(projectRoot);
-  if (state.kind !== 'ok')
+  if (
+    state.kind === 'none' ||
+    state.kind === 'tampered' ||
+    (state.kind === 'unconfirmed' && state.defaultBranch)
+  )
     return refuse(
       // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
       'E_OWNER_SETTINGS_TAMPERED',
-      `${state.kind === 'tampered' ? state.why : 'owner settings are not usable'}.`,
+      `${state.kind === 'tampered' || state.kind === 'unconfirmed' ? state.why : 'owner settings are not usable'}.`,
     );
   const file = state.file;
   const key = await ownerKey(input.password, file.salt);

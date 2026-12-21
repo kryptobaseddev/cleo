@@ -371,6 +371,21 @@ export interface SessionBriefing {
    */
   docsContext?: BriefingDocsContext;
   /**
+   * Owner authority failure state (T15381): present only when the project's
+   * owner key differs from tracked `.cleo/owner-settings.json` on the default
+   * branch, is unconfirmed after a password-free reset, or is tampered.
+   * Absent when no owner is enrolled or the enrolled key is confirmed and
+   * matches the default branch.
+   */
+  ownerAuthority?: {
+    status: 'fail';
+    reason: 'unconfirmed' | 'tampered';
+    message: string;
+    fingerprint?: string;
+    defaultBranchRef?: string;
+    defaultBranchFingerprint?: string;
+  };
+  /**
    * Contract violations detected during briefing computation (T1905 / BBTT-W1-3).
    *
    * Present when a `BriefingFieldContract` is evaluated and at least one violation
@@ -920,6 +935,33 @@ export async function computeBriefing(
     );
   }
 
+  // T15381: report any owner key change, unconfirmed reset, or tampered owner
+  // enrollment as FAIL in briefing (matching `cleo doctor`) until tracked
+  // `.cleo/owner-settings.json` on the default branch matches and the owner
+  // confirms it. Silent when healthy or unenrolled.
+  let ownerAuthority: SessionBriefing['ownerAuthority'];
+  try {
+    const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
+    const owner = await ownerEnrollmentStatus(projectRoot);
+    if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
+      ownerAuthority = {
+        status: 'fail',
+        reason: owner.status,
+        message: owner.message,
+        ...(owner.fingerprint ? { fingerprint: owner.fingerprint } : {}),
+        ...(owner.defaultBranch
+          ? {
+              defaultBranchRef: owner.defaultBranch.ref,
+              defaultBranchFingerprint: owner.defaultBranch.fingerprint,
+            }
+          : {}),
+      };
+      warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
+    }
+  } catch {
+    // Best-effort — briefing must never fail on an unreadable owner store.
+  }
+
   // T13666: the brief codebase map, when `lean.map` is on (opt-in: it costs
   // up to ~2,000 characters per briefing). Nexus graph only: a briefing never
   // walks the tree. Best-effort.
@@ -967,6 +1009,7 @@ export async function computeBriefing(
     ...(bundle && { bundle }),
     ...(docsContext && { docsContext }),
     ...(codebaseMap && { codebaseMap }),
+    ...(ownerAuthority && { ownerAuthority }),
   };
 
   // T1905 / BBTT-W1-3: Evaluate default briefing contract.
