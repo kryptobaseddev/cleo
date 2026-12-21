@@ -1161,5 +1161,35 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
+  // A newer worker can obscure an older blocker. Use only spare bytes after all mandatory fields fit.
+  const last = result['lastSession'];
+  const project = isRecord(data) ? data['projectHandoff'] : undefined;
+  if (
+    isRecord(last) &&
+    typeof last['endedAt'] === 'string' &&
+    !('projectHandoff' in result) &&
+    isRecord(project) &&
+    Array.isArray(project['workstreams'])
+  ) {
+    const end = Date.parse(last['endedAt']);
+    const prior = project['workstreams'].find(
+      (row) =>
+        isRecord(row) &&
+        typeof row['sessionId'] === 'string' &&
+        typeof row['endedAt'] === 'string' &&
+        Date.parse(row['endedAt']) < end &&
+        isRecord(row['continuation']) &&
+        Array.isArray(row['continuation']['blockers']) &&
+        row['continuation']['blockers'].length > 0,
+    );
+    if (prior) {
+      const { sessionId, note, nextAction, continuation } = prior;
+      const preview = {
+        ...result,
+        historicalHandoff: { sessionId, note, nextAction, blockers: [...continuation.blockers] },
+      };
+      if (jsonBytes(preview) <= capBytes) result = preview;
+    }
+  }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }

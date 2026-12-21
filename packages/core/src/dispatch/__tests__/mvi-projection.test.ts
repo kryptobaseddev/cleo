@@ -239,6 +239,56 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
   expect(input.lessons).toHaveLength(2);
 });
 
+it('keeps a prior written blocker beside a later handoff only when it fits (T15409)', () => {
+  const lastSession = { endedAt: '2026-12-21T12:02:00Z', handoff: { note: 'Worker stopped' } };
+  const prior = {
+    sessionId: 'earlier',
+    endedAt: '2026-12-21T12:01:00Z',
+    note: 'Hold this change',
+    nextAction: 'Read review',
+    continuation: { blockers: ['Wait for CI'] },
+  };
+  const briefing = {
+    lastSession,
+    projectHandoff: {
+      workstreams: [
+        {
+          ...prior,
+          sessionId: 'last',
+          endedAt: lastSession.endedAt,
+          continuation: { blockers: ['Current'] },
+        },
+        prior,
+      ],
+    },
+    // Short values force the essential projection without making a giant fixture.
+    ...Object.fromEntries(Array.from({ length: 300 }, (_, i) => ['h' + i, 1])),
+  };
+  const expected = {
+    lastSession,
+    historicalHandoff: {
+      sessionId: 'earlier',
+      note: prior.note,
+      nextAction: prior.nextAction,
+      blockers: ['Wait for CI'],
+    },
+  };
+  const opts = { fullView: 'cleo briefing --full', capBytes: 1200 };
+  const plain = capEnvelopeData(briefing, opts);
+  expect(plain.data).toMatchObject(expected);
+  expect(plain.bytes).toBeLessThanOrEqual(opts.capBytes);
+  expect(capEnvelopeData({ id: 'new', briefing }, { ...opts, capBytes: 1800 }).data).toMatchObject({
+    id: 'new',
+    briefing: expected,
+  });
+  const tight = capEnvelopeData(briefing, { ...opts, capBytes: plain.bytes - 10 });
+  expect(tight.data).toMatchObject({ lastSession });
+  expect(tight.data).not.toHaveProperty('historicalHandoff');
+  prior.continuation.blockers = ['界'.repeat(900)];
+  expect(capEnvelopeData(briefing, opts).data).not.toHaveProperty('historicalHandoff');
+  expect(briefing).not.toHaveProperty('historicalHandoff');
+});
+
 it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
   const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
   const handoff = { note: 'Lead checkpoint', nextAction: 'Check queue', continuation };
