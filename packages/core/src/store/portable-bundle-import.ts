@@ -23,6 +23,7 @@
  * @module store/portable-bundle-import
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -56,8 +57,8 @@ import {
 } from './portable-bundle-relocate.js';
 import {
   countRows,
-  GLOBAL_RUN_DIRECTORY,
   integrityCheck,
+  isGlobalRunPath,
   KEY_COUNT_TABLES,
   sha256File,
 } from './portable-bundle-scan.js';
@@ -221,6 +222,23 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
   return 'unknown';
 }
 
+function invalidPlacement(): never {
+  throw new PortableBundleError(
+    'E_BUNDLE_INTEGRITY',
+    'Unsafe bundle path or symbolic link in restore destination',
+  );
+}
+
+/** Bundle names are slash-separated relative paths, even for Windows producers. */
+function checkRelative(name: string): void {
+  if (
+    !name ||
+    /[\\:\0]/.test(name) ||
+    name.split('/').some((part) => !part || part === '.' || part === '..')
+  )
+    invalidPlacement();
+}
+
 /** Verify the staged bundle; throws on any integrity failure. */
 async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest> {
   const manifestPath = path.join(stagingDir, 'manifest.json');
@@ -241,7 +259,10 @@ async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest>
     );
   }
   for (const section of allSections(manifest)) {
+    checkRelative(section.bundlePrefix);
     for (const entry of [...section.databases, ...section.files]) {
+      checkRelative(entry.bundlePath);
+      checkRelative(entry.relPath);
       const abs = path.join(stagingDir, entry.bundlePath);
       if (!abs.startsWith(`${stagingDir}${path.sep}`) || !fs.existsSync(abs)) {
         throw new PortableBundleError(
@@ -258,6 +279,7 @@ async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest>
     }
     const sealed = section.sealedCredentials;
     if (sealed) {
+      checkRelative(sealed.bundlePath);
       const abs = path.join(stagingDir, sealed.bundlePath);
       if (
         !abs.startsWith(`${stagingDir}${path.sep}`) ||
@@ -298,6 +320,71 @@ interface Placement {
   destRoot?: string;
 }
 
+/**
+ * Preflight every writer against the same policy after verifying the original
+ * inventory. Older snapshots must still hash ALL entries, including run/.
+ * @internal
+ */
+export function preparePortablePlacement(
+  source: PortableSectionBase,
+  destDir: string,
+  globalHome: boolean,
+): { section: PortableSectionBase; skippedRuntime: string[] } {
+  const skippedRuntime: string[] = [];
+  const checked = new Set<string>();
+  const check = (file: string) => {
+    if (checked.has(file)) return;
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) invalidPlacement();
+    checked.add(file);
+  };
+  check(destDir);
+  const local = (name: string) => globalHome && isGlobalRunPath(destDir, name);
+  // Never place through a link installed by the same restore, even if the
+  // destination is empty at preflight. Only the link's own leaf is replaced.
+  const key = (name: string) => name.normalize().toLowerCase();
+  const links = new Set((source.symlinks ?? []).map((link) => key(link.relPath)));
+  const checkPath = (name: string, replaceLink = false) => {
+    let file = destDir;
+    let relative = '';
+    for (const part of name.split('/')) {
+      relative = relative ? `${relative}/${part}` : part;
+      if (replaceLink && relative === name) break;
+      if (links.size && links.has(key(relative))) invalidPlacement();
+      file = path.join(file, part);
+      check(file);
+    }
+  };
+  const portable = ({ relPath }: { relPath: string }, replaceLink = false) => {
+    checkRelative(relPath);
+    if (local(relPath)) {
+      skippedRuntime.push(relPath);
+      return false;
+    }
+    checkPath(relPath, replaceLink);
+    return true;
+  };
+  const files = source.files.filter((entry) => portable(entry));
+  const databases = source.databases.filter((entry) => portable(entry));
+  const symlinks = (source.symlinks ?? []).filter((entry) => portable(entry, true));
+  for (const { relPath, target } of symlinks) {
+    if (!target || /[\\:\0]/.test(target) || path.posix.isAbsolute(target)) invalidPlacement();
+    // Only leading parent components can be resolved without traversing
+    // another directory, which may itself be a link.
+    let descended = false;
+    for (const part of target.split('/')) {
+      if (part === '..' && descended) invalidPlacement();
+      if (part !== '.' && part !== '..') descended = true;
+    }
+    const to = path.posix.join(path.posix.dirname(relPath), target).replace(/\/$/, '');
+    if (to !== '.') {
+      checkRelative(to);
+      if (local(to)) invalidPlacement();
+      checkPath(to);
+    }
+  }
+  return { section: { ...source, files, databases, symlinks }, skippedRuntime };
+}
+
 function planPlacements(
   manifest: PortableBundleManifest,
   input: ImportPortableBundleInput,
@@ -306,25 +393,17 @@ function planPlacements(
 ): Placement[] {
   const plans: Placement[] = [];
   if (manifest.global) {
-    // Older bundles carried the source machine's runner state. Filter only
-    // after integrity checks, before preflight, placement and database repair.
-    const home = manifest.global.home;
-    const skippedRuntime: string[] = [];
-    const portable = ({ relPath }: { relPath: string }): boolean => {
-      const first = path.posix.normalize(relPath.replaceAll('\\', '/')).split('/')[0];
-      if (first !== GLOBAL_RUN_DIRECTORY) return true;
-      skippedRuntime.push(relPath);
-      return false;
-    };
-    const section = {
-      ...home,
-      files: home.files.filter(portable),
-      databases: home.databases.filter(portable),
-      symlinks: (home.symlinks ?? []).filter(portable),
-    };
-    plans.push({ kind: 'global-home', section, destDir: cleoHome, skippedRuntime });
+    plans.push({
+      kind: 'global-home',
+      destDir: cleoHome,
+      ...preparePortablePlacement(manifest.global.home, cleoHome, true),
+    });
     if (manifest.global.config) {
-      plans.push({ kind: 'global-config', section: manifest.global.config, destDir: configHome });
+      plans.push({
+        kind: 'global-config',
+        destDir: configHome,
+        ...preparePortablePlacement(manifest.global.config, configHome, false),
+      });
     }
   }
   if (input.target !== undefined && manifest.projects.length !== 1) {
@@ -350,7 +429,7 @@ function planPlacements(
     seen.set(destRoot, project.originalPath);
     plans.push({
       kind: 'project',
-      section: project,
+      ...preparePortablePlacement(project, path.join(destRoot, '.cleo'), false),
       destDir: path.join(destRoot, '.cleo'),
       project,
       destRoot,
@@ -450,15 +529,17 @@ function placeSection(
       continue;
     }
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
-    fs.chmodSync(dst, fs.statSync(src).mode & 0o777);
+    const tmp = path.join(path.dirname(dst), `.import-${randomUUID()}`);
+    fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(tmp, fs.statSync(src).mode & 0o777);
+    fs.renameSync(tmp, dst);
   }
   for (const d of plan.section.databases) {
     const src = path.join(stagingDir, d.bundlePath);
     const dst = path.join(plan.destDir, d.relPath);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    const tmp = `${dst}.import-tmp-${process.pid}`;
-    fs.copyFileSync(src, tmp);
+    const tmp = path.join(path.dirname(dst), `.import-${randomUUID()}`);
+    fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
     for (const sidecar of [`${dst}-wal`, `${dst}-shm`, `${dst}-journal`]) {
       fs.rmSync(sidecar, { force: true });
     }
@@ -638,7 +719,24 @@ export async function extractPortableBundle(
       );
     }
   }
-  await tarExtract({ file: tarPath, cwd: extractDir });
+  // Exported links live in the manifest. Archive entries must never link out of staging.
+  let unsafe = false;
+  await tarExtract({
+    file: tarPath,
+    cwd: extractDir,
+    filter: (name, entry) => {
+      if (
+        'type' in entry &&
+        ['File', 'OldFile', 'Directory'].includes(entry.type) &&
+        !path.win32.isAbsolute(name) &&
+        !name.split(/[\\/]/).includes('..')
+      )
+        return true;
+      unsafe = true;
+      return false;
+    },
+  });
+  if (unsafe) invalidPlacement();
   if (tarPath !== bundlePath) fs.rmSync(tarPath, { force: true });
   return { extractDir, manifest: await verifyStaged(extractDir) };
 }
@@ -674,10 +772,9 @@ export async function importPortableBundle(
       stagingDir,
       input.passphrase,
     );
-    if (input.onStaged) await input.onStaged(extractDir, manifest);
-
     // ----- 3. plan + pre-check -------------------------------------------
     const plans = planPlacements(manifest, input, cleoHome, configHome);
+    if (input.onStaged) await input.onStaged(extractDir, manifest);
     if (input.force !== true) assertNoLiveData(plans);
     // T12708: placing a project section replaces that project's whole store.
     for (const plan of plans) {

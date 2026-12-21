@@ -16,7 +16,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import type { PortableBundleManifest } from '@cleocode/contracts';
 import { create as tarCreate, extract as tarExtract, list as tarList } from 'tar';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateProjectHash } from '../../nexus/hash.js';
 import {
   computeManifestHash,
@@ -164,18 +164,121 @@ describe('portable bundle v2 (T12318)', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it('T15423 skips only the global runner tree, even when a job vanishes after the scan', () => {
+  it('T15423 never even measures the global runner tree', () => {
     for (const dir of ['run/jobs', 'other/run', 'runner']) {
       fs.mkdirSync(path.join(home, dir), { recursive: true });
       fs.writeFileSync(path.join(home, dir, 'job.json'), '{}');
     }
-    const local = scanSection(home, GLOBAL_HOME_RULES);
     const project = scanSection(home, PROJECT_SECTION_RULES);
-    fs.unlinkSync(path.join(home, 'run/jobs/job.json'));
+    const reads = vi.spyOn(fs, 'readdirSync');
+    let local: ReturnType<typeof scanSection>;
+    try {
+      local = scanSection(home, GLOBAL_HOME_RULES);
+      expect(reads.mock.calls.map(([dir]) => dir)).not.toContain(path.join(home, 'run'));
+    } finally {
+      reads.mockRestore();
+    }
     expect(project.files).toContain('run/jobs/job.json');
     expect(local.files).toEqual(expect.arrayContaining(['runner/job.json', 'other/run/job.json']));
     expect(local.files).not.toContain('run/jobs/job.json');
-    expect(local.excluded.some((f) => f.relPath === 'run')).toBe(true);
+    expect(local.excluded.find((f) => f.relPath === 'run')).toMatchObject({
+      sizeComplete: false,
+      bytes: 0,
+      fileCount: 0,
+    });
+  });
+
+  it.each([
+    'absolute',
+    'parent',
+    'drive',
+    'link-target',
+    'link-runtime',
+    'link-ancestor',
+    'link-collision',
+    'link-absolute',
+    'link-existing-target',
+    'leaf',
+    'directory',
+    'root',
+    'archive-link',
+    'database',
+  ])('T15423 rejects unsafe %s placement before a single live write', async (variant) => {
+    const staging = path.join(tmp, 'stage');
+    const dest = path.join(tmp, 'dest');
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(staging);
+    fs.mkdirSync(dest);
+    fs.mkdirSync(outside);
+    const sentinel = path.join(outside, 'keep');
+    fs.writeFileSync(sentinel, 'local');
+    fs.mkdirSync(path.join(home, 'notes'));
+    fs.writeFileSync(path.join(home, 'notes', 'keep'), 'restored');
+    fs.writeFileSync(path.join(home, 'aaa'), 'must not place');
+    const original = path.join(tmp, 'original.tar.gz');
+    await exportPortableBundle({
+      scope: 'global',
+      outputPath: original,
+      label: 'safe',
+      cleoHome: home,
+      configHome,
+    });
+    await tarExtract({ file: original, cwd: staging });
+    const file = path.join(staging, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8')) as PortableBundleManifest;
+    const section = manifest.global?.home;
+    const entry = section?.files.find((f) => f.relPath === 'notes/keep');
+    if (!entry || !section) throw new Error('missing fixture');
+    if (variant === 'absolute') entry.relPath = '/run/keep';
+    if (variant === 'parent') entry.relPath = '../outside/keep';
+    if (variant === 'drive') entry.relPath = 'C:\\run\\keep';
+    if (variant === 'link-target')
+      section.symlinks.push({ relPath: 'alias', target: '../outside' });
+    if (variant === 'link-runtime') section.symlinks.push({ relPath: 'alias', target: 'run/jobs' });
+    if (variant === 'link-ancestor') section.symlinks.push({ relPath: 'notes', target: 'other' });
+    if (variant === 'link-collision')
+      section.symlinks.push({ relPath: 'cleo.db', target: 'notes/keep' });
+    if (variant === 'link-absolute') section.symlinks.push({ relPath: 'alias', target: outside });
+    if (variant === 'link-existing-target') {
+      fs.symlinkSync(outside, path.join(dest, 'elsewhere'));
+      section.symlinks.push({ relPath: 'alias', target: 'elsewhere/keep' });
+    }
+    if (variant === 'directory') fs.symlinkSync(outside, path.join(dest, 'notes'));
+    if (variant === 'leaf') {
+      fs.mkdirSync(path.join(dest, 'notes'));
+      fs.symlinkSync(sentinel, path.join(dest, 'notes', 'keep'));
+    }
+    if (variant === 'root') {
+      fs.rmdirSync(dest);
+      fs.symlinkSync(outside, dest);
+    }
+    if (variant === 'database') fs.symlinkSync(sentinel, path.join(dest, 'cleo.db'));
+    if (variant === 'archive-link') {
+      fs.unlinkSync(path.join(staging, entry.bundlePath));
+      fs.writeFileSync(path.join(staging, 'copy'), 'restored');
+      fs.symlinkSync(
+        path.relative(path.dirname(entry.bundlePath), 'copy'),
+        path.join(staging, entry.bundlePath),
+      );
+    }
+    manifest.integrity.manifestHash = computeManifestHash(manifest);
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    const bundlePath = path.join(tmp, 'restore.tar.gz');
+    await tarCreate({ gzip: true, file: bundlePath, cwd: staging }, [
+      'manifest.json',
+      ...fs.readdirSync(staging).filter((n) => n !== 'manifest.json'),
+    ]);
+    await expect(
+      importPortableBundle({
+        bundlePath,
+        cwd: '/',
+        cleoHome: dest,
+        configHome: path.join(tmp, 'dest-config'),
+        force: true,
+      }),
+    ).rejects.toMatchObject({ code: 'E_BUNDLE_INTEGRITY' });
+    expect(fs.readFileSync(sentinel, 'utf8')).toBe('local');
+    expect(fs.existsSync(path.join(dest, 'aaa'))).toBe(false);
   });
 
   it('T15423 a verified legacy bundle cannot place global runner files, databases or links', async () => {
@@ -204,6 +307,7 @@ describe('portable bundle v2 (T12318)', () => {
     // Older snapshots named these destinations under run/. Keep the archived bytes intact.
     for (const entry of [...section.files, ...section.databases]) {
       entry.relPath = entry.relPath.replace(/^old\//, 'run/');
+      if (entry.relPath === 'run/warm.token') entry.relPath = 'RUN/warm.token';
     }
     section.symlinks.push({ relPath: 'run/link', target: 'job.json' });
     manifest.integrity.manifestHash = computeManifestHash(manifest);
@@ -224,9 +328,11 @@ describe('portable bundle v2 (T12318)', () => {
     });
     expect(fs.readFileSync(path.join(dest, 'run', 'job.json'), 'utf8')).toBe('local');
     expect(fs.readdirSync(path.join(dest, 'run'))).toEqual(['job.json']);
-    expect(result.sections.find((s) => s.kind === 'global-home')?.hashSkipped).toEqual(
-      expect.arrayContaining(['run/job.json', 'run/warm.token', 'run/local.db']),
-    );
+    const skipped = result.sections.find((s) => s.kind === 'global-home')?.hashSkipped;
+    expect(skipped).toEqual(expect.arrayContaining(['run/job.json', 'run/local.db']));
+    if (fs.existsSync(path.join(dest, 'RUN', 'job.json')))
+      expect(skipped).toContain('RUN/warm.token');
+    else expect(fs.readFileSync(path.join(dest, 'RUN', 'warm.token'), 'utf8')).toBe('fixture');
   });
 
   it('project scope captures the live cleo.db and round-trips losslessly into a new root', async () => {

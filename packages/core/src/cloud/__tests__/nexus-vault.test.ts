@@ -8082,6 +8082,48 @@ describe('the main brain stream through cloud sync (T13370)', () => {
     return on(m, fn);
   };
 
+  it('T15423 journal pull verifies a legacy global snapshot but never places its runner files or databases', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    await onM(a, async () => {
+      const db = await globalStore(a);
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      await enableSyncPush(vopts(a, { scope: 'global', allowUnreleased: true }));
+    });
+    await onM(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    await onM(b, () => enableSyncPush(vopts(b, { scope: 'global', allowUnreleased: true })));
+    for (const m of [a, b]) {
+      fs.mkdirSync(path.join(m.home, 'run'), { recursive: true });
+      fs.writeFileSync(path.join(m.home, 'run', 'job.json'), m === a ? 'remote' : 'local');
+    }
+    const db = new DatabaseSync(path.join(a.home, 'run', 'local.db'));
+    db.exec('CREATE TABLE transient(id TEXT)');
+    db.close();
+    fs.writeFileSync(path.join(a.home, 'durable.txt'), 'tracked');
+    // Only the sending device uses pre-T15423 scan rules.
+    const { GLOBAL_HOME_RULES } = await import('../../store/portable-bundle-scan.js');
+    const { run, ...legacy } = GLOBAL_HOME_RULES.excludedDirs;
+    expect(run).toBeTruthy();
+    const restore = GLOBAL_HOME_RULES.excludedDirs;
+    try {
+      GLOBAL_HOME_RULES.excludedDirs = legacy;
+      await onM(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    } finally {
+      GLOBAL_HOME_RULES.excludedDirs = restore;
+    }
+    importHooks.beforeImport = () => {
+      throw new Error('expected journal-only placement');
+    };
+    const result = await onM(b, () =>
+      restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull' })),
+    );
+    expect(result.status).toBe('restored');
+    expect(fs.readFileSync(path.join(b.home, 'durable.txt'), 'utf8')).toBe('tracked');
+    expect(fs.readFileSync(path.join(b.home, 'run', 'job.json'), 'utf8')).toBe('local');
+    expect(fs.existsSync(path.join(b.home, 'run', 'local.db'))).toBe(false);
+  });
+
   it("A cuts home:<user>, B restores and joins, and cloud sync carries each device's brain writes and converges a concurrent edit", async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     const b = await machine('b', DEVICE_B, REPLICA_B);

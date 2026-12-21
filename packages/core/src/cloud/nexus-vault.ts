@@ -105,7 +105,11 @@ import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
-import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
+import {
+  extractPortableBundle,
+  importPortableBundle,
+  preparePortablePlacement,
+} from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
   PROJECT_SECTION_RULES,
@@ -2151,9 +2155,9 @@ async function pushNexusVaultImpl(
  * file or the new one, never a truncated one.
  */
 function replaceFile(dest: string, from: { text: string } | { copyFrom: string }): void {
-  const tmp = `${dest}.${process.pid}.tmp`;
-  if ('text' in from) fs.writeFileSync(tmp, from.text);
-  else fs.copyFileSync(from.copyFrom, tmp);
+  const tmp = path.join(path.dirname(dest), `.${randomUUID()}.tmp`);
+  if ('text' in from) fs.writeFileSync(tmp, from.text, { flag: 'wx' });
+  else fs.copyFileSync(from.copyFrom, tmp, fs.constants.COPYFILE_EXCL);
   fs.renameSync(tmp, dest);
 }
 
@@ -3844,10 +3848,13 @@ async function pullVaultOnlyEntries(a: {
         'run `cleo cloud push --force` to keep them (a labelled fork), or `cleo cloud pull --force` to take the cloud copy (a safety backup is taken first)',
       );
     }
+    const original = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
+    if (!original)
+      throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
+    const { sectionRoot, primaryRel } = sectionScan(t);
+    const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
     await assertStoreQuiescent(t);
     const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
-    const section = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
-    const { sectionRoot, primaryRel } = sectionScan(t);
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
       globalConfig !== null && fs.existsSync(globalConfig)

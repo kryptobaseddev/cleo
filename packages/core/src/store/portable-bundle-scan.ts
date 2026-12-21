@@ -159,6 +159,26 @@ const SECRET_BASENAME_PATTERN =
 /** Reserved by the local resource governor, queue and warm runner (T15423). */
 export const GLOBAL_RUN_DIRECTORY = 'run';
 
+/** A differently cased name is local only on a volume where it aliases run/ (T15423). */
+export function isGlobalRunPath(root: string, relPath: string): boolean {
+  const first = relPath.split('/', 1)[0];
+  if (first === GLOBAL_RUN_DIRECTORY) return true;
+  if (first?.toLowerCase() !== GLOBAL_RUN_DIRECTORY) return false;
+  // Probe existing names without creating a file or entering the runner tree.
+  for (let dir = path.join(root, first); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    const name = path.basename(dir);
+    const probe = name.replace(/[a-zA-Z]/, (c) =>
+      c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+    );
+    if (name === probe) continue;
+    const a = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!a) continue;
+    const b = fs.lstatSync(path.join(path.dirname(dir), probe), { throwIfNoEntry: false });
+    return a.dev === b?.dev && a.ino === b.ino;
+  }
+  return true;
+}
+
 /** Walk rules for the global CLEO home. */
 export const GLOBAL_HOME_RULES: SectionRules = {
   excludedDirs: {
@@ -411,10 +431,11 @@ export function scanSection(
       if (skipAbsolute.has(abs)) continue;
       // This directory can change between any two syscalls. Do not measure it
       // or follow a replacement link. Project and nested run paths are data.
-      if (relPath === GLOBAL_RUN_DIRECTORY && rules.excludedDirs[relPath]) {
+      const runner = rules.excludedDirs[GLOBAL_RUN_DIRECTORY];
+      if (runner && !relDir && isGlobalRunPath(root, relPath)) {
         scan.excluded.push({
           relPath,
-          reason: rules.excludedDirs[relPath],
+          reason: runner,
           bytes: 0,
           fileCount: 0,
           sizeComplete: false,
