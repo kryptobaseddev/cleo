@@ -1,0 +1,225 @@
+import { randomUUID } from 'node:crypto';
+import { connect } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+/** AgentMBX daemon verbs supported by MBXRPC1. */
+export const MBX_RPC_VERBS = [
+  'version',
+  'send',
+  'inbox',
+  'status',
+  'identity.list',
+  'identity.claim',
+  'identity.release',
+  'agents',
+  'search.tasks',
+] as const;
+
+/** AgentMBX daemon verb supported by MBXRPC1. */
+export type MbxRpcVerb = (typeof MBX_RPC_VERBS)[number];
+
+/** JSON values accepted as MBXRPC1 arguments. */
+export type MbxRpcArgument = string | number | boolean | readonly string[];
+
+/** One MBXRPC1 request without its transport-managed correlation id. */
+export interface MbxRpcCall {
+  /** Daemon verb to invoke. */
+  verb: MbxRpcVerb;
+  /** CLI-shaped snake_case arguments. */
+  args: Readonly<Record<string, MbxRpcArgument | undefined>>;
+  /** Total call deadline in milliseconds; defaults to 3000 and is capped by the daemon at 8000. */
+  timeoutMs?: number;
+}
+
+/** Whether a failed daemon operation wrote nothing, may have run, or committed. */
+export type MbxRpcOutcome = 'none' | 'unknown' | 'committed';
+
+/** Successful MBXRPC1 response data. */
+export interface MbxRpcSuccess {
+  /** Response discriminator. */
+  ok: true;
+  /** The same data the corresponding CLI `--json` call returns. */
+  data: unknown;
+}
+
+/** A daemon refusal or operation failure. */
+export interface MbxRpcFailure {
+  /** Response discriminator. */
+  ok: false;
+  /** Stable AgentMBX error code. */
+  code: string;
+  /** Human-readable failure detail. */
+  message: string;
+  /** Write outcome used to decide whether a CLI fallback is safe. */
+  outcome: MbxRpcOutcome;
+  /** Optional recovery command or instruction. */
+  fix?: string;
+}
+
+/** Validated result of an MBXRPC1 call. */
+export type MbxRpcResult = MbxRpcSuccess | MbxRpcFailure;
+
+/** AgentMBX version and supported RPC verbs returned by the `version` verb. */
+export interface MbxRpcCapabilities {
+  /** Installed AgentMBX version. */
+  agentmbx: string;
+  /** Supported RPC protocol versions. */
+  rpc: number[];
+  /** Supported daemon verbs. */
+  verbs: MbxRpcVerb[];
+}
+
+/** A configured MBXRPC1 client. */
+export interface MbxRpcClient {
+  /** Invoke one request on a new socket connection. */
+  call(call: MbxRpcCall): Promise<MbxRpcResult>;
+  /** Read and cache supported capabilities; unsupported or unreachable daemons return null. */
+  capabilities(): Promise<MbxRpcCapabilities | null>;
+}
+
+/** Options for {@link createMbxRpcClient}. */
+export interface MbxRpcClientOptions {
+  /** Daemon control socket. Defaults to `$MBX_HOME/mcp.sock` or the AgentMBX default home. */
+  socketPath?: string;
+  /** Default request deadline in milliseconds. */
+  timeoutMs?: number;
+  /** Maximum encoded response size; defaults to the CLI runner's 4 MiB output budget. */
+  maxResponseBytes?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 3_000;
+const MAX_REQUEST_BYTES = 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isOutcome(value: unknown): value is MbxRpcOutcome {
+  return value === 'none' || value === 'unknown' || value === 'committed';
+}
+
+function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
+  if (!isRecord(data)) return null;
+  const { agentmbx, rpc, verbs } = data;
+  if (
+    typeof agentmbx !== 'string' ||
+    !Array.isArray(rpc) ||
+    !rpc.every((version): version is number => Number.isSafeInteger(version)) ||
+    !Array.isArray(verbs) ||
+    !verbs.every((verb): verb is MbxRpcVerb => (MBX_RPC_VERBS as readonly string[]).includes(verb))
+  ) {
+    return null;
+  }
+  return { agentmbx, rpc, verbs };
+}
+
+function parseResponse(encoded: string, id: string): MbxRpcResult {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    throw new Error('AgentMBX RPC returned invalid base64');
+  }
+  const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  if (!isRecord(value) || value['v'] !== 1 || value['id'] !== id) {
+    throw new Error('AgentMBX RPC returned a version or correlation mismatch');
+  }
+  if (value['ok'] === true) return { ok: true, data: value['data'] };
+  if (value['ok'] === false && isRecord(value['error'])) {
+    const error = value['error'];
+    if (
+      typeof error['code'] === 'string' &&
+      typeof error['message'] === 'string' &&
+      isOutcome(error['outcome'])
+    ) {
+      return {
+        ok: false,
+        code: error['code'],
+        message: error['message'],
+        outcome: error['outcome'],
+        ...(typeof error['fix'] === 'string' ? { fix: error['fix'] } : {}),
+      };
+    }
+  }
+  throw new Error('AgentMBX RPC returned a malformed response');
+}
+
+/** Create a client for the AgentMBX daemon's one-request-per-connection MBXRPC1 socket. */
+export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcClient {
+  const socketPath =
+    options.socketPath ??
+    join(process.env['MBX_HOME'] || join(homedir(), '.local', 'share', 'agentmbx'), 'mcp.sock');
+  const defaultTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  let cached: Promise<MbxRpcCapabilities | null> | null = null;
+
+  const call = (input: MbxRpcCall): Promise<MbxRpcResult> => {
+    const id = randomUUID();
+    const request = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        id,
+        verb: input.verb,
+        args: input.args,
+        deadline_ms: input.timeoutMs ?? defaultTimeout,
+      }),
+      'utf8',
+    );
+    const line = Buffer.from(`MBXRPC1 ${request.toString('base64')}\n`, 'utf8');
+    if (line.byteLength > MAX_REQUEST_BYTES) {
+      return Promise.reject(new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit'));
+    }
+    return new Promise<MbxRpcResult>((resolve, reject) => {
+      const socket = connect(socketPath);
+      let response = Buffer.alloc(0);
+      let settled = false;
+      const finish = (error?: Error, result?: MbxRpcResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (error) reject(error);
+        else if (result) resolve(result);
+      };
+      const timer = setTimeout(() => {
+        finish(new Error(`AgentMBX RPC ${input.verb} timed out`));
+      }, input.timeoutMs ?? defaultTimeout);
+      socket.once('connect', () => socket.end(line));
+      socket.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        response = Buffer.concat([response, chunk]);
+        if (response.byteLength > maxResponseBytes) {
+          finish(new Error('AgentMBX RPC response exceeded the output budget'));
+          return;
+        }
+        const end = response.indexOf(0x0a);
+        if (end < 0) return;
+        const encoded = response.subarray(0, end).toString('utf8').trim();
+        try {
+          finish(undefined, parseResponse(encoded, id));
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+      socket.once('error', (error) => finish(error));
+      socket.once('end', () => {
+        if (!settled) finish(new Error(`AgentMBX RPC ${input.verb} returned no response`));
+      });
+    });
+  };
+
+  const capabilities = (): Promise<MbxRpcCapabilities | null> => {
+    cached ??= call({ verb: 'version', args: {} })
+      .then((result) => {
+        if (!result.ok) return null;
+        const parsed = parseCapabilities(result.data);
+        return parsed?.rpc.includes(1) ? parsed : null;
+      })
+      .catch(() => {
+        cached = null;
+        return null;
+      });
+    return cached;
+  };
+
+  return { call, capabilities };
+}
