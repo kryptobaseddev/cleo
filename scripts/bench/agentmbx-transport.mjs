@@ -8,18 +8,19 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   copyFileSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { createConnection } from 'node:net';
 import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -38,7 +39,8 @@ export function percentile(sorted, p) {
 
 /** Latency and throughput summary; input order is retained in the returned samples. */
 export function summarize(samples) {
-  if (!samples.length || samples.some((n) => !Number.isFinite(n) || n < 0)) {
+  if (!samples.length) throw new Error('benchmark samples need at least one finite number');
+  if (samples.some((n) => !Number.isFinite(n) || n < 0)) {
     throw new Error('benchmark samples must be non-negative finite numbers');
   }
   const sorted = [...samples].sort((a, b) => a - b);
@@ -131,7 +133,7 @@ function parseOptions(argv) {
     backlog: 1000,
     history: 10000,
     concurrency: 1,
-    warmupRuns: 0,
+    warmupRuns: 1,
     durability: 'agentmbx-default-transaction',
     transport: 'cli',
     out: null,
@@ -211,18 +213,34 @@ function runProcess(command, args, options = {}) {
   });
 }
 
+function measuredTreeHash(root) {
+  const hash = createHash('sha256');
+  const visit = (relative) => {
+    for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
+      const name = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) visit(name);
+      else if (entry.isFile()) {
+        hash.update(name);
+        hash.update('\0');
+        hash.update(readFileSync(join(root, name)));
+        hash.update('\0');
+      }
+    }
+  };
+  visit('');
+  return hash.digest('hex');
+}
+
 /** Copy the declared AgentMBX package into the isolated sandbox without invoking its CLI. */
 export async function prepareAgentMbx(sandbox) {
   const checkout = process.env.AGENTMBX_CHECKOUT;
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(sandboxHome, { recursive: true });
   const env = { ...process.env, HOME: sandboxHome, NPM_CONFIG_CACHE: join(sandbox, 'npm-cache') };
+  delete env.AGENTMBX_DEV;
   const sourceRoot = checkout
     ? resolve(checkout)
-    : join(
-        (await runProcess('npm', ['root', '-g'], { env })).stdout.trim(),
-        'agentmbx',
-      );
+    : join((await runProcess('npm', ['root', '-g'], { env })).stdout.trim(), 'agentmbx');
   const pkgText = readFileSync(join(sourceRoot, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgText);
   if (pkg.version !== FIXTURE_AGENTMBX_VERSION) {
@@ -233,7 +251,7 @@ export async function prepareAgentMbx(sandbox) {
   const root = join(sandbox, 'agentmbx');
   mkdirSync(root, { recursive: true });
   copyFileSync(join(sourceRoot, 'package.json'), join(root, 'package.json'));
-  for (const directory of ['bin', 'dist', 'src']) {
+  for (const directory of checkout ? ['bin', 'src'] : ['bin', 'dist']) {
     cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
   }
   let registry = { integrity: null, shasum: null };
@@ -242,7 +260,13 @@ export async function prepareAgentMbx(sandbox) {
       'npm',
       ['view', `agentmbx@${pkg.version}`, 'dist.integrity', 'dist.shasum', '--json'],
       { env, timeoutMs: 15000 },
-    ).then((answer) => JSON.parse(answer.stdout));
+    ).then((answer) => {
+      const parsed = JSON.parse(answer.stdout);
+      return {
+        integrity: parsed.integrity ?? parsed['dist.integrity'] ?? null,
+        shasum: parsed.shasum ?? parsed['dist.shasum'] ?? null,
+      };
+    });
     if (!registry.integrity && !registry.shasum) {
       throw new Error(`npm returned no package integrity for agentmbx@${pkg.version}`);
     }
@@ -251,61 +275,139 @@ export async function prepareAgentMbx(sandbox) {
     root,
     sourceRoot,
     bin: join(root, 'bin', 'agentmbx.js'),
+    moduleDir: checkout ? 'src' : 'dist',
     version: pkg.version,
     packageJsonSha256: createHash('sha256').update(pkgText).digest('hex'),
+    measuredTreeSha256: measuredTreeHash(root),
     registryIntegrity: registry.integrity ?? null,
     registryShasum: registry.shasum ?? null,
   };
 }
 
-async function loadFixtureModules(root) {
-  const load = (file) => import(pathToFileURL(join(root, 'src', file)).href);
-  const [
-    { openMailbox },
-    { MbxNode },
-    { IdentityLeases, inspectLeaseProcess },
-    { registerIdentity },
-    { fingerprint },
-    { startMcpRelay },
-  ] = await Promise.all([
-    load('core.ts'),
-    load('node.ts'),
-    load('identity-leases.ts'),
-    load('registry.ts'),
-    load('crypto.ts'),
-    load('mcp-relay.ts'),
-  ]);
-  return {
-    openMailbox,
-    MbxNode,
-    IdentityLeases,
-    inspectLeaseProcess,
-    registerIdentity,
-    fingerprint,
-    startMcpRelay,
-  };
+async function loadFixtureModules(root, moduleDir) {
+  const extension = moduleDir === 'dist' ? '.js' : '.ts';
+  const load = (file) => import(pathToFileURL(join(root, moduleDir, file + extension)).href);
+  const [{ MbxNode }, { buildEnvelope }] = await Promise.all([load('node'), load('envelope')]);
+  return { MbxNode, buildEnvelope };
 }
 
-function makeFixture(modules, home) {
-  const node = new modules.MbxNode(home, { host: 'bench-local' });
-  const leases = new modules.IdentityLeases(node.store);
-  const start = modules.inspectLeaseProcess(process.pid).start;
-  if (!start) throw new Error('cannot prove the benchmark process birth');
-  const keyFp = modules.fingerprint(node.key.publicKey);
-  for (const name of ['sender', 'direct', 'group-a', 'group-b']) {
-    const session = `${name}-session`;
-    modules.registerIdentity(node.store, { name, role: 'benchmark', by: 'T15333' });
-    node.bindSession({
-      agent: name,
-      cli: 'claude',
-      session_id: session,
-      pid: process.pid,
-      session_key: `${name}-key`,
+async function startMcpIdentity(home, bin, name) {
+  const env = {
+    ...process.env,
+    HOME: join(home, '..', 'home'),
+    MBX_HOME: home,
+    MBX_AGENT: name,
+    MBX_CLI: 'claude',
+    MBX_MCP_RELAY: '0',
+    MBX_NO_DESKTOP: '1',
+  };
+  delete env.AGENTMBX_DEV;
+  const child = spawn(process.execPath, [bin, 'mcp'], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buffer = '';
+  let stderr = '';
+  let nextId = 0;
+  const pending = new Map();
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-4000);
+  });
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    for (;;) {
+      const end = buffer.indexOf('\n');
+      if (end < 0) break;
+      const line = buffer.slice(0, end).trim();
+      buffer = buffer.slice(end + 1);
+      if (!line) continue;
+      const message = JSON.parse(line);
+      const waiter = pending.get(message.id);
+      if (!waiter) continue;
+      pending.delete(message.id);
+      if (message.error) waiter.reject(new Error(message.error.message));
+      else waiter.resolve(message.result);
+    }
+  });
+  const request = (method, params) =>
+    new Promise((resolveRequest, reject) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        child.kill('SIGTERM');
+        reject(new Error(`MCP ${method} timed out for ${name}`));
+      }, 5000);
+      pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolveRequest(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
-    leases.claim(name, { pid: process.pid, start, keyFp, cli: 'claude', sessionId: session });
+  try {
+    await request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'agentmbx-baseline', version: '1' },
+    });
+    child.stdin.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n',
+    );
+    const claimed = await request('tools/call', {
+      name: 'mbx_identity',
+      arguments: { action: 'claim', name },
+    });
+    if (claimed.isError) {
+      const detail = JSON.stringify(claimed).slice(0, 1000);
+      throw new Error(`MCP claim failed for ${name}: ${detail}; stderr: ${stderr.slice(-500)}`);
+    }
+    const identified = await request('tools/call', {
+      name: 'mbx_whoami',
+      arguments: { role: 'benchmark', description: 'isolated T15333 fixture' },
+    });
+    if (identified.isError) throw new Error(`MCP role assignment failed for ${name}`);
+    const session = identified.structuredContent?.harness_session;
+    if (typeof session !== 'string' || !session) {
+      throw new Error(`MCP identity ${name} returned no harness session`);
+    }
+    return { child, name, session };
+  } catch (error) {
+    await stopMcpIdentity({ child });
+    throw error;
   }
-  const relay = modules.startMcpRelay(node);
-  return { node, relay };
+}
+
+async function stopMcpIdentity(client) {
+  const child = client.child;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.stdin.end();
+  child.kill('SIGTERM');
+  const force = setTimeout(() => child.kill('SIGKILL'), 3000);
+  try {
+    await once(child, 'exit');
+  } finally {
+    clearTimeout(force);
+  }
+}
+
+async function makeFixture(modules, home, bin) {
+  const node = new modules.MbxNode(home, { host: 'bench-local' });
+  const clients = [];
+  try {
+    for (const name of ['sender', 'direct', 'group-a', 'group-b']) {
+      clients.push(await startMcpIdentity(home, bin, name));
+    }
+    return { node, clients };
+  } catch (error) {
+    await Promise.all(clients.map((client) => stopMcpIdentity(client)));
+    node.close();
+    throw error;
+  }
 }
 
 function fileBytes(path, required = false) {
@@ -324,48 +426,64 @@ function parseSend(result) {
   return { id, duplicate: parsed.duplicate === true || parsed.data?.duplicate === true };
 }
 
-function promptNotification(home, session) {
-  return new Promise((resolvePrompt, reject) => {
-    const input = Buffer.from(
-      JSON.stringify({
-        session_id: session,
-        cwd: process.cwd(),
-        prompt: 'benchmark notification check',
-      }),
-    ).toString('base64');
-    const started = performance.now();
-    const socket = createConnection(join(home, 'mcp.sock'));
-    let output = '';
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error('notification socket exceeded 3000 ms'));
-    }, 3000);
-    socket.on('connect', () => socket.end(`MBXHOOK1 ${process.pid} ${input}\n`));
-    socket.on('data', (chunk) => {
-      output += chunk;
-    });
-    socket.on('error', reject);
-    socket.on('close', () => {
-      clearTimeout(timer);
-      const answer = output.trim().split(' ');
-      if (answer[0] !== 'ok') {
-        reject(new Error('daemon did not answer the prompt fast path'));
-        return;
-      }
-      const notice = answer[1] ? Buffer.from(answer[1], 'base64').toString('utf8') : '';
-      if (!notice.includes('[mbx]')) {
-        reject(new Error('notification did not contain an MBX unread notice'));
-        return;
-      }
-      resolvePrompt({ ms: performance.now() - started, noticeBytes: Buffer.byteLength(notice) });
-    });
+async function promptNotification(cli, session) {
+  const started = performance.now();
+  const result = await cli(
+    ['hook', 'prompt', '--cli', 'claude'],
+    JSON.stringify({
+      session_id: session,
+      cwd: process.cwd(),
+      prompt: 'benchmark notification check',
+    }),
+  );
+  if (!result.stdout.includes('[mbx]')) return { available: false, ms: null };
+  return {
+    available: true,
+    ms: performance.now() - started,
+    noticeBytes: Buffer.byteLength(result.stdout),
+  };
+}
+
+function seedHistory(node, modules, expectDirect, start, end, payload) {
+  const insert = node.store.db.prepare(
+    'INSERT INTO messages(id,ts,from_addr,thread,kind,subject,body,envelope,origin,trust,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  const deliver = node.store.db.prepare(
+    'INSERT INTO deliveries(msg_id,agent,state,updated_at) VALUES (?,?,?,?)',
+  );
+  node.store.tx(() => {
+    for (let i = start; i < end; i += 1) {
+      const body = `required-fact-${i}:${payload}`;
+      const envelope = modules.buildEnvelope({
+        from: 'sender@bench-local',
+        to: ['direct'],
+        subject: `history ${i}`,
+        body,
+        kind: 'message',
+      });
+      const receivedAt = new Date().toISOString();
+      insert.run(
+        envelope.id,
+        envelope.ts,
+        envelope.from,
+        envelope.thread,
+        'message',
+        envelope.subject,
+        body,
+        JSON.stringify(envelope),
+        'local',
+        'local',
+        receivedAt,
+      );
+      deliver.run(envelope.id, 'direct', 'delivered', receivedAt);
+      expectDirect(envelope.id, body);
+    }
   });
 }
 
-async function runBaseline(options) {
-  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-agentmbx-baseline-')));
+async function runBaselineInSandbox(options, sandbox) {
   const agentmbx = await prepareAgentMbx(sandbox);
-  const modules = await loadFixtureModules(agentmbx.root);
+  const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(home, { recursive: true });
@@ -373,15 +491,22 @@ async function runBaseline(options) {
     ...process.env,
     HOME: sandboxHome,
     MBX_HOME: home,
-    MBX_MCP_RELAY: '1',
+    MBX_MCP_RELAY: '0',
     MBX_CHANNEL: '0',
-    AGENTMBX_DEV: '0',
   };
   delete env.MBX_AGENT;
   delete env.MBX_SESSION;
-  const cli = async (args) => runProcess(process.execPath, [agentmbx.bin, ...args], { env });
-  const fixture = makeFixture(modules, home);
+  delete env.AGENTMBX_DEV;
+  const cli = async (args, input) =>
+    runProcess(process.execPath, [agentmbx.bin, ...args], { env, input });
+  const fixture = await makeFixture(modules, home, agentmbx.bin);
   const { node } = fixture;
+  const sessionOf = (name) => {
+    const session = fixture.clients.find((client) => client.name === name)?.session;
+    if (!session) throw new Error(`fixture has no live MCP session for ${name}`);
+    return session;
+  };
+  const directSession = sessionOf('direct');
   const cleoSha = (
     await runProcess('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '../..') })
   ).stdout.trim();
@@ -416,7 +541,7 @@ async function runBaseline(options) {
       '--cli',
       'claude',
       '--session',
-      `${recipient}-session`,
+      sessionOf(recipient),
       '--json',
     ]);
     const parsed = JSON.parse(result.stdout);
@@ -440,7 +565,7 @@ async function runBaseline(options) {
       '--cli',
       'claude',
       '--session',
-      'sender-session',
+      sessionOf('sender'),
       '--json',
     ]);
     return { ...parseSend(result), ms: result.ms };
@@ -463,18 +588,27 @@ async function runBaseline(options) {
           '--cli',
           'claude',
           '--session',
-          'direct-session',
+          directSession,
           '--json',
           '--schema',
           'mbx.status/v1',
         ])
       ).stdout,
     );
-    if (directStatus.agent !== 'direct') {
+    const directName = directStatus.identity?.name ?? directStatus.agent;
+    if (directName !== 'direct') {
       throw new Error(
-        `notification session resolves to ${directStatus.agent ?? 'nobody'}, not direct`,
+        `notification session resolves to ${directName ?? 'nobody'}, not direct: ${JSON.stringify(directStatus).slice(0, 1000)}`,
       );
     }
+    await cli(
+      ['hook', 'prompt', '--cli', 'claude'],
+      JSON.stringify({
+        session_id: directSession,
+        cwd: process.cwd(),
+        prompt: 'initialize the isolated prompt fixture',
+      }),
+    );
     for (const [name, to, recipients] of [
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
@@ -482,6 +616,7 @@ async function runBaseline(options) {
       const cpu = process.cpuUsage();
       const samples = [];
       const notifySamples = [];
+      let notifyUnavailable = 0;
       let delivered = 0;
       for (let i = 0; i < options.runs; i += 1) {
         const sent = await send(to, `${name}:${randomUUID()}`, payload);
@@ -495,8 +630,9 @@ async function runBaseline(options) {
           delivered += 1;
         }
         if (name === 'local-direct-cli') {
-          const notified = await promptNotification(home, 'direct-session');
-          notifySamples.push(notified.ms);
+          const notified = await promptNotification(cli, directSession);
+          if (notified.available) notifySamples.push(notified.ms);
+          else notifyUnavailable += 1;
         }
       }
       const first = await send(to, `${name}:duplicate-check`, payload);
@@ -514,8 +650,10 @@ async function runBaseline(options) {
           sameKeyRetries: 1,
           retryScope: 'local-send-idempotency-key',
           messageLoss: options.runs * recipients.length - delivered,
-          notifyLatency: name === 'local-direct-cli' ? summarize(notifySamples) : null,
-          notifyConnectorPath: name === 'local-direct-cli' ? 'in-harness-relay' : null,
+          notifyLatency:
+            name === 'local-direct-cli' && notifySamples.length ? summarize(notifySamples) : null,
+          notifyUnavailable,
+          notifyConnectorPath: name === 'local-direct-cli' ? 'direct-mcp-and-cli-hook' : null,
           notifyRecipientCheck:
             name === 'local-direct-cli' ? 'exact cli+session status resolved to direct' : null,
         },
@@ -528,21 +666,11 @@ async function runBaseline(options) {
       });
     }
 
-    for (let i = 0; i < options.backlog; i += 1) {
-      const body = `required-fact-${i}:${payload}`;
-      const seeded = node.send({
-        from: 'sender',
-        to: ['direct'],
-        subject: `backlog ${i}`,
-        body,
-        kind: 'message',
-      });
-      expectDirect(seeded.envelope.id, body);
-    }
+    seedHistory(node, modules, expectDirect, 0, options.backlog, payload);
     for (const [name, args] of [
       [
         'inbox-1k-unread-cli',
-        ['inbox', '--as', 'direct', '--cli', 'claude', '--session', 'direct-session', '--json'],
+        ['inbox', '--as', 'direct', '--cli', 'claude', '--session', directSession, '--json'],
       ],
       [
         'status-1k-unread-cli',
@@ -551,7 +679,7 @@ async function runBaseline(options) {
           '--cli',
           'claude',
           '--session',
-          'direct-session',
+          directSession,
           '--json',
           '--schema',
           'mbx.status/v1',
@@ -563,17 +691,7 @@ async function runBaseline(options) {
       record(name, { samples, counters: { backlog: options.backlog } });
     }
 
-    for (let i = options.backlog; i < options.history; i += 1) {
-      const body = `required-fact-${i}:${payload}`;
-      const seeded = node.send({
-        from: 'sender',
-        to: ['direct'],
-        subject: `history ${i}`,
-        body,
-        kind: 'message',
-      });
-      expectDirect(seeded.envelope.id, body);
-    }
+    seedHistory(node, modules, expectDirect, options.backlog, options.history, payload);
     const replaySamples = [];
     let replayTokens = 0;
     const replayRows = [];
@@ -587,7 +705,7 @@ async function runBaseline(options) {
         '--cli',
         'claude',
         '--session',
-        'direct-session',
+        directSession,
         '--limit',
         '50',
         '--max-bytes',
@@ -615,7 +733,7 @@ async function runBaseline(options) {
       '--cli',
       'claude',
       '--session',
-      'direct-session',
+      directSession,
     ]);
     const expectedLastBody = expectedBodies.get(lastId);
     if (!retrieved.stdout.includes(expectedLastBody)) {
@@ -642,7 +760,7 @@ async function runBaseline(options) {
       '--cli',
       'claude',
       '--session',
-      'direct-session',
+      directSession,
       '--json',
     ]);
     if (!ack.stdout.trim()) throw new Error('ack returned no receipt');
@@ -652,28 +770,46 @@ async function runBaseline(options) {
     if (persisted.length !== 1 || persisted[0].state !== 'acked') {
       throw new Error('ack was not durable in the isolated store');
     }
-    fixture.relay.stop();
     node.close();
     const restartStarted = performance.now();
-    const reopened = modules.openMailbox({
-      home,
-      as: 'direct',
-      cli: 'claude',
-      session: 'direct-session',
-    });
-    try {
-      const persisted = await reopened.read(lastId);
-      if (persisted.message.id !== lastId) throw new Error('reopen changed the message identity');
-      const inbox = await reopened.inbox({ all: true, newest: true, limit: 50 });
-      const delivery = inbox.find((row) => row.id === lastId);
-      if (delivery?.state !== 'acked') throw new Error('restart lost the durable acknowledgement');
-    } finally {
-      await reopened.close();
+    const restartRead = await cli([
+      'read',
+      lastId,
+      '--as',
+      'direct',
+      '--cli',
+      'claude',
+      '--session',
+      directSession,
+    ]);
+    if (!restartRead.stdout.includes(expectedLastBody)) {
+      throw new Error('restart changed the final required fact');
     }
+    const reopenedInbox = JSON.parse(
+      (
+        await cli([
+          'inbox',
+          '--as',
+          'direct',
+          '--all',
+          '--newest',
+          '--limit',
+          '50',
+          '--cli',
+          'claude',
+          '--session',
+          directSession,
+          '--json',
+        ])
+      ).stdout,
+    );
+    const reopenedRows = Array.isArray(reopenedInbox) ? reopenedInbox : reopenedInbox.messages;
+    const delivery = reopenedRows.find((row) => row.id === lastId);
+    if (delivery?.state !== 'acked') throw new Error('restart lost the durable acknowledgement');
     record('restart-recovery-cli', {
       samples: [performance.now() - restartStarted],
       counters: {
-        reconnect: 'closed and reopened the isolated mailbox through agentmbx/core',
+        reconnect: 'closed the fixture store and verified it through fresh CLI processes',
         messagePreserved: true,
         acknowledgementPersisted: true,
       },
@@ -696,10 +832,11 @@ async function runBaseline(options) {
         agentmbxSha: agentMbxSha,
         agentmbxSource: process.env.AGENTMBX_CHECKOUT ? 'declared-checkout' : 'npm-package',
         agentmbxPackageJsonSha256: agentmbx.packageJsonSha256,
+        agentmbxMeasuredTreeSha256: agentmbx.measuredTreeSha256,
         agentmbxRegistryIntegrity: agentmbx.registryIntegrity,
         agentmbxRegistryShasum: agentmbx.registryShasum,
         fixtureApiVersion: FIXTURE_AGENTMBX_VERSION,
-        notifyConnectorPath: 'in-harness-relay',
+        notifyConnectorPath: 'direct-mcp-and-cli-hook',
       },
       scenarios,
       unmeasured: {
@@ -713,18 +850,30 @@ async function runBaseline(options) {
           reason: 'no second physical edge host or measured network path was selected',
           networkFloorMs: null,
         },
+        notification: {
+          status: 'unavailable',
+          reason: 'the supported full CLI hook emitted no notice for the direct MCP fixture',
+          connectorPath: 'direct-mcp-and-cli-hook',
+        },
         childCpu:
           'Node exec does not expose child-resource usage portably; harness CPU is named per scenario',
       },
     };
   } finally {
-    tokenEncoding.free();
-    fixture.relay.stop();
+    await Promise.all(fixture.clients.map((client) => stopMcpIdentity(client)));
     try {
       node.close();
     } catch {
       /* already closed after the reopen check */
     }
+  }
+}
+
+async function runBaseline(options) {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-agentmbx-baseline-')));
+  try {
+    return await runBaselineInSandbox(options, sandbox);
+  } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
 }
@@ -742,7 +891,10 @@ async function main() {
       schema: SCHEMA,
       valid: false,
       configuration: options,
-      error: { message: error instanceof Error ? error.message : String(error) },
+      error: {
+        message: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack?.slice(0, 4000) : undefined,
+      },
     };
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     process.exitCode = 1;

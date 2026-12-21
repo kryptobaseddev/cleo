@@ -68,6 +68,7 @@ describe('AgentMBX sandbox preparation', () => {
       const prepared = await prepareAgentMbx(join(root, 'sandbox'));
       expect(prepared.root).toBe(join(root, 'sandbox', 'agentmbx'));
       expect(prepared.version).toBe('0.5.92');
+      expect(prepared.measuredTreeSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(readFileSync(join(prepared.root, 'package.json'), 'utf8')).toContain('0.5.92');
       expect(readFileSync(sentinel, 'utf8')).toBe('unchanged');
     } finally {
