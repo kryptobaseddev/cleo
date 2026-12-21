@@ -1,0 +1,633 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { createAgentMbxClient, type MbxRunner } from '../agentmbx.js';
+import {
+  createMbxRpcClient,
+  type MbxRpcCall,
+  type MbxRpcClient,
+  type MbxRpcResult,
+  MbxRpcTransportError,
+} from '../agentmbx-rpc.js';
+
+interface RpcFixture {
+  client: ReturnType<typeof createMbxRpcClient>;
+  requests: Record<string, unknown>[];
+  connections: () => number;
+  close: () => Promise<void>;
+}
+
+async function fixture(
+  answer: (request: Record<string, unknown>, socket: Socket) => unknown | string | undefined,
+): Promise<RpcFixture> {
+  const directory = mkdtempSync(join(tmpdir(), 'cleo-mbx-rpc-'));
+  const socketPath = join(directory, 'mcp.sock');
+  const requests: Record<string, unknown>[] = [];
+  const sockets = new Set<Socket>();
+  let connections = 0;
+  const server: Server = createServer({ allowHalfOpen: true }, (socket) => {
+    connections += 1;
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let input = '';
+    socket.on('data', (chunk: Buffer) => {
+      input += chunk.toString('utf8');
+      const end = input.indexOf('\n');
+      if (end < 0) return;
+      const request = JSON.parse(
+        Buffer.from(input.slice(0, end).trim().split(' ')[1] ?? '', 'base64').toString('utf8'),
+      ) as Record<string, unknown>;
+      requests.push(request);
+      const response = answer(request, socket);
+      if (response === undefined) return;
+      const encoded =
+        typeof response === 'string'
+          ? response
+          : Buffer.from(JSON.stringify(response)).toString('base64');
+      socket.end(`${encoded}\n`);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, () => resolve());
+  });
+  return {
+    client: createMbxRpcClient({ socketPath, timeoutMs: 100 }),
+    requests,
+    connections: () => connections,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+describe('AgentMBX MBXRPC1 client', () => {
+  it('caches capabilities and preserves CLI-shaped arguments and response data', async () => {
+    const server = await fixture((request) => ({
+      v: 1,
+      id: request['id'],
+      ok: true,
+      data:
+        request['verb'] === 'version'
+          ? { agentmbx: '0.5.93', rpc: [1], verbs: ['version', 'inbox', 'future.verb'] }
+          : [{ id: 'm1', subject: 'hello' }],
+    }));
+    try {
+      expect(await server.client.capabilities()).toMatchObject({
+        agentmbx: '0.5.93',
+        rpc: [1],
+        verbs: ['version', 'inbox'],
+      });
+      expect(await server.client.capabilities()).not.toBeNull();
+      expect(
+        await server.client.call({
+          verb: 'inbox',
+          args: { as: 'worker', all: true, limit: 50 },
+        }),
+      ).toEqual({ ok: true, data: [{ id: 'm1', subject: 'hello' }] });
+      expect(server.connections()).toBe(2);
+      expect(server.requests).toHaveLength(2);
+      expect(server.requests[1]).toMatchObject({
+        v: 1,
+        verb: 'inbox',
+        args: { as: 'worker', all: true, limit: 50 },
+        deadline_ms: 100,
+      });
+      expect(typeof server.requests[1]?.['id']).toBe('string');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('preserves daemon error codes and write outcomes', async () => {
+    const server = await fixture((request) => ({
+      v: 1,
+      id: request['id'],
+      ok: false,
+      error: { code: 'E_DEADLINE', message: 'late', outcome: 'unknown', fix: 'retry same key' },
+    }));
+    try {
+      expect(await server.client.call({ verb: 'send', args: { idempotency_key: 'k1' } })).toEqual({
+        ok: false,
+        code: 'E_DEADLINE',
+        message: 'late',
+        outcome: 'unknown',
+        fix: 'retry same key',
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects malformed responses and correlation mismatches', async () => {
+    const server = await fixture((request) =>
+      request['verb'] === 'inbox' ? 'not-base64!' : { v: 1, id: 'other', ok: true, data: null },
+    );
+    try {
+      await expect(server.client.call({ verb: 'inbox', args: {} })).rejects.toThrow('base64');
+      await expect(server.client.call({ verb: 'status', args: {} })).rejects.toThrow('correlation');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('bounds a call that has no response', async () => {
+    const server = await fixture(() => undefined);
+    try {
+      await expect(server.client.call({ verb: 'status', args: {}, timeoutMs: 20 })).rejects.toThrow(
+        'timed out',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('waits for the daemon deadline grace and validates and caps timeouts', async () => {
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'send') {
+        const response = Buffer.from(
+          JSON.stringify({
+            v: 1,
+            id: request['id'],
+            ok: false,
+            error: { code: 'E_DEADLINE', message: 'late', outcome: 'unknown' },
+          }),
+        ).toString('base64');
+        setTimeout(() => socket.end(`${response}\n`), 150);
+        return undefined;
+      }
+      return { v: 1, id: request['id'], ok: true, data: { state: 'unbound' } };
+    });
+    try {
+      const result = await server.client.call({
+        verb: 'send',
+        args: { idempotency_key: 'same-key' },
+        timeoutMs: 20,
+      });
+      expect(result).toMatchObject({ ok: false, code: 'E_DEADLINE', outcome: 'unknown' });
+      await server.client.call({ verb: 'status', args: {}, timeoutMs: 9000 });
+      expect(server.requests.at(-1)?.['deadline_ms']).toBe(8000);
+      await expect(server.client.call({ verb: 'status', args: {}, timeoutMs: 0 })).rejects.toThrow(
+        'positive integer',
+      );
+      await expect(
+        server.client.call({ verb: 'status', args: {}, timeoutMs: 1.5 }),
+      ).rejects.toThrow('positive integer');
+      expect(server.requests).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('records a mid-write disconnect without waiting for the deadline', async () => {
+    const server = await fixture((_request, socket) => {
+      socket.destroy();
+    });
+    try {
+      const error = await server.client.call({ verb: 'send', args: {} }).catch((error) => error);
+      expect(error).toBeInstanceOf(MbxRpcTransportError);
+      expect(error).toMatchObject({ requestSent: true });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('supports agents and search.tasks verbs with CLI-shaped arguments and response data', async () => {
+    const roster = 'direct@host\tlive\tclaude\t0\t0\t0\tactive\n';
+    const searchData = {
+      schema: 'mbx.task-search/v1',
+      results: [{ task: 'T123', message: null }],
+    };
+    const server = await fixture((request) => ({
+      v: 1,
+      id: request['id'],
+      ok: true,
+      data:
+        request['verb'] === 'version'
+          ? { agentmbx: '0.5.93', rpc: [1], verbs: ['version', 'agents', 'search.tasks'] }
+          : request['verb'] === 'agents'
+            ? roster
+            : searchData,
+    }));
+    try {
+      expect(await server.client.capabilities()).toEqual({
+        agentmbx: '0.5.93',
+        rpc: [1],
+        verbs: ['version', 'agents', 'search.tasks'],
+      });
+      expect(await server.client.call({ verb: 'agents', args: {} })).toEqual({
+        ok: true,
+        data: roster,
+      });
+      expect(
+        await server.client.call({
+          verb: 'search.tasks',
+          args: { as: 'direct', tasks: 'T123', project: '/repo' },
+        }),
+      ).toEqual({ ok: true, data: searchData });
+      expect(server.requests[1]).toMatchObject({ v: 1, verb: 'agents', args: {} });
+      expect(server.requests[2]).toMatchObject({
+        v: 1,
+        verb: 'search.tasks',
+        args: { as: 'direct', tasks: 'T123', project: '/repo' },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects ok:true without data as a post-send transport error so unkeyed writes never duplicate', async () => {
+    const server = await fixture((request) =>
+      request['verb'] === 'version'
+        ? {
+            v: 1,
+            id: request['id'],
+            ok: true,
+            data: { agentmbx: '0.5.93', rpc: [1], verbs: [...allVerbs] },
+          }
+        : { v: 1, id: request['id'], ok: true },
+    );
+    try {
+      const error = await server.client.call({ verb: 'send', args: {} }).catch((err) => err);
+      expect(error).toBeInstanceOf(MbxRpcTransportError);
+      expect(error).toMatchObject({ requestSent: true });
+
+      const runner = vi.fn<MbxRunner>();
+      const client = createAgentMbxClient(runner, server.client);
+      const sent = await client.send({ as: 'a', to: 'b', subject: 's', body: 'b' });
+      expect(sent.ok).toBe(false);
+      const released = await client.release({ cli: 'claude', session: 's1' });
+      expect(released.ok).toBe(false);
+      expect(runner).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects a missing socket and an oversized request before a daemon answer', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cleo-mbx-rpc-missing-'));
+    const client = createMbxRpcClient({ socketPath: join(directory, 'absent.sock') });
+    try {
+      await expect(client.call({ verb: 'version', args: {} })).rejects.toThrow();
+      await expect(
+        client.call({ verb: 'send', args: { body: 'x'.repeat(1024 * 1024) } }),
+      ).rejects.toThrow('1 MiB');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+const allVerbs = [
+  'version',
+  'send',
+  'inbox',
+  'status',
+  'identity.list',
+  'identity.claim',
+  'identity.release',
+  'agents',
+  'search.tasks',
+] as const;
+
+function adapterFixture(result: MbxRpcResult | Error, supported = true) {
+  const call = vi.fn(async (_call: MbxRpcCall): Promise<MbxRpcResult> => {
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  const rpc: MbxRpcClient = {
+    capabilities: vi.fn(async () =>
+      supported ? { agentmbx: '0.5.93', rpc: [1], verbs: [...allVerbs] } : null,
+    ),
+    call,
+  };
+  const runner = vi.fn<MbxRunner>(async (args) => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify(
+      args[0] === 'send'
+        ? { id: 'cli-send' }
+        : args[0] === 'inbox'
+          ? []
+          : args[0] === 'status'
+            ? { identity: { name: 'cli-status', state: 'bound' } }
+            : {},
+    ),
+  }));
+  return { rpc, runner, call };
+}
+
+describe('AgentMbxClient RPC transport', () => {
+  it('preserves CLI JSON semantics for every existing client verb without spawning the CLI', async () => {
+    const calls: string[] = [];
+    const rpc: MbxRpcClient = {
+      capabilities: vi.fn(async () => ({
+        agentmbx: '0.5.93',
+        rpc: [1],
+        verbs: [...allVerbs],
+      })),
+      call: vi.fn(async (call: MbxRpcCall): Promise<MbxRpcResult> => {
+        calls.push(call.verb);
+        const data =
+          call.verb === 'send'
+            ? { id: 'rpc-send', receipt_token: 'rpc-token' }
+            : call.verb === 'inbox'
+              ? [{ id: 'm1', from: 'a', subject: 's' }]
+              : call.verb === 'identity.list'
+                ? {
+                    identities: [
+                      {
+                        name: 'lead',
+                        state: 'held',
+                        registered: true,
+                        retired: false,
+                        holder: { cli: 'claude', session_id: 's1' },
+                      },
+                    ],
+                  }
+                : { identity: { name: 'worker', state: 'bound' }, unread: 1 };
+        return { ok: true, data };
+      }),
+    };
+    const runner = vi.fn<MbxRunner>();
+    const client = createAgentMbxClient(runner, rpc);
+    expect(await client.available()).toBe(true);
+    expect(await client.send({ as: 'worker', to: 'lead', subject: 's', body: 'b' })).toEqual({
+      ok: true,
+      value: { id: 'rpc-send', receiptToken: 'rpc-token' },
+    });
+    expect(await client.inbox('worker', { cli: 'claude', session: 's1' })).toEqual({
+      ok: true,
+      value: [{ id: 'm1', from: 'a', subject: 's' }],
+    });
+    expect(await client.status({ cli: 'claude', session: 's1' })).toMatchObject({
+      ok: true,
+      value: { name: 'worker', state: 'bound', unread: 1 },
+    });
+    expect(await client.claim('worker', { cli: 'claude', session: 's1' })).toMatchObject({
+      ok: true,
+      value: { name: 'worker' },
+    });
+    expect(await client.release({ cli: 'claude', session: 's1' })).toMatchObject({
+      ok: true,
+      value: { name: 'worker' },
+    });
+    expect(await client.holder('lead', process.cwd())).toEqual({
+      ok: true,
+      value: { cli: 'claude', session: 's1' },
+    });
+    expect(runner).not.toHaveBeenCalled();
+    expect(calls).toEqual([
+      'send',
+      'inbox',
+      'status',
+      'identity.claim',
+      'identity.release',
+      'identity.list',
+    ]);
+  });
+
+  it('falls back when the capability probe is unsupported or the socket fails', async () => {
+    for (const fixture of [
+      adapterFixture(new Error('not used'), false),
+      adapterFixture(new Error('socket disconnected')),
+    ]) {
+      const client = createAgentMbxClient(fixture.runner, fixture.rpc);
+      expect(await client.send({ as: 'a', to: 'b', subject: 's', body: 'b' })).toEqual({
+        ok: true,
+        value: { id: 'cli-send' },
+      });
+      expect(fixture.runner).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('keeps daemon refusals and outcome none final, and only a keyed send falls back after unknown', async () => {
+    for (const code of [
+      'IDENTITY_NO_CALLER_LEASE',
+      'OWNER_GRANT_REQUIRED',
+      'USAGE_ERROR',
+      'E_BUSY',
+    ]) {
+      const none = adapterFixture({
+        ok: false,
+        code,
+        message: 'daemon refused the operation',
+        outcome: 'none',
+      });
+      const response = await createAgentMbxClient(none.runner, none.rpc).send({
+        as: 'a',
+        to: 'b',
+        subject: 's',
+        body: 'b',
+      });
+      expect(response).toMatchObject({
+        ok: false,
+        warning: expect.stringContaining('daemon refused the operation'),
+      });
+      expect(none.runner).not.toHaveBeenCalled();
+    }
+
+    const keyed = adapterFixture({
+      ok: false,
+      code: 'E_DEADLINE',
+      message: 'late',
+      outcome: 'unknown',
+    });
+    expect(
+      await createAgentMbxClient(keyed.runner, keyed.rpc).send({
+        as: 'a',
+        to: 'b',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'same-key',
+      }),
+    ).toEqual({ ok: true, value: { id: 'cli-send' } });
+    expect(keyed.runner.mock.calls[0]?.[0]).toContain('same-key');
+
+    const unkeyed = adapterFixture({
+      ok: false,
+      code: 'E_DEADLINE',
+      message: 'late',
+      outcome: 'unknown',
+    });
+    const refused = await createAgentMbxClient(unkeyed.runner, unkeyed.rpc).send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+    });
+    expect(refused.ok).toBe(false);
+    expect(unkeyed.runner).not.toHaveBeenCalled();
+
+    const empty = adapterFixture({
+      ok: false,
+      code: 'E_DEADLINE',
+      message: 'late',
+      outcome: 'unknown',
+    });
+    const emptyKey = await createAgentMbxClient(empty.runner, empty.rpc).send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+      idempotencyKey: '',
+    });
+    expect(emptyKey.ok).toBe(false);
+    expect(empty.runner).not.toHaveBeenCalled();
+    expect(empty.call.mock.calls[0]?.[0].args['idempotency_key']).toBeUndefined();
+  });
+
+  it('never re-executes a committed or unknown non-send operation through the CLI', async () => {
+    for (const outcome of ['committed', 'unknown'] as const) {
+      const fixture = adapterFixture({
+        ok: false,
+        code: 'E_DEADLINE',
+        message: 'write outcome recorded',
+        outcome,
+      });
+      const client = createAgentMbxClient(fixture.runner, fixture.rpc);
+      const response = await client.send({
+        as: 'a',
+        to: 'b',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: outcome === 'committed' ? 'key' : undefined,
+      });
+      expect(response.ok).toBe(false);
+      expect(fixture.runner).not.toHaveBeenCalled();
+      const status = await client.status({ cli: 'claude' });
+      expect(status.ok).toBe(false);
+      expect(fixture.runner).not.toHaveBeenCalled();
+    }
+  });
+
+  it('falls back after a sent request only for reads and keyed sends', async () => {
+    const unkeyed = adapterFixture(new MbxRpcTransportError('socket closed', true));
+    const sent = await createAgentMbxClient(unkeyed.runner, unkeyed.rpc).send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+    });
+    expect(sent.ok).toBe(false);
+    expect(unkeyed.runner).not.toHaveBeenCalled();
+
+    const release = adapterFixture(new MbxRpcTransportError('socket closed', true));
+    const released = await createAgentMbxClient(release.runner, release.rpc).release({
+      cli: 'claude',
+      session: 's1',
+    });
+    expect(released.ok).toBe(false);
+    expect(release.runner).not.toHaveBeenCalled();
+
+    const keyed = adapterFixture(new MbxRpcTransportError('socket closed', true));
+    const keyedResult = await createAgentMbxClient(keyed.runner, keyed.rpc).send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+      idempotencyKey: 'same-key',
+    });
+    expect(keyedResult).toEqual({ ok: true, value: { id: 'cli-send' } });
+    expect(keyed.runner.mock.calls[0]?.[0]).toContain('same-key');
+  });
+
+  it('carries the provider session through both RPC and CLI send arguments', async () => {
+    const fixture = adapterFixture(new MbxRpcTransportError('socket unavailable', false));
+    const client = createAgentMbxClient(fixture.runner, fixture.rpc);
+    await client.send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+      session: { cli: 'claude', session: 's1' },
+    });
+    expect(fixture.call).toHaveBeenCalledWith({
+      verb: 'send',
+      args: expect.objectContaining({ cli: 'claude', session: 's1' }),
+    });
+    expect(fixture.runner.mock.calls[0]?.[0]).toEqual(
+      expect.arrayContaining(['--cli', 'claude', '--session', 's1']),
+    );
+  });
+
+  it('treats an adapter ok:true result without JSON data as committed with no CLI fallback', async () => {
+    const missingData = adapterFixture({ ok: true, data: undefined });
+    const client = createAgentMbxClient(missingData.runner, missingData.rpc);
+    expect(await client.send({ as: 'a', to: 'b', subject: 's', body: 'b' })).toMatchObject({
+      ok: false,
+      warning: expect.stringContaining('(exit 1)'),
+    });
+    expect(
+      await client.send({
+        as: 'a',
+        to: 'b',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'same-key',
+      }),
+    ).toMatchObject({
+      ok: false,
+      warning: expect.stringContaining('(exit 1)'),
+    });
+    expect(await client.claim('worker', { cli: 'claude', session: 's1' })).toMatchObject({
+      ok: false,
+      warning: expect.stringContaining('(exit 1)'),
+    });
+    expect(missingData.runner).not.toHaveBeenCalled();
+  });
+
+  it('resolves relative project roots in holder and omits empty replyTo and session strings on RPC', async () => {
+    const okFixture = adapterFixture({ ok: true, data: { identities: [] } });
+    const client = createAgentMbxClient(okFixture.runner, okFixture.rpc);
+    const relativeRoot = './relative-project';
+    const expectedRoot = resolve(relativeRoot);
+
+    expect(await client.holder('lead', relativeRoot)).toEqual({ ok: true, value: null });
+    expect(okFixture.call).toHaveBeenLastCalledWith({
+      verb: 'identity.list',
+      args: { project: expectedRoot },
+    });
+
+    await client.send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+      replyTo: '',
+      session: { cli: 'claude', session: '' },
+    });
+    const sendCall = okFixture.call.mock.calls.at(-1)?.[0];
+    expect(sendCall).toEqual({
+      verb: 'send',
+      args: { as: 'a', to: 'b', kind: 'message', subject: 's', body: 'b', cli: 'claude' },
+    });
+    expect('reply_to' in (sendCall?.args ?? {})).toBe(false);
+    expect('session' in (sendCall?.args ?? {})).toBe(false);
+
+    await client.inbox('worker', { cli: 'claude', session: '' });
+    const inboxCall = okFixture.call.mock.calls.at(-1)?.[0];
+    expect(inboxCall).toEqual({ verb: 'inbox', args: { as: 'worker', cli: 'claude' } });
+    expect('session' in (inboxCall?.args ?? {})).toBe(false);
+
+    await client.status({ cli: 'claude', session: '' });
+    const statusCall = okFixture.call.mock.calls.at(-1)?.[0];
+    expect(statusCall).toEqual({ verb: 'status', args: { cli: 'claude' } });
+    expect('session' in (statusCall?.args ?? {})).toBe(false);
+
+    const fallback = adapterFixture(new MbxRpcTransportError('socket unavailable', false));
+    await createAgentMbxClient(fallback.runner, fallback.rpc).holder('lead', relativeRoot);
+    expect(fallback.runner).toHaveBeenCalledWith([
+      'identity',
+      'list',
+      '--project',
+      expectedRoot,
+      '--json',
+    ]);
+  });
+});

@@ -1,11 +1,11 @@
 /**
- * AgentMBX adapter (T14379): the one core path to the `agentmbx` CLI.
+ * AgentMBX adapter (T14379): the one core path to the daemon RPC and CLI.
  *
- * Every call shells out with an argv array (never a shell string) and never
- * spawns `agentmbx mcp` or touches mbx processes. Nothing throws: an absent
- * CLI or a failed call returns `{ ok: false, warning }`, so callers fail
- * closed and surface the warning. The process runner is injected, so tests
- * drive a fake CLI.
+ * The daemon uses one MBXRPC1 connection per request; transport failures use
+ * the CLI with an argv array (never a shell string), and write outcomes decide
+ * whether that fallback is safe. Nothing throws: an absent CLI or a failed call
+ * returns `{ ok: false, warning }`, so callers fail closed and surface the
+ * warning. The process runner and RPC client are injected, so tests drive fakes.
  *
  * Callers: `cleo init` and `cleo upgrade` record the lead mailbox
  * ({@link ensureLeadMailbox} — `init` refuses on an initialized project, so
@@ -22,7 +22,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type {
   CloudFleetAgent,
   CloudFleetHost,
@@ -33,6 +33,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import type { MbxRpcCall, MbxRpcClient, MbxRpcFailure } from './agentmbx-rpc.js';
 
 /** AgentMBX 0.5.58 `envelope.NAME_RE`: 2–40 lowercase letters, digits or hyphens. */
 export const MBX_NAME = /^[a-z0-9][a-z0-9-]{1,39}$/;
@@ -79,6 +80,8 @@ export interface MbxSendInput {
   subject: string;
   /** Message body (`-m`). */
   body: string;
+  /** Provider session that owns the sending mailbox. */
+  session?: MbxSession;
   /** Message kind. Default `message`. */
   kind?: MbxKind;
   /** Thread parent (`--reply-to`). */
@@ -367,6 +370,8 @@ export function runnerOf(runner?: MbxRunner): MbxRunner {
  *
  * @param runner - Process runner. Default {@link runAgentMbx}, or an absent
  *   CLI when `CLEO_AGENTMBX_DISABLE=1`.
+ * @param rpcClient - RPC transport. The default client creates one unless tests
+ *   inject a custom runner or disable AgentMBX; null forces CLI-only behavior.
  * @returns An {@link AgentMbxClient} that never throws.
  * @example
  * ```ts
@@ -375,8 +380,74 @@ export function runnerOf(runner?: MbxRunner): MbxRunner {
  * if (!sent.ok) log.warn(sent.warning);
  * ```
  */
-export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
-  const call = async (args: string[]): Promise<MbxOutcome<string>> => {
+export function createAgentMbxClient(
+  runner?: MbxRunner,
+  rpcClient?: MbxRpcClient | null,
+): AgentMbxClient {
+  const useDefaultRpc =
+    rpcClient === undefined && runner === undefined && process.env['CLEO_AGENTMBX_DISABLE'] !== '1';
+  let defaultRpc: Promise<MbxRpcClient> | null = null;
+  const resolveRpc = async (): Promise<MbxRpcClient | null> => {
+    if (rpcClient !== undefined) return rpcClient;
+    if (!useDefaultRpc) return null;
+    defaultRpc ??= import('./agentmbx-rpc.js').then(({ createMbxRpcClient }) =>
+      createMbxRpcClient(),
+    );
+    return defaultRpc;
+  };
+  const rpcWarning = (call: MbxRpcCall, failure: MbxRpcFailure): MbxOutcome<never> => {
+    const exit = failure.code === 'E_BUSY' ? 5 : failure.outcome === 'unknown' ? 'killed' : 1;
+    return {
+      ok: false,
+      warning: `agentmbx ${call.verb} failed (exit ${exit}): ${failure.message}${failure.fix ? ` (${failure.fix})` : ''}`,
+    };
+  };
+  const call = async (args: string[], rpcCall?: MbxRpcCall): Promise<MbxOutcome<string>> => {
+    if (rpcCall) {
+      const rpc = await resolveRpc();
+      if (rpc) {
+        const capabilities = await rpc.capabilities();
+        if (capabilities?.verbs.includes(rpcCall.verb)) {
+          const keyedSend =
+            rpcCall.verb === 'send' &&
+            typeof rpcCall.args['idempotency_key'] === 'string' &&
+            rpcCall.args['idempotency_key'].length > 0;
+          try {
+            const result = await rpc.call(rpcCall);
+            if (result.ok) {
+              const value = JSON.stringify(result.data);
+              if (value === undefined) {
+                return rpcWarning(rpcCall, {
+                  ok: false,
+                  code: 'E_RPC_RESPONSE', // @sync-invariant none:input-shape ok:true without JSON data is treated as committed with no CLI fallback
+                  message: 'AgentMBX RPC returned ok:true without JSON data',
+                  outcome: 'committed',
+                });
+              }
+              return { ok: true, value };
+            }
+            if (result.outcome !== 'unknown' || !keyedSend) {
+              return rpcWarning(rpcCall, result);
+            }
+          } catch (error) {
+            const write =
+              rpcCall.verb === 'send' ||
+              rpcCall.verb === 'identity.claim' ||
+              rpcCall.verb === 'identity.release';
+            const { MbxRpcTransportError } = await import('./agentmbx-rpc.js');
+            if (error instanceof MbxRpcTransportError && error.requestSent && write && !keyedSend) {
+              return rpcWarning(rpcCall, {
+                ok: false,
+                code: 'E_RPC_TRANSPORT', // @sync-invariant none:local-only an uncertain transport write returns without a CLI retry
+                message: error.message,
+                outcome: 'unknown',
+              });
+            }
+            // Before a request is sent, and for reads or keyed sends afterward, CLI fallback is safe.
+          }
+        }
+      }
+    }
     const r = await runnerOf(runner)(args);
     if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
     if (r.exitCode !== 0) {
@@ -391,28 +462,48 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
   const receiptTokens = new Map<string, string>();
   const sessionArgs = (s?: MbxSession): string[] =>
     s ? ['--cli', s.cli, ...(s.session ? ['--session', s.session] : [])] : [];
+  const sessionRpcArgs = (s?: MbxSession): Record<string, string> =>
+    s ? { cli: s.cli, ...(s.session ? { session: s.session } : {}) } : {};
 
   return {
     async available() {
+      const rpc = await resolveRpc();
+      if (rpc && (await rpc.capabilities())) return true;
       return (await call(['--version'])).ok;
     },
     async send(input) {
-      const r = await call([
-        'send',
-        '--as',
-        input.as,
-        '--to',
-        input.to,
-        '--kind',
-        input.kind ?? 'message',
-        '--subject',
-        input.subject,
-        '-m',
-        input.body,
-        ...(input.replyTo ? ['--reply-to', input.replyTo] : []),
-        ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
-        '--json',
-      ]);
+      const r = await call(
+        [
+          'send',
+          '--as',
+          input.as,
+          '--to',
+          input.to,
+          '--kind',
+          input.kind ?? 'message',
+          '--subject',
+          input.subject,
+          '-m',
+          input.body,
+          ...(input.replyTo ? ['--reply-to', input.replyTo] : []),
+          ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
+          ...sessionArgs(input.session),
+          '--json',
+        ],
+        {
+          verb: 'send',
+          args: {
+            as: input.as,
+            to: input.to,
+            kind: input.kind ?? 'message',
+            subject: input.subject,
+            body: input.body,
+            ...(input.replyTo ? { reply_to: input.replyTo } : {}),
+            ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
+            ...sessionRpcArgs(input.session),
+          },
+        },
+      );
       if (!r.ok) return r;
       const rec = asRecord(parseJson(r.value));
       const data = asRecord(rec?.['data']);
@@ -459,14 +550,22 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
               ' or newer; skipped',
           };
       }
-      const r = await call([
-        'inbox',
-        '--as',
-        as,
-        '--json',
-        ...(opts?.ownerGrant ? ['--owner-grant'] : []),
-        ...sessionArgs(session),
-      ]);
+      const r = await call(
+        [
+          'inbox',
+          '--as',
+          as,
+          '--json',
+          ...(opts?.ownerGrant ? ['--owner-grant'] : []),
+          ...sessionArgs(session),
+        ],
+        opts?.ownerGrant
+          ? undefined
+          : {
+              verb: 'inbox',
+              args: { as, ...sessionRpcArgs(session) },
+            },
+      );
       if (!r.ok) {
         // Exit 6: the owner grant was refused. An answer, not a failure to retry.
         return r.warning.includes('(exit 6)')
@@ -489,42 +588,55 @@ export function createAgentMbxClient(runner?: MbxRunner): AgentMbxClient {
       // A positional: a name like `--all` would be parsed as a flag.
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
-      const r = await call([
-        'identity',
-        'claim',
-        name,
-        ...sessionArgs(session),
-        '--wait-ms',
-        String(MBX_WAIT_MS),
-        '--json',
-      ]);
+      const r = await call(
+        [
+          'identity',
+          'claim',
+          name,
+          ...sessionArgs(session),
+          '--wait-ms',
+          String(MBX_WAIT_MS),
+          '--json',
+        ],
+        {
+          verb: 'identity.claim',
+          args: { name, ...sessionRpcArgs(session), wait_ms: MBX_WAIT_MS },
+        },
+      );
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
     async release(session) {
-      const r = await call([
-        'identity',
-        'release',
-        ...sessionArgs(session),
-        '--wait-ms',
-        String(MBX_WAIT_MS),
-        '--json',
-      ]);
+      const r = await call(
+        [
+          'identity',
+          'release',
+          ...sessionArgs(session),
+          '--wait-ms',
+          String(MBX_WAIT_MS),
+          '--json',
+        ],
+        {
+          verb: 'identity.release',
+          args: { ...sessionRpcArgs(session), wait_ms: MBX_WAIT_MS },
+        },
+      );
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
     async status(session) {
-      const r = await call([
-        'status',
-        ...sessionArgs(session),
-        '--json',
-        '--schema',
-        'mbx.status/v1',
-      ]);
+      const r = await call(
+        ['status', ...sessionArgs(session), '--json', '--schema', 'mbx.status/v1'],
+        { verb: 'status', args: sessionRpcArgs(session) },
+      );
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
     async holder(name, projectRoot) {
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
-      const r = await call(['identity', 'list', '--project', projectRoot, '--json']);
+      const project = resolve(projectRoot);
+      const r = await call(['identity', 'list', '--project', project, '--json'], {
+        verb: 'identity.list',
+        args: { project },
+      });
       if (!r.ok) return r;
       const rows = asRecord(parseJson(r.value))?.['identities'];
       const row = (Array.isArray(rows) ? rows : [])
@@ -1134,7 +1246,11 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
       if (to.length === 0) return { ok: false, warning: 'no recipient' };
       let mailbox: AgentMbxCoreMailbox | undefined;
       try {
-        mailbox = await open({ as: input.as });
+        mailbox = await open({
+          as: input.as,
+          ...(input.session ? { cli: input.session.cli } : {}),
+          ...(input.session?.session ? { session: input.session.session } : {}),
+        });
         const sent = await mailbox.send({
           to: to.length === 1 ? to[0] : to,
           subject: input.subject,
