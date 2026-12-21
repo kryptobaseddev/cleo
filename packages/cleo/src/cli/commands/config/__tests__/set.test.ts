@@ -88,9 +88,10 @@ describe('project resume anchors', () => {
     projectRoot = join(scratch, 'project');
     actualFs.mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
     actualFs.mkdirSync(join(scratch, 'global'));
+    actualFs.mkdirSync(join(scratch, 'global-config'));
     manifestFile = join(projectRoot, '.cleo', 'project.json');
     configFile = join(projectRoot, '.cleo', 'config.json');
-    globalConfigFile = join(scratch, 'global', 'config.json');
+    globalConfigFile = join(scratch, 'global-config', 'config.json');
     actualFs.writeFileSync(
       manifestFile,
       JSON.stringify({
@@ -117,6 +118,7 @@ describe('project resume anchors', () => {
     }
     vi.stubEnv('CLEO_PROJECT_ROOT', projectRoot);
     vi.stubEnv('CLEO_HOME', join(scratch, 'global'));
+    vi.stubEnv('CLEO_CONFIG_HOME', join(scratch, 'global-config'));
     vi.stubEnv('HOME', join(scratch, 'home'));
     vi.stubEnv('XDG_DATA_HOME', join(scratch, 'xdg-data'));
     vi.stubEnv('XDG_CONFIG_HOME', join(scratch, 'xdg-config'));

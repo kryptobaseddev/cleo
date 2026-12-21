@@ -101,6 +101,7 @@ function isolateHomes(): { cleoHome: string; home: string } {
   process.env['XDG_DATA_HOME'] = xdgRoot;
   process.env['XDG_CONFIG_HOME'] = xdgConfig;
   process.env['CLEO_HOME'] = cleoHome;
+  process.env['CLEO_CONFIG_HOME'] = join(xdgConfig, 'cleo');
   process.env['HOME'] = home;
   return { cleoHome, home };
 }

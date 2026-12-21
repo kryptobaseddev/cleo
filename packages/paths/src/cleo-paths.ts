@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 // T11280: node:sqlite is loaded LAZILY (via createRequire below) rather than as
 // an eager top-level value import. @cleocode/paths is imported transitively by
 // core's sqlite.ts; an eager `node:sqlite` import here pulls the native binding
@@ -80,6 +80,85 @@ export function getCleoPlatformPaths(): PlatformPaths {
  */
 export function getCleoHome(): string {
   return cleoResolver.getPlatformPaths().data;
+}
+
+/**
+ * Get the canonical absolute path to CLEO's global `config.json`.
+ *
+ * Lives in the OS config directory (`getCleoPlatformPaths().config`),
+ * overridden by `CLEO_CONFIG_HOME`:
+ *   - Linux:   `$XDG_CONFIG_HOME/cleo/config.json` (`~/.config/cleo/config.json`)
+ *   - macOS:   `~/Library/Preferences/cleo/config.json`
+ *   - Windows: `%APPDATA%\cleo\Config\config.json`
+ *
+ * Single source of truth for every global config reader and writer
+ * (`cleo config --global`, `cleo setup`, first-run detection, LLM config,
+ * logger, sentient daemon, curator, global scaffold, daemon service installer).
+ *
+ * @returns Absolute path to the canonical global `config.json`. Not created.
+ *
+ * @public
+ * @task T15338
+ */
+export function getGlobalConfigPath(): string {
+  return join(cleoResolver.getPlatformPaths().config, 'config.json');
+}
+
+/**
+ * Return whether two config file paths resolve to the same physical file
+ * (identical canonical path, identical canonical parent + basename, or same
+ * `(dev, ino)` on disk).
+ *
+ * @internal
+ */
+function isSameGlobalConfigFile(a: string, b: string): boolean {
+  if (canonicalizePath(a) === canonicalizePath(b)) return true;
+  if (
+    basename(a) === basename(b) &&
+    canonicalizePath(dirname(a)) === canonicalizePath(dirname(b))
+  ) {
+    return true;
+  }
+  if (existsSync(a) && existsSync(b)) {
+    try {
+      const sa = statSync(a);
+      const sb = statSync(b);
+      if (sa.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino) return true;
+    } catch {
+      // Fall through to lexical/canonical verdict above.
+    }
+  }
+  return false;
+}
+
+/**
+ * Return every distinct legacy global `config.json` path in descending
+ * precedence order:
+ *   1. `<getCleoHome()>/config.json` (data directory)
+ *   2. `~/.cleo/config.json` (legacy home directory, when distinct)
+ *
+ * Any candidate resolving to the same canonical path or inode as
+ * {@link getGlobalConfigPath} (or as an earlier candidate) is excluded.
+ * Strictly read-only — creates nothing on disk.
+ *
+ * @returns Distinct legacy `config.json` paths.
+ *
+ * @public
+ * @task T15338
+ */
+export function getLegacyGlobalConfigPaths(): string[] {
+  const canonical = getGlobalConfigPath();
+  const candidates = [
+    join(getCleoHome(), 'config.json'),
+    join(resolveLegacyCleoDir(), 'config.json'),
+  ];
+  const distinct: string[] = [];
+  for (const candidate of candidates) {
+    if (isSameGlobalConfigFile(candidate, canonical)) continue;
+    if (distinct.some((prev) => isSameGlobalConfigFile(prev, candidate))) continue;
+    distinct.push(candidate);
+  }
+  return distinct;
 }
 
 /** The platform data directory before a CLEO_HOME override, for locating an earlier installation. */

@@ -285,7 +285,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
     dispatches: ['admin.config.presets', 'admin.config.set-preset'],
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },

@@ -80,6 +80,7 @@ beforeEach(async () => {
     HOME: home,
     USERPROFILE: home,
     CLEO_HOME: join(run, 'cleo'),
+    CLEO_CONFIG_HOME: join(run, 'cleo-config'),
     XDG_DATA_HOME: join(run, 'data-home'),
     XDG_CONFIG_HOME: join(run, 'config-home'),
     XDG_CACHE_HOME: join(run, 'cache-home'),

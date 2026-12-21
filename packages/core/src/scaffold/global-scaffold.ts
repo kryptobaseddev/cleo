@@ -6,12 +6,11 @@
 
 import { randomBytes } from 'node:crypto';
 import type { Dirent } from 'node:fs';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { canonicalizePath } from '@cleocode/paths';
-import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
 import { pushWarning } from '../output.js';
 import {
   getCleoCantWorkflowsDir,
@@ -247,16 +246,12 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
     await mkdir(join(cleoHome, subdir), { recursive: true });
   }
 
-  const globalConfigPath = join(cleoHome, 'config.json');
-  if (!existsSync(globalConfigPath)) {
-    const templatePath = join(getPackageRoot(), 'templates', 'global-config.template.json');
-    if (existsSync(templatePath)) {
-      const template = readFileSync(templatePath, 'utf-8');
-      const resolved = template.replace('{{SCHEMA_VERSION_GLOBAL_CONFIG}}', '1.0.0');
-      // The global config can hold provider keys: owner-only (T14221).
-      await writeFile(globalConfigPath, resolved, { mode: GLOBAL_CONFIG_FILE_MODE });
-    }
-  }
+  // Do NOT scaffold getGlobalConfigPath() or run config migration here (T15338):
+  // postinstall/bootstrap runs ensureGlobalHome(), and creating config.json
+  // during install makes detectFirstRun() return false on fresh installs so
+  // Launchpad onboarding never triggers. Explicit write paths (`cleo setup`,
+  // `cleo config set --scope global`, `cleo config migrate`, `cleo upgrade`)
+  // create/migrate the global config file.
 
   const homedir = (await import('node:os')).homedir();
   const legacyCleoHome = join(homedir, '.cleo');

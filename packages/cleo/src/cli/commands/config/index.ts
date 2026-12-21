@@ -16,6 +16,8 @@ export type { ConfigDriftCheckResult } from './drift-check.js';
 export { configDriftCheckCommand } from './drift-check.js';
 export type { ConfigGetResult } from './get.js';
 export { configGetCommand } from './get.js';
+export type { ConfigMigrateResult } from './migrate.js';
+export { configMigrateCommand } from './migrate.js';
 export type { ConfigSetResult, ConfigSetValueType } from './set.js';
 export { configSetCommand } from './set.js';
 export type { ConfigShowResult } from './show.js';
