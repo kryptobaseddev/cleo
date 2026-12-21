@@ -17,10 +17,11 @@
  * @task T15383
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SIGNING_SENSITIVE_ENV_KEYS } from '@cleocode/contracts/signing-identity.js';
+import { getCleoScratchRoot } from '@cleocode/paths';
 
 const SENSITIVE_SIGNING_KEYS: ReadonlySet<string> = new Set(SIGNING_SENSITIVE_ENV_KEYS);
 
@@ -110,7 +111,12 @@ export function createSpawnExecGate(
   targetCommand: string,
   targetArgs: readonly string[],
 ): SpawnExecGate {
-  const gateDir = mkdtempSync(join(tmpdir(), 'cleo-spawn-gate-'));
+  const gateDir = join(
+    getCleoScratchRoot(),
+    `cleo-spawn-gate-${process.pid}-${randomBytes(8).toString('hex')}`,
+  );
+  mkdirSync(gateDir, { recursive: true, mode: 0o700 });
+  chmodSync(gateDir, 0o700);
   const releaseFile = join(gateDir, 'release');
   const script = 'while [ ! -f "$1" ]; do sleep 0.01; done; shift; exec "$@"';
   return {
