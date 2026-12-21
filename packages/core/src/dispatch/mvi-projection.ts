@@ -1036,6 +1036,24 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     : { value: structuredClone(data) };
   const reserve = reserveResume(root, capBytes);
   const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  const session = root['session'];
+  if (typeof root['hasActiveSession'] === 'boolean' && isRecord(session)) {
+    // Drop serialized history atomically. A shortened JSON string cannot be replayed.
+    for (const key of ['debriefJson', 'handoffJson']) {
+      if (typeof session[key] !== 'string') continue;
+      Reflect.deleteProperty(session, key);
+      trimmed.push('/session/' + key);
+    }
+    reserve.paths.push(
+      '/hasActiveSession',
+      '/unbound',
+      '/overrideCount',
+      '/session/id',
+      '/session/status',
+      '/session/taskWork',
+      '/taskWork/currentTask',
+    );
+  }
   if ('lastSession' in root) {
     reserveBriefing(root, reserve.paths, trimmed);
   }
