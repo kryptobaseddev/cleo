@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -26,6 +26,7 @@ import {
   parseSpawnLog,
   SCORECARD_SCHEMA_VERSION,
   SPAWN_TRACER_SOURCE,
+  validateBaselineProvenance,
   WORKLOAD_SET_VERSION,
 } from '../bench/scorecard.mjs';
 import {
@@ -253,7 +254,7 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
     expect(geometricMean([])).toBe(0);
   });
 
-  it('counts child_process spawns via SPAWN_TRACER_SOURCE without altering behavior', () => {
+  it('counts child_process spawns via SPAWN_TRACER_SOURCE without altering sync or promisify(execFile)/promisify(exec) contracts', () => {
     const dir = tempDir('sc-spawn-');
     const tracer = join(dir, 'tracer.mjs');
     const shim = join(dir, 'cp-shim.mjs');
@@ -263,9 +264,32 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
     writeFileSync(shim, CHILD_PROCESS_SHIM_SOURCE, 'utf8');
     writeFileSync(
       prog,
-      `import { spawnSync, execFileSync } from 'node:child_process';
+      `import cp, { spawnSync, execFileSync, execFile, exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import assert from 'node:assert/strict';
+
 spawnSync(process.execPath, ['-e', '0']);
 execFileSync(process.execPath, ['-e', '0']);
+
+const execFileAsync = promisify(execFile);
+const p1 = execFileAsync(process.execPath, ['-e', 'process.stdout.write("ok-out"); process.stderr.write("ok-err");']);
+assert.ok(p1.child && typeof p1.child.pid === 'number', 'promisify(execFile) must preserve .child');
+const r1 = await p1;
+assert.equal(typeof r1, 'object', 'promisify(execFile) must resolve to {stdout, stderr}');
+assert.equal(r1.stdout, 'ok-out');
+assert.equal(r1.stderr, 'ok-err');
+
+const defaultExecFileAsync = promisify(cp.execFile);
+const r2 = await defaultExecFileAsync(process.execPath, ['-e', 'process.stdout.write("def-out"); process.stderr.write("def-err");']);
+assert.equal(r2.stdout, 'def-out');
+assert.equal(r2.stderr, 'def-err');
+
+const execAsync = promisify(exec);
+const p3 = execAsync(JSON.stringify(process.execPath) + ' -e "process.stdout.write(\\'ex-out\\'); process.stderr.write(\\'ex-err\\');"');
+assert.ok(p3.child && typeof p3.child.pid === 'number', 'promisify(exec) must preserve .child');
+const r3 = await p3;
+assert.equal(r3.stdout, 'ex-out');
+assert.equal(r3.stderr, 'ex-err');
 `,
       'utf8',
     );
@@ -280,8 +304,8 @@ execFileSync(process.execPath, ['-e', '0']);
     });
     expect(run.status, run.stderr).toBe(0);
     const parsed = parseSpawnLog(log);
-    expect(parsed.child).toBe(2);
-    expect(Object.values(parsed.commands).reduce((a, b) => a + b, 0)).toBe(2);
+    expect(parsed.child).toBe(5);
+    expect(Object.values(parsed.commands).reduce((a, b) => a + b, 0)).toBe(5);
   });
 });
 
@@ -356,6 +380,64 @@ describe('scorecard compare mode and strict comparability guards (AC2)', () => {
     expect(cmpWarm.mismatches.join('\n')).toMatch(/warmClientMode mismatch/);
   });
 
+  it('rejects scorecards when required comparability fields are omitted on one or both inputs', () => {
+    // Both inputs omit fixture.hash (must not bypass !== and crash on .slice).
+    const noFixA = makeScorecard();
+    const noFixB = makeScorecard();
+    delete noFixA.fixture.hash;
+    delete noFixB.fixture.hash;
+    const cmpNoFix = compareScorecards(noFixA, noFixB);
+    expect(cmpNoFix.comparable).toBe(false);
+    expect(cmpNoFix.mismatches.join('\n')).toMatch(/fixture hash missing/);
+
+    // Both inputs omit fixture object entirely.
+    const noFixObjA = makeScorecard();
+    const noFixObjB = makeScorecard();
+    delete noFixObjA.fixture;
+    delete noFixObjB.fixture;
+    const cmpNoFixObj = compareScorecards(noFixObjA, noFixObjB);
+    expect(cmpNoFixObj.comparable).toBe(false);
+    expect(cmpNoFixObj.mismatches.join('\n')).toMatch(/fixture hash missing/);
+
+    // Both inputs omit hardware.fingerprint (and hardware object).
+    const noHwA = makeScorecard();
+    const noHwB = makeScorecard();
+    delete noHwA.hardware.fingerprint;
+    delete noHwB.hardware.fingerprint;
+    const cmpNoHw = compareScorecards(noHwA, noHwB);
+    expect(cmpNoHw.comparable).toBe(false);
+    expect(cmpNoHw.mismatches.join('\n')).toMatch(/hardware fingerprint missing/);
+
+    const noHwObjA = makeScorecard();
+    const noHwObjB = makeScorecard();
+    delete noHwObjA.hardware;
+    delete noHwObjB.hardware;
+    const cmpNoHwObj = compareScorecards(noHwObjA, noHwObjB);
+    expect(cmpNoHwObj.comparable).toBe(false);
+    expect(cmpNoHwObj.mismatches.join('\n')).toMatch(/hardware fingerprint missing/);
+
+    // Both inputs omit schemaVersion, workloadSetVersion, or build.warmClientMode.
+    const noMetaA = makeScorecard();
+    const noMetaB = makeScorecard();
+    delete noMetaA.schemaVersion;
+    delete noMetaB.schemaVersion;
+    delete noMetaA.workloadSetVersion;
+    delete noMetaB.workloadSetVersion;
+    delete noMetaA.build.warmClientMode;
+    delete noMetaB.build.warmClientMode;
+    const cmpNoMeta = compareScorecards(noMetaA, noMetaB);
+    expect(cmpNoMeta.comparable).toBe(false);
+    expect(cmpNoMeta.mismatches.join('\n')).toMatch(/schemaVersion missing/);
+    expect(cmpNoMeta.mismatches.join('\n')).toMatch(/workloadSetVersion missing/);
+    expect(cmpNoMeta.mismatches.join('\n')).toMatch(/warmClientMode missing/);
+
+    // Placeholder scorecard is rejected even when fields otherwise match.
+    const placeholder = { ...makeScorecard(), placeholder: true };
+    const cmpPlaceholder = compareScorecards(placeholder, makeScorecard());
+    expect(cmpPlaceholder.comparable).toBe(false);
+    expect(cmpPlaceholder.mismatches.join('\n')).toMatch(/placeholder/);
+  });
+
   it('CLI compare exits 0 on comparable scorecards and exits 2 on mismatched runs', () => {
     const dir = tempDir('sc-cli-');
     const aPath = join(dir, 'a.json');
@@ -415,11 +497,107 @@ describe('perf-scorecard CI workflow (AC3, AC4)', () => {
     expect(upload.with.path).toContain('perf-scorecard');
   });
 
-  it('stores a valid published baseline scorecard matching the pinned synthetic fixture (AC4)', () => {
-    const baselinePath = join(REPO_ROOT, 'scripts/bench/scorecard-baseline.json');
-    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
-    const dataset = generateSyntheticDataset();
+  it('enforces baseline provenance: clean working tree, branch main, and reachable git SHA (AC4)', () => {
+    const headSha = spawnSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    expect(headSha).toMatch(/^[0-9a-f]{40}$/);
 
+    const valid = makeScorecard({
+      build: { gitSha: headSha, gitBranch: 'main', gitDirty: false },
+    });
+    expect(validateBaselineProvenance(valid)).toEqual({ valid: true, errors: [] });
+
+    const dirty = makeScorecard({
+      build: { gitSha: headSha, gitBranch: 'main', gitDirty: true },
+    });
+    const dirtyRes = validateBaselineProvenance(dirty);
+    expect(dirtyRes.valid).toBe(false);
+    expect(dirtyRes.errors.join('\n')).toMatch(/clean working tree/);
+
+    const prBranch = makeScorecard({
+      build: { gitSha: headSha, gitBranch: 'task/T15341', gitDirty: false },
+    });
+    const branchRes = validateBaselineProvenance(prBranch);
+    expect(branchRes.valid).toBe(false);
+    expect(branchRes.errors.join('\n')).toMatch(/branch 'main'/);
+
+    const unreachable = makeScorecard({
+      build: {
+        gitSha: '010dfe0eae71baf270efef27077ffbf8634a5487',
+        gitBranch: 'main',
+        gitDirty: false,
+      },
+    });
+    const unreachableRes = validateBaselineProvenance(unreachable);
+    expect(unreachableRes.valid).toBe(false);
+    expect(unreachableRes.errors.join('\n')).toMatch(/not a reachable git commit/);
+  });
+
+  it('refuses CLI compare --baseline when no baseline exists or when baseline provenance is invalid (AC4)', () => {
+    const dir = tempDir('sc-base-');
+    const afterPath = join(dir, 'after.json');
+    const missingBaseline = join(dir, 'missing-baseline.json');
+    const dirtyBaseline = join(dir, 'dirty-baseline.json');
+    writeFileSync(afterPath, JSON.stringify(makeScorecard()));
+    writeFileSync(
+      dirtyBaseline,
+      JSON.stringify(makeScorecard({ build: { gitBranch: 'task/T15341', gitDirty: true } })),
+    );
+
+    const missingRun = spawnSync(
+      process.execPath,
+      [SCORECARD_SCRIPT, 'compare', '--baseline', afterPath],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, CLEO_SCORECARD_BASELINE_PATH: missingBaseline },
+      },
+    );
+    expect(missingRun.status).toBe(2);
+    const missingPayload = JSON.parse(missingRun.stdout);
+    expect(missingPayload.comparable).toBe(false);
+    expect(missingPayload.mismatches.join('\n')).toMatch(/perf-scorecard\.yml --ref main/);
+
+    const dirtyRun = spawnSync(
+      process.execPath,
+      [SCORECARD_SCRIPT, 'compare', '--baseline', afterPath],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, CLEO_SCORECARD_BASELINE_PATH: dirtyBaseline },
+      },
+    );
+    expect(dirtyRun.status).toBe(2);
+    const dirtyPayload = JSON.parse(dirtyRun.stdout);
+    expect(dirtyPayload.comparable).toBe(false);
+    expect(dirtyPayload.mismatches.join('\n')).toMatch(/clean working tree/);
+    expect(dirtyPayload.mismatches.join('\n')).toMatch(/branch 'main'/);
+  });
+
+  it('validates committed scripts/bench/scorecard-baseline.json provenance and integrity whenever present (AC4)', () => {
+    const baselinePath = join(REPO_ROOT, 'scripts/bench/scorecard-baseline.json');
+    if (!existsSync(baselinePath)) {
+      // Until the post-merge main workflow_dispatch run lands the first main baseline,
+      // compare --baseline against the default path must refuse cleanly with exit 2.
+      const dir = tempDir('sc-nobase-');
+      const afterPath = join(dir, 'after.json');
+      writeFileSync(afterPath, JSON.stringify(makeScorecard()));
+      const run = spawnSync(
+        process.execPath,
+        [SCORECARD_SCRIPT, 'compare', '--baseline', afterPath],
+        { encoding: 'utf8' },
+      );
+      expect(run.status).toBe(2);
+      expect(JSON.parse(run.stdout).mismatches.join('\n')).toMatch(
+        /perf-scorecard\.yml --ref main/,
+      );
+      return;
+    }
+
+    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+    const provenance = validateBaselineProvenance(baseline);
+    expect(provenance, provenance.errors.join('; ')).toEqual({ valid: true, errors: [] });
+
+    const dataset = generateSyntheticDataset();
     expect(baseline.schemaVersion).toBe(SCORECARD_SCHEMA_VERSION);
     expect(baseline.workloadSetVersion).toBe(WORKLOAD_SET_VERSION);
     expect(baseline.fixture.kind).toBe('synthetic');

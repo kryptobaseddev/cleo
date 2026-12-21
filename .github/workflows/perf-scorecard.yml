@@ -133,7 +133,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f scripts/bench/scorecard-baseline.json ]; then
-            echo "No scripts/bench/scorecard-baseline.json committed yet; skipping comparison." >> "$GITHUB_STEP_SUMMARY"
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              echo "No \`scripts/bench/scorecard-baseline.json\` committed yet. Download the \`perf-scorecard-main\` artifact from this run and land \`scorecard.json\` as \`scripts/bench/scorecard-baseline.json\` in a follow-up PR (\`Closes: T15341 AC4\`)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No \`scripts/bench/scorecard-baseline.json\` committed yet; skipping comparison. Dispatch \`perf-scorecard.yml\` on \`main\` after merge to capture the baseline." >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
           set +e

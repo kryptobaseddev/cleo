@@ -87,11 +87,14 @@ registerHooks({
 /**
  * Child-process shim paired with {@link SPAWN_TRACER_SOURCE}.
  * Counts every subprocess spawn (`spawn`, `spawnSync`, `exec`, `execSync`,
- * `execFile`, `execFileSync`, `fork`) without altering behavior.
+ * `execFile`, `execFileSync`, `fork`) without altering behavior, preserving
+ * `[util.promisify.custom]` on `exec` and `execFile` so `promisify(execFile)`
+ * and `promisify(exec)` continue resolving to `{ stdout, stderr }`.
  */
 export const CHILD_PROCESS_SHIM_SOURCE = String.raw`
 import * as real from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { promisify } from 'node:util';
 
 const logPath = process.env.CLEO_SCORECARD_SPAWN_LOG;
 function record(method, command) {
@@ -117,6 +120,16 @@ export const exec = function exec(cmd, ...rest) {
   record('exec', cmd);
   return real.exec(cmd, ...rest);
 };
+if (typeof real.exec[promisify.custom] === 'function') {
+  Object.defineProperty(exec, promisify.custom, {
+    value: function execPromisified(cmd, ...rest) {
+      record('exec', cmd);
+      return real.exec[promisify.custom](cmd, ...rest);
+    },
+    configurable: true,
+    writable: true,
+  });
+}
 export const execSync = function execSync(cmd, ...rest) {
   record('execSync', cmd);
   return real.execSync(cmd, ...rest);
@@ -125,6 +138,16 @@ export const execFile = function execFile(file, ...rest) {
   record('execFile', file);
   return real.execFile(file, ...rest);
 };
+if (typeof real.execFile[promisify.custom] === 'function') {
+  Object.defineProperty(execFile, promisify.custom, {
+    value: function execFilePromisified(file, ...rest) {
+      record('execFile', file);
+      return real.execFile[promisify.custom](file, ...rest);
+    },
+    configurable: true,
+    writable: true,
+  });
+}
 export const execFileSync = function execFileSync(file, ...rest) {
   record('execFileSync', file);
   return real.execFileSync(file, ...rest);
@@ -134,6 +157,7 @@ export const fork = function fork(modulePath, ...rest) {
   return real.fork(modulePath, ...rest);
 };
 export const ChildProcess = real.ChildProcess;
+export const _forkChild = real._forkChild;
 export default {
   ...real,
   spawn,
@@ -1061,10 +1085,79 @@ export function formatBaselineCitation(scorecard) {
   );
 }
 
+/** Check whether `sha` is an existing commit reachable from `HEAD` in `repoRoot`. */
+function isGitCommitReachable(sha, repoRoot = REPO_ROOT) {
+  const res = spawnSync('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', sha, 'HEAD'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  return res.status === 0;
+}
+
+/**
+ * Validate provenance of a stored `main` baseline scorecard.
+ *
+ * A committed baseline must come from a clean checkout of `main` at a real,
+ * reachable 40-hex commit SHA (never a placeholder, dirty working tree,
+ * feature branch, or ephemeral PR merge commit).
+ *
+ * @param {object} scorecard
+ * @param {{
+ *   repoRoot?: string,
+ *   checkReachable?: boolean,
+ *   isShaReachable?: (sha: string) => boolean,
+ * }} [opts]
+ * @returns {{ valid: boolean, errors: string[] }}
+ */
+export function validateBaselineProvenance(scorecard, opts = {}) {
+  const errors = [];
+  if (!scorecard || typeof scorecard !== 'object') {
+    return { valid: false, errors: ['baseline must be a valid JSON object'] };
+  }
+  if (scorecard.placeholder === true) {
+    errors.push('baseline is marked as a placeholder; capture a real main run first');
+  }
+  const build = scorecard.build;
+  if (!build || typeof build !== 'object') {
+    errors.push('baseline is missing build provenance');
+    return { valid: false, errors };
+  }
+  if (build.gitDirty !== false) {
+    errors.push(
+      `baseline must come from a clean working tree (build.gitDirty=${String(build.gitDirty)})`,
+    );
+  }
+  if (build.gitBranch !== 'main') {
+    errors.push(
+      `baseline must come from branch 'main' (build.gitBranch=${String(build.gitBranch ?? 'missing')})`,
+    );
+  }
+  const sha = build.gitSha;
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/i.test(sha)) {
+    errors.push(
+      `baseline must record a full 40-char git SHA (build.gitSha=${String(sha ?? 'missing')})`,
+    );
+  } else if (opts.checkReachable !== false) {
+    const reachable =
+      typeof opts.isShaReachable === 'function'
+        ? opts.isShaReachable(sha)
+        : isGitCommitReachable(sha, opts.repoRoot ?? REPO_ROOT);
+    if (!reachable) {
+      errors.push(`baseline commit ${sha} is not a reachable git commit in this repository`);
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+/** Check whether a comparability metadata value is a non-empty string. */
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 /**
  * Compare two scorecards, reporting per-workload ratios and the geometric-mean
  * speed ratio. Rejects runs whose schema, workload set, fixture hash, hardware
- * fingerprint, or warm client mode differ.
+ * fingerprint, or warm client mode differ or are missing.
  *
  * @param {object} before
  * @param {object} after
@@ -1096,31 +1189,62 @@ export function compareScorecards(before, after) {
   if (!before || typeof before !== 'object' || !after || typeof after !== 'object') {
     return { comparable: false, mismatches: ['both scorecards must be valid JSON objects'] };
   }
-  if (before.schemaVersion !== after.schemaVersion) {
+  if (before.placeholder === true || after.placeholder === true) {
+    mismatches.push('placeholder scorecard cannot be compared; capture a real main baseline first');
+  }
+  if (!isNonEmptyString(before.schemaVersion) || !isNonEmptyString(after.schemaVersion)) {
+    mismatches.push(
+      `schemaVersion missing: before=${before.schemaVersion ?? 'missing'} after=${after.schemaVersion ?? 'missing'}`,
+    );
+  } else if (before.schemaVersion !== after.schemaVersion) {
     mismatches.push(
       `schemaVersion mismatch: before=${before.schemaVersion} after=${after.schemaVersion}`,
     );
   }
-  if (before.workloadSetVersion !== after.workloadSetVersion) {
+  if (!isNonEmptyString(before.workloadSetVersion) || !isNonEmptyString(after.workloadSetVersion)) {
+    mismatches.push(
+      `workloadSetVersion missing: before=${before.workloadSetVersion ?? 'missing'} after=${after.workloadSetVersion ?? 'missing'}`,
+    );
+  } else if (before.workloadSetVersion !== after.workloadSetVersion) {
     mismatches.push(
       `workloadSetVersion mismatch: before=${before.workloadSetVersion} after=${after.workloadSetVersion}`,
     );
   }
-  if (before.fixture?.hash !== after.fixture?.hash) {
+  if (!isNonEmptyString(before.fixture?.hash) || !isNonEmptyString(after.fixture?.hash)) {
     mismatches.push(
-      `fixture hash mismatch: before=${before.fixture?.hash ?? 'missing'} (${before.fixture?.kind ?? 'unknown'}) ` +
+      `fixture hash missing: before=${before.fixture?.hash ?? 'missing'} (${before.fixture?.kind ?? 'unknown'}) ` +
         `after=${after.fixture?.hash ?? 'missing'} (${after.fixture?.kind ?? 'unknown'})`,
     );
-  }
-  if (before.hardware?.fingerprint !== after.hardware?.fingerprint) {
+  } else if (before.fixture.hash !== after.fixture.hash) {
     mismatches.push(
-      `hardware mismatch: before=${before.hardware?.fingerprint ?? 'missing'} (${before.hardware?.cpuModel ?? 'unknown'}) ` +
-        `after=${after.hardware?.fingerprint ?? 'missing'} (${after.hardware?.cpuModel ?? 'unknown'})`,
+      `fixture hash mismatch: before=${before.fixture.hash} (${before.fixture.kind ?? 'unknown'}) ` +
+        `after=${after.fixture.hash} (${after.fixture.kind ?? 'unknown'})`,
     );
   }
-  if (before.build?.warmClientMode !== after.build?.warmClientMode) {
+  if (
+    !isNonEmptyString(before.hardware?.fingerprint) ||
+    !isNonEmptyString(after.hardware?.fingerprint)
+  ) {
     mismatches.push(
-      `warmClientMode mismatch: before=${before.build?.warmClientMode ?? 'missing'} after=${after.build?.warmClientMode ?? 'missing'}`,
+      `hardware fingerprint missing: before=${before.hardware?.fingerprint ?? 'missing'} (${before.hardware?.cpuModel ?? 'unknown'}) ` +
+        `after=${after.hardware?.fingerprint ?? 'missing'} (${after.hardware?.cpuModel ?? 'unknown'})`,
+    );
+  } else if (before.hardware.fingerprint !== after.hardware.fingerprint) {
+    mismatches.push(
+      `hardware mismatch: before=${before.hardware.fingerprint} (${before.hardware.cpuModel ?? 'unknown'}) ` +
+        `after=${after.hardware.fingerprint} (${after.hardware.cpuModel ?? 'unknown'})`,
+    );
+  }
+  if (
+    !isNonEmptyString(before.build?.warmClientMode) ||
+    !isNonEmptyString(after.build?.warmClientMode)
+  ) {
+    mismatches.push(
+      `warmClientMode missing: before=${before.build?.warmClientMode ?? 'missing'} after=${after.build?.warmClientMode ?? 'missing'}`,
+    );
+  } else if (before.build.warmClientMode !== after.build.warmClientMode) {
+    mismatches.push(
+      `warmClientMode mismatch: before=${before.build.warmClientMode} after=${after.build.warmClientMode}`,
     );
   }
 
@@ -1240,9 +1364,9 @@ export function compareScorecards(before, after) {
   const aSha = after.build?.gitSha ? after.build.gitSha.slice(0, 9) : 'unknown';
   const citation =
     `scorecard@${before.workloadSetVersion} ` +
-    `| fixture:${before.fixture.kind}:${before.fixture.hash.slice(0, 12)} ` +
+    `| fixture:${before.fixture.kind ?? 'unknown'}:${before.fixture.hash.slice(0, 12)} ` +
     `| hw:${before.hardware.fingerprint} ` +
-    `| ${before.build?.cleoVersion}@${bSha} -> ${after.build?.cleoVersion}@${aSha} ` +
+    `| ${before.build?.cleoVersion ?? 'unknown'}@${bSha} -> ${after.build?.cleoVersion ?? 'unknown'}@${aSha} ` +
     `| geomean-p50:${overall.geometricMeanSpeedupP50}x ` +
     `| tokens:${overall.geometricMeanTokensRatio}x`;
 
@@ -1348,7 +1472,9 @@ async function main() {
         markdown: { type: 'string' },
       },
     });
-    const beforePath = values.baseline ? DEFAULT_BASELINE_PATH : positionals[0];
+    const resolvedDefaultBaseline =
+      process.env.CLEO_SCORECARD_BASELINE_PATH || DEFAULT_BASELINE_PATH;
+    const beforePath = values.baseline ? resolvedDefaultBaseline : positionals[0];
     const afterPath = values.baseline ? positionals[0] : positionals[1];
     if (!beforePath || !afterPath) {
       process.stderr.write(
@@ -1356,19 +1482,37 @@ async function main() {
       );
       process.exit(2);
     }
-    const before = JSON.parse(readFileSync(resolve(beforePath), 'utf8'));
-    const after = JSON.parse(readFileSync(resolve(afterPath), 'utf8'));
-    const cmp = compareScorecards(before, after);
-    const md = formatComparisonMarkdown(cmp);
-    if (values.markdown) writeFileSync(resolve(values.markdown), md, 'utf8');
-    const json = `${JSON.stringify(cmp, null, 2)}\n`;
-    if (values.out) writeFileSync(resolve(values.out), json, 'utf8');
-    else process.stdout.write(json);
-    if (!cmp.comparable) {
+    const emitComparison = (cmp) => {
+      const md = formatComparisonMarkdown(cmp);
+      if (values.markdown) writeFileSync(resolve(values.markdown), md, 'utf8');
+      const json = `${JSON.stringify(cmp, null, 2)}\n`;
+      if (values.out) writeFileSync(resolve(values.out), json, 'utf8');
+      else process.stdout.write(json);
       process.stderr.write(md);
+    };
+    if (values.baseline && !existsSync(resolve(beforePath))) {
+      emitComparison({
+        comparable: false,
+        mismatches: [
+          `No stored main baseline found at ${beforePath}. Run \`gh workflow run perf-scorecard.yml --ref main\` after merge, download the \`perf-scorecard-main\` artifact, and land \`scorecard.json\` as \`scripts/bench/scorecard-baseline.json\` in a follow-up PR (\`Closes: T15341 AC4\`).`,
+        ],
+      });
       process.exit(2);
     }
-    process.stderr.write(md);
+    const before = JSON.parse(readFileSync(resolve(beforePath), 'utf8'));
+    const after = JSON.parse(readFileSync(resolve(afterPath), 'utf8'));
+    if (values.baseline) {
+      const prov = validateBaselineProvenance(before, { checkReachable: false });
+      if (!prov.valid) {
+        emitComparison({ comparable: false, mismatches: prov.errors });
+        process.exit(2);
+      }
+    }
+    const cmp = compareScorecards(before, after);
+    emitComparison(cmp);
+    if (!cmp.comparable) {
+      process.exit(2);
+    }
     return;
   }
 
