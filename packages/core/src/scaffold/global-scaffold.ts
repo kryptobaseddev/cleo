@@ -10,8 +10,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
-import { canonicalizePath } from '@cleocode/paths';
-import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
+import { canonicalizePath, getGlobalConfigPath } from '@cleocode/paths';
+import {
+  ensureGlobalConfigMigrated,
+  GLOBAL_CONFIG_FILE_MODE,
+} from '../llm/global-config-migration.js';
 import { pushWarning } from '../output.js';
 import {
   getCleoCantWorkflowsDir,
@@ -247,12 +250,17 @@ export async function ensureGlobalHome(): Promise<ScaffoldResult> {
     await mkdir(join(cleoHome, subdir), { recursive: true });
   }
 
-  const globalConfigPath = join(cleoHome, 'config.json');
+  // Migrate any legacy `<cleoHome>/config.json` forward before checking or
+  // scaffolding the canonical config file (T15338).
+  ensureGlobalConfigMigrated();
+
+  const globalConfigPath = getGlobalConfigPath();
   if (!existsSync(globalConfigPath)) {
     const templatePath = join(getPackageRoot(), 'templates', 'global-config.template.json');
     if (existsSync(templatePath)) {
       const template = readFileSync(templatePath, 'utf-8');
       const resolved = template.replace('{{SCHEMA_VERSION_GLOBAL_CONFIG}}', '1.0.0');
+      await mkdir(dirname(globalConfigPath), { recursive: true });
       // The global config can hold provider keys: owner-only (T14221).
       await writeFile(globalConfigPath, resolved, { mode: GLOBAL_CONFIG_FILE_MODE });
     }

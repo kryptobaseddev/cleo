@@ -16,6 +16,7 @@ import {
   getCleoPlatformPaths,
   getCleoSystemInfo,
   getCleoTemplatesTildePath,
+  getGlobalConfigPath,
   legacyProjectId,
   readDeclaredProjectIdentity,
   releaseCanonicalCleoDirLookup,
@@ -51,6 +52,14 @@ describe('cleo-paths', () => {
   it('getCleoHome honours CLEO_HOME override', () => {
     process.env['CLEO_HOME'] = '/opt/cleo-data';
     expect(getCleoHome()).toBe('/opt/cleo-data');
+  });
+
+  it('getGlobalConfigPath resolves under platform config dir and honours CLEO_CONFIG_HOME', () => {
+    expect(getGlobalConfigPath()).toBe(
+      join(envPaths('cleo', { suffix: '' }).config, 'config.json'),
+    );
+    vi.stubEnv('CLEO_CONFIG_HOME', '/opt/cleo-config');
+    expect(getGlobalConfigPath()).toBe(join('/opt/cleo-config', 'config.json'));
   });
 
   it('getCleoPlatformPaths returns the full PlatformPaths struct', () => {

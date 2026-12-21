@@ -95,6 +95,7 @@ vi.mock('@cleocode/core', async (importOriginal) => {
   return {
     ...actual,
     getCleoHome: vi.fn(() => '/tmp/cleo-test-home'),
+    getGlobalConfigPath: vi.fn(() => '/tmp/cleo-test-config/config.json'),
   };
 });
 
@@ -212,6 +213,23 @@ describe('createSentientSubsystem (T11255 R4)', () => {
     expect(calls.length).toBeGreaterThan(0);
     const bootTickOpts = calls[0]![0];
     expect(bootTickOpts.scopeSagaId).toBe('T9999');
+
+    await registry.shutdownAll();
+  });
+
+  it('reads studio supervision and curator config from getGlobalConfigPath() SSoT (T15338)', async () => {
+    const { readCuratorConfig, readSuperviseStudioConfig } = await import(
+      '@cleocode/core/sentient'
+    );
+
+    const registry = new SubsystemRegistry();
+    registry.register(createSentientSubsystem(projectRoot));
+    await registry.startAll();
+
+    expect(vi.mocked(readSuperviseStudioConfig)).toHaveBeenCalledWith(
+      '/tmp/cleo-test-config/config.json',
+    );
+    expect(vi.mocked(readCuratorConfig)).toHaveBeenCalledWith('/tmp/cleo-test-config/config.json');
 
     await registry.shutdownAll();
   });

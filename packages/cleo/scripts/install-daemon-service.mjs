@@ -35,7 +35,7 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { getCleoPlatformPaths } from '@cleocode/paths';
+import { getCleoPlatformPaths, getGlobalConfigPath } from '@cleocode/paths';
 
 // ---------------------------------------------------------------------------
 // Platform paths — resolved through the @cleocode/paths SSoT (T12602)
@@ -101,8 +101,8 @@ function isWSL() {
  * Unlike `daemon.autoStart = false` in the global config, this env var is NOT
  * persisted — it must be set on every install invocation. For a durable
  * opt-out that survives upgrades, set `daemon.autoStart = false` in the CLEO
- * global config file (printed path: `~/.local/share/cleo/config.json` on
- * Linux / `~/Library/Application Support/cleo/config.json` on macOS):
+ * global config file (`getGlobalConfigPath()`: `~/.config/cleo/config.json` on
+ * Linux / `~/Library/Preferences/cleo/config.json` on macOS):
  *
  *   ```json
  *   { "daemon": { "autoStart": false } }
@@ -204,18 +204,17 @@ function runBin(bin, args) {
  * If the config file is absent, unreadable, or missing the key, returns
  * `true` (the safe default: honour existing enable/start logic).
  *
- * Config file location: `{cleoHome}/config.json`
- *   Linux:  ~/.local/share/cleo/config.json
- *   macOS:  ~/Library/Application Support/cleo/config.json
- *   Windows: %LOCALAPPDATA%\cleo\Data\config.json
+ * Config file location: `getGlobalConfigPath()` from `@cleocode/paths`
+ *   Linux:  ~/.config/cleo/config.json
+ *   macOS:  ~/Library/Preferences/cleo/config.json
+ *   Windows: %APPDATA%\cleo\Config\config.json
  *
  * @returns {boolean} `false` only when `daemon.autoStart` is explicitly set
  *   to `false` in the global config. Returns `true` in all other cases.
  */
-function readGlobalAutoStart() {
+export function readGlobalAutoStart() {
   try {
-    const paths = getPlatformPaths();
-    const configPath = join(paths.data, 'config.json');
+    const configPath = getGlobalConfigPath();
     if (!existsSync(configPath)) return true;
     const raw = readFileSync(configPath, 'utf8');
     const cfg = JSON.parse(raw);

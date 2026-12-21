@@ -32,8 +32,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // ---------------------------------------------------------------------------
 
 const mockGetCleoPlatformPaths = vi.fn();
+const mockGetGlobalConfigPath = vi.fn();
 vi.mock('@cleocode/paths', () => ({
   getCleoPlatformPaths: () => mockGetCleoPlatformPaths(),
+  getGlobalConfigPath: () => mockGetGlobalConfigPath(),
 }));
 
 const mockList = vi.fn();
@@ -61,6 +63,7 @@ let stderrSpy: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   scratchDir = mkdtempSync(join(tmpdir(), 'cleo-first-run-'));
   mockGetCleoPlatformPaths.mockReset().mockReturnValue({ config: scratchDir });
+  mockGetGlobalConfigPath.mockReset().mockReturnValue(join(scratchDir, 'config.json'));
   mockList.mockReset().mockResolvedValue([]);
   mockGetCredentialPool.mockClear();
 
@@ -117,7 +120,7 @@ describe('detectFirstRun', () => {
     const result = await detectFirstRun();
     expect(result).toBe(false);
     // Pool/file checks must be short-circuited — env is cheapest signal.
-    expect(mockGetCleoPlatformPaths).not.toHaveBeenCalled();
+    expect(mockGetGlobalConfigPath).not.toHaveBeenCalled();
     expect(mockList).not.toHaveBeenCalled();
   });
 

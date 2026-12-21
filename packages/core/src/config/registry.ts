@@ -33,9 +33,12 @@ import {
   PROJECT_INFO_MANIFEST,
 } from '@cleocode/contracts/config/manifest.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { getCleoHome, readProjectManifest } from '@cleocode/paths';
+import { getGlobalConfigPath, readProjectManifest } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
-import { GLOBAL_CONFIG_FILE_MODE } from '../llm/global-config-migration.js';
+import {
+  ensureGlobalConfigMigrated,
+  GLOBAL_CONFIG_FILE_MODE,
+} from '../llm/global-config-migration.js';
 import type { ProjectResumeAnchorsSnapshot } from '../project-info.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './legacy-keys.js';
@@ -126,10 +129,12 @@ export interface DriftResult {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Resolve the absolute path to the global `.cleo/config.json` (XDG canonical).
+ * Resolve the canonical path to the global `config.json` (`<platformPaths.config>/config.json`),
+ * migrating any legacy `<cleoHome>/config.json` forward once first (T15338).
  */
 function resolveGlobalConfigPath(): string {
-  return join(getCleoHome(), 'config.json');
+  ensureGlobalConfigMigrated();
+  return getGlobalConfigPath();
 }
 
 /**

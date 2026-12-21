@@ -1,33 +1,40 @@
 /**
- * XDG drift migration for the global CLEO config file (T9405).
+ * XDG drift migration for the global CLEO config file (T9405, T15338).
  *
- * Pre-T9405 history: `globalConfigPath()` resolved to the CLEO **data** dir
- * (`getCleoHome()`), so existing installs have `config.json` at
- * `~/.local/share/cleo/config.json`. XDG says user config belongs in
- * `XDG_CONFIG_HOME` (`~/.config/cleo/config.json`).
+ * Pre-T9405/T15338 history: `cleo config --global` and several daemons wrote to
+ * `<cleoHome>/config.json` (data dir), while setup, first-run detection, and
+ * LLM credentials resolved `<platformPaths.config>/config.json` (config dir).
  *
- * This migration runs on first credentials read after upgrade:
+ * This migration unifies both locations into {@link getGlobalConfigPath} on the
+ * first global config read or write after upgrade:
  *
- * 1. Skip if the data-dir source is absent.
- * 2. Skip if the data-dir migration marker exists (idempotent).
- * 3. Skip if the config-dir target already exists (manual migration / fresh install).
+ * 1. Skip immediately (no rename, no delete, no marker) when source and target
+ *    resolve to the same canonical path or inode (e.g. `CLEO_HOME === CLEO_CONFIG_HOME`
+ *    or a symlink between them).
+ * 2. Skip if `<data-dir>/.migrations/config-dir-v2.done` already exists
+ *    (idempotent). A pre-T15338 `config-dir-v1.done` marker does NOT block v2,
+ *    so keys written to `<cleoHome>/config.json` after v1 ran are preserved.
+ * 3. Skip (and stamp the v2 marker) if the legacy data-dir source is absent.
  * 4. Otherwise:
- *    a. `mkdir -p` the config dir.
- *    b. Read the data-dir config.
- *    c. Validate the JSON parses.
- *    d. Write to a temp file in the config dir, then atomically rename to the
- *       final `config.json` (temp-then-rename — never any partial state).
- *    e. Drop the marker file at `<data-dir>/.migrations/config-dir-v1.done`.
- *    f. Rename the data-dir original to `config.json.pre-e1-bak` so users can
- *       recover if something goes wrong.
+ *    a. Read and parse-validate the legacy data-dir source as a JSON object.
+ *    b. If the canonical config-dir target already exists, read and parse-validate
+ *       it too, then deep-merge both objects so existing target keys win and
+ *       source-only keys are added without dropping anything.
+ *    c. `mkdir -p` the config dir.
+ *    d. Write atomically to a sibling temp file at mode `0o600`, rename onto the
+ *       target, and `chmod(0o600)` so provider keys stay owner-only.
+ *    e. Stamp `<data-dir>/.migrations/config-dir-v2.done`.
+ *    f. Rename the legacy data-dir source to a non-colliding backup
+ *       (`config.json.pre-e1-bak` or `config.json.pre-v2-bak`) tightened to `0o600`.
  *
  * Migration is best-effort: every error is swallowed and logged to stderr. A
  * failed migration must never crash a CLI invocation — credentials resolution
- * just falls back to the data-dir location via the transition-window logic
+ * still falls back to the data-dir location via the transition-window logic
  * baked into `globalConfigPath()`.
  *
  * @module llm/global-config-migration
  * @task T9405
+ * @task T15338
  * @epic T9398
  */
 
@@ -41,8 +48,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
-import { getCleoHome, getCleoPlatformPaths } from '@cleocode/paths';
+import { basename, dirname, join } from 'node:path';
+import { canonicalizePath, getCleoHome, getGlobalConfigPath } from '@cleocode/paths';
 
 /**
  * Filename used by `legacyGlobalConfigPath()` / `configDirGlobalConfigPath()`.
@@ -71,14 +78,18 @@ export const GLOBAL_CONFIG_FILE_MODE = 0o600;
 const MIGRATIONS_SUBDIR = '.migrations';
 
 /**
- * Marker filename written when the config-dir migration completes.
+ * Marker filename written when the merging v2 config-dir migration completes.
  *
- * @internal
+ * Bumped from `config-dir-v1.done` in T15338 so installs that already had a v1
+ * marker (from when `cleo config --global` still wrote to `<cleoHome>/config.json`)
+ * run the lossless merging migration once.
+ *
+ * @public
  */
-const MIGRATION_MARKER = 'config-dir-v1.done';
+export const GLOBAL_CONFIG_MIGRATION_MARKER = 'config-dir-v2.done';
 
 /**
- * Backup suffix appended to the data-dir source after a successful migration.
+ * Primary backup suffix appended to the data-dir source after a successful migration.
  *
  * Per the E-CONFIG-AUTH-UNIFY spec the original is renamed (not deleted) so
  * users have a recovery path.
@@ -86,6 +97,13 @@ const MIGRATION_MARKER = 'config-dir-v1.done';
  * @internal
  */
 const BACKUP_SUFFIX = '.pre-e1-bak';
+
+/**
+ * Secondary backup suffix used when `.pre-e1-bak` already exists from a prior v1 run.
+ *
+ * @internal
+ */
+const V2_BACKUP_SUFFIX = '.pre-v2-bak';
 
 /**
  * Resolve the canonical config-dir path for the global config file.
@@ -97,15 +115,15 @@ const BACKUP_SUFFIX = '.pre-e1-bak';
  * @public
  */
 export function configDirGlobalConfigPath(): string {
-  return join(getCleoPlatformPaths().config, GLOBAL_CONFIG_FILENAME);
+  return getGlobalConfigPath();
 }
 
 /**
  * Resolve the legacy data-dir path for the global config file.
  *
- * Pre-T9405 location. Read-only fallback during the transition window — the
- * migration moves the contents to {@link configDirGlobalConfigPath} and
- * renames the data-dir original to `config.json.pre-e1-bak`.
+ * Pre-T9405/T15338 location. Read-only fallback during the transition window —
+ * the migration merges its keys into {@link configDirGlobalConfigPath} and
+ * renames the data-dir original to a backup file.
  *
  * @public
  */
@@ -123,16 +141,133 @@ export function legacyGlobalConfigPath(): string {
  * @internal
  */
 function migrationMarkerPath(): string {
-  return join(getCleoHome(), MIGRATIONS_SUBDIR, MIGRATION_MARKER);
+  return join(getCleoHome(), MIGRATIONS_SUBDIR, GLOBAL_CONFIG_MIGRATION_MARKER);
 }
 
 /**
- * Path used during atomic write inside the config dir.
+ * Process-unique sibling temp path used during atomic write inside the config dir.
  *
  * @internal
  */
-function tempTargetPath(): string {
-  return `${configDirGlobalConfigPath()}.tmp`;
+function tempTargetPath(target: string): string {
+  return `${target}.${process.pid}.tmp`;
+}
+
+/**
+ * Return `true` when `source` and `target` refer to the same file or would
+ * resolve to the same file (identical path, symlink alias, macOS `/var` vs
+ * `/private/var`, or identical `(dev, ino)`).
+ *
+ * @internal
+ */
+function isSameConfigPath(source: string, target: string): boolean {
+  if (canonicalizePath(source) === canonicalizePath(target)) return true;
+  if (
+    basename(source) === basename(target) &&
+    canonicalizePath(dirname(source)) === canonicalizePath(dirname(target))
+  ) {
+    return true;
+  }
+  if (existsSync(source) && existsSync(target)) {
+    try {
+      const s = statSync(source);
+      const t = statSync(target);
+      if (s.ino !== 0 && s.dev === t.dev && s.ino === t.ino) return true;
+    } catch {
+      // Fall through to lexical/realpath verdict already computed above.
+    }
+  }
+  return false;
+}
+
+/**
+ * Narrow a parsed JSON value to a plain key-value object (not `null` or array).
+ *
+ * @internal
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Parse a config JSON string and verify its top-level value is a plain object.
+ *
+ * @internal
+ */
+function parseConfigObject(
+  filePath: string,
+  raw: string,
+): { ok: true; value: Record<string, unknown> } | { ok: false; reason: string } {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) {
+      return { ok: false, reason: `${filePath} top-level JSON value must be an object` };
+    }
+    return { ok: true, value: parsed };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
+/**
+ * Deep-merge a legacy data-dir global config (`source`) and an existing
+ * canonical config-dir global config (`target`).
+ *
+ * Resolution rules (T15338 AC2):
+ *   - Existing `target` keys always win on conflict (primitives, arrays, null,
+ *     or type mismatches).
+ *   - `source`-only keys at every nesting depth are added — nothing is dropped.
+ *   - Plain objects present in both are merged recursively.
+ *   - Neither input object is mutated.
+ *
+ * @param source - Parsed legacy `<cleoHome>/config.json` object.
+ * @param target - Parsed canonical `<configDir>/config.json` object.
+ * @returns Merged object preserving every non-conflicting key from both inputs.
+ *
+ * @public
+ * @task T15338
+ */
+export function mergeGlobalConfigObjects(
+  source: Record<string, unknown>,
+  target: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const [key, srcVal] of Object.entries(source)) {
+    Object.defineProperty(merged, key, {
+      value: structuredClone(srcVal),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  for (const [key, tgtVal] of Object.entries(target)) {
+    const existing = Object.hasOwn(merged, key) ? merged[key] : undefined;
+    const nextValue =
+      isPlainObject(existing) && isPlainObject(tgtVal)
+        ? mergeGlobalConfigObjects(existing, tgtVal)
+        : structuredClone(tgtVal);
+    Object.defineProperty(merged, key, {
+      value: nextValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return merged;
+}
+
+/**
+ * Choose a backup path for the migrated legacy source without clobbering any
+ * existing `.pre-e1-bak` recovery file left by an earlier run.
+ *
+ * @internal
+ */
+function resolveBackupPath(source: string): string {
+  const primary = `${source}${BACKUP_SUFFIX}`;
+  if (!existsSync(primary)) return primary;
+  const secondary = `${source}${V2_BACKUP_SUFFIX}`;
+  if (!existsSync(secondary)) return secondary;
+  return `${secondary}.${Date.now()}`;
 }
 
 /**
@@ -141,21 +276,39 @@ function tempTargetPath(): string {
  * Idempotent: safe to call on every CLEO invocation. Performs at most three
  * filesystem stat calls in the steady state (marker present OR source absent).
  *
+ * Guarantees (T15338 AC2):
+ *   - Never renames or removes any file when `source` and `target` resolve to
+ *     the same canonical path (e.g. `CLEO_HOME === CLEO_CONFIG_HOME`).
+ *   - When `target` already exists, deep-merges `source` into `target` so
+ *     existing target keys win and source-only keys are added without loss.
+ *   - Runs even if a pre-T15338 `config-dir-v1.done` marker exists (guarded by
+ *     `config-dir-v2.done`).
+ *   - Writes `target` atomically at mode `0o600` (`GLOBAL_CONFIG_FILE_MODE`)
+ *     and tightens the backup file to `0o600` on POSIX.
+ *
  * Never throws. Errors are logged to stderr and swallowed — the credentials
  * resolver's transition-window logic will still find the legacy data-dir copy.
  *
- * @returns `true` when a migration was actually performed, `false` when it was
- *   a no-op (already migrated, no source, or target already present).
+ * @returns `true` when a migration/merge was actually performed, `false` when
+ *   it was a no-op (same path, already migrated, no source, or parse error).
  *
  * @task T9405
+ * @task T15338
  */
 export function migrateGlobalConfigToConfigDir(): boolean {
+  const source = legacyGlobalConfigPath();
+  const target = configDirGlobalConfigPath();
+  const temp = tempTargetPath(target);
+
   try {
-    const source = legacyGlobalConfigPath();
-    const target = configDirGlobalConfigPath();
+    // Same-path guard (T15338): when CLEO_HOME and CLEO_CONFIG_HOME resolve to
+    // the same directory (directly or via symlink), source and target are the
+    // live file itself. Never rename, remove, or stamp a migration marker.
+    if (isSameConfigPath(source, target)) return false;
+
     const marker = migrationMarkerPath();
 
-    // Already ran — fast-path idempotency.
+    // Already ran v2 — fast-path idempotency.
     if (existsSync(marker)) return false;
 
     // No legacy source — fresh install or already cleaned up. Stamp the marker
@@ -165,56 +318,69 @@ export function migrateGlobalConfigToConfigDir(): boolean {
       return false;
     }
 
-    // Target already present (manual migration, dual install, or a previous
-    // partial run that completed the rename without dropping the marker).
-    // Stamp the marker and back up the source so the data-dir copy stops
-    // shadowing the config-dir copy.
-    if (existsSync(target)) {
-      backupSourceQuiet(source);
-      stampMarker(marker);
-      return false;
-    }
-
     // Read + parse-validate the source. Any failure aborts the migration —
-    // we never touch the config dir with content that's not provably JSON.
-    const raw = readFileSync(source, 'utf-8');
-    try {
-      JSON.parse(raw);
-    } catch (err) {
+    // we never touch the config dir or stamp the marker with invalid JSON.
+    const rawSource = readFileSync(source, 'utf-8');
+    const parsedSource = parseConfigObject(source, rawSource);
+    if (!parsedSource.ok) {
       // eslint-disable-next-line no-console
       console.error(
-        `[cleo] global config migration skipped: ${source} is not valid JSON (${
-          (err as Error).message
-        })`,
+        `[cleo] global config migration skipped: ${source} is not a valid JSON object (${parsedSource.reason})`,
       );
       return false;
     }
 
+    // Determine final payload: when target already exists, deep-merge so
+    // existing target keys win and source-only keys are preserved (T15338).
+    let payload: string;
+    let merged = false;
+    if (existsSync(target)) {
+      const rawTarget = readFileSync(target, 'utf-8');
+      const parsedTarget = parseConfigObject(target, rawTarget);
+      if (!parsedTarget.ok) {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[cleo] global config migration skipped: ${target} is not a valid JSON object (${parsedTarget.reason})`,
+        );
+        return false;
+      }
+      payload = `${JSON.stringify(mergeGlobalConfigObjects(parsedSource.value, parsedTarget.value), null, 2)}\n`;
+      merged = true;
+    } else {
+      payload = rawSource;
+    }
+
     // Ensure the config dir exists.
-    mkdirSync(getCleoPlatformPaths().config, { recursive: true });
+    mkdirSync(dirname(target), { recursive: true });
 
     // Atomic temp-then-rename: write to a sibling temp file, then rename onto
     // the final path. rename(2) is atomic on the same filesystem (always true
     // here — both paths are inside the config dir).
-    const temp = tempTargetPath();
     // A stale temp keeps its old mode; recreate it so the 0600 mode applies.
     if (existsSync(temp)) unlinkSync(temp);
-    writeFileSync(temp, raw, { mode: GLOBAL_CONFIG_FILE_MODE });
+    writeFileSync(temp, payload, { mode: GLOBAL_CONFIG_FILE_MODE });
     renameSync(temp, target);
     chmodSync(target, GLOBAL_CONFIG_FILE_MODE);
 
     // Stamp the migration marker — must come BEFORE the source rename so a
     // crash between rename(temp→target) and marker write doesn't leave the
-    // resolver finding both copies on the next run (the transition-window
-    // logic already handles that, but the marker is the cheaper steady state).
+    // resolver finding both copies on the next run.
     stampMarker(marker);
 
-    // Rename the source to the backup name. We use renameSync (not copyFile +
-    // unlink) so the operation is atomic on the same filesystem — once the
-    // data-dir entry stops existing the resolver's transition-window check
-    // can't accidentally pick up the legacy copy.
+    // Rename the source to a non-colliding backup name. We use renameSync so
+    // the operation is atomic on the same filesystem — once the data-dir entry
+    // stops existing the resolver's transition-window check can't accidentally
+    // pick up the legacy copy.
+    const backupPath = resolveBackupPath(source);
     try {
-      renameSync(source, `${source}${BACKUP_SUFFIX}`);
+      renameSync(source, backupPath);
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(backupPath, GLOBAL_CONFIG_FILE_MODE);
+        } catch {
+          // Best-effort permission tightening on backup.
+        }
+      }
     } catch (err) {
       // Best-effort: the migration is logically complete even if the rename
       // fails (the resolver prefers the config dir). Log + continue.
@@ -228,13 +394,12 @@ export function migrateGlobalConfigToConfigDir(): boolean {
 
     // eslint-disable-next-line no-console
     console.error(
-      `[cleo] migrated global config: ${source} → ${target} (backup at ${source}${BACKUP_SUFFIX})`,
+      `[cleo] ${merged ? 'merged' : 'migrated'} global config: ${source} → ${target} (backup at ${backupPath})`,
     );
     return true;
   } catch (err) {
     // Last-resort safety net — clean up any partial temp file we left behind.
     try {
-      const temp = tempTargetPath();
       if (existsSync(temp)) unlinkSync(temp);
     } catch {
       // ignore
@@ -261,43 +426,30 @@ function stampMarker(markerPath: string): void {
   }
 }
 
-/**
- * Best-effort rename of the legacy source to the backup name. Silent failure.
- *
- * @internal
- */
-function backupSourceQuiet(source: string): void {
-  try {
-    const backup = `${source}${BACKUP_SUFFIX}`;
-    if (existsSync(backup)) return; // already backed up
-    renameSync(source, backup);
-  } catch {
-    // ignore
-  }
-}
-
 // ---------------------------------------------------------------------------
 // First-invocation latch
 // ---------------------------------------------------------------------------
 
-let hasRunInProcess = false;
+const migratedPairsInProcess = new Set<string>();
 
 /**
- * Run the migration at most once per Node process.
+ * Run the migration at most once per `(legacySource, canonicalTarget)` pair in
+ * this Node process.
  *
- * Called from the credentials resolver before reading `globalConfigPath()` so
- * a stale install is upgraded in-place on first credentials read. The latch
- * keeps the steady-state cost at one boolean check after the first call —
- * essential because `resolveCredentials()` is on the hot path of every LLM
- * call.
+ * Called before reading or writing the global config so a pre-migration
+ * `<cleoHome>/config.json` is upgraded/merged in-place into the canonical OS
+ * config dir. Keying the latch on the resolved path pair keeps steady-state
+ * cost at one `Set.has` check per call while letting tests switch `CLEO_HOME` /
+ * `CLEO_CONFIG_HOME` cleanly within a single worker process.
  *
  * Use {@link _resetGlobalConfigMigrationLatch} in tests to re-arm the latch.
  *
  * @public
  */
 export function ensureGlobalConfigMigrated(): void {
-  if (hasRunInProcess) return;
-  hasRunInProcess = true;
+  const pairKey = `${legacyGlobalConfigPath()}\0${configDirGlobalConfigPath()}`;
+  if (migratedPairsInProcess.has(pairKey)) return;
+  migratedPairsInProcess.add(pairKey);
   migrateGlobalConfigToConfigDir();
 }
 
@@ -309,7 +461,7 @@ export function ensureGlobalConfigMigrated(): void {
  * @internal
  */
 export function _resetGlobalConfigMigrationLatch(): void {
-  hasRunInProcess = false;
+  migratedPairsInProcess.clear();
 }
 
 /** One global `config.json` checked by {@link auditGlobalConfigModes}. */
@@ -331,16 +483,19 @@ export interface GlobalConfigModeFinding {
  * bits do not express access, so nothing is reported.
  *
  * @param opts - `fix` chmods each exposed file to 0600.
- * @returns One finding per existing file.
+ * @returns One finding per existing distinct file.
  *
  * @public
  */
 export function auditGlobalConfigModes(opts: { fix: boolean }): GlobalConfigModeFinding[] {
   if (process.platform === 'win32') return [];
   const findings: GlobalConfigModeFinding[] = [];
-  const paths = [...new Set([configDirGlobalConfigPath(), legacyGlobalConfigPath()])];
-  for (const path of paths) {
+  const seen = new Set<string>();
+  for (const path of [configDirGlobalConfigPath(), legacyGlobalConfigPath()]) {
     if (!existsSync(path)) continue;
+    const canonical = canonicalizePath(path);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
     const mode = statSync(path).mode & 0o777;
     const exposed = (mode & 0o077) !== 0;
     let fixed = false;

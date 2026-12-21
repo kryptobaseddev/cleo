@@ -8,9 +8,10 @@
  * @task T12602
  */
 
-import { homedir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getCleoPlatformPaths } from '@cleocode/paths';
+import { _resetCleoPlatformPathsCache, getCleoPlatformPaths } from '@cleocode/paths';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const INSTALLER = join(
@@ -56,5 +57,41 @@ describe('install-daemon-service.mjs — @cleocode/paths SSoT (T12602)', () => {
     expect((await resolveDaemonPaths()).launchdPlistFile).toBe(
       join(homedir(), 'Library', 'LaunchAgents', 'io.cleocode.daemon.plist'),
     );
+  });
+
+  it('readGlobalAutoStart reads daemon.autoStart from getGlobalConfigPath(), not CLEO_HOME (T15338)', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'cleo-daemon-autostart-'));
+    try {
+      const dataDir = join(scratch, 'cleo-data');
+      const configDir = join(scratch, 'cleo-config');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(configDir, { recursive: true });
+      vi.stubEnv('CLEO_HOME', dataDir);
+      vi.stubEnv('CLEO_CONFIG_HOME', configDir);
+      _resetCleoPlatformPathsCache();
+
+      const mod = (await import(INSTALLER)) as { readGlobalAutoStart: () => boolean };
+
+      // Legacy data dir has autoStart:false, canonical config dir absent -> default true.
+      writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ daemon: { autoStart: false } }));
+      expect(mod.readGlobalAutoStart()).toBe(true);
+
+      // Canonical config dir sets autoStart:false -> returns false.
+      writeFileSync(
+        join(configDir, 'config.json'),
+        JSON.stringify({ daemon: { autoStart: false } }),
+      );
+      expect(mod.readGlobalAutoStart()).toBe(false);
+
+      // Canonical config dir sets autoStart:true -> returns true.
+      writeFileSync(
+        join(configDir, 'config.json'),
+        JSON.stringify({ daemon: { autoStart: true } }),
+      );
+      expect(mod.readGlobalAutoStart()).toBe(true);
+    } finally {
+      _resetCleoPlatformPathsCache();
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });

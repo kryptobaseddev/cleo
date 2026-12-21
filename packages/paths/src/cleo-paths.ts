@@ -79,6 +79,28 @@ export function getCleoHome(): string {
   return cleoResolver.getPlatformPaths().data;
 }
 
+/**
+ * Get the canonical absolute path to CLEO's global `config.json`.
+ *
+ * Lives in the OS config directory (`getCleoPlatformPaths().config`),
+ * overridden by `CLEO_CONFIG_HOME`:
+ *   - Linux:   `$XDG_CONFIG_HOME/cleo/config.json` (`~/.config/cleo/config.json`)
+ *   - macOS:   `~/Library/Preferences/cleo/config.json`
+ *   - Windows: `%APPDATA%\cleo\Config\config.json`
+ *
+ * Single source of truth for every global config reader and writer
+ * (`cleo config --global`, `cleo setup`, first-run detection, LLM config,
+ * logger, sentient daemon, curator, global scaffold, daemon service installer).
+ *
+ * @returns Absolute path to the canonical global `config.json`. Not created.
+ *
+ * @public
+ * @task T15338
+ */
+export function getGlobalConfigPath(): string {
+  return join(cleoResolver.getPlatformPaths().config, 'config.json');
+}
+
 /** The platform data directory before a CLEO_HOME override, for locating an earlier installation. */
 export function getDefaultCleoHome(): string {
   return envPaths('cleo', { suffix: '' }).data;

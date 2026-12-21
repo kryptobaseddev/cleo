@@ -797,10 +797,14 @@ export async function bootstrapDaemon(
   if (typeof opts.superviseStudio === 'boolean') {
     shouldSuperviseStudio = opts.superviseStudio;
   } else {
-    // Resolve global config path: ~/.cleo/config.json
-    const { getCleoHome } = await import('../paths.js');
-    const defaultConfigPath = join(getCleoHome(), 'config.json');
-    const configPath = opts.globalConfigPath ?? defaultConfigPath;
+    // Resolve canonical global config path via @cleocode/paths SSoT (T15338).
+    let configPath = opts.globalConfigPath;
+    if (!configPath) {
+      const { ensureGlobalConfigMigrated } = await import('../llm/global-config-migration.js');
+      ensureGlobalConfigMigrated();
+      const { getGlobalConfigPath } = await import('../paths.js');
+      configPath = getGlobalConfigPath();
+    }
     shouldSuperviseStudio = await readSuperviseStudioConfig(configPath);
   }
 
@@ -947,10 +951,15 @@ export async function bootstrapDaemon(
 
   // Skill curator tick (T9682) — opt-in, default off.
   // Reads `daemon.curator.enabled` + `daemon.curator.runEveryHours` from
-  // ~/.cleo/config.json. When disabled, no cron is scheduled.
+  // the canonical global config.json. When disabled, no cron is scheduled.
   {
-    const { getCleoHome } = await import('../paths.js');
-    const curatorConfigPath = opts.globalConfigPath ?? join(getCleoHome(), 'config.json');
+    let curatorConfigPath = opts.globalConfigPath;
+    if (!curatorConfigPath) {
+      const { ensureGlobalConfigMigrated } = await import('../llm/global-config-migration.js');
+      ensureGlobalConfigMigrated();
+      const { getGlobalConfigPath } = await import('../paths.js');
+      curatorConfigPath = getGlobalConfigPath();
+    }
     const curatorCfg = await readCuratorConfig(curatorConfigPath);
 
     if (curatorCfg.enabled) {
@@ -1275,9 +1284,11 @@ export async function getSentientDaemonStatus(projectRoot: string): Promise<Sent
     }
   }
 
-  // T1683: resolve Studio supervision flag from global config.
-  const { getCleoHome } = await import('../paths.js');
-  const globalConfigPath = join(getCleoHome(), 'config.json');
+  // T1683 / T15338: resolve Studio supervision flag from canonical global config.
+  const { ensureGlobalConfigMigrated } = await import('../llm/global-config-migration.js');
+  ensureGlobalConfigMigrated();
+  const { getGlobalConfigPath } = await import('../paths.js');
+  const globalConfigPath = getGlobalConfigPath();
   const supervisesStudio = await readSuperviseStudioConfig(globalConfigPath);
 
   return {

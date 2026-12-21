@@ -85,6 +85,18 @@ function platformCleoDataDir(home: string): string {
 }
 
 /**
+ * The platform config dir for `cleo`, matching `env-paths` without importing
+ * it before HOME is sandboxed (T15338).
+ */
+function platformCleoConfigDir(home: string): string {
+  if (process.platform === 'darwin') return join(home, 'Library', 'Preferences', 'cleo');
+  if (process.platform === 'win32') {
+    return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'cleo', 'Config');
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'cleo');
+}
+
+/**
  * Environment variables that point a harness at its own home. The code under
  * test honours them (`CLAUDE_HOME`, `PI_CODING_AGENT_DIR`, ...), so an
  * inherited value would send writes to the real harness past the HOME
@@ -151,17 +163,21 @@ function realHarnessRoots(home: string): string[] {
 if (!process.env[PROTECTED_ROOTS_ENV]) {
   const home = homedir();
   const inheritedCleoHome = process.env.CLEO_HOME?.trim();
+  const inheritedCleoConfigHome = process.env.CLEO_CONFIG_HOME?.trim();
   const roots = new Set<string>([
     // The platform default data dir...
     platformCleoDataDir(home),
+    // ...the platform default config dir (T15338)...
+    platformCleoConfigDir(home),
     // ...the `~/.cleo` convenience alias that links to it...
     join(home, '.cleo'),
     // ...the real harness skill and config dirs...
     ...realHarnessRoots(home),
   ]);
-  // ...and a data dir the parent shell selected with CLEO_HOME.
+  // ...and data/config dirs the parent shell selected with CLEO_HOME / CLEO_CONFIG_HOME.
   // Same expansion as @cleocode/paths `resolveHomeOverride`.
   if (inheritedCleoHome) roots.add(expandHome(inheritedCleoHome, home));
+  if (inheritedCleoConfigHome) roots.add(expandHome(inheritedCleoConfigHome, home));
   process.env[PROTECTED_ROOTS_ENV] = [...roots].map((r) => resolve(r)).join(delimiter);
 }
 // Captured above; with them gone, harness homes resolve under the sandbox HOME.

@@ -19,7 +19,16 @@
  * @epic T9398
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _resetCleoPlatformPathsCache } from '@cleocode/paths';
@@ -29,7 +38,9 @@ import {
   _resetGlobalConfigMigrationLatch,
   auditGlobalConfigModes,
   configDirGlobalConfigPath,
+  GLOBAL_CONFIG_MIGRATION_MARKER,
   legacyGlobalConfigPath,
+  mergeGlobalConfigObjects,
   migrateGlobalConfigToConfigDir,
 } from '../global-config-migration.js';
 
@@ -72,8 +83,11 @@ function clearEnv(): void {
  *   <root>/data/    ← CLEO_HOME (data dir)
  *   <root>/config/  ← XDG_CONFIG_HOME (parent of the cleo config dir)
  */
+const createdRoots: string[] = [];
+
 function stageTempHome(): { root: string; dataDir: string; configRoot: string; configDir: string } {
   const root = join(tmpdir(), `cleo-mig-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  createdRoots.push(root);
   const dataDir = join(root, 'data');
   const configRoot = join(root, 'config');
   mkdirSync(dataDir, { recursive: true });
@@ -104,6 +118,10 @@ afterEach(() => {
   restoreEnv();
   _resetCleoPlatformPathsCache();
   _resetGlobalConfigMigrationLatch();
+  while (createdRoots.length > 0) {
+    const dir = createdRoots.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -124,7 +142,7 @@ describe('migrateGlobalConfigToConfigDir()', () => {
     expect(existsSync(target)).toBe(true);
     expect(readFileSync(target, 'utf-8')).toBe(body);
     // Marker stamped under data dir.
-    expect(existsSync(join(dataDir, '.migrations', 'config-dir-v1.done'))).toBe(true);
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(true);
   });
 
   it('renames the data-dir original to config.json.pre-e1-bak after a successful copy', () => {
@@ -170,26 +188,170 @@ describe('migrateGlobalConfigToConfigDir()', () => {
     const ran = migrateGlobalConfigToConfigDir();
 
     expect(ran).toBe(false);
-    expect(existsSync(join(dataDir, '.migrations', 'config-dir-v1.done'))).toBe(true);
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(true);
     expect(existsSync(configDirGlobalConfigPath())).toBe(false);
   });
 
-  it('does not overwrite an existing config-dir copy; backs up the data-dir source instead', () => {
-    const { configDir } = stageTempHome();
+  it('merges keys from both locations when target already exists (target wins, source-only added, nothing dropped)', () => {
+    const { configDir, dataDir } = stageTempHome();
     const source = legacyGlobalConfigPath();
     const target = configDirGlobalConfigPath();
     mkdirSync(configDir, { recursive: true });
-    writeFileSync(target, '{"existing":"target"}', 'utf-8');
-    writeFileSync(source, '{"existing":"source"}', 'utf-8');
+    writeFileSync(
+      target,
+      JSON.stringify({
+        existing: 'target',
+        harness: { active: 'claude-code' },
+        llm: {
+          providers: {
+            openai: { apiKey: 'sk-target-wins' },
+            gemini: { apiKey: 'sk-target-only' },
+          },
+        },
+      }),
+      { mode: 0o644 },
+    );
+    writeFileSync(
+      source,
+      JSON.stringify({
+        existing: 'source',
+        daemon: { autoStart: false, curator: { enabled: true } },
+        llm: {
+          providers: {
+            openai: { apiKey: 'sk-source-loses' },
+            anthropic: { apiKey: 'sk-source-only' },
+          },
+        },
+      }),
+      { mode: 0o644 },
+    );
 
     const ran = migrateGlobalConfigToConfigDir();
 
-    expect(ran).toBe(false);
-    // Target preserved verbatim.
-    expect(readFileSync(target, 'utf-8')).toBe('{"existing":"target"}');
+    expect(ran).toBe(true);
+    const merged = JSON.parse(readFileSync(target, 'utf-8')) as Record<string, unknown>;
+    expect(merged).toEqual({
+      existing: 'target',
+      daemon: { autoStart: false, curator: { enabled: true } },
+      harness: { active: 'claude-code' },
+      llm: {
+        providers: {
+          openai: { apiKey: 'sk-target-wins' },
+          anthropic: { apiKey: 'sk-source-only' },
+          gemini: { apiKey: 'sk-target-only' },
+        },
+      },
+    });
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(true);
     // Source moved to backup so the legacy fallback can't shadow the config-dir copy.
     expect(existsSync(source)).toBe(false);
-    expect(readFileSync(`${source}.pre-e1-bak`, 'utf-8')).toBe('{"existing":"source"}');
+    expect(existsSync(`${source}.pre-e1-bak`)).toBe(true);
+    if (process.platform !== 'win32') {
+      expect(statSync(target).mode & 0o777).toBe(0o600);
+      expect(statSync(`${source}.pre-e1-bak`).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('runs and merges even when legacy config-dir-v1.done already existed (T15338)', () => {
+    const { configDir, dataDir } = stageTempHome();
+    const source = legacyGlobalConfigPath();
+    const target = configDirGlobalConfigPath();
+    mkdirSync(join(dataDir, '.migrations'), { recursive: true });
+    writeFileSync(join(dataDir, '.migrations', 'config-dir-v1.done'), '2026-05-01T00:00:00Z\n');
+    // Also simulate a pre-existing v1 backup so v2 must not clobber it.
+    writeFileSync(`${source}.pre-e1-bak`, '{"v1Backup":true}', 'utf-8');
+
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(target, JSON.stringify({ harness: { active: 'pi' }, shared: 'target' }), 'utf-8');
+    writeFileSync(
+      source,
+      JSON.stringify({ daemon: { autoStart: false }, shared: 'source' }),
+      'utf-8',
+    );
+
+    const ran = migrateGlobalConfigToConfigDir();
+    expect(ran).toBe(true);
+
+    const merged = JSON.parse(readFileSync(target, 'utf-8')) as Record<string, unknown>;
+    expect(merged).toEqual({
+      daemon: { autoStart: false },
+      harness: { active: 'pi' },
+      shared: 'target',
+    });
+    // v1 backup preserved; v2 used secondary backup suffix.
+    expect(readFileSync(`${source}.pre-e1-bak`, 'utf-8')).toBe('{"v1Backup":true}');
+    expect(existsSync(`${source}.pre-v2-bak`)).toBe(true);
+    expect(existsSync(source)).toBe(false);
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(true);
+
+    // Second call is an idempotent no-op.
+    expect(migrateGlobalConfigToConfigDir()).toBe(false);
+  });
+
+  it('never renames, removes, or alters the file when CLEO_HOME === CLEO_CONFIG_HOME (same-path guard)', () => {
+    const { dataDir } = stageTempHome();
+    process.env['CLEO_HOME'] = dataDir;
+    process.env['CLEO_CONFIG_HOME'] = dataDir;
+    _resetCleoPlatformPathsCache();
+
+    const livePath = join(dataDir, 'config.json');
+    const original = JSON.stringify({ daemon: { autoStart: false } });
+    writeFileSync(livePath, original, 'utf-8');
+
+    expect(migrateGlobalConfigToConfigDir()).toBe(false);
+    expect(existsSync(livePath)).toBe(true);
+    expect(readFileSync(livePath, 'utf-8')).toBe(original);
+    expect(existsSync(`${livePath}.pre-e1-bak`)).toBe(false);
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'never renames or removes the file when CLEO_CONFIG_HOME is a symlink to CLEO_HOME',
+    () => {
+      const { root, dataDir } = stageTempHome();
+      const linkDir = join(root, 'symlink-config');
+      symlinkSync(dataDir, linkDir);
+      process.env['CLEO_HOME'] = dataDir;
+      process.env['CLEO_CONFIG_HOME'] = linkDir;
+      _resetCleoPlatformPathsCache();
+
+      const livePath = join(dataDir, 'config.json');
+      const original = JSON.stringify({ llm: { providers: { openai: { apiKey: 'sk-keep' } } } });
+      writeFileSync(livePath, original, { mode: 0o600 });
+
+      expect(migrateGlobalConfigToConfigDir()).toBe(false);
+      expect(existsSync(livePath)).toBe(true);
+      expect(readFileSync(livePath, 'utf-8')).toBe(original);
+      expect(existsSync(`${livePath}.pre-e1-bak`)).toBe(false);
+    },
+  );
+
+  it('aborts cleanly without touching either file when target contains invalid JSON', () => {
+    const { configDir, dataDir } = stageTempHome();
+    const source = legacyGlobalConfigPath();
+    const target = configDirGlobalConfigPath();
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(target, '{broken-target', 'utf-8');
+    writeFileSync(source, '{"keep":true}', 'utf-8');
+
+    expect(migrateGlobalConfigToConfigDir()).toBe(false);
+    expect(readFileSync(target, 'utf-8')).toBe('{broken-target');
+    expect(readFileSync(source, 'utf-8')).toBe('{"keep":true}');
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(false);
+  });
+
+  it('mergeGlobalConfigObjects merges nested objects without mutating inputs', () => {
+    const source = { a: 1, nested: { s: true, both: 'source' }, arr: [1] };
+    const target = { b: 2, nested: { t: true, both: 'target' }, arr: [2, 3] };
+    const result = mergeGlobalConfigObjects(source, target);
+    expect(result).toEqual({
+      a: 1,
+      b: 2,
+      nested: { s: true, t: true, both: 'target' },
+      arr: [2, 3],
+    });
+    expect(source.nested.both).toBe('source');
+    expect(target.nested.both).toBe('target');
   });
 
   it('aborts cleanly when the data-dir source contains invalid JSON', () => {
@@ -205,7 +367,7 @@ describe('migrateGlobalConfigToConfigDir()', () => {
     // Source untouched — no rename to backup.
     expect(readFileSync(source, 'utf-8')).toBe('not-json');
     // No marker either — admin can re-run after fixing the file.
-    expect(existsSync(join(dataDir, '.migrations', 'config-dir-v1.done'))).toBe(false);
+    expect(existsSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(false);
   });
 
   it('leaves no partial temp file on the happy path', () => {
@@ -217,6 +379,7 @@ describe('migrateGlobalConfigToConfigDir()', () => {
 
     // The temp file used by the atomic temp-then-rename must not linger.
     expect(existsSync(join(configDir, 'config.json.tmp'))).toBe(false);
+    expect(existsSync(join(configDir, `config.json.${process.pid}.tmp`))).toBe(false);
     expect(existsSync(configDirGlobalConfigPath())).toBe(true);
   });
 });
@@ -231,7 +394,7 @@ describe('resolveCredentials() + migration', () => {
     // Pre-stamp the marker so the resolver short-circuits the migration and
     // exercises the BOTH-locations transition-window read path.
     mkdirSync(join(dataDir, '.migrations'), { recursive: true });
-    writeFileSync(join(dataDir, '.migrations', 'config-dir-v1.done'), '\n', 'utf-8');
+    writeFileSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER), '\n', 'utf-8');
 
     mkdirSync(configDir, { recursive: true });
     writeFileSync(
@@ -275,7 +438,7 @@ describe('resolveCredentials() + migration', () => {
     // via the transition-window fallback.
     const { dataDir } = stageTempHome();
     mkdirSync(join(dataDir, '.migrations'), { recursive: true });
-    writeFileSync(join(dataDir, '.migrations', 'config-dir-v1.done'), '\n', 'utf-8');
+    writeFileSync(join(dataDir, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER), '\n', 'utf-8');
 
     writeFileSync(
       legacyGlobalConfigPath(),
@@ -311,8 +474,9 @@ describe.skipIf(process.platform === 'win32')('global config file mode (T14221)'
   });
 
   it('a pre-existing 0644 global config becomes 0600 on the next write', async () => {
-    stageTempHome();
-    const path = legacyGlobalConfigPath();
+    const { configDir } = stageTempHome();
+    mkdirSync(configDir, { recursive: true });
+    const path = configDirGlobalConfigPath();
     writeFileSync(path, '{}\n', { mode: 0o644 });
     chmodSync(path, 0o644);
 
