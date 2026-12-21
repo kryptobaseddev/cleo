@@ -254,6 +254,24 @@ const queue: ResumeMergeQueue = {
 
 describe('T15342: verify ownership before offering a restart', () => {
   const options = { prs: false, mbx: false, gitPage: false };
+  it('T15419 reads live and expired claims without writing to an initialized store', async () => {
+    // A new fixture lazily installs BRAIN schema metadata on first access.
+    await getBrainAccessor(root);
+    const db = getNativeTasksDb(root)!;
+    const writes = () => db.prepare('SELECT total_changes() AS count').get();
+    const version = () => db.prepare('PRAGMA data_version').get();
+    const before = [writes(), version()];
+    const { board } = await computeFittedResumeBoard(root, {
+      ...options,
+      limit: 10,
+      reconcile: false,
+    });
+    expect(board.tasks?.items.map((item) => item.id)).toEqual(
+      expect.arrayContaining(['T9001', 'T9002']),
+    );
+    expect(board.recovery).toBeUndefined();
+    expect([writes(), version()]).toEqual(before);
+  });
   it('keeps paused work visible and returns read-only checks across all projections on a deadline', async () => {
     const board = await computeResumeBoard(root, {
       ...options,

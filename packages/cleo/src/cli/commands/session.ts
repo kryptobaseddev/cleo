@@ -7,6 +7,7 @@
  *   cleo session end / stop       — end the current session
  *   cleo session handoff          — show handoff data from most recent ended session
  *   cleo session status           — show current session status
+ *   cleo session board            — read the project board without recovering sessions
  *   cleo session resume           — resume an existing session
  *   cleo session find             — find sessions (lightweight discovery)
  *   cleo session list             — list sessions
@@ -32,7 +33,10 @@ import {
   handleRawError,
   lookupCliSession,
 } from '../../dispatch/adapters/cli.js';
+import { allowsCompactProjection } from '../field-context.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
+import { resumeCommand as projectResume } from './resume.js';
 
 /** cleo session start — start a new session */
 const startCommand = defineCommand({
@@ -430,6 +434,38 @@ const statusCommand = defineCommand({
       return;
     }
     cliOutput({ session: data }, { command: 'session', operation: 'session.status' });
+  },
+});
+
+/** Keep passive reads on the same query as cleo_session_board, including on retries. */
+const boardCommand = defineCommand({
+  meta: {
+    name: 'board',
+    description: 'Read the project board without recovering sessions or releasing claims',
+  },
+  args: projectResume.args,
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'session',
+      'board',
+      {
+        ...(args.state !== undefined && { state: args.state }),
+        ...(args.limit !== undefined && { limit: Number(args.limit) }),
+        ...(args.cursor !== undefined && { cursor: args.cursor }),
+        ...(args['git-cursor'] !== undefined && { gitCursor: args['git-cursor'] }),
+        ...(negatedFlag(args, 'git-page')
+          ? { gitPage: false }
+          : args['git-page'] === true
+            ? { gitPage: true }
+            : {}),
+        ...(negatedFlag(args, 'prs') ? { prs: false } : args.prs === true ? { prs: true } : {}),
+        ...(negatedFlag(args, 'mbx') ? { mbx: false } : args.mbx === true ? { mbx: true } : {}),
+        ...(args.jobs && { jobs: true }),
+        ...(args.compact && allowsCompactProjection() && { compact: true }),
+      },
+      { command: 'session board', operation: 'session.board' },
+    );
   },
 });
 
@@ -1159,6 +1195,7 @@ export const sessionCommand = defineCommand({
     stop: endCommand,
     handoff: handoffCommand,
     status: statusCommand,
+    board: boardCommand,
     resume: resumeCommand,
     find: findCommand,
     list: listCommand,

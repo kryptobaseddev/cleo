@@ -249,7 +249,10 @@ export class ResumeCursorStaleError extends Error {
   }
 
   /** Rebuild only validated selectors and source opt-outs. Never echo cursor contents. */
-  restartFix(compact = false): string {
+  restartFix(
+    compact = false,
+    boardCommand: typeof RESUME_COMMAND | 'cleo session board' = RESUME_COMMAND,
+  ): string {
     const { state, limit, gitPage, prs, mbx } = this.#scope;
     const args = {
       ...(state && RESUME_STATE_ORDER.includes(state) && { state }),
@@ -260,7 +263,7 @@ export class ResumeCursorStaleError extends Error {
       ...(compact && { compact }),
     };
     const command = [
-      RESUME_COMMAND,
+      boardCommand,
       ...(args.state ? ['--state', args.state] : []),
       ...(args.limit ? ['--limit', args.limit] : []),
       ...(args.gitPage === false ? ['--no-git-page'] : []),
