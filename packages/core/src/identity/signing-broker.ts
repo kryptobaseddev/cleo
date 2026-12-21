@@ -68,7 +68,7 @@ import {
 import { identityFromSeed, verifySignature } from 'llmtxt/identity';
 import { getCleoHome } from '../paths.js';
 import { REQUIRED_KEY_DIR_MODE, REQUIRED_KEY_FILE_MODE } from './key-permissions.js';
-import { MemorySigningKeyStore, type SigningKeyStore } from './keychain-store.js';
+import { MemorySigningKeyStore, type SigningKeyStore } from './memory-key-store.js';
 import {
   isParentNewerThanChild,
   type ProcessTreeReader,

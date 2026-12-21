@@ -26,6 +26,21 @@ import { getCleoScratchRoot } from '@cleocode/paths';
 const SENSITIVE_SIGNING_KEYS: ReadonlySet<string> = new Set(SIGNING_SENSITIVE_ENV_KEYS);
 
 /**
+ * Check whether `env` contains any bearer signing secret variable that must be
+ * scrubbed before spawning a child process.
+ *
+ * @param env - Candidate environment map.
+ * @returns `true` if at least one sensitive signing env key is defined.
+ * @task T15383
+ */
+export function hasSigningSecrets(env: Readonly<Record<string, string | undefined>>): boolean {
+  for (const key of SIGNING_SENSITIVE_ENV_KEYS) {
+    if (env[key] !== undefined) return true;
+  }
+  return false;
+}
+
+/**
  * Return a copy of `env` with every signing secret variable removed.
  *
  * @param env - Candidate environment map.

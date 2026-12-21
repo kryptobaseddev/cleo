@@ -13,7 +13,7 @@
 
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process';
 import { resolveSpawnInvocation } from '@cleocode/paths';
-import { mergeSanitizedChildEnv, stripSigningSecrets } from './signing-env.js';
+import { hasSigningSecrets, mergeSanitizedChildEnv, stripSigningSecrets } from './signing-env.js';
 
 /**
  * Spawn `command args` without a user-visible shell on any platform.
@@ -35,14 +35,17 @@ export function spawnCli(
 ): ChildProcess {
   const inv = resolveSpawnInvocation(command, args);
   // T15383: never let provider CLI children inherit parent/admin signing tokens
-  // from process.env; preserve explicit child-only bootstrap tokens if supplied.
+  // from process.env; preserve the original options shape when no explicit env
+  // was passed and process.env carries no signing secrets.
   const sanitizedEnv =
     options.env !== undefined
       ? mergeSanitizedChildEnv(stripSigningSecrets(process.env), options.env)
-      : stripSigningSecrets(process.env);
+      : hasSigningSecrets(process.env)
+        ? stripSigningSecrets(process.env)
+        : undefined;
   const spawnOptions: SpawnOptions = {
     ...options,
-    env: sanitizedEnv,
+    ...(sanitizedEnv !== undefined ? { env: sanitizedEnv } : {}),
     ...(inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   };
   return spawn(inv.file, inv.args, spawnOptions);

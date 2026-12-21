@@ -28,9 +28,13 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename, isAbsolute } from 'node:path';
+import {
+  ED25519_SEED_BYTES,
+  MemorySigningKeyStore,
+  type SigningKeyStore,
+} from './memory-key-store.js';
 
-/** Required byte length of an Ed25519 secret seed. */
-export const ED25519_SEED_BYTES = 32;
+export { ED25519_SEED_BYTES, MemorySigningKeyStore, type SigningKeyStore };
 
 /**
  * Shared interpreters that workers also execute; binding a macOS keychain item
@@ -53,29 +57,6 @@ const SHARED_RUNTIME_BASENAMES: ReadonlySet<string> = new Set([
   'security',
   'secret-tool',
 ]);
-
-/**
- * Backend contract for holding per-session Ed25519 secret seeds inside the
- * signing broker. Implementations MUST NOT expose private keys as
- * agent-readable files or unisolated same-user keychain entries.
- */
-export interface SigningKeyStore {
-  /** Human-readable backend kind (`'memory'` or `'os-keychain'`). */
-  readonly kind: 'memory' | 'os-keychain';
-  /** Store a 32-byte Ed25519 seed for `sessionId`. */
-  putSeed(sessionId: string, seed: Uint8Array): Promise<void>;
-  /**
-   * Retrieve a fresh copy of the 32-byte Ed25519 seed for `sessionId`, or
-   * `null` if absent. Callers MUST zeroize the returned buffer after signing.
-   */
-  getSeed(sessionId: string): Promise<Uint8Array | null>;
-  /** Delete and zeroize any stored seed for `sessionId`. */
-  deleteSeed(sessionId: string): Promise<void>;
-  /** Whether a seed is currently stored for `sessionId`. */
-  hasSeed(sessionId: string): Promise<boolean>;
-  /** Delete and zeroize all stored seeds. */
-  clear(): Promise<void>;
-}
 
 /**
  * Typed error raised when OS keychain persistence cannot isolate private seeds
@@ -135,54 +116,6 @@ function hexToSeedBytes(hex: string): Uint8Array | null {
     out[i] = Number.parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
-}
-
-/**
- * In-memory signing key store backed by a private `#seeds` Map inside the
- * broker process. Never touches the filesystem or any same-user keychain;
- * zeroizes buffers on removal and clear.
- *
- * @task T15383
- */
-export class MemorySigningKeyStore implements SigningKeyStore {
-  /** Backend discriminator. */
-  readonly kind = 'memory' as const;
-  readonly #seeds = new Map<string, Uint8Array>();
-
-  /** {@inheritDoc SigningKeyStore.putSeed} */
-  async putSeed(sessionId: string, seed: Uint8Array): Promise<void> {
-    const existing = this.#seeds.get(sessionId);
-    if (existing) existing.fill(0);
-    this.#seeds.set(sessionId, assertSeedBytes(seed));
-  }
-
-  /** {@inheritDoc SigningKeyStore.getSeed} */
-  async getSeed(sessionId: string): Promise<Uint8Array | null> {
-    const stored = this.#seeds.get(sessionId);
-    return stored ? Uint8Array.from(stored) : null;
-  }
-
-  /** {@inheritDoc SigningKeyStore.deleteSeed} */
-  async deleteSeed(sessionId: string): Promise<void> {
-    const stored = this.#seeds.get(sessionId);
-    if (stored) {
-      stored.fill(0);
-      this.#seeds.delete(sessionId);
-    }
-  }
-
-  /** {@inheritDoc SigningKeyStore.hasSeed} */
-  async hasSeed(sessionId: string): Promise<boolean> {
-    return this.#seeds.has(sessionId);
-  }
-
-  /** {@inheritDoc SigningKeyStore.clear} */
-  async clear(): Promise<void> {
-    for (const seed of this.#seeds.values()) {
-      seed.fill(0);
-    }
-    this.#seeds.clear();
-  }
 }
 
 /**

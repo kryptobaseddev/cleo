@@ -20,7 +20,7 @@
  * @epic T14351
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { LeadDeniedTool, LeadMcpReport, LeadMode } from '@cleocode/contracts';
 import {
@@ -31,6 +31,7 @@ import {
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaRoutingAdapter } from '@cleocode/contracts/orca-execution.js';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { type ProcessLiveness, readProcessStartTime } from '@cleocode/worktree';
 import { loadConfig } from '../config.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
@@ -321,12 +322,23 @@ export async function orchestrateLead(
       const { spawnDetachedSigningBroker, startSigningBrokerServer } = await import(
         '../identity/signing-broker.js'
       );
-      const brokerDir = join(
+      const preferredBrokerDir = join(
         getCleoHome(),
         'run',
-        `signing-broker-${epicId.toLowerCase()}-${sessionId.slice(0, 8)}`,
+        `sb-${epicId.toLowerCase()}-${sessionId.slice(0, 6)}`,
       );
-      const socketPath = join(brokerDir, 'broker.sock');
+      let socketPath = join(preferredBrokerDir, 's.sock');
+      // POSIX AF_UNIX sun_path is capped at 104 bytes on macOS and 108 bytes
+      // on Linux. Fall back to a shorter private 0o700 directory when
+      // CLEO_HOME is deeply nested (e.g. CI test sandboxes or long $HOME).
+      if (process.platform !== 'win32' && Buffer.byteLength(socketPath, 'utf8') >= 96) {
+        const tag = createHash('sha256').update(socketPath).digest('hex').slice(0, 10);
+        const scratchCandidate = join(getCleoScratchRoot(), `sb-${tag}`, 's.sock');
+        socketPath =
+          Buffer.byteLength(scratchCandidate, 'utf8') < 96
+            ? scratchCandidate
+            : join('/tmp', `cleo-sb-${tag}`, 's.sock');
+      }
       leadBroker =
         mode === 'detached'
           ? await spawnDetachedSigningBroker({ socketPath })

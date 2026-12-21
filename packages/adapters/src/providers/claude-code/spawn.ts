@@ -25,6 +25,7 @@ import type {
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { E_LEAD_NO_OWNER_CHANNEL } from '@cleocode/contracts/operations/orchestrate.js';
+import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 import { findOnPath } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
 import { buildAgentSpawnArgs } from '../shared/agent-spawn-wrapper.js';
@@ -414,8 +415,11 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       } catch (regErr) {
         if (child?.pid !== undefined) {
           try {
-            if (!isSystemd) process.kill(-child.pid, 'SIGKILL');
-            else child.kill('SIGKILL');
+            if (!isSystemd && canSignalGroup(child.pid)) {
+              process.kill(-child.pid, 'SIGKILL');
+            } else {
+              child.kill('SIGKILL');
+            }
           } catch {
             try {
               child.kill('SIGKILL');

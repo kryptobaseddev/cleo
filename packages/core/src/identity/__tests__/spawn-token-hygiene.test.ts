@@ -600,6 +600,82 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     expect(existsSync(dirname(observedSocketPath!))).toBe(false);
   });
 
+  it('interactive lead starts and cleans up its signing broker when CLEO_HOME exceeds POSIX sun_path limit (T15383)', async () => {
+    if (process.platform === 'win32') return;
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    dbEnv = await createTestDb();
+    // Construct a CLEO_HOME whose naive `<home>/run/sb-.../s.sock` exceeds the 104/108-byte POSIX AF_UNIX limit.
+    const deepHome = join(
+      tmpDir,
+      'deeply-nested-ci-sandbox-segment-one',
+      'deeply-nested-ci-sandbox-segment-two',
+      'cleo-home-long',
+    );
+    mkdirSync(deepHome, { recursive: true, mode: 0o700 });
+    vi.stubEnv('CLEO_HOME', deepHome);
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '');
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+
+    const cfgPath = join(dbEnv.cleoDir, 'config.json');
+    const existingCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    existingCfg['orchestrate'] = {
+      leadWorker: { v1: true },
+      leadMailbox: { name: 'testlead-deep', projectId: 'p1', cli: 'claude' },
+    };
+    writeFileSync(cfgPath, JSON.stringify(existingCfg));
+    await seedTasks(dbEnv.accessor, [
+      { id: 'T503', title: 'Deep CLEO_HOME broker epic', type: 'epic', status: 'active' },
+    ]);
+    await dbEnv.accessor.upsertSingleSession({
+      id: 'ses_20261221120000_orch04',
+      name: 'orchestrator',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221120000_orch04');
+
+    let observedSocketPath: string | null = null;
+    let pingOk = false;
+    const refused = { ok: false as const, warning: 'offline-test' };
+
+    const result = await orchestrateLead('T503', {
+      projectRoot: dbEnv.tempDir,
+      mbxClient: {
+        available: async () => true,
+        send: async () => refused,
+        inbox: async () => refused,
+        status: async () => refused,
+        holder: async () => ({ ok: true as const, value: null }),
+        claim: async (name) => ({
+          ok: true as const,
+          value: { name, state: 'bound' as const, unread: 0 },
+        }),
+        release: async () => ({
+          ok: true as const,
+          value: { name: null, state: 'unbound' as const, unread: 0 },
+        }),
+      },
+      spawn: async (_taskId, _adapter, _proto, _root, _tier, opts) => {
+        if (opts?.signingBroker) {
+          observedSocketPath = opts.signingBroker.socketPath;
+          const client = new SigningBrokerClient({ socketPath: opts.signingBroker.socketPath });
+          pingOk = await client.ping();
+        }
+        return { success: true, data: { status: 'completed' } };
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(observedSocketPath).not.toBeNull();
+    expect(Buffer.byteLength(observedSocketPath!, 'utf8')).toBeLessThan(96);
+    expect(pingOk).toBe(true);
+    expect(existsSync(observedSocketPath!)).toBe(false);
+    expect(existsSync(dirname(observedSocketPath!))).toBe(false);
+  });
+
   it('AC3: docs-audit .audit-secret and gate-runner evidence-cache.key refuse loose 0644 permissions and symlinks', async () => {
     if (process.platform === 'win32') return;
 

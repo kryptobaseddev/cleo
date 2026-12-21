@@ -37,6 +37,7 @@ import type {
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { LEAD_MAILBOX_MCP_SERVER } from '@cleocode/contracts/operations/orchestrate.js';
+import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 import {
   findOnPath,
   WORKER_MCP_CODEX_IGNORE,
@@ -288,7 +289,11 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       } catch (regErr) {
         if (child?.pid !== undefined) {
           try {
-            process.kill(-child.pid, 'SIGKILL');
+            if (canSignalGroup(child.pid)) {
+              process.kill(-child.pid, 'SIGKILL');
+            } else {
+              child.kill('SIGKILL');
+            }
           } catch {
             try {
               child.kill('SIGKILL');

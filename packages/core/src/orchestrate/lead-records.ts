@@ -380,7 +380,12 @@ export async function reapDeadLeads(
     if (record.brokerSocketPath && existsSync(record.brokerSocketPath)) {
       try {
         const brokerDir = dirname(record.brokerSocketPath);
-        if (basename(brokerDir).startsWith('signing-broker-')) {
+        const dirBase = basename(brokerDir);
+        if (
+          dirBase.startsWith('signing-broker-') ||
+          dirBase.startsWith('sb-') ||
+          dirBase.startsWith('cleo-sb-')
+        ) {
           rmSync(brokerDir, { recursive: true, force: true });
         }
       } catch {
