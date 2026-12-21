@@ -66,13 +66,7 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import {
-  aggregateProjectHandoff,
-  normalizeContinuation,
-  readDebriefHandoff,
-  readHandoffWindow,
-  selectHandoffWorkstreams,
-} from './handoff.js';
+import { aggregateProjectHandoff, readHandoffWindow, selectHandoffWorkstreams } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -1412,18 +1406,8 @@ async function readContinuity(
     continuation: null,
   });
   const notes: ResumeSessionNote[] = [];
-  for (const { session, handoff } of rows) {
-    const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
-    const continuation = normalizeContinuation(handoff?.continuation);
-    // A partial primary handoff can coexist with richer debrief fields.
-    const fallback =
-      session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
-    const entry: ResumeSessionNote = {
-      ...marker(session),
-      note:
-        note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
-      continuation: continuation ?? normalizeContinuation(fallback?.continuation),
-    };
+  for (const { session, note, continuation } of rows) {
+    const entry: ResumeSessionNote = { ...marker(session), note, continuation };
     if (entry.note || entry.continuation) notes.push(entry);
     if (notes.length === 5) break;
   }

@@ -24,7 +24,13 @@ vi.mock('../decisions.js', () => ({
 }));
 
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
-import { computeHandoff, getLastHandoff } from '../handoff.js';
+import { readBriefingRecoverySection } from '../briefing-recovery.js';
+import {
+  computeHandoff,
+  getLastHandoff,
+  getProjectHandoff,
+  selectHandoffWorkstreams,
+} from '../handoff.js';
 import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
@@ -330,6 +336,89 @@ describe('computeHandoff scope resolution', () => {
 // ---------------------------------------------------------------------------
 // getLastHandoff tests
 // ---------------------------------------------------------------------------
+
+it('keeps a blocker-only continuation ahead of newer empty snapshots (T15403)', async () => {
+  const rows = Array.from({ length: 21 }, (_, i) =>
+    makeSession({
+      id: 'session-' + i,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 12, i)).toISOString(),
+      handoffJson: JSON.stringify({
+        openBlockers: ['T102'],
+        ...(i === 0 && {
+          continuation: {
+            blockers: [' Wait for the review ', 'Wait for the review'],
+            refs: ['D123'],
+          },
+        }),
+      }),
+    }),
+  );
+  setupMockAccessor(rows);
+  const result = await getProjectHandoff('/fake/project');
+  expect(result.openBlockers).toEqual(['T102']);
+  expect(result.workstreams).toHaveLength(20);
+  expect(result.workstreams[0]).not.toHaveProperty('continuation');
+  const preview = selectHandoffWorkstreams(result.workstreams, 1, 'resume');
+  expect(preview).toMatchObject([
+    {
+      sessionId: 'session-0',
+      openBlockers: ['T102'],
+      continuation: { blockers: ['Wait for the review'], refs: ['D123'] },
+    },
+  ]);
+});
+
+it('keeps an older blocker and a later worker on the actual bounded recovery route', async () => {
+  const ended = (id: string, minute: number, data: object) =>
+    makeSession({
+      id,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 12, minute)).toISOString(),
+      handoffJson: JSON.stringify(data),
+    });
+  const earlier = ended('older', 0, { note: 'Primary note' });
+  earlier.debriefJson = JSON.stringify({
+    handoff: { note: 'stale', continuation: { blockers: ['Wait for CI'], refs: ['D123'] } },
+  });
+  const worker = ended('worker', 1, { note: 'Other work', nextAction: 'Review changes' });
+  const noise = Array.from({ length: 20 }, (_, i) =>
+    ended('snapshot-' + i, i + 2, { openBlockers: Array(92).fill('T102') }),
+  );
+  setupMockAccessor([
+    earlier,
+    worker,
+    ...noise,
+    ended('big', 23, { note: '界'.repeat(9000), continuation: { refs: ['D456'] } }),
+  ]);
+  const read = await readBriefingRecoverySection('/fake/project', 'projectHandoff');
+  expect(read.truncated).toBe(true);
+  expect(Buffer.byteLength(read.content ?? '')).toBeLessThanOrEqual(8000);
+  const preview = JSON.parse(read.content ?? '');
+  expect(preview._capped.fullView).toBe(read.full);
+  expect(preview.workstreams).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        sessionId: 'older',
+        note: 'Primary note',
+        continuation: expect.objectContaining({ blockers: ['Wait for CI'], refs: ['D123'] }),
+      }),
+      expect.objectContaining({
+        sessionId: 'worker',
+        note: 'Other work',
+        nextAction: 'Review changes',
+      }),
+      expect.objectContaining({
+        sessionId: 'big',
+        continuation: expect.objectContaining({ refs: ['D456'] }),
+      }),
+    ]),
+  );
+  const full = await readBriefingRecoverySection('/fake/project', 'projectHandoff', { full: true });
+  expect(JSON.parse(full.content ?? '').workstreams[0].note).toHaveLength(9000);
+});
 
 describe('getLastHandoff', () => {
   beforeEach(() => {
