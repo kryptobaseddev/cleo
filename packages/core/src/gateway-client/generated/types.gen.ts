@@ -1614,7 +1614,12 @@ export type QueryTasksLabelListResponses = {
 export type QueryTasksLabelListResponse = QueryTasksLabelListResponses[keyof QueryTasksLabelListResponses];
 
 export type QuerySessionStatusData = {
-    body?: never;
+    body?: {
+        /**
+         * Session ID to inspect
+         */
+        sessionId?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/status';

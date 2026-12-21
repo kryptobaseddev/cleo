@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.42.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.43.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -32,7 +32,7 @@ Before acting, run `cleo briefing inject --section <name>` for the relevant sect
 | `orchestration` · `playbooks` · `spawn-tiers` | run an epic, spawn workers, worktrees, playbooks, HITL tokens |
 | `documents` · `human-render` | attach/publish canonical docs; renderers |
 | `evidence` | typed gates, `pr:` atoms, tool cache/timeouts, owner override |
-| `projection` · `knowledge-repair` | read budgets, mutation receipts; `cleo doctor knowledge` repair jobs |
+| `projection` · `knowledge-repair` | session reads, budgets, mutation receipts; `cleo doctor knowledge` repair jobs |
 
 <!-- CLEO-INJECTION:section=work-loop -->
 ## Work Loop
@@ -67,12 +67,12 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 
 | Goal | Command |
 |------|---------|
-| Check session | `cleo session status` |
-| Resume context | `cleo resume` |
-| Start session | `cleo session start --scope global --name "<what you are doing>"` (flags have defaults) |
+| Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full` for debrief; see `projection`) |
+| Resume context | `cleo resume`; previous handoff: `cleo briefing` → `_withheldFetch.projectHandoff` |
+| Start session | `cleo session start` (`--scope`/`--name` default) |
 | End session (optional) | `cleo session end` |
 
-Sessions are terminal-bound: to a linked git worktree (bound by start/resume/claim/spawn; no env needed there), the agent harness, pane, tab, CI job or ssh login, and a known single-agent harness process (Kimi, aider, …) across its `bash -c` calls; in a human's tab it has its own identity and runs `cleo session start`. Orchestrators, IDE hosts, `opencode serve`, daemons identify nobody: multi-agent hosts and multi-step scripts set `CLEO_SESSION_ID` per agent (`CLEO_AGENT_ID` in long-lived hosts only). `E_SESSION_UNBOUND` → `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`; one-shot `ssh` calls must export `CLEO_SESSION_ID`. Claude Code adopts a session started in its tab; Agent-tool subagents inherit the parent's `CLAUDE_CODE_SESSION_ID`: each in its own worktree resolves its own session, else sets `CLEO_AGENT_ID=<name>`; with two or more named agents live and no session of its own on the parent key, unnamed mutations get `E_SESSION_AMBIGUOUS`.
+Sessions bind to a linked worktree (no env needed), harness, pane, tab, CI job, ssh login, or single-agent harness process (Kimi, aider, …) across `bash -c` calls; in a human tab it runs `cleo session start`. Orchestrators, IDE hosts, `opencode serve` and daemons identify nobody: multi-agent hosts/scripts set `CLEO_SESSION_ID` per agent (`CLEO_AGENT_ID` in long-lived hosts only). `E_SESSION_UNBOUND` → `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`; one-shot `ssh` exports `CLEO_SESSION_ID`. Claude Code adopts a tab's session; Agent-tool subagents inherit `CLAUDE_CODE_SESSION_ID` (own worktree resolves its session, else set `CLEO_AGENT_ID=<name>`; 2+ named agents live without an own session → `E_SESSION_AMBIGUOUS`).
 <!-- /CLEO-INJECTION:section=session-commands -->
 
 <!-- CLEO-INJECTION:section=output-contract -->
