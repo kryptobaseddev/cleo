@@ -12,7 +12,7 @@ Proposed (Draft for owner decision).
 
 - **Saga:** `T15354` (`SG-CLEO-SIMPLIFY`) · **Epic:** `T15357` · **Task:** `T15379`
 - **Amends:** `ADR-004` (TypeScript-First Architecture), `ADR-010` (SQL Engine & ORM Layer Selection — extends store engine layer to include bundled `rusqlite` for hot paths alongside `node:sqlite`), `ADR-078` (Boundary Registry — promotes `store` hot paths and `daemon/mcp` read transport to Rust)
-- **Companion Research:** `runtime-language-strategy-benchmarks` (`cleo docs fetch runtime-language-strategy-benchmarks`)
+- **Companion Research:** [runtime-language-strategy-benchmarks](../research/runtime-language-strategy-benchmarks.md) (`cleo docs fetch runtime-language-strategy-benchmarks`)
 - **Related:** `ADR-087` (Worktree FFI Topology), `ADR-097-A1` (`adr-097-a1-integrate-goal-runtime`), `T15341` (Performance Scorecard), `T15358` (Baseline & Parity Suite), `T15360` (`cleo-simplify-baseline-loc-duplicates`), `T15378` (Lazy SQLite Extension Loading)
 
 ---
@@ -125,7 +125,7 @@ Every stage ships independently, keeps instant fallback to `node bin/cleo.js`, a
 
 ## References
 
-- Research & raw measurements: `cleo docs fetch runtime-language-strategy-benchmarks` (`spikes/runtime-strategy/measurements-m5-pro-2026-12-21.json`)
+- Research & raw measurements: [runtime-language-strategy-benchmarks](../research/runtime-language-strategy-benchmarks.md) (`cleo docs fetch runtime-language-strategy-benchmarks`, `spikes/runtime-strategy/measurements-m5-pro-2026-12-21.json`)
 - LOC & duplicate baseline (`T15360`): `cleo docs fetch cleo-simplify-baseline-loc-duplicates`
 - Goal runtime integration: `cleo docs fetch adr-097-a1-integrate-goal-runtime`
 - Prior ADRs: `docs/adr/adr-004-typescript-first-architecture.md`, `docs/adr/adr-010-node-sqlite-engine-choice.md`, `docs/adr/ADR-078-boundary-registry.md`, `docs/adr/ADR-087-worktree-ffi-topology.md`
