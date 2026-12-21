@@ -53,6 +53,12 @@ export async function observeLead(root: string, expected: string | null, runner?
     if (key !== expected) return unknown('project-mismatch');
     if (evidence === 'unverified' || (state === 'none') !== (head === null))
       return unknown('unverified');
+    // A new mailbox after a restore can be empty while the same project
+    // still has a live lead on another device. Never infer vacancy here.
+    if (state === 'none') {
+      if (epoch !== 0 || liveness || evidence) return unknown('inconsistent');
+      return { ...unknown('no-local-record'), reportedState: state };
+    }
     if (
       state === 'live' &&
       (!head ||

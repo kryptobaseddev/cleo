@@ -1086,13 +1086,19 @@ describe('project anchors beyond recent sessions', () => {
     expect(
       await observeLead(root, ANCHOR_PROJECT, async () => ({ ...reply(data), missing: true })),
     ).toMatchObject({ state: 'unknown', reason: 'unavailable' });
-    expect(
-      (
-        await observeLead(root, ANCHOR_PROJECT, async () =>
-          reply({ ...data, state: 'none', epoch: 0, liveness: null, head: null }),
-        )
-      ).state,
-    ).toBe('none');
+    // A restored project has the same ID but a new local MBX store. Its
+    // empty seat cannot contradict a live incumbent on the original device.
+    const empty = { ...data, state: 'none', epoch: 0, liveness: null, head: null };
+    expect(await observeLead(root, ANCHOR_PROJECT, async () => reply(empty))).toEqual({
+      state: 'unknown',
+      reason: 'no-local-record',
+      reportedState: 'none',
+    });
+    for (const changed of [{ epoch: 3 }, { liveness }, { evidence: 'lease-lost' }]) {
+      expect(
+        await observeLead(root, ANCHOR_PROJECT, async () => reply({ ...empty, ...changed })),
+      ).toEqual({ state: 'unknown', reason: 'inconsistent' });
+    }
     expect(
       (
         await observeLead(root, ANCHOR_PROJECT, async () =>
