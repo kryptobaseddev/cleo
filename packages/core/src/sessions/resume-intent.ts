@@ -93,6 +93,15 @@ export function isoOf(stamp: string | null | undefined): string | null {
  * @returns The note entry, or null when the task has none.
  */
 export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
+  return latestTaskNote(notesJson)?.entry ?? null;
+}
+
+/**
+ * Keep the original position for tasks.show, even with blank trailing entries.
+ * @param notesJson - Stored task note history, oldest first.
+ * @returns The preview and its exclusive page boundary, or null without a usable note.
+ */
+export function latestTaskNote(notesJson: string | null) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -100,17 +109,17 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
     return null;
   }
   if (!Array.isArray(notes)) return null;
-  const last = [...notes]
-    .reverse()
-    .find((n): n is string => typeof n === 'string' && n.trim() !== '');
-  if (!last) return null;
+  const index = notes.findLastIndex((n) => typeof n === 'string' && n.trim() !== '');
+  if (index < 0) return null;
+  const last: string = notes[index];
   const stamped = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC: ([\s\S]*)$/.exec(last);
-  return {
+  const entry: ResumeIntentEntry = {
     source: 'note',
     at: stamped ? isoOf(stamped[1]) : null,
     text: line(stamped ? (stamped[2] ?? '') : last),
     ref: null,
   };
+  return { entry, beforeNote: index + 1, total: notes.length };
 }
 
 /** PR body lines that are machinery, not intent. */

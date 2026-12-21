@@ -580,13 +580,23 @@ async function readProjectAnchors(
       source: await resolveReference(anchors.source),
     };
     if (result.continuation?.task && continuationNotes) {
-      const { noteIntent } = await import('./resume-intent.js');
-      const note = noteIntent(continuationNotes);
-      if (note?.text) {
+      const { latestTaskNote } = await import('./resume-intent.js');
+      const note = latestTaskNote(continuationNotes);
+      if (note?.entry.text) {
+        const taskId = result.continuation.task.id;
+        const { beforeNote, total } = note;
         // Never mutate the cached resolution shared with other anchor roles.
         result.continuation = {
           ...result.continuation,
-          latestNote: { ...note, ref: result.continuation.task.id },
+          latestNote: {
+            ...note.entry,
+            ref: taskId,
+            fetch: {
+              total,
+              cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
+              mcp: `cleo_tasks_show ${JSON.stringify({ taskId, recentNotes: 1, beforeNote })}`,
+            },
+          },
         };
       }
     }

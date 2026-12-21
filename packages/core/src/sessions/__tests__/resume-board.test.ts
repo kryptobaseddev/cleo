@@ -61,6 +61,7 @@ import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { taskShowOperation } from '../../tasks/show.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
 import {
   computeFittedResumeBoard,
@@ -752,6 +753,36 @@ describe('project anchors beyond recent sessions', () => {
     expect(continuation?.latestNote?.text).toHaveLength(240);
     expect(continuation?.latestNote?.text).toMatch(/^continued .*…$/);
     expect(continuation?.latestNote?.at).toBeNull();
+  });
+
+  it('pins the preview to one complete note even after another writer appends (T15344)', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors());
+    const accessor = await getTaskAccessor(root);
+    const taskId = 'T9001';
+    const checkpoint = '2026-12-21 02:21:00 UTC: ' + 'Recheck CI. '.repeat(80) + '\nNext action.';
+    const notes = [...Array.from({ length: 70 }, () => 'old decision'), checkpoint, '   '];
+    await accessor.upsertSingleTask(task(taskId, { notes }));
+    const summary = await computeResumeSummary(root);
+    const preview = summary.projectAnchors.continuation?.latestNote;
+    const page = { taskId, recentNotes: 1, beforeNote: 71 };
+    expect(preview?.fetch).toEqual({
+      total: 72,
+      cli: 'cleo show T9001 --recent-notes 1 --before-note 71 --field /data/task/notePage',
+      mcp: `cleo_tasks_show ${JSON.stringify(page)}`,
+    });
+    expect(JSON.stringify(summary)).not.toMatch(/old decision|Next action/);
+    await accessor.upsertSingleTask(task(taskId, { notes: [...notes, 'Superseding update'] }));
+    const result = await taskShowOperation(root, page);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.data.task.notePage).toEqual({
+      items: [checkpoint],
+      total: 73,
+      nextBeforeNote: 70,
+    });
+    const refreshed = (await computeResumeSummary(root)).projectAnchors.continuation;
+    expect(refreshed?.latestNote?.text).toBe('Superseding update');
+    expect(refreshed?.latestNote?.fetch.total).toBe(73);
+    expect(refreshed?.latestNote?.fetch.cli).toContain('--before-note 73 ');
   });
 
   it('reads an old portable declaration after 55 newer workers and physical reopen without a seed', async () => {
