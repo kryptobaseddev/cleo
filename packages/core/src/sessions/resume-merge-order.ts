@@ -15,6 +15,7 @@
  */
 
 import type {
+  DataAccessor,
   ResumeMergeGap,
   ResumeMergeOrder,
   ResumeMergeQueue,
@@ -25,8 +26,107 @@ import type {
   ResumePr,
   ResumePrMigration,
 } from '@cleocode/contracts';
+import { z } from 'zod';
 import { runBoundedGit } from '../git/bounded-git.js';
-import type { TrainPr } from '../tasks/merge-train.js';
+import { MERGE_TRAIN_PR_LIMIT, type TrainPr } from '../tasks/merge-train.js';
+
+const HISTORY_KEY = 'resume.github.last-listing.v1';
+// Dense dependency graphs can otherwise push all the heads off the first board.
+const WAIT_LIMIT = 8;
+const prNumber = z.int().positive();
+const ids = z.array(prNumber).max(MERGE_TRAIN_PR_LIMIT);
+const history = z
+  .strictObject({
+    historical: z.literal(true),
+    source: z.literal('github'),
+    observedAt: z.iso.datetime({ precision: 3 }),
+    prs: z
+      .array(
+        z.strictObject({
+          number: prNumber,
+          headSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+          waitsOn: ids.max(WAIT_LIMIT).nullable(),
+          held: z.literal(true).optional(),
+        }),
+      )
+      .max(MERGE_TRAIN_PR_LIMIT - 1),
+    order: z.strictObject({ migrations: ids, others: ids }).nullable(),
+  })
+  .refine(({ prs }) => new Set(prs.map((p) => p.number)).size === prs.length);
+
+/**
+ * Remember only complete fresh listings on reconciling reads. A cached listing
+ * never advances time, and a historical head never enters the actionable list.
+ *
+ * @param accessor - Project store carried in a portable backup.
+ * @param queue - Current GitHub result after the order calculation.
+ * @param observedAt - Start of the live read, or undefined on read-only boards.
+ * @returns A validated historical listing only on a source outage.
+ * @task T15395
+ */
+export async function resumeQueueHistory(
+  accessor: DataAccessor,
+  queue: ResumeMergeQueue,
+  observedAt?: string,
+): Promise<ResumeMergeQueue['lastSeen']> {
+  const read = () => accessor.getMetaValue<unknown>(HISTORY_KEY);
+  if (queue.listing === 'unavailable') {
+    const previous = await read();
+    if (previous === null) return;
+    const parsed = history.safeParse(previous);
+    if (!parsed.success)
+      // @sync-invariant none:input-shape reject malformed history before display
+      throw new Error('Invalid historical PR listing. Refresh with GitHub online.');
+    return parsed.data;
+  }
+  if (!observedAt || queue.listing !== 'live' || queue.possiblyTruncated) return;
+  const order = queue.order;
+  const known = order && !queue.migrationsUnread && !queue.prs.some((pr) => pr.migrationsUnread);
+  let orderKnown = Boolean(known);
+  const snapshot = history.safeParse({
+    historical: true,
+    source: 'github',
+    observedAt,
+    prs: queue.prs.map(({ number, headSha, action, reason }) => {
+      const after = order?.others.find((step) => step.pr === number)?.after;
+      const slots = order?.migrations.filter((slot) => slot.pr === number) ?? [];
+      const waits = new Set(
+        after ?? slots.flatMap((slot) => (slot.waitsOn === null ? [] : [slot.waitsOn])),
+      );
+      const explicit = /^Merge-After: #(\d+) has not merged$/.exec(reason);
+      if (explicit && !waits.has(Number(explicit[1]))) {
+        // A body directive can impose a wait missing from the task graph.
+        orderKnown = false;
+        waits.add(Number(explicit[1]));
+      }
+      const resolved =
+        known && (after || slots.length) && !order.missing.some((g) => g.pr === number);
+      return {
+        number,
+        headSha,
+        waitsOn: (resolved || explicit) && waits.size <= WAIT_LIMIT ? [...waits] : null,
+        ...(action === 'skip' || action === 'rerun' ? { held: true } : {}),
+      };
+    }),
+    order:
+      orderKnown &&
+      order &&
+      !order.cycle.length &&
+      !order.missing.length &&
+      !order.migrations.some((m) => m.rechain)
+        ? { migrations: order.migrations.map((m) => m.pr), others: order.others.map((m) => m.pr) }
+        : null,
+  });
+  if (!snapshot.success)
+    // @sync-invariant none:input-shape only a complete validated listing may replace the last read
+    throw new Error('Incomplete or invalid PR heads. Kept the previous listing.');
+  await accessor.transaction(async (tx) => {
+    const previous = history.safeParse(await read());
+    if (previous.success && previous.data.observedAt >= observedAt) return;
+    await tx.setMetaValue(HISTORY_KEY, snapshot.data);
+  });
+  return undefined;
+}
 
 /** One changed file of a PR, with GitHub's change type in lower case (`added`, `modified`, `deleted`, ...). */
 export interface PrFile {

@@ -1591,6 +1591,7 @@ async function readResumeBoardSnapshot(
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
 
   // Launch GitHub and Git reads immediately, overlapping with store open and module imports (T15265).
+  const listingStarted = options.reconcile ? new Date().toISOString() : undefined;
   const queuePending =
     options.prs !== false
       ? guarded<QueueSnapshot>(
@@ -2130,6 +2131,28 @@ async function readResumeBoardSnapshot(
         pageBlockers(db, [...new Set(board.mergeQueue.prs.flatMap((pr) => pr.tasks))]),
       ),
     };
+  }
+  // Never mix an explicitly overridden repository with project-owned history.
+  const listing = board.mergeQueue.listing;
+  if (
+    !process.env.GH_REPO &&
+    (listing === 'unavailable' || (listingStarted && listing === 'live'))
+  ) {
+    const lastSeen = await guarded(
+      warnings,
+      'PR history',
+      async () => {
+        const { resumeQueueHistory } = await import('./resume-merge-order.js');
+        return resumeQueueHistory(accessor, board.mergeQueue, listingStarted);
+      },
+      undefined,
+    );
+    if (lastSeen) {
+      board.mergeQueue = { ...board.mergeQueue, lastSeen };
+      warnings.push(
+        `Historical PR heads at mergeQueue.lastSeen (${lastSeen.observedAt}). If withheld, run cleo resume --limit 1. Verify live heads and holds before acting.`,
+      );
+    }
   }
   return {
     board,
