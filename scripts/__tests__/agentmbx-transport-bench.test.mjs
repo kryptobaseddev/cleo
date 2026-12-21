@@ -31,34 +31,18 @@ describe('AgentMBX baseline statistics', () => {
   });
 });
 
-const report = (p95 = 100) => ({
-  schema: 'cleo.agentmbx-baseline/v1',
-  valid: true,
-  configuration: { runs: 2, payloadBytes: 1024, backlog: 1000, history: 10000 },
-  environment: {
-    node: 'v24',
-    platform: 'test',
-    arch: 'test',
-    cpu: 'fixture',
-    totalMemoryBytes: 100,
-  },
-  scenarios: {
-    direct: {
-      latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 },
-      counters: {
-        expectedDeliveries: 2,
-        delivered: 2,
-        messageLoss: 0,
-        duplicatesSuppressed: 1,
-        sameKeyRetries: 1,
-      },
-    },
-  },
-  unmeasured: {
-    cloudRelay: { status: 'unavailable', reason: 'no relay selected', networkFloorMs: null },
-    edge: { status: 'unavailable', reason: 'no edge host selected', networkFloorMs: null },
-  },
-});
+const report = () =>
+  JSON.parse(readFileSync(new URL('../bench/agentmbx-baseline.json', import.meta.url), 'utf8'));
+
+function scaleScenario(value, name, factor) {
+  const scenario = value.scenarios[name];
+  for (const summary of [scenario.latency, scenario.steadyState, scenario.counters.notifyLatency]) {
+    if (!summary) continue;
+    summary.samplesMs = summary.samplesMs.map((sample) => sample * factor);
+    Object.assign(summary, summarize(summary.samplesMs));
+  }
+  scenario.coldStartMs *= factor;
+}
 
 describe('AgentMBX sandbox preparation', () => {
   it('copies the pinned checkout without invoking the CLI or changing the real HOME', async () => {
@@ -141,23 +125,22 @@ describe('AgentMBX replay audit', () => {
 
 describe('AgentMBX baseline comparison', () => {
   it('reports p95 and p50 changes for an identical workload', () => {
-    const candidate = report(1);
-    candidate.scenarios.direct.latency.p50Ms = 0.25;
-    expect(compareScenarios(report(100), candidate)).toEqual({
-      direct: {
-        baselineP95Ms: 100,
-        candidateP95Ms: 1,
-        p95Speedup: 100,
-        baselineP50Ms: 50,
-        candidateP50Ms: 0.25,
-      },
-    });
+    const before = report();
+    const candidate = report();
+    scaleScenario(candidate, 'local-direct-cli', 0.01);
+    const comparison = compareScenarios(before, candidate)['local-direct-cli'];
+    expect(comparison.baselineP95Ms).toBe(before.scenarios['local-direct-cli'].latency.p95Ms);
+    expect(comparison.candidateP95Ms).toBe(candidate.scenarios['local-direct-cli'].latency.p95Ms);
+    expect(comparison.p95Speedup).toBeGreaterThan(99.9);
+    expect(comparison.p95Speedup).toBeLessThan(100.1);
   });
 
   it('refuses invalid, missing, zero-latency, or different-workload comparisons', () => {
     expect(() => compareScenarios({ ...report(), valid: false }, report())).toThrow('both reports');
     expect(() => compareScenarios(report(), { ...report(), scenarios: {} })).toThrow('missing');
-    expect(() => compareScenarios(report(), report(0))).toThrow('non-positive');
+    const zero = report();
+    zero.scenarios['local-direct-cli'].latency.p95Ms = 0;
+    expect(() => compareScenarios(report(), zero)).toThrow(/p95|samples/);
     const different = report();
     different.configuration.runs = 3;
     expect(() => compareScenarios(report(), different)).toThrow('workloads differ');
@@ -182,36 +165,83 @@ describe('AgentMBX baseline comparison', () => {
     );
     const tampered = (change) => {
       const candidate = structuredClone(artifact);
-      for (const scenario of Object.values(candidate.scenarios)) {
-        for (const key of ['p50Ms', 'p95Ms', 'p99Ms']) scenario.latency[key] /= 2;
-      }
+      for (const name of Object.keys(candidate.scenarios)) scaleScenario(candidate, name, 0.5);
       change(candidate);
       return candidate;
     };
     const cases = [
-      (candidate) => {
-        candidate.scenarios['local-direct-cli'].counters.messageLoss = 1;
-        candidate.scenarios['local-direct-cli'].counters.delivered = 9;
+      {
+        want: /delivery, loss/,
+        change: (candidate) => {
+          candidate.scenarios['local-direct-cli'].counters.messageLoss = 1;
+          candidate.scenarios['local-direct-cli'].counters.delivered = 9;
+        },
       },
-      (candidate) => {
-        delete candidate.scenarios['local-direct-cli'].counters;
+      {
+        want: /delivery, loss/,
+        change: (candidate) => {
+          delete candidate.scenarios['local-direct-cli'].counters;
+        },
       },
-      (candidate) => {
-        candidate.scenarios['replay-10k-history-cli'].counters.stableIdsVerified = 0;
+      {
+        want: /token evidence/,
+        change: (candidate) => {
+          candidate.scenarios['replay-10k-history-cli'].counters.stableIdsVerified = 0;
+        },
       },
-      (candidate) => {
-        delete candidate.scenarios['local-direct-cli'].counters.notifyLatency;
+      {
+        want: /notification|sample count/,
+        change: (candidate) => {
+          delete candidate.scenarios['local-direct-cli'].counters.notifyLatency;
+        },
       },
-      (candidate) => {
-        delete candidate.unmeasured.cloudRelay;
+      {
+        want: /cloudRelay/,
+        change: (candidate) => {
+          delete candidate.unmeasured.cloudRelay;
+        },
       },
-      (candidate) => {
-        candidate.unmeasured.edge.networkFloorMs = 'unknown';
+      {
+        want: /edge/,
+        change: (candidate) => {
+          candidate.unmeasured.edge.networkFloorMs = 'unknown';
+        },
+      },
+      {
+        want: /p95Ms does not match/,
+        change: (candidate) => {
+          candidate.scenarios['local-direct-cli'].latency.p95Ms /= 2;
+        },
+      },
+      {
+        want: /at least one/,
+        change: (candidate) => {
+          candidate.scenarios['local-direct-cli'].latency.samplesMs = [];
+        },
+      },
+      {
+        want: /token evidence/,
+        change: (candidate) => {
+          candidate.scenarios['replay-10k-history-cli'].resources.inputTokens = -1;
+        },
+      },
+      {
+        want: /backlog evidence/,
+        change: (candidate) => {
+          candidate.scenarios['inbox-1k-unread-cli'].counters.backlog = 0;
+        },
       },
     ];
-    for (const change of cases) {
-      expect(() => compareScenarios(artifact, tampered(change))).toThrow();
+    for (const { change, want } of cases) {
+      expect(() => compareScenarios(artifact, tampered(change))).toThrow(want);
     }
+    const before = structuredClone(artifact);
+    delete before.scenarios['replay-10k-history-cli'];
+    const candidate = structuredClone(artifact);
+    delete candidate.scenarios['replay-10k-history-cli'];
+    expect(() => compareScenarios(before, candidate)).toThrow(
+      'missing required scenario replay-10k-history-cli',
+    );
   });
 
   it('accepts a measured cloud floor as an alternative to an unavailable gap', () => {

@@ -64,7 +64,6 @@ export function compareScenarios(baseline, candidate) {
     if (report.valid !== true || report.schema !== SCHEMA) {
       throw new Error('both reports must be valid cleo.agentmbx-baseline/v1 results');
     }
-    validateCoverage(report);
   }
   const workload = (report) => {
     const { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
@@ -81,6 +80,7 @@ export function compareScenarios(baseline, candidate) {
   if (JSON.stringify(hardware(baseline)) !== JSON.stringify(hardware(candidate))) {
     throw new Error('baseline and candidate hardware/runtime differ');
   }
+  for (const report of [baseline, candidate]) validateCoverage(report);
   const names = new Set([
     ...Object.keys(baseline.scenarios ?? {}),
     ...Object.keys(candidate.scenarios ?? {}),
@@ -128,9 +128,73 @@ export function auditReplay(messages, expectedBodies) {
   return { stableIdsVerified: seen.size, exactBodiesVerified: seen.size };
 }
 
+const REQUIRED_SCENARIOS = [
+  'local-direct-cli',
+  'local-group-cli',
+  'inbox-1k-unread-cli',
+  'status-1k-unread-cli',
+  'replay-10k-history-cli',
+  'ack-cli',
+  'restart-recovery-cli',
+];
+
+function assertSummary(name, actual, count) {
+  if (!actual || !Array.isArray(actual.samplesMs)) {
+    throw new Error(`${name} is missing its retained summary samples`);
+  }
+  const expected = summarize(actual.samplesMs);
+  if (actual.count !== count || count !== actual.samplesMs.length) {
+    throw new Error(`${name} has an invalid expected sample count`);
+  }
+  for (const key of ['p50Ms', 'p95Ms', 'p99Ms', 'meanMs']) {
+    if (Math.abs(actual[key] - expected[key]) > 0.0010001) {
+      throw new Error(`${name} ${key} does not match its retained samples`);
+    }
+  }
+  const throughputTolerance = Math.max(0.0010001, expected.messagesPerSecond * 0.001);
+  if (Math.abs(actual.messagesPerSecond - expected.messagesPerSecond) > throughputTolerance) {
+    throw new Error(`${name} messagesPerSecond does not match its retained samples`);
+  }
+}
+
+function validateLatency(name, scenario, runs) {
+  const latency = scenario?.latency;
+  const count =
+    name === 'replay-10k-history-cli'
+      ? latency?.samplesMs?.length
+      : name === 'ack-cli' || name === 'restart-recovery-cli'
+        ? 1
+        : runs;
+  assertSummary(name, latency, count);
+  if (
+    name === 'replay-10k-history-cli' &&
+    count < Math.ceil(scenario.counters.replayMessages / 50)
+  ) {
+    throw new Error('replay has fewer page samples than its retained messages require');
+  }
+  if (Math.abs(scenario.coldStartMs - latency.samplesMs[0]) > 0.0010001) {
+    throw new Error(`${name} cold start does not match its first sample`);
+  }
+  const steady = latency.samplesMs.length > 1 ? latency.samplesMs.slice(1) : null;
+  if ((scenario.steadyState === null) !== (steady === null)) {
+    throw new Error(`${name} has an invalid steady-state contract`);
+  }
+  if (steady) assertSummary(`${name} steady state`, scenario.steadyState, steady.length);
+}
+
 function validateCoverage(report) {
   const configuration = report.configuration ?? {};
+  for (const key of ['runs', 'payloadBytes', 'backlog', 'history', 'concurrency', 'warmupRuns']) {
+    if (!Number.isSafeInteger(configuration[key]) || configuration[key] < 1) {
+      throw new Error(`configuration ${key} is not a positive integer`);
+    }
+  }
+  if (configuration.history < configuration.backlog) throw new Error('invalid history/backlog');
+  for (const name of REQUIRED_SCENARIOS) {
+    if (!report.scenarios?.[name]) throw new Error(`missing required scenario ${name}`);
+  }
   for (const [name, scenario] of Object.entries(report.scenarios ?? {})) {
+    validateLatency(name, scenario, configuration.runs);
     const counters = scenario?.counters ?? {};
     if (name.endsWith('-direct-cli') || name.endsWith('-group-cli')) {
       const recipients = name.endsWith('-group-cli') ? 2 : 1;
@@ -143,11 +207,16 @@ function validateCoverage(report) {
       ) {
         throw new Error(`${name} lacks complete delivery, loss, and retry evidence`);
       }
-      if (
-        name === 'local-direct-cli' &&
-        (counters.notifyLatency?.count !== configuration.runs || counters.notifyUnavailable !== 0)
-      ) {
-        throw new Error('local direct comparison lacks equivalent notification coverage');
+      if (name === 'local-direct-cli') {
+        if (counters.notifyUnavailable !== 0) {
+          throw new Error('local direct comparison lacks equivalent notification coverage');
+        }
+        assertSummary('local direct notification', counters.notifyLatency, configuration.runs);
+      }
+    }
+    if (name === 'inbox-1k-unread-cli' || name === 'status-1k-unread-cli') {
+      if (counters.backlog !== configuration.backlog) {
+        throw new Error(`${name} lacks the configured backlog evidence`);
       }
     }
     if (name.startsWith('cloud-') || name.startsWith('edge-')) {
@@ -165,7 +234,9 @@ function validateCoverage(report) {
         counters.requiredFactsVerified !== configuration.history ||
         counters.stableIdRetrieved !== true ||
         counters.requiredFactRetained !== true ||
-        !Number.isSafeInteger(scenario?.resources?.inputTokens)
+        !Number.isSafeInteger(scenario?.resources?.inputTokens) ||
+        scenario.resources.inputTokens <= 0 ||
+        scenario.resources.tokenizer !== 'cl100k_base'
       ) {
         throw new Error(
           'replay comparison lacks complete stable-ID, content, recall, or token evidence',
