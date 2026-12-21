@@ -12,8 +12,7 @@
  * @see ADR-054
  */
 
-import { existsSync, realpathSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,9 +54,8 @@ export function isInsideMonorepo(
  */
 function isCoreInstalled() {
   try {
-    const req = createRequire(import.meta.url);
-    req.resolve('@cleocode/core');
-    return true;
+    // Match the CLI's ESM resolution, which ignores NODE_PATH and can return a missing file.
+    return statSync(fileURLToPath(import.meta.resolve('@cleocode/core'))).isFile();
   } catch {
     // ENOTFOUND, MODULE_NOT_FOUND, etc. — core is not installed
     return false;
