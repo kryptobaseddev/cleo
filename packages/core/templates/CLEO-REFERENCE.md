@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.44.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.45.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -24,6 +24,9 @@ Projection markers include omitted empty/null fields and survive repeated projec
 An impossible internal mutation budget rejects before execution. If a successful mutation's actual receipt exceeds a viable budget, its success and complete receipt remain available with `_budgetEnforcement.withinBudget: false`; overflow does not mean rollback. Inspect the receipt before retrying a mutation.
 
 Output detail (ADR-086): `--output count` counts the returned rows, agreeing with IDs/table. `data.population` separates matched/returned counts and archive scope; scalar modes disclose these facts on stderr. `--field` resolves projected `description`/`acceptance`/`verification` without `--full`. `--output id` emits affected IDs once in created/updated/deleted order; `--full` restores full records. Delete receipts retain every affected ID, including cascaded children. Rejected output parsing: `cleo show … | tail -1 | jq …`, `cleo list … | jq -r '.data.tasks[].id'`, `cleo add 'X' 2>&1 | grep -oE 'T[0-9]+'`.
+**Lead evidence in one read.** Use `cleo session board --lead` or `cleo_session_board` with `lead=true`. This passive read includes the current AgentMBX observation and bounded latest notes for each declared root. Use `--no-mbx` or `mbx=false` offline. A missing, stale, relayed or skipped observation leaves authority unconfirmed. Recheck the epoch and holder before acting. No result transfers authority.
+
+Report the next action, hold, PR numbers and relevant receipt IDs from the notes even when authority is unknown. Distinguish recorded heads from current live checks. For a withheld row use `cleo show <id> --recent-notes 1 --before-note <beforeNote> --field /data/task/notePage` or the supplied MCP parameters. Refresh if the total changes. Read the full passive board for workstreams and live PRs.
 <!-- /CLEO-INJECTION:section=projection -->
 
 <!-- CLEO-INJECTION:section=task-creation -->

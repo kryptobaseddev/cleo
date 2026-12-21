@@ -150,11 +150,13 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'gitCursor',
       'gitPage',
       'jobs',
+      'lead',
       'limit',
       'mbx',
       'prs',
       'state',
     ]);
+    expect(tool?.inputSchema.properties.lead).toMatchObject({ type: 'boolean' });
     const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
     expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
   });

@@ -72,6 +72,7 @@ import {
   RESUME_TOKEN_CEILING,
   readMergeQueue,
   readResumeJobs,
+  readResumeLead,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
 
@@ -968,6 +969,175 @@ describe('project anchors beyond recent sessions', () => {
     expect(process.env.CLEO_TEST_ENV_SANITIZED).toBe('1');
     expect(resolveDualScopeDbPath('project', root)).toBe(join(root, '.cleo', 'cleo.db'));
     expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
+  });
+
+  it('T15426 reads the continuation and secondary roots together and never replays older notes', async () => {
+    writeProjectResumeAnchors(
+      root,
+      ANCHOR_PROJECT,
+      anchors({ rootTaskIds: ['T9002', 'T9001', 'T9003', 'T99999'] }),
+    );
+    const db = getNativeTasksDb(root);
+    if (!db) throw new Error('no store');
+    const write = db.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?');
+    write.run(JSON.stringify(['superseded', 'x'.repeat(900)]), 'T9001');
+    write.run(JSON.stringify(['PR #301 head abc', ' ']), 'T9002');
+    write.run(JSON.stringify(['💡'.repeat(5000)]), 'T9003');
+    const result = await readResumeLead(root, false);
+    expect(result).toMatchObject({
+      authority: 'evidence-only',
+      incumbent: { state: 'skipped' },
+      projectId: ANCHOR_PROJECT,
+      anchors: 'valid',
+      continuation: 'T9001',
+    });
+    expect(result.roots).toMatchObject([
+      { id: 'T9001', note: 'x'.repeat(900), total: 2 },
+      { id: 'T9002', note: 'PR #301 head abc', total: 2, beforeNote: 1 },
+      { id: 'T9003', withheld: true, beforeNote: 1 },
+      { id: 'T99999', status: 'missing' },
+    ]);
+    expect(JSON.stringify(result)).not.toContain('superseded');
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(8192);
+    write.run(JSON.stringify(['new revision']), 'T9002');
+    expect((await readResumeLead(root, false)).roots[1]).toMatchObject({
+      note: 'new revision',
+      total: 1,
+    });
+  });
+
+  it('T15426 honors disabled MBX without launching the configured binary', async () => {
+    const bin = join(root, 'probe');
+    const marker = join(root, 'probe-started');
+    writeFileSync(bin, '#!/bin/sh\n: > "$0-started"\n', { mode: 0o700 });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    const result = await readResumeLead(root);
+    expect(existsSync(marker)).toBe(false);
+    expect(result.incumbent).toEqual({ state: 'unknown', reason: 'disabled' });
+  });
+
+  it('T15426 reports an absent binary through the default lead reader', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'missing-agentmbx'));
+    expect((await readResumeLead(root)).incumbent).toEqual({
+      state: 'unknown',
+      reason: 'unavailable',
+    });
+  });
+
+  it('T15426 matches the portable identity, redacts raw MBX fields and rechecks the epoch', async () => {
+    const { observeLead } = await import('../resume-lead.js');
+    const head = {
+      agent: 'lead',
+      host: 'local',
+      exp: FUTURE,
+      kind: 'owner',
+      authority: 'owner',
+      id: 'PRIVATE',
+    };
+    const liveness = {
+      state: 'active',
+      authoritative: true,
+      scope: 'native',
+      heartbeat_age_s: 5,
+      stale_after_s: 600,
+      generation: 'PRIVATE',
+      session: 'PRIVATE',
+    };
+    const data = {
+      key: ANCHOR_PROJECT,
+      project: '/other-worktree',
+      state: 'live',
+      epoch: 3,
+      head,
+      liveness,
+      evidence: null,
+      reason: 'PRIVATE',
+    };
+    const reply = (raw: unknown) => ({
+      missing: false,
+      exitCode: 0,
+      stdout: JSON.stringify(raw),
+      stderr: 'PRIVATE',
+    });
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce(reply(data))
+      .mockResolvedValueOnce(
+        reply({
+          ...data,
+          epoch: 4,
+          liveness: { ...liveness, scope: 'peer', authoritative: false },
+        }),
+      );
+    const first = await observeLead(root, ANCHOR_PROJECT, run);
+    expect(first).toMatchObject({
+      epoch: 3,
+      state: 'live',
+      head: { agent: 'lead', host: 'local', exp: FUTURE },
+      liveness: { authoritative: true },
+    });
+    expect(run).toHaveBeenCalledExactlyOnceWith(['lead', 'state', '--project', root, '--json'], {
+      timeoutMs: 1500,
+    });
+    expect(JSON.stringify(first)).not.toContain('PRIVATE');
+    expect(
+      await observeLead(root, ANCHOR_PROJECT, async () =>
+        reply({ ...data, head: { ...head, kind: 'revoke' } }),
+      ),
+    ).toEqual({ state: 'unknown', reason: 'inconsistent' });
+    expect(await observeLead(root, ANCHOR_PROJECT, run)).toMatchObject({
+      epoch: 4,
+      liveness: { scope: 'peer', authoritative: false },
+    });
+    for (const changed of [
+      { key: 'other' },
+      { head: null },
+      { evidence: 'unverified' },
+      { epoch: -1 },
+      { liveness: null },
+      { liveness: { ...liveness, heartbeat_age_s: 601 } },
+      { head: { ...head, exp: AT } },
+      { state: 'broken' },
+    ]) {
+      expect(
+        (await observeLead(root, ANCHOR_PROJECT, async () => reply({ ...data, ...changed }))).state,
+      ).toBe('unknown');
+    }
+    expect(
+      await observeLead(root, ANCHOR_PROJECT, async () => ({ ...reply(data), exitCode: null })),
+    ).toMatchObject({ state: 'unknown', reason: 'timeout' });
+    expect(
+      await observeLead(root, ANCHOR_PROJECT, async () => ({ ...reply(data), missing: true })),
+    ).toMatchObject({ state: 'unknown', reason: 'unavailable' });
+    // A restored project has the same ID but a new local MBX store. Its
+    // empty seat cannot contradict a live incumbent on the original device.
+    const empty = { ...data, state: 'none', epoch: 0, liveness: null, head: null };
+    expect(await observeLead(root, ANCHOR_PROJECT, async () => reply(empty))).toEqual({
+      state: 'unknown',
+      reason: 'no-local-record',
+      reportedState: 'none',
+    });
+    for (const changed of [{ epoch: 3 }, { liveness }, { evidence: 'lease-lost' }]) {
+      expect(
+        await observeLead(root, ANCHOR_PROJECT, async () => reply({ ...empty, ...changed })),
+      ).toEqual({ state: 'unknown', reason: 'inconsistent' });
+    }
+    expect(
+      (
+        await observeLead(root, ANCHOR_PROJECT, async () =>
+          reply({
+            ...data,
+            state: 'stale',
+            liveness: { ...liveness, state: 'stale' },
+            evidence: 'lease-lost',
+          }),
+        )
+      ).state,
+    ).toBe('stale');
+    expect((await observeLead(root, null, run)).state).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it('recovers the declared task note outside the page without a session end (T15339)', async () => {

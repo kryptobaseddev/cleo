@@ -15,6 +15,7 @@ const { output, cliError } = vi.hoisted(() => ({ output: vi.fn(), cliError: vi.f
 vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError }));
 
 const read = vi.hoisted(() => vi.fn());
+const leadRead = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/project-scope', async (original) => ({
   ...(await original<typeof import('@cleocode/core/project-scope')>()),
   getProjectRoot: () => '/local-project',
@@ -22,6 +23,7 @@ vi.mock('@cleocode/core/project-scope', async (original) => ({
 vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
+  readResumeLead: leadRead,
 }));
 
 import { SessionHandler } from '../session.js';
@@ -37,6 +39,7 @@ describe('session.board is a read-only project query (T15277)', () => {
   };
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
+    leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
   });
 
   it('starts at the current project with no user selector and never reconciles', async () => {
@@ -60,6 +63,42 @@ describe('session.board is a read-only project query (T15277)', () => {
     setFieldContext(resolveFieldContext({}));
     setProjectionOptOut(false);
     process.exitCode = undefined;
+  });
+
+  it('T15426 keeps passive lead reads opt-in and routes CLI and MCP to the same operation', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--no-mbx'] });
+      expect(dispatch.mock.calls[0]?.[3]).toEqual({ lead: true, mbx: false });
+      expect(await handler.query('board', dispatch.mock.calls[0]![3])).toMatchObject({
+        success: true,
+        data: { authority: 'evidence-only' },
+      });
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
+      setFieldContext(resolveFieldContext({ field: '/data/authority' }));
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
+      const params = dispatch.mock.calls[1]![3];
+      expect(params).toEqual({ lead: true, compact: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: false,
+        error: { code: 'E_VALIDATION' },
+      });
+      setFieldContext(resolveFieldContext({}));
+      for (const bad of [
+        { lead: 'yes' },
+        { lead: true, jobs: true },
+        { lead: true, cursor: 'next' },
+        { lead: true, compact: true },
+      ]) {
+        expect((await handler.query('board', bad)).success).toBe(false);
+      }
+      expect(read).not.toHaveBeenCalled();
+      await handler.query('board', {});
+      expect(leadRead).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('T15419 routes passive CLI reads to the MCP query without invoking recovery', async () => {

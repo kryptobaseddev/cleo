@@ -1267,6 +1267,13 @@ export const OPERATIONS: OperationDef[] = [
           'Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor',
       },
       {
+        name: 'lead',
+        type: 'boolean',
+        required: false,
+        description:
+          'Return only the incumbent observation and latest project root notes for a returning lead. Evidence only. No claim, recovery or transfer. Set mbx=false for offline notes. Omit paging, jobs and compact.',
+      },
+      {
         name: 'jobs',
         type: 'boolean',
         required: false,

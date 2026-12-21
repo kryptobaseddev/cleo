@@ -1869,6 +1869,10 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
+         * Return only the incumbent observation and latest project root notes for a returning lead. Evidence only. No claim, recovery or transfer. Set mbx=false for offline notes. Omit paging, jobs and compact.
+         */
+        lead?: boolean;
+        /**
          * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
          */
         jobs?: boolean;

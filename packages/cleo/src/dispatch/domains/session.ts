@@ -157,6 +157,7 @@ async function sessionBoardOp(
     'state' | 'limit' | 'cursor' | 'gitCursor' | 'gitPage' | 'prs' | 'mbx'
   > & {
     jobs?: boolean;
+    lead?: boolean;
     compact?: boolean;
   },
 ) {
@@ -183,6 +184,7 @@ async function sessionBoardOp(
         'prs',
         'mbx',
         'jobs',
+        'lead',
         'compact',
       ].includes(key),
   );
@@ -203,6 +205,23 @@ async function sessionBoardOp(
     return invalid('cursor and gitCursor must be nonempty strings');
   if (params.compact !== undefined && typeof params.compact !== 'boolean')
     return invalid('compact must be a boolean');
+  if (params.lead !== undefined && typeof params.lead !== 'boolean')
+    return invalid('lead must be a boolean');
+  if (params.lead) {
+    if (
+      params.jobs ||
+      params.compact ||
+      state !== undefined ||
+      cursor !== undefined ||
+      gitCursor !== undefined ||
+      limit !== undefined ||
+      prs ||
+      gitPage
+    )
+      return invalid('Use lead alone or with mbx set to false');
+    const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
+    return { success: true as const, data: await readResumeLead(getProjectRoot(), mbx !== false) };
+  }
   if (params.jobs && params.compact) return invalid('compact cannot be used with jobs');
   if (params.jobs) {
     const result = await readResumeJobs(getProjectRoot(), {
