@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,13 +17,16 @@ describe('CLEO adapter against the real T929 daemon', () => {
       const home = join(root, 'mail');
       const project = join(root, 'project');
       mkdirSync(project);
+      execFileSync('git', ['init', '--quiet', project]);
       const load = (file) => import(pathToFileURL(resolve(checkout, 'dist', file)).href);
-      const [{ MbxNode }, { startMcpRelay }] = await Promise.all([
+      const [{ MbxNode }, { startMcpRelay }, { noteProject }] = await Promise.all([
         load('node.js'),
         load('mcp-relay.js'),
+        load('registry.js'),
       ]);
       const node = new MbxNode(home, { host: 'integration' });
       node.registerAgent('peer');
+      noteProject(node.store, 'direct', project, true);
       const relay = startMcpRelay(node);
       try {
         node.send({

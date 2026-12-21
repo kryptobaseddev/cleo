@@ -140,10 +140,14 @@ try {
   const inbox = await client.inbox('direct', selector);
   assert.equal(inbox.ok, true, inbox.ok ? undefined : inbox.warning);
   assert.equal(inbox.value.length, 1);
-  assert.equal(inbox.value[0].from, 'peer');
+  assert.equal(inbox.value[0].from, 'peer@integration');
   assert.equal(inbox.value[0].subject, 'T123 reply');
 
   const holder = await client.holder('direct', project);
+  if (holder.ok && holder.value === null) {
+    const listing = await rpc.call({ verb: 'identity.list', args: { project } });
+    throw new Error(JSON.stringify({ holder, listing }));
+  }
   assert.deepEqual(holder, { ok: true, value: selector });
   const agents = await rpc.call({ verb: 'agents', args: {} });
   assert.equal(agents.ok, true);
