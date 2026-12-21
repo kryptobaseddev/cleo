@@ -156,9 +156,33 @@ const GLOBAL_SECRETS: Readonly<Record<string, string>> = {
 const SECRET_BASENAME_PATTERN =
   /(credential|secret|oauth|password|\.pem$|\.key$|^id_(rsa|ed25519))/i;
 
+/** Reserved by the local resource governor, queue and warm runner (T15423). */
+export const GLOBAL_RUN_DIRECTORY = 'run';
+
+/** A differently cased name is local only on a volume where it aliases run/ (T15423). */
+export function isGlobalRunPath(root: string, relPath: string): boolean {
+  const first = relPath.split('/', 1)[0];
+  if (first === GLOBAL_RUN_DIRECTORY) return true;
+  if (first?.toLowerCase() !== GLOBAL_RUN_DIRECTORY) return false;
+  // Probe inside this root only. Its parent may be on a different volume.
+  // With no evidence (e.g. a new home), reserve case variants as well.
+  for (const name of [first, GLOBAL_RUN_DIRECTORY, PRIMARY_STORE_BASENAME]) {
+    const probe = name.replace(/[a-zA-Z]/, (c) =>
+      c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+    );
+    if (name === probe) continue;
+    const a = fs.lstatSync(path.join(root, name), { throwIfNoEntry: false });
+    if (!a) continue;
+    const b = fs.lstatSync(path.join(root, probe), { throwIfNoEntry: false });
+    return a.dev === b?.dev && a.ino === b.ino;
+  }
+  return true;
+}
+
 /** Walk rules for the global CLEO home. */
 export const GLOBAL_HOME_RULES: SectionRules = {
   excludedDirs: {
+    [GLOBAL_RUN_DIRECTORY]: 'machine-local jobs, queue, supervisor and warm runner state',
     worktrees: 'agent git worktrees (recreated per machine)',
     'verification-archives': 'archived verification runs (regenerable history, large)',
     _archive: 'archive of superseded state',
@@ -405,6 +429,19 @@ export function scanSection(
       const relPath = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
       const abs = path.join(root, relPath);
       if (skipAbsolute.has(abs)) continue;
+      // This directory can change between any two syscalls. Do not measure it
+      // or follow a replacement link. Project and nested run paths are data.
+      const runner = rules.excludedDirs[GLOBAL_RUN_DIRECTORY];
+      if (runner && !relDir && isGlobalRunPath(root, relPath)) {
+        scan.excluded.push({
+          relPath,
+          reason: runner,
+          bytes: 0,
+          fileCount: 0,
+          sizeComplete: false,
+        });
+        continue;
+      }
       if (entry.isSymbolicLink()) {
         classifySymlink(scan, root, relPath, abs);
       } else if (entry.isDirectory()) {
