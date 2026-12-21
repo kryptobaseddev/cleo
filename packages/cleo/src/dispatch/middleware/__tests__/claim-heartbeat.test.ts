@@ -135,6 +135,12 @@ describe('pure-read claim ops skip the heartbeat (T14863)', () => {
   });
 
   it('isPureReadClaimOp matches only the query form', () => {
+    expect(isPureReadClaimOp({ gateway: 'query', domain: 'session', operation: 'job.list' })).toBe(
+      true,
+    );
+    expect(isPureReadClaimOp({ gateway: 'mutate', domain: 'session', operation: 'job.hold' })).toBe(
+      false,
+    );
     expect(isPureReadClaimOp({ gateway: 'query', domain: 'tasks', operation: 'claim.show' })).toBe(
       true,
     );

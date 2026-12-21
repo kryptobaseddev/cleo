@@ -159,6 +159,21 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
   });
 
+  it('T15363: advertises local job controls without registering remote mutations', async () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t]));
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    for (const [suffix, required] of [
+      ['list', []],
+      ['hold', ['id', 'reason']],
+      ['release', ['id', 'holdId']],
+    ] as const) {
+      const op = tools.get(`cleo_session_job_${suffix}`);
+      expect(op).toBeDefined();
+      expect(op?.inputSchema.required ?? []).toEqual(required);
+      expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain(`session.job.${suffix}`);
+    }
+  });
+
   it('publishes the complete curated stdio tool set', () => {
     const names = buildToolsList()
       .map((t) => t.name)
@@ -173,9 +188,12 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
         'cleo_session_board',
+        'cleo_session_job_list',
+        'cleo_session_job_hold',
+        'cleo_session_job_release',
       ].sort(),
     );
-    expect(names).toHaveLength(77);
+    expect(names).toHaveLength(80);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {

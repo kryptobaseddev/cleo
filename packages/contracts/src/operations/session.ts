@@ -723,6 +723,15 @@ export interface SessionBackgroundJob {
   purpose: string;
   /** How to restart it after it died (a command or an instruction). */
   restartHint: string;
+  /** Explicit decision to withhold restart guidance independently of PID liveness. */
+  restartHold?: {
+    /** Changes on every hold so a delayed release cannot clear a later decision. */
+    id: string;
+    /** Condition the next operator needs to check before releasing the hold. */
+    reason: string;
+    /** ISO time the hold was placed. */
+    heldAt: string;
+  };
   /** Process id of the running job, when the registering agent knew it. */
   pid: number | null;
   /** Session that registered the job. */
@@ -804,14 +813,36 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   nonDurable: boolean;
 }
 
+/** Local job recovery status from a single registry snapshot. */
+export interface SessionRegisteredJobs {
+  /** A failed registry read cannot establish that there are no holds. */
+  available: boolean;
+  /** The number held or in each unheld process state. */
+  counts?: Record<SessionBackgroundJobStatus['state'] | 'held', number>;
+  /** Bounded, held-first preview. Never includes commands, arguments or restart hints. */
+  preview: Array<
+    Pick<SessionBackgroundJobStatus, 'id' | 'purpose' | 'state'> & {
+      /** A held process may still be running. */
+      holdReason?: string;
+    }
+  >;
+  /** Whether further job rows are available. */
+  truncated: boolean;
+  /** Fetch full job details before acting. */
+  cli: string;
+  /** Local agent equivalent of the CLI lookup. */
+  mcp: string;
+}
+
 /**
  * Result of `session.resume` — the resumed session, plus the registered
  * background jobs whose process is gone (T14923).
  */
 export type SessionResumeResult = Session & {
+  /** Job counts and explicit restart holds from this project. */
+  registeredJobs?: SessionRegisteredJobs;
   /**
-   * Gone background jobs registered by ANY session in this project, not only
-   * the resumed one: after a reboot the resuming agent restarts them all.
+   * Gone jobs across this project eligible for review. Excludes explicit restart holds.
    */
   goneBackgroundJobs?: SessionBackgroundJobStatus[];
   /** Set when the job registry could not be read; `goneBackgroundJobs` is then empty. */
@@ -967,6 +998,35 @@ export interface SessionLintResult {
  * @task T975 — Wave D typed-dispatch migration
  */
 export type SessionOps = {
+  /** Local inspection excludes command lines, server arguments and restart hints. */
+  readonly 'job.list': readonly [
+    { id?: string; gone?: boolean },
+    {
+      jobs: Array<
+        Pick<
+          SessionBackgroundJobStatus,
+          | 'id'
+          | 'purpose'
+          | 'pid'
+          | 'sessionId'
+          | 'state'
+          | 'goneReason'
+          | 'nonDurable'
+          | 'restartHold'
+        >
+      >;
+    },
+  ];
+  /** Withhold recovery suggestions until the condition has been checked. */
+  readonly 'job.hold': readonly [
+    { id: string; reason: string },
+    { id: string; restartHold: NonNullable<SessionBackgroundJob['restartHold']> },
+  ];
+  /** Reject a delayed release of an older hold. */
+  readonly 'job.release': readonly [
+    { id: string; holdId: string },
+    { id: string; released: string },
+  ];
   readonly status: readonly [SessionStatusParams, SessionStatusResult];
   readonly list: readonly [SessionListParams, SessionListResult];
   readonly show: readonly [SessionShowParams, SessionShowResult];

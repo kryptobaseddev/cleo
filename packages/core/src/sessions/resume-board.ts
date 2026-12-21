@@ -18,6 +18,8 @@
  */
 
 import { hash } from 'node:crypto';
+import { access } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
@@ -44,7 +46,6 @@ import type {
   ResumeTask,
   ResumeWaitingOnGroups,
   Session,
-  SessionBackgroundJobStatus,
   TaskPriority,
   TaskStatus,
   TaskType,
@@ -57,7 +58,7 @@ import type {
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -668,7 +669,26 @@ async function summarize(
  */
 export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
   await getTaskAccessor(projectRoot); // opens the store
-  return summarize(projectRoot, nativeDb(projectRoot), claimClockNow());
+  const [summary, jobs] = await Promise.all([
+    summarize(projectRoot, nativeDb(projectRoot), claimClockNow()),
+    readRegisteredJobs(projectRoot, []),
+  ]);
+  if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
+  return summary;
+}
+
+async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+  // Keep the registry and its lock machinery off the normal briefing startup graph.
+  // Other failures go through the reader so inaccessible jobs stay visible.
+  try {
+    await access(join(projectRoot, BACKGROUND_JOBS_FILE));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return { stoppedJobs: [], registeredJobs: undefined };
+    }
+  }
+  const { registeredJobRecovery } = await import('./background-jobs.js');
+  return registeredJobRecovery(projectRoot, warnings);
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -1780,7 +1800,7 @@ async function readResumeBoardSnapshot(
     async () => readContinuity(accessor, await handoffs),
     [],
   );
-  const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
+  const [summary, owner, projectHandoff, orphans, registered, unowned, epicRollups] =
     await Promise.all([
       summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
       guarded<ResumeOwnerItem[]>(
@@ -1809,15 +1829,7 @@ async function readResumeBoardSnapshot(
         },
         [],
       ),
-      guarded<SessionBackgroundJobStatus[]>(
-        warnings,
-        'registered jobs',
-        async () => {
-          const { listGoneBackgroundJobs } = await import('./background-jobs.js');
-          return listGoneBackgroundJobs(projectRoot);
-        },
-        [],
-      ),
+      readRegisteredJobs(projectRoot, warnings),
       // T14926: claims whose agent went offline past the threshold, with the one release command.
       guarded(
         warnings,
@@ -1830,6 +1842,7 @@ async function readResumeBoardSnapshot(
       ),
       rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT),
     ]);
+  if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
   const decisionOf = new Map(
@@ -2050,7 +2063,7 @@ async function readResumeBoardSnapshot(
     mergeQueue,
     ownerInput: owner,
     backgroundJobs: jobPreview?.backgroundJobs ?? [],
-    stoppedJobs,
+    stoppedJobs: registered.stoppedJobs,
     orphans,
     ...(recovery ? { recovery } : {}),
     respawn,

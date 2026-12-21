@@ -33,6 +33,9 @@ import { readPortableProjectId, type TrackedIdentityFile } from './portable-proj
 
 const TEMPLATES_SUBDIR = 'templates';
 
+/** Machine-local background job registry, relative to the project root. */
+export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
+
 /**
  * Returns the `node:sqlite` `DatabaseSync` constructor, loaded on first use.
  *

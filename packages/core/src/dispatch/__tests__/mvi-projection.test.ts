@@ -150,13 +150,30 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
     projectId: 'axiom',
     roots: [{ reference: { id: 'T12' } }],
     index: { reference: { slug: 'all-work' }, status: 'resolved' },
-    continuation: { reference: { id: 'T18' }, status: 'resolved' },
+    continuation: {
+      reference: { id: 'T18' },
+      status: 'resolved',
+      task: { title: 'A'.repeat(96) + ' · cleo show T18 --field /data/task/notes/25' },
+    },
   };
   const essential = {
     projectAnchors,
     totals: { all: 4206 },
     open: { active: 19 },
     next: 'cleo resume',
+    registeredJobs: {
+      available: true,
+      counts: { held: 4, running: 1, unknown: 0, gone: 0 },
+      preview: Array.from({ length: 4 }, (_, i) => ({
+        id: 'job_' + i,
+        state: 'gone',
+        purpose: 'p'.repeat(96),
+        holdReason: 'r'.repeat(96),
+      })),
+      truncated: true,
+      cli: 'cleo session job list',
+      mcp: 'cleo_session_job_list {}',
+    },
   };
   const ready = Array.from({ length: 900 }, (_, i) => 'T' + i);
   const resume = { ...essential, ready, waitingOn: { owner: { total: 900, ids: ready } } };
@@ -169,6 +186,12 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
     expect(cut.data).toMatchObject({ resume: essential, _truncated: true });
     expect(ready).toHaveLength(900);
   }
+  const tight = capEnvelopeData({ resume }, { fullView: 'cleo briefing --full', capBytes: 1200 });
+  expect(tight.bytes).toBeLessThanOrEqual(1200);
+  expect(tight.data).toMatchObject({
+    resume: { ...essential, registeredJobs: { ...essential.registeredJobs, preview: [] } },
+  });
+  expect(essential.registeredJobs.preview).toHaveLength(4);
 });
 
 it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
