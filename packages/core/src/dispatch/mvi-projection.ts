@@ -984,6 +984,21 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
     const { status, reasonCount, evidenceCount, detailsCommand } = coverage;
     protect('knowledgeCoverage', { status, reasonCount, evidenceCount, detailsCommand });
   }
+  // Keep rules and their fetch commands together. A partial rule can reverse its meaning.
+  for (const key of ['lessons', 'currentGuidance']) {
+    const rows = root[key];
+    if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+    const first = rows[0];
+    if (jsonBytes(rows) <= 384) {
+      paths.push('/' + key);
+    } else if (jsonBytes(first) <= 384) {
+      protect(key, [first]);
+    } else {
+      const { id, scope, _next } = first;
+      if (isRecord(_next) && jsonBytes({ id, scope, _next }) <= 384)
+        protect(key, [{ id, scope, _next }]);
+    }
+  }
 }
 
 /**
@@ -1105,7 +1120,23 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         nested[child] = source[child];
       } else essential[key] = source;
     }
-    const minimal = { ...essential, ...disclosure };
+    const minimal: Record<string, unknown> = { ...essential, ...disclosure };
+    // Fall back to exact references before giving up job holds or ownership.
+    if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
+      for (const key of ['lessons', 'currentGuidance']) {
+        const rows = essential[key];
+        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+        const { id, scope, _next } = rows[0];
+        if (isRecord(_next)) minimal[key] = [{ id, scope, _next }];
+      }
+      if (jsonBytes(minimal) > capBytes) {
+        for (const key of ['lessons', 'currentGuidance']) {
+          if (key in essential) disclosure._capped.trimmed.push('/' + key);
+        }
+        disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
+        Object.assign(minimal, { lessons: undefined, currentGuidance: undefined });
+      }
+    }
     const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const jobs = summary['registeredJobs'];
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
