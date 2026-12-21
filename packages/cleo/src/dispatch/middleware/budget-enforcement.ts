@@ -173,9 +173,12 @@ async function fitProjectBriefing(
   fullView: string,
 ) {
   const original = response.data;
-  if (!original || typeof original !== 'object' || !('resume' in original)) return;
-  const resume = original.resume;
-  if (!resume || typeof resume !== 'object' || !('projectAnchors' in resume)) return;
+  if (!original || typeof original !== 'object') return;
+  const resume = 'resume' in original && original.resume;
+  const last = 'lastSession' in original && original.lastSession;
+  const hasBoard = resume && typeof resume === 'object' && 'projectAnchors' in resume;
+  const hasHandoff = last && typeof last === 'object' && 'handoff' in last && last.handoff;
+  if (!hasBoard && !hasHandoff) return;
   for (
     let capBytes = ENVELOPE_DATA_BYTE_CAP;
     capBytes >= 1024;
@@ -183,7 +186,9 @@ async function fitProjectBriefing(
   ) {
     const cut = capEnvelopeData(original, { fullView, capBytes });
     // A bare cap disclosure cannot serve as a project briefing.
-    if (!cut.data || typeof cut.data !== 'object' || !('resume' in cut.data)) continue;
+    if (!cut.data || typeof cut.data !== 'object') continue;
+    if (hasBoard && !('resume' in cut.data)) continue;
+    if (hasHandoff && !('lastSession' in cut.data)) continue;
     const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
     await noteWithheldRecovery(req, candidate);
     if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)

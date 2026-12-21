@@ -212,6 +212,43 @@ it('keeps the lead handoff ahead of historical coverage in both cold starts (T15
     previousDebrief: { handoff },
   });
   expect(start.bytes).toBeLessThanOrEqual(8192);
+  const { resume: _missing, ...noBoard } = briefing;
+  const degraded = capEnvelopeData(
+    {
+      id: 'session',
+      instructionDelivery: { log: 'x'.repeat(50_000) },
+      briefing: noBoard,
+      previousHandoff: stored,
+    },
+    { fullView: 'cleo session show' },
+  );
+  expect(degraded.data).toMatchObject({
+    id: 'session',
+    briefing: { lastSession: { handoff }, unownedClaims: expected.unownedClaims },
+    previousHandoff: handoff,
+  });
+  expect(degraded.bytes).toBeLessThanOrEqual(8192);
+  const heavyRoots = roots.map((root) => ({
+    ...root,
+    status: 'resolved',
+    task: {
+      linkedPrs: Array.from({ length: 20 }, (_, prNumber) => ({
+        prNumber,
+        headSha: 'a'.repeat(40),
+      })),
+    },
+  }));
+  const crowded = capEnvelopeData(
+    { ...briefing, resume: { ...resume, projectAnchors: { roots: heavyRoots } } },
+    { fullView: 'cleo briefing --full', capBytes: 6553 },
+  );
+  expect(crowded.data).toMatchObject({ ...expected, _capped: { trimmed: ['/'] } });
+  expect(Object.keys(crowded.data as object).slice(0, 3)).toEqual([
+    'resume',
+    'unownedClaims',
+    'lastSession',
+  ]);
+  expect(heavyRoots[0]?.task.linkedPrs).toHaveLength(20);
   expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
 });
 

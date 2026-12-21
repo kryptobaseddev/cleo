@@ -125,7 +125,7 @@ it('keeps a cold project entry point through both real caps, including fetch met
     waitingOn: { pr: { total: 2000, ids: Array.from({ length: 2000 }, (_, i) => 'T' + i) } },
     respawn: Array.from({ length: 2000 }, (_, i) => 'T' + i),
     totals: { all: 8000 },
-    open: { active: 33 },
+    open: { active: 33, ready: 2000 },
     next: 'cleo resume',
   };
   const spec = {
@@ -142,7 +142,8 @@ it('keeps a cold project entry point through both real caps, including fetch met
       success: true,
       meta: { ...spec, timestamp: new Date().toISOString(), duration_ms: 0 },
       data: {
-        lastSession: { note },
+        lastSession: { handoff: { note, nextAction: 'Check queue' } },
+        unownedClaims: { items: [{ taskId: 'T2', spawn: null }] },
         warnings: [note],
         resume: anchorInput,
         knowledgeCoverage: { note },
@@ -154,7 +155,9 @@ it('keeps a cold project entry point through both real caps, including fetch met
   expect(result.success).toBe(true);
   expect(result.data).toMatchObject({
     resume: {
-      open: { active: 33 },
+      open: anchorInput.open,
+      ready: anchorInput.ready.slice(0, 10),
+      next: 'cleo resume',
       totals: { all: 8000 },
       projectAnchors: {
         roots: [{ reference: { id: 'T10' }, task: { liveness: 'unknown' } }],
@@ -163,7 +166,14 @@ it('keeps a cold project entry point through both real caps, including fetch met
         authority: 'unassessed',
       },
     },
-    _withheldFetch: { resume: 'cleo briefing inject --section resume --scope global' },
+    lastSession: {
+      handoff: { note: expect.stringMatching(/^history/), nextAction: 'Check queue' },
+    },
+    unownedClaims: { items: [{ taskId: 'T2', spawn: null }] },
+    _withheldFetch: {
+      resume: 'cleo briefing inject --section resume --scope global',
+      lastSession: 'cleo briefing inject --section lastSession --scope global',
+    },
   });
   expect(result.meta['_budgetEnforcement']).toMatchObject({
     budget: 4000,
@@ -171,4 +181,24 @@ it('keeps a cold project entry point through both real caps, including fetch met
     truncated: true,
   });
   expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThanOrEqual(8192);
+});
+
+it('keeps the handoff through both caps when the board is unavailable (T15369)', async () => {
+  const request = briefingRequest();
+  request.params = {};
+  const continuation = { nextActions: ['Check queue'], blockers: ['Wait for review'] };
+  const result = await createBudgetEnforcement()(request, async () => ({
+    success: true,
+    meta,
+    data: {
+      knowledgeCoverage: { reasons: ['x'.repeat(50000)] },
+      lastSession: { handoff: { note: 'Lead checkpoint', continuation } },
+      warnings: ['Resume board unavailable'],
+    },
+  }));
+  expect(result.data).toMatchObject({
+    lastSession: { handoff: { note: 'Lead checkpoint', continuation } },
+    warnings: ['Resume board unavailable'],
+  });
+  expect(result.data).not.toHaveProperty('resume');
 });
