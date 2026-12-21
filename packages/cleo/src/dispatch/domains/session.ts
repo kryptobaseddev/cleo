@@ -27,6 +27,7 @@ import type {
   SessionResumeParams,
   SessionShowParams,
   SessionStartParams,
+  SessionStatusParams,
   SessionSuspendParams,
 } from '@cleocode/contracts';
 import { getLogger } from '@cleocode/core/logger';
@@ -108,8 +109,8 @@ const sessionSuspend = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionSuspend,
 );
 
-async function sessionStatusOp() {
-  return sessionStatus(getProjectRoot());
+async function sessionStatusOp(params: SessionStatusParams) {
+  return sessionStatus(getProjectRoot(), params.sessionId);
 }
 
 async function sessionListOp(params: NonNullable<Parameters<typeof sessionList>[1]>) {
@@ -447,8 +448,8 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
   // Engine guarantees data on success; fallback mirrors empty-state shape.
   // overrideCount included per T1501 / P0-5.
-  status: async (_params: SessionOps['status'][0]) =>
-    wrapCoreResult(await coreOps.status(), 'status', {
+  status: async (params: SessionOps['status'][0]) =>
+    wrapCoreResult(await coreOps.status(params), 'status', {
       hasActiveSession: false as const,
       session: null,
       taskWork: null,
