@@ -1640,6 +1640,15 @@ jobs:
       - name: Restore shared build output
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
+      - name: Check capability retirements against the base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            node scripts/capability-manifest.mjs --base "$BASE_SHA"
+          else
+            node scripts/capability-manifest.mjs
+          fi
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
       - name: "Canon Drift Check: Run canon drift gate"
