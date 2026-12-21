@@ -164,16 +164,16 @@ export function isGlobalRunPath(root: string, relPath: string): boolean {
   const first = relPath.split('/', 1)[0];
   if (first === GLOBAL_RUN_DIRECTORY) return true;
   if (first?.toLowerCase() !== GLOBAL_RUN_DIRECTORY) return false;
-  // Probe existing names without creating a file or entering the runner tree.
-  for (let dir = path.join(root, first); dir !== path.dirname(dir); dir = path.dirname(dir)) {
-    const name = path.basename(dir);
+  // Probe inside this root only. Its parent may be on a different volume.
+  // With no evidence (e.g. a new home), reserve case variants as well.
+  for (const name of [first, GLOBAL_RUN_DIRECTORY, PRIMARY_STORE_BASENAME]) {
     const probe = name.replace(/[a-zA-Z]/, (c) =>
       c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
     );
     if (name === probe) continue;
-    const a = fs.lstatSync(dir, { throwIfNoEntry: false });
+    const a = fs.lstatSync(path.join(root, name), { throwIfNoEntry: false });
     if (!a) continue;
-    const b = fs.lstatSync(path.join(path.dirname(dir), probe), { throwIfNoEntry: false });
+    const b = fs.lstatSync(path.join(root, probe), { throwIfNoEntry: false });
     return a.dev === b?.dev && a.ino === b.ino;
   }
   return true;

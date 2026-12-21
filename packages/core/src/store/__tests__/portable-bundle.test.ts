@@ -198,6 +198,14 @@ describe('portable bundle v2 (T12318)', () => {
     'link-collision',
     'link-absolute',
     'link-existing-target',
+    'link-real-file',
+    'link-machine-key',
+    'link-real-directory',
+    'file-directory',
+    'dot-alias',
+    'space-alias',
+    'win-device',
+    'link-dot',
     'leaf',
     'directory',
     'root',
@@ -235,6 +243,18 @@ describe('portable bundle v2 (T12318)', () => {
     if (variant === 'link-target')
       section.symlinks.push({ relPath: 'alias', target: '../outside' });
     if (variant === 'link-runtime') section.symlinks.push({ relPath: 'alias', target: 'run/jobs' });
+    if (variant === 'dot-alias') entry.relPath = 'run./job.json';
+    if (variant === 'space-alias') entry.relPath = 'notes /child';
+    if (variant === 'win-device') entry.relPath = 'notes/LpT2.txt';
+    if (variant === 'link-dot') section.symlinks.push({ relPath: 'alias', target: 'run./job' });
+    if (variant === 'file-directory')
+      fs.mkdirSync(path.join(dest, 'notes', 'keep'), { recursive: true });
+    if (['link-real-file', 'link-machine-key', 'link-real-directory'].includes(variant)) {
+      const relPath = variant === 'link-machine-key' ? 'machine-key' : 'alias';
+      if (variant === 'link-real-directory') fs.mkdirSync(path.join(dest, relPath));
+      else fs.writeFileSync(path.join(dest, relPath), 'preserve');
+      section.symlinks.push({ relPath, target: 'notes/keep' });
+    }
     if (variant === 'link-ancestor') section.symlinks.push({ relPath: 'notes', target: 'other' });
     if (variant === 'link-collision')
       section.symlinks.push({ relPath: 'cleo.db', target: 'notes/keep' });
@@ -279,6 +299,42 @@ describe('portable bundle v2 (T12318)', () => {
     ).rejects.toMatchObject({ code: 'E_BUNDLE_INTEGRITY' });
     expect(fs.readFileSync(sentinel, 'utf8')).toBe('local');
     expect(fs.existsSync(path.join(dest, 'aaa'))).toBe(false);
+    if (variant === 'link-machine-key')
+      expect(fs.readFileSync(path.join(dest, 'machine-key'), 'utf8')).toBe('preserve');
+    if (variant === 'link-real-file')
+      expect(fs.readFileSync(path.join(dest, 'alias'), 'utf8')).toBe('preserve');
+  });
+
+  it('T15423 cleans an interrupted copy without replacing the destination', async () => {
+    const dest = path.join(tmp, 'dest');
+    fs.mkdirSync(dest);
+    fs.writeFileSync(path.join(dest, 'marker'), 'before');
+    fs.writeFileSync(path.join(home, 'marker'), 'after');
+    const bundlePath = path.join(tmp, 'global.tar.gz');
+    await exportPortableBundle({
+      scope: 'global',
+      outputPath: bundlePath,
+      label: 'temp',
+      cleoHome: home,
+      configHome,
+    });
+    const copy = fs.copyFileSync;
+    const spy = vi.spyOn(fs, 'copyFileSync').mockImplementation((src, dst, mode) => {
+      if (path.dirname(String(dst)) === dest && path.basename(String(src)) === 'marker') {
+        fs.writeFileSync(dst, 'partial', { flag: 'wx' });
+        throw new Error('interrupted');
+      }
+      copy(src, dst, mode);
+    });
+    try {
+      await expect(
+        importPortableBundle({ bundlePath, cwd: '/', cleoHome: dest, configHome, force: true }),
+      ).rejects.toThrow('interrupted');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(dest, 'marker'), 'utf8')).toBe('before');
+    expect(fs.readdirSync(dest).filter((n) => n.startsWith('.import-'))).toEqual([]);
   });
 
   it('T15423 a verified legacy bundle cannot place global runner files, databases or links', async () => {

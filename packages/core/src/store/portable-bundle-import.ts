@@ -57,6 +57,7 @@ import {
 } from './portable-bundle-relocate.js';
 import {
   countRows,
+  GLOBAL_HOME_RULES,
   integrityCheck,
   isGlobalRunPath,
   KEY_COUNT_TABLES,
@@ -235,7 +236,14 @@ function checkRelative(name: string): void {
   if (
     !name ||
     /[\\:\0]/.test(name) ||
-    name.split('/').some((part) => !part || part === '.' || part === '..')
+    name
+      .split('/')
+      .some(
+        (part) =>
+          !part ||
+          /[. ]$/.test(part) ||
+          /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part),
+      )
   )
     invalidPlacement();
 }
@@ -332,27 +340,41 @@ export function preparePortablePlacement(
   globalHome: boolean,
 ): { section: PortableSectionBase; skippedRuntime: string[] } {
   const skippedRuntime: string[] = [];
-  const checked = new Set<string>();
-  const check = (file: string) => {
-    if (checked.has(file)) return;
-    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) invalidPlacement();
-    checked.add(file);
+  const directories = new Set<string>();
+  const directory = (file: string) => {
+    if (directories.has(file)) return;
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) invalidPlacement();
+    directories.add(file);
   };
-  check(destDir);
+  directory(destDir);
   const local = (name: string) => globalHome && isGlobalRunPath(destDir, name);
   // Never place through a link installed by the same restore, even if the
   // destination is empty at preflight. Only the link's own leaf is replaced.
   const key = (name: string) => name.normalize().toLowerCase();
   const links = new Set((source.symlinks ?? []).map((link) => key(link.relPath)));
-  const checkPath = (name: string, replaceLink = false) => {
+  const checkPath = (name: string, kind: 'link' | 'file' | 'target') => {
+    if (
+      globalHome &&
+      Object.hasOwn(GLOBAL_HOME_RULES.excludedFiles ?? {}, key(name.split('/', 1)[0] ?? ''))
+    )
+      invalidPlacement();
     let file = destDir;
     let relative = '';
     for (const part of name.split('/')) {
       relative = relative ? `${relative}/${part}` : part;
-      if (replaceLink && relative === name) break;
-      if (links.size && links.has(key(relative))) invalidPlacement();
       file = path.join(file, part);
-      check(file);
+      if (kind === 'link' && relative === name) {
+        const leaf = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (leaf && !leaf.isSymbolicLink()) invalidPlacement();
+        break;
+      }
+      if (links.size && links.has(key(relative))) invalidPlacement();
+      if (relative !== name) directory(file);
+      else {
+        const leaf = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (leaf && (kind === 'file' ? !leaf.isFile() : leaf.isSymbolicLink())) invalidPlacement();
+      }
     }
   };
   const portable = ({ relPath }: { relPath: string }, replaceLink = false) => {
@@ -361,18 +383,23 @@ export function preparePortablePlacement(
       skippedRuntime.push(relPath);
       return false;
     }
-    checkPath(relPath, replaceLink);
+    checkPath(relPath, replaceLink ? 'link' : 'file');
     return true;
   };
   const files = source.files.filter((entry) => portable(entry));
   const databases = source.databases.filter((entry) => portable(entry));
   const symlinks = (source.symlinks ?? []).filter((entry) => portable(entry, true));
+  // Refuse collisions with a parent the restore would itself create.
+  for (const entry of [...files, ...databases]) {
+    if (directories.has(path.join(destDir, entry.relPath))) invalidPlacement();
+  }
   for (const { relPath, target } of symlinks) {
     if (!target || /[\\:\0]/.test(target) || path.posix.isAbsolute(target)) invalidPlacement();
     // Only leading parent components can be resolved without traversing
     // another directory, which may itself be a link.
     let descended = false;
     for (const part of target.split('/')) {
+      if (part && part !== '.' && part !== '..') checkRelative(part);
       if (part === '..' && descended) invalidPlacement();
       if (part !== '.' && part !== '..') descended = true;
     }
@@ -380,7 +407,7 @@ export function preparePortablePlacement(
     if (to !== '.') {
       checkRelative(to);
       if (local(to)) invalidPlacement();
-      checkPath(to);
+      checkPath(to, 'target');
     }
   }
   return { section: { ...source, files, databases, symlinks }, skippedRuntime };
@@ -514,6 +541,34 @@ function relocateRegistryRows(
   return outcomes;
 }
 
+/**
+ * An exclusive sibling temp keeps the prior verified file intact on failure.
+ * The scanner ignores the .tmp suffix if the process itself is terminated.
+ * @internal
+ */
+export function replacePortableFile(
+  dest: string,
+  from: { text: string } | { copyFrom: string },
+  beforeRename?: () => void,
+): void {
+  const tmp = path.join(path.dirname(dest), `.import-${randomUUID()}.tmp`);
+  let cleanup = true;
+  try {
+    try {
+      if ('text' in from) fs.writeFileSync(tmp, from.text, { flag: 'wx' });
+      else fs.copyFileSync(from.copyFrom, tmp, fs.constants.COPYFILE_EXCL);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') cleanup = false;
+      throw error;
+    }
+    beforeRename?.();
+    fs.renameSync(tmp, dest);
+    cleanup = false;
+  } finally {
+    if (cleanup) fs.rmSync(tmp, { force: true });
+  }
+}
+
 function placeSection(
   stagingDir: string,
   plan: Placement,
@@ -530,26 +585,26 @@ function placeSection(
       continue;
     }
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    const tmp = path.join(path.dirname(dst), `.import-${randomUUID()}`);
-    fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
-    fs.chmodSync(tmp, fs.statSync(src).mode & 0o777);
-    fs.renameSync(tmp, dst);
+    replacePortableFile(dst, { copyFrom: src });
   }
   for (const d of plan.section.databases) {
     const src = path.join(stagingDir, d.bundlePath);
     const dst = path.join(plan.destDir, d.relPath);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    const tmp = path.join(path.dirname(dst), `.import-${randomUUID()}`);
-    fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
-    for (const sidecar of [`${dst}-wal`, `${dst}-shm`, `${dst}-journal`]) {
-      fs.rmSync(sidecar, { force: true });
-    }
-    fs.renameSync(tmp, dst);
+    replacePortableFile(dst, { copyFrom: src }, () => {
+      for (const sidecar of [`${dst}-wal`, `${dst}-shm`, `${dst}-journal`]) {
+        fs.rmSync(sidecar, { force: true });
+      }
+    });
   }
   for (const link of plan.section.symlinks ?? []) {
     const dst = path.join(plan.destDir, link.relPath);
+    const leaf = fs.lstatSync(dst, { throwIfNoEntry: false });
+    const local = machineLocalFile?.(link.relPath);
+    if (local === 'skip' || (local === 'keep' && leaf)) continue;
+    if (leaf && !leaf.isSymbolicLink()) invalidPlacement();
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.rmSync(dst, { force: true });
+    if (leaf) fs.unlinkSync(dst);
     fs.symlinkSync(link.target, dst);
   }
   return {

@@ -109,6 +109,7 @@ import {
   extractPortableBundle,
   importPortableBundle,
   preparePortablePlacement,
+  replacePortableFile as replaceFile,
 } from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
@@ -2150,17 +2151,6 @@ async function pushNexusVaultImpl(
   }
 }
 
-/**
- * Replace `dest` atomically (tmp file, then rename): a crash leaves the old
- * file or the new one, never a truncated one.
- */
-function replaceFile(dest: string, from: { text: string } | { copyFrom: string }): void {
-  const tmp = path.join(path.dirname(dest), `.${randomUUID()}.tmp`);
-  if ('text' in from) fs.writeFileSync(tmp, from.text, { flag: 'wx' });
-  else fs.copyFileSync(from.copyFrom, tmp, fs.constants.COPYFILE_EXCL);
-  fs.renameSync(tmp, dest);
-}
-
 /** Where a cut's genesis bundle waits until its checkpoint is stored: beside the store, per stream. */
 function genesisBundlePaths(t: VaultTarget): { dir: string; bundle: string; meta: string } {
   const dir = path.join(path.dirname(t.dbPath), 'sync-genesis');
@@ -3877,8 +3867,9 @@ async function pullVaultOnlyEntries(a: {
       if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
-      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) });
+      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {
+        for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
+      });
     }
     if (globalConfig !== null && fs.existsSync(globalConfig)) {
       keepGlobalConfigLocalKeys(globalConfig, ownConfigKeys);
