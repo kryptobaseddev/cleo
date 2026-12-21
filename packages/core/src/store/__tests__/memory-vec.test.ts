@@ -12,7 +12,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** Check if sqlite-vec native extension is available in this environment. */
 function isSqliteVecAvailable(): boolean {
@@ -191,5 +191,175 @@ describe.skipIf(!isSqliteVecAvailable())('vec0 table init and the write lock (T1
     } finally {
       a.close();
     }
+  });
+});
+
+describe('extension-loading capability fallback (T15378)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'cleo-omit-ext-'));
+    process.env['CLEO_DIR'] = join(dir, '.cleo');
+  });
+  afterEach(async () => {
+    const { closeBrainDb } = await import('../memory-sqlite.js');
+    const { closeDb } = await import('../sqlite.js');
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
+    closeBrainDb();
+    closeDb();
+    _setDatabaseSyncCtorForTest(undefined);
+    setWorktreeBuildGuardForTests(null);
+    delete process.env['CLEO_DIR'];
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('a SQLite without extension loading reopens plain once, remembers it, and brain reports vecLoaded:false', async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const asks: boolean[] = [];
+    const guarded = new Set<object>();
+    // Simulates Bun's macOS system SQLite (built with SQLITE_OMIT_LOAD_EXTENSION).
+    class OmitLoadExtension extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        asks.push(options?.allowExtension === true);
+        if (options?.allowExtension) {
+          throw new Error('the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.');
+        }
+        super(path, options ?? {});
+      }
+      override setAuthorizer(...args: Parameters<DatabaseSync['setAuthorizer']>): void {
+        guarded.add(this);
+        super.setAuthorizer(...args);
+      }
+    }
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    _setDatabaseSyncCtorForTest(OmitLoadExtension);
+    // T12687: act as a worktree build (whose worktree holds the store), so the
+    // schema-write guard installs its authorizer on every writable open.
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
+    setWorktreeBuildGuardForTests({ provenance: { linkedWorktree: dir } });
+
+    const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import('../memory-sqlite.js');
+    await getBrainDb();
+    expect(asks).toEqual([true, false]);
+    expect(getBrainNativeDb()?.isOpen).toBe(true);
+    // The reopened plain handle carries the schema-write guard.
+    expect(guarded.has(getBrainNativeDb() as object)).toBe(true);
+    expect(isBrainVecLoaded()).toBe(false);
+
+    // The memory search's vector status names the reason.
+    const { searchSimilarWithStatus, SQLITE_WITHOUT_EXTENSIONS_REASON } = await import(
+      '../../memory/brain-similarity.js'
+    );
+    expect(SQLITE_WITHOUT_EXTENSIONS_REASON).toBe('SQLite built without extension loading');
+    expect(await searchSimilarWithStatus('worktree', dir, 5)).toEqual({
+      results: [],
+      unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON,
+    });
+
+    // The refusal is cached: a reopen goes straight to a plain handle.
+    const { closeDb, getDb } = await import('../sqlite.js');
+    closeDb();
+    await getDb();
+    expect(asks).toEqual([true, false, false]);
+  });
+
+  it('a restore marker that appears during the open blocks it before any pragma or guard runs (T13258)', async () => {
+    const { existsSync, mkdirSync, writeFileSync } = await import('node:fs');
+    const { hostname } = await import('node:os');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const { RESTORE_MARKER_SUFFIX } = await import('../restore-marker.js');
+    vi.stubEnv('CLEO_RESTORE_WAIT_MS', '50');
+    const store = join(dir, '.cleo', 'cleo.db');
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+    const calls: string[] = [];
+    let opens = 0;
+    // The restore (another live process) takes the marker while this open is in flight.
+    class RacedOpen extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        super(path, options ?? {});
+        opens++;
+        writeFileSync(
+          path + RESTORE_MARKER_SUFFIX,
+          JSON.stringify({
+            pid: process.ppid,
+            host: hostname(),
+            startedAt: new Date().toISOString(),
+            kind: 'restore',
+          }),
+        );
+      }
+      override exec(sql: string): void {
+        calls.push(`exec:${sql}`);
+        super.exec(sql);
+      }
+      override prepare(sql: string) {
+        calls.push(`prepare:${sql}`);
+        return super.prepare(sql);
+      }
+      override setAuthorizer(...args: Parameters<DatabaseSync['setAuthorizer']>): void {
+        calls.push('setAuthorizer');
+        super.setAuthorizer(...args);
+      }
+    }
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    _setDatabaseSyncCtorForTest(RacedOpen);
+    const { setWorktreeBuildGuardForTests } = await import('../worktree-build-guard.js');
+    setWorktreeBuildGuardForTests({ provenance: { linkedWorktree: dir } });
+
+    const { getDb } = await import('../sqlite.js');
+    await expect(getDb()).rejects.toThrow(/E_STORE_RESTORING/);
+    expect(opens).toBe(1);
+    // No pragma, no schema read and no guard ran on the handle the re-check closed.
+    expect(calls).toEqual([]);
+    expect(existsSync(`${store}-wal`)).toBe(false);
+    expect(existsSync(`${store}-shm`)).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
+  it('rethrows any other open error instead of falling back to a plain handle', async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const asks: boolean[] = [];
+    class FailingOpen extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        asks.push(options?.allowExtension === true);
+        if (options?.allowExtension) throw new Error('SQLITE_CANTOPEN: simulated open failure');
+        super(path, options ?? {});
+      }
+    }
+    const { _setDatabaseSyncCtorForTest, sqliteExtensionLoadingUnsupported } = await import(
+      '../dual-scope-db.js'
+    );
+    _setDatabaseSyncCtorForTest(FailingOpen);
+
+    const { getDb } = await import('../sqlite.js');
+    await expect(getDb()).rejects.toThrow('SQLITE_CANTOPEN: simulated open failure');
+    expect(asks.length).toBeGreaterThan(0);
+    expect(asks.every((ask) => ask)).toBe(true);
+    expect(sqliteExtensionLoadingUnsupported()).toBe(false);
+  });
+
+  it('a corrupt store takes the corruption path, never the plain-handle fallback', async () => {
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    const { _setDatabaseSyncCtorForTest, sqliteExtensionLoadingUnsupported } = await import(
+      '../dual-scope-db.js'
+    );
+    _setDatabaseSyncCtorForTest(undefined);
+    await mkdir(join(dir, '.cleo'), { recursive: true });
+    await writeFile(join(dir, '.cleo', 'cleo.db'), 'this is not a sqlite database'.repeat(200));
+
+    // node:sqlite opens a non-database file and fails at the first read; the
+    // chokepoint's own corruption handling owns that, so the refusal stays unset
+    // and the handle still permits extension loading.
+    const { getDb, getNativeDb } = await import('../sqlite.js');
+    await getDb().catch(() => undefined);
+    expect(sqliteExtensionLoadingUnsupported()).toBe(false);
+    const native = getNativeDb();
+    if (native) expect(() => native.enableLoadExtension(true)).not.toThrow();
   });
 });
