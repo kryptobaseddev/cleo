@@ -172,7 +172,7 @@
   async function confirmDelete(): Promise<void> {
     if (!deleteTarget) return;
 
-    const { projectId } = deleteTarget;
+    const { projectId, name } = deleteTarget;
     deleteTarget = null;
 
     rowStates[projectId] = 'loading';
@@ -181,6 +181,8 @@
     try {
       const res = await fetch(`/api/project/${encodeURIComponent(projectId)}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: name }),
       });
       const envelope = (await res.json()) as { success: boolean; error?: { message: string } };
 
@@ -411,7 +413,10 @@
                     <Button
                       variant="danger"
                       size="sm"
-                      disabled={rowState === 'loading'}
+                      disabled={!isActive || rowState === 'loading'}
+                      title={isActive
+                        ? 'Unregister the currently selected project'
+                        : 'Switch to this project first to unregister it'}
                       onclick={() =>
                         (deleteTarget = { projectId: project.projectId, name: project.name })}
                     >
