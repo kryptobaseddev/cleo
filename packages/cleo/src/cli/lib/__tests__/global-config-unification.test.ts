@@ -49,6 +49,7 @@ import { _writeSuperviseStudioConfig } from '@cleocode/core/sentient/daemon-api.
 import { createHarnessSection, StubWizardIO, WizardRunner } from '@cleocode/core/setup/index.js';
 import { _resetCleoPlatformPathsCache, getGlobalConfigPath } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { configMigrateCommand } from '../../commands/config/migrate.js';
 import { curatorCommand } from '../../commands/curator.js';
 import { detectFirstRun } from '../first-run-detection.js';
 
@@ -271,7 +272,7 @@ describe('T15338 / T15309 AC4: unified global config path across every reader an
     }
   });
 
-  it('AC2: merges legacy and canonical configs on first read without losing keys (even after v1 marker)', async () => {
+  it('AC2: bare reads fall back read-only, and explicit `cleo config migrate` merges losslessly with backups & conflict report (even after v1 marker)', async () => {
     const canonical = getGlobalConfigPath();
     mkdirSync(cleoConfigHome, { recursive: true });
     mkdirSync(join(cleoHome, '.migrations'), { recursive: true });
@@ -279,29 +280,23 @@ describe('T15338 / T15309 AC4: unified global config path across every reader an
     writeFileSync(join(cleoHome, '.migrations', 'config-dir-v1.done'), '2026-05-01T00:00:00Z\n');
 
     // Target has OpenAI key + harness; legacy source has Anthropic key + daemon.autoStart + conflicting OpenAI key.
-    writeFileSync(
-      canonical,
-      JSON.stringify({
-        harness: { active: 'pi' },
-        llm: { providers: { openai: { apiKey: 'sk-target-wins' } } },
-      }),
-      { mode: 0o644 },
-    );
-    writeFileSync(
-      join(cleoHome, 'config.json'),
-      JSON.stringify({
-        daemon: { autoStart: false },
-        llm: {
-          providers: {
-            openai: { apiKey: 'sk-legacy-loses' },
-            anthropic: { apiKey: 'sk-legacy-preserved' },
-          },
+    const originalTarget = JSON.stringify({
+      harness: { active: 'pi' },
+      llm: { providers: { openai: { apiKey: 'sk-target-wins' } } },
+    });
+    const originalLegacy = JSON.stringify({
+      daemon: { autoStart: false },
+      llm: {
+        providers: {
+          openai: { apiKey: 'sk-legacy-loses' },
+          anthropic: { apiKey: 'sk-legacy-preserved' },
         },
-      }),
-      { mode: 0o644 },
-    );
+      },
+    });
+    writeFileSync(canonical, originalTarget, { mode: 0o644 });
+    writeFileSync(join(cleoHome, 'config.json'), originalLegacy, { mode: 0o644 });
 
-    // First config read triggers v2 merge.
+    // Bare read resolves keys from both files without mutating disk.
     expect(
       await getRegistryConfigValue('daemon.autoStart', {
         scope: 'global',
@@ -310,6 +305,40 @@ describe('T15338 / T15309 AC4: unified global config path across every reader an
     ).toBe(false);
     expect(resolveCredentials('openai').apiKey).toBe('sk-target-wins');
     expect(resolveCredentials('anthropic').apiKey).toBe('sk-legacy-preserved');
+    expect(existsSync(join(cleoHome, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(false);
+    expect(existsSync(join(cleoHome, 'config.json'))).toBe(true);
+
+    // Explicit `cleo config migrate` performs the merge, writes backups, and reports conflicts.
+    const stdoutChunks: string[] = [];
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutChunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
+      return true;
+    });
+    await configMigrateCommand.run?.({
+      args: { force: false, json: true } as never,
+      cmd: configMigrateCommand,
+      rawArgs: [],
+      data: undefined,
+    });
+    stdoutSpy.mockRestore();
+
+    const envelope = JSON.parse(stdoutChunks.join('')) as {
+      data?: {
+        migrated?: boolean;
+        merged?: boolean;
+        conflicts?: string[];
+        targetBackupPath?: string | null;
+        sourceBackupPaths?: string[];
+      };
+    };
+    expect(envelope.data?.migrated).toBe(true);
+    expect(envelope.data?.merged).toBe(true);
+    expect(envelope.data?.conflicts).toEqual(['llm.providers.openai.apiKey']);
+    expect(envelope.data?.targetBackupPath).toBeTruthy();
+    expect(readFileSync(envelope.data!.targetBackupPath!, 'utf-8')).toBe(originalTarget);
+    expect(envelope.data?.sourceBackupPaths).toHaveLength(1);
+    expect(readFileSync(envelope.data!.sourceBackupPaths![0]!, 'utf-8')).toBe(originalLegacy);
+
     expect(existsSync(join(cleoHome, '.migrations', GLOBAL_CONFIG_MIGRATION_MARKER))).toBe(true);
     expect(existsSync(join(cleoHome, 'config.json'))).toBe(false);
     if (process.platform !== 'win32') {
@@ -340,5 +369,90 @@ describe('T15338 / T15309 AC4: unified global config path across every reader an
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it('Finding 1: bare reads across every reader leave filesystem byte-identical while falling back to legacy', async () => {
+    const legacyPath = join(cleoHome, 'config.json');
+    const legacyPayload = JSON.stringify({
+      logging: { level: 'debug' },
+      daemon: {
+        autoStart: false,
+        superviseStudio: false,
+        curator: { enabled: true, runEveryHours: 6 },
+      },
+      harness: { active: 'pi' },
+      llm: { providers: { openai: { apiKey: 'sk-legacy-read-only' } } },
+    });
+    writeFileSync(legacyPath, legacyPayload, 'utf-8');
+
+    const snapshotTree = (dir: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (!existsSync(dir)) return out;
+      const walk = (cur: string): void => {
+        for (const entry of readdirSync(cur, { withFileTypes: true })) {
+          const full = join(cur, entry.name);
+          const rel = full.slice(dir.length);
+          if (entry.isDirectory()) {
+            out[rel] = '<dir>';
+            walk(full);
+          } else {
+            out[rel] = createHash('sha256').update(readFileSync(full)).digest('hex');
+          }
+        }
+      };
+      walk(dir);
+      return out;
+    };
+
+    const beforeData = snapshotTree(cleoHome);
+    const beforeConfig = snapshotTree(cleoConfigHome);
+
+    // Exercise every bare read path.
+    const loaded = await loadConfig(projectDir);
+    expect(loaded.logging.level).toBe('debug');
+    expect(
+      await getRegistryConfigValue('daemon.autoStart', {
+        scope: 'global',
+        projectRoot: projectDir,
+      }),
+    ).toBe(false);
+    expect(resolveCredentials('openai').apiKey).toBe('sk-legacy-read-only');
+    expect(resolveLoggerConfig(join(projectDir, '.cleo')).level).toBe('debug');
+    const installer = (await import(INSTALLER_SCRIPT)) as { readGlobalAutoStart: () => boolean };
+    expect(installer.readGlobalAutoStart()).toBe(false);
+    const daemonStatus = await getSentientDaemonStatus(projectDir);
+    expect(daemonStatus.supervisesStudio).toBe(false);
+
+    const { getCleoStatus } = await import('@cleocode/core/status');
+    const cleoStatus = await getCleoStatus();
+    expect(cleoStatus.harness.active).toBe('pi');
+
+    const stdoutChunks: string[] = [];
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutChunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf-8'));
+      return true;
+    });
+    const statusSub = (
+      curatorCommand.subCommands as Record<string, { run?: (ctx: unknown) => Promise<void> }>
+    )?.status;
+    await statusSub?.run?.({ args: {}, rawArgs: [], cmd: statusSub });
+    stdoutSpy.mockRestore();
+    const curatorEnvelope = JSON.parse(stdoutChunks.join('')) as {
+      data?: { enabled?: boolean; runEveryHours?: number };
+    };
+    expect(curatorEnvelope.data).toMatchObject({ enabled: true, runEveryHours: 6 });
+
+    // Every directory under CLEO_HOME and CLEO_CONFIG_HOME must be byte-identical.
+    expect(snapshotTree(cleoHome)).toEqual(beforeData);
+    expect(snapshotTree(cleoConfigHome)).toEqual(beforeConfig);
+    expect(existsSync(getGlobalConfigPath())).toBe(false);
+    expect(existsSync(join(cleoHome, '.migrations'))).toBe(false);
+  });
+
+  it('Finding 4: fresh install via ensureGlobalHome() does not create global config.json so detectFirstRun() stays true', async () => {
+    expect(existsSync(getGlobalConfigPath())).toBe(false);
+    await ensureGlobalHome();
+    expect(existsSync(getGlobalConfigPath())).toBe(false);
+    expect(await detectFirstRun()).toBe(true);
   });
 });

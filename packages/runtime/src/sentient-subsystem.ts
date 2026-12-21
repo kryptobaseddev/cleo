@@ -119,16 +119,7 @@ export function createSentientSubsystem(
       if (typeof opts.superviseStudio === 'boolean') {
         shouldSuperviseStudio = opts.superviseStudio;
       } else {
-        let configPath = opts.globalConfigPath;
-        if (!configPath) {
-          const { ensureGlobalConfigMigrated } = await import(
-            '@cleocode/core/llm/global-config-migration.js'
-          );
-          ensureGlobalConfigMigrated();
-          const { getGlobalConfigPath } = await import('@cleocode/core');
-          configPath = getGlobalConfigPath();
-        }
-        shouldSuperviseStudio = await readSuperviseStudioConfig(configPath);
+        shouldSuperviseStudio = await readSuperviseStudioConfig(opts.globalConfigPath);
       }
 
       if (shouldSuperviseStudio) {
@@ -221,16 +212,7 @@ export function createSentientSubsystem(
 
       // Skill curator: opt-in, default off.
       {
-        let curatorConfigPath = opts.globalConfigPath;
-        if (!curatorConfigPath) {
-          const { ensureGlobalConfigMigrated } = await import(
-            '@cleocode/core/llm/global-config-migration.js'
-          );
-          ensureGlobalConfigMigrated();
-          const { getGlobalConfigPath } = await import('@cleocode/core');
-          curatorConfigPath = getGlobalConfigPath();
-        }
-        const curatorCfg = await readCuratorConfig(curatorConfigPath);
+        const curatorCfg = await readCuratorConfig(opts.globalConfigPath);
         if (curatorCfg.enabled) {
           const expr = curatorCronExpression(curatorCfg.runEveryHours);
           log.info({ interval: curatorCfg.runEveryHours, expr }, `curator enabled`);

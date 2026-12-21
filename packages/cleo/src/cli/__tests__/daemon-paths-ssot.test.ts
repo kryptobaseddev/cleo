@@ -59,7 +59,7 @@ describe('install-daemon-service.mjs — @cleocode/paths SSoT (T12602)', () => {
     );
   });
 
-  it('readGlobalAutoStart reads daemon.autoStart from getGlobalConfigPath(), not CLEO_HOME (T15338)', async () => {
+  it('readGlobalAutoStart prefers getGlobalConfigPath() and falls back read-only to legacy (T15338)', async () => {
     const scratch = mkdtempSync(join(tmpdir(), 'cleo-daemon-autostart-'));
     try {
       const dataDir = join(scratch, 'cleo-data');
@@ -72,8 +72,15 @@ describe('install-daemon-service.mjs — @cleocode/paths SSoT (T12602)', () => {
 
       const mod = (await import(INSTALLER)) as { readGlobalAutoStart: () => boolean };
 
-      // Legacy data dir has autoStart:false, canonical config dir absent -> default true.
+      // Legacy data dir has autoStart:false, canonical config dir absent -> read-only fallback returns false.
       writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ daemon: { autoStart: false } }));
+      expect(mod.readGlobalAutoStart()).toBe(false);
+
+      // Canonical config dir overrides legacy (autoStart:true wins over legacy false).
+      writeFileSync(
+        join(configDir, 'config.json'),
+        JSON.stringify({ daemon: { autoStart: true } }),
+      );
       expect(mod.readGlobalAutoStart()).toBe(true);
 
       // Canonical config dir sets autoStart:false -> returns false.
@@ -82,13 +89,6 @@ describe('install-daemon-service.mjs — @cleocode/paths SSoT (T12602)', () => {
         JSON.stringify({ daemon: { autoStart: false } }),
       );
       expect(mod.readGlobalAutoStart()).toBe(false);
-
-      // Canonical config dir sets autoStart:true -> returns true.
-      writeFileSync(
-        join(configDir, 'config.json'),
-        JSON.stringify({ daemon: { autoStart: true } }),
-      );
-      expect(mod.readGlobalAutoStart()).toBe(true);
     } finally {
       _resetCleoPlatformPathsCache();
       rmSync(scratch, { recursive: true, force: true });

@@ -38,6 +38,7 @@ import { cliError, cliOutput } from '../renderers/index.js';
 import {
   configDriftCheckCommand,
   configGetCommand,
+  configMigrateCommand,
   configSetCommand,
   configShowCommand,
   configValidateCommand,
@@ -161,12 +162,13 @@ export const configCommand = defineCommand({
   meta: {
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
   },
   subCommands: {
     show: configShowCommand,
     get: configGetCommand,
     set: configSetCommand,
+    migrate: configMigrateCommand,
     validate: configValidateCommand,
     'drift-check': configDriftCheckCommand,
     'owner-enroll': ownerEnrollCommand,

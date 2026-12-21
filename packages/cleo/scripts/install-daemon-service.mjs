@@ -35,7 +35,11 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { getCleoPlatformPaths, getGlobalConfigPath } from '@cleocode/paths';
+import {
+  getCleoPlatformPaths,
+  getGlobalConfigPath,
+  getLegacyGlobalConfigPaths,
+} from '@cleocode/paths';
 
 // ---------------------------------------------------------------------------
 // Platform paths — resolved through the @cleocode/paths SSoT (T12602)
@@ -214,19 +218,24 @@ function runBin(bin, args) {
  */
 export function readGlobalAutoStart() {
   try {
-    const configPath = getGlobalConfigPath();
-    if (!existsSync(configPath)) return true;
-    const raw = readFileSync(configPath, 'utf8');
-    const cfg = JSON.parse(raw);
-    // Explicit false opt-out only — missing key = default true.
-    if (
-      cfg !== null &&
-      typeof cfg === 'object' &&
-      typeof cfg.daemon === 'object' &&
-      cfg.daemon !== null &&
-      cfg.daemon.autoStart === false
-    ) {
-      return false;
+    // Strictly read-only: canonical path wins, falling back to legacy locations (T15338).
+    for (const configPath of [getGlobalConfigPath(), ...getLegacyGlobalConfigPaths()]) {
+      if (!existsSync(configPath)) continue;
+      let cfg;
+      try {
+        cfg = JSON.parse(readFileSync(configPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (
+        cfg !== null &&
+        typeof cfg === 'object' &&
+        typeof cfg.daemon === 'object' &&
+        cfg.daemon !== null &&
+        typeof cfg.daemon.autoStart === 'boolean'
+      ) {
+        return cfg.daemon.autoStart;
+      }
     }
     return true;
   } catch {
