@@ -178,7 +178,7 @@ describe('AgentMBX baseline comparison', () => {
         },
       },
       {
-        want: /delivery, loss/,
+        want: /retry-scope|delivery, loss/,
         change: (candidate) => {
           delete candidate.scenarios['local-direct-cli'].counters;
         },
@@ -285,6 +285,28 @@ describe('AgentMBX baseline comparison', () => {
     expect(() => compareScenarios(before, candidate)).toThrow(
       'missing required scenario replay-10k-history-cli',
     );
+  });
+
+  it('rejects every deleted leaf from an otherwise valid faster artifact', () => {
+    const artifact = report();
+    const paths = [];
+    const walk = (value, path = []) => {
+      if (!value || typeof value !== 'object') {
+        paths.push(path);
+        return;
+      }
+      for (const key of Object.keys(value)) walk(value[key], [...path, key]);
+    };
+    walk(artifact);
+    expect(paths.length).toBeGreaterThan(600);
+    for (const path of paths) {
+      const candidate = structuredClone(artifact);
+      scaleScenario(candidate, 'local-direct-cli', 0.5);
+      let target = candidate;
+      for (const key of path.slice(0, -1)) target = target[key];
+      delete target[path.at(-1)];
+      expect(() => compareScenarios(artifact, candidate)).toThrow();
+    }
   });
 
   it('accepts a measured cloud floor as an alternative to an unavailable gap', () => {

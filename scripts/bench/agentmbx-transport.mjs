@@ -204,6 +204,16 @@ function validateCoverage(report) {
     }
   }
   if (configuration.history < configuration.backlog) throw new Error('invalid history/backlog');
+  if (
+    typeof report.createdAt !== 'string' ||
+    !Number.isFinite(Date.parse(report.createdAt)) ||
+    typeof report.transport !== 'string' ||
+    report.transport !== configuration.transport ||
+    !Object.hasOwn(configuration, 'out') ||
+    !(typeof configuration.out === 'string' || configuration.out === null)
+  ) {
+    throw new Error('report creation, transport, and output metadata are required');
+  }
   if (typeof configuration.durability !== 'string' || !configuration.durability.trim()) {
     throw new Error('configuration durability is required');
   }
@@ -218,6 +228,43 @@ function validateCoverage(report) {
   ) {
     throw new Error('environment totalMemoryBytes must be a positive integer');
   }
+  const environment = report.environment ?? {};
+  if (
+    !/^[0-9a-f]{40}$/.test(environment.cleoSha ?? '') ||
+    typeof environment.agentmbxVersion !== 'string' ||
+    !environment.agentmbxVersion ||
+    environment.fixtureApiVersion !== environment.agentmbxVersion ||
+    !/^[0-9a-f]{64}$/.test(environment.agentmbxPackageJsonSha256 ?? '') ||
+    !/^[0-9a-f]{64}$/.test(environment.agentmbxMeasuredTreeSha256 ?? '') ||
+    !['npm-package', 'git-checkout'].includes(environment.agentmbxSource) ||
+    !Object.hasOwn(environment, 'agentmbxSha') ||
+    !(environment.agentmbxSha === null || /^[0-9a-f]{40}$/.test(environment.agentmbxSha)) ||
+    !Object.hasOwn(environment, 'agentmbxRegistryIntegrity') ||
+    !(
+      environment.agentmbxRegistryIntegrity === null ||
+      typeof environment.agentmbxRegistryIntegrity === 'string'
+    ) ||
+    !Object.hasOwn(environment, 'agentmbxRegistryShasum') ||
+    !(
+      environment.agentmbxRegistryShasum === null ||
+      typeof environment.agentmbxRegistryShasum === 'string'
+    )
+  ) {
+    throw new Error('AgentMBX/CLEO provenance metadata is incomplete');
+  }
+  if (environment.agentmbxSource === 'git-checkout' && environment.agentmbxSha === null) {
+    throw new Error('a git checkout must record its AgentMBX HEAD');
+  }
+  if (
+    environment.agentmbxSource === 'npm-package' &&
+    typeof environment.agentmbxRegistryIntegrity !== 'string' &&
+    typeof environment.agentmbxRegistryShasum !== 'string'
+  ) {
+    throw new Error('the npm fixture needs registry integrity or shasum');
+  }
+  if (typeof report.unmeasured?.childCpu !== 'string' || !report.unmeasured.childCpu.trim()) {
+    throw new Error('unmeasured child CPU disclosure is required');
+  }
   for (const name of REQUIRED_SCENARIOS) {
     if (!report.scenarios?.[name]) throw new Error(`missing required scenario ${name}`);
   }
@@ -226,6 +273,20 @@ function validateCoverage(report) {
     const counters = scenario?.counters ?? {};
     if (name.endsWith('-direct-cli') || name.endsWith('-group-cli')) {
       const recipients = name.endsWith('-group-cli') ? 2 : 1;
+      if (typeof counters.retryScope !== 'string' || !counters.retryScope.trim()) {
+        throw new Error(`${name} lacks retry-scope evidence`);
+      }
+      for (const [resource, allowZero] of [
+        ['harnessCpuMs', true],
+        ['harnessMaxRssBytes', false],
+        ['storeBytes', true],
+        ['walBytes', true],
+      ]) {
+        const value = scenario.resources?.[resource];
+        if (!Number.isFinite(value) || value < 0 || (!allowZero && value === 0)) {
+          throw new Error(`${name} lacks valid ${resource} evidence`);
+        }
+      }
       if (
         counters.expectedDeliveries !== configuration.runs * recipients ||
         counters.delivered !== counters.expectedDeliveries ||
@@ -240,6 +301,27 @@ function validateCoverage(report) {
           throw new Error('local direct comparison lacks equivalent notification coverage');
         }
         assertSummary('local direct notification', counters.notifyLatency, configuration.runs);
+      }
+      if (
+        name.endsWith('-direct-cli') &&
+        (typeof counters.notifyConnectorPath !== 'string' ||
+          counters.notifyConnectorPath !== environment.notifyConnectorPath ||
+          typeof counters.notifyRecipientCheck !== 'string' ||
+          !counters.notifyRecipientCheck.trim())
+      ) {
+        throw new Error(`${name} lacks notification connector/recipient evidence`);
+      }
+      if (
+        name.endsWith('-group-cli') &&
+        (!Object.hasOwn(counters, 'notifyLatency') ||
+          counters.notifyLatency !== null ||
+          counters.notifyUnavailable !== 0 ||
+          !Object.hasOwn(counters, 'notifyConnectorPath') ||
+          counters.notifyConnectorPath !== null ||
+          !Object.hasOwn(counters, 'notifyRecipientCheck') ||
+          counters.notifyRecipientCheck !== null)
+      ) {
+        throw new Error(`${name} has invalid group-notification absence evidence`);
       }
     }
     if (name === 'inbox-1k-unread-cli' || name === 'status-1k-unread-cli') {
@@ -276,7 +358,10 @@ function validateCoverage(report) {
     }
     if (
       name === 'restart-recovery-cli' &&
-      (counters.messagePreserved !== true || counters.acknowledgementPersisted !== true)
+      (counters.messagePreserved !== true ||
+        counters.acknowledgementPersisted !== true ||
+        typeof counters.reconnect !== 'string' ||
+        !counters.reconnect.trim())
     ) {
       throw new Error('restart recovery evidence is missing');
     }
