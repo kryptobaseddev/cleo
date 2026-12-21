@@ -18,6 +18,9 @@
  * @epic T4914
  */
 
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   AttachmentMetadata,
   BrainCompactHit,
@@ -938,25 +941,29 @@ export async function computeBriefing(
   // T15381: report any owner key change, unconfirmed reset, or tampered owner
   // enrollment as FAIL in briefing (matching `cleo doctor`) until tracked
   // `.cleo/owner-settings.json` on the default branch matches and the owner
-  // confirms it. Silent when healthy or unenrolled.
+  // confirms it. Skip loading the security module when neither local/global
+  // anchor nor any git branch ref exists (keeps cold-sandbox briefing under
+  // its Gate 39 module budget).
   let ownerAuthority: SessionBriefing['ownerAuthority'];
   try {
-    const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
-    const owner = await ownerEnrollmentStatus(projectRoot);
-    if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
-      ownerAuthority = {
-        status: 'fail',
-        reason: owner.status,
-        message: owner.message,
-        ...(owner.fingerprint ? { fingerprint: owner.fingerprint } : {}),
-        ...(owner.defaultBranch
-          ? {
-              defaultBranchRef: owner.defaultBranch.ref,
-              defaultBranchFingerprint: owner.defaultBranch.fingerprint,
-            }
-          : {}),
-      };
-      warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
+    if (await hasPotentialOwnerAnchor(projectRoot)) {
+      const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
+      const owner = await ownerEnrollmentStatus(projectRoot);
+      if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
+        ownerAuthority = {
+          status: 'fail',
+          reason: owner.status,
+          message: owner.message,
+          ...(owner.fingerprint ? { fingerprint: owner.fingerprint } : {}),
+          ...(owner.defaultBranch
+            ? {
+                defaultBranchRef: owner.defaultBranch.ref,
+                defaultBranchFingerprint: owner.defaultBranch.fingerprint,
+              }
+            : {}),
+        };
+        warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
+      }
     }
   } catch {
     // Best-effort — briefing must never fail on an unreadable owner store.
@@ -1079,6 +1086,32 @@ export async function computeBriefing(
   }
 
   return briefing;
+}
+
+/**
+ * True when a local/global owner enrollment anchor exists or the repository
+ * has at least one branch ref that could track `.cleo/owner-settings.json`
+ * (T15381). Keeps cold/uncommitted sandboxes from loading the security module.
+ */
+async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
+  if (existsSync(join(projectRoot, '.cleo', 'owner-settings.json'))) return true;
+  const { getCleoHome } = await import('../paths.js');
+  if (existsSync(join(getCleoHome(), 'owner-enrollments.json'))) return true;
+  const { boundedExecOptions } = await import('@cleocode/paths');
+  try {
+    const refs = execFileSync(
+      'git',
+      ['for-each-ref', '--count=1', 'refs/heads', 'refs/remotes/origin'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    );
+    return refs.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
