@@ -315,12 +315,30 @@ export interface MergeLifecycleReceipt {
   pending?: string[];
 }
 
+/** Details of a stale merge-sweep lock reclaimed when starting a sweep (T14616). */
+export interface MergeSweepReclaimedLock {
+  /** Previous holder PID recorded in the lock, or `null` when unrecognized. */
+  pid: number | null;
+  /** Previous holder host recorded in the lock, or `null` when absent. */
+  host: string | null;
+  /** Why the previous lock was reclaimed. */
+  reason: 'pid-dead' | 'pid-reused' | 'stale-heartbeat';
+  /** Age of the reclaimed lock in milliseconds at reclaim time. */
+  ageMs: number;
+}
+
 /** Result of `sweepMergedClosures` / `cleo done --from-merge`. */
 export interface MergeSweepResult {
   /** False when the sweep did not run: throttled, `gh` unavailable, or offline. */
   swept: boolean;
   /** Why it did not run. */
   skippedReason?: string;
+  /**
+   * Stale merge-sweep lock reclaimed when this sweep acquired `.cleo/merge-sweep.lock`
+   * (T14616): dead holder PID, recycled PID (mismatched process start time), or expired
+   * heartbeat backstop. Omitted when the lock was uncontested.
+   */
+  reclaimedLock?: MergeSweepReclaimedLock;
   /** Whether this was a dry run. */
   dryRun: boolean;
   /** Each merged PR considered, oldest merge first. */
@@ -382,6 +400,8 @@ export type MergeCloseRefreshResult =
       openCheck?: NonNullable<MergeSweepResult['openChecks']>[number];
       /** The merged PR's applied outcome. */
       merged?: MergePrOutcome;
+      /** Stale merge-sweep lock reclaimed before this refresh ran, if any (T14616). */
+      reclaimedLock?: MergeSweepReclaimedLock;
     }
   | {
       /** Nothing was refreshed. */
