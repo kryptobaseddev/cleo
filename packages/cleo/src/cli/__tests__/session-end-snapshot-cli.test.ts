@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withheldRecoveryCommands } from '@cleocode/core/sessions/briefing-recovery';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -291,6 +292,17 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     const full = cli(['briefing', '--full']).json.data as Record<string, unknown>;
     expect(full['resume']).toMatchObject({ totals: { all: tasks.length + 1 } });
     expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(8192);
+    const commands = withheldRecoveryCommands({ _withheld: { currentGuidance: 1024 } }, 'global');
+    const scoped = commands?.['currentGuidance']?.split(' ').slice(1);
+    expect(scoped).toBeDefined();
+    const read = spawnSync(process.execPath, [CLI_DIST, ...(scoped ?? [])], {
+      cwd: project,
+      env,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(read.status, read.stdout).toBe(0);
+    expect(JSON.parse(read.stdout)).toEqual(full['currentGuidance']);
     for (const key of Object.keys(full)) {
       const pointer = '/data/' + key;
       const { stdout, status } = spawnSync(

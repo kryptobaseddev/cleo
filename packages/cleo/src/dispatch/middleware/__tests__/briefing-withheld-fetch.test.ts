@@ -64,7 +64,7 @@ describe('briefing _withheldFetch (T15051)', () => {
     expect(response.data).toMatchObject({
       _withheldFetch: {
         lastSession: 'cleo briefing inject --section lastSession --scope epic:T1',
-        lessons: 'cleo briefing --field /data/lessons --scope epic:T1',
+        lessons: 'cleo briefing --field /data/lessons --scope=epic:T1',
       },
     });
   });
@@ -187,8 +187,8 @@ it('keeps a cold project entry point through both real caps, including fetch met
     _withheldFetch: {
       resume: 'cleo briefing inject --section resume --scope global',
       lastSession: 'cleo briefing inject --section lastSession --scope global',
-      lessons: 'cleo briefing --field /data/lessons --scope global',
-      currentGuidance: 'cleo briefing --field /data/currentGuidance --scope global',
+      lessons: 'cleo briefing --field /data/lessons --scope=global',
+      currentGuidance: 'cleo briefing --field /data/currentGuidance --scope=global',
     },
   });
   expect(result.meta['_budgetEnforcement']).toMatchObject({
@@ -276,8 +276,8 @@ it.each([
       lessons: [lesson],
       currentGuidance: [decision],
       _withheldFetch: {
-        lessons: 'cleo briefing --field /data/lessons --scope epic:T4',
-        currentGuidance: 'cleo briefing --field /data/currentGuidance --scope epic:T4',
+        lessons: 'cleo briefing --field /data/lessons --scope=epic:T4',
+        currentGuidance: 'cleo briefing --field /data/currentGuidance --scope=epic:T4',
       },
     },
   });
