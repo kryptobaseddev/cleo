@@ -1432,7 +1432,6 @@
     "packages/core/src/tasks/session-scope.ts :: E_INTERNAL": 1,
     "packages/core/src/tasks/session-scope.ts :: E_NOT_FOUND": 1,
     "packages/core/src/tasks/severity-attestation.ts :: ExitCode.CONFIG_ERROR": 2,
-    "packages/core/src/tasks/severity-attestation.ts :: ExitCode.NEXUS_PERMISSION_DENIED": 1,
     "packages/core/src/tasks/show.ts :: E_NOT_INITIALIZED": 3,
     "packages/core/src/tasks/show.ts :: ExitCode.INVALID_INPUT": 2,
     "packages/core/src/tasks/show.ts :: ExitCode.NOT_FOUND": 1,

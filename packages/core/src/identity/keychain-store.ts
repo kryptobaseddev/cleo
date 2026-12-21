@@ -1,15 +1,25 @@
 /**
- * Non-file private key storage backends for the CLEO signing broker (T15383).
+ * Private key storage backends for the CLEO signing broker (T15383).
  *
- * Neither backend writes private key files into `.cleo/` or any directory
- * readable by agent processes:
+ * ## Security boundary (honest model)
  *
- * - {@link MemorySigningKeyStore}: holds 32-byte Ed25519 seeds strictly in
- *   broker-process private memory (zeroized on delete/clear). Ideal when the
- *   signing broker runs inside a long-lived `cleo serve` / orchestrator process.
- * - {@link OsKeychainKeyStore}: stores 32-byte Ed25519 seeds in the host OS
- *   keychain (macOS Keychain via `/usr/bin/security`, Linux Secret Service via
- *   `secret-tool`), with an injectable command runner for deterministic testing.
+ * When multiple agent processes run as the **same OS user**, storing raw
+ * Ed25519 seeds in a same-user file OR in a same-user OS keychain without a
+ * dedicated per-binary ACL allows any worker process to read another agent's
+ * private key directly (e.g. via `security find-generic-password` or
+ * `secret-tool lookup`). Even macOS `-T <binary>` offers no isolation when the
+ * trusted binary is a shared runtime like `node` or `bun` that workers also
+ * execute.
+ *
+ * Therefore:
+ * - {@link MemorySigningKeyStore} is the canonical backend: per-session keys
+ *   are generated in broker RAM, never persisted to disk or to a same-user
+ *   keychain, and zeroized immediately on revocation or broker shutdown.
+ * - {@link OsKeychainKeyStore} refuses persistence by default
+ *   (`E_SIGNING_KEYCHAIN_UNSUPPORTED`) on Linux (Secret Service has no
+ *   per-binary ACL) and whenever no dedicated, non-interpreter broker binary
+ *   path is configured on macOS. A separate OS user per agent remains the only
+ *   hard isolation guarantee against OS-level process tracing.
  *
  * @module core/identity/keychain-store
  * @task T15383
@@ -17,17 +27,40 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { basename, isAbsolute } from 'node:path';
 
 /** Required byte length of an Ed25519 secret seed. */
 export const ED25519_SEED_BYTES = 32;
 
 /**
+ * Shared interpreters that workers also execute; binding a macOS keychain item
+ * ACL (`-T`) to one of these provides ZERO isolation against same-user workers.
+ */
+const SHARED_RUNTIME_BASENAMES: ReadonlySet<string> = new Set([
+  'node',
+  'nodejs',
+  'bun',
+  'deno',
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'fish',
+  'python',
+  'python3',
+  'perl',
+  'ruby',
+  'security',
+  'secret-tool',
+]);
+
+/**
  * Backend contract for holding per-session Ed25519 secret seeds inside the
  * signing broker. Implementations MUST NOT expose private keys as
- * agent-readable files on disk.
+ * agent-readable files or unisolated same-user keychain entries.
  */
 export interface SigningKeyStore {
-  /** Human-readable backend kind (e.g. `'memory'` or `'os-keychain'`). */
+  /** Human-readable backend kind (`'memory'` or `'os-keychain'`). */
   readonly kind: 'memory' | 'os-keychain';
   /** Store a 32-byte Ed25519 seed for `sessionId`. */
   putSeed(sessionId: string, seed: Uint8Array): Promise<void>;
@@ -42,6 +75,25 @@ export interface SigningKeyStore {
   hasSeed(sessionId: string): Promise<boolean>;
   /** Delete and zeroize all stored seeds. */
   clear(): Promise<void>;
+}
+
+/**
+ * Typed error raised when OS keychain persistence cannot isolate private seeds
+ * from same-user worker processes.
+ *
+ * @task T15383
+ */
+export class KeychainPersistenceUnsupportedError extends Error {
+  /** Machine-readable error code. */
+  readonly code = 'E_SIGNING_KEYCHAIN_UNSUPPORTED' as const;
+
+  /**
+   * @param message - Honest explanation and fix (use MemorySigningKeyStore or a dedicated signed broker binary / OS user).
+   */
+  constructor(message: string) {
+    super(message);
+    this.name = 'KeychainPersistenceUnsupportedError';
+  }
 }
 
 /**
@@ -87,7 +139,8 @@ function hexToSeedBytes(hex: string): Uint8Array | null {
 
 /**
  * In-memory signing key store backed by a private `#seeds` Map inside the
- * broker process. Never touches the filesystem; zeroizes buffers on removal.
+ * broker process. Never touches the filesystem or any same-user keychain;
+ * zeroizes buffers on removal and clear.
  *
  * @task T15383
  */
@@ -146,9 +199,6 @@ export interface KeychainCommandResult {
 
 /**
  * Injectable process runner for {@link OsKeychainKeyStore}.
- *
- * Receives the executable, argument list, and optional stdin payload (used so
- * secrets are NEVER passed on the command line where `ps` could observe them).
  */
 export type KeychainCommandRunner = (
   command: string,
@@ -166,17 +216,24 @@ export interface OsKeychainStoreOptions {
    * @defaultValue 'cleocode.signing-broker'
    */
   readonly service?: string;
-  /** Platform override for tests (`'darwin'` | `'linux'`). Defaults to `process.platform`. */
+  /**
+   * Absolute path to a dedicated, code-signed broker binary that will be bound
+   * as the sole macOS keychain item ACL (`-T <binary>`). Shared runtimes such
+   * as `node`, `bun`, `sh`, or `python` are unconditionally refused because
+   * same-user workers execute those same binaries.
+   */
+  readonly trustedBrokerBinaryPath?: string;
+  /** Platform override for tests. Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform;
-  /** Injectable command runner for deterministic testing without touching a live keychain. */
+  /** Injectable command runner for tests. */
   readonly runner?: KeychainCommandRunner;
 }
 
-/** Safe identifier pattern for keychain service/account strings (prevents interactive command injection). */
+/** Safe identifier pattern for keychain service/account strings. */
 const SAFE_KEYCHAIN_ID_RE = /^[A-Za-z0-9._:@/-]{1,256}$/;
 
 /**
- * Validate a keychain service or account identifier.
+ * Validate a keychain service, account, or binary path string.
  *
  * @internal
  */
@@ -222,40 +279,77 @@ function defaultKeychainRunner(
 }
 
 /**
- * Probe whether an OS keychain backend is available on the current host.
+ * Probe whether binary-ACL-isolated OS keychain persistence is available on
+ * this platform for the given broker binary path.
  *
- * @param platformOverride - Optional platform override for tests.
- * @returns Backend descriptor (`'macos-keychain'`, `'linux-secret-service'`, or `'unsupported'`).
+ * Returns `supported: false` on Linux (Secret Service has no per-binary item
+ * ACL), on Windows, and whenever `trustedBrokerBinaryPath` is omitted or names
+ * a shared interpreter (`node`, `bun`, `sh`, etc.). When unsupported, callers
+ * MUST keep private keys strictly in {@link MemorySigningKeyStore}.
+ *
+ * @param options - Optional platform and dedicated broker binary path.
+ * @returns Support verdict with an honest reason.
  * @task T15383
  */
-export function detectOsKeychainSupport(platformOverride: NodeJS.Platform = process.platform): {
+export function detectOsKeychainSupport(
+  options: { readonly platform?: NodeJS.Platform; readonly trustedBrokerBinaryPath?: string } = {},
+): {
   readonly supported: boolean;
-  readonly backend: 'macos-keychain' | 'linux-secret-service' | 'unsupported';
+  readonly backend: 'macos-keychain-binary-acl' | 'unsupported';
+  readonly reason: string;
 } {
-  if (platformOverride === 'darwin') {
+  const plat = options.platform ?? process.platform;
+  if (plat !== 'darwin') {
     return {
-      supported: existsSync('/usr/bin/security'),
-      backend: 'macos-keychain',
+      supported: false,
+      backend: 'unsupported',
+      reason:
+        `Platform '${plat}' does not enforce per-binary keychain item ACLs against same-user workers; ` +
+        'private keys must remain strictly in broker memory (MemorySigningKeyStore) or under a dedicated OS user.',
     };
   }
-  if (platformOverride === 'linux') {
-    const hasSecretTool =
-      existsSync('/usr/bin/secret-tool') || existsSync('/usr/local/bin/secret-tool');
+  if (!existsSync('/usr/bin/security')) {
     return {
-      supported: hasSecretTool,
-      backend: 'linux-secret-service',
+      supported: false,
+      backend: 'unsupported',
+      reason: '/usr/bin/security is unavailable; keep private keys in MemorySigningKeyStore.',
     };
   }
-  return { supported: false, backend: 'unsupported' };
+  const binary = options.trustedBrokerBinaryPath;
+  if (!binary || !isAbsolute(binary)) {
+    return {
+      supported: false,
+      backend: 'unsupported',
+      reason:
+        'No dedicated signed broker binary path was provided for macOS keychain item ACL (-T); ' +
+        'persisting raw seeds without a broker-only ACL would let same-user workers read them via `security`. Keep keys in MemorySigningKeyStore.',
+    };
+  }
+  const base = basename(binary).toLowerCase();
+  if (SHARED_RUNTIME_BASENAMES.has(base)) {
+    return {
+      supported: false,
+      backend: 'unsupported',
+      reason:
+        `Refusing macOS keychain ACL on shared runtime '${base}': every same-user worker runs '${base}' and could read the seed. ` +
+        'Use MemorySigningKeyStore or a dedicated signed broker binary.',
+    };
+  }
+  return {
+    supported: true,
+    backend: 'macos-keychain-binary-acl',
+    reason: `macOS keychain item ACL restricted to dedicated broker binary ${binary}.`,
+  };
 }
 
 /**
- * OS-keychain-backed {@link SigningKeyStore} (macOS Keychain & Linux Secret Service).
+ * Restricted OS-keychain {@link SigningKeyStore} that ONLY persists seeds on
+ * macOS when bound to a dedicated, non-interpreter broker binary ACL (`-T`).
  *
- * Stores Ed25519 seeds in the host keychain without writing any private key
- * file to `.cleo/` or `<cleoHome>/`. Secrets are passed over stdin (via
- * `/usr/bin/security -i` on macOS and `secret-tool store` on Linux) so private
- * key material never appears in process argument lists.
+ * Refuses construction with {@link KeychainPersistenceUnsupportedError}
+ * (`E_SIGNING_KEYCHAIN_UNSUPPORTED`) on Linux, Windows, or whenever no isolated
+ * broker binary is configured — preventing raw seeds from ever being stored in
+ * a same-user keychain readable by worker processes.
  *
  * @task T15383
  */
@@ -263,20 +357,33 @@ export class OsKeychainKeyStore implements SigningKeyStore {
   /** Backend discriminator. */
   readonly kind = 'os-keychain' as const;
   readonly #service: string;
-  readonly #platform: NodeJS.Platform;
+  readonly #trustedBinary: string;
   readonly #runner: KeychainCommandRunner;
   readonly #trackedSessions = new Set<string>();
 
   /**
-   * Create an OS keychain signing key store.
+   * Create a binary-ACL-restricted macOS keychain store.
    *
-   * @param options - Optional service namespace, platform, and runner overrides.
+   * @param options - Service namespace, required dedicated broker binary path, and optional runner.
+   * @throws {@link KeychainPersistenceUnsupportedError} When per-binary ACL isolation is unavailable.
    */
   constructor(options: OsKeychainStoreOptions = {}) {
+    const plat = options.platform ?? process.platform;
+    const probe = detectOsKeychainSupport({
+      platform: plat,
+      trustedBrokerBinaryPath: options.trustedBrokerBinaryPath,
+    });
+    if (!probe.supported || !options.trustedBrokerBinaryPath) {
+      // @sync-invariant none:local-only keychain ACL guard is device-local secret protection
+      throw new KeychainPersistenceUnsupportedError(
+        `E_SIGNING_KEYCHAIN_UNSUPPORTED: ${probe.reason}`,
+      );
+    }
     const service = options.service ?? 'cleocode.signing-broker';
     assertSafeKeychainIdentifier('service', service);
+    assertSafeKeychainIdentifier('trustedBrokerBinaryPath', options.trustedBrokerBinaryPath);
     this.#service = service;
-    this.#platform = options.platform ?? process.platform;
+    this.#trustedBinary = options.trustedBrokerBinaryPath;
     this.#runner = options.runner ?? defaultKeychainRunner;
   }
 
@@ -287,103 +394,48 @@ export class OsKeychainKeyStore implements SigningKeyStore {
     const hex = bytesToHex(copy);
     copy.fill(0);
 
-    if (this.#platform === 'darwin') {
-      // Interactive stdin mode keeps the secret out of argv / `ps`.
-      const script = `add-generic-password -U -s "${this.#service}" -a "${sessionId}" -w "${hex}"\n`;
-      const res = await this.#runner('/usr/bin/security', ['-i'], script);
-      if (res.exitCode !== 0) {
-        // @sync-invariant none:local-only OS keychain write is device-local secret storage
-        throw new Error(
-          `OS keychain put failed (macOS security exit ${res.exitCode}): ${res.stderr.trim()}`,
-        );
-      }
-      this.#trackedSessions.add(sessionId);
-      return;
-    }
-
-    if (this.#platform === 'linux') {
-      const res = await this.#runner(
-        'secret-tool',
-        [
-          'store',
-          `--label=CLEO signing key (${sessionId})`,
-          'service',
-          this.#service,
-          'account',
-          sessionId,
-        ],
-        hex,
+    // `-T <trustedBinary>` restricts keychain item access solely to the
+    // dedicated broker binary (never `-A`, never a shared interpreter).
+    // Interactive stdin mode keeps the secret out of argv / `ps`.
+    const script =
+      `add-generic-password -U -s "${this.#service}" -a "${sessionId}" ` +
+      `-T "${this.#trustedBinary}" -w "${hex}"\n`;
+    const res = await this.#runner('/usr/bin/security', ['-i'], script);
+    if (res.exitCode !== 0) {
+      // @sync-invariant none:local-only OS keychain write is device-local secret storage
+      throw new Error(
+        `OS keychain put failed (macOS security exit ${res.exitCode}): ${res.stderr.trim()}`,
       );
-      if (res.exitCode !== 0) {
-        // @sync-invariant none:local-only OS keychain write is device-local secret storage
-        throw new Error(
-          `OS keychain put failed (secret-tool exit ${res.exitCode}): ${res.stderr.trim()}`,
-        );
-      }
-      this.#trackedSessions.add(sessionId);
-      return;
     }
-
-    // @sync-invariant none:local-only OS keychain backend availability is device-local
-    throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
+    this.#trackedSessions.add(sessionId);
   }
 
   /** {@inheritDoc SigningKeyStore.getSeed} */
   async getSeed(sessionId: string): Promise<Uint8Array | null> {
     assertSafeKeychainIdentifier('sessionId', sessionId);
-
-    if (this.#platform === 'darwin') {
-      const res = await this.#runner('/usr/bin/security', [
-        'find-generic-password',
-        '-s',
-        this.#service,
-        '-a',
-        sessionId,
-        '-w',
-      ]);
-      if (res.exitCode !== 0) return null;
-      return hexToSeedBytes(res.stdout);
-    }
-
-    if (this.#platform === 'linux') {
-      const res = await this.#runner('secret-tool', [
-        'lookup',
-        'service',
-        this.#service,
-        'account',
-        sessionId,
-      ]);
-      if (res.exitCode !== 0) return null;
-      return hexToSeedBytes(res.stdout);
-    }
-
-    // @sync-invariant none:local-only OS keychain backend availability is device-local
-    throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
+    const res = await this.#runner('/usr/bin/security', [
+      'find-generic-password',
+      '-s',
+      this.#service,
+      '-a',
+      sessionId,
+      '-w',
+    ]);
+    if (res.exitCode !== 0) return null;
+    return hexToSeedBytes(res.stdout);
   }
 
   /** {@inheritDoc SigningKeyStore.deleteSeed} */
   async deleteSeed(sessionId: string): Promise<void> {
     assertSafeKeychainIdentifier('sessionId', sessionId);
     this.#trackedSessions.delete(sessionId);
-
-    if (this.#platform === 'darwin') {
-      await this.#runner('/usr/bin/security', [
-        'delete-generic-password',
-        '-s',
-        this.#service,
-        '-a',
-        sessionId,
-      ]);
-      return;
-    }
-
-    if (this.#platform === 'linux') {
-      await this.#runner('secret-tool', ['clear', 'service', this.#service, 'account', sessionId]);
-      return;
-    }
-
-    // @sync-invariant none:local-only OS keychain backend availability is device-local
-    throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
+    await this.#runner('/usr/bin/security', [
+      'delete-generic-password',
+      '-s',
+      this.#service,
+      '-a',
+      sessionId,
+    ]);
   }
 
   /** {@inheritDoc SigningKeyStore.hasSeed} */

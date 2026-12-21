@@ -1,23 +1,33 @@
 /**
- * Strict POSIX file-permission verification for signing and cache key files (T15383).
+ * Strict POSIX file-permission verification and TOCTOU-free reading for
+ * signing and cache key files (T15383).
  *
- * Every key file that remains on disk MUST be verified as mode `0o600` (owner
- * read/write only) on **every load** — never only at creation time. Symlinks
- * are unconditionally refused so a symlink swap cannot trick CLEO into
- * chmodding or reading an unintended target.
+ * Every key file that remains on disk MUST be verified as a regular file
+ * (`isFile() === true`), never a symlink (`O_NOFOLLOW`), with exact POSIX mode
+ * `0o600` (owner read/write only) on **every load** — never only at creation
+ * time.
  *
- * By default ({@link KeyPermissionOptions.repair} omitted or `false`), any key
- * file whose mode differs from `0o600` is **refused** with
- * {@link KeyFilePermissionError}. Callers that explicitly opt in to
- * `{ repair: true }` attempt `chmod(path, 0o600)` and re-stat to prove the
- * repair succeeded, refusing if the file still fails verification.
+ * {@link readVerifiedKeyFile} and {@link readVerifiedKeyFileSync} open the
+ * file with `O_RDONLY | O_NOFOLLOW`, `fstat` the opened descriptor, verify
+ * `isFile()` and `0o600` (optionally `fchmod(0o600)` + re-`fstat` when
+ * `repair: true`), and read directly from that descriptor so there is no
+ * symlink-swap TOCTOU window between check and read.
  *
  * @module core/identity/key-permissions
  * @task T15383
  */
 
-import { chmodSync, constants, lstatSync } from 'node:fs';
-import { chmod, lstat } from 'node:fs/promises';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+} from 'node:fs';
+import { chmod, lstat, open } from 'node:fs/promises';
 import type { SigningBrokerErrorCode } from '@cleocode/contracts/signing-identity.js';
 
 /** Required POSIX file mode for persisted private key material. */
@@ -26,22 +36,28 @@ export const REQUIRED_KEY_FILE_MODE = 0o600;
 /** Required POSIX directory mode for key / socket directories. */
 export const REQUIRED_KEY_DIR_MODE = 0o700;
 
+/** `O_NOFOLLOW` bit on POSIX; `0` on Windows where the flag does not exist. */
+const O_NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+
+/** Error codes produced by key-file verification. */
+export type KeyFilePermissionErrorCode = Extract<
+  SigningBrokerErrorCode,
+  'E_KEY_PERMISSIONS_UNSAFE' | 'E_KEY_SYMLINK_REFUSED' | 'E_KEY_NOT_REGULAR_FILE'
+>;
+
 /**
- * Options controlling {@link verifyKeyFilePermissions} and
- * {@link verifyKeyFilePermissionsSync}.
+ * Options controlling key-file verification and reading helpers.
  */
 export interface KeyPermissionOptions {
   /**
-   * When `true`, attempt to repair non-`0o600` permissions via `chmod(0o600)`
-   * and re-verify via `lstat`. Symlinks are still refused even when `repair`
-   * is `true`.
+   * When `true`, attempt to repair non-`0o600` permissions via `fchmod`/`chmod`
+   * to `0o600` and re-stat to prove the repair succeeded. Symlinks and
+   * non-regular files are still unconditionally refused.
    *
    * @defaultValue false
    */
   readonly repair?: boolean;
-  /**
-   * Platform override for tests. Defaults to `process.platform`.
-   */
+  /** Platform override for tests. Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform;
 }
 
@@ -60,15 +76,12 @@ export interface KeyPermissionCheckResult {
 }
 
 /**
- * Typed error thrown when a key file is a symlink or has permissions other than
- * `0o600` on POSIX.
+ * Typed error thrown when a key file is a symlink, is not a regular file, or
+ * has permissions other than `0o600` on POSIX.
  */
 export class KeyFilePermissionError extends Error {
-  /** Machine-readable error code (`E_KEY_PERMISSIONS_UNSAFE` or `E_KEY_SYMLINK_REFUSED`). */
-  readonly code: Extract<
-    SigningBrokerErrorCode,
-    'E_KEY_PERMISSIONS_UNSAFE' | 'E_KEY_SYMLINK_REFUSED'
-  >;
+  /** Machine-readable error code. */
+  readonly code: KeyFilePermissionErrorCode;
   /** Absolute path to the offending key file. */
   readonly keyPath: string;
   /** Observed POSIX permission bits (`mode & 0o777`), or `null` when unavailable. */
@@ -85,7 +98,7 @@ export class KeyFilePermissionError extends Error {
    * @param message - Human-readable diagnostic with remediation.
    */
   constructor(
-    code: Extract<SigningBrokerErrorCode, 'E_KEY_PERMISSIONS_UNSAFE' | 'E_KEY_SYMLINK_REFUSED'>,
+    code: KeyFilePermissionErrorCode,
     keyPath: string,
     actualMode: number | null,
     message: string,
@@ -102,8 +115,6 @@ export class KeyFilePermissionError extends Error {
 /**
  * Format a POSIX mode as a 4-digit octal string (e.g. `0600`, `0755`).
  *
- * @param mode - POSIX mode bits.
- * @returns Octal string with leading zero.
  * @internal
  */
 function formatMode(mode: number): string {
@@ -111,8 +122,19 @@ function formatMode(mode: number): string {
 }
 
 /**
- * Verify that an existing key file is a regular file (never a symlink) and,
- * on POSIX, has exact mode `0o600`.
+ * Return `true` when an `open(..., O_NOFOLLOW)` error indicates a symbolic link
+ * (`ELOOP` on POSIX, `EMLINK` on FreeBSD).
+ *
+ * @internal
+ */
+function isSymlinkOpenError(err: unknown): boolean {
+  if (!(err instanceof Error) || !('code' in err)) return false;
+  return err.code === 'ELOOP' || err.code === 'EMLINK';
+}
+
+/**
+ * Verify that an existing key file is a regular file (never a symlink or
+ * directory/FIFO/socket) and, on POSIX, has exact mode `0o600`.
  *
  * Propagates `ENOENT` untouched so callers can distinguish a missing file from
  * an insecure one.
@@ -120,8 +142,8 @@ function formatMode(mode: number): string {
  * @param keyPath - Absolute path to the key file.
  * @param options - Optional repair and platform settings.
  * @returns Verification result (including whether a repair occurred).
- * @throws {@link KeyFilePermissionError} When the file is a symlink or its mode
- *   is not `0o600` (and `repair` is false or repair failed).
+ * @throws {@link KeyFilePermissionError} When the file is a symlink, not a
+ *   regular file, or has unsafe permissions.
  * @task T15383
  */
 export async function verifyKeyFilePermissions(
@@ -136,6 +158,15 @@ export async function verifyKeyFilePermissions(
       keyPath,
       null,
       `E_KEY_SYMLINK_REFUSED: refusing to load key file ${keyPath} because it is a symbolic link.`,
+    );
+  }
+  if (!stats.isFile()) {
+    // @sync-invariant none:local-only key-file regular-file check is device-local filesystem enforcement
+    throw new KeyFilePermissionError(
+      'E_KEY_NOT_REGULAR_FILE',
+      keyPath,
+      null,
+      `E_KEY_NOT_REGULAR_FILE: refusing to load key file ${keyPath} because it is not a regular file.`,
     );
   }
 
@@ -177,6 +208,15 @@ export async function verifyKeyFilePermissions(
         `E_KEY_SYMLINK_REFUSED: key file ${keyPath} became a symbolic link during repair.`,
       );
     }
+    if (!after.isFile()) {
+      // @sync-invariant none:local-only key-file regular-file check is device-local filesystem enforcement
+      throw new KeyFilePermissionError(
+        'E_KEY_NOT_REGULAR_FILE',
+        keyPath,
+        null,
+        `E_KEY_NOT_REGULAR_FILE: key file ${keyPath} is not a regular file after repair.`,
+      );
+    }
     const repairedMode = after.mode & 0o777;
     if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
       // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
@@ -205,16 +245,15 @@ export async function verifyKeyFilePermissions(
 }
 
 /**
- * Synchronous twin of {@link verifyKeyFilePermissions} for sync key-file loaders
- * such as the evidence cache key.
+ * Synchronous twin of {@link verifyKeyFilePermissions}.
  *
  * Propagates `ENOENT` untouched.
  *
  * @param keyPath - Absolute path to the key file.
  * @param options - Optional repair and platform settings.
  * @returns Verification result (including whether a repair occurred).
- * @throws {@link KeyFilePermissionError} When the file is a symlink or its mode
- *   is not `0o600` (and `repair` is false or repair failed).
+ * @throws {@link KeyFilePermissionError} When the file is a symlink, not a
+ *   regular file, or has unsafe permissions.
  * @task T15383
  */
 export function verifyKeyFilePermissionsSync(
@@ -229,6 +268,15 @@ export function verifyKeyFilePermissionsSync(
       keyPath,
       null,
       `E_KEY_SYMLINK_REFUSED: refusing to load key file ${keyPath} because it is a symbolic link.`,
+    );
+  }
+  if (!stats.isFile()) {
+    // @sync-invariant none:local-only key-file regular-file check is device-local filesystem enforcement
+    throw new KeyFilePermissionError(
+      'E_KEY_NOT_REGULAR_FILE',
+      keyPath,
+      null,
+      `E_KEY_NOT_REGULAR_FILE: refusing to load key file ${keyPath} because it is not a regular file.`,
     );
   }
 
@@ -270,6 +318,15 @@ export function verifyKeyFilePermissionsSync(
         `E_KEY_SYMLINK_REFUSED: key file ${keyPath} became a symbolic link during repair.`,
       );
     }
+    if (!after.isFile()) {
+      // @sync-invariant none:local-only key-file regular-file check is device-local filesystem enforcement
+      throw new KeyFilePermissionError(
+        'E_KEY_NOT_REGULAR_FILE',
+        keyPath,
+        null,
+        `E_KEY_NOT_REGULAR_FILE: key file ${keyPath} is not a regular file after repair.`,
+      );
+    }
     const repairedMode = after.mode & 0o777;
     if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
       // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
@@ -295,4 +352,206 @@ export function verifyKeyFilePermissionsSync(
     actualMode,
     `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} has unsafe permissions ${formatMode(actualMode)} (expected 0600). Refusing to load. Fix with: chmod 600 "${keyPath}"`,
   );
+}
+
+/**
+ * Open `keyPath` with `O_RDONLY | O_NOFOLLOW`, verify `fstat` (`isFile()` and
+ * POSIX mode `0o600`, optionally repairing via `fchmod`), and read UTF-8
+ * contents directly from the verified file descriptor (no TOCTOU window).
+ *
+ * Propagates `ENOENT` untouched.
+ *
+ * @param keyPath - Absolute path to the key file.
+ * @param options - Optional repair and platform settings.
+ * @returns UTF-8 contents and permission verification result.
+ * @throws {@link KeyFilePermissionError} On symlink, non-regular file, or unsafe mode.
+ * @task T15383
+ */
+export async function readVerifiedKeyFile(
+  keyPath: string,
+  options: KeyPermissionOptions = {},
+): Promise<{ readonly content: string; readonly check: KeyPermissionCheckResult }> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(keyPath, constants.O_RDONLY | O_NOFOLLOW_FLAG);
+  } catch (err) {
+    if (isSymlinkOpenError(err)) {
+      // @sync-invariant none:local-only O_NOFOLLOW symlink check is device-local filesystem enforcement
+      throw new KeyFilePermissionError(
+        'E_KEY_SYMLINK_REFUSED',
+        keyPath,
+        null,
+        `E_KEY_SYMLINK_REFUSED: refusing to open key file ${keyPath} because it is a symbolic link.`,
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      // @sync-invariant none:local-only key-file fstat regular-file check is device-local
+      throw new KeyFilePermissionError(
+        'E_KEY_NOT_REGULAR_FILE',
+        keyPath,
+        null,
+        `E_KEY_NOT_REGULAR_FILE: refusing to read key file ${keyPath} because it is not a regular file.`,
+      );
+    }
+
+    const effectivePlatform = options.platform ?? process.platform;
+    let check: KeyPermissionCheckResult;
+    if (effectivePlatform === 'win32') {
+      check = { ok: true, repaired: false, previousMode: null, currentMode: null };
+    } else {
+      const actualMode = stats.mode & 0o777;
+      if (actualMode === REQUIRED_KEY_FILE_MODE) {
+        check = { ok: true, repaired: false, previousMode: actualMode, currentMode: actualMode };
+      } else if (options.repair === true) {
+        try {
+          await handle.chmod(constants.S_IRUSR | constants.S_IWUSR);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          // @sync-invariant none:local-only key-file fchmod check is device-local
+          throw new KeyFilePermissionError(
+            'E_KEY_PERMISSIONS_UNSAFE',
+            keyPath,
+            actualMode,
+            `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} has mode ${formatMode(actualMode)} (expected 0600) and fchmod repair failed: ${detail}. Fix with: chmod 600 "${keyPath}"`,
+          );
+        }
+        const after = await handle.stat();
+        const repairedMode = after.mode & 0o777;
+        if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
+          // @sync-invariant none:local-only key-file fchmod re-check is device-local
+          throw new KeyFilePermissionError(
+            'E_KEY_PERMISSIONS_UNSAFE',
+            keyPath,
+            repairedMode,
+            `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} still has mode ${formatMode(repairedMode)} after repair (expected 0600).`,
+          );
+        }
+        check = {
+          ok: true,
+          repaired: true,
+          previousMode: actualMode,
+          currentMode: repairedMode,
+        };
+      } else {
+        // @sync-invariant none:local-only key-file mode check is device-local
+        throw new KeyFilePermissionError(
+          'E_KEY_PERMISSIONS_UNSAFE',
+          keyPath,
+          actualMode,
+          `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} has unsafe permissions ${formatMode(actualMode)} (expected 0600). Refusing to load. Fix with: chmod 600 "${keyPath}"`,
+        );
+      }
+    }
+
+    const content = await handle.readFile({ encoding: 'utf8' });
+    return { content, check };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Synchronous twin of {@link readVerifiedKeyFile}: opens `keyPath` with
+ * `O_RDONLY | O_NOFOLLOW`, verifies `fstatSync` (`isFile()` and `0o600`), and
+ * reads UTF-8 directly from the opened file descriptor.
+ *
+ * Propagates `ENOENT` untouched.
+ *
+ * @param keyPath - Absolute path to the key file.
+ * @param options - Optional repair and platform settings.
+ * @returns UTF-8 contents and permission verification result.
+ * @throws {@link KeyFilePermissionError} On symlink, non-regular file, or unsafe mode.
+ * @task T15383
+ */
+export function readVerifiedKeyFileSync(
+  keyPath: string,
+  options: KeyPermissionOptions = {},
+): { readonly content: string; readonly check: KeyPermissionCheckResult } {
+  let fd: number;
+  try {
+    fd = openSync(keyPath, constants.O_RDONLY | O_NOFOLLOW_FLAG);
+  } catch (err) {
+    if (isSymlinkOpenError(err)) {
+      // @sync-invariant none:local-only O_NOFOLLOW symlink check is device-local filesystem enforcement
+      throw new KeyFilePermissionError(
+        'E_KEY_SYMLINK_REFUSED',
+        keyPath,
+        null,
+        `E_KEY_SYMLINK_REFUSED: refusing to open key file ${keyPath} because it is a symbolic link.`,
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      // @sync-invariant none:local-only key-file fstat regular-file check is device-local
+      throw new KeyFilePermissionError(
+        'E_KEY_NOT_REGULAR_FILE',
+        keyPath,
+        null,
+        `E_KEY_NOT_REGULAR_FILE: refusing to read key file ${keyPath} because it is not a regular file.`,
+      );
+    }
+
+    const effectivePlatform = options.platform ?? process.platform;
+    let check: KeyPermissionCheckResult;
+    if (effectivePlatform === 'win32') {
+      check = { ok: true, repaired: false, previousMode: null, currentMode: null };
+    } else {
+      const actualMode = stats.mode & 0o777;
+      if (actualMode === REQUIRED_KEY_FILE_MODE) {
+        check = { ok: true, repaired: false, previousMode: actualMode, currentMode: actualMode };
+      } else if (options.repair === true) {
+        try {
+          fchmodSync(fd, constants.S_IRUSR | constants.S_IWUSR);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          // @sync-invariant none:local-only key-file fchmod check is device-local
+          throw new KeyFilePermissionError(
+            'E_KEY_PERMISSIONS_UNSAFE',
+            keyPath,
+            actualMode,
+            `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} has mode ${formatMode(actualMode)} (expected 0600) and fchmod repair failed: ${detail}. Fix with: chmod 600 "${keyPath}"`,
+          );
+        }
+        const after = fstatSync(fd);
+        const repairedMode = after.mode & 0o777;
+        if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
+          // @sync-invariant none:local-only key-file fchmod re-check is device-local
+          throw new KeyFilePermissionError(
+            'E_KEY_PERMISSIONS_UNSAFE',
+            keyPath,
+            repairedMode,
+            `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} still has mode ${formatMode(repairedMode)} after repair (expected 0600).`,
+          );
+        }
+        check = {
+          ok: true,
+          repaired: true,
+          previousMode: actualMode,
+          currentMode: repairedMode,
+        };
+      } else {
+        // @sync-invariant none:local-only key-file mode check is device-local
+        throw new KeyFilePermissionError(
+          'E_KEY_PERMISSIONS_UNSAFE',
+          keyPath,
+          actualMode,
+          `E_KEY_PERMISSIONS_UNSAFE: key file ${keyPath} has unsafe permissions ${formatMode(actualMode)} (expected 0600). Refusing to load. Fix with: chmod 600 "${keyPath}"`,
+        );
+      }
+    }
+
+    const content = readFileSync(fd, { encoding: 'utf8' });
+    return { content, check };
+  } finally {
+    closeSync(fd);
+  }
 }

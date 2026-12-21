@@ -3624,6 +3624,7 @@ export type {
 // Type-only re-export keeps the contracts barrel's runtime module count unchanged (gate 39);
 // runtime constants are imported from `@cleocode/contracts/signing-identity.js` (gate 40).
 export type {
+  ExchangedSessionToken,
   ProvisionedSessionIdentity,
   RegisterSessionIdentityInput,
   SessionIdentityLookup,
@@ -3636,6 +3637,7 @@ export type {
   SigningBrokerRequest,
   SigningBrokerResponse,
   SigningMode,
+  SocketPeerCredentials,
 } from './signing-identity.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';

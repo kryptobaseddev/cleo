@@ -29,7 +29,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { chmod, constants, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, constants, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { SigningAgentRole, SigningMode } from '@cleocode/contracts/signing-identity.js';
 import { AgentIdentity, identityFromSeed, verifySignature } from 'llmtxt/identity';
@@ -160,13 +160,13 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 /**
- * Try to load a persisted identity.
+ * Try to load a persisted identity using TOCTOU-free `O_NOFOLLOW` + `fstat`
+ * verification (`isFile()` + exact `0o600` on POSIX) on **every load** (T15383).
  *
- * Verifies exact `0o600` permissions (and rejects symlinks) on **every load**
- * (T15383). Returns `null` when the file is missing or malformed; throws
- * {@link KeyFilePermissionError} when the file exists with unsafe permissions
- * (unless `options.repairPermissions` is `true` and repair succeeds) or is a
- * symbolic link.
+ * Returns `null` ONLY when the file does not exist (`ENOENT`). Any other I/O,
+ * permission, symlink, or non-regular-file error propagates so
+ * {@link getCleoIdentity} NEVER silently overwrites an unreadable or
+ * tampered key file.
  *
  * @internal
  */
@@ -176,24 +176,16 @@ async function loadPersistedIdentity(
 ): Promise<AgentIdentity | null> {
   // Dynamic import keeps `key-permissions.js` off CLI startup graphs that never
   // read a persisted project key (gate 39).
-  const { KeyFilePermissionError, verifyKeyFilePermissions } = await import('./key-permissions.js');
+  const { readVerifiedKeyFile } = await import('./key-permissions.js');
+  let raw: string;
   try {
-    await verifyKeyFilePermissions(keyPath, { repair: options.repairPermissions });
+    const verified = await readVerifiedKeyFile(keyPath, { repair: options.repairPermissions });
+    raw = verified.content;
   } catch (err) {
-    if (err instanceof KeyFilePermissionError) {
-      throw err;
-    }
     if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
       return null;
     }
-    return null;
-  }
-
-  let raw: string;
-  try {
-    raw = await readFile(keyPath, 'utf-8');
-  } catch {
-    return null;
+    throw err;
   }
 
   let parsed: unknown;

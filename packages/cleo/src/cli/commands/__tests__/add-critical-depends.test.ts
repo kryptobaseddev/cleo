@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  startTestSigningBroker,
+  type TestSigningBrokerEnv,
+} from '../../../../../core/src/identity/__tests__/test-signing-broker.js';
+import {
   createTestDb,
   seedTasks,
   type TestDbEnv,
@@ -20,12 +24,14 @@ vi.mock('../../renderers/index.js', async (original) => ({
 }));
 
 let env: TestDbEnv;
+let signingBroker: TestSigningBrokerEnv;
 beforeEach(async () => {
   env = await createTestDb();
   vi.stubEnv('CLEO_DIR', env.cleoDir);
   vi.stubEnv('CLEO_PROJECT_ROOT', env.tempDir);
   vi.stubEnv('CLEO_ROOT', env.tempDir);
   vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
+  signingBroker = await startTestSigningBroker();
   // Existing grade mode awaits dispatch audit writes before fixture teardown.
   vi.stubEnv('CLEO_SESSION_GRADE', 'true');
   resetCliDispatcher();
@@ -34,6 +40,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  await signingBroker.cleanup();
   resetCliDispatcher();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();

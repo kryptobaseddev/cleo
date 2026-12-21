@@ -106,6 +106,18 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
   };
   // T15095: keep parsed task rows between requests, dropped on any store write.
   enableTaskRowCache();
+  // T15383: host the in-memory signing broker alongside the long-lived warm
+  // daemon on `<cleoHome>/run/signing-broker.sock` so agents have a live
+  // broker without private key files on disk. Best-effort if already running.
+  let signingBroker: { close(): Promise<void> } | null = null;
+  try {
+    const { startSigningBrokerServer } = await import('@cleocode/core/identity/signing-broker.js');
+    signingBroker = await startSigningBrokerServer({
+      socketPath: join(paths.runDir, 'signing-broker.sock'),
+    });
+  } catch {
+    signingBroker = null;
+  }
   const handle = await startWarmServer({
     socketPath,
     tokenPath: paths.token,
@@ -125,6 +137,7 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
         // the teardown waits for.
         setTimeout(() => process.exit(0), 5000).unref();
         try {
+          if (signingBroker) await signingBroker.close().catch(() => undefined);
           disableTaskRowCache();
           const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
           await shutdownCliRuntime();

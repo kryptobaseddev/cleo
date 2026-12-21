@@ -30,6 +30,7 @@ import { OrcaExecutionError } from '../../orca-execution.js';
 import { buildAgentSpawnArgs } from '../shared/agent-spawn-wrapper.js';
 import { leadDeniedTools } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
 import {
   type LeadMcpSetup,
   orcaLeadEnv,
@@ -189,7 +190,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
     const claudeJsonPath = isLead
       ? requireLeadProjectTrust(
           context.workingDirectory ?? process.cwd(),
-          orcaEnv?.env ?? { ...process.env, ...envStrings(context.options) },
+          orcaEnv?.env ?? mergeSanitizedChildEnv(process.env, envStrings(context.options)),
         )
       : undefined;
     // T14359: a tracked worker keeps the instance id its record was stored under.
@@ -301,14 +302,15 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
           };
         }
         if (leadModeOf(context.options) === 'interactive') {
-          // T14363: the owner's terminal — stdio inherited, awaited, not detached.
+          // T14363 + T15383: the owner's terminal — stdio inherited, awaited,
+          // not detached, with parent signing secrets always scrubbed.
           const env = envStrings(context.options);
           const exit = await runInteractiveLead(
             'claude',
             buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp),
             {
               ...(context.workingDirectory ? { cwd: context.workingDirectory } : {}),
-              ...(Object.keys(env).length > 0 ? { env: { ...process.env, ...env } } : {}),
+              env: mergeSanitizedChildEnv(process.env, env),
               ...(context.onLeadStarted ? { onStart: context.onLeadStarted } : {}),
             },
           );
@@ -332,7 +334,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
               dirname(tmpFile),
               context.workingDirectory ?? process.cwd(),
               context.workerMcpServers,
-              { ...process.env, ...envStrings(context.options) },
+              mergeSanitizedChildEnv(process.env, envStrings(context.options)),
             )
           : undefined;
       // --settings: a tracked worker's exit hook, or a lead's session hooks
@@ -363,14 +365,10 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         spawnOpts.cwd = context.workingDirectory;
       }
 
-      // T1759: Merge isolation env vars (from options.env) into the spawn
-      // environment so CLEO_WORKTREE_ROOT, CLEO_AGENT_ROLE, CLEO_WORKTREE_BRANCH,
-      // and CLEO_PROJECT_HASH are visible to the spawned agent process.
-      // Per-call options.env overrides win over process.env.
+      // T1759 + T15383: ALWAYS scrub parent signing secrets from process.env
+      // before merging per-call options.env, even when options.env is empty.
       const optionsEnv = context.options?.env as Record<string, string> | undefined;
-      if (optionsEnv !== undefined && Object.keys(optionsEnv).length > 0) {
-        spawnOpts.env = { ...process.env, ...optionsEnv };
-      }
+      spawnOpts.env = mergeSanitizedChildEnv(process.env, optionsEnv);
 
       const child = nodeSpawn(spawnBuild.command, spawnBuild.args, spawnOpts);
       // unref() so the parent process can exit without waiting for the child.

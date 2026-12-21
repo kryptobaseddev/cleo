@@ -46,6 +46,7 @@ import {
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
 
 /** A bare TOML table header `[mcp_servers.<name>]` in Codex's config. */
 const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \t]*(?:#.*)?$/gm;
@@ -241,7 +242,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
           if (typeof value === 'string') optionsEnv[key] = value;
         }
       }
-      const workerEnv = { ...process.env, ...optionsEnv };
+      const workerEnv = mergeSanitizedChildEnv(process.env, optionsEnv);
       const workerMcp = context.workerMcpServers
         ? codexWorkerMcp(context.workerMcpServers, workerEnv)
         : undefined;
@@ -250,13 +251,14 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: 'ignore',
+        // T15383: always pass the sanitized environment so parent signing
+        // secrets are never inherited even when optionsEnv is empty.
+        env: workerEnv,
       };
 
       if (context.workingDirectory) {
         spawnOpts.cwd = context.workingDirectory;
       }
-      // The worker runs with the environment its MCP profile was read from.
-      if (Object.keys(optionsEnv).length > 0) spawnOpts.env = workerEnv;
 
       const child = spawnCli('codex', args, spawnOpts);
       child.unref();

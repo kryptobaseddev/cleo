@@ -35,7 +35,7 @@ import type { SeverityAttestation, SignedSeverityAttestation } from '@cleocode/c
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
-import { getCleoIdentity, readCleoIdentity, signAuditLine } from '../identity/cleo-identity.js';
+import type { SigningBrokerClient } from '../identity/signing-broker.js';
 import { getCleoDirAbsolute, getConfigPath } from '../paths.js';
 
 export type { SeverityAttestation };
@@ -136,6 +136,13 @@ export interface AppendSeverityAttestationOptions {
    * Defaults to `process.cwd()`.
    */
   cwd?: string;
+  /**
+   * Optional explicit signing broker client (T15383). When omitted, resolves
+   * the active broker client from `CLEO_SIGNING_BROKER_SOCKET` and
+   * `CLEO_SIGNING_TOKEN` / `CLEO_SIGNING_BOOTSTRAP_TOKEN`, failing closed with
+   * `E_SIGNING_BROKER_REQUIRED` if no broker is active.
+   */
+  brokerClient?: SigningBrokerClient;
 }
 
 /**
@@ -205,14 +212,40 @@ export async function prepareSignedSeverityAttestation(
 ): Promise<SignedSeverityAttestation> {
   const cwd = options?.cwd;
   const owners = await loadOwnerPubkeys(cwd);
-  const id = owners.length > 0 ? await readCleoIdentity(cwd) : await getCleoIdentity(cwd);
-  if (id === null || (owners.length > 0 && !owners.includes(id.pubkeyHex))) {
+  const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+  const brokerClient = options?.brokerClient ?? resolveBrokerClientFromEnv();
+  if (brokerClient === null) {
+    // @sync-invariant none:local-only fail-closed broker requirement for severity signing
     throw new CleoError(
       ExitCode.NEXUS_PERMISSION_DENIED,
-      `E_OWNER_ONLY: severity attestation requires an owner-allowlisted identity (pub=${id?.pubkeyHex.slice(0, 8) ?? 'unconfigured'}…).`,
+      'E_SIGNING_BROKER_REQUIRED: severity attestation requires an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key.',
+      {
+        details: { field: 'severity', code: 'E_SIGNING_BROKER_REQUIRED' },
+        fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and authenticate this session via CLEO_SIGNING_BROKER_SOCKET and CLEO_SIGNING_BOOTSTRAP_TOKEN.',
+      },
+    );
+  }
+  const who = await brokerClient.whoami();
+  if (owners.length > 0 && !owners.includes(who.pubkeyHex)) {
+    // @sync-invariant none:local-only owner pubkey allowlist check is device-local policy
+    throw new CleoError(
+      ExitCode.NEXUS_PERMISSION_DENIED,
+      `E_OWNER_ONLY: severity attestation requires an owner-allowlisted identity (pub=${who.pubkeyHex.slice(0, 8)}…).`,
       { details: { field: 'severity' }, fix: 'Use an identity authorized by the project owner.' },
     );
   }
-  const full: SeverityAttestation = { ...record, signerPub: id.pubkeyHex };
-  return { ...full, _sig: await signAuditLine(id, canonicalAttestationJson(full)) };
+  const full: SeverityAttestation = { ...record, signerPub: who.pubkeyHex };
+  const envSig = await brokerClient.sign(canonicalAttestationJson(full), { mode: 'raw' });
+  return {
+    ...full,
+    _sig: {
+      sig: envSig.sig,
+      pub: envSig.pub,
+      sessionId: envSig.sessionId,
+      agentId: envSig.agentId,
+      role: envSig.role,
+      mode: envSig.mode,
+      signedAt: envSig.signedAt,
+    },
+  };
 }

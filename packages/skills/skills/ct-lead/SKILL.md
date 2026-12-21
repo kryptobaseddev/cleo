@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.11.0
+  version: 1.12.0
   tier: core
   install: harness
   covers:
@@ -11,7 +11,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-11-12
+  lastReviewed: 2026-12-21
   stability: stable
 ---
 
@@ -23,6 +23,15 @@ its OS-proven direct child (macOS uses a login parent); a mismatch refuses with
 the terminal handle and reported, supervisor and parent PIDs in error details.
 The terminal's start time must not follow the shell's; missing OS evidence refuses.
 Coded refusal diagnostics survive separately bundled provider entrypoints.
+
+`orchestrateLead` starts an in-memory signing broker (`startSigningBrokerServer`)
+when none is already active, registers each spawned session with its own
+keypair and one-time `CLEO_SIGNING_BOOTSTRAP_TOKEN`, and keeps private keys
+strictly in broker RAM (never in `.cleo/keys/` or a same-user-readable
+keychain). On a single OS user account, a separate OS user per agent remains
+the only hard guarantee against OS-level tracing; fail-closed signing,
+peer-bound one-time token exchange, and child env scrubbing are what this
+boundary enforces.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 

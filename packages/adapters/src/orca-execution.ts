@@ -36,6 +36,7 @@ import {
 } from '@cleocode/contracts/orca-execution.js';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { findOnPath, pathDelimiterFor, splitPathEnv } from '@cleocode/paths';
+import { stripSigningSecrets } from './providers/shared/signing-env.js';
 
 const AGENTS = { 'claude-code': 'claude', codex: 'codex', opencode: 'opencode2', grok: 'grok' };
 const MAX_DIAGNOSTIC_LENGTH = 4_096;
@@ -220,7 +221,14 @@ export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input) 
     const child = execFile(
       executable,
       [...args],
-      { cwd, encoding: 'utf8', timeout: 90_000, maxBuffer: 4 * 1024 * 1024 },
+      {
+        cwd,
+        encoding: 'utf8',
+        timeout: 90_000,
+        maxBuffer: 4 * 1024 * 1024,
+        // T15383: never leak parent or admin signing tokens into Orca CLI subprocesses.
+        env: stripSigningSecrets(process.env),
+      },
       (error, stdout, stderr) =>
         resolve({
           stdout,

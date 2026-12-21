@@ -62,7 +62,11 @@ import {
   validateAtom,
 } from '../tasks/evidence.js';
 import { type EvidenceTree, resolveEvidenceTree } from '../tasks/evidence-tree.js';
-import { appendForceBypassLine, appendGateAuditLine } from '../tasks/gate-audit.js';
+import {
+  appendForceBypassLine,
+  appendGateAuditLine,
+  appendSignedGateAuditLine,
+} from '../tasks/gate-audit.js';
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import {
@@ -1348,13 +1352,24 @@ export async function validateGateVerify(
         override: override.override,
       };
 
+      const hasSigningBroker = Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET']);
+      const writeGateAudit = async (entry: Parameters<typeof appendGateAuditLine>[1]) => {
+        if (hasSigningBroker) {
+          await appendSignedGateAuditLine(projectRoot, entry);
+        } else {
+          await appendGateAuditLine(projectRoot, entry);
+        }
+      };
+
       try {
         // T12625: a multi-gate write logs one line per gate with that gate's
         // own atoms, the shape every single-gate write already has.
+        // T15383: sign every gate audit line through the active signing broker
+        // when configured; never fall back to the shared project key.
         if (multiTargets) {
           for (const g of multiTargets) {
             for (const attempt of perGateAtoms.get(g) ?? []) {
-              await appendGateAuditLine(projectRoot, {
+              await writeGateAudit({
                 ...auditRecord,
                 gate: g,
                 action: 'set',
@@ -1362,7 +1377,16 @@ export async function validateGateVerify(
               });
             }
           }
-        } else await appendGateAuditLine(projectRoot, auditRecord);
+        } else await writeGateAudit(auditRecord);
+        if (!hasSigningBroker && process.env['CLEO_AGENT_ROLE']) {
+          const { pushWarning } = await import('../output.js');
+          pushWarning({
+            // @sync-invariant none:local-only diagnostic warning when no signing broker is active
+            code: 'W_AUDIT_UNSIGNED',
+            message:
+              'Gate audit entry was recorded unsigned because CLEO_SIGNING_BROKER_SOCKET is not configured. Start the signing broker (cleo orchestrate lead / warm daemon) for per-session signed audit attribution.',
+          });
+        }
         if (override.override && action !== 'reset') {
           // T1501: include sessionOverrideOrdinal in the force-bypass record.
           // T1504: include workTreeContext when the override was exempt from the cap counter.

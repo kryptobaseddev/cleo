@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import type { Task, TasksUpdateQueryParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { startTestSigningBroker } from '../../identity/__tests__/test-signing-broker.js';
 import {
   bindTestSession,
   createTestDb,
@@ -122,14 +123,19 @@ describe('updateTask', () => {
         expected: { acceptance: ['literal a|b', 'verified output', 'fresh read'] },
       },
     ];
-    for (const { input, expected } of updates) {
-      if (wrapper === 'engine') {
-        const result = await taskUpdate(env.tempDir, 'T001', input);
-        expect(result.success).toBe(true);
-      } else {
-        await tasksUpdateOp(env.tempDir, { taskId: 'T001', ...input });
+    const signingBroker = await startTestSigningBroker();
+    try {
+      for (const { input, expected } of updates) {
+        if (wrapper === 'engine') {
+          const result = await taskUpdate(env.tempDir, 'T001', input);
+          expect(result.success).toBe(true);
+        } else {
+          await tasksUpdateOp(env.tempDir, { taskId: 'T001', ...input });
+        }
+        expect(await accessor.loadSingleTask('T001')).toMatchObject(expected);
       }
-      expect(await accessor.loadSingleTask('T001')).toMatchObject(expected);
+    } finally {
+      await signingBroker.cleanup();
     }
   });
 

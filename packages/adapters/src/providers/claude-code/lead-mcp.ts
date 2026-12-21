@@ -39,6 +39,7 @@ import {
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
+import { SIGNING_ADMIN_TOKEN_ENV } from '@cleocode/contracts/signing-identity.js';
 import {
   isWorkerMcpClaudeSettings,
   WORKER_MCP_CLAUDE_IGNORE,
@@ -46,6 +47,7 @@ import {
   workerMcpClaudeSettings,
 } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
+import { SIGNING_UNSET_ENV_KEYS } from '../shared/signing-env.js';
 
 /** One Claude Code MCP server entry, kept verbatim. */
 export type McpServerEntry = Readonly<Record<string, unknown>>;
@@ -585,8 +587,17 @@ export function orcaLeadEnv(
   spawnEnv: Readonly<Record<string, string>>,
   base: NodeJS.ProcessEnv = process.env,
 ): OrcaLeadEnv {
-  const env = { HOME: base.HOME || homedir(), ...spawnEnv };
-  return { env, unset: LEAD_TRUST_ENV_KEYS.filter((key) => !(key in env)) };
+  const safeSpawnEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(spawnEnv)) {
+    // T15383: never export the broker admin token into an Orca terminal env,
+    // and drop empty-string scrub markers so they appear in `unset` instead.
+    if (key === SIGNING_ADMIN_TOKEN_ENV) continue;
+    if (SIGNING_UNSET_ENV_KEYS.includes(key) && value === '') continue;
+    safeSpawnEnv[key] = value;
+  }
+  const env = { HOME: base.HOME || homedir(), ...safeSpawnEnv };
+  const unsetKeys = [...LEAD_TRUST_ENV_KEYS, ...SIGNING_UNSET_ENV_KEYS];
+  return { env, unset: unsetKeys.filter((key) => !(key in env)) };
 }
 
 /**

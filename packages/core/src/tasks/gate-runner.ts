@@ -28,10 +28,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  closeSync,
   constants,
   existsSync,
-  lstatSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -297,15 +299,29 @@ type GateCaptureContext = ProcessCaptureOptions & { readonly admissionReserveMs:
  * the cache is then simply not used.
  */
 /**
- * Verify that `keyPath` is a regular file (never a symlink) with exact POSIX
- * mode `0o600` before reading its key material (T15383). Inlined here to keep
- * the gate-runner startup graph free of extra identity module loads (gate 39).
+ * Open `keyPath` with `O_RDONLY | O_NOFOLLOW`, verify `fstatSync` (`isFile()`
+ * and exact POSIX mode `0o600`), and read its UTF-8 hex bytes directly from
+ * the verified file descriptor (zero TOCTOU window, T15383). Inlined here to
+ * keep the gate-runner startup graph free of extra identity module loads
+ * (gate 39).
  */
-function hasSafeEvidenceKeyPermissions(keyPath: string): boolean {
-  const stats = lstatSync(keyPath);
-  if (stats.isSymbolicLink()) return false;
-  if (process.platform === 'win32') return true;
-  return (stats.mode & 0o777) === 0o600;
+function readVerifiedEvidenceCacheKeySync(keyPath: string): Buffer | null {
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = openSync(keyPath, constants.O_RDONLY | noFollow);
+  } catch {
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return null;
+    if (process.platform !== 'win32' && (stats.mode & 0o777) !== 0o600) return null;
+    const hex = readFileSync(fd, 'utf-8').trim();
+    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function loadEvidenceCacheKey(): Buffer | null {
@@ -317,10 +333,7 @@ function loadEvidenceCacheKey(): Buffer | null {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    // T15383: verify exact 0600 permissions (and reject symlinks) on every load.
-    if (!hasSafeEvidenceKeyPermissions(path)) return null;
-    const hex = readFileSync(path, 'utf-8').trim();
-    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+    return readVerifiedEvidenceCacheKeySync(path);
   } catch {
     return null;
   }
@@ -328,18 +341,11 @@ function loadEvidenceCacheKey(): Buffer | null {
 
 /**
  * Read (never create) the per-machine evidence cache key, for a read-only
- * probe (T14138). `null` when it does not exist yet, has unsafe permissions
- * (T15383), or cannot be read.
+ * probe (T14138). `null` when it does not exist yet, is a symlink, has unsafe
+ * permissions (T15383), or cannot be read.
  */
 function readEvidenceCacheKey(): Buffer | null {
-  try {
-    const path = evidenceCacheKeyPath();
-    if (!hasSafeEvidenceKeyPermissions(path)) return null;
-    const hex = readFileSync(path, 'utf-8').trim();
-    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
-  } catch {
-    return null;
-  }
+  return readVerifiedEvidenceCacheKeySync(evidenceCacheKeyPath());
 }
 
 /** What {@link probeTypedGateCache} found for one typed gate (T14138). */

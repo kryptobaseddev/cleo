@@ -21,6 +21,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { LeadDeniedTool, LeadMcpReport, LeadMode } from '@cleocode/contracts';
 import {
   E_LEAD_NO_OWNER_CHANNEL,
@@ -33,7 +34,8 @@ import type { OrcaLeadTerminal, OrcaRoutingAdapter } from '@cleocode/contracts/o
 import { type ProcessLiveness, readProcessStartTime } from '@cleocode/worktree';
 import { loadConfig } from '../config.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { getCleoDir, getProjectRoot } from '../paths.js';
+import type { SigningBrokerServerHandle } from '../identity/signing-broker.js';
+import { getCleoDir, getCleoHome, getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectory } from '../project-scope.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { endSession } from '../store/session-store.js';
@@ -336,8 +338,34 @@ export async function orchestrateLead(
     state.record = { ...held, processes: [...held.processes, lead] };
     writeLeadRecord(root, state.record);
   };
-  /** Give back what the lead held: mailbox, CLEO session (the epic claim), record. */
+  /**
+   * T15383: start an in-memory signing broker for this lead when no broker is
+   * already active. Private keys live strictly in broker RAM and are closed on
+   * lead exit or refusal.
+   */
+  let leadBroker: SigningBrokerServerHandle | null = null;
+  if (!process.env['CLEO_SIGNING_BROKER_SOCKET']) {
+    try {
+      const { startSigningBrokerServer } = await import('../identity/signing-broker.js');
+      const socketPath = join(
+        getCleoHome(),
+        'run',
+        `signing-broker-${epicId.toLowerCase()}-${process.pid}.sock`,
+      );
+      leadBroker = await startSigningBrokerServer({ socketPath });
+    } catch {
+      leadBroker = null;
+    }
+  }
+  const closeLeadBroker = async (): Promise<void> => {
+    if (!leadBroker) return;
+    const handle = leadBroker;
+    leadBroker = null;
+    await handle.close().catch(() => undefined);
+  };
+  /** Give back what the lead held: mailbox, CLEO session (the epic claim), record, broker. */
   const settle = async (endLeadSession: boolean): Promise<void> => {
+    await closeLeadBroker();
     const held = state.record;
     if (held === null) return;
     await client.release({ cli: LEAD_PROVIDER_CLI, session: sessionId });
@@ -350,6 +378,14 @@ export async function orchestrateLead(
   const spawn = options.spawn ?? orchestrateSpawnExecute;
   const result = await spawn(epicId, options.adapterId, undefined, root, 1, {
     ...(options.orca ? { orca: options.orca } : {}),
+    ...(leadBroker
+      ? {
+          signingBroker: {
+            socketPath: leadBroker.socketPath,
+            adminToken: leadBroker.adminToken,
+          },
+        }
+      : {}),
     lead: {
       deniedTools: LEAD_DENIED_TOOLS,
       sessionId,
@@ -395,6 +431,8 @@ export async function orchestrateLead(
     // The interactive spawn returns when the owner ends the session.
     await settle(true);
   } else {
+    // Detached lead: this CLI exits now so close any process-local broker handle cleanly.
+    await closeLeadBroker();
     const tempDir =
       'leadTempDir' in data && typeof data.leadTempDir === 'string' ? data.leadTempDir : null;
     const held = state.record;

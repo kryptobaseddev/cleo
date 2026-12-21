@@ -35,11 +35,20 @@ An old pending `resume:...` audit trace can be cleared by the owner using
 it cannot approve or resume execution. New traces are already resolved.
 
 When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET` and
-`CLEO_SIGNING_ADMIN_TOKEN`), `orchestrateSpawn` and `orchestrateSpawnExecute`
-provision a unique per-session Ed25519 signing identity for each spawned lead
-or worker and pass only that child's `CLEO_SIGNING_BROKER_SOCKET` and
-`CLEO_SIGNING_TOKEN` in its spawn environment — never the admin token, another
-session's token, or any private key file.
+`CLEO_SIGNING_ADMIN_TOKEN`, or passed privately from `orchestrateLead`),
+`orchestrateSpawnExecute` mints a unique in-memory Ed25519 keypair and a
+single-use, short-lived `CLEO_SIGNING_BOOTSTRAP_TOKEN` for each spawned lead or
+worker. Every spawn adapter scrubs all parent signing tokens
+(`CLEO_SIGNING_ADMIN_TOKEN`, `CLEO_SIGNING_TOKEN`, `CLEO_SIGNING_BOOTSTRAP_TOKEN`)
+before launching a child, and `orchestrateSpawn` never emits signing tokens in
+JSON `worktreeEnv`, argv, or logs. The child exchanges its bootstrap token once
+over the broker's `0o600` Unix socket to bind its OS peer `(pid, uid)` and
+receive a short-lived session token; audit and severity signing fail closed
+(`E_SIGNING_BROKER_REQUIRED`) when no broker is active rather than falling back
+to `.cleo/keys/cleo-identity.json`. Honest limit: when agents share one OS user,
+a separate OS user per agent remains the only hard isolation guarantee; this
+enforces fail-closed signing, in-memory-only broker keys, peer-bound one-time
+exchange, and child token hygiene.
 
 Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
 Orca automatically when the local runtime proves the session's coordinator

@@ -24,13 +24,7 @@ import { dirname, resolve as resolvePath } from 'node:path';
 
 import type { GateEvidence } from '@cleocode/contracts';
 import type { SessionIdentityLookup } from '@cleocode/contracts/signing-identity.js';
-import {
-  type AgentIdentity,
-  type AuditSignature,
-  getCleoIdentity,
-  signAuditLine,
-  verifyAuditLine,
-} from '../identity/cleo-identity.js';
+import { type AuditSignature, verifyAuditLine } from '../identity/cleo-identity.js';
 import type { SigningBrokerClient } from '../identity/signing-broker.js';
 
 /**
@@ -229,22 +223,22 @@ function canonicalJson(record: GateAuditRecord): string {
 /**
  * Append a cryptographically-signed line to `.cleo/audit/gates.jsonl`.
  *
- * The on-disk line contains the same fields as {@link appendGateAuditLine}
- * plus a `_sig` envelope. When a {@link SigningBrokerClient} is passed — or
- * `CLEO_SIGNING_BROKER_SOCKET` and `CLEO_SIGNING_TOKEN` are present in the
- * environment (T15383) — the broker signs with the calling session's own key
- * (refusing any record whose `sessionId` disagrees with the bound token) and
- * stamps `{ sig, pub, sessionId, agentId, role, mode, signedAt }` onto `_sig`.
+ * Signs strictly through the active signing broker (either an explicit
+ * {@link SigningBrokerClient} or `resolveBrokerClientFromEnv()`). **Fails
+ * closed** with `E_SIGNING_BROKER_REQUIRED` when no broker is available —
+ * NEVER falls back to the shared `.cleo/keys/cleo-identity.json` project key
+ * (T15383).
  *
- * Backwards compatibility: when no broker is configured (or an explicit
- * {@link AgentIdentity} is passed), falls back to the persisted project key
- * (whose `0o600` permissions are verified on every load). Consumers that
- * encounter entries without `_sig` MUST treat them as valid-but-unsigned.
+ * When `record.sessionId` is non-null, the broker enforces that it matches the
+ * calling session's authenticated bound token (`E_SIGNING_SESSION_MISMATCH`),
+ * and stamps `{ sig, pub, sessionId, agentId, role, mode: 'raw', signedAt }`
+ * onto `_sig`.
  *
  * @param projectRoot - Absolute path to the project root.
  * @param record - Audit record to sign and append.
- * @param signer - Optional pre-loaded {@link AgentIdentity} or {@link SigningBrokerClient}.
+ * @param signer - Optional explicit {@link SigningBrokerClient} (defaults to env broker).
  * @returns The signature envelope that was attached.
+ * @throws {@link SigningBrokerError} (`E_SIGNING_BROKER_REQUIRED`) when no broker is active.
  *
  * @task T947
  * @task T15383
@@ -253,46 +247,35 @@ function canonicalJson(record: GateAuditRecord): string {
 export async function appendSignedGateAuditLine(
   projectRoot: string,
   record: GateAuditRecord,
-  signer?: AgentIdentity | SigningBrokerClient,
+  signer?: SigningBrokerClient,
 ): Promise<AuditSignature> {
   const canonical = canonicalJson(record);
-  let signature: AuditSignature;
+  const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
+    '../identity/signing-broker.js'
+  );
 
-  const isExplicitBrokerClient =
-    signer !== undefined &&
-    typeof signer === 'object' &&
-    'socketPath' in signer &&
-    typeof (signer as { socketPath?: unknown }).socketPath === 'string';
-  const hasBrokerEnv =
-    signer === undefined &&
-    Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET'] && process.env['CLEO_SIGNING_TOKEN']);
-
-  let brokerClient: SigningBrokerClient | null = null;
-  if (isExplicitBrokerClient) {
-    brokerClient = signer as SigningBrokerClient;
-  } else if (hasBrokerEnv) {
-    const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
-    brokerClient = resolveBrokerClientFromEnv();
+  const brokerClient = signer ?? resolveBrokerClientFromEnv();
+  if (brokerClient === null) {
+    // @sync-invariant none:local-only fail-closed broker signing guard is device-local
+    throw new SigningBrokerError(
+      'E_SIGNING_BROKER_REQUIRED',
+      'E_SIGNING_BROKER_REQUIRED: refusing to sign gate audit record without an active signing broker; never falling back to the shared .cleo/keys/cleo-identity.json project key. Fix: start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and authenticate this session via CLEO_SIGNING_BROKER_SOCKET and CLEO_SIGNING_BOOTSTRAP_TOKEN.',
+    );
   }
 
-  if (brokerClient !== null) {
-    const envSig = await brokerClient.sign(canonical, {
-      mode: 'raw',
-      ...(record.sessionId !== null ? { expectedSessionId: record.sessionId } : {}),
-    });
-    signature = {
-      sig: envSig.sig,
-      pub: envSig.pub,
-      sessionId: envSig.sessionId,
-      agentId: envSig.agentId,
-      role: envSig.role,
-      mode: envSig.mode,
-      signedAt: envSig.signedAt,
-    };
-  } else {
-    const id = (signer as AgentIdentity | undefined) ?? (await getCleoIdentity(projectRoot));
-    signature = await signAuditLine(id, canonical);
-  }
+  const envSig = await brokerClient.sign(canonical, {
+    mode: 'raw',
+    ...(record.sessionId !== null ? { expectedSessionId: record.sessionId } : {}),
+  });
+  const signature: AuditSignature = {
+    sig: envSig.sig,
+    pub: envSig.pub,
+    sessionId: envSig.sessionId,
+    agentId: envSig.agentId,
+    role: envSig.role,
+    mode: envSig.mode,
+    signedAt: envSig.signedAt,
+  };
 
   const signed: SignedGateAuditRecord = { ...record, _sig: signature };
 
@@ -414,6 +397,13 @@ export async function verifyAuditHistory(
     attributionFailures: [],
   };
   const lines = raw.split('\n').filter((l) => l.length > 0);
+  // Auto-resolve the live signing broker registry when present in env (T15383),
+  // so callers without explicit wiring still verify session attribution.
+  let registry: SessionIdentityLookup | undefined = options.registry;
+  if (registry === undefined && process.env['CLEO_SIGNING_BROKER_SOCKET']) {
+    const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+    registry = resolveBrokerClientFromEnv() ?? undefined;
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -440,12 +430,12 @@ export async function verifyAuditHistory(
       const record = rest as GateAuditRecord;
       const canonical = canonicalJson(record);
 
-      if (options.registry !== undefined) {
+      if (registry !== undefined) {
         const { attributeSignatureWithRegistry } = await import('../identity/signing-broker.js');
         const attribution = await attributeSignatureWithRegistry(
           canonical,
           _sig!,
-          options.registry,
+          registry,
           record.sessionId ?? undefined,
         );
         if (attribution.attributed) {

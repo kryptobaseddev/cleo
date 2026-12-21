@@ -9,13 +9,23 @@
  * @task T947
  */
 
-import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   KeyFilePermissionError,
+  readVerifiedKeyFile,
+  readVerifiedKeyFileSync,
   verifyKeyFilePermissions,
   verifyKeyFilePermissionsSync,
 } from '../key-permissions.js';
@@ -244,5 +254,27 @@ describeIfLoaded('cleo-identity (T947)', () => {
       previousMode: 0o600,
       currentMode: 0o600,
     });
+  });
+
+  it('AC3: refuses non-regular files (directories) and never overwrites on non-ENOENT errors', async () => {
+    if (mod === null || process.platform === 'win32') return;
+    const keyPath = mod.getCleoIdentityPath(tmpDir);
+    mkdirSync(keyPath, { recursive: true, mode: 0o700 });
+    chmodSync(keyPath, 0o600);
+
+    await expect(verifyKeyFilePermissions(keyPath)).rejects.toMatchObject({
+      code: 'E_KEY_NOT_REGULAR_FILE',
+    });
+    expect(() => verifyKeyFilePermissionsSync(keyPath)).toThrow(KeyFilePermissionError);
+    await expect(readVerifiedKeyFile(keyPath)).rejects.toMatchObject({
+      code: 'E_KEY_NOT_REGULAR_FILE',
+    });
+    expect(() => readVerifiedKeyFileSync(keyPath)).toThrow(KeyFilePermissionError);
+
+    // getCleoIdentity MUST propagate the non-ENOENT error and NEVER overwrite the path.
+    await expect(mod.getCleoIdentity(tmpDir)).rejects.toMatchObject({
+      code: 'E_KEY_NOT_REGULAR_FILE',
+    });
+    expect(statSync(keyPath).isDirectory()).toBe(true);
   });
 });
