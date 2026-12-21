@@ -337,20 +337,6 @@ export type {
   TransferResult,
   TransferScope,
 } from './transfer-types.js';
-export type {
-  RestoreUnregisteredProjectResult,
-  UnregisterProjectReceipt,
-  UnregisterProjectSnapshot,
-  UnregisterWithReceiptOptions,
-} from './unregister-receipt.js';
-// Reversible project unregister receipts (T15340)
-export {
-  restoreUnregisteredProject,
-  UNREGISTER_RECEIPT_ACTION,
-  UNREGISTER_ROLLBACK_ACTION,
-  UnregisterReceiptError,
-  unregisterProjectWithReceipt,
-} from './unregister-receipt.js';
 // User-profile CRUD SDK (T1078)
 export {
   getUserProfileTrait,

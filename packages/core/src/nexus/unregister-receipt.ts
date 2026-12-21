@@ -178,6 +178,7 @@ export async function unregisterProjectWithReceipt(
   const receiptPath = join(receiptDir, `unregister-receipt-${receiptId}.json`);
 
   const snapshot = db.transaction(
+    // @sync-invariant none:local-only single-project unregister snapshots and deletes only the named projectId inside one IMMEDIATE transaction
     (tx): UnregisterProjectSnapshot => {
       const registry = tx
         .select()
@@ -386,6 +387,7 @@ export async function restoreUnregisteredProject(
   const rollbackReceiptId = randomUUID();
 
   const restored = db.transaction(
+    // @sync-invariant none:local-only single-project receipt rollback restores the exact before-image rows inside one IMMEDIATE transaction
     (tx) => {
       const existing = tx
         .select({ projectId: projectRegistry.projectId })
