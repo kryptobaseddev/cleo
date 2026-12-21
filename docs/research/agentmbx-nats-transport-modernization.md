@@ -1,9 +1,3 @@
----
-slug: agentmbx-nats-transport-modernization
-type: research
-blobSha: ffa8df1f38393011c7a2e6e9b826eba2701cc84c618d2667f6216a6c63f9e2fd
-createdAt: 2026-12-21T02:48:50.544Z
----
 # AgentMBX and NATS transport modernization inventory
 
 ## Summary
@@ -17,7 +11,7 @@ NATS contributes architectural patterns, not a runtime dependency: separate ephe
 - **Source evidence:** file and symbol references in cleocode and agentmbx checkouts listed below.
 - **Maintainer evidence:** agentmbx-lead message 01MAAQQEE2TQJX7JQGACTK1TYF accepted the ownership split and supplied approximate CLI/daemon costs.
 - **Live observation:** AgentMBX 0.5.92 on macOS arm64 reported a reachable daemon, 41 relayed and 39 in-process MCP sessions, connector skew, stranded backlogs, one unreachable LAN peer, and one relay delivery awaiting receipt. `agentmbx doctor --json` exited 2 because warnings exist; this is a diagnostic observation, not a clean bill of health.
-- **Runtime performance evidence:** none yet from this lane. The first unchanged synthetic benchmark did not start because CLEO returned exit 75, `E_RESOURCE_EXTERNAL_PRESSURE`, after 120 seconds. Memory pressure was 29.34 against resume threshold 15, dominated by external processes. No speedup is claimed from that attempt.
+- **Runtime performance evidence:** the unchanged local baseline and T929 checkpoint are recorded below with artifact hashes, versions, workloads, and independent review. The first attempted synthetic benchmark did not start because CLEO returned exit 75, `E_RESOURCE_EXTERNAL_PRESSURE`, after 120 seconds; later admitted runs produced the recorded results. No 100x speedup or cloud/edge result is claimed.
 
 ## Current message architecture
 
@@ -84,7 +78,7 @@ A successful response echoes the correlation id and returns data byte-identical 
 1. CLEO pays Node startup, module loading, SQLite open, and process teardown for each ordinary CLI operation. Maintainer measurements are approximately 130 ms for `--version`, 400 ms for a real command, and under 1 ms for an equivalent daemon answer. These numbers motivate measurement; they are not this lane's benchmark result.
 2. `mbx_reply` lacks an idempotency key. A timed-out send has an unknown outcome, so callers must inspect thread/receipt state rather than blindly resend.
 3. Durable consumer progress, backlog floor, and acknowledgement visibility need the T928 contract. T928 implementation and two-host conformance belong to their existing owners.
-4. No joint end-to-end send-to-notify benchmark or catch-up-time-versus-backlog benchmark exists yet.
+4. The baseline now covers local direct/group delivery, notification latency, and 10,000-item replay with token accounting. Equivalent daemon comparisons, catch-up latency-versus-backlog runs, and cloud/two-host measurements remain open.
 5. Large historical backlogs need reversible archive behavior (AgentMBX T927). Resume-time provenance failures are tracked separately in AgentMBX T914.
 6. Since T913 (0.5.91+), forwarded and owner-transferred mail never wakes, never counts as needs-reply, and is never auto-acked; counts split live from forwarded mail. Stranded personas, reversible archive, and remaining live-backlog accounting still need reliability coverage.
 7. Group routing exists through fan-out and role/task/project addresses, but durable group/thread membership, per-member progress, and portable group catch-up need explicit conformance coverage.
@@ -147,14 +141,14 @@ The durable store, signed envelope, relay, persona, replay, and task-coordinatio
 ## Sources
 
 - CLEO: packages/core/src/orchestrate/agentmbx.ts; packages/core/src/sessions/resume-intent.ts; packages/core/src/sessions/resume-board.ts; packages/core/src/orchestrate/lead.ts; packages/core/src/orchestration/lead-command-runner.ts; packages/core/src/orchestrate/orca-execution.ts; packages/core/src/cloud/nexus-agentmbx-link.ts; packages/core/src/cloud/nexus-host-presence.ts; packages/runtime/src/gateway/mcp/cleo-rpc-agentmbx.ts; packages/runtime/src/gateway/mcp/cleo-rpc-relay-direct.ts; docs/adr/adr-100-cleo-and-agentmbx-joint-architecture.md.
-- AgentMBX: src/core.ts; src/node.ts; src/store.ts; src/mcp-relay.ts; src/sync-daemon.ts; src/relay-v2.ts; src/relay-stateless.ts; src/replay.ts; src/catchup.ts; src/task-coord.ts; scripts/benchmark-mailbox.mjs; scripts/bench-prompt-hook.mjs; scripts/bench-mcp-writes.mjs.
+- AgentMBX: src/core.ts; src/node.ts; src/store.ts; src/mcp-relay.ts; src/sync-daemon.ts; src/relay-v2.ts; src/relay-stateless.ts; src/replay.ts; src/catchup.ts; src/task-coord.ts; scripts/benchmark-mailbox.mjs; scripts/bench-prompt-hook.mjs; scripts/bench-mcp-writes.mjs; AgentMBX PR #522 (T929 daemon RPC).
 - NATS: https://nats.io/ ; https://docs.nats.io/concepts/jetstream ; https://docs.nats.io/learn/jetstream/pull-consumers ; https://docs.nats.io/learn/topologies/leaf-nodes .
-- Maintainer coordination: AgentMBX messages 01MAAQ7CE6JY7VSS4C2PVQAEBJ, 01MAAQQEE2TQJX7JQGACTK1TYF, 01MAAQWYSTHEM04N1A84GK9WQS, and 01MAAR469RTH5HC1NZB8H1JPRH; CLEO coordination message 01MAAQ8ES81PX0G7NQ01SXVQFR.
+- Maintainer coordination: AgentMBX messages 01MAAQ7CE6JY7VSS4C2PVQAEBJ, 01MAAQQEE2TQJX7JQGACTK1TYF, 01MAAQWYSTHEM04N1A84GK9WQS, and 01MAAR469RTH5HC1NZB8H1JPRH; CLEO coordination message 01MAAQ8ES81PX0G7NQ01SXVQFR; independent replay receipt f4ac1b29.
 
 ## Measured baseline and T929 checkpoint
 
 The unchanged CLEO baseline is PR #3359 head 9fa9fb5c1, with artifact SHA-256 0481101f6c96894f945292ada80158fcc967db22be97a813160ec9d561e6d596. On an Apple M5 Pro with Node 26.12.1, AgentMBX 0.5.92, 10 runs, 1 KiB payloads, 1,000-message backlog and 10,000-message history, direct p95 is 624.375 ms, group p95 435.905 ms and notification p95 145.693 ms. Full replay verified 10,011 stable IDs and exact bodies, including 10,000 required facts, with 5,831,424 cl100k input tokens. Independent replay passed and all five baseline criteria have non-author verdicts. These are baseline measurements, not a claimed improvement.
 
-T929 head 4081046e20240aa9d3cd94c401361727e32c573d also passed the isolated CLEO direct/group adapter integration with no CLI fallback. Its own 30-run benchmark reports RPC versus CLI p95: version 0.2/147.5 ms, identity.list 0.7/186.8 ms, agents 0.3/192.0 ms, status 51.7/187.5 ms, leased inbox 190.4/329.4 ms and leased send 168.1/406.5 ms. Thus send is 2.42x and status 3.63x, while 100x remains open. Peer lookup, ancestry/lease inspection, store/statement reuse and the send transaction are the next profiling targets.
+T929 head 4081046e20240aa9d3cd94c401361727e32c573d also passed the isolated CLEO direct-send adapter integration with no CLI fallback; that fixture does not exercise group RPC. Its own 30-run benchmark reports RPC versus CLI p95: version 0.2/147.5 ms, identity.list 0.7/186.8 ms, agents 0.3/192.0 ms, status 51.7/187.5 ms, leased inbox 190.4/329.4 ms and leased send 168.1/406.5 ms. Thus send is 2.42x and status 3.63x, while 100x remains open. Peer lookup, ancestry/lease inspection, store/statement reuse and the send transaction are the next profiling targets.
 
 Cloud and two-host edge performance remain unmeasured; no network floor or deployment claim is inferred. The durable adapter comparison must use the unchanged baseline workload and retain full replay and recall checks.
