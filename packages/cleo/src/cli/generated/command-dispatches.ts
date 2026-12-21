@@ -1493,7 +1493,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
     dispatches: [],
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
@@ -1566,6 +1566,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'session.find',
       'session.gc',
       'session.handoff.show',
+      'session.job.hold',
+      'session.job.release',
       'session.lint',
       'session.list',
       'session.record.assumption',

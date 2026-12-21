@@ -1209,6 +1209,27 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'job.list',
+    description:
+      'Inspect local registered jobs, process state and restart holds. Use id for one job.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'id', type: 'string', required: false, description: 'Registered job id' },
+      {
+        name: 'gone',
+        type: 'boolean',
+        required: false,
+        description: 'Only jobs whose process is gone, including held jobs',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'board',
     description:
       'Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.',
@@ -4621,6 +4642,48 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.hold',
+    description:
+      'Withhold a local job from restart suggestions until explicitly released. Leaves the process alone.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why to wait and what to verify before release, up to 300 characters',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.release',
+    description:
+      'Clear the observed local restart hold after verifying its condition. Does not start a process.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'holdId'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'holdId',
+        type: 'string',
+        required: true,
+        description: 'The current restartHold.id from session job list',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T9975 — per-agent session isolation: adopt rebinds env to a specific session.
   {

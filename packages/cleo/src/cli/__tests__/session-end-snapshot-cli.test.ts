@@ -73,7 +73,13 @@ function cli(args: string[], extraEnv: NodeJS.ProcessEnv = {}): { json: CliEnvel
 /** Minimal LAFS envelope shape read by this test. */
 interface CliEnvelope {
   success: boolean;
-  data?: { id?: string; sessionId?: string; ended?: boolean };
+  data?: {
+    id?: string;
+    sessionId?: string;
+    ended?: boolean;
+    job?: { id: string };
+    restartHold?: { id: string };
+  };
 }
 
 /** Start a session and return its id. */
@@ -132,6 +138,43 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     await waitFor(() => !existsSync(join(backupDir(), '.snapshot-gate.lock')), 30_000);
     rmSync(sandbox, { recursive: true, force: true });
   });
+
+  it('T15364: cold CLI processes retain an unknown-PID hold without inheriting the session', () => {
+    env.CLEO_WARM = '0';
+    const session = startSession('job-owner');
+    const job = ['session', 'job'];
+    const added = cli(
+      [...job, 'add', '--command', 'watch', '--purpose', 'deploy', '--restart', 'check first'],
+      { CLEO_SESSION_ID: session },
+    );
+    const id = added.json.data?.job?.id;
+    if (!id) throw new Error(JSON.stringify(added.json));
+    const reason = 'Wait for the release';
+    const held = cli([...job, 'hold', id, '--reason', reason], { CLEO_SESSION_ID: session });
+    const holdId = held.json.data?.restartHold?.id;
+    if (!holdId) throw new Error(JSON.stringify(held.json));
+
+    // Each lookup and release starts a separate CLI with no original agent or session key.
+    expect(cli(['briefing']).json.data).toMatchObject({
+      resume: {
+        registeredJobs: {
+          counts: { held: 1, unknown: 0 },
+          preview: [{ id, state: 'unknown', holdReason: reason }],
+        },
+      },
+    });
+    expect(cli([...job, 'list', '--id', id]).json.data).toMatchObject({
+      jobs: [{ id, state: 'unknown', restartHold: { id: holdId, reason } }],
+    });
+    expect(cli([...job, 'release', id, '--hold-id', holdId]).json.data).toMatchObject({
+      id,
+      released: holdId,
+    });
+    expect(cli(['resume', '--limit', '1', '--no-prs', '--no-mbx']).json.data).toMatchObject({
+      summary: { registeredJobs: { counts: { held: 0, unknown: 1 } } },
+      stoppedJobs: [],
+    });
+  }, 90_000);
 
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');

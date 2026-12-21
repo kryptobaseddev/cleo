@@ -1812,6 +1812,43 @@ export type QuerySessionHandoffShowResponses = {
 
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
+export type QuerySessionJobListData = {
+    body?: {
+        /**
+         * Registered job id
+         */
+        id?: string;
+        /**
+         * Only jobs whose process is gone, including held jobs
+         */
+        gone?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.list';
+};
+
+export type QuerySessionJobListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionJobListResponse = QuerySessionJobListResponses[keyof QuerySessionJobListResponses];
+
 export type QuerySessionBoardData = {
     body?: {
         /**
@@ -7197,6 +7234,80 @@ export type MutateSessionRecordAssumptionResponses = {
 };
 
 export type MutateSessionRecordAssumptionResponse = MutateSessionRecordAssumptionResponses[keyof MutateSessionRecordAssumptionResponses];
+
+export type MutateSessionJobHoldData = {
+    body: {
+        /**
+         * Registered job id
+         */
+        id: string;
+        /**
+         * Why to wait and what to verify before release, up to 300 characters
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.hold';
+};
+
+export type MutateSessionJobHoldResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionJobHoldResponse = MutateSessionJobHoldResponses[keyof MutateSessionJobHoldResponses];
+
+export type MutateSessionJobReleaseData = {
+    body: {
+        /**
+         * Registered job id
+         */
+        id: string;
+        /**
+         * The current restartHold.id from session job list
+         */
+        holdId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.release';
+};
+
+export type MutateSessionJobReleaseResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionJobReleaseResponse = MutateSessionJobReleaseResponses[keyof MutateSessionJobReleaseResponses];
 
 export type MutateSessionAdoptData = {
     body?: {
