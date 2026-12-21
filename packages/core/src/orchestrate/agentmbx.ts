@@ -408,7 +408,7 @@ export function createAgentMbxClient(
           const result = await rpc.call(rpcCall);
           if (result.ok) {
             const value = JSON.stringify(result.data);
-            if (value === undefined) throw new Error('AgentMBX RPC returned non-JSON data');
+            if (value === undefined) throw new Error('AgentMBX RPC returned non-JSON data'); // @sync-invariant none:input-shape non-JSON RPC data is rejected before CLEO state changes
             return { ok: true, value };
           }
           const sameKeySend =

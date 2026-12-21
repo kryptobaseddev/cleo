@@ -117,11 +117,11 @@ function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
 
 function parseResponse(encoded: string, id: string): MbxRpcResult {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
-    throw new Error('AgentMBX RPC returned invalid base64');
+    throw new Error('AgentMBX RPC returned invalid base64'); // @sync-invariant none:input-shape AgentMBX response validation does not mutate CLEO state
   }
   const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
   if (!isRecord(value) || value['v'] !== 1 || value['id'] !== id) {
-    throw new Error('AgentMBX RPC returned a version or correlation mismatch');
+    throw new Error('AgentMBX RPC returned a version or correlation mismatch'); // @sync-invariant none:input-shape correlation validation does not mutate CLEO state
   }
   if (value['ok'] === true) return { ok: true, data: value['data'] };
   if (value['ok'] === false && isRecord(value['error'])) {
@@ -140,7 +140,7 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
       };
     }
   }
-  throw new Error('AgentMBX RPC returned a malformed response');
+  throw new Error('AgentMBX RPC returned a malformed response'); // @sync-invariant none:input-shape malformed responses do not mutate CLEO state
 }
 
 /** Create a client for the AgentMBX daemon's one-request-per-connection MBXRPC1 socket. */
@@ -166,7 +166,7 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
     );
     const line = Buffer.from(`MBXRPC1 ${request.toString('base64')}\n`, 'utf8');
     if (line.byteLength > MAX_REQUEST_BYTES) {
-      return Promise.reject(new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit'));
+      return Promise.reject(new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit')); // @sync-invariant none:input-shape oversized requests are refused before socket writes
     }
     return new Promise<MbxRpcResult>((resolve, reject) => {
       const socket = connect(socketPath);
@@ -181,14 +181,14 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         else if (result) resolve(result);
       };
       const timer = setTimeout(() => {
-        finish(new Error(`AgentMBX RPC ${input.verb} timed out`));
+        finish(new Error(`AgentMBX RPC ${input.verb} timed out`)); // @sync-invariant none:local-only socket timeout handling does not mutate CLEO state
       }, input.timeoutMs ?? defaultTimeout);
       socket.once('connect', () => socket.end(line));
       socket.on('data', (chunk: Buffer) => {
         if (settled) return;
         response = Buffer.concat([response, chunk]);
         if (response.byteLength > maxResponseBytes) {
-          finish(new Error('AgentMBX RPC response exceeded the output budget'));
+          finish(new Error('AgentMBX RPC response exceeded the output budget')); // @sync-invariant none:input-shape oversized responses are discarded before parsing
           return;
         }
         const end = response.indexOf(0x0a);
@@ -197,12 +197,12 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         try {
           finish(undefined, parseResponse(encoded, id));
         } catch (error) {
-          finish(error instanceof Error ? error : new Error(String(error)));
+          finish(error instanceof Error ? error : new Error(String(error))); // @sync-invariant none:input-shape parser failures are converted before any CLEO mutation
         }
       });
       socket.once('error', (error) => finish(error));
       socket.once('end', () => {
-        if (!settled) finish(new Error(`AgentMBX RPC ${input.verb} returned no response`));
+        if (!settled) finish(new Error(`AgentMBX RPC ${input.verb} returned no response`)); // @sync-invariant none:local-only socket EOF handling does not mutate CLEO state
       });
     });
   };
