@@ -168,14 +168,15 @@ const allVerbs = [
 ] as const;
 
 function adapterFixture(result: MbxRpcResult | Error, supported = true) {
+  const call = vi.fn(async (_call: MbxRpcCall): Promise<MbxRpcResult> => {
+    if (result instanceof Error) throw result;
+    return result;
+  });
   const rpc: MbxRpcClient = {
     capabilities: vi.fn(async () =>
       supported ? { agentmbx: '0.5.93', rpc: [1], verbs: [...allVerbs] } : null,
     ),
-    call: vi.fn(async (_call: MbxRpcCall): Promise<MbxRpcResult> => {
-      if (result instanceof Error) throw result;
-      return result;
-    }),
+    call,
   };
   const runner = vi.fn<MbxRunner>(async (args) => ({
     missing: false,
@@ -191,7 +192,7 @@ function adapterFixture(result: MbxRpcResult | Error, supported = true) {
             : {},
     ),
   }));
-  return { rpc, runner };
+  return { rpc, runner, call };
 }
 
 describe('AgentMbxClient RPC transport', () => {
@@ -350,5 +351,29 @@ describe('AgentMbxClient RPC transport', () => {
       expect(status.ok).toBe(false);
       expect(fixture.runner).not.toHaveBeenCalled();
     }
+  });
+
+  it('carries the provider session through both RPC and CLI send arguments', async () => {
+    const fixture = adapterFixture({
+      ok: false,
+      code: 'E_BUSY',
+      message: 'busy',
+      outcome: 'none',
+    });
+    const client = createAgentMbxClient(fixture.runner, fixture.rpc);
+    await client.send({
+      as: 'a',
+      to: 'b',
+      subject: 's',
+      body: 'b',
+      session: { cli: 'claude', session: 's1' },
+    });
+    expect(fixture.call).toHaveBeenCalledWith({
+      verb: 'send',
+      args: expect.objectContaining({ cli: 'claude', session: 's1' }),
+    });
+    expect(fixture.runner.mock.calls[0]?.[0]).toEqual(
+      expect.arrayContaining(['--cli', 'claude', '--session', 's1']),
+    );
   });
 });

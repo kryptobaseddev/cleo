@@ -85,6 +85,8 @@ export interface MbxSendInput {
   subject: string;
   /** Message body (`-m`). */
   body: string;
+  /** Provider session that owns the sending mailbox. */
+  session?: MbxSession;
   /** Message kind. Default `message`. */
   kind?: MbxKind;
   /** Thread parent (`--reply-to`). */
@@ -457,6 +459,7 @@ export function createAgentMbxClient(
           input.body,
           ...(input.replyTo ? ['--reply-to', input.replyTo] : []),
           ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
+          ...sessionArgs(input.session),
           '--json',
         ],
         {
@@ -469,6 +472,8 @@ export function createAgentMbxClient(
             body: input.body,
             reply_to: input.replyTo,
             idempotency_key: input.idempotencyKey,
+            cli: input.session?.cli,
+            session: input.session?.session,
           },
         },
       );
