@@ -269,8 +269,9 @@ describe('T15342: verify ownership before offering a restart', () => {
       commands: ['cleo claim show T9002'],
     });
     expect(board.summary.respawn).toEqual([]);
-    expect(board.respawn?.[0]).toMatchObject({
+    expect(board.respawn[0]).toMatchObject({
       taskId: 'T9002',
+      reason: 'holder-unverified',
       spawn: null,
       checkClaim: 'cleo claim show T9002',
     });
@@ -299,13 +300,29 @@ describe('T15342: verify ownership before offering a restart', () => {
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
       expect(board.tasks.items.find((t) => t.id === 'T9002')?.spawn).toBeNull();
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
-      expect(board.respawn[0]?.checkClaim).toBe('cleo claim show T9002');
+      expect(board.respawn[0]).toMatchObject({
+        reason: 'holder-unverified',
+        checkClaim: 'cleo claim show T9002',
+        spawn: null,
+      });
     }
     expect((await computeResumeSummary(root)).respawn).toEqual([]);
     const { computeBriefing } = await import('../briefing.js');
     const briefing = await computeBriefing(root, {});
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
+  });
+  it('does not infer that a missing holder stopped when the lease lapsed', async () => {
+    const db = getNativeTasksDb(root)!;
+    db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_missing' WHERE id='T9002'").run();
+    const board = await computeResumeBoard(root, options);
+    expect(board.respawn[0]).toMatchObject({
+      taskId: 'T9002',
+      reason: 'holder-unverified',
+      checkClaim: 'cleo claim show T9002',
+      spawn: null,
+    });
+    expect(board.summary.respawn).toEqual([]);
   });
   it('refuses ambiguous expiry and a still-live lease even when the holder row says ended', async () => {
     const db = getNativeTasksDb(root)!;

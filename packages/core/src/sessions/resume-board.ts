@@ -1474,15 +1474,15 @@ export function recoveryClaims(
 
 /** The same ownership gate applies to a paused row, the summary and the command list. */
 function respawnOf(row: PageRow, now: string, incomplete?: 'deadline' | 'failed'): ResumeRespawn {
+  let reason: ResumeRespawn['reason'] = 'holder-unverified';
+  if (!incomplete && row.ended) {
+    reason = expired(row.lease_expires_at, now) ? 'lease-expired' : 'session-ended';
+  }
   return {
     taskId: row.id,
     agentId: row.claimed_by_agent,
     sessionId: row.claimed_by_session ?? '',
-    reason: expired(row.lease_expires_at, now)
-      ? 'lease-expired'
-      : row.ended
-        ? 'session-ended'
-        : 'holder-unverified',
+    reason,
     ...(canRestart(row, now, incomplete)
       ? { spawn: spawnCommand(row.id) }
       : { spawn: null, checkClaim: checkClaim(row.id) }),

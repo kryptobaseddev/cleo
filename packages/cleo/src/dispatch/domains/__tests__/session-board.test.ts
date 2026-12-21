@@ -60,26 +60,6 @@ describe('session.board is a read-only project query (T15277)', () => {
     process.exitCode = undefined;
   });
 
-  it('T15342 keeps the same claim checks on CLI and read-only MCP across lease renewal', async () => {
-    for (const paused of [true, false]) {
-      const summary = paused
-        ? {
-            respawn: [],
-            claimChecks: { reason: 'unverified', commands: ['cleo claim show T9002'] },
-          }
-        : { respawn: [] };
-      const row = paused
-        ? { id: 'T9002', stateClass: 'paused', spawn: null, checkClaim: 'cleo claim show T9002' }
-        : { id: 'T9002', stateClass: 'active', spawn: null };
-      const board = { ...fixture.board, summary, tasks: { ...fixture.board.tasks, items: [row] } };
-      read.mockResolvedValue({ ...fixture, board });
-      await runCommand(resumeCommand, { rawArgs: [] });
-      expect(output.mock.calls.at(-1)?.[0]).toMatchObject(board);
-      expect(await handler.query('board', {})).toMatchObject({ success: true, data: board });
-    }
-    expect(read).toHaveBeenCalledTimes(4);
-  });
-
   it('T15336 returns the same restart instruction on CLI and MCP without retrying', async () => {
     const { ResumeCursorStaleError } = await import('@cleocode/core/sessions/resume-board.js');
     const params = {

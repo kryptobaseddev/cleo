@@ -198,7 +198,8 @@ export const unclaimCommand = defineCommand({
       ...(taskId ? { taskIds: [taskId] } : {}),
     };
     if (args['dry-run'] === true) {
-      cliOutput(await listUnownedClaims(getProjectRoot(), options), {
+      const { recoveryClaims } = await import('@cleocode/core/sessions/resume-board.js');
+      cliOutput(recoveryClaims(await listUnownedClaims(getProjectRoot(), options)), {
         command: 'unclaim',
         operation: 'tasks.unclaim',
       });
