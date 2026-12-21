@@ -12,8 +12,8 @@
  *   1. validates the {@link CleoRpcRequest} envelope shape;
  *   2. applies the SAME default-deny `mcpExposed` filter as stdio MCP
  *      ({@link exposedOperations}) AND an explicit remote allowlist
- *      ({@link CLEO_RPC_REMOTE_OPERATIONS}: 51 `tasks` / `check` / `pipeline`
- *      lifecycle and planning ops), so `sentient.*` is never remotely invokable;
+ *      ({@link CLEO_RPC_REMOTE_OPERATIONS}). Nexus separately limits the tools
+ *      it publishes. Check both lists with `scripts/check-nexus-catalog.mjs`;
  *   3. pins org and project: both `expectedOrgId` and `expectedProjectId` are
  *      required at construction and every caller must match;
  *   4. rejects `params` keys the registry does not declare, params on
