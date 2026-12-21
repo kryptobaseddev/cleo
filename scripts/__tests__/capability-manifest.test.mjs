@@ -1,7 +1,13 @@
 /** @task T15399 */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { checkCapabilities, pack, treeEntries } from '../capability-manifest.mjs';
+import {
+  checkCapabilities,
+  fromGit,
+  pack,
+  parseManifestArgs,
+  treeEntries,
+} from '../capability-manifest.mjs';
 
 const before = new Set(['cli:resume', 'cli:briefing']);
 const after = new Set(['cli:briefing']);
@@ -9,6 +15,23 @@ const record = { task: 'T15399', reason: 'Consolidated entry route', successor: 
 const retiring = (value) => pack(before, { 'cli:resume': value });
 
 describe('capability inventory', () => {
+  it('distinguishes a committed snapshot from an unresolved base', () => {
+    expect(fromGit('HEAD')).toMatchObject({ version: 1, entries: { cli: expect.any(Array) } });
+    expect(() => fromGit('refs/heads/__missing_capability_fixture__')).toThrow();
+  });
+
+  it('defaults to checking and only writes on request', () => {
+    expect(parseManifestArgs([])).toEqual({});
+    expect(parseManifestArgs(['--base', 'HEAD', '--json', '--write'])).toEqual({
+      base: 'HEAD',
+      json: true,
+      write: true,
+    });
+    for (const args of [['--base'], ['--base='], ['--base', '--write'], ['--writ'], ['HEAD']]) {
+      expect(() => parseManifestArgs(args)).toThrow();
+    }
+  });
+
   it('preserves command scope, aliases, named positionals, gateway and exposure boundaries', () => {
     const ids = new Set();
     treeEntries(

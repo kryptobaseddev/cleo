@@ -64,6 +64,11 @@ async function toolTree() {
   }
 }
 
+/**
+ * Emit scoped IDs from a full tool tree, preserving both gateway and command context.
+ * @param tree - The built CLI's cleo.tool-tree/v1 payload.
+ * @param add - Receives the surface name and its local identifier.
+ */
 export function treeEntries(tree, add) {
   for (const { path, args } of tree.cli) {
     add('cli', path);
@@ -161,7 +166,7 @@ async function collect() {
   for (const file of bundledScripts(read('packages/cleo/src/cli/commands/check.ts'))) {
     if (statSync(resolve(root, file)).isFile()) add('arch', file);
   }
-  const { getTableRegistry } = await import('../packages/core/src/store/table-classification.ts');
+  const { getTableRegistry } = await import('../packages/core/dist/store/table-classification.js');
   const { getTableName, is, Table } = await import('drizzle-orm');
   for (const scope of ['project', 'global']) {
     const registry = getTableRegistry(scope);
@@ -201,6 +206,13 @@ function unpack(manifest) {
   return ids;
 }
 
+/**
+ * Reject missing registrations and baseline erasure, even on a regenerated branch.
+ * @param live - Identities collected from this build.
+ * @param manifest - The proposed snapshot and recorded retirements.
+ * @param base - The independent Git baseline, if already established.
+ * @returns Newly discovered identities awaiting pinning.
+ */
 export function checkCapabilities(live, manifest, base) {
   const pinned = unpack(manifest);
   const retired = manifest.retirements;
@@ -229,6 +241,11 @@ export function checkCapabilities(live, manifest, base) {
   return [...live].filter((id) => !pinned.has(id)).sort();
 }
 
+/**
+ * Group a set of fully qualified IDs into a deterministic versioned snapshot.
+ * @param ids - Unique surface:name identifiers.
+ * @param retirements - History keyed by the original ID.
+ */
 export function pack(ids, retirements = {}) {
   const entries = {};
   for (const id of [...ids].sort()) {
@@ -240,7 +257,8 @@ export function pack(ids, retirements = {}) {
   return { version: 1, entries, retirements };
 }
 
-function fromGit(ref) {
+/** Load the committed baseline. Only a valid commit predating the file returns null. */
+export function fromGit(ref) {
   const git = (...args) =>
     execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   const sha = git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').trim();
@@ -250,14 +268,22 @@ function fromGit(ref) {
   return prior;
 }
 
-if (import.meta.main) {
+/** Parse the gate flags without starting a build or accessing a project. */
+export function parseManifestArgs(args) {
   const { values } = parseArgs({
+    args,
     options: {
       base: { type: 'string' },
       write: { type: 'boolean' },
       json: { type: 'boolean' },
     },
   });
+  if (values.base !== undefined && !values.base.trim()) throw new Error('--base needs a ref');
+  return values;
+}
+
+if (import.meta.main) {
+  const values = parseManifestArgs(process.argv.slice(2));
   const base = values.base === undefined ? undefined : fromGit(values.base);
   const live = await collect();
   const file = resolve(root, snapshot);
