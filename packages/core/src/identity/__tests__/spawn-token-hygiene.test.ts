@@ -36,7 +36,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { orcaLeadEnv } from '../../../../adapters/src/providers/claude-code/lead-mcp.js';
@@ -670,10 +670,101 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
 
     expect(result.success).toBe(true);
     expect(observedSocketPath).not.toBeNull();
-    expect(Buffer.byteLength(observedSocketPath!, 'utf8')).toBeLessThan(96);
+    expect(Buffer.byteLength(observedSocketPath!, 'utf8')).toBeLessThan(104);
+    expect(basename(dirname(observedSocketPath!))).toMatch(/^cleo-sb-/);
     expect(pingOk).toBe(true);
     expect(existsSync(observedSocketPath!)).toBe(false);
     expect(existsSync(dirname(observedSocketPath!))).toBe(false);
+  });
+
+  it('surfaces signing broker startup failure loudly and refuses to downgrade lead into unattested mode (T15383)', async () => {
+    if (process.platform === 'win32') return;
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    dbEnv = await createTestDb();
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, '');
+    delete process.env[SIGNING_BROKER_SOCKET_ENV];
+
+    const cfgPath = join(dbEnv.cleoDir, 'config.json');
+    const existingCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    existingCfg['orchestrate'] = {
+      leadWorker: { v1: true },
+      leadMailbox: { name: 'testlead-fail', projectId: 'p1', cli: 'claude' },
+    };
+    writeFileSync(cfgPath, JSON.stringify(existingCfg));
+    await seedTasks(dbEnv.accessor, [
+      { id: 'T504', title: 'Broker failure fail-closed epic', type: 'epic', status: 'active' },
+    ]);
+    await dbEnv.accessor.upsertSingleSession({
+      id: 'ses_20261221120000_orch05',
+      name: 'orchestrator',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261221120000_orch05');
+
+    // Plant an attacker symlink at the broker socket directory: lead startup MUST fail loudly
+    // with E_SIGNING_BROKER_REQUIRED, MUST NOT invoke spawn, and MUST NOT chmod the target!
+    const victimDir = join(tmpDir, 'lead-victim-dir');
+    mkdirSync(victimDir, { mode: 0o755 });
+    chmodSync(victimDir, 0o755);
+    const plantedLink = join(tmpDir, 'lead-planted-link');
+    symlinkSync(victimDir, plantedLink);
+
+    let spawnCalled = false;
+    const refused = { ok: false as const, warning: 'offline-test' };
+    const mbxClient = {
+      available: async () => true,
+      send: async () => refused,
+      inbox: async () => refused,
+      status: async () => refused,
+      holder: async () => ({ ok: true as const, value: null }),
+      claim: async (name: string) => ({
+        ok: true as const,
+        value: { name, state: 'bound' as const, unread: 0 },
+      }),
+      release: async () => ({
+        ok: true as const,
+        value: { name: null, state: 'unbound' as const, unread: 0 },
+      }),
+    };
+
+    const symResult = await orchestrateLead('T504', {
+      projectRoot: dbEnv.tempDir,
+      brokerSocketPath: join(plantedLink, 's.sock'),
+      mbxClient,
+      spawn: async () => {
+        spawnCalled = true;
+        return { success: true, data: { status: 'completed' } };
+      },
+    });
+
+    expect(symResult.success).toBe(false);
+    expect(symResult.error?.code).toBe('E_SIGNING_BROKER_REQUIRED');
+    expect(symResult.error?.message).toContain('E_KEY_SYMLINK_REFUSED');
+    expect(spawnCalled).toBe(false);
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+
+    // Loose 0755 pre-existing dir also fails loudly and never spawns the lead unattested.
+    const looseDir = join(tmpDir, 'lead-loose-dir');
+    mkdirSync(looseDir, { mode: 0o755 });
+    chmodSync(looseDir, 0o755);
+    const looseResult = await orchestrateLead('T504', {
+      projectRoot: dbEnv.tempDir,
+      brokerSocketPath: join(looseDir, 's.sock'),
+      mbxClient,
+      spawn: async () => {
+        spawnCalled = true;
+        return { success: true, data: { status: 'completed' } };
+      },
+    });
+    expect(looseResult.success).toBe(false);
+    expect(looseResult.error?.code).toBe('E_SIGNING_BROKER_REQUIRED');
+    expect(looseResult.error?.message).toContain('E_KEY_PERMISSIONS_UNSAFE');
+    expect(spawnCalled).toBe(false);
+    expect(statSync(looseDir).mode & 0o777).toBe(0o755);
   });
 
   it('AC3: docs-audit .audit-secret and gate-runner evidence-cache.key refuse loose 0644 permissions and symlinks', async () => {

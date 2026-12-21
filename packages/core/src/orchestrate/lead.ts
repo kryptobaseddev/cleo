@@ -20,8 +20,8 @@
  * @epic T14351
  */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, rmSync } from 'node:fs';
 import type { LeadDeniedTool, LeadMcpReport, LeadMode } from '@cleocode/contracts';
 import {
   E_LEAD_NO_OWNER_CHANNEL,
@@ -31,12 +31,11 @@ import {
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaRoutingAdapter } from '@cleocode/contracts/orca-execution.js';
-import { getCleoScratchRoot } from '@cleocode/paths';
 import { type ProcessLiveness, readProcessStartTime } from '@cleocode/worktree';
 import { loadConfig } from '../config.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import type { SigningBrokerServerHandle } from '../identity/signing-broker.js';
-import { getCleoDir, getCleoHome, getProjectRoot } from '../paths.js';
+import { getCleoDir, getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectory } from '../project-scope.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { endSession } from '../store/session-store.js';
@@ -84,6 +83,13 @@ export interface OrchestrateLeadOptions {
   readonly mode?: LeadMode;
   /** Process probe for lead records, injected in tests. @defaultValue `probeProcess` */
   readonly probe?: (pid: number) => ProcessLiveness;
+  /**
+   * Optional explicit Unix socket path for the lead's signing broker
+   * (primarily for tests verifying fail-closed rejection of unsafe paths).
+   * When omitted, {@link allocatePrivateBrokerSocketDir} creates an
+   * unpredictable `0o700` directory and records the path in the lead record.
+   */
+  readonly brokerSocketPath?: string;
 }
 
 /**
@@ -311,33 +317,28 @@ export async function orchestrateLead(
     },
     record: null,
   };
-  // T15383: start ONE signing broker per lead in its own private 0o700
-  // directory (`broker.sock` at 0o600). Detached leads use
-  // `spawnDetachedSigningBroker` so the broker survives CLI exit and closes
-  // automatically once the lead root process exits (watched via `watchRoot`).
+  // T15383: start ONE signing broker per lead in an unpredictable private
+  // `0o700` directory (`s.sock` at `0o600`), preferring $XDG_RUNTIME_DIR,
+  // then per-user os.tmpdir(), then CLEO scratch, and shared /tmp only as a
+  // last resort. The allocated path is persisted in the lead record so clients
+  // never guess it. Startup failures MUST fail closed loudly — never silently
+  // drop the lead into unattested mode.
   let leadBroker: SigningBrokerServerHandle | null = null;
   let leadBrokerStartTime: string | null = null;
-  if (!process.env['CLEO_SIGNING_BROKER_SOCKET']) {
+  const existingBrokerSocket = process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim();
+  if (!existingBrokerSocket && process.platform !== 'win32') {
+    let allocatedBrokerDir: string | null = null;
+    let socketPath: string | null = options.brokerSocketPath ?? null;
     try {
-      const { spawnDetachedSigningBroker, startSigningBrokerServer } = await import(
-        '../identity/signing-broker.js'
-      );
-      const preferredBrokerDir = join(
-        getCleoHome(),
-        'run',
-        `sb-${epicId.toLowerCase()}-${sessionId.slice(0, 6)}`,
-      );
-      let socketPath = join(preferredBrokerDir, 's.sock');
-      // POSIX AF_UNIX sun_path is capped at 104 bytes on macOS and 108 bytes
-      // on Linux. Fall back to a shorter private 0o700 directory when
-      // CLEO_HOME is deeply nested (e.g. CI test sandboxes or long $HOME).
-      if (process.platform !== 'win32' && Buffer.byteLength(socketPath, 'utf8') >= 96) {
-        const tag = createHash('sha256').update(socketPath).digest('hex').slice(0, 10);
-        const scratchCandidate = join(getCleoScratchRoot(), `sb-${tag}`, 's.sock');
-        socketPath =
-          Buffer.byteLength(scratchCandidate, 'utf8') < 96
-            ? scratchCandidate
-            : join('/tmp', `cleo-sb-${tag}`, 's.sock');
+      const {
+        allocatePrivateBrokerSocketDir,
+        spawnDetachedSigningBroker,
+        startSigningBrokerServer,
+      } = await import('../identity/signing-broker.js');
+      if (socketPath === null) {
+        const allocated = allocatePrivateBrokerSocketDir();
+        allocatedBrokerDir = allocated.dir;
+        socketPath = allocated.socketPath;
       }
       leadBroker =
         mode === 'detached'
@@ -345,9 +346,30 @@ export async function orchestrateLead(
           : await startSigningBrokerServer({ socketPath, removeDirOnClose: true });
       const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
       leadBrokerStartTime = (await readProcessStartTimeForBroker(leadBroker.pid)) ?? null;
-    } catch {
-      leadBroker = null;
-      leadBrokerStartTime = null;
+    } catch (err) {
+      if (allocatedBrokerDir !== null) {
+        try {
+          const st = lstatSync(allocatedBrokerDir);
+          if (!st.isSymbolicLink() && st.isDirectory()) {
+            rmSync(allocatedBrokerDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Best-effort cleanup of newly allocated dir after startup failure.
+        }
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      return withReaped(
+        // @sync-invariant none:local-only lead signing broker startup failure refuses launch before any write
+        engineError(
+          'E_SIGNING_BROKER_REQUIRED',
+          `Failed to start signing broker for lead ${epicId}: ${detail}`,
+          {
+            exitCode: 6,
+            details: { epicId, socketPath, cause: detail },
+            fix: 'Verify $XDG_RUNTIME_DIR or temporary directory ownership and 0700 permissions (never pre-create a symlink or loose directory at the broker socket path), then re-run `cleo orchestrate lead`.',
+          },
+        ),
+      );
     }
   }
   const closeLeadBroker = async (): Promise<void> => {

@@ -24,7 +24,15 @@
  * @epic T14351
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { LeadMode } from '@cleocode/contracts';
@@ -381,10 +389,15 @@ export async function reapDeadLeads(
       try {
         const brokerDir = dirname(record.brokerSocketPath);
         const dirBase = basename(brokerDir);
+        const dirStats = lstatSync(brokerDir);
+        const uid = process.getuid?.();
         if (
-          dirBase.startsWith('signing-broker-') ||
-          dirBase.startsWith('sb-') ||
-          dirBase.startsWith('cleo-sb-')
+          !dirStats.isSymbolicLink() &&
+          dirStats.isDirectory() &&
+          (process.platform === 'win32' || uid === undefined || dirStats.uid === uid) &&
+          (dirBase.startsWith('cleo-sb-') ||
+            dirBase.startsWith('sb-') ||
+            dirBase.startsWith('signing-broker-'))
         ) {
           rmSync(brokerDir, { recursive: true, force: true });
         }

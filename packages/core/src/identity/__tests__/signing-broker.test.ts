@@ -20,7 +20,9 @@
 
 import { execFile } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -31,7 +33,7 @@ import {
 } from 'node:fs';
 import { appendFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ProcessNodeInfo } from '@cleocode/contracts';
 import { SIGNING_BROKER_SOCKET_ENV } from '@cleocode/contracts/signing-identity.js';
@@ -72,6 +74,7 @@ import {
 } from '../peer-credentials.js';
 import { signPayloadForBoundSession } from '../session-signing.js';
 import {
+  allocatePrivateBrokerSocketDir,
   areDistinctSigningIdentities,
   attributeSignatureWithRegistry,
   createPublicIdentityLookup,
@@ -1160,5 +1163,116 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
 
   it('rejects short admin tokens on broker construction', () => {
     expect(() => new SigningBroker({ adminToken: 'short' })).toThrow(/at least 16/);
+  });
+
+  it('refuses symlink, wrong-mode, and wrong-owner socket directories before binding without mutating targets (T15383)', async () => {
+    if (process.platform === 'win32') return;
+
+    // 1. Symlink planted at the socket directory -> refused AND target mode untouched (never chmod through symlink!).
+    const victimDir = join(tmpDir, 'victim-target');
+    mkdirSync(victimDir, { mode: 0o755 });
+    chmodSync(victimDir, 0o755);
+    const symlinkDir = join(tmpDir, 'planted-symlink-dir');
+    symlinkSync(victimDir, symlinkDir);
+
+    await expect(
+      startSigningBrokerServer({ socketPath: join(symlinkDir, 's.sock') }),
+    ).rejects.toMatchObject({ code: 'E_KEY_SYMLINK_REFUSED' });
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(victimDir, 's.sock'))).toBe(false);
+
+    // 2. Pre-existing directory with wrong mode (0755) -> refused AND mode NOT silently repaired.
+    const looseDir = join(tmpDir, 'loose-dir');
+    mkdirSync(looseDir, { mode: 0o755 });
+    chmodSync(looseDir, 0o755);
+    await expect(
+      startSigningBrokerServer({ socketPath: join(looseDir, 's.sock') }),
+    ).rejects.toMatchObject({ code: 'E_KEY_PERMISSIONS_UNSAFE' });
+    expect(statSync(looseDir).mode & 0o777).toBe(0o755);
+    expect(existsSync(join(looseDir, 's.sock'))).toBe(false);
+
+    // 3. Directory owned by another OS user (simulated via lstatFn since tests run unprivileged) -> refused.
+    const foreignDir = join(tmpDir, 'foreign-dir');
+    mkdirSync(foreignDir, { mode: 0o700 });
+    chmodSync(foreignDir, 0o700);
+    const currentUid = process.getuid?.() ?? 0;
+    const simulatedForeignLstat = ((p: Parameters<typeof lstatSync>[0]) => {
+      const real = lstatSync(p);
+      if (String(p) === foreignDir) {
+        return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+          uid: currentUid + 1,
+        });
+      }
+      return real;
+    }) as typeof lstatSync;
+
+    await expect(
+      startSigningBrokerServer({
+        socketPath: join(foreignDir, 's.sock'),
+        lstatFn: simulatedForeignLstat,
+      }),
+    ).rejects.toMatchObject({ code: 'E_KEY_PERMISSIONS_UNSAFE' });
+    expect(existsSync(join(foreignDir, 's.sock'))).toBe(false);
+  });
+
+  it('allocatePrivateBrokerSocketDir prefers XDG_RUNTIME_DIR -> per-user tmpdir -> scratch -> /tmp with unpredictable 0700 dirs (T15383)', () => {
+    if (process.platform === 'win32') return;
+
+    const xdgDir = join(tmpDir, 'xdg');
+    const userTmp = join(tmpDir, 'utmp');
+    const scratchDir = join(tmpDir, 'scr');
+    const sharedDir = join(tmpDir, 'sh');
+    mkdirSync(xdgDir, { mode: 0o700 });
+    mkdirSync(userTmp, { mode: 0o700 });
+    mkdirSync(scratchDir, { mode: 0o700 });
+    mkdirSync(sharedDir, { mode: 0o700 });
+
+    // 1. $XDG_RUNTIME_DIR preferred when set and short enough; unpredictable names on repeated calls.
+    const a = allocatePrivateBrokerSocketDir({
+      env: { XDG_RUNTIME_DIR: xdgDir },
+      tmpdirPath: userTmp,
+      scratchRoot: scratchDir,
+      sharedTmpDir: sharedDir,
+      maxSocketPathBytes: 120,
+    });
+    const b = allocatePrivateBrokerSocketDir({
+      env: { XDG_RUNTIME_DIR: xdgDir },
+      tmpdirPath: userTmp,
+      scratchRoot: scratchDir,
+      sharedTmpDir: sharedDir,
+      maxSocketPathBytes: 120,
+    });
+    expect(dirname(a.dir)).toBe(xdgDir);
+    expect(dirname(b.dir)).toBe(xdgDir);
+    expect(a.dir).not.toBe(b.dir);
+    expect(basename(a.dir)).toMatch(/^cleo-sb-/);
+    expect(statSync(a.dir).mode & 0o777).toBe(0o700);
+    rmSync(a.dir, { recursive: true, force: true });
+    rmSync(b.dir, { recursive: true, force: true });
+
+    // 2. When $XDG_RUNTIME_DIR is unset (or too long), per-user tmpdir is chosen next.
+    const tooLongXdg = join(tmpDir, 'x'.repeat(90));
+    const fromUserTmp = allocatePrivateBrokerSocketDir({
+      env: { XDG_RUNTIME_DIR: tooLongXdg },
+      tmpdirPath: userTmp,
+      scratchRoot: scratchDir,
+      sharedTmpDir: sharedDir,
+      maxSocketPathBytes: 100,
+    });
+    expect(dirname(fromUserTmp.dir)).toBe(userTmp);
+    expect(statSync(fromUserTmp.dir).mode & 0o777).toBe(0o700);
+    rmSync(fromUserTmp.dir, { recursive: true, force: true });
+
+    // 3. When $XDG_RUNTIME_DIR, tmpdir, and scratch all exceed sun_path, sharedTmpDir is last resort.
+    const fromShared = allocatePrivateBrokerSocketDir({
+      env: { XDG_RUNTIME_DIR: tooLongXdg },
+      tmpdirPath: join(tmpDir, 'u'.repeat(90)),
+      scratchRoot: join(tmpDir, 's'.repeat(90)),
+      sharedTmpDir: sharedDir,
+      maxSocketPathBytes: 100,
+    });
+    expect(dirname(fromShared.dir)).toBe(sharedDir);
+    expect(statSync(fromShared.dir).mode & 0o777).toBe(0o700);
+    rmSync(fromShared.dir, { recursive: true, force: true });
   });
 });

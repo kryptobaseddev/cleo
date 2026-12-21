@@ -62,6 +62,8 @@ export {
   signPayloadForBoundSession,
 } from './session-signing.js';
 export {
+  type AllocatePrivateBrokerSocketDirOptions,
+  allocatePrivateBrokerSocketDir,
   areDistinctSigningIdentities,
   attributeSignatureWithRegistry,
   canonicalSessionSigningPayload,
@@ -84,5 +86,6 @@ export {
   setInProcessSigningBroker,
   spawnDetachedSigningBroker,
   startSigningBrokerServer,
+  verifyPrivateSocketDirSync,
   verifySessionSignatureEnvelope,
 } from './signing-broker.js';

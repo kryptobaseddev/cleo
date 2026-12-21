@@ -124,8 +124,11 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
     });
     setInProcessSigningBroker(signingBroker);
     clearInProcessBroker = () => setInProcessSigningBroker(null);
-  } catch {
+  } catch (err) {
     signingBroker = null;
+    process.stderr.write(
+      `[cleo warm] signing broker failed to start (agent signing disabled): ${err instanceof Error ? err.message : String(err)}\n`,
+    );
   }
   const handle = await startWarmServer({
     socketPath,

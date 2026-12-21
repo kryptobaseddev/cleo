@@ -45,9 +45,19 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import {
   type ProcessNodeInfo,
   type ProvisionedSessionIdentity,
@@ -65,6 +75,7 @@ import {
   type SigningMode,
   type SocketPeerCredentials,
 } from '@cleocode/contracts/signing-identity.js';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { identityFromSeed, verifySignature } from 'llmtxt/identity';
 import { getCleoHome } from '../paths.js';
 import { REQUIRED_KEY_DIR_MODE, REQUIRED_KEY_FILE_MODE } from './key-permissions.js';
@@ -1171,6 +1182,233 @@ export function defaultSigningBrokerSocketPath(): string {
 }
 
 /**
+ * Maximum POSIX `sockaddr_un.sun_path` byte budget used when allocating
+ * private signing broker socket paths (macOS limit is 104 bytes including NUL;
+ * Linux limit is 108 bytes including NUL).
+ */
+const DEFAULT_MAX_SOCKET_PATH_BYTES = process.platform === 'darwin' ? 96 : 100;
+
+/**
+ * Options for {@link allocatePrivateBrokerSocketDir}.
+ */
+export interface AllocatePrivateBrokerSocketDirOptions {
+  /** Override environment lookup (defaults to `process.env`). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Override per-user temp directory lookup (defaults to `os.tmpdir()`). */
+  readonly tmpdirPath?: string;
+  /** Override CLEO scratch root (defaults to `getCleoScratchRoot()`). */
+  readonly scratchRoot?: string;
+  /** Override shared `/tmp` fallback directory (defaults to `'/tmp'`). */
+  readonly sharedTmpDir?: string;
+  /** Override socket filename (defaults to `'s.sock'`). */
+  readonly socketFilename?: string;
+  /** Maximum UTF-8 byte length for the full socket path. */
+  readonly maxSocketPathBytes?: number;
+  /** Override expected POSIX UID for post-creation verification. */
+  readonly expectedUid?: number;
+  /** Override `lstatSync` for unit tests. */
+  readonly lstatFn?: typeof lstatSync;
+}
+
+/**
+ * Verify that `dir` is an existing real directory (NOT a symlink), owned by
+ * the current OS user (`expectedUid`), with mode strictly `0o700`.
+ *
+ * Refuses symlinks (`E_KEY_SYMLINK_REFUSED`), non-directories
+ * (`E_SIGNING_BAD_REQUEST`), wrong owners, and loose/unexpected modes
+ * (`E_KEY_PERMISSIONS_UNSAFE`) without calling `chmod` on an unverified path.
+ *
+ * @param dir - Directory path that will host the signing broker Unix socket.
+ * @param options - Optional UID and `lstatSync` overrides for tests.
+ * @throws {SigningBrokerError} When any ownership, symlink, type, or mode check fails.
+ * @task T15383
+ */
+export function verifyPrivateSocketDirSync(
+  dir: string,
+  options: { readonly expectedUid?: number; readonly lstatFn?: typeof lstatSync } = {},
+): void {
+  if (process.platform === 'win32') return;
+  const statFn = options.lstatFn ?? lstatSync;
+  const stats = statFn(dir);
+  if (stats.isSymbolicLink()) {
+    // @sync-invariant none:local-only refuse symlink socket directory before binding broker
+    throw new SigningBrokerError(
+      'E_KEY_SYMLINK_REFUSED',
+      `E_KEY_SYMLINK_REFUSED: refusing to bind signing broker inside symlink directory '${dir}'.`,
+    );
+  }
+  if (!stats.isDirectory()) {
+    // @sync-invariant none:local-only refuse non-directory socket parent before binding broker
+    throw new SigningBrokerError(
+      'E_SIGNING_BAD_REQUEST',
+      `E_SIGNING_BAD_REQUEST: signing broker socket parent '${dir}' is not a directory.`,
+    );
+  }
+  const expectedUid = options.expectedUid ?? process.getuid?.();
+  if (expectedUid !== undefined && stats.uid !== expectedUid) {
+    // @sync-invariant none:local-only refuse foreign-owned socket directory before binding broker
+    throw new SigningBrokerError(
+      'E_KEY_PERMISSIONS_UNSAFE',
+      `E_KEY_PERMISSIONS_UNSAFE: signing broker directory '${dir}' is owned by uid ${String(stats.uid)}, expected ${String(expectedUid)}.`,
+    );
+  }
+  const actualMode = stats.mode & 0o777;
+  if (actualMode !== REQUIRED_KEY_DIR_MODE) {
+    // @sync-invariant none:local-only refuse socket directory with mode other than 0700
+    throw new SigningBrokerError(
+      'E_KEY_PERMISSIONS_UNSAFE',
+      `E_KEY_PERMISSIONS_UNSAFE: signing broker directory '${dir}' has mode 0${actualMode.toString(8).padStart(3, '0')}, required 0700.`,
+    );
+  }
+}
+
+/**
+ * Create `dir` non-recursively if absent (so a racing pre-created symlink or
+ * foreign directory cannot be silently adopted), then strictly verify via
+ * {@link verifyPrivateSocketDirSync} without ever calling `chmod` on an
+ * unverified path.
+ *
+ * @internal
+ */
+function ensurePrivateSocketDirSync(
+  dir: string,
+  options: { readonly expectedUid?: number; readonly lstatFn?: typeof lstatSync } = {},
+): void {
+  const statFn = options.lstatFn ?? lstatSync;
+  let exists = false;
+  try {
+    statFn(dir);
+    exists = true;
+  } catch (err) {
+    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
+      throw err;
+    }
+  }
+  if (!exists) {
+    const parent = dirname(dir);
+    if (parent && parent !== dir && !existsSync(parent)) {
+      mkdirSync(parent, { recursive: true, mode: REQUIRED_KEY_DIR_MODE });
+    }
+    // Non-recursive mkdir fails with EEXIST if another process raced to plant
+    // a symlink or directory at `dir`.
+    mkdirSync(dir, { mode: REQUIRED_KEY_DIR_MODE });
+  }
+  verifyPrivateSocketDirSync(dir, options);
+}
+
+/**
+ * Allocate a fresh, unpredictable, user-private (`0o700`) directory for a
+ * signing broker Unix domain socket whose full path fits within the POSIX
+ * `AF_UNIX` `sun_path` limit (104 bytes on macOS, 108 bytes on Linux).
+ *
+ * Base-directory preference order:
+ * 1. `$XDG_RUNTIME_DIR` when set, absolute, accessible, and short enough.
+ * 2. Per-user private temp (`os.tmpdir()`, e.g. `/var/folders/...` on macOS).
+ * 3. Core's scratch root (`getCleoScratchRoot()`).
+ * 4. Shared `/tmp` ONLY as a last resort on POSIX when all earlier bases
+ *    exceed `sun_path` or are unavailable.
+ *
+ * Every tier creates an unpredictable `mkdtempSync` directory (`O_CREAT|O_EXCL`
+ * at `0o700`) and verifies it via {@link verifyPrivateSocketDirSync}. The
+ * chosen `socketPath` MUST be recorded in the lead record so clients never
+ * guess it.
+ *
+ * @param options - Optional environment/path overrides for deterministic tests.
+ * @returns Newly allocated private directory and full socket path.
+ * @throws {SigningBrokerError} When no candidate base can host a verified short socket dir.
+ * @task T15383
+ */
+export function allocatePrivateBrokerSocketDir(
+  options: AllocatePrivateBrokerSocketDirOptions = {},
+): { readonly dir: string; readonly socketPath: string } {
+  const env = options.env ?? process.env;
+  const socketFilename = options.socketFilename ?? 's.sock';
+  const maxBytes = options.maxSocketPathBytes ?? DEFAULT_MAX_SOCKET_PATH_BYTES;
+  const prefix = 'cleo-sb-';
+  // mkdtempSync appends 6 random characters to the prefix.
+  const sampleSubdir = `${prefix}XXXXXX`;
+
+  const candidates: string[] = [];
+  const pushUnique = (candidate: string | undefined): void => {
+    if (!candidate) return;
+    const trimmed = candidate.trim();
+    if (!trimmed) return;
+    if (process.platform !== 'win32' && !isAbsolute(trimmed)) return;
+    if (!candidates.includes(trimmed)) {
+      candidates.push(trimmed);
+    }
+  };
+
+  // 1. $XDG_RUNTIME_DIR when set and short enough.
+  pushUnique(env['XDG_RUNTIME_DIR']);
+  // 2. Per-user private temp (os.tmpdir() — /var/folders/... on macOS).
+  const userTmp = options.tmpdirPath ?? tmpdir(); // scratch-allowed: AF_UNIX sun_path 104/108-byte limit requires shortest per-user private temp dir
+  pushUnique(userTmp);
+  // 3. CLEO scratch root when distinct and short enough.
+  pushUnique(options.scratchRoot ?? getCleoScratchRoot());
+  // 4. Shared /tmp only as last resort on POSIX.
+  if (process.platform !== 'win32') {
+    pushUnique(options.sharedTmpDir ?? '/tmp');
+  }
+
+  const failures: string[] = [];
+  for (const base of candidates) {
+    const projected = join(base, sampleSubdir, socketFilename);
+    if (process.platform !== 'win32' && Buffer.byteLength(projected, 'utf8') > maxBytes) {
+      failures.push(`${base} (projected ${Buffer.byteLength(projected, 'utf8')}B > ${maxBytes}B)`);
+      continue;
+    }
+    try {
+      if (!existsSync(base)) {
+        // Only auto-create CLEO's own scratch root; never fabricate $XDG_RUNTIME_DIR or /tmp.
+        if (base === (options.scratchRoot ?? getCleoScratchRoot())) {
+          mkdirSync(base, { recursive: true, mode: REQUIRED_KEY_DIR_MODE });
+        } else {
+          failures.push(`${base} (absent)`);
+          continue;
+        }
+      }
+      if (!statSync(base).isDirectory()) {
+        failures.push(`${base} (not a directory)`);
+        continue;
+      }
+      const createdDir = mkdtempSync(join(base, prefix)); // scratch-allowed: AF_UNIX sun_path 104/108-byte limit requires unpredictable 0700 socket dir
+      try {
+        verifyPrivateSocketDirSync(createdDir, {
+          expectedUid: options.expectedUid,
+          lstatFn: options.lstatFn,
+        });
+      } catch (verifyErr) {
+        try {
+          const st = lstatSync(createdDir);
+          if (!st.isSymbolicLink() && st.isDirectory()) {
+            rmSync(createdDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Best-effort cleanup of rejected directory.
+        }
+        throw verifyErr;
+      }
+      const socketPath = join(createdDir, socketFilename);
+      if (process.platform !== 'win32' && Buffer.byteLength(socketPath, 'utf8') > maxBytes) {
+        rmSync(createdDir, { recursive: true, force: true });
+        failures.push(`${base} (actual ${Buffer.byteLength(socketPath, 'utf8')}B > ${maxBytes}B)`);
+        continue;
+      }
+      return { dir: createdDir, socketPath };
+    } catch (err) {
+      failures.push(`${base} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
+
+  // @sync-invariant none:local-only broker socket directory allocation failed across all candidates
+  throw new SigningBrokerError(
+    'E_SIGNING_BROKER_REQUIRED',
+    `E_SIGNING_BROKER_REQUIRED: unable to allocate a verified private 0700 signing broker socket directory within ${maxBytes} bytes: ${failures.join('; ')}.`,
+  );
+}
+
+/**
  * Safely unlink an existing Unix socket file at `socketPath`. Refuses to
  * unlink regular files, directories, symlinks, or any non-socket path
  * (prevents arbitrary file deletion via `CLEO_SIGNING_BROKER_SOCKET`).
@@ -1226,6 +1464,8 @@ export interface StartSigningBrokerServerOptions extends SigningBrokerOptions {
   readonly keepEventLoopAlive?: boolean;
   /** Optional callback invoked when `watchRoot` attaches a root process. */
   readonly onWatchRootAttached?: () => void;
+  /** Optional `lstatSync` override for verifying socket directory ownership/mode in tests. */
+  readonly lstatFn?: typeof lstatSync;
 }
 
 /** Alias for {@link StartSigningBrokerServerOptions}. */
@@ -1273,10 +1513,14 @@ export async function startSigningBrokerServer(
 ): Promise<SigningBrokerServerHandle> {
   const socketPath = options.socketPath ?? defaultSigningBrokerSocketPath();
   const dir = dirname(socketPath);
-  mkdirSync(dir, { recursive: true, mode: REQUIRED_KEY_DIR_MODE });
-  if (process.platform !== 'win32') {
-    chmodSync(dir, REQUIRED_KEY_DIR_MODE);
-  }
+  // T15383: strictly verify that the socket's parent directory is a real
+  // directory (never a symlink), owned by this OS user, and mode 0700 BEFORE
+  // unlinking any existing socket or calling server.listen(). Never chmod an
+  // unverified existing path.
+  ensurePrivateSocketDirSync(dir, {
+    expectedUid: options.expectedUid,
+    lstatFn: options.lstatFn,
+  });
 
   unlinkExistingSocketOnly(socketPath);
 
@@ -1406,7 +1650,15 @@ export async function startSigningBrokerServer(
     }
     if (options.removeDirOnClose) {
       try {
-        rmSync(dir, { recursive: true, force: true });
+        const dirStats = lstatSync(dir);
+        const uid = process.getuid?.();
+        if (
+          !dirStats.isSymbolicLink() &&
+          dirStats.isDirectory() &&
+          (process.platform === 'win32' || uid === undefined || dirStats.uid === uid)
+        ) {
+          rmSync(dir, { recursive: true, force: true });
+        }
       } catch {
         // Best-effort private dir cleanup.
       }
