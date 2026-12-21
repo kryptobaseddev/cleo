@@ -29,11 +29,11 @@ import type {
   KnowledgeHealthSummary,
   KnowledgeReplacement,
   ProjectHandoff,
+  ResumeBoard,
   ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
-  UnownedClaimsReport,
 } from '@cleocode/contracts';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
@@ -293,7 +293,7 @@ export interface SessionBriefing {
    * `W_UNOWNED_CLAIMS` line in `warnings` names them and the one command
    * (`cleo unclaim --unowned`) that releases them for reassignment.
    */
-  unownedClaims?: UnownedClaimsReport;
+  unownedClaims?: ResumeBoard['unowned'];
   /**
    * The project handoff aggregated across sessions (T14958): the newest
    * handoff of every workstream, so ending a small worker never replaces the
@@ -636,12 +636,15 @@ export async function computeBriefing(
     );
   }
   // T14926: claims whose agent went offline past the threshold strand their
-  // tasks (a spawn is refused, mail only queues); name them and the release.
-  let unownedClaims: UnownedClaimsReport | undefined;
+  // tasks. Include checks before advising any release.
+  let unownedClaims: ResumeBoard['unowned'] | undefined;
   try {
     const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
     const report = await listUnownedClaims(projectRoot);
-    if (report.items.length > 0) unownedClaims = report;
+    if (report.items.length > 0) {
+ const { recoveryClaims }=await import('./resume-board.js');
+ unownedClaims = recoveryClaims(report);
+}
   } catch (error) {
     knowledgeWarnings.push(
       `Unowned claims unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -881,7 +884,7 @@ export async function computeBriefing(
     const shown =
       ids.slice(0, 10).join(', ') + (ids.length > 10 ? ` (+${ids.length - 10} more)` : '');
     warnings.push(
-      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Release them for reassignment: ${unownedClaims.reassign}`,
+      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Check ownership before reassignment: ${unownedClaims.reassign}`,
     );
   }
   if (staleFocus) {

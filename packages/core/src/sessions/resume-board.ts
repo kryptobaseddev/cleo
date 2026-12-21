@@ -50,6 +50,7 @@ import type {
   TaskType,
   TaskVerification,
   TaskWaitingOn,
+  UnownedClaimsReport,
 } from '@cleocode/contracts';
 import type {
   ResumeProjectAnchorReference,
@@ -602,7 +603,10 @@ async function summarize(
   now: string,
   open = stateCounts(db, now).open,
   ready = open.ready ? topIds(db, now, 'ready', 10) : [],
+  paused = pausedPreview(db, now, open.paused),
+  incomplete?: 'deadline' | 'failed',
 ): Promise<ResumeSummary> {
+  const checks = paused.filter(row => !canRestart(row,now,incomplete)).map(row => checkClaim(row.id));
   const totals: ResumeSummary['totals'] = { all: 0 };
   const rows = db
     .prepare(
@@ -620,7 +624,8 @@ async function summarize(
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open,
-    respawn: open.paused ? topIds(db, now, 'paused', 20) : [],
+    respawn: paused.filter(row => canRestart(row,now,incomplete)).map(row => row.id),
+    ...((incomplete || checks.length) && {claimChecks:{reason: incomplete ?? 'unverified', commands: checks.length ? checks : ['cleo unclaim --unowned --dry-run']}}),
     waitingOn: waitingOnGroups(db, now, 20),
     waitingOnOwner: open['waiting-on-owner'] ? topIds(db, now, 'waiting-on-owner', 20) : [],
     ready: ready.slice(0, 10),
@@ -706,6 +711,7 @@ interface PageRow {
   waiting_until: string | null;
   notes_json: string | null;
   live: number;
+  ended: boolean;
   verification_json: string | null;
 }
 
@@ -732,6 +738,7 @@ function toPageRow(row: SqlRow): PageRow {
     waiting_until: textOrNull(row, 'waiting_until'),
     notes_json: textOrNull(row, 'notes_json'),
     live: num(row, 'live'),
+    ended: num(row, 'ended') === 1,
     verification_json: textOrNull(row, 'verification_json'),
   };
 }
@@ -756,6 +763,8 @@ function readPage(
          t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
          t.waiting_for, t.waiting_until,
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
+         CASE WHEN b.state = 'paused' AND EXISTS (SELECT 1 FROM tasks_sessions s
+           WHERE s.id = t.claimed_by_session AND s.status = 'ended') THEN 1 ELSE 0 END AS ended,
          ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json,
          ${opts.evidence ? 't.notes_json' : 'NULL'} AS notes_json
        FROM board b JOIN tasks_tasks t ON t.id = b.id
@@ -1403,14 +1412,53 @@ function parseVerification(json: string | null): TaskVerification | null {
   }
 }
 
-/** The respawn entry of a paused page row. */
-function respawnOf(row: PageRow): ResumeRespawn {
+/** One prefix serves both the briefing and the board. No per-claim session reads. */
+function pausedPreview(db: DatabaseSync, now: string, count: number): PageRow[] {
+  return count ? readPage(db,now,{state:'paused',limit:20,evidence:false}).rows : [];
+}
+
+/** A lease can lapse while a worker is still running. */
+function expired(lease:string|null,now:string):boolean {
+ if(!lease)return false;
+ const time=Date.parse(lease);
+ return time<=Date.parse(now) && new Date(time).toISOString()===lease;
+}
+
+/** Check the holder and lease from the same board snapshot. */
+function canRestart(row: PageRow,now:string, incomplete?: 'deadline' | 'failed'): boolean {
+  return !incomplete && row.ended && row.live === 0 && expired(row.lease_expires_at, now);
+}
+
+function checkClaim(id:string):string {
+  return `cleo claim show ${id}`;
+}
+
+/**
+ * Project offline claims for passive readers. Check all holders before
+ * truncating the list because the bulk command addresses all listed claims.
+ * @param report - Current offline claims.
+ * @param now - Board snapshot clock.
+ * @param incomplete - Whether the recovery pass stopped early.
+ * @param limit - Optional board preview size.
+ * @returns The safe release preview used by both briefing and resume.
+ */
+export function recoveryClaims(report: UnownedClaimsReport,now=claimClockNow(),incomplete=false,limit?:number):ResumeBoard['unowned']{
+ const previewOnly = incomplete || !report.items.length || report.items.some(item=>item.sessionStatus!=='ended'||!expired(item.leaseExpiresAt,now));
+ return {
+      ...report,
+      ...(previewOnly && {reassign:report.reassign+' --dry-run'}),
+      items: report.items.slice(0, limit).map(item=>previewOnly?{...item,spawn:null,checkClaim:checkClaim(item.taskId)}:item),
+    };
+}
+
+/** The same ownership gate applies to a paused row, the summary and the command list. */
+function respawnOf(row: PageRow,now:string, incomplete?: 'deadline' | 'failed'): ResumeRespawn {
   return {
     taskId: row.id,
     agentId: row.claimed_by_agent,
     sessionId: row.claimed_by_session ?? '',
     reason: row.live === 1 ? 'session-ended' : 'lease-expired',
-    spawn: spawnCommand(row.id),
+    ...(canRestart(row,now,incomplete) ? {spawn: spawnCommand(row.id)} : {spawn:null,checkClaim:checkClaim(row.id)}),
   };
 }
 
@@ -1571,7 +1619,8 @@ async function readResumeBoardSnapshot(
       const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
       // One prefix supplies both summary.ready and the longer spawn list.
       const ready = open.ready ? topIds(db, now, 'ready', 20) : [];
-      return { ...result, open, revision, ready };
+      const paused = pausedPreview(db,now,open.paused);
+      return { ...result, open, revision, ready, paused };
     } finally {
       db.exec('RELEASE resume_page');
     }
@@ -1617,6 +1666,7 @@ async function readResumeBoardSnapshot(
             reconcileDeadline,
           );
           if (typeof result === 'symbol') {
+            reconcileTimedOut=true;
             // @sync-invariant none:local-only bounded recovery timeout degrades with a warning
             throw new Error('deadline exceeded');
           }
@@ -1630,13 +1680,16 @@ async function readResumeBoardSnapshot(
   if (reconcileTimedOut && !warnings.includes('session recovery: deadline exceeded')) {
     warnings.push('session recovery: deadline exceeded');
   }
+  // A timed-out pass can lose its result after a write or a concurrent renewal.
+  // Read the counts, keyset and paused preview together again before offering work.
+  const incomplete = reconcileTimedOut ? 'deadline' : options.reconcile && (!recovery || recovery.failed.length) ? 'failed' : undefined;
   const recoveryMutated =
     !!recovery &&
     (recovery.closed.length > 0 ||
       recovery.released.length > 0 ||
       (recovery.continued?.adopted.length ?? 0) > 0);
   let linked: LinkedPr[];
-  if (recoveryMutated) {
+  if (recoveryMutated || incomplete) {
     now = claimClockNow();
     page = loadPage();
     ids = page.rows.map((row) => row.id);
@@ -1688,7 +1741,7 @@ async function readResumeBoardSnapshot(
   );
   const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
     await Promise.all([
-      summarize(projectRoot, db, now, page.open, page.ready),
+      summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',
@@ -1888,18 +1941,12 @@ async function readResumeBoardSnapshot(
       lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
       branch: branches.get(row.id) ?? null,
       linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-      spawn: row.state === 'ready' || row.state === 'paused' ? spawnCommand(row.id) : null,
+      spawn: row.state === 'ready' || (row.state === 'paused' && canRestart(row,now,incomplete)) ? spawnCommand(row.id) : null,
+      ...(row.state === 'paused' && !canRestart(row,now,incomplete) && {checkClaim:checkClaim(row.id)}),
     };
   });
 
-  // Respawns: the first paused tasks (their count is summary.open.paused).
-  const respawn = summary.open.paused
-    ? readPage(db, now, {
-        state: 'paused',
-        limit: RESUME_SECTION_LIMIT,
-        evidence: false,
-      }).rows.map(respawnOf)
-    : [];
+  const respawn = page.paused.slice(0, RESUME_SECTION_LIMIT).map(row => respawnOf(row,now,incomplete));
   const cap = (total: number, returned: number, full: string): ResumeSectionCap => ({
     total,
     returned,
@@ -1960,8 +2007,8 @@ async function readResumeBoardSnapshot(
     orphans,
     ...(recovery ? { recovery } : {}),
     respawn,
-    unowned: { ...unowned, items: unowned.items.slice(0, RESUME_SECTION_LIMIT) },
-    spawnCommands: [...respawn.map((r) => r.spawn), ...page.ready.map(spawnCommand)].slice(0, 20),
+    unowned: recoveryClaims(unowned,now,!!incomplete,RESUME_SECTION_LIMIT),
+    spawnCommands: [...respawn.flatMap((r) => r.spawn ? [r.spawn] : []), ...page.ready.map(spawnCommand)].slice(0, 20),
     continuity,
     projectHandoff: {
       ...projectHandoff,

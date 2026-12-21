@@ -163,9 +163,37 @@ describe('unowned claims (T14926)', () => {
     expect(t2?.claim?.sessionId).toBe('ses_idle');
   });
 
-  it('cleo resume carries the unowned claims and the release command', async () => {
+  it('T15342 preserves replaced leases and refuses releases after the recovery deadline', async()=>{
+ const options={now:NOW,taskIds:['T3']};
+ const confirmed=new Map((await listUnownedClaims(root,options)).items.map(item=>[item.taskId,item] as const));
+ const accessor=await getTaskAccessor(root);
+ const check=async(deadline?:number)=>{
+ const result=await releaseUnownedClaims(root,{...options,confirmed,deadline});
+ expect(result.released).toEqual([]);
+ expect(result.skipped).toHaveLength(1);
+ expect((await accessor.loadSingleTask('T3'))?.claim).toBeDefined();
+ };
+ await check(Date.now()-1);
+ const db=getNativeTasksDb(root)!;
+ db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T3'").run(ago(90));
+ await check();
+ db.prepare("UPDATE tasks_tasks SET lease_expires_at=?,claimed_by_session='ses_idle' WHERE id='T3'").run(ago(100));
+ await check();
+ });
+  it('T15342 reads holder status and activity in the native claim query',async()=>{
+    const accessor=await getTaskAccessor(root);
+    const reads=vi.spyOn(accessor,'loadSessions');
+    try{
+    const report=await listUnownedClaims(root,{now:NOW});
+    expect(reads).not.toHaveBeenCalled();
+    expect(report.items.map(c=>c.sessionStatus).sort()).toEqual(['active','ended','missing']);
+    }finally{reads.mockRestore();}
+  });
+
+  it('T15342 previews release when some offline claims have unresolved holders', async () => {
     const board = await computeResumeBoard(root, { prs: false });
-    expect(board.unowned.reassign).toBe('cleo unclaim --unowned');
+    expect(board.unowned.reassign).toBe('cleo unclaim --unowned --dry-run');
+    expect(board.unowned.items.every(item=>item.spawn===null)).toBe(true);
     expect(board.unowned.items.map((item) => item.taskId)).toEqual(
       expect.arrayContaining(['T2', 'T3', 'T4']),
     );
