@@ -1221,3 +1221,85 @@ describe('T15381 round-3 review regressions (ctx_5693f68b5028)', () => {
     });
   });
 });
+
+describe('T15381 round-4 review regressions (ctx_36a78f98df8b)', () => {
+  it('rotation PR landing after an unrelated merge on main succeeds (--simplify-merges keeps previousCommit on C1)', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'C0 seed');
+
+    // Owner enrolls K1 on main (C1).
+    expect((await enrollOwner(root, ownerCaller('owner-pw'))).ok).toBe(true);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'C1 enroll K1');
+    const c1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf-8',
+      env: GIT_ENV,
+    }).trim();
+
+    // Owner prepares a signed K1 -> K2 rotation PR (binding previousCommit = C1).
+    expect((await enrollOwner(root, ownerCaller('owner-pw'), { reset: true })).ok).toBe(true);
+    const k2Json = readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8');
+    const k2 = readPubkey(root);
+    // Restore working tree so we can land an unrelated PR merge on main first.
+    git(root, 'checkout', '-q', '--', '.cleo/owner-settings.json');
+
+    // Unrelated PR merges into main with --no-ff BEFORE the rotation squash-merges.
+    git(root, 'checkout', '-q', '-b', 'unrelated-pr', c1);
+    writeFileSync(join(root, 'README.md'), 'unrelated PR change\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'U1 unrelated change');
+    git(root, 'checkout', '-q', 'main');
+    git(root, 'merge', '-q', '--no-ff', 'unrelated-pr', '-m', 'M1 merge unrelated PR');
+
+    // Now the rotation PR squash-merges onto main (carrying the signed K1->K2 bound to C1).
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), k2Json);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'squash-merge signed K1->K2 rotation');
+
+    expect(await judgeOwnerState(root)).toMatchObject({ kind: 'ok' });
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({ ok: true, ownerPubkey: k2 });
+  });
+
+  it('history walk length is independent of unrelated merges on main', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'C0 seed');
+
+    expect((await enrollOwner(root, ownerCaller('owner-pw'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'C1 enroll K1');
+    const c1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf-8',
+      env: GIT_ENV,
+    }).trim();
+
+    const before = readDefaultBranchOwnerSettings(root);
+    expect(before).toMatchObject({ state: 'present', commitSha: c1, ownerPubkey: k1 });
+    if (before.state !== 'present') throw new Error('expected present');
+    expect(before.historyNodes).toHaveLength(1);
+
+    // Land 4 unrelated --no-ff merges on main without touching .cleo/owner-settings.json.
+    for (let i = 1; i <= 4; i++) {
+      git(root, 'checkout', '-q', '-b', `unrelated-${i}`);
+      writeFileSync(join(root, 'README.md'), `unrelated merge ${i}\n`);
+      git(root, 'add', 'README.md');
+      git(root, 'commit', '-q', '-m', `U${i} unrelated`);
+      git(root, 'checkout', '-q', 'main');
+      git(root, 'merge', '-q', '--no-ff', `unrelated-${i}`, '-m', `M${i} merge unrelated-${i}`);
+    }
+
+    const after = readDefaultBranchOwnerSettings(root);
+    expect(after).toMatchObject({ state: 'present', commitSha: c1, ownerPubkey: k1 });
+    if (after.state !== 'present') throw new Error('expected present');
+    expect(after.historyNodes).toHaveLength(1);
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({ ok: true, ownerPubkey: k1 });
+  });
+});

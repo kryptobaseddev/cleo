@@ -754,12 +754,14 @@ export function readDefaultBranchOwnerSettings(projectRoot: string): DefaultBran
         ref: resolved.displayRef,
         why: 'it has no enrolled owner key',
       };
-    // Walk FULL history (with --full-history --parents, NEVER --first-parent) so
-    // a foxtrot merge (`git merge -s ours main`) cannot hide an earlier owner key
-    // on a non-first parent (T15381 round-3 review).
+    // Walk FULL history (with --full-history --simplify-merges --parents, NEVER
+    // --first-parent) so a foxtrot merge (`git merge -s ours main`) cannot hide
+    // an earlier owner key on a non-first parent while unrelated merges do not
+    // move commitSha or inflate the walk (T15381 round-3 & round-4 reviews).
     const commitsRaw = gitRead(projectRoot, [
       'log',
       '--full-history',
+      '--simplify-merges',
       '--parents',
       '--topo-order',
       '--reverse',
