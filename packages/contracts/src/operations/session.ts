@@ -37,22 +37,26 @@ export interface SessionOp {
 // ---------------------------------------------------------------------------
 
 // session.status
-/** Parameters for `session.status` — no params required. */
-export type SessionStatusParams = Record<string, never>;
+/** Parameters for `session.status`. */
+export interface SessionStatusParams {
+  /** Inspect exactly this session without changing the caller's binding. */
+  sessionId?: string;
+}
 
 /**
  * Result of `session.status`.
  *
  * @remarks
- * Re-synced to match the envelope returned by `sessionStatus` in
- * `packages/cleo/src/dispatch/engines/session-engine.ts`.
+ * Returned by `sessionStatus` in `packages/core/src/session/status-op.ts`.
  *
  * @task T963 — contract↔impl drift reconciliation (T910 audit)
  */
 export interface SessionStatusResult {
-  /** True when a session is currently active. */
+  /** True when the selected session is active. */
   hasActiveSession: boolean;
-  /** Active session record or `null` when none active. */
+  /** On explicit reads, the caller's own session ID, or null when unbound. */
+  callerSessionId?: string | null;
+  /** Selected session record or null when there is no current session. */
   session?: Session | null;
   /** Current task work state from `meta.focus_state`. */
   taskWork?: import('../task.js').TaskWorkState | null;
