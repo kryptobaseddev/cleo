@@ -772,11 +772,24 @@ function constructNativeDb(path: string): DatabaseSync {
     try {
       return new DatabaseSyncCtor(path, { allowExtension: true });
     } catch (err) {
-      if (!(err instanceof Error) || !/LOAD_EXTENSION/.test(err.message)) throw err;
+      // Only this refusal falls back; any other open error (a corrupt or
+      // unreadable file) is rethrown unchanged.
+      if (!(err instanceof Error) || !err.message.includes('SQLITE_OMIT_LOAD_EXTENSION')) throw err;
       _extensionLoadingUnsupported = true;
     }
   }
   return new DatabaseSyncCtor(path);
+}
+
+/**
+ * Whether this process's SQLite library refused extension loading at an open
+ * (T15378), so the brain's vector layer (sqlite-vec) is unavailable for every
+ * store this process opens.
+ *
+ * @returns True once an open fell back to a plain handle.
+ */
+export function sqliteExtensionLoadingUnsupported(): boolean {
+  return _extensionLoadingUnsupported;
 }
 
 /**

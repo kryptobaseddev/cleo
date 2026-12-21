@@ -235,10 +235,63 @@ describe('extension-loading capability fallback (T15378)', () => {
     expect(getBrainNativeDb()?.isOpen).toBe(true);
     expect(isBrainVecLoaded()).toBe(false);
 
+    // The memory search's vector status names the reason.
+    const { searchSimilarWithStatus, SQLITE_WITHOUT_EXTENSIONS_REASON } = await import(
+      '../../memory/brain-similarity.js'
+    );
+    expect(SQLITE_WITHOUT_EXTENSIONS_REASON).toBe('SQLite built without extension loading');
+    expect(await searchSimilarWithStatus('worktree', dir, 5)).toEqual({
+      results: [],
+      unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON,
+    });
+
     // The refusal is cached: a reopen goes straight to a plain handle.
     const { closeDb, getDb } = await import('../sqlite.js');
     closeDb();
     await getDb();
     expect(asks).toEqual([true, false, false]);
+  });
+
+  it('rethrows any other open error instead of falling back to a plain handle', async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const asks: boolean[] = [];
+    class FailingOpen extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        asks.push(options?.allowExtension === true);
+        if (options?.allowExtension) throw new Error('SQLITE_CANTOPEN: simulated open failure');
+        super(path, options ?? {});
+      }
+    }
+    const { _setDatabaseSyncCtorForTest, sqliteExtensionLoadingUnsupported } = await import(
+      '../dual-scope-db.js'
+    );
+    _setDatabaseSyncCtorForTest(FailingOpen);
+
+    const { getDb } = await import('../sqlite.js');
+    await expect(getDb()).rejects.toThrow('SQLITE_CANTOPEN: simulated open failure');
+    expect(asks.length).toBeGreaterThan(0);
+    expect(asks.every((ask) => ask)).toBe(true);
+    expect(sqliteExtensionLoadingUnsupported()).toBe(false);
+  });
+
+  it('a corrupt store takes the corruption path, never the plain-handle fallback', async () => {
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    const { _setDatabaseSyncCtorForTest, sqliteExtensionLoadingUnsupported } = await import(
+      '../dual-scope-db.js'
+    );
+    _setDatabaseSyncCtorForTest(undefined);
+    await mkdir(join(dir, '.cleo'), { recursive: true });
+    await writeFile(join(dir, '.cleo', 'cleo.db'), 'this is not a sqlite database'.repeat(200));
+
+    // node:sqlite opens a non-database file and fails at the first read; the
+    // chokepoint's own corruption handling owns that, so the refusal stays unset
+    // and the handle still permits extension loading.
+    const { getDb, getNativeDb } = await import('../sqlite.js');
+    await getDb().catch(() => undefined);
+    expect(sqliteExtensionLoadingUnsupported()).toBe(false);
+    const native = getNativeDb();
+    if (native) expect(() => native.enableLoadExtension(true)).not.toThrow();
   });
 });
