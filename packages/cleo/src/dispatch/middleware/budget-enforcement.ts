@@ -199,6 +199,7 @@ async function noteWithheldRecovery(
   ) {
     Reflect.deleteProperty(record, 'historicalHandoff');
   }
+  return undefined;
 }
 
 /**
