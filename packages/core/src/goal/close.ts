@@ -44,7 +44,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { type ChangeSetDeps, isLandedOnDefaultBranch } from '../tasks/change-set.js';
+import { type ChangeSetDeps, isLandedOnOriginDefault } from '../tasks/change-set.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
 import { GOAL_ID } from './draft.js';
@@ -580,7 +580,7 @@ export async function closeGoal(
       const viaCommit =
         open.length === 0 &&
         plan.data.changeSet.source === 'none' &&
-        isLandedOnDefaultBranch(root, outcome.headCommit);
+        isLandedOnOriginDefault(root, outcome.headCommit);
       tasks.push({
         taskId,
         alreadyDone: false,

@@ -90,6 +90,7 @@ import {
   deriveAffectedPackages,
   inPackageDir,
   listWorkspacePackages,
+  originDefaultMergeBase,
   type ScopedChangedPaths,
   scopedChangedPaths,
   TEST_FILE,
@@ -466,7 +467,7 @@ function committedAfterRunUnseen(root: string, clock: RunClock): string | null {
  */
 function landedSinceRun(root: string, clock: RunClock): string | null {
   const head = git(root, ['rev-parse', 'HEAD'])?.trim();
-  if (!head || defaultBranchMergeBase(root)?.trim() !== head) return null;
+  if (!head || originDefaultMergeBase(root)?.trim() !== head) return null;
   const atRun = headAtRunFor(root, clock);
   if (atRun === null || atRun === head) return null;
   return git(root, ['merge-base', '--is-ancestor', atRun, head]) === null ? null : atRun;

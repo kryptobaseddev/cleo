@@ -1989,12 +1989,16 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
     }
   }
 
-  // 3. First-parent commit on local default branch citing the task (deleted branch or direct commit).
+  // 3. First-parent merge commit on local default branch citing the task
+  //    (covers a task branch deleted after `git merge --no-ff task/<id>`).
+  //    Single-parent direct commits on the default branch still use `--commit`
+  //    or recorded `commit:` atoms, matching remote repositories.
   if (landingSha === null) {
     const log = git(root, [
       'log',
       baseRef,
       '--first-parent',
+      '--merges',
       '-i',
       `--grep=${taskId}`,
       '--format=%H%x00%s%x00%B%x01',
