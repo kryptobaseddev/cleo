@@ -77,13 +77,27 @@ export function withheldRecoveryCommands(
       ? capped.trimmed.filter((path): path is string => typeof path === 'string')
       : [];
   const commands: Record<string, string> = {};
+  const dropped = (key: string) =>
+    withheld !== null &&
+    typeof withheld === 'object' &&
+    !Array.isArray(withheld) &&
+    key in withheld;
   for (const section of BRIEFING_RECOVERY_SECTIONS) {
-    const dropped =
-      withheld !== null && typeof withheld === 'object' && !Array.isArray(withheld)
-        ? section in withheld
-        : false;
     const cut = trimmed.some((path) => path === '/' || path.split('/')[1] === section);
-    if (dropped || cut) commands[section] = briefingRecoveryCommand(section, { scope });
+    if (dropped(section) || cut) commands[section] = briefingRecoveryCommand(section, { scope });
+  }
+  // Ranked lists belong to the original briefing scope.
+  for (const key of ['lessons', 'currentGuidance']) {
+    const rows = data[key];
+    const cut = trimmed.some(
+      (path) =>
+        path.split('/')[1] === key || (path === '/' && Array.isArray(rows) && rows.length > 0),
+    );
+    // The token budget records an empty array as two JSON bytes.
+    const withheldBytes = dropped(key) ? (withheld as Record<string, number>)[key] : 0;
+    if (withheldBytes > 2 || cut)
+      // The parent command also has subcommands. A separate value is parsed as a verb.
+      commands[key] = `cleo briefing --field /data/${key}${scope ? ' --scope=' + scope : ''}`;
   }
   return Object.keys(commands).length > 0 ? commands : null;
 }
