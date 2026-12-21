@@ -147,7 +147,7 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
   if (!isRecord(value) || value['v'] !== 1 || value['id'] !== id) {
     throw new Error('AgentMBX RPC returned a version or correlation mismatch'); // @sync-invariant none:input-shape correlation validation does not mutate CLEO state
   }
-  if (value['ok'] === true) return { ok: true, data: value['data'] };
+  if (value['ok'] === true && 'data' in value) return { ok: true, data: value['data'] };
   if (value['ok'] === false && isRecord(value['error'])) {
     const error = value['error'];
     if (
