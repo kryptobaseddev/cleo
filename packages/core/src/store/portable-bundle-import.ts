@@ -54,7 +54,13 @@ import {
   relocatePath,
   relocateProjectFiles,
 } from './portable-bundle-relocate.js';
-import { countRows, integrityCheck, KEY_COUNT_TABLES, sha256File } from './portable-bundle-scan.js';
+import {
+  countRows,
+  GLOBAL_RUN_DIRECTORY,
+  integrityCheck,
+  KEY_COUNT_TABLES,
+  sha256File,
+} from './portable-bundle-scan.js';
 import { ensureTriggerSuspendTableAtPath } from './sync/trigger-suspend-at-path.js';
 import { dropSealedCredentialsSidecar } from './vault-manifest.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
@@ -280,6 +286,8 @@ async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest>
 
 /** Destination plan for one section. */
 interface Placement {
+  /** Verified in staging but intentionally excluded from this machine (T15423). */
+  skippedRuntime?: string[];
   kind: PortableImportSectionResult['kind'];
   section: PortableSectionBase;
   /** Directory the section's relative paths are written under. */
@@ -298,7 +306,23 @@ function planPlacements(
 ): Placement[] {
   const plans: Placement[] = [];
   if (manifest.global) {
-    plans.push({ kind: 'global-home', section: manifest.global.home, destDir: cleoHome });
+    // Older bundles carried the source machine's runner state. Filter only
+    // after integrity checks, before preflight, placement and database repair.
+    const home = manifest.global.home;
+    const skippedRuntime: string[] = [];
+    const portable = ({ relPath }: { relPath: string }): boolean => {
+      const first = path.posix.normalize(relPath.replaceAll('\\', '/')).split('/')[0];
+      if (first !== GLOBAL_RUN_DIRECTORY) return true;
+      skippedRuntime.push(relPath);
+      return false;
+    };
+    const section = {
+      ...home,
+      files: home.files.filter(portable),
+      databases: home.databases.filter(portable),
+      symlinks: (home.symlinks ?? []).filter(portable),
+    };
+    plans.push({ kind: 'global-home', section, destDir: cleoHome, skippedRuntime });
     if (manifest.global.config) {
       plans.push({ kind: 'global-config', section: manifest.global.config, destDir: configHome });
     }
@@ -740,7 +764,7 @@ export async function importPortableBundle(
         databasesWritten: written.dbs,
         hashesCompared: hashes.compared,
         hashMismatches: hashes.mismatches,
-        hashSkipped: hashes.skipped,
+        hashSkipped: [...hashes.skipped, ...(plan.skippedRuntime ?? [])],
         tablesCompared: counts.tablesCompared,
         mismatches: counts.mismatches,
         keyCounts: counts.keyCounts,

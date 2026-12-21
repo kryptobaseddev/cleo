@@ -3275,6 +3275,27 @@ describe('cloud vault global scope', () => {
     expect(va.verdict).toBe('match');
   });
 
+  it('T15423 global push, deep verify and pull leave runner state on its own machine', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    for (const m of [a, b]) {
+      await seedHome(m, ['p1']);
+      fs.mkdirSync(path.join(m.home, 'run', 'jobs'), { recursive: true });
+    }
+    const job = (m: Machine) => path.join(m.home, 'run', 'jobs', 'active.json');
+    fs.writeFileSync(job(a), 'source runtime');
+    fs.writeFileSync(job(b), 'local runtime');
+    await on(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    fs.unlinkSync(job(a));
+    const check = await on(a, () =>
+      verifyNexusVault({ ...vopts(a, { scope: 'global' }), deep: true }),
+    );
+    expect(check.deep?.snapshots[0]?.ok).toBe(true);
+    expect(check.verdict).toBe('match');
+    await on(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    expect(fs.readFileSync(job(b), 'utf8')).toBe('local runtime');
+  });
+
   it('CLEO-installed content and the install id stay per machine (T13022)', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     const b = await machine('b', DEVICE_B, REPLICA_B);

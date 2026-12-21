@@ -156,9 +156,13 @@ const GLOBAL_SECRETS: Readonly<Record<string, string>> = {
 const SECRET_BASENAME_PATTERN =
   /(credential|secret|oauth|password|\.pem$|\.key$|^id_(rsa|ed25519))/i;
 
+/** Reserved by the local resource governor, queue and warm runner (T15423). */
+export const GLOBAL_RUN_DIRECTORY = 'run';
+
 /** Walk rules for the global CLEO home. */
 export const GLOBAL_HOME_RULES: SectionRules = {
   excludedDirs: {
+    [GLOBAL_RUN_DIRECTORY]: 'machine-local jobs, queue, supervisor and warm runner state',
     worktrees: 'agent git worktrees (recreated per machine)',
     'verification-archives': 'archived verification runs (regenerable history, large)',
     _archive: 'archive of superseded state',
@@ -405,6 +409,18 @@ export function scanSection(
       const relPath = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
       const abs = path.join(root, relPath);
       if (skipAbsolute.has(abs)) continue;
+      // This directory can change between any two syscalls. Do not measure it
+      // or follow a replacement link. Project and nested run paths are data.
+      if (relPath === GLOBAL_RUN_DIRECTORY && rules.excludedDirs[relPath]) {
+        scan.excluded.push({
+          relPath,
+          reason: rules.excludedDirs[relPath],
+          bytes: 0,
+          fileCount: 0,
+          sizeComplete: false,
+        });
+        continue;
+      }
       if (entry.isSymbolicLink()) {
         classifySymlink(scan, root, relPath, abs);
       } else if (entry.isDirectory()) {

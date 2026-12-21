@@ -25,7 +25,13 @@ import {
   PortableBundleError,
 } from '../portable-bundle.js';
 import { importPortableBundle } from '../portable-bundle-import.js';
-import { LEGACY_STORE_BASENAMES, PRIMARY_STORE_BASENAME } from '../portable-bundle-scan.js';
+import {
+  GLOBAL_HOME_RULES,
+  LEGACY_STORE_BASENAMES,
+  PRIMARY_STORE_BASENAME,
+  PROJECT_SECTION_RULES,
+  scanSection,
+} from '../portable-bundle-scan.js';
 import {
   bareTableDigest,
   LegacyOnlyStoreError,
@@ -156,6 +162,71 @@ describe('portable bundle v2 (T12318)', () => {
 
   afterEach(() => {
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('T15423 skips only the global runner tree, even when a job vanishes after the scan', () => {
+    for (const dir of ['run/jobs', 'other/run', 'runner']) {
+      fs.mkdirSync(path.join(home, dir), { recursive: true });
+      fs.writeFileSync(path.join(home, dir, 'job.json'), '{}');
+    }
+    const local = scanSection(home, GLOBAL_HOME_RULES);
+    const project = scanSection(home, PROJECT_SECTION_RULES);
+    fs.unlinkSync(path.join(home, 'run/jobs/job.json'));
+    expect(project.files).toContain('run/jobs/job.json');
+    expect(local.files).toEqual(expect.arrayContaining(['runner/job.json', 'other/run/job.json']));
+    expect(local.files).not.toContain('run/jobs/job.json');
+    expect(local.excluded.some((f) => f.relPath === 'run')).toBe(true);
+  });
+
+  it('T15423 a verified legacy bundle cannot place global runner files, databases or links', async () => {
+    const staging = path.join(tmp, 'staging');
+    const dest = path.join(tmp, 'dest');
+    const original = path.join(tmp, 'out', 'global.tar.gz');
+    fs.mkdirSync(staging);
+    fs.mkdirSync(path.join(home, 'old'));
+    fs.writeFileSync(path.join(home, 'old', 'job.json'), 'source');
+    fs.writeFileSync(path.join(home, 'old', 'warm.token'), 'fixture');
+    const db = new DatabaseSync(path.join(home, 'old', 'local.db'));
+    db.exec('CREATE TABLE transient (id TEXT)');
+    db.close();
+    await exportPortableBundle({
+      scope: 'global',
+      outputPath: original,
+      label: 'global',
+      cleoHome: home,
+      configHome,
+    });
+    await tarExtract({ file: original, cwd: staging });
+    const file = path.join(staging, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8')) as PortableBundleManifest;
+    const section = manifest.global?.home;
+    if (!section) throw new Error('missing home');
+    // Older snapshots named these destinations under run/. Keep the archived bytes intact.
+    for (const entry of [...section.files, ...section.databases]) {
+      entry.relPath = entry.relPath.replace(/^old\//, 'run/');
+    }
+    section.symlinks.push({ relPath: 'run/link', target: 'job.json' });
+    manifest.integrity.manifestHash = computeManifestHash(manifest);
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    const bundlePath = path.join(tmp, 'legacy.tar.gz');
+    await tarCreate({ gzip: true, file: bundlePath, cwd: staging }, [
+      'manifest.json',
+      ...fs.readdirSync(staging).filter((name) => name !== 'manifest.json'),
+    ]);
+    fs.mkdirSync(path.join(dest, 'run'), { recursive: true });
+    fs.writeFileSync(path.join(dest, 'run', 'job.json'), 'local');
+    const result = await importPortableBundle({
+      bundlePath,
+      cwd: '/',
+      cleoHome: dest,
+      configHome: path.join(tmp, 'dest-config'),
+      force: true,
+    });
+    expect(fs.readFileSync(path.join(dest, 'run', 'job.json'), 'utf8')).toBe('local');
+    expect(fs.readdirSync(path.join(dest, 'run'))).toEqual(['job.json']);
+    expect(result.sections.find((s) => s.kind === 'global-home')?.hashSkipped).toEqual(
+      expect.arrayContaining(['run/job.json', 'run/warm.token', 'run/local.db']),
+    );
   });
 
   it('project scope captures the live cleo.db and round-trips losslessly into a new root', async () => {
