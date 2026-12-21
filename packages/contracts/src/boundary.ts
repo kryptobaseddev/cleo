@@ -301,6 +301,28 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
       'Verified-dead code: 531 LOC Rust crate referenced ONLY by packages/core/src/llm/rust/__tests__/. Production transports (chat-completions/gemini/openai) import StreamingThinkScrubber from the TS think-scrubber.js path. CLEO_USE_RUST gate is never set in any workflow. Scheduled for deletion in T10205; see ADR-078 implementation tasks.',
   },
   {
+    module: 'cleo-store',
+    intent: 'cpu-bound',
+    rustCore: 'crates/cleo-store',
+    tsWrapper: 'packages/core',
+    canonicalHome: 'cleocode',
+    perfBudget: {
+      latency_p50_ms: 15,
+      latency_p99_ms: 50,
+      memory_max_mb: 10,
+    },
+    safetyBudget: {
+      panic_unwind: 'forbidden',
+      root_escape: 'forbidden',
+    },
+    amendments: [
+      'adr-078-boundary-registry',
+      'adr-101-runtime-and-language-strategy-rust-hot-path-kernel-with',
+    ],
+    rationale:
+      'Read-only native SQLite store kernel (ADR-101 Stage 1, T15412): bundled rusqlite with SQLITE_OPEN_READ_ONLY + PRAGMA query_only=ON and schema-qualified reads of project/global cleo.db, embedding Drizzle migration SHA-256 hashes at compile time so mismatched schemas fall back cleanly to Node. Consumed by crates/cleo-warm-client (cleo-native front door); paired with packages/core during staged ADR-101 migration. publish=false.',
+  },
+  {
     module: 'cleo-supervisor',
     intent: 'scaffold-pending-consumer',
     rustCore: 'crates/cleo-supervisor',
@@ -331,9 +353,12 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
       panic_unwind: 'forbidden',
       root_escape: 'forbidden',
     },
-    amendments: ['adr-078-boundary-registry'],
+    amendments: [
+      'adr-078-boundary-registry',
+      'adr-101-runtime-and-language-strategy-rust-hot-path-kernel-with',
+    ],
     rationale:
-      'Native thin client of the warm CLI daemon (T15232, spec cli-warm-daemon): bundled per-platform executable that relays one request over the daemon Unix socket and execs node bin/cleo.js on any fallback. Rust because Node boot alone (83-110 ms) exceeds the 50 ms warm-read target; the TS client (packages/cleo/bin/warm-client.js) stays the portable fallback. publish=false; the installed POSIX launcher selects the matching binary.',
+      'Native CLI front door (cleo-native / cleo-warm; T15232, ADR-101 Stage 1 T15412): bundled per-platform executable that answers offline probes and read-only cleo show directly via crates/cleo-store with zero daemon and zero Node boot, relays remaining warm-eligible reads to the warm daemon socket, and execs node bin/cleo.js on any fallback. publish=false; installed POSIX launcher selects the matching binary via probe-before-enable.',
   },
   {
     module: 'integration-tests',
