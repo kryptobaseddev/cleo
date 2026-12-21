@@ -756,6 +756,19 @@ export interface ResumeProjectAnchors {
   conflicts: 'unassessed';
   /** At most eight roots, read independently of the selected task page. */
   roots: ResumeProjectAnchorResolution[];
+  /** Pinned latest nonblank notes on other task roots, in declaration order. No note bodies. */
+  rootNotes?: {
+    /** Pass each params object directly to this tool. The continuation has its own fetch. */
+    mcp: 'cleo_tasks_show';
+    items: {
+      /** Compare to notePage.total and refresh the board after a concurrent append. */
+      total: number;
+      /** One-note page ending at the selected position, counting blank entries. */
+      params: { taskId: string; recentNotes: 1; beforeNote: number };
+      /** Equivalent CLI read, constructed solely from the validated ID and numeric boundary. */
+      cli: string;
+    }[];
+  };
   /** Explicit index, continuation and source; absent declarations invent none. */
   index?: ResumeProjectAnchorResolution;
   continuation?: ResumeProjectAnchorResolution & {

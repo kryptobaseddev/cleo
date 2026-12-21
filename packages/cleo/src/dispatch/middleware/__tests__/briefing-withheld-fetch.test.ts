@@ -359,6 +359,56 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     ).not.toHaveProperty('historicalHandoff');
   });
 
+  it('fits eight named roots with page reads, memory and the earlier writer (T15418)', async () => {
+    const roots = Array.from({ length: 8 }, (_, i) => ({
+      reference: { kind: 'task', id: 'T' + i },
+      status: 'resolved',
+      task: {
+        id: 'T' + i,
+        title: 'Project area ' + i + ' ' + 'x'.repeat(i === 0 ? 100 : 50),
+        stateClass: 'ready',
+        status: 'pending',
+        claim: null,
+        lastEvidence: null,
+        liveness: 'unknown',
+        linkedPrs: [],
+      },
+    }));
+    const items = roots.slice(1, 5).map(({ task: { id: taskId } }) => ({
+      total: 27,
+      params: { taskId, recentNotes: 1, beforeNote: 27 },
+      cli: `cleo show ${taskId} --recent-notes 1 --before-note 27 --field /data/task/notePage`,
+    }));
+    const projectAnchors = {
+      roots,
+      rootNotes: { mcp: 'cleo_tasks_show', items },
+      continuation: { ...roots[0], latestNote: { text: 'x'.repeat(240) } },
+    };
+    const lesson = { id: 'O1', _next: { fetch: 'cleo memory fetch O1' } };
+    const decision = { id: 'D1', _next: { fetch: 'cleo memory fetch D1' } };
+    const resume = { projectAnchors, totals: { all: 4238 }, open: { ready: 2796 } };
+    // Exercise a narrow overrun after adding the fetch commands. The continuation
+    // and root intentionally share one task, as they do in the resolver cache.
+    const { view } = await dispatch({
+      lastSession,
+      projectHandoff: { workstreams: [worker, prior] },
+      lessons: [{ ...lesson, rule: 'l'.repeat(190) }],
+      currentGuidance: [{ ...decision, title: 'd'.repeat(190) }],
+      resume: {
+        ...resume,
+        registeredJobs: { preview: [{ hold: 'h'.repeat(5850 - size(resume)) }] },
+        claimChecks: [{ reason: 'c'.repeat(1000) }],
+      },
+      warnings: ['w'.repeat(500)],
+    });
+    expect(view).toMatchObject({
+      resume,
+      lessons: [lesson],
+      currentGuidance: [decision],
+      historicalHandoff: { sessionId: prior.sessionId, blockers: prior.continuation.blockers },
+    });
+  });
+
   it('leaves all essential fields intact when the recovery commands consume the spare bytes', async () => {
     const essential = {
       lessons: [{ id: 'L1', rule: 'Do not merge' }],

@@ -885,6 +885,7 @@ function reserveResume(
   };
   shortenText(anchors, 'reason');
   const roots = Array.isArray(anchors['roots']) ? anchors['roots'] : [];
+  const continuation = anchors['continuation'];
   for (const resolution of [
     ...roots,
     anchors['index'],
@@ -895,9 +896,11 @@ function reserveResume(
     shortenText(resolution, 'reason');
     const task = resolution['task'];
     if (!isRecord(task)) continue;
-    // A continuation title can end with the precise command to read the latest checkpoint.
+    // The continuation can share a task object with a root. Never shorten its
+    // checkpoint command through the other role.
     if (
-      resolution !== anchors['continuation'] ||
+      !isRecord(continuation) ||
+      task !== continuation['task'] ||
       (typeof task['title'] === 'string' && task['title'].length > 256)
     )
       shortenText(task, 'title');
@@ -1097,7 +1100,16 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   // Each pass halves one value, so the loop is bounded by the payload's size.
   for (let pass = 0; pass < 10_000; pass++) {
     const excess = jsonBytes(stamped()) - capBytes;
-    if (excess <= 0) break;
+    // If the earlier writer was cut, spend already-truncated prose before
+    // losing a short blocker. Never cut a new field for an optional preview.
+    let gap = 0;
+    if (excess <= 0) {
+      if (!trimmed.some((path) => path.startsWith('/projectHandoff'))) break;
+      const preview = historicalHandoffPreview(data, root);
+      if (!preview) break;
+      gap = jsonBytes({ historicalHandoff: preview }) - 1 + excess;
+      if (gap <= 0) break;
+    }
     const candidates: Candidate[] = [];
     collect(root, '', false, null, '', candidates);
     // Unprotected fields go first only while cutting them alone can fit the
@@ -1111,7 +1123,17 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         )
       : candidates;
     const unprotected = eligible.filter((c) => !c.protectedField);
-    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : eligible;
+    const pool =
+      gap > 0
+        ? eligible.filter(
+            (c) =>
+              trimmedPaths.has(c.path) &&
+              typeof (c.parent as Record<string | number, unknown>)[c.key] === 'string' &&
+              c.size / 2 >= gap + 32,
+          )
+        : unprotected.length > 0 && unprotectedBytes() > excess
+          ? unprotected
+          : eligible;
     if (pool.length === 0) break;
     const largest = pool.reduce((a, b) => (b.size > a.size ? b : a));
     shorten(largest);
@@ -1143,6 +1165,18 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     const minimal: Record<string, unknown> = { ...essential, ...disclosure };
     const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const anchors = summary['projectAnchors'];
+    // Try exact memory links before discarding every root task. If they don't
+    // buy enough space, keep the original previews for the fallback below.
+    const links: Record<string, unknown> = {};
+    if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
+      for (const key of ['lessons', 'currentGuidance']) {
+        const rows = essential[key];
+        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+        const { id, scope, _next } = rows[0];
+        if (isRecord(_next)) links[key] = [{ id, scope, _next }];
+      }
+      if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
+    }
     // Retain root identity and resolution before sacrificing any startup instructions.
     if (
       'lastSession' in essential &&
@@ -1156,12 +1190,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
-      for (const key of ['lessons', 'currentGuidance']) {
-        const rows = essential[key];
-        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
-        const { id, scope, _next } = rows[0];
-        if (isRecord(_next)) minimal[key] = [{ id, scope, _next }];
-      }
+      Object.assign(minimal, links);
       if (jsonBytes(minimal) > capBytes) {
         for (const key of ['lessons', 'currentGuidance']) {
           if (key in essential) {

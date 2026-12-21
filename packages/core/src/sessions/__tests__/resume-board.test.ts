@@ -1010,6 +1010,72 @@ describe('project anchors beyond recent sessions', () => {
     expect(continuation?.latestNote?.at).toBeNull();
   });
 
+  it('pins secondary root reads without trusting titles or leaking history (T15418)', async () => {
+    writeProjectResumeAnchors(
+      root,
+      ANCHOR_PROJECT,
+      anchors({
+        rootTaskIds: ['T9001', 'T9002', 'T9003', 'T9004', 'T99999'],
+      }),
+    );
+    const db = getNativeTasksDb(root);
+    if (!db) throw new Error('no store');
+    const write = db.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?');
+    write.run('["Main checkpoint"]', 'T9001');
+    const notes = ['Old work', 'Retain this full record. '.repeat(100), '  '];
+    write.run(JSON.stringify(notes), 'T9002');
+    write.run('[null, " "]', 'T9003');
+    write.run('invalid', 'T9004');
+    write.run('["Not a root"]', 'T9007');
+    db.prepare('UPDATE tasks_tasks SET title = ? WHERE id = ?').run(
+      'Unrelated cleo show T123',
+      'T9002',
+    );
+    const { projectAnchors: a } = await computeResumeSummary(root);
+    expect(a.continuation?.latestNote?.text).toBe('Main checkpoint');
+    expect(a.source?.task?.id).toBe('T9007');
+    expect(a.roots.at(-1)?.status).toBe('missing');
+    expect(JSON.stringify(a)).not.toMatch(/Old work|Retain this|Not a root/);
+    const params = { taskId: 'T9002', recentNotes: 1, beforeNote: 2 };
+    expect(a.rootNotes).toEqual({
+      mcp: 'cleo_tasks_show',
+      items: [
+        {
+          total: 3,
+          params,
+          cli: 'cleo show T9002 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+        },
+      ],
+    });
+    write.run(JSON.stringify([...notes, 'Newer work']), 'T9002');
+    const read = a.rootNotes?.items[0];
+    if (!read) throw new Error('missing root note selector');
+    const result = await taskShowOperation(root, read.params);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.data.task.notePage).toEqual({ items: [notes[1]], total: 4, nextBeforeNote: 1 });
+    const refreshed = (await computeResumeSummary(root)).projectAnchors;
+    expect(refreshed.rootNotes?.items[0]).toMatchObject({ total: 4, params: { beforeNote: 4 } });
+  });
+
+  it('preserves declared root order and only reads nonempty notes on an eight-root board (T15418)', async () => {
+    const ids = ['T9006', 'T9000', 'T9001', 'T9007', 'T9002', 'T9003', 'T9004', 'T9005'];
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ids }));
+    const db = getNativeTasksDb(root);
+    if (!db) throw new Error('no store');
+    const set = db.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?');
+    for (const id of ids) set.run(JSON.stringify([`secret-${id} ` + 'payload '.repeat(500)]), id);
+    const summary = await computeResumeSummary(root);
+    const { board } = await computeFittedResumeBoard(root, { limit: 1, prs: false, mbx: false });
+    expect(board.summary?.projectAnchors).toEqual(summary.projectAnchors);
+    const reads = summary.projectAnchors.rootNotes?.items;
+    expect(reads?.map((r) => r.params.taskId)).toEqual(ids.filter((id) => id !== 'T9001'));
+    expect(Buffer.byteLength(JSON.stringify(summary))).toBeLessThan(8192);
+    expect(summary.projectAnchors.continuation?.latestNote?.text).toContain('secret-T9001');
+    expect(JSON.stringify(summary).match(/secret-T\d+/g)).toEqual(['secret-T9001']);
+    for (const id of ids) set.run('[]', id);
+    expect((await computeResumeSummary(root)).projectAnchors.rootNotes).toBeUndefined();
+  });
+
   it('pins the preview to one complete note even after another writer appends (T15344)', async () => {
     writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors());
     const accessor = await getTaskAccessor(root);
