@@ -48,7 +48,6 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import {
   type ProcessNodeInfo,
   type ProvisionedSessionIdentity,
@@ -985,14 +984,19 @@ export function createSigningBroker(options: SigningBrokerOptions = {}): {
  */
 export async function verifySessionSignatureEnvelope(
   payload: string,
-  envelope: SessionSignatureEnvelope,
+  envelope: Pick<SessionSignatureEnvelope, 'sig' | 'pub'> &
+    Partial<Omit<SessionSignatureEnvelope, 'sig' | 'pub'>>,
 ): Promise<boolean> {
   if (!/^[0-9a-f]{128}$/.test(envelope.sig) || !/^[0-9a-f]{64}$/.test(envelope.pub)) {
     return false;
   }
+  const mode = envelope.mode ?? 'raw';
+  if (mode === 'session-bound' && (!envelope.sessionId || !envelope.role)) {
+    return false;
+  }
   const bytes =
-    envelope.mode === 'session-bound'
-      ? canonicalSessionSigningPayload(envelope.sessionId, envelope.role, payload)
+    mode === 'session-bound'
+      ? canonicalSessionSigningPayload(envelope.sessionId!, envelope.role!, payload)
       : new TextEncoder().encode(payload);
   return verifySignature(bytes, envelope.sig, envelope.pub);
 }
@@ -1050,7 +1054,8 @@ export function createPublicIdentityLookup(
 
 export async function attributeSignatureWithRegistry(
   payload: string,
-  envelope: SessionSignatureEnvelope,
+  envelope: Pick<SessionSignatureEnvelope, 'sig' | 'pub'> &
+    Partial<Omit<SessionSignatureEnvelope, 'sig' | 'pub'>>,
   registry: SessionIdentityLookup,
   expected?: string | { readonly sessionId?: string; readonly role?: SigningAgentRole },
 ): Promise<SignatureAttributionResult> {
@@ -1103,7 +1108,7 @@ export async function attributeSignatureWithRegistry(
     };
   }
 
-  if (bySession.role !== envelope.role) {
+  if (envelope.role !== undefined && bySession.role !== envelope.role) {
     return {
       attributed: false,
       signatureValid: true,
@@ -1450,9 +1455,12 @@ export async function runDetachedSigningBrokerMain(
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
 
-  process.stdout.write(
-    `${JSON.stringify({ ok: true, pid: process.pid, socketPath: handle.socketPath, adminToken: handle.adminToken })}\n`,
-  );
+  process.send?.({
+    ok: true,
+    pid: process.pid,
+    socketPath: handle.socketPath,
+    adminToken: handle.adminToken,
+  });
 }
 
 /**
@@ -1462,7 +1470,7 @@ export async function runDetachedSigningBrokerMain(
  *
  * - In built ESM (`dist/*.js`), spawns a dedicated detached OS process running
  *   {@link runDetachedSigningBrokerMain} whose `adminToken` is passed back
- *   solely over a private stdout pipe (never env/argv/disk).
+ *   solely over a private Node IPC channel (never stdout/env/argv/disk).
  * - In dev/vitest (`.ts` source without a compiled `.js` sibling), starts an
  *   unref-capable in-process broker with `removeDirOnClose: true` and root
  *   liveness watching so tests can exercise detached lead signing end to end.
@@ -1493,10 +1501,10 @@ export async function spawnDetachedSigningBroker(
   }
 
   const moduleUrl = import.meta.url;
-  const script = `import(${JSON.stringify(moduleUrl)}).then((m) => m.runDetachedSigningBrokerMain(process.argv[1])).catch((err) => { process.stdout.write(JSON.stringify({ ok: false, error: String(err) }) + '\\n'); process.exit(1); });`;
+  const script = `import(${JSON.stringify(moduleUrl)}).then((m) => m.runDetachedSigningBrokerMain(process.argv[1])).catch((err) => { process.send?.({ ok: false, error: String(err) }); process.exit(1); });`;
   const child = spawn(process.execPath, ['-e', script, socketPath], {
     detached: true,
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   });
 
   const ready = await new Promise<{ pid: number; socketPath: string; adminToken: string }>(
@@ -1512,35 +1520,29 @@ export async function spawnDetachedSigningBroker(
         );
       }, 10_000);
 
-      const rl = createInterface({ input: child.stdout! });
-      rl.once('line', (line) => {
+      child.once('message', (msg) => {
         clearTimeout(timer);
-        rl.close();
-        try {
-          const parsed = JSON.parse(line) as {
-            ok: boolean;
-            pid?: number;
-            socketPath?: string;
-            adminToken?: string;
-            error?: string;
-          };
-          if (parsed.ok && parsed.pid && parsed.socketPath && parsed.adminToken) {
-            resolve({
-              pid: parsed.pid,
-              socketPath: parsed.socketPath,
-              adminToken: parsed.adminToken,
-            });
-          } else {
-            reject(
-              new SigningBrokerError(
-                // @sync-invariant none:local-only detached broker startup failure is device-local
-                'E_SIGNING_BROKER_REQUIRED',
-                parsed.error ?? 'Detached signing broker failed to start.',
-              ),
-            );
-          }
-        } catch (err) {
-          reject(err);
+        const parsed = msg as {
+          ok?: boolean;
+          pid?: number;
+          socketPath?: string;
+          adminToken?: string;
+          error?: string;
+        };
+        if (parsed?.ok && parsed.pid && parsed.socketPath && parsed.adminToken) {
+          resolve({
+            pid: parsed.pid,
+            socketPath: parsed.socketPath,
+            adminToken: parsed.adminToken,
+          });
+        } else {
+          reject(
+            new SigningBrokerError(
+              // @sync-invariant none:local-only detached broker startup failure is device-local
+              'E_SIGNING_BROKER_REQUIRED',
+              parsed?.error ?? 'Detached signing broker failed to start.',
+            ),
+          );
         }
       });
       child.once('error', (err) => {
@@ -1560,8 +1562,8 @@ export async function spawnDetachedSigningBroker(
     },
   );
 
-  // Stop holding the pipe open so parent can exit cleanly on detach.
-  child.stdout?.destroy();
+  // Disconnect the IPC channel so the parent CLI can exit cleanly while the broker stays alive.
+  if (child.connected) child.disconnect();
   child.unref();
 
   const client = new SigningBrokerClient({
