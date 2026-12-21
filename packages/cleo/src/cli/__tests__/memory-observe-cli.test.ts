@@ -115,6 +115,43 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo memory observe — no bound session (
     if (sandbox) rmSync(sandbox, { recursive: true, force: true });
   });
 
+  it('keeps project lessons across clean homes and owner lessons with the owner store (T15393)', () => {
+    const save = (title: string, ...scope: string[]) => {
+      const { json } = envelope([
+        'memory',
+        'observe',
+        'A cold restart must retain the deployment rule.',
+        '--type',
+        'lesson',
+        '--title',
+        title,
+        ...scope,
+      ]);
+      expect(json.success).toBe(true);
+      return json.data?.id;
+    };
+    const owner = save('Review deployment changes');
+    const local = save('Hold deployment for project review', '--scope', 'project');
+    expect(owner).toMatch(/^O-/);
+    expect(local).toMatch(/^O-/);
+    const find = () => {
+      const { json } = envelope(['memory', 'find', 'deployment', '--type', 'lesson']);
+      expect(json.success).toBe(true);
+      return json.data?.results?.map((row) => row.id);
+    };
+    const saved = env;
+    const fresh = join(sandbox, 'fresh');
+    mkdirSync(fresh);
+    try {
+      env = sandboxEnv(fresh);
+      expect(find()).toEqual([local]);
+      env = { ...env, CLEO_HOME: saved.CLEO_HOME };
+      expect(find()).toEqual(expect.arrayContaining([local, owner]));
+    } finally {
+      env = saved;
+    }
+  }, 90_000);
+
   it.each([
     ['with --agent (mental-model queue path)', ['--agent', 'tester']],
     ['without --agent (direct path)', []],

@@ -7678,11 +7678,19 @@ export type MutateMemoryUsageReportResponse = MutateMemoryUsageReportResponses[k
 export type MutateMemoryObserveData = {
     body: {
         /**
-         * text parameter
+         * Observation text. For a lesson, explain why the rule applies.
          */
         text: string;
         /**
-         * Store to write: project (default) or global, the synced main brain (T13720)
+         * Observation category. Use lesson to save a reusable rule.
+         */
+        type?: string;
+        /**
+         * Short title. A lesson requires a one-line rule here.
+         */
+        title?: string;
+        /**
+         * Lessons default to global (owner memory across projects). Use project for project rules. Other observations default to project.
          */
         scope?: string;
     };
