@@ -1479,6 +1479,16 @@ export interface SignedSeverityAttestation extends SeverityAttestation {
     sig: string;
     /** Hex-encoded signing public key, matching signerPub. */
     pub: string;
+    /** Bound session identifier attributed by the signing broker (T15383). */
+    sessionId?: string;
+    /** Bound agent identifier attributed by the signing broker (T15383). */
+    agentId?: string;
+    /** Bound agent role attributed by the signing broker (T15383). */
+    role?: string;
+    /** Signing mode used by the broker (`raw` for legacy canonical-JSON verification). */
+    mode?: 'domain-separated' | 'raw';
+    /** ISO-8601 timestamp when the broker produced the signature. */
+    signedAt?: string;
   };
 }
 

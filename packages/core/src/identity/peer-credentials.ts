@@ -68,7 +68,7 @@ async function resolveMacOsPeerCredentials(fd: number): Promise<SocketPeerCreden
     const { stdout: selfOut } = await execFileAsync(
       'lsof',
       ['-n', '-P', '-a', '-p', String(process.pid), '-d', String(fd)],
-      { ...boundedExecOptions(3000), encoding: 'utf8' },
+      { ...boundedExecOptions({ timeout: 3000 }), encoding: 'utf8' },
     );
     const lines = selfOut.trim().split('\n');
     if (lines.length < 2) return null;
@@ -79,7 +79,7 @@ async function resolveMacOsPeerCredentials(fd: number): Promise<SocketPeerCreden
     const { stdout: peerOut } = await execFileAsync(
       'lsof',
       ['-n', '-P', '-U', '-a', '-u', String(uid), '-F', 'pufn'],
-      { ...boundedExecOptions(4000), encoding: 'utf8' },
+      { ...boundedExecOptions({ timeout: 4000 }), encoding: 'utf8' },
     );
 
     let currentPid: number | null = null;
@@ -147,7 +147,7 @@ async function resolveLinuxPeerCredentials(
   // alongside `users:(("node",pid=12345,fd=20))`.
   try {
     const { stdout } = await execFileAsync('ss', ['-x', '-p', '-n', '--no-header'], {
-      ...boundedExecOptions(3000),
+      ...boundedExecOptions({ timeout: 3000 }),
       encoding: 'utf8',
     });
     const rows = stdout.split('\n').filter((line) => line.trim().length > 0);
