@@ -10,6 +10,7 @@ const checkout = process.env['AGENTMBX_T929_CHECKOUT'];
 const caller = fileURLToPath(new URL('./fixtures/agentmbx-rpc-caller.mjs', import.meta.url));
 
 describe('CLEO adapter against the real T929 daemon', () => {
+  // CI installs the released AgentMBX, which does not yet contain T929's dist or this standalone-peer macOS fixture.
   it.skipIf(!checkout || process.platform !== 'darwin')(
     'uses MBXRPC1 with a standalone peer, durable store, and MCP lease',
     async () => {
@@ -28,6 +29,7 @@ describe('CLEO adapter against the real T929 daemon', () => {
       node.registerAgent('peer');
       noteProject(node.store, 'direct', project, true);
       const relay = startMcpRelay(node);
+      let storeLocked = false;
       try {
         node.send({
           from: 'peer',
@@ -46,7 +48,18 @@ describe('CLEO adapter against the real T929 daemon', () => {
             MBX_HOME: home,
             MBX_TEST_PROJECT: project,
           },
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        });
+        child.on('message', (message) => {
+          if (message?.action === 'lock') {
+            node.store.db.exec('BEGIN EXCLUSIVE');
+            storeLocked = true;
+            child.send({ state: 'locked' });
+          } else if (message?.action === 'unlock' && storeLocked) {
+            node.store.db.exec('ROLLBACK');
+            storeLocked = false;
+            child.send({ state: 'unlocked' });
+          }
         });
         let stdout = '';
         let stderr = '';
@@ -60,8 +73,15 @@ describe('CLEO adapter against the real T929 daemon', () => {
         const [code] = await once(child, 'close');
         clearTimeout(timer);
         expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
-        expect(JSON.parse(stdout)).toMatchObject({ ok: true, cliCalls: 0 });
+        expect(JSON.parse(stdout)).toMatchObject({
+          ok: true,
+          cliCalls: 0,
+          authRefusal: true,
+          busy: true,
+          disconnect: true,
+        });
       } finally {
+        if (storeLocked) node.store.db.exec('ROLLBACK');
         await relay.stop();
         node.close();
         rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

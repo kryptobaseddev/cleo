@@ -77,9 +77,10 @@ describe('agentmbx/core transport seam', () => {
       kind: 'reply',
       replyTo: 'm-0',
       idempotencyKey: 'k1',
+      session: { cli: 'claude', session: 's-1' },
     });
     expect(res).toEqual({ ok: true, value: { id: 'm-1', receiptToken: 'rt-1', duplicate: false } });
-    expect(f.opened).toEqual([{ as: 'cleo-rpc' }]);
+    expect(f.opened).toEqual([{ as: 'cleo-rpc', cli: 'claude', session: 's-1' }]);
     expect(f.sent[0]).toEqual({
       to: ['grok-bot', 'cleo-lead'],
       subject: 's',

@@ -28,7 +28,7 @@ export interface MbxRpcCall {
   verb: MbxRpcVerb;
   /** CLI-shaped snake_case arguments. */
   args: Readonly<Record<string, MbxRpcArgument | undefined>>;
-  /** Total call deadline in milliseconds; defaults to 3000 and is capped by the daemon at 8000. */
+  /** Daemon operation deadline in milliseconds; defaults to 3000 and is capped at 8000. */
   timeoutMs?: number;
 }
 
@@ -88,9 +88,30 @@ export interface MbxRpcClientOptions {
   maxResponseBytes?: number;
 }
 
+/** A socket failure that records whether the daemon may have received the request. */
+export class MbxRpcTransportError extends Error {
+  /** True after the client has started sending its request. */
+  readonly requestSent: boolean;
+
+  constructor(message: string, requestSent: boolean, cause?: Error) {
+    super(message, { cause });
+    this.name = 'MbxRpcTransportError';
+    this.requestSent = requestSent;
+  }
+}
+
 const DEFAULT_TIMEOUT_MS = 3_000;
+const MAX_TIMEOUT_MS = 8_000;
+const RPC_GRACE_MS = 250;
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+function normalizeTimeout(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error('AgentMBX RPC timeout must be a positive integer'); // @sync-invariant none:input-shape invalid deadlines are rejected before socket writes
+  }
+  return Math.min(value, MAX_TIMEOUT_MS);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -107,12 +128,15 @@ function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
     typeof agentmbx !== 'string' ||
     !Array.isArray(rpc) ||
     !rpc.every((version): version is number => Number.isSafeInteger(version)) ||
-    !Array.isArray(verbs) ||
-    !verbs.every((verb): verb is MbxRpcVerb => (MBX_RPC_VERBS as readonly string[]).includes(verb))
+    !Array.isArray(verbs)
   ) {
     return null;
   }
-  return { agentmbx, rpc, verbs };
+  const supported = verbs.filter(
+    (verb): verb is MbxRpcVerb =>
+      typeof verb === 'string' && (MBX_RPC_VERBS as readonly string[]).includes(verb),
+  );
+  return { agentmbx, rpc, verbs: supported };
 }
 
 function parseResponse(encoded: string, id: string): MbxRpcResult {
@@ -143,16 +167,22 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
   throw new Error('AgentMBX RPC returned a malformed response'); // @sync-invariant none:input-shape malformed responses do not mutate CLEO state
 }
 
-/** Create a client for the AgentMBX daemon's one-request-per-connection MBXRPC1 socket. */
+/**
+ * Create a client for the AgentMBX daemon's one-request-per-connection MBXRPC1 socket.
+ *
+ * @param options - Socket path, default deadline, and response budget.
+ * @returns A client that validates responses and records whether transport failures may have sent a write.
+ */
 export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcClient {
   const socketPath =
     options.socketPath ??
     join(process.env['MBX_HOME'] || join(homedir(), '.local', 'share', 'agentmbx'), 'mcp.sock');
-  const defaultTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const defaultTimeout = normalizeTimeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   let cached: Promise<MbxRpcCapabilities | null> | null = null;
 
-  const call = (input: MbxRpcCall): Promise<MbxRpcResult> => {
+  const call = async (input: MbxRpcCall): Promise<MbxRpcResult> => {
+    const deadline = normalizeTimeout(input.timeoutMs ?? defaultTimeout);
     const id = randomUUID();
     const request = Buffer.from(
       JSON.stringify({
@@ -160,18 +190,21 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         id,
         verb: input.verb,
         args: input.args,
-        deadline_ms: input.timeoutMs ?? defaultTimeout,
+        deadline_ms: deadline,
       }),
       'utf8',
     );
     const line = Buffer.from(`MBXRPC1 ${request.toString('base64')}\n`, 'utf8');
     if (line.byteLength > MAX_REQUEST_BYTES) {
-      return Promise.reject(new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit')); // @sync-invariant none:input-shape oversized requests are refused before socket writes
+      throw new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit'); // @sync-invariant none:input-shape oversized requests are refused before socket writes
     }
     return new Promise<MbxRpcResult>((resolve, reject) => {
       const socket = connect(socketPath);
       let response = Buffer.alloc(0);
       let settled = false;
+      let requestSent = false;
+      const transportError = (message: string, cause?: Error) =>
+        new MbxRpcTransportError(`AgentMBX RPC ${input.verb} ${message}`, requestSent, cause); // @sync-invariant none:local-only transport evidence does not mutate CLEO state
       const finish = (error?: Error, result?: MbxRpcResult) => {
         if (settled) return;
         settled = true;
@@ -180,15 +213,21 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         if (error) reject(error);
         else if (result) resolve(result);
       };
-      const timer = setTimeout(() => {
-        finish(new Error(`AgentMBX RPC ${input.verb} timed out`)); // @sync-invariant none:local-only socket timeout handling does not mutate CLEO state
-      }, input.timeoutMs ?? defaultTimeout);
-      socket.once('connect', () => socket.end(line));
+      const onTimeout = () => {
+        finish(transportError('timed out')); // @sync-invariant none:local-only socket timeout handling does not mutate CLEO state
+      };
+      let timer = setTimeout(onTimeout, deadline);
+      socket.once('connect', () => {
+        requestSent = true;
+        socket.end(line);
+        clearTimeout(timer);
+        timer = setTimeout(onTimeout, deadline + RPC_GRACE_MS);
+      });
       socket.on('data', (chunk: Buffer) => {
         if (settled) return;
         response = Buffer.concat([response, chunk]);
         if (response.byteLength > maxResponseBytes) {
-          finish(new Error('AgentMBX RPC response exceeded the output budget')); // @sync-invariant none:input-shape oversized responses are discarded before parsing
+          finish(transportError('response exceeded the output budget')); // @sync-invariant none:input-shape oversized responses are discarded before parsing
           return;
         }
         const end = response.indexOf(0x0a);
@@ -197,12 +236,15 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         try {
           finish(undefined, parseResponse(encoded, id));
         } catch (error) {
-          finish(error instanceof Error ? error : new Error(String(error))); // @sync-invariant none:input-shape parser failures are converted before any CLEO mutation
+          finish(transportError(error instanceof Error ? error.message : String(error))); // @sync-invariant none:input-shape parser failures are converted before any CLEO mutation
         }
       });
-      socket.once('error', (error) => finish(error));
+      socket.once('error', (error) => finish(transportError('transport failed', error)));
       socket.once('end', () => {
-        if (!settled) finish(new Error(`AgentMBX RPC ${input.verb} returned no response`)); // @sync-invariant none:local-only socket EOF handling does not mutate CLEO state
+        if (!settled) finish(transportError('returned no response')); // @sync-invariant none:local-only socket EOF handling does not mutate CLEO state
+      });
+      socket.once('close', () => {
+        if (!settled) finish(transportError('closed before a complete response')); // @sync-invariant none:local-only socket close handling does not mutate CLEO state
       });
     });
   };

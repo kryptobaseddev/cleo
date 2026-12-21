@@ -38,6 +38,7 @@ import {
   type MbxRpcCall,
   type MbxRpcClient,
   type MbxRpcFailure,
+  MbxRpcTransportError,
 } from './agentmbx-rpc.js';
 
 /** AgentMBX 0.5.58 `envelope.NAME_RE`: 2–40 lowercase letters, digits or hyphens. */
@@ -406,6 +407,10 @@ export function createAgentMbxClient(
     if (rpc && rpcCall) {
       const capabilities = await rpc.capabilities();
       if (capabilities?.verbs.includes(rpcCall.verb)) {
+        const keyedSend =
+          rpcCall.verb === 'send' &&
+          typeof rpcCall.args['idempotency_key'] === 'string' &&
+          rpcCall.args['idempotency_key'].length > 0;
         try {
           const result = await rpc.call(rpcCall);
           if (result.ok) {
@@ -413,13 +418,23 @@ export function createAgentMbxClient(
             if (value === undefined) throw new Error('AgentMBX RPC returned non-JSON data'); // @sync-invariant none:input-shape non-JSON RPC data is rejected before CLEO state changes
             return { ok: true, value };
           }
-          const sameKeySend =
-            rpcCall.verb === 'send' && typeof rpcCall.args['idempotency_key'] === 'string';
-          if (result.outcome === 'committed' || (result.outcome === 'unknown' && !sameKeySend)) {
+          if (result.outcome !== 'unknown' || !keyedSend) {
             return rpcWarning(rpcCall, result);
           }
-        } catch {
-          // A transport failure has no daemon outcome; preserve the established CLI fallback.
+        } catch (error) {
+          const write =
+            rpcCall.verb === 'send' ||
+            rpcCall.verb === 'identity.claim' ||
+            rpcCall.verb === 'identity.release';
+          if (error instanceof MbxRpcTransportError && error.requestSent && write && !keyedSend) {
+            return rpcWarning(rpcCall, {
+              ok: false,
+              code: 'E_RPC_TRANSPORT', // @sync-invariant none:local-only an uncertain transport write returns without a CLI retry
+              message: error.message,
+              outcome: 'unknown',
+            });
+          }
+          // Before a request is sent, and for reads or keyed sends afterward, CLI fallback is safe.
         }
       }
     }
@@ -471,7 +486,7 @@ export function createAgentMbxClient(
             subject: input.subject,
             body: input.body,
             reply_to: input.replyTo,
-            idempotency_key: input.idempotencyKey,
+            idempotency_key: input.idempotencyKey ? input.idempotencyKey : undefined,
             cli: input.session?.cli,
             session: input.session?.session,
           },
@@ -1218,7 +1233,11 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
       if (to.length === 0) return { ok: false, warning: 'no recipient' };
       let mailbox: AgentMbxCoreMailbox | undefined;
       try {
-        mailbox = await open({ as: input.as });
+        mailbox = await open({
+          as: input.as,
+          ...(input.session ? { cli: input.session.cli } : {}),
+          ...(input.session?.session ? { session: input.session.session } : {}),
+        });
         const sent = await mailbox.send({
           to: to.length === 1 ? to[0] : to,
           subject: input.subject,

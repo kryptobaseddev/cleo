@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { connect, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAgentMbxClient } from '../../../packages/core/dist/orchestrate/agentmbx.js';
@@ -83,10 +84,52 @@ async function startIdentity() {
   return { child, session };
 }
 
+async function disconnectingSocket() {
+  const socketPath = join(home, 'disconnect.sock');
+  const sockets = new Set();
+  const server = createServer((incoming) => {
+    sockets.add(incoming);
+    const outgoing = connect(join(home, 'mcp.sock'));
+    sockets.add(outgoing);
+    let input = Buffer.alloc(0);
+    incoming.on('data', (chunk) => {
+      input = Buffer.concat([input, chunk]);
+      if (input.indexOf(0x0a) < 0) return;
+      outgoing.end(input, () => incoming.destroy());
+    });
+    incoming.on('error', () => {});
+    outgoing.on('error', () => {});
+    incoming.once('close', () => sockets.delete(incoming));
+    outgoing.once('close', () => sockets.delete(outgoing));
+  });
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolveListen);
+  });
+  return {
+    socketPath,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolveClose) => server.close(resolveClose));
+    },
+  };
+}
+
+function parentState(state) {
+  return new Promise((resolveState) => {
+    const listener = (message) => {
+      if (message?.state !== state) return;
+      process.off('message', listener);
+      resolveState();
+    };
+    process.on('message', listener);
+  });
+}
+
 let identity;
 try {
   identity = await startIdentity();
-  const rpc = createMbxRpcClient({ socketPath: join(home, 'mcp.sock'), timeoutMs: 5000 });
+  const rpc = createMbxRpcClient({ socketPath: join(home, 'mcp.sock'), timeoutMs: 8000 });
   const cliCalls = [];
   const client = createAgentMbxClient(async (args) => {
     cliCalls.push([...args]);
@@ -97,6 +140,13 @@ try {
   const status = await client.status(selector);
   assert.equal(status.ok, true, status.ok ? undefined : status.warning);
   assert.equal(status.value.name, 'direct');
+  const refusal = await client.inbox('direct', {
+    cli: 'claude',
+    session: 'definitely-not-bound',
+  });
+  assert.equal(refusal.ok, false);
+  assert.match(refusal.warning, /no running MCP control endpoint|no current identity lease/i);
+  assert.deepEqual(cliCalls, []);
 
   const message = {
     as: 'direct',
@@ -151,18 +201,96 @@ try {
   assert.deepEqual(holder, { ok: true, value: selector });
   const agents = await rpc.call({ verb: 'agents', args: {} });
   assert.equal(agents.ok, true);
+  assert.equal(typeof agents.data, 'string');
+  assert.match(agents.data, /direct/);
   const search = await rpc.call({
     verb: 'search.tasks',
     args: { as: 'direct', tasks: 'T123', project },
   });
   assert.equal(search.ok, true, search.ok ? undefined : JSON.stringify(search));
+  assert.deepEqual(search.data, {
+    schema: 'mbx.task-search/v1',
+    results: [{ task: 'T123', message: null }],
+  });
+
+  const proxy = await disconnectingSocket();
+  try {
+    const disconnectedRpc = createMbxRpcClient({
+      socketPath: proxy.socketPath,
+      timeoutMs: 5000,
+    });
+    const disconnected = createAgentMbxClient(
+      async (args) => {
+        cliCalls.push([...args]);
+        return { missing: false, exitCode: 1, stdout: '', stderr: 'unexpected CLI fallback' };
+      },
+      {
+        capabilities: () => rpc.capabilities(),
+        call: (input) => disconnectedRpc.call(input),
+      },
+    );
+    const interrupted = await disconnected.send({
+      as: 'direct',
+      to: 'peer',
+      subject: 'T123 interrupted',
+      body: 'T123 interrupted',
+      session: selector,
+    });
+    assert.equal(interrupted.ok, false);
+    assert.match(interrupted.warning, /closed|transport|returned no response/i);
+    assert.deepEqual(cliCalls, []);
+  } finally {
+    await proxy.close();
+  }
 
   const released = await client.release(selector);
   assert.equal(released.ok, true, released.ok ? undefined : released.warning);
   const claimed = await client.claim('direct', selector);
   assert.equal(claimed.ok, true, claimed.ok ? undefined : claimed.warning);
+
+  assert.ok(process.send);
+  const locked = parentState('locked');
+  process.send({ action: 'lock' });
+  await locked;
+  const busyProof = await rpc.call({
+    verb: 'send',
+    args: {
+      as: message.as,
+      to: message.to,
+      subject: 'T123 busy proof',
+      body: 'T123 busy proof',
+      kind: 'message',
+      idempotency_key: 'rpc-busy-proof',
+      cli: selector.cli,
+      session: selector.session,
+    },
+  });
+  assert.equal(busyProof.ok, false, JSON.stringify(busyProof));
+  assert.equal(busyProof.code, 'E_BUSY', JSON.stringify(busyProof));
+  assert.equal(busyProof.outcome, 'none');
+  const busy = await client.send({
+    ...message,
+    subject: 'T123 busy',
+    body: 'T123 busy',
+    idempotencyKey: '',
+  });
+  assert.equal(busy.ok, false);
+  assert.match(busy.warning, /exit 5/);
   assert.deepEqual(cliCalls, []);
-  process.stdout.write(JSON.stringify({ ok: true, messageId: first.value.id, cliCalls: 0 }) + '\n');
+  const unlocked = parentState('unlocked');
+  process.send({ action: 'unlock' });
+  await unlocked;
+
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      messageId: first.value.id,
+      cliCalls: 0,
+      authRefusal: true,
+      busy: true,
+      disconnect: true,
+    }) + '\n',
+  );
 } finally {
   if (identity) {
     identity.child.stdin.end();
