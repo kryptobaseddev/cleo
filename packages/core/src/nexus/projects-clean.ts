@@ -102,6 +102,19 @@ export interface CleanProjectsOptions {
    * <getCleoStateDir()>/nexus-cleanup-<ts>.jsonl before deletion (T9149).
    */
   auditLog?: boolean;
+  /**
+   * When true, refuse to remove any matched row whose registered path is absent
+   * on disk or whose recorded locations indicate it may have moved (non-live
+   * location state or alternate recorded path), reporting those rows under
+   * `missingPaths` instead of deleting them (T15340).
+   */
+  refuseMissingPaths?: boolean;
+  /**
+   * When provided, restrict removal strictly to rows whose `projectId` is in
+   * this exact set and scope related location/path/git-state/alias deletions to
+   * those IDs only (never sweeping unrelated rows) (T15340).
+   */
+  onlyProjectIds?: readonly string[];
 }
 
 /** Result envelope for {@link cleanProjects} (contract: `NexusProjectsCleanResult`). */
@@ -237,6 +250,7 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
     projectRegistry: regTable,
     projectIdAliases: aliasTable,
     projectLocations: locationTable,
+    projectGitState: gitStateTable,
     projectPaths: pathTable,
     nexusAuditLog: auditTable,
   } = await import('../store/schema/nexus-schema.js');
@@ -265,13 +279,14 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
   }
   // T14013: rows record no host; recorded locations say which device holds a project.
   const { currentDeviceId } = await import('./path-map.js');
-  let hostLocations: RegistryLocationRef[];
+  let hostLocations: Array<RegistryLocationRef & { path: string }>;
   try {
     hostLocations = db
       .select({
         projectId: locationTable.projectId,
         deviceId: locationTable.deviceId,
         state: locationTable.state,
+        path: locationTable.path,
       })
       .from(locationTable)
       .all();
@@ -403,12 +418,46 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
       otherHost.push({ projectId: r.projectId, projectPath: r.projectPath, host, devices });
   }
   const otherHostIds = new Set(otherHost.map((r) => r.projectId));
+  // T15340: when refuseMissingPaths is enabled (Studio standing data-safety
+  // rule), never delete any row whose registered path is absent on disk or
+  // whose recorded locations show a non-live/alternate checkout (it may have
+  // moved to an unscanned directory or unmounted volume).
+  const movedLocationIds = new Set<string>();
+  if (opts.refuseMissingPaths) {
+    const pathByProjectId = new Map(
+      allRows.map((row) => [row.projectId, path.resolve(row.projectPath)]),
+    );
+    for (const loc of hostLocations) {
+      if (loc.state !== 'live') {
+        movedLocationIds.add(loc.projectId);
+        continue;
+      }
+      const recordedRoot = pathByProjectId.get(loc.projectId);
+      if (recordedRoot && path.resolve(loc.path) !== recordedRoot) {
+        movedLocationIds.add(loc.projectId);
+      }
+    }
+  }
+  const missingPaths: NexusProjectsCleanRemoval[] = opts.refuseMissingPaths
+    ? matchedRows.filter(
+        (r) =>
+          !relocatedIds.has(r.projectId) &&
+          !unreadableIds.has(r.projectId) &&
+          !mismatchOf.has(r.projectId) &&
+          !otherHostIds.has(r.projectId) &&
+          (missingIds.has(r.projectId) || movedLocationIds.has(r.projectId)),
+      )
+    : [];
+  const refusedMissingIds = new Set(missingPaths.map((r) => r.projectId));
+  const onlyIds = opts.onlyProjectIds ? new Set(opts.onlyProjectIds) : null;
   const removals = matchedRows.filter(
     (r) =>
       !relocatedIds.has(r.projectId) &&
       !unreadableIds.has(r.projectId) &&
       !mismatchOf.has(r.projectId) &&
-      !otherHostIds.has(r.projectId),
+      !otherHostIds.has(r.projectId) &&
+      !refusedMissingIds.has(r.projectId) &&
+      (onlyIds === null || onlyIds.has(r.projectId)),
   );
   for (const removal of removals)
     for (const reason of removal.reasons)
@@ -423,6 +472,7 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(idMismatch.length > 0 ? { idMismatch } : {}),
     ...(otherHost.length > 0 ? { otherHost } : {}),
+    ...(missingPaths.length > 0 ? { missingPaths } : {}),
   };
 
   if (opts.dryRun || matched === 0) {
@@ -432,6 +482,7 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
       purged: 0,
       remaining: totalCount,
       sample,
+      candidates: removals,
       totalCount,
       classification,
       matchedByReason,
@@ -478,21 +529,30 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
         purgedAliases += Number(
           tx.delete(aliasTable).where(inArray(aliasTable.canonicalId, slice)).run().changes,
         );
+        if (onlyIds !== null) {
+          // T15340: explicit row-scoped purge touches ONLY the confirmed IDs.
+          tx.delete(locationTable).where(inArray(locationTable.projectId, slice)).run();
+          tx.delete(gitStateTable).where(inArray(gitStateTable.projectId, slice)).run();
+          tx.delete(pathTable).where(inArray(pathTable.projectId, slice)).run();
+        }
       }
-      // T12354 · T12469: an explicitly purged project's locations go with it,
-      // and none may outlive the registry row they belong to.
-      tx.run(
-        sql`DELETE FROM ${locationTable} WHERE ${locationTable.projectId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
-      );
-      // Legacy path map, still dual-written for older binaries (T12469).
-      tx.run(
-        sql`DELETE FROM ${pathTable} WHERE ${pathTable.projectId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
-      );
-      const orphans = Number(
+      let orphans = 0;
+      if (onlyIds === null) {
+        // T12354 · T12469: an explicitly purged project's locations go with it,
+        // and none may outlive the registry row they belong to.
         tx.run(
-          sql`DELETE FROM ${aliasTable} WHERE ${aliasTable.canonicalId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
-        ).changes,
-      );
+          sql`DELETE FROM ${locationTable} WHERE ${locationTable.projectId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
+        );
+        // Legacy path map, still dual-written for older binaries (T12469).
+        tx.run(
+          sql`DELETE FROM ${pathTable} WHERE ${pathTable.projectId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
+        );
+        orphans = Number(
+          tx.run(
+            sql`DELETE FROM ${aliasTable} WHERE ${aliasTable.canonicalId} NOT IN (SELECT ${regTable.projectId} FROM ${regTable})`,
+          ).changes,
+        );
+      }
       tx.insert(auditTable)
         .values({
           id: auditId,
@@ -590,6 +650,7 @@ export async function cleanProjects(opts: CleanProjectsOptions): Promise<CleanPr
     purged: matched,
     remaining,
     sample,
+    candidates: removals,
     totalCount,
     classification,
     matchedByReason,
