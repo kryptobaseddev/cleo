@@ -121,12 +121,17 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
   let reportDir: string;
   let savedCleoDir: string | undefined;
 
-  async function createTask(title: string, acceptance: string[]): Promise<string> {
+  async function createTask(
+    title: string,
+    acceptance: string[],
+    files?: string[],
+  ): Promise<string> {
     const res = await addTask(
       {
         title,
         description: `${title} description`,
         acceptance,
+        ...(files ? { files } : {}),
         skipContainmentInvariant: true,
       },
       root,
@@ -613,7 +618,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     expect(okComplete.data.localAncestry?.mergeCommitSha).toBe(mergeSha);
   });
 
-  it('AC2: refuses unrelated merges and reverted merges on local default branch', async () => {
+  it('AC2: refuses unrelated merges (even with overlapping task.files), untouched branches at main, octopus merges, and reverted merges on local default branch', async () => {
     initLocalOnlyRepo(root);
     const planDeps = {
       listMergedPrs: vi.fn(async () => ({ ok: false as const, reason: 'must not run gh' })),
@@ -622,8 +627,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       env: {},
     };
 
-    // --- Unrelated merge ---
-    // Land an unrelated --no-ff merge on local main.
+    // --- (a) Unrelated --no-ff merge touching task.files when task/<id> sits at its tip ---
     git(root, ['switch', '-q', '-c', 'feat/unrelated']);
     writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 42;\n');
     git(root, ['commit', '-q', '-am', 'feat: unrelated work']);
@@ -631,12 +635,16 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     git(root, ['switch', '-q', 'main']);
     git(root, ['merge', '-q', '--no-ff', 'feat/unrelated', '-m', "Merge branch 'feat/unrelated'"]);
 
-    // Create a task whose branch points at the unrelated merge's side-branch tip
-    // (so landingCommitOn(root, tip, 'main') returns the unrelated merge commit !== tip).
-    const unrelatedTaskId = await createTask('Unrelated merge guard', ['src/a.ts changed']);
+    // Non-empty task.files overlapping src/other.ts must NOT let Step 1 claim the unrelated merge.
+    const unrelatedTaskId = await createTask(
+      'Unrelated merge guard',
+      ['src/other.ts changed'],
+      ['src/other.ts'],
+    );
     git(root, ['branch', `task/${unrelatedTaskId}`, unrelatedTip]);
 
     const unrelatedTask = (await accessor.loadSingleTask(unrelatedTaskId))!;
+    expect(unrelatedTask.files).toEqual(['src/other.ts']);
     const unrelatedCs = await deriveTaskChangeSet(
       { task: unrelatedTask, storeRoot: root, cwd: root },
       planDeps,
@@ -646,7 +654,52 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     expect(unrelatedCs.implementedEvidence).toBeNull();
     expect(unrelatedCs.blockers.map((b) => b.code)).toContain('no-change-set');
 
-    // --- Reverted merge ---
+    // --- (b) Untouched fresh branch task/<id> at main when main HEAD touched task.files ---
+    writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 43;\n');
+    git(root, ['commit', '-q', '-am', 'chore: unrelated direct commit on main']);
+    const freshBranchTaskId = await createTask(
+      'Fresh branch at main guard',
+      ['src/other.ts updated'],
+      ['src/other.ts'],
+    );
+    git(root, ['branch', `task/${freshBranchTaskId}`, 'main']);
+
+    const freshBranchTask = (await accessor.loadSingleTask(freshBranchTaskId))!;
+    expect(freshBranchTask.files).toEqual(['src/other.ts']);
+    const freshBranchCs = await deriveTaskChangeSet(
+      { task: freshBranchTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(freshBranchCs.source).toBe('none');
+    expect(freshBranchCs.mergeCommitSha).toBeUndefined();
+    expect(freshBranchCs.implementedEvidence).toBeNull();
+    expect(freshBranchCs.blockers.map((b) => b.code)).toContain('no-change-set');
+
+    // --- (c) Octopus merge (^3 parent) bundling task/<id> as ^2 with an unrelated branch as ^3 ---
+    const octoTaskId = await createTask('Octopus merge guard', ['src/a.ts updated'], ['src/a.ts']);
+    git(root, ['switch', '-q', '-c', `task/${octoTaskId}`]);
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 88;\n');
+    git(root, ['commit', '-q', '-am', `feat(${octoTaskId}): task work`]);
+    git(root, ['switch', '-q', 'main']);
+    git(root, ['switch', '-q', '-c', 'feat/octopus-extra']);
+    writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 88;\n');
+    git(root, ['commit', '-q', '-am', 'feat: unrelated octopus branch']);
+    git(root, ['switch', '-q', 'main']);
+    git(root, ['merge', '-q', '--no-ff', '--no-edit', `task/${octoTaskId}`, 'feat/octopus-extra']);
+    const octoMergeSha = git(root, ['rev-parse', 'HEAD']);
+    expect(git(root, ['rev-parse', '--verify', `${octoMergeSha}^3`])).toBeTruthy();
+
+    const octoTask = (await accessor.loadSingleTask(octoTaskId))!;
+    const octoCs = await deriveTaskChangeSet(
+      { task: octoTask, storeRoot: root, cwd: root },
+      planDeps,
+    );
+    expect(octoCs.source).toBe('none');
+    expect(octoCs.mergeCommitSha).toBeUndefined();
+    expect(octoCs.implementedEvidence).toBeNull();
+    expect(octoCs.blockers.map((b) => b.code)).toContain('no-change-set');
+
+    // --- (d) Reverted merge ---
     const revertedTaskId = await createTask('Reverted merge guard', ['src/a.ts updated']);
     git(root, ['switch', '-q', '-c', `task/${revertedTaskId}`]);
     writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 77;\n');

@@ -2019,16 +2019,12 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
   const recordedCommits = (task.verification?.evidence?.implemented?.atoms ?? []).flatMap((a) =>
     a.kind === 'commit' ? [a.sha] : [],
   );
-  const declared = task.files ?? [];
-  const isTiedToTask = (
-    sha: string,
-    files: readonly string[],
-    deleted: readonly string[],
-  ): boolean => {
+  // Step 1 auto-discovery requires an explicit task citation or recorded commit;
+  // file overlap with task.files alone must never claim an unrelated merge or main HEAD.
+  const isTiedToTask = (sha: string): boolean => {
     if (recordedCommits.some((c) => c === sha)) return true;
     const message = git(root, ['log', '-1', '--format=%B', sha]) ?? '';
-    if (citesTask(message.toUpperCase(), taskId.toUpperCase())) return true;
-    return declared.length > 0 && diffIntersectsAc([...files, ...deleted], declared);
+    return citesTask(message.toUpperCase(), taskId.toUpperCase());
   };
   const mergeContainsTaskWork = (
     mergeSha: string,
@@ -2038,6 +2034,8 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
   ): boolean => {
     if (files.length + deleted.length === 0) return false;
     if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^2`]) === null) return false;
+    // Reject octopus merges (^3+ parents): M^1..M bundles unrelated files from ^3+ parents.
+    if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^3`]) !== null) return false;
     // Tip must come from the merged side branch, never already on first-parent history before mergeSha.
     if (isAncestorCommit(root, tipSha, `${mergeSha}^1`)) return false;
     if (!isAncestorCommit(root, tipSha, `${mergeSha}^2`)) return false;
@@ -2047,12 +2045,8 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
       .split('\n')
       .filter(Boolean);
     if (sideCommits.length === 0) return false;
-    if (isTiedToTask(mergeSha, files, deleted)) return true;
-    return sideCommits.some((c) => {
-      if (recordedCommits.some((rc) => rc === c)) return true;
-      const msg = git(root, ['log', '-1', '--format=%B', c]) ?? '';
-      return citesTask(msg.toUpperCase(), taskId.toUpperCase());
-    });
+    if (isTiedToTask(mergeSha)) return true;
+    return sideCommits.some((c) => isTiedToTask(c));
   };
 
   let landingSha: string | null = null;
@@ -2076,9 +2070,9 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
             landingSha = candidate;
           }
         } else {
-          // Fast-forward or branch still pointing at base: require task tie so an
-          // untouched fresh branch at main never counts as landed work.
-          if (files.length + deleted.length > 0 && isTiedToTask(candidate, files, deleted)) {
+          // Fast-forward or branch still pointing at base: require explicit task citation
+          // or recorded commit so an untouched fresh branch at main never counts as landed work.
+          if (files.length + deleted.length > 0 && isTiedToTask(candidate)) {
             landingSha = candidate;
           }
         }
@@ -2122,6 +2116,8 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
         if (!sha || subject === undefined || body === undefined) continue;
         if (!citesTask(body.toUpperCase(), taskId.toUpperCase())) continue;
         if (isRevertTitle(subject)) break;
+        // Reject octopus merges (^3+ parents): M^1..M bundles unrelated files from ^3+ parents.
+        if (git(root, ['rev-parse', '--verify', '--quiet', `${sha}^3`]) !== null) continue;
         landingSha = sha;
         break;
       }
