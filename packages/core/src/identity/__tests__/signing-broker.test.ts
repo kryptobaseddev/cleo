@@ -45,12 +45,14 @@ vi.hoisted(() => {
 import { enrollOwner } from '../../security/override-cap-setting.js';
 import { createOwnerAuthVerifier } from '../../security/owner-override-auth.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { addTask } from '../../tasks/add.js';
 import {
   appendSignedGateAuditLine,
   getGateAuditPath,
   verifyAuditHistory,
 } from '../../tasks/gate-audit.js';
 import { prepareSignedSeverityAttestation } from '../../tasks/severity-attestation.js';
+import { updateTask } from '../../tasks/update.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { getCleoIdentity } from '../cleo-identity.js';
 import {
@@ -218,16 +220,18 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
     expect(existsSync(join(tmpDir, 'private-broker'))).toBe(false);
   });
 
-  it('a worker cannot sign as its lead or as a sibling, unregistered lead children cannot inherit lead identity, and revokeSession is scoped to a lead own children', async () => {
+  it('nearest registered ancestor wins: lead CLI subprocesses sign as lead, worker subprocesses sign as worker (never lead even after revoke), and Orca-style unregistered roots are refused until registered', async () => {
     const uid = process.getuid?.() ?? 0;
     // Simulated process tree:
-    //   100 (lead A, t=1000)
-    //     ├── 150 (unregistered child of lead A, t=1100 — MUST NOT inherit lead A identity!)
-    //     ├── 200 (worker A root, t=1200) -> 201 (worker A's cleo, t=1300)
-    //     ├── 300 (worker B sibling root, t=1250) -> 301 (worker B's cleo, t=1350)
-    //     └── 400 (verifier root, t=1400) -> 401 (verifier's cleo, t=1450)
-    //   110 (lead B, t=1050)
+    //   100 (lead A harness root, t=1000)
+    //     ├── 150 (lead A's cleo verify / add --severity / spawn-execute subprocess, t=1100)
+    //     ├── 200 (worker A root, t=1200) -> 201 (worker A's cleo subprocess, t=1300)
+    //     ├── 300 (worker B sibling root, t=1250) -> 301 (worker B's cleo subprocess, t=1350)
+    //     └── 400 (verifier root, t=1400) -> 401 (verifier's cleo subprocess, t=1450)
+    //   110 (lead B harness root, t=1050)
     //     └── 500 (lead B's worker root, t=1420)
+    //   800 (Orca app process — NOT a child of lead, t=500)
+    //     └── 850 (Orca-launched worker terminal root, t=1600) -> 851 (Orca worker's cleo subprocess, t=1650)
     //   999 (racing same-user process, ppid=1, t=1500)
     const tree = new Map<number, ProcessNodeInfo>([
       [1, { pid: 1, ppid: 0, startTime: '1', uid: 0 }],
@@ -241,6 +245,9 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
       [400, { pid: 400, ppid: 100, startTime: '1400', uid }],
       [401, { pid: 401, ppid: 400, startTime: '1450', uid }],
       [500, { pid: 500, ppid: 110, startTime: '1420', uid }],
+      [800, { pid: 800, ppid: 1, startTime: '500', uid }],
+      [850, { pid: 850, ppid: 800, startTime: '1600', uid }],
+      [851, { pid: 851, ppid: 850, startTime: '1650', uid }],
       [999, { pid: 999, ppid: 1, startTime: '1500', uid }],
     ]);
 
@@ -271,27 +278,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
       { adminToken, peer: { pid: 110, uid } },
     );
 
-    // An unregistered child of lead A (pid 150, hop === 1) MUST NEVER inherit lead A identity!
-    await expect(broker.signForPeer({ pid: 150, uid }, 'child-of-lead')).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
-    await expect(broker.whoamiForPeer({ pid: 150, uid })).rejects.toMatchObject({
-      code: 'E_SIGNING_UNAUTHORIZED',
-    });
-    await expect(
-      broker.registerSession(
-        {
-          sessionId: 'ses_sneaky_worker',
-          agentId: 'sneaky',
-          role: 'worker',
-          rootPid: 999,
-          rootStartTime: '1500',
-        },
-        { peer: { pid: 150, uid } },
-      ),
-    ).rejects.toMatchObject({ code: 'E_SIGNING_ADMIN_REQUIRED' });
-
-    // The exact lead A process (pid 100, hop === 0) registers workers A, B and verifier WITHOUT any adminToken!
+    // Lead A's `cleo` subprocess (pid 150, child of lead root 100) signs as Lead A AND registers child workers!
     const workerA = await broker.registerSession(
       {
         sessionId: 'ses_worker_a',
@@ -301,7 +288,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         rootStartTime: '1200',
         parentSessionId: lead.identity.sessionId,
       },
-      { peer: { pid: 100, uid } },
+      { peer: { pid: 150, uid } },
     );
     const workerB = await broker.registerSession(
       {
@@ -312,7 +299,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         rootStartTime: '1250',
         parentSessionId: lead.identity.sessionId,
       },
-      { peer: { pid: 100, uid } },
+      { peer: { pid: 150, uid } },
     );
     const verifier = await broker.registerSession(
       {
@@ -323,7 +310,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         rootStartTime: '1400',
         parentSessionId: lead.identity.sessionId,
       },
-      { peer: { pid: 100, uid } },
+      { peer: { pid: 150, uid } },
     );
     // Lead B registers its own worker.
     await broker.registerSession(
@@ -347,11 +334,11 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
     ]);
     expect(pubs.size).toBe(4);
 
-    // Worker A's subprocess (pid 201) ALWAYS signs as Worker A (nearest ancestor), never Lead or Worker B.
+    // Lead's cleo subprocess (pid 150) signs as Lead; Worker A/B/Verifier subprocesses ALWAYS hit their own nearer root.
     const sigA = await broker.signForPeer({ pid: 201, uid }, 'patch-A');
     const sigB = await broker.signForPeer({ pid: 301, uid }, 'patch-B');
     const sigV = await broker.signForPeer({ pid: 401, uid }, 'verdict-A');
-    const sigL = await broker.signForPeer({ pid: 100, uid }, 'lead-approval');
+    const sigL = await broker.signForPeer({ pid: 150, uid }, 'lead-approval');
 
     expect(sigA.sessionId).toBe('ses_worker_a');
     expect(sigB.sessionId).toBe('ses_worker_b');
@@ -390,19 +377,46 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
 
     // Lead A CANNOT revoke Lead B or Lead B's child (scoped strictly to Lead A's own children!).
     await expect(
-      broker.revokeSession('ses_lead_b', { peer: { pid: 100, uid } }),
+      broker.revokeSession('ses_lead_b', { peer: { pid: 150, uid } }),
     ).rejects.toMatchObject({ code: 'E_SIGNING_ADMIN_REQUIRED' });
     await expect(
-      broker.revokeSession('ses_worker_lead_b', { peer: { pid: 100, uid } }),
+      broker.revokeSession('ses_worker_lead_b', { peer: { pid: 150, uid } }),
     ).rejects.toMatchObject({ code: 'E_SIGNING_ADMIN_REQUIRED' });
     // Lead A CAN revoke its own child worker B.
-    const revokedB = await broker.revokeSession('ses_worker_b', { peer: { pid: 100, uid } });
+    const revokedB = await broker.revokeSession('ses_worker_b', { peer: { pid: 150, uid } });
     expect(revokedB.sessionId).toBe('ses_worker_b');
     expect(revokedB.revokedAt).toBeTruthy();
-    // After revoke, Worker B's child (pid 301) is refused AND never falls back to inheriting Lead A (hop=2)!
+    // After revoke, Worker B's root remains tombstoned: its child (pid 301) gets E_SIGNING_SESSION_REVOKED and NEVER falls back to Lead A!
     await expect(broker.signForPeer({ pid: 301, uid }, 'after-revoke')).rejects.toMatchObject({
+      code: 'E_SIGNING_SESSION_REVOKED',
+    });
+
+    // Finding 2 (Orca-style worker): process 850 descends from Orca app (800), NOT lead (100).
+    // Before post-launch registration, both 850 and its child 851 are REFUSED (`E_SIGNING_UNAUTHORIZED`) and never fall back to lead.
+    await expect(broker.signForPeer({ pid: 850, uid }, 'orca-pre-reg')).rejects.toMatchObject({
       code: 'E_SIGNING_UNAUTHORIZED',
     });
+    await expect(broker.signForPeer({ pid: 851, uid }, 'orca-child-pre-reg')).rejects.toMatchObject(
+      {
+        code: 'E_SIGNING_UNAUTHORIZED',
+      },
+    );
+    // Lead registers the Orca worker post-launch; now 850 and 851 sign strictly as that Orca worker (distinct from lead).
+    const orcaWorker = await broker.registerSession(
+      {
+        sessionId: 'ses_orca_w',
+        agentId: 'worker-orca',
+        role: 'worker',
+        rootPid: 850,
+        rootStartTime: '1600',
+        parentSessionId: lead.identity.sessionId,
+      },
+      { peer: { pid: 150, uid } },
+    );
+    const orcaSig = await broker.signForPeer({ pid: 851, uid }, 'orca-post-reg');
+    expect(orcaSig.sessionId).toBe('ses_orca_w');
+    expect(orcaSig.pub).toBe(orcaWorker.identity.pubkeyHex);
+    expect(orcaSig.pub).not.toBe(lead.identity.pubkeyHex);
 
     // Racing same-user process (pid 999, no registered ancestor) is REFUSED on sign, whoami, and listIdentities!
     await expect(broker.signForPeer({ pid: 999, uid }, 'race-attempt')).rejects.toMatchObject({
@@ -421,6 +435,113 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         code: 'E_SIGNING_PEER_MISMATCH',
       },
     );
+  });
+
+  it('end-to-end: lead cleo verify + add --severity + spawn-execute subprocesses sign as lead while worker subprocesses sign as worker (T15383)', async () => {
+    const socketPath = join(tmpDir, 'e2e-lead-worker', 'broker.sock');
+    const uid = process.getuid?.() ?? 0;
+    let activePeerPid = 150;
+    const tree = new Map<number, ProcessNodeInfo>([
+      [1, { pid: 1, ppid: 0, startTime: '1', uid: 0 }],
+      [100, { pid: 100, ppid: 1, startTime: '100', uid }], // lead root
+      [150, { pid: 150, ppid: 100, startTime: '110', uid }], // lead's cleo verify / add --severity / spawn-execute
+      [200, { pid: 200, ppid: 100, startTime: '200', uid }], // worker root
+      [201, { pid: 201, ppid: 200, startTime: '210', uid }], // worker's cleo verify / add --severity
+    ]);
+
+    server = await startSigningBrokerServer({
+      socketPath,
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: activePeerPid, uid }),
+      processTreeReader: (pid) => tree.get(pid) ?? null,
+    });
+    const admin = new SigningBrokerClient({ socketPath, adminToken: server.adminToken });
+    const leadReg = await admin.registerSession({
+      sessionId: 'ses_e2e_lead',
+      agentId: 'lead-e2e',
+      role: 'lead',
+      rootPid: 100,
+      rootStartTime: '100',
+    });
+
+    vi.stubEnv(SIGNING_BROKER_SOCKET_ENV, socketPath);
+    // 1. Lead's `cleo orchestrate spawn-execute` subprocess (pid 150) registers worker root (pid 200) without adminToken!
+    activePeerPid = 150;
+    const leadClient = new SigningBrokerClient({ socketPath });
+    const workerReg = await leadClient.registerSession({
+      sessionId: 'ses_e2e_worker',
+      agentId: 'worker-e2e',
+      role: 'worker',
+      rootPid: 200,
+      rootStartTime: '200',
+      parentSessionId: leadReg.identity.sessionId,
+    });
+    expect(workerReg.identity.pubkeyHex).not.toBe(leadReg.identity.pubkeyHex);
+
+    // 2. Lead's `cleo verify` + `cleo add --severity` subprocesses (pid 150) sign as LEAD!
+    dbEnv = await createTestDb();
+    vi.stubEnv('CLEO_DIR', dbEnv.cleoDir);
+    await seedTasks(dbEnv.accessor, [
+      { id: 'T800', title: 'Lead & worker verify target', status: 'active', priority: 'medium' },
+    ]);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    const leadVerify = await validateGateVerify(dbEnv.tempDir, {
+      taskId: 'T800',
+      gate: 'qaPassed',
+      value: false,
+      agent: 'lead-e2e',
+      sessionId: 'ses_e2e_lead',
+    });
+    expect(leadVerify.success).toBe(true);
+    expect(leadVerify.data?.attestation).toBe('broker-attested');
+    const leadSev = await prepareSignedSeverityAttestation(
+      {
+        timestamp: '2026-12-21T12:00:00.000Z',
+        taskId: 'T800',
+        title: 'Lead severity',
+        severity: 'P1',
+      },
+      { cwd: dbEnv.tempDir },
+    );
+    expect(leadSev._sig.sessionId).toBe('ses_e2e_lead');
+    expect(leadSev._sig.pub).toBe(leadReg.identity.pubkeyHex);
+
+    // 3. Worker's `cleo verify` + `cleo add --severity` subprocesses (pid 201) sign as WORKER, NEVER as lead!
+    activePeerPid = 201;
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+    const workerVerify = await validateGateVerify(dbEnv.tempDir, {
+      taskId: 'T800',
+      gate: 'implemented',
+      value: false,
+      agent: 'worker-e2e',
+      sessionId: 'ses_e2e_worker',
+    });
+    expect(workerVerify.success).toBe(true);
+    expect(workerVerify.data?.attestation).toBe('broker-attested');
+    const workerSev = await prepareSignedSeverityAttestation(
+      {
+        timestamp: '2026-12-21T12:00:01.000Z',
+        taskId: 'T800',
+        title: 'Worker severity',
+        severity: 'P2',
+      },
+      { cwd: dbEnv.tempDir },
+    );
+    expect(workerSev._sig.sessionId).toBe('ses_e2e_worker');
+    expect(workerSev._sig.pub).toBe(workerReg.identity.pubkeyHex);
+    expect(workerSev._sig.pub).not.toBe(leadReg.identity.pubkeyHex);
+
+    // Both audit lines attribute to their exact distinct sessions and verification.attestation shows broker-attested.
+    activePeerPid = 150;
+    const report = await verifyAuditHistory(dbEnv.tempDir);
+    expect(report.total).toBe(2);
+    expect(report.attributed).toBe(2);
+    expect(report.unattested).toBe(0);
+    const savedTask = await dbEnv.accessor.loadSingleTask('T800');
+    expect(savedTask?.verification?.attestation).toEqual({
+      qaPassed: 'broker-attested',
+      implemented: 'broker-attested',
+    });
   });
 
   it('refuses a reused PID with a different start time (both recycled root PID and recycled intermediate parent)', async () => {
@@ -708,15 +829,15 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
     Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
     Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
     try {
-      const ownerSession = {
-        id: 'ses_owner_t15383',
-        name: 'ses_owner_t15383',
-        token: createOwnerAuthVerifier('owner-secret-pw'),
+      let ownerSeq = 0;
+      const makeOwnerCaller = () => {
+        const id = `ses_owner_t15383_${++ownerSeq}`;
+        return {
+          password: 'owner-secret-pw',
+          session: { id, name: id, token: createOwnerAuthVerifier('owner-secret-pw') },
+        };
       };
-      const enrolled = await enrollOwner(tmpDir, {
-        password: 'owner-secret-pw',
-        session: ownerSession,
-      });
+      const enrolled = await enrollOwner(tmpDir, makeOwnerCaller());
       expect(enrolled.ok).toBe(true);
 
       const ownerSev = await prepareSignedSeverityAttestation(
@@ -728,21 +849,51 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         },
         {
           cwd: tmpDir,
-          ownerCaller: { password: 'owner-secret-pw', session: ownerSession },
+          ownerCaller: makeOwnerCaller(),
         },
       );
       expect(ownerSev._sig.sig).toMatch(/^[0-9a-f]{128}$/);
       expect(ownerSev._sig.role).toBe('owner');
+
+      // Finding 4: brokerless owner can run `addTask --severity` AND `updateTask --severity` via `ownerCaller`!
+      dbEnv = await createTestDb();
+      vi.stubEnv('CLEO_DIR', dbEnv.cleoDir);
+      const enrolledDb = await enrollOwner(dbEnv.tempDir, makeOwnerCaller());
+      expect(enrolledDb.ok).toBe(true);
+      const ownerAdd = await addTask(
+        {
+          title: 'Brokerless owner severity add',
+          description: 'Signed with T15381 ownerCaller without a broker',
+          type: 'saga',
+          severity: 'P1',
+          ownerCaller: makeOwnerCaller(),
+        },
+        dbEnv.tempDir,
+        dbEnv.accessor,
+      );
+      expect(ownerAdd.task.severity).toBe('P1');
+      const ownerUpd = await updateTask(
+        {
+          taskId: ownerAdd.task.id,
+          severity: 'P2',
+          ownerCaller: makeOwnerCaller(),
+        },
+        dbEnv.tempDir,
+        dbEnv.accessor,
+      );
+      expect(ownerUpd.task.severity).toBe('P2');
+      // Without ownerCaller (env stripped, no broker), addTask/updateTask --severity still fail closed!
+      await expect(
+        updateTask({ taskId: ownerAdd.task.id, severity: 'P3' }, dbEnv.tempDir, dbEnv.accessor),
+      ).rejects.toThrow(/E_SIGNING_BROKER_REQUIRED/);
     } finally {
       Object.defineProperty(process.stdin, 'isTTY', { value: savedStdinTty, configurable: true });
       Object.defineProperty(process.stderr, 'isTTY', { value: savedStderrTty, configurable: true });
     }
 
-    // Env-stripped caller on `validateGateVerify` is labelled `unattested` (never owner, never signed with shared key)
-    // and REFUSED when attestation is required!
-    dbEnv = await createTestDb();
-    vi.stubEnv('CLEO_DIR', dbEnv.cleoDir);
-    await seedTasks(dbEnv.accessor, [
+    // Env-stripped caller on `validateGateVerify` is labelled `unattested` in BOTH audit AND `cleo show --full` verification
+    // (never owner, never signed with shared key) and REFUSED when attestation is required!
+    await seedTasks(dbEnv!.accessor, [
       {
         id: 'T901',
         title: 'Env-unset gate verify test',
@@ -750,7 +901,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
         priority: 'medium',
       },
     ]);
-    const refusedStrict = await validateGateVerify(dbEnv.tempDir, {
+    const refusedStrict = await validateGateVerify(dbEnv!.tempDir, {
       taskId: 'T901',
       gate: 'implemented',
       value: false,
@@ -761,7 +912,7 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
     expect(refusedStrict.success).toBe(false);
     expect(refusedStrict.error?.code).toBe('E_SIGNING_BROKER_REQUIRED');
 
-    const unattestedRes = await validateGateVerify(dbEnv.tempDir, {
+    const unattestedRes = await validateGateVerify(dbEnv!.tempDir, {
       taskId: 'T901',
       gate: 'implemented',
       value: false,
@@ -770,16 +921,19 @@ describe('process-tree-bound per-agent signing broker (T15383)', () => {
     });
     expect(unattestedRes.success).toBe(true);
     expect(unattestedRes.data?.attestation).toBe('unattested');
-    const auditRaw = await readFile(getGateAuditPath(dbEnv.tempDir), 'utf8');
+    // Finding 3: visible `unattested` flag persisted directly in task.verification (surfaced by `cleo show --full`).
+    const persistedT901 = await dbEnv!.accessor.loadSingleTask('T901');
+    expect(persistedT901?.verification?.attestation).toEqual({ implemented: 'unattested' });
+    const auditRaw = await readFile(getGateAuditPath(dbEnv!.tempDir), 'utf8');
     const parsedAudit = JSON.parse(auditRaw.trim()) as Record<string, unknown>;
     expect(parsedAudit['attestation']).toBe('unattested');
     expect(parsedAudit['_sig']).toBeUndefined();
-    const auditReport = await verifyAuditHistory(dbEnv.tempDir);
+    const auditReport = await verifyAuditHistory(dbEnv!.tempDir);
     expect(auditReport.unattested).toBe(1);
     expect(auditReport.verified).toBe(0);
     expect(auditReport.attributed).toBe(0);
     await expect(
-      verifyAuditHistory(dbEnv.tempDir, { requireAttestation: true }),
+      verifyAuditHistory(dbEnv!.tempDir, { requireAttestation: true }),
     ).rejects.toMatchObject({ code: 'E_SIGNING_BROKER_REQUIRED' });
 
     // Agent caller (`CLEO_AGENT_ROLE=worker`) with NO broker FAILS CLOSED on severity-attestation, gate-audit, signPayload, and engine-ops!

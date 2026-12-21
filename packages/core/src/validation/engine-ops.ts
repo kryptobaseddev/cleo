@@ -1406,6 +1406,28 @@ export async function validateGateVerify(
           }
         }
       }
+      // T15383: record the visible per-gate attestation status directly on
+      // `task.verification.attestation` so `cleo show --full` surfaces
+      // `unattested` / `broker-attested` / `owner-approved` alongside the
+      // audit log (and never counts an unattested write as a signed agent act).
+      if (action === 'reset') {
+        delete verification.attestation;
+      } else {
+        const attestedGates: VerificationGate[] = multiTargets
+          ? [...multiTargets]
+          : all
+            ? [...configGates]
+            : gate
+              ? [gate]
+              : [];
+        if (attestedGates.length > 0) {
+          const nextAttestation = { ...(verification.attestation ?? {}) };
+          for (const g of attestedGates) {
+            nextAttestation[g] = auditAttestation;
+          }
+          verification.attestation = nextAttestation;
+        }
+      }
     }
 
     if (typedExecution) {

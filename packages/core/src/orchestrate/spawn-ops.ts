@@ -109,7 +109,7 @@ import type { SpawnPayload } from '../orchestration/spawn.js';
 import { composeSpawnPayload } from '../orchestration/spawn.js';
 import { resolveEffectiveTier } from '../orchestration/tier-selector.js';
 import { validateSpawnReadiness } from '../orchestration/validate-spawn.js';
-import { getProjectRoot } from '../paths.js';
+import { allocateScratch, getProjectRoot, releaseScratch } from '../paths.js';
 import {
   type AgentSessionLease,
   releaseAgentLease,
@@ -1526,11 +1526,18 @@ export async function orchestrateSpawnExecute(
             fix: `Inspect cleo orchestrate worker show ${record.recordId}; recover its original issued request before dispatching another editor.`,
           });
         }
-        // T15383: register the Orca-dispatched worker's root process with the
-        // signing broker (same process-tree binding as native spawn paths).
+        // T15383: Orca launches worker terminals as children of the Orca app
+        // process, NOT as children of the lead process, so their OS parent
+        // chain never reaches the lead root. Before registration completes,
+        // any broker call from an unregistered Orca worker has zero registered
+        // ancestor and is refused (`E_SIGNING_UNAUTHORIZED`) — it never falls
+        // back to the lead or any sibling. Post-launch registration is
+        // therefore safe, and fails closed if the broker rejects registration.
         const orcaRootPid = record.pid ?? extractOrcaWorkerPid(execution.lastReceipt);
         if (orcaRootPid !== null) {
           await registerRootPidWithBroker(orcaRootPid);
+        } else if (brokerSocket) {
+          await registerRootPidWithBroker(null);
         }
         return {
           success: true,
@@ -1642,11 +1649,16 @@ export async function orchestrateSpawnExecute(
             },
           }
         : {}),
-      // T15383: pre-register before exec whenever a signing broker is active.
+      // T15383: pre-register before exec whenever a signing broker is active,
+      // allocating pre-exec gate dirs through core's scratch API (gate 45).
       ...(brokerSocket
         ? {
             onProcessStarted: async (pid: number) => {
               await registerRootPidWithBroker(pid);
+            },
+            scratch: {
+              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              release: (dir: string) => releaseScratch(dir),
             },
           }
         : {}),

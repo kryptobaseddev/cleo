@@ -363,18 +363,12 @@ export class SigningBroker implements SessionIdentityLookup {
         if (matchedSessionId !== undefined) {
           const identity = this.#identities.get(matchedSessionId);
           if (identity) {
-            // T15383: A caller whose nearest registered ancestor is a lead (or
-            // orchestrator/owner) NEVER inherits the lead identity unless the
-            // caller IS that exact process (`hop === 0`, verified by pid +
-            // startTime). Prevents an unregistered child/worker from inheriting
-            // lead authority during spawn or on registration failure.
-            if (REGISTRAR_ROLES.has(identity.role) && hop > 0) {
-              // @sync-invariant none:local-only lead identity cannot be inherited by child processes
-              throw new SigningBrokerError(
-                'E_SIGNING_UNAUTHORIZED',
-                `E_SIGNING_UNAUTHORIZED: caller pid=${verifiedPeer.pid} is a descendant of ${identity.role} root pid=${identity.rootPid} and has no registered worker root; lead signing identity cannot be inherited by child processes.`,
-              );
-            }
+            // T15383: Nearest registered ancestor wins. The lead's own harness
+            // root is registered with the lead identity so the lead's short-lived
+            // `cleo` subprocesses sign as lead, while every worker/verifier is
+            // registered as its own nearer root before exec (and stays in
+            // `#rootsByPid` as a revoked tombstone on revoke), so a worker's
+            // subprocesses never walk past its root to the lead.
             return identity;
           }
         }
@@ -746,15 +740,10 @@ export class SigningBroker implements SessionIdentityLookup {
     }
 
     await this.#keyStore.deleteSeed(sessionId);
-    const byStart = this.#rootsByPid.get(existing.rootPid);
-    if (byStart) {
-      if (byStart.get(existing.rootStartTime) === sessionId) {
-        byStart.delete(existing.rootStartTime);
-      }
-      if (byStart.size === 0) {
-        this.#rootsByPid.delete(existing.rootPid);
-      }
-    }
+    // Keep the revoked `(rootPid, rootStartTime) -> sessionId` tombstone in
+    // `#rootsByPid` so lingering child processes of a revoked worker still hit
+    // the revoked root first (`E_SIGNING_SESSION_REVOKED`) and NEVER walk past
+    // it to inherit an ancestor lead's identity (T15383).
 
     const updated: SessionPublicIdentity = {
       ...existing,

@@ -159,6 +159,16 @@ export interface SpawnContext {
    * these; absent means the harness loads every configured server.
    */
   workerMcpServers?: readonly string[];
+  /**
+   * Optional CLEO scratch-directory allocator/releaser supplied by core
+   * (T15068 / T15383) so spawn adapters allocate pre-exec gate directories
+   * through core's `allocateScratch`/`releaseScratch` API without depending
+   * on `@cleocode/core`.
+   */
+  scratch?: {
+    allocate: (owner: string, purpose: string) => string;
+    release: (dir: string) => void;
+  };
 }
 
 export interface SpawnResult {

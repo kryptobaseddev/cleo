@@ -288,7 +288,14 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
               env: orcaEnv.env,
               unsetEnv: orcaEnv.unset,
             },
-            context.onLeadStarted,
+            async (pid: number) => {
+              context.onLeadStarted?.(pid);
+              // T15383: register the Orca lead's root PID on leadBroker BEFORE
+              // startLead releases its startup gate.
+              if (context.onProcessStarted) {
+                await context.onProcessStarted(pid);
+              }
+            },
           );
           return {
             instanceId,
@@ -312,6 +319,8 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
               ...(context.workingDirectory ? { cwd: context.workingDirectory } : {}),
               env: mergeSanitizedChildEnv(process.env, env),
               ...(context.onLeadStarted ? { onStart: context.onLeadStarted } : {}),
+              ...(context.onProcessStarted ? { onBeforeExec: context.onProcessStarted } : {}),
+              ...(context.scratch ? { scratch: context.scratch } : {}),
             },
           );
           await removeSpawnPromptFile(tmpFile);
@@ -377,7 +386,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       // SIGKILL the child and fail the spawn without swallowing the error.
       const execGate =
         context.onProcessStarted && process.platform !== 'win32'
-          ? createSpawnExecGate(spawnBuild.command, spawnBuild.args)
+          ? createSpawnExecGate(spawnBuild.command, spawnBuild.args, context.scratch)
           : null;
       const launchCommand = execGate ? execGate.command : spawnBuild.command;
       const launchArgs = execGate ? execGate.args : spawnBuild.args;
@@ -397,7 +406,9 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         if (context.onProcessStarted) {
           await context.onProcessStarted(child.pid);
         }
-        execGate?.release();
+        if (execGate) {
+          await execGate.release();
+        }
       } catch (regErr) {
         try {
           if (!isSystemd) process.kill(-child.pid, 'SIGKILL');

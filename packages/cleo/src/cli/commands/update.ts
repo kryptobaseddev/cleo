@@ -571,7 +571,21 @@ export const updateCommand = defineCommand({
     if (args.kind !== undefined) params['kind'] = args.kind;
     if (args.scope !== undefined) params['scope'] = args.scope;
     // T9073: severity — orthogonal to priority, valid for any role
-    if (args.severity !== undefined) params['severity'] = args.severity;
+    if (args.severity !== undefined) {
+      params['severity'] = args.severity;
+      // T15383: brokerless human owner CLI severity path authenticates via the
+      // T15381 enrolled owner key (`ownerCaller`), never via missing env vars.
+      if (
+        !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+        !process.env['CLEO_AGENT_ROLE'] &&
+        process.stdin.isTTY &&
+        process.stderr.isTTY
+      ) {
+        const { ownerCaller } = await import('../lib/owner-override-cap.js');
+        const { caller } = await ownerCaller('severity attestation');
+        params['ownerCaller'] = caller;
+      }
+    }
     if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     if (args['waiting-for'] !== undefined) params['waitingFor'] = args['waiting-for'];
     if (args['waiting-until'] !== undefined) params['waitingUntil'] = args['waiting-until'];

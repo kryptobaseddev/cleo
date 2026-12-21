@@ -196,6 +196,9 @@ describe('orchestrateSpawn & orchestrateSpawnExecute process-tree registration &
     expect(childEnv['CLEO_SIGNING_ADMIN_TOKEN'] ?? '').toBe('');
     expect(childEnv['CLEO_SIGNING_TOKEN'] ?? '').toBe('');
     expect(childEnv['CLEO_SIGNING_BOOTSTRAP_TOKEN'] ?? '').toBe('');
+    // Finding 5b: core passes its scratch API allocator/releaser into adapters for pre-exec gates.
+    expect(typeof spawnCtx.scratch?.allocate).toBe('function');
+    expect(typeof spawnCtx.scratch?.release).toBe('function');
     expect(JSON.stringify(res)).not.toContain(broker.adminToken);
 
     // Spawned root (process.pid) is now registered on the broker and can sign directly without any token!

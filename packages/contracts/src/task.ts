@@ -1075,6 +1075,15 @@ export interface TaskVerification {
    * `cleo show` and `cleo verify` list them.
    */
   closedByWaiver?: ClosureWaiver[];
+  /**
+   * Per-gate cryptographic attestation class recorded on each gate write
+   * (T15383). Visible in `cleo show <id> --full` under `verification.attestation`.
+   * An `'unattested'` write carries no signature and no session attribution and
+   * is never counted as a signed agent act.
+   */
+  attestation?: Partial<
+    Record<VerificationGate, 'broker-attested' | 'owner-approved' | 'unattested'>
+  >;
 }
 
 /** Task provenance tracking. */

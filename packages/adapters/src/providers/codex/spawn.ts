@@ -264,7 +264,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       // bound on the signing broker before `codex` runs; kill and fail on error.
       const execGate =
         context.onProcessStarted && process.platform !== 'win32'
-          ? createSpawnExecGate('codex', args)
+          ? createSpawnExecGate('codex', args, context.scratch)
           : null;
       const child = execGate
         ? spawnCli(execGate.command, execGate.args, spawnOpts)
@@ -280,7 +280,9 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
         if (context.onProcessStarted) {
           await context.onProcessStarted(child.pid);
         }
-        execGate?.release();
+        if (execGate) {
+          await execGate.release();
+        }
       } catch (regErr) {
         try {
           process.kill(-child.pid, 'SIGKILL');

@@ -50,6 +50,7 @@ import { readAuditLog, writeAuditEntry } from '../../docs/docs-audit.js';
 import { orchestrateLead } from '../../orchestrate/lead.js';
 import { readLeadRecord, reapDeadLeads, writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
+import { allocateScratch, releaseScratch } from '../../paths.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { evidenceCacheKeyPath } from '../../tasks/gate-result-cache.js';
 import { probeTypedGateCache } from '../../tasks/gate-runner.js';
@@ -374,16 +375,32 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     ).rejects.toMatchObject({ code: 'E_SIGNING_SESSION_EXISTS' });
   });
 
-  it('pre-exec spawn gate holds child before target exec, kills on registration failure, and preserves PID on release (T15383)', async () => {
+  it('pre-exec spawn gate allocates through core scratch API, holds child before exec, kills on failure, and releases scratch dir on child release (T15383)', async () => {
     if (process.platform === 'win32') return;
     const markerFile = join(tmpDir, 'target-executed.txt');
+    const scratchRoot = join(tmpDir, 'scratch-root');
+    mkdirSync(scratchRoot, { recursive: true });
+    const allocated: string[] = [];
+    const released: string[] = [];
+    const scratch = {
+      allocate: (owner: string, purpose: string) => {
+        const dir = allocateScratch({ owner, purpose, root: scratchRoot });
+        allocated.push(dir);
+        return dir;
+      },
+      release: (dir: string) => {
+        released.push(dir);
+        releaseScratch(dir);
+      },
+    };
 
-    // Case 1: registration fails -> kill paused child BEFORE target binary runs; markerFile is never created.
-    const gateFail = createSpawnExecGate(process.execPath, [
-      '-e',
-      `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`,
-      markerFile,
-    ]);
+    // Case 1: registration fails -> kill paused child BEFORE target binary runs; markerFile is never created and scratch dir released.
+    const gateFail = createSpawnExecGate(
+      process.execPath,
+      ['-e', `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`, markerFile],
+      scratch,
+    );
+    expect(existsSync(gateFail.gateDir)).toBe(true);
     const failingChild = spawnCli(gateFail.command, gateFail.args, { stdio: 'ignore' });
     expect(typeof failingChild.pid).toBe('number');
     // Simulate broker registration failure before releasing the gate.
@@ -391,22 +408,27 @@ describe('detached lead broker lifecycle, env hygiene, and remaining key-file ch
     await new Promise<void>((resolve) => failingChild.once('exit', () => resolve()));
     gateFail.cleanup();
     expect(existsSync(markerFile)).toBe(false);
+    expect(existsSync(gateFail.gateDir)).toBe(false);
 
-    // Case 2: registration succeeds -> release gate -> target execs in-place with the EXACT SAME PID!
-    const gateOk = createSpawnExecGate(process.execPath, [
-      '-e',
-      `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`,
-      markerFile,
-    ]);
+    // Case 2: registration succeeds -> release gate -> target execs in-place with the EXACT SAME PID AND scratch dir is released immediately!
+    const gateOk = createSpawnExecGate(
+      process.execPath,
+      ['-e', `require('node:fs').writeFileSync(process.argv[1], String(process.pid))`, markerFile],
+      scratch,
+    );
+    expect(existsSync(gateOk.gateDir)).toBe(true);
     const okChild = spawnCli(gateOk.command, gateOk.args, { stdio: 'ignore' });
     const spawnedPid = okChild.pid!;
     // While held behind the gate, target has not executed yet.
     expect(existsSync(markerFile)).toBe(false);
-    gateOk.release();
+    await gateOk.release();
+    // Gate scratch directory is released as soon as the child is released!
+    expect(existsSync(gateOk.gateDir)).toBe(false);
     await new Promise<void>((resolve) => okChild.once('exit', () => resolve()));
-    gateOk.cleanup();
     expect(existsSync(markerFile)).toBe(true);
     expect(readFileSync(markerFile, 'utf8')).toBe(String(spawnedPid));
+    expect(allocated).toHaveLength(2);
+    expect(released).toEqual(allocated);
   });
 
   it('reapDeadLeads verifies brokerStartTime before sending SIGTERM (refuses missing or recycled PIDs)', async () => {

@@ -283,6 +283,23 @@ interface FileLockHandleNapi {
 }
 
 /**
+ * macOS kernel `proc_pidinfo(PROC_PIDTBSDINFO)` metadata returned by the napi
+ * `readProcessBsdInfo` binding (T15383).
+ */
+interface ProcessBsdInfoNapi {
+  /** Verified process ID (`pbi_pid`). */
+  pid: number;
+  /** Parent process ID (`pbi_ppid`). */
+  ppid: number;
+  /** Effective user ID (`pbi_uid`). */
+  uid: number;
+  /** Whole seconds of process start time (`pbi_start_tvsec`), decimal string. */
+  startTvsec: string;
+  /** Microseconds `[0, 999999]` of process start time (`pbi_start_tvusec`). */
+  startTvusec: number;
+}
+
+/**
  * Shape of the native module exported by the bundled Node-API binding.
  *
  * Mirrors the napi-rs `index.d.ts` but mapped into TS-friendly types that
@@ -313,6 +330,8 @@ interface WorktreeNapiModule {
   integrateWorktree(opts: IntegrateOptsNapi): IntegrateResultNapi;
   /** Absent from addons built before T14491; callers must fail closed. */
   tryLockFile?: (path: string) => FileLockHandleNapi | null;
+  /** Absent from addons built before T15383; callers fail closed (`null`). */
+  readProcessBsdInfo?: (pid: number) => ProcessBsdInfoNapi | null;
 }
 
 /**
@@ -617,6 +636,29 @@ export function tryLockFile(path: string): FileLockHandleNapi | null {
   return native.tryLockFile(path);
 }
 
+/**
+ * Read kernel `PROC_PIDTBSDINFO` metadata for `pid` on macOS through
+ * `worktree-napi` (T15383), with zero `python3` or shell dependency.
+ *
+ * Fails closed (`null`) on non-macOS platforms, when the native binding is
+ * missing/older, or when `proc_pidinfo` cannot inspect `pid`.
+ *
+ * @param pid - Positive OS process ID.
+ * @returns Kernel BSD process info, or `null`.
+ * @task T15383
+ */
+export function readProcessBsdInfo(pid: number): ProcessBsdInfoNapi | null {
+  try {
+    const native = getNative();
+    if (typeof native.readProcessBsdInfo !== 'function') {
+      return null;
+    }
+    return native.readProcessBsdInfo(pid) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export type {
   CopyOptsNapi,
   CopyResultNapi,
@@ -627,6 +669,7 @@ export type {
   IntegrateOptsNapi,
   IntegrateResultNapi,
   ListOptsNapi,
+  ProcessBsdInfoNapi,
   ProvisionOptsNapi,
   PruneCandidateNapi,
   PruneOptsNapi,

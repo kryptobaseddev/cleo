@@ -40,30 +40,9 @@ import type {
   SocketPeerCredentials,
 } from '@cleocode/contracts/signing-identity.js';
 import { boundedExecOptions } from '@cleocode/paths';
+import { readProcessBsdInfo } from '@cleocode/worktree';
 
 const execFileAsync = promisify(execFile);
-
-/**
- * macOS kernel `proc_pidinfo(PROC_PIDTBSDINFO=3)` reader returning exact
- * microsecond `(pid, ppid, uid, pbi_start_tvsec, pbi_start_tvusec)`.
- * Never falls back to 1-second `ps lstart`; exits non-zero (fail closed) if
- * `proc_pidinfo` fails.
- *
- * `struct proc_bsdinfo` layout on macOS (arm64 & x86_64, 136 bytes):
- * 12×uint32 (`pbi_flags..rfu_1`), `pbi_comm[16]`, `pbi_name[32]`,
- * 5×uint32 (`pbi_nfiles..e_tpgid`), int32 (`pbi_nice`),
- * uint64 (`pbi_start_tvsec`), uint64 (`pbi_start_tvusec`).
- */
-const MACOS_PROC_BSDINFO_PY = [
-  'import ctypes, json, struct, sys',
-  'pid = int(sys.argv[1])',
-  'lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")',
-  'buf = ctypes.create_string_buffer(256)',
-  'n = lib.proc_pidinfo(pid, 3, 0, buf, 136)',
-  'if n < 136: sys.exit(2)',
-  'f = struct.unpack_from("<12I16s32s5IiQQ", buf, 0)',
-  'print(json.dumps({"pid": f[3], "ppid": f[4], "uid": f[5], "tvsec": f[20], "tvusec": f[21]}))',
-].join('\n');
 
 /** Socket with Node's internal libuv stream handle fd exposed on POSIX. */
 interface SocketWithHandle extends Socket {
@@ -176,58 +155,44 @@ export function readLinuxProcessNodeFromProc(
  * Format macOS `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond start time as a
  * canonical `<tvsec>.<tvusec(6 digits)>` string.
  *
- * @param tvsec - Whole seconds from `pbi_start_tvsec`.
+ * @param tvsec - Whole seconds from `pbi_start_tvsec` (number or decimal string).
  * @param tvusec - Microseconds `[0, 999999]` from `pbi_start_tvusec`.
  * @returns Canonical microsecond start time string.
  * @task T15383
  */
-export function formatMicrosecondStartTime(tvsec: number, tvusec: number): string {
+export function formatMicrosecondStartTime(tvsec: number | string, tvusec: number): string {
   return `${tvsec}.${String(tvusec).padStart(6, '0')}`;
 }
 
 /**
  * Read exact microsecond `(pid, ppid, startTime, uid)` on macOS using kernel
- * `proc_pidinfo(PROC_PIDTBSDINFO)`. Fails closed (`null`) if unavailable —
- * never falls back to 1-second `ps -o lstart=`.
+ * `proc_pidinfo(PROC_PIDTBSDINFO)` through `@cleocode/worktree`'s native
+ * `worktree-napi` binding (zero `python3` or shell dependency). Fails closed
+ * (`null`) if unavailable — never falls back to 1-second `ps -o lstart=`.
  *
  * @internal
  */
-async function readMacOsProcessNode(pid: number): Promise<ProcessNodeInfo | null> {
+function readMacOsProcessNode(pid: number): ProcessNodeInfo | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
-    const { stdout } = await execFileAsync('python3', ['-c', MACOS_PROC_BSDINFO_PY, String(pid)], {
-      ...boundedExecOptions({ timeout: 2_000 }),
-      encoding: 'utf8',
-    });
-    const parsed = JSON.parse(stdout.trim()) as {
-      pid?: number;
-      ppid?: number;
-      uid?: number;
-      tvsec?: number;
-      tvusec?: number;
-    };
+    const info = readProcessBsdInfo(pid);
     if (
-      parsed.pid !== pid ||
-      typeof parsed.ppid !== 'number' ||
-      !Number.isInteger(parsed.ppid) ||
-      parsed.ppid < 0 ||
-      typeof parsed.tvsec !== 'number' ||
-      !Number.isInteger(parsed.tvsec) ||
-      parsed.tvsec < 0 ||
-      typeof parsed.tvusec !== 'number' ||
-      !Number.isInteger(parsed.tvusec) ||
-      parsed.tvusec < 0 ||
-      parsed.tvusec >= 1_000_000
+      !info ||
+      info.pid !== pid ||
+      !Number.isInteger(info.ppid) ||
+      info.ppid < 0 ||
+      !/^\d+$/.test(info.startTvsec) ||
+      !Number.isInteger(info.startTvusec) ||
+      info.startTvusec < 0 ||
+      info.startTvusec >= 1_000_000
     ) {
       return null;
     }
     return {
       pid,
-      ppid: parsed.ppid,
-      startTime: formatMicrosecondStartTime(parsed.tvsec, parsed.tvusec),
-      ...(typeof parsed.uid === 'number' && Number.isInteger(parsed.uid) && parsed.uid >= 0
-        ? { uid: parsed.uid }
-        : {}),
+      ppid: info.ppid,
+      startTime: formatMicrosecondStartTime(info.startTvsec, info.startTvusec),
+      ...(Number.isInteger(info.uid) && info.uid >= 0 ? { uid: info.uid } : {}),
     };
   } catch {
     return null;

@@ -426,7 +426,21 @@ export const addCommand = defineCommand({
     // T944/T9072: --kind is canonical; wire format uses 'kind'.
     if (args.kind !== undefined) params['kind'] = args.kind;
     if (args.scope !== undefined) params['scope'] = args.scope;
-    if (args.severity !== undefined) params['severity'] = args.severity;
+    if (args.severity !== undefined) {
+      params['severity'] = args.severity;
+      // T15383: brokerless human owner CLI severity path authenticates via the
+      // T15381 enrolled owner key (`ownerCaller`), never via missing env vars.
+      if (
+        !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+        !process.env['CLEO_AGENT_ROLE'] &&
+        process.stdin.isTTY &&
+        process.stderr.isTTY
+      ) {
+        const { ownerCaller } = await import('../lib/owner-override-cap.js');
+        const { caller } = await ownerCaller('severity attestation');
+        params['ownerCaller'] = caller;
+      }
+    }
     if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     // T1633: BRAIN duplicate-bypass flag
     if (args['force-duplicate'] !== undefined) params['forceDuplicate'] = args['force-duplicate'];

@@ -1567,6 +1567,14 @@ export interface TasksAddParams {
   kind?: string;
   scope?: string;
   severity?: string;
+  /**
+   * Optional T15381 owner caller credentials (password + bound owner-auth
+   * session) for brokerless human owner severity attestation (T15383).
+   */
+  ownerCaller?: {
+    password: string;
+    session: { id: string; name: string | null; token: string | null } | null;
+  };
   /** What the task waits on: owner, person, pr, lab or ci (T14921). */
   waitingOn?: string;
   /**
@@ -1689,6 +1697,14 @@ export interface TasksUpdateQueryParams {
    * Persists a signed project-identity assertion in the task transaction audit.
    */
   severity?: string;
+  /**
+   * Optional T15381 owner caller credentials (password + bound owner-auth
+   * session) for brokerless human owner severity attestation (T15383).
+   */
+  ownerCaller?: {
+    password: string;
+    session: { id: string; name: string | null; token: string | null } | null;
+  };
   /** What the task waits on: owner, person, pr, lab or ci; `null` clears it (T14921). */
   waitingOn?: string | null;
   /** The party or condition that ends the wait (T14997); `null` clears it. */

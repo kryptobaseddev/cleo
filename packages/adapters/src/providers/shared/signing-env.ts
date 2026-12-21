@@ -18,7 +18,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SIGNING_SENSITIVE_ENV_KEYS } from '@cleocode/contracts/signing-identity.js';
 import { getCleoScratchRoot } from '@cleocode/paths';
@@ -80,17 +80,27 @@ export function mergeSanitizedChildEnv(
  */
 export const SIGNING_UNSET_ENV_KEYS: readonly string[] = [...SIGNING_SENSITIVE_ENV_KEYS];
 
+/** Scratch-directory allocator/releaser backed by core's `allocateScratch`/`releaseScratch` (T15068 / T15383). */
+export interface SpawnScratchAllocator {
+  readonly allocate: (owner: string, purpose: string) => string;
+  readonly release: (dir: string) => void;
+}
+
 /** Handle for a pre-exec POSIX spawn barrier (T15383). */
 export interface SpawnExecGate {
   /** Wrapped executable (`/bin/sh`). */
   readonly command: string;
   /** Wrapped argv that waits for `releaseFile`, then `exec`s the target binary in place. */
   readonly args: string[];
-  /** Private `0o700` gate directory. */
+  /** Private `0o700` gate directory (allocated via core scratch API when supplied). */
   readonly gateDir: string;
-  /** Create the release marker so the paused child `exec`s its target binary. */
-  release(): void;
-  /** Remove the private gate directory (safe to call multiple times). */
+  /**
+   * Create the release marker so the paused child `exec`s its target binary,
+   * wait briefly for the shell barrier's ack, and immediately release the
+   * scratch directory (T15383).
+   */
+  release(): Promise<void>;
+  /** Release the private gate directory immediately (idempotent). */
   cleanup(): void;
 }
 
@@ -99,35 +109,60 @@ export interface SpawnExecGate {
  * stays paused at its initial `/bin/sh` process (preserving exact PID and
  * kernel startTime across `exec "$@"`) until the signing broker registers it.
  *
- * If registration fails, the caller kills the paused child before calling
- * `release()`, ensuring no agent code ever runs unregistered.
+ * Allocates the gate directory through core's scratch API (`allocateScratch` /
+ * `releaseScratch`, gate 45) when `scratch` is supplied, and releases the
+ * scratch directory automatically as soon as the child acknowledges release
+ * (or immediately on `cleanup()` if registration fails).
  *
  * @param targetCommand - Target harness binary to `exec` once released.
  * @param targetArgs - Target harness argv.
+ * @param scratch - Optional core scratch allocator/releaser.
  * @returns Gate handle with `command`, `args`, `release()`, and `cleanup()`.
  * @task T15383
  */
 export function createSpawnExecGate(
   targetCommand: string,
   targetArgs: readonly string[],
+  scratch?: SpawnScratchAllocator,
 ): SpawnExecGate {
-  const gateDir = join(
-    getCleoScratchRoot(),
-    `cleo-spawn-gate-${process.pid}-${randomBytes(8).toString('hex')}`,
-  );
-  mkdirSync(gateDir, { recursive: true, mode: 0o700 });
+  const gateDir = scratch
+    ? scratch.allocate('adapters/spawn-gate', 'pre-exec-barrier')
+    : (() => {
+        const dir = join(
+          getCleoScratchRoot(),
+          `cleo-spawn-gate-${process.pid}-${randomBytes(8).toString('hex')}`,
+        );
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        return dir;
+      })();
   chmodSync(gateDir, 0o700);
   const releaseFile = join(gateDir, 'release');
-  const script = 'while [ ! -f "$1" ]; do sleep 0.01; done; shift; exec "$@"';
+  const ackFile = `${releaseFile}.ack`;
+  const script = 'while [ ! -f "$1" ]; do sleep 0.01; done; : > "$1.ack"; shift; exec "$@"';
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    if (scratch) {
+      scratch.release(gateDir);
+    } else {
+      rmSync(gateDir, { recursive: true, force: true });
+    }
+  };
   return {
     command: '/bin/sh',
     args: ['-c', script, 'cleo-spawn-gate', releaseFile, targetCommand, ...targetArgs],
     gateDir,
-    release: () => {
+    release: async () => {
       writeFileSync(releaseFile, '1', { mode: 0o600 });
+      // Wait up to 500ms for the barrier shell to ack before `exec "$@"`,
+      // then release the scratch dir immediately so no gate dir lingers.
+      const deadline = Date.now() + 500;
+      while (!existsSync(ackFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      cleanup();
     },
-    cleanup: () => {
-      rmSync(gateDir, { recursive: true, force: true });
-    },
+    cleanup,
   };
 }
