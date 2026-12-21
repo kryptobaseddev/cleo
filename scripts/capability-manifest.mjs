@@ -1,6 +1,6 @@
 /**
  * T15399 · Protect the identities an agent can discover after an upgrade.
- * Build first. Run node scripts/capability-manifest.mjs [--base <ref>] [--write].
+ * Build first. Run node scripts/capability-manifest.mjs [--base <ref>] [--target <ref>] [--write].
  * Additions are reported until --write pins them. Keep retired IDs and add
  * retirements["facet:name"] = { task: "T123", reason: "...", successor: "facet:name" }.
  * Presence is not proof of equivalent behavior, authorization or cloud deployment.
@@ -257,15 +257,294 @@ export function pack(ids, retirements = {}) {
   return { version: 1, entries, retirements };
 }
 
-/** Load the committed baseline. Only a valid commit predating the file returns null. */
-export function fromGit(ref) {
-  const git = (...args) =>
-    execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  const sha = git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').trim();
-  if (!git('ls-tree', sha, '--', snapshot)) return null;
-  const prior = JSON.parse(git('show', sha + ':' + snapshot));
+const gitExec = (repoRoot, ...args) =>
+  execFileSync('git', args, {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+const tryGit = (repoRoot, ...args) => {
+  try {
+    return gitExec(repoRoot, ...args).trim() || null;
+  } catch {
+    return null;
+  }
+};
+
+function readSnapshotAtSha(sha, repoRoot) {
+  if (!gitExec(repoRoot, 'ls-tree', sha, '--', snapshot).trim()) return null;
+  const prior = JSON.parse(gitExec(repoRoot, 'show', sha + ':' + snapshot));
   if (!prior) throw new Error('Invalid base snapshot');
   return prior;
+}
+
+function formatCommit(ref, sha) {
+  const short = sha.slice(0, 7);
+  if (!ref || ref === sha || sha.startsWith(ref)) return short;
+  return `${ref} (${short})`;
+}
+
+/**
+ * Load the committed baseline from a Git ref.
+ * Only a valid commit predating the file returns null; an invalid ref throws.
+ * @param {string} ref - Git ref or commit SHA.
+ * @param {string} [repoRoot] - Repository root directory.
+ */
+export function fromGit(ref, repoRoot = root) {
+  const sha = gitExec(
+    repoRoot,
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    ref + '^{commit}',
+  ).trim();
+  return readSnapshotAtSha(sha, repoRoot);
+}
+
+function findTargetFallback({ repoRoot, headRef, targetCandidates, excludeSha }) {
+  const resolvedTargets = [];
+  for (const candidate of targetCandidates) {
+    const sha = tryGit(
+      repoRoot,
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      candidate + '^{commit}',
+    );
+    if (sha) resolvedTargets.push({ ref: candidate, sha });
+  }
+
+  for (const target of resolvedTargets) {
+    const mbSha = tryGit(repoRoot, 'merge-base', headRef, target.sha);
+    if (mbSha && mbSha !== excludeSha) {
+      const manifest = readSnapshotAtSha(mbSha, repoRoot);
+      if (manifest !== null) {
+        return {
+          manifest,
+          source: 'merge-base',
+          ref: target.ref,
+          sha: mbSha,
+          label: `merge-base ${mbSha.slice(0, 7)} (${target.ref}):${snapshot}`,
+        };
+      }
+    }
+  }
+
+  for (const target of resolvedTargets) {
+    if (target.sha === excludeSha) continue;
+    const manifest = readSnapshotAtSha(target.sha, repoRoot);
+    if (manifest !== null) {
+      return {
+        manifest,
+        source: 'target',
+        ref: target.ref,
+        sha: target.sha,
+        label: `target manifest ${formatCommit(target.ref, target.sha)}:${snapshot}`,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolve which capability manifest to compare against.
+ * Uses the requested base manifest when present; when the base predates the
+ * manifest, falls back to the merge-base manifest, then the target branch's
+ * current manifest, then the workspace manifest, never failing on an absent file.
+ * @param {{
+ *   baseRef?: string,
+ *   targetRef?: string,
+ *   repoRoot?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   headRef?: string,
+ * }} [options]
+ */
+export function resolveBaseline({
+  baseRef,
+  targetRef,
+  repoRoot = root,
+  env = process.env,
+  headRef = 'HEAD',
+} = {}) {
+  const targetCandidates = [];
+  if (targetRef) {
+    targetCandidates.push(targetRef);
+  } else {
+    const ghBase = env.GITHUB_BASE_REF?.trim();
+    if (ghBase) targetCandidates.push(`origin/${ghBase}`, ghBase);
+    targetCandidates.push('origin/main', 'main');
+  }
+  const uniqueTargets = [...new Set(targetCandidates)];
+
+  if (baseRef !== undefined) {
+    const baseSha = gitExec(
+      repoRoot,
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      baseRef + '^{commit}',
+    ).trim();
+    const baseManifest = readSnapshotAtSha(baseSha, repoRoot);
+    if (baseManifest !== null) {
+      const label = `${formatCommit(baseRef, baseSha)}:${snapshot}`;
+      return {
+        manifest: baseManifest,
+        source: 'base',
+        ref: baseRef,
+        sha: baseSha,
+        label,
+        message: `Compared against base manifest ${label}`,
+      };
+    }
+
+    const baseLabel = formatCommit(baseRef, baseSha);
+    const headBaseMb = tryGit(repoRoot, 'merge-base', headRef, baseSha);
+    if (headBaseMb && headBaseMb !== baseSha) {
+      const mbManifest = readSnapshotAtSha(headBaseMb, repoRoot);
+      if (mbManifest !== null) {
+        const label = `merge-base ${headBaseMb.slice(0, 7)} (${baseRef}):${snapshot}`;
+        return {
+          manifest: mbManifest,
+          source: 'merge-base',
+          ref: baseRef,
+          sha: headBaseMb,
+          baseRef,
+          baseSha,
+          label,
+          message: `No base manifest at ${baseLabel}; compared against ${label}`,
+        };
+      }
+    }
+
+    const fallback = findTargetFallback({
+      repoRoot,
+      headRef,
+      targetCandidates: uniqueTargets,
+      excludeSha: baseSha,
+    });
+    if (fallback) {
+      return {
+        ...fallback,
+        baseRef,
+        baseSha,
+        message: `No base manifest at ${baseLabel}; compared against ${fallback.label}`,
+      };
+    }
+
+    if (existsSync(resolve(repoRoot, snapshot))) {
+      const label = `workspace ${snapshot}`;
+      return {
+        manifest: null,
+        source: 'workspace',
+        ref: null,
+        sha: null,
+        baseRef,
+        baseSha,
+        label,
+        message: `No base manifest at ${baseLabel}; compared against ${label}`,
+      };
+    }
+
+    return {
+      manifest: null,
+      source: 'none',
+      ref: null,
+      sha: null,
+      baseRef,
+      baseSha,
+      label: 'none',
+      message: `No base manifest at ${baseLabel}; no manifest present in merge-base, target, or workspace`,
+    };
+  }
+
+  if (existsSync(resolve(repoRoot, snapshot))) {
+    const label = `workspace ${snapshot}`;
+    return {
+      manifest: undefined,
+      source: 'workspace',
+      ref: null,
+      sha: null,
+      label,
+      message: `Compared against ${label}`,
+    };
+  }
+
+  const fallback = findTargetFallback({ repoRoot, headRef, targetCandidates: uniqueTargets });
+  if (fallback) {
+    return {
+      ...fallback,
+      message: `No workspace manifest at ${snapshot}; compared against ${fallback.label}`,
+    };
+  }
+
+  return {
+    manifest: null,
+    source: 'none',
+    ref: null,
+    sha: null,
+    label: 'none',
+    message: `No manifest present at ${snapshot} or target branch`,
+  };
+}
+
+/**
+ * Evaluate live capabilities against the resolved baseline and workspace snapshot.
+ * Never fails when the baseline manifest file is absent; still fails on real retirements.
+ * @param {{
+ *   live: Set<string>,
+ *   baseRef?: string,
+ *   targetRef?: string,
+ *   write?: boolean,
+ *   repoRoot?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   headRef?: string,
+ * }} options
+ */
+export function evaluateCapabilities({
+  live,
+  baseRef,
+  targetRef,
+  write = false,
+  repoRoot = root,
+  env = process.env,
+  headRef = 'HEAD',
+}) {
+  const baseline = resolveBaseline({ baseRef, targetRef, repoRoot, env, headRef });
+  const file = resolve(repoRoot, snapshot);
+  const hasWorkspace = existsSync(file);
+
+  if (!hasWorkspace && !baseline.manifest && !write) {
+    return {
+      baseline,
+      before: null,
+      additions: [...live].sort(),
+      retired: 0,
+    };
+  }
+
+  const before = hasWorkspace
+    ? JSON.parse(readFileSync(file, 'utf8'))
+    : (baseline.manifest ?? pack(live));
+
+  let additions;
+  try {
+    additions = checkCapabilities(live, before, baseline.manifest ?? undefined);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Capability retirement check failed (${baseline.message}):\n${detail}`, {
+      cause: err,
+    });
+  }
+
+  return {
+    baseline,
+    before,
+    additions,
+    retired: Object.keys(before.retirements).length,
+  };
 }
 
 /** Parse the gate flags without starting a build or accessing a project. */
@@ -274,24 +553,29 @@ export function parseManifestArgs(args) {
     args,
     options: {
       base: { type: 'string' },
+      target: { type: 'string' },
       write: { type: 'boolean' },
       json: { type: 'boolean' },
     },
   });
   if (values.base !== undefined && !values.base.trim()) throw new Error('--base needs a ref');
+  if (values.target !== undefined && !values.target.trim()) throw new Error('--target needs a ref');
   return values;
 }
 
 if (import.meta.main) {
   const values = parseManifestArgs(process.argv.slice(2));
-  const base = values.base === undefined ? undefined : fromGit(values.base);
   const live = await collect();
-  const file = resolve(root, snapshot);
-  const before =
-    values.write && !existsSync(file) && !base ? pack(live) : JSON.parse(read(snapshot));
-  const additions = checkCapabilities(live, before, base);
+  const { baseline, before, additions, retired } = evaluateCapabilities({
+    live,
+    baseRef: values.base,
+    targetRef: values.target,
+    write: Boolean(values.write),
+  });
   if (values.write) {
-    const manifest = pack(new Set([...unpack(before), ...live]), before.retirements);
+    const file = resolve(root, snapshot);
+    const seed = before ?? pack(live);
+    const manifest = pack(new Set([...unpack(seed), ...live]), seed.retirements);
     // One line per surface keeps the generated snapshot small and searchable by key.
     const lines = Object.entries(manifest.entries).map(
       ([key, names]) => '    ' + JSON.stringify(key) + ': ' + JSON.stringify(names),
@@ -304,21 +588,28 @@ if (import.meta.main) {
         JSON.stringify(manifest.retirements, null, 2) +
         '\n}\n',
     );
-  } else if (base === null && additions.length) {
-    throw new Error('Initial snapshot incomplete. Regenerate with --write');
   }
   const current = pack(live).entries;
   const counts = Object.fromEntries(
     Object.entries(current).map(([key, names]) => [key, names.length]),
   );
+  console.error(baseline.message);
   console.log(
     JSON.stringify(
       values.json
-        ? { live: current, additions, retirements: before.retirements }
+        ? {
+            comparedAgainst: baseline.label,
+            message: baseline.message,
+            live: current,
+            additions,
+            retirements: before?.retirements ?? {},
+          }
         : {
+            comparedAgainst: baseline.label,
+            message: baseline.message,
             total: live.size,
             counts,
-            retired: Object.keys(before.retirements).length,
+            retired,
             additions: additions.length,
           },
     ),

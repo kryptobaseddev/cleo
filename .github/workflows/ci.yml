@@ -1644,11 +1644,12 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          TARGET_REF: origin/${{ github.base_ref || 'main' }}
         run: |
           if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
-            node scripts/capability-manifest.mjs --base "$BASE_SHA"
+            node scripts/capability-manifest.mjs --base "$BASE_SHA" --target "$TARGET_REF"
           else
-            node scripts/capability-manifest.mjs
+            node scripts/capability-manifest.mjs --target "$TARGET_REF"
           fi
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
