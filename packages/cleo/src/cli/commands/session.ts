@@ -36,7 +36,6 @@ import {
 import { allowsCompactProjection } from '../field-context.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
-import { resumeCommand as projectResume } from './resume.js';
 
 /** cleo session start — start a new session */
 const startCommand = defineCommand({
@@ -443,7 +442,6 @@ const boardCommand = defineCommand({
     name: 'board',
     description: 'Read the project board without recovering sessions or releasing claims',
   },
-  args: projectResume.args,
   async run({ args }) {
     await dispatchFromCli(
       'query',
@@ -461,8 +459,9 @@ const boardCommand = defineCommand({
             : {}),
         ...(negatedFlag(args, 'prs') ? { prs: false } : args.prs === true ? { prs: true } : {}),
         ...(negatedFlag(args, 'mbx') ? { mbx: false } : args.mbx === true ? { mbx: true } : {}),
-        ...(args.jobs && { jobs: true }),
-        ...(args.compact && allowsCompactProjection() && { compact: true }),
+        ...(args.jobs === true && { jobs: true }),
+        ...(args.compact === true &&
+          (args.jobs === true || allowsCompactProjection()) && { compact: true }),
       },
       { command: 'session board', operation: 'session.board' },
     );
@@ -1195,7 +1194,10 @@ export const sessionCommand = defineCommand({
     stop: endCommand,
     handoff: handoffCommand,
     status: statusCommand,
-    board: boardCommand,
+    board: async () => ({
+      ...boardCommand,
+      args: (await import('./resume.js')).resumeCommand.args,
+    }),
     resume: resumeCommand,
     find: findCommand,
     list: listCommand,

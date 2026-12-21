@@ -52,7 +52,10 @@ function sandboxEnv(home: string): NodeJS.ProcessEnv {
 }
 
 /** Run the built CLI synchronously in the sandbox project. */
-function cli(args: string[], extraEnv: NodeJS.ProcessEnv = {}): { json: CliEnvelope; ms: number } {
+function cli(
+  args: string[],
+  extraEnv: NodeJS.ProcessEnv = {},
+): { json: CliEnvelope; ms: number; status: number | null } {
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [CLI_DIST, ...args], {
     cwd: project,
@@ -68,7 +71,7 @@ function cli(args: string[], extraEnv: NodeJS.ProcessEnv = {}): { json: CliEnvel
   } catch {
     throw new Error(`cleo ${args.join(' ')} → status ${r.status}\n${r.stdout}\n${r.stderr}`);
   }
-  return { json, ms };
+  return { json, ms, status: r.status };
 }
 
 /** Minimal LAFS envelope shape read by this test. */
@@ -140,6 +143,59 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     await waitFor(() => !existsSync(join(backupDir(), '.snapshot-gate.lock')), 30_000);
     rmSync(sandbox, { recursive: true, force: true });
   });
+
+  it('T15419: the built passive board pages without recovery and retries stay passive', () => {
+    env.CLEO_WARM = '0';
+    const session = startSession('incumbent');
+    for (const title of ['first area', 'second area']) {
+      expect(
+        cli(
+          [
+            'saga',
+            'create',
+            '--title',
+            title,
+            '--description',
+            'Synthetic project area',
+            '--acceptance',
+            'inspect claims|read board|page tasks|report stale cursor|retain session',
+          ],
+          { CLEO_SESSION_ID: session },
+        ).json.success,
+      ).toBe(true);
+    }
+    const board = ['session', 'board', '--no-prs', '--no-mbx', '--no-git-page', '--limit', '1'];
+    const first = cli(board);
+    expect(first.status).toBe(0);
+    expect(first.json).toMatchObject({
+      success: true,
+      meta: { operation: 'session.board' },
+      data: {
+        mergeQueue: { listing: 'disabled' },
+        tasks: { coverage: { limit: 1, returned: 1, nextCursor: expect.any(String) } },
+      },
+    });
+    expect(first.json.data).not.toHaveProperty('recovery');
+    const tasks = (response: CliEnvelope) =>
+      (response.data as { tasks: { coverage: { nextCursor: string }; items: { id: string }[] } })
+        .tasks;
+    const page = tasks(first.json);
+    const next = [...board, '--cursor', page.coverage.nextCursor];
+    const second = cli(next);
+    expect(second.json.success).toBe(true);
+    expect(tasks(second.json).items).toHaveLength(1);
+    expect(tasks(second.json).items[0]!.id).not.toBe(page.items[0]!.id);
+    const stale = cli([...next, '--state', 'blocked']);
+    expect(stale.status).toBe(6);
+    expect(stale.json).toMatchObject({
+      success: false,
+      error: { codeName: 'E_CURSOR_STALE', fix: expect.stringContaining('cleo session board ') },
+    });
+    expect(cli(['session', 'board', '--jobs', '--limit', '1']).json.success).toBe(true);
+    expect(cli(['session', 'board', '--jobs', '--compact', '--full']).status).toBe(6);
+    expect(cli(['session', 'resume']).json.success).toBe(false);
+    expect(cli(['resume', ...board.slice(2)]).json.data).toHaveProperty('recovery');
+  }, 90_000);
 
   it('T15364: cold CLI processes retain an unknown-PID hold without inheriting the session', () => {
     env.CLEO_WARM = '0';
