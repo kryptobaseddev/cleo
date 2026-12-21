@@ -249,10 +249,15 @@ function validateLatency(name, scenario, runs, warmupRuns) {
   if (
     scenario?.warmupRunsExecuted !== expectedWarmup ||
     !Array.isArray(scenario?.warmupSamplesMs) ||
-    scenario.warmupSamplesMs.length !== expectedWarmup ||
-    scenario.warmupSamplesMs.some((sample) => !Number.isFinite(sample) || sample < 0)
+    scenario.warmupSamplesMs.length !== expectedWarmup
   ) {
     throw new Error(`${name} lacks valid executed warm-up evidence`);
+  }
+  for (let i = 0; i < expectedWarmup; i += 1) {
+    const sample = scenario.warmupSamplesMs[i];
+    if (!Object.hasOwn(scenario.warmupSamplesMs, i) || !Number.isFinite(sample) || sample < 0) {
+      throw new Error(`${name} lacks valid executed warm-up evidence`);
+    }
   }
   let latencyItemCount = count;
   let steadyItemCount = count > 1 ? count - 1 : 0;
@@ -278,6 +283,7 @@ function validateLatency(name, scenario, runs, warmupRuns) {
   const expectedColdStart = expectedWarmup > 0 ? scenario.warmupSamplesMs[0] : latency.samplesMs[0];
   if (
     !Number.isFinite(scenario.coldStartMs) ||
+    !Number.isFinite(expectedColdStart) ||
     Math.abs(scenario.coldStartMs - expectedColdStart) > 0.0010001
   ) {
     throw new Error(`${name} cold start is not finite or does not match its first sample`);
