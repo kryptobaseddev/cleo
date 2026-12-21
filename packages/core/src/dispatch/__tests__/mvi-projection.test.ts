@@ -18,6 +18,31 @@ import {
   WITHHELD_KEY,
 } from '../mvi-projection.js';
 
+it('keeps session identity and live focus intact under a large history (T15400)', () => {
+  const options = { fullView: 'cleo session status --full' };
+  const identity = {
+    hasActiveSession: true,
+    unbound: true,
+    overrideCount: 2,
+    session: { id: 'ses_123', status: 'active', taskWork: { taskId: 'T2', setAt: null } },
+    taskWork: { currentTask: 'T1' },
+  };
+  expect(capEnvelopeData(identity, options).data).toBe(identity);
+  const history = JSON.stringify({ note: '界'.repeat(10000) });
+  const large = {
+    ...identity,
+    session: { handoffJson: history, debriefJson: history, ...identity.session },
+    taskWork: { sessionNotes: Array(3000).fill('past work'), ...identity.taskWork },
+  };
+  const result = capEnvelopeData(large, options);
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject(identity);
+  expect(result.data).not.toHaveProperty('session.debriefJson');
+  expect(result.data).not.toHaveProperty('session.handoffJson');
+  expect(large.session.debriefJson).toBe(history);
+  expect(large.taskWork.sessionNotes).toHaveLength(3000);
+});
+
 it('reserves project evidence before unrelated diagnostics in the byte cap (T15163)', () => {
   const anchorInput = {
     projectAnchors: {
