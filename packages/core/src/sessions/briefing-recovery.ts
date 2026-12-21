@@ -10,7 +10,12 @@
  * @task T15051
  */
 
-import { capEnvelopeData } from '../dispatch/mvi-projection.js';
+import type {
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
+  SessionContinuation,
+} from '@cleocode/contracts';
+import { capEnvelopeData, type EnvelopeCapMarker } from '../dispatch/mvi-projection.js';
 
 /** Briefing fields that `cleo briefing inject --section` prints on its own. */
 export const BRIEFING_RECOVERY_SECTIONS = [
@@ -122,6 +127,76 @@ export interface BriefingRecoveryRead {
   full: string;
 }
 
+/** Give each active workstream a turn before long notes and repeated task lists. */
+function fitHandoff(
+  value: ProjectHandoff,
+  capBytes: number,
+  originalBytes: number,
+  fullView: string,
+) {
+  const marker: EnvelopeCapMarker = {
+    capBytes,
+    originalBytes,
+    fullView,
+    trimmed: ['/'],
+    trimmedCount: 1,
+  };
+  const rows = value.workstreams.filter(
+    (w) => w.continuation || w.nextAction || w.note || w.lastTask || w.tasksCompleted?.length,
+  );
+  if (!rows.length) return;
+  type Preview = Partial<Omit<ProjectHandoffWorkstream, 'continuation'>> & {
+    continuation?: Partial<SessionContinuation>;
+  };
+  const workstreams: Preview[] = [];
+  const out = {
+    workstreams,
+    sessionsRead: value.sessionsRead,
+    truncated: true,
+    _truncated: true,
+    _capped: marker,
+  };
+  const size = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
+  let remaining = capBytes - size(out);
+  if (remaining < 0) return;
+  const offer = (i: number, patch: Preview) => {
+    const prior = workstreams[i];
+    const next = { ...prior, ...patch };
+    const delta = prior ? size(next) - size(prior) : size(next) + Number(workstreams.length > 0);
+    if (delta > remaining) return;
+    remaining -= delta;
+    workstreams[i] = next;
+  };
+  const kept: ProjectHandoffWorkstream[] = [];
+  for (const row of rows) {
+    offer(kept.length, { key: row.key, sessionId: row.sessionId });
+    if (workstreams.length > kept.length) kept.push(row);
+  }
+  // Never split an instruction, even when a single value exceeds the entire cap.
+  for (const key of ['blockers', 'nextActions', 'refs', 'prHeads'] as const) {
+    kept.forEach((row, i) => {
+      const first = row.continuation?.[key]?.[0];
+      if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
+    });
+  }
+  for (const key of [
+    'nextAction',
+    'note',
+    'lastTask',
+    'endedAt',
+    'agent',
+    'continuation',
+    'tasksCompleted',
+    'nextSuggested',
+    'openBlockers',
+  ] as const) {
+    kept.forEach((row, i) => {
+      if (row[key] != null) offer(i, { [key]: row[key] });
+    });
+  }
+  return { data: out, capped: true };
+}
+
 /**
  * Read one recovery section of the briefing, token-bounded.
  *
@@ -152,11 +227,15 @@ export async function readBriefingRecoverySection(
     };
   }
   const text = JSON.stringify(value);
-  const totalTokens = Math.ceil(Buffer.byteLength(text, 'utf8') / BYTES_PER_TOKEN);
+  const originalBytes = Buffer.byteLength(text, 'utf8');
+  const totalTokens = Math.ceil(originalBytes / BYTES_PER_TOKEN);
   const cut =
     bound === null
       ? { data: value, capped: false }
-      : capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN });
+      : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
+          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
+          : undefined) ??
+        capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {
     section,
     content: cut.capped ? JSON.stringify(cut.data) : text,

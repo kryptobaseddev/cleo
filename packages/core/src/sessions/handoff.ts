@@ -439,6 +439,10 @@ export function selectHandoffWorkstreams(
       work.push(row);
     }
   }
+  // A note-only row must not evict an older pending action at the window edge.
+  const actionable = (row: ProjectHandoffWorkstream) =>
+    Number(Boolean(row.nextAction || row.continuation));
+  if (work.length > limit) work.sort((a, b) => actionable(b) - actionable(a));
   const selected = new Set(work.slice(0, limit));
   if (selected.size < limit && snapshots.length) {
     // Order matters: [T1, T2] and [T2, T1] suggest different starting points.
@@ -503,7 +507,22 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     );
   return {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
-    rows: sessions.map((session) => ({ session, handoff: readSessionHandoff(session) })),
+    rows: sessions.map((session) => {
+      const handoff = readSessionHandoff(session);
+      const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
+      const continuation = normalizeContinuation(handoff?.continuation);
+      // A partial primary handoff can coexist with richer debrief fields.
+      const fallback =
+        session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
+      return {
+        session,
+        handoff,
+        note:
+          note ??
+          (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
+        continuation: continuation ?? normalizeContinuation(fallback?.continuation),
+      };
+    }),
   };
 }
 
@@ -531,19 +550,18 @@ export async function aggregateProjectHandoff(
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   let sessionsRead = 0;
-  for (const { session, handoff } of rows) {
+  for (const { session, handoff, note, continuation } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     const key = workstreamKey(session, handoff);
     if (byKey.has(key)) continue;
-    const continuation = normalizeContinuation(handoff.continuation);
     byKey.set(key, {
       key,
       sessionId: session.id,
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
-      note: typeof handoff.note === 'string' ? handoff.note : null,
+      note,
       nextAction:
         typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
           ? handoff.nextAction
