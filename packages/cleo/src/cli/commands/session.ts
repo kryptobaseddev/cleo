@@ -462,7 +462,9 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || allowsCompactProjection()) && { compact: true }),
+          (args.jobs === true || args.lead === true || allowsCompactProjection()) && {
+            compact: true,
+          }),
       },
       { command: 'session board', operation: 'session.board' },
     );

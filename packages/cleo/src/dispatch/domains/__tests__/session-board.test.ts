@@ -75,6 +75,15 @@ describe('session.board is a read-only project query (T15277)', () => {
         data: { authority: 'evidence-only' },
       });
       expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
+      setFieldContext(resolveFieldContext({ field: '/data/authority' }));
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
+      const params = dispatch.mock.calls[1]![3];
+      expect(params).toEqual({ lead: true, compact: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: false,
+        error: { code: 'E_VALIDATION' },
+      });
+      setFieldContext(resolveFieldContext({}));
       for (const bad of [
         { lead: 'yes' },
         { lead: true, jobs: true },

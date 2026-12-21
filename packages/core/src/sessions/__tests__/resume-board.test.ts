@@ -1006,6 +1006,26 @@ describe('project anchors beyond recent sessions', () => {
     });
   });
 
+  it('T15426 honors disabled MBX without launching the configured binary', async () => {
+    const bin = join(root, 'probe');
+    const marker = join(root, 'probe-started');
+    writeFileSync(bin, '#!/bin/sh\n: > "$0-started"\n', { mode: 0o700 });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    const result = await readResumeLead(root);
+    expect(existsSync(marker)).toBe(false);
+    expect(result.incumbent).toEqual({ state: 'unknown', reason: 'disabled' });
+  });
+
+  it('T15426 reports an absent binary through the default lead reader', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'missing-agentmbx'));
+    expect((await readResumeLead(root)).incumbent).toEqual({
+      state: 'unknown',
+      reason: 'unavailable',
+    });
+  });
+
   it('T15426 matches the portable identity, redacts raw MBX fields and rechecks the epoch', async () => {
     const { observeLead } = await import('../resume-lead.js');
     const head = {
@@ -1062,6 +1082,11 @@ describe('project anchors beyond recent sessions', () => {
       timeoutMs: 1500,
     });
     expect(JSON.stringify(first)).not.toContain('PRIVATE');
+    expect(
+      await observeLead(root, ANCHOR_PROJECT, async () =>
+        reply({ ...data, head: { ...head, kind: 'revoke' } }),
+      ),
+    ).toEqual({ state: 'unknown', reason: 'inconsistent' });
     expect(await observeLead(root, ANCHOR_PROJECT, run)).toMatchObject({
       epoch: 4,
       liveness: { scope: 'peer', authoritative: false },

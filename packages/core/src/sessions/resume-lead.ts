@@ -43,9 +43,11 @@ export async function observeLead(root: string, expected: string | null, runner?
   try {
     const project = readPortableProjectId(root);
     if (project.status !== 'valid' || project.projectId !== expected) return unknown('identity');
-    const run = runner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx;
+    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const run = runnerOf(runner);
+    const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
     const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
-    if (result.missing) return unknown('unavailable');
+    if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
     const parsed = observation.safeParse(JSON.parse(result.stdout));
     if (!parsed.success) return unknown('invalid');
@@ -62,6 +64,7 @@ export async function observeLead(root: string, expected: string | null, runner?
     if (
       state === 'live' &&
       (!head ||
+        head.kind === 'revoke' ||
         Date.parse(head.exp) <= Date.now() ||
         evidence ||
         !liveness ||
