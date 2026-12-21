@@ -8,7 +8,9 @@
 use crate::ordered_json::{
     OrderedJson, extract_by_json_pointer, is_json_pointer, serialize_pointer_value,
 };
-use crate::session::{ResolvedSession, resolve_session_readonly_with_env};
+use crate::session::{
+    AncestorKind, ResolvedSession, detect_live_ancestor_anchor, resolve_session_readonly_with_hooks,
+};
 use crate::{ProjectStore, StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,6 +52,10 @@ pub struct ShowRequest<'a> {
     pub project_root_display: Option<&'a str>,
     /// Absolute `.cleo` directory path (checked for legacy reconcile receipts).
     pub cleo_dir: &'a Path,
+    /// Canonical linked git worktree root containing the caller's `cwd`, if
+    /// any (`linkedWorktreeRootOf(process.cwd())`), used for `worktree:<path>`
+    /// terminal-binding resolution.
+    pub caller_worktree_root: Option<&'a Path>,
 }
 
 /// Output produced by a native `cleo show` execution.
@@ -260,6 +266,27 @@ where
     FEnv: Fn(&str) -> Option<String>,
     FAfterRead: FnOnce(),
 {
+    execute_show_with_all_hooks(store, req, get_env, detect_live_ancestor_anchor, after_read)
+}
+
+/// Same as [`execute_show_with_hooks`], also injecting the ancestor-anchor
+/// classifier for deterministic unit tests of coarse terminal-binding guards.
+///
+/// # Errors
+///
+/// Same as [`execute_show`].
+pub fn execute_show_with_all_hooks<FEnv, FAncestor, FAfterRead>(
+    store: &ProjectStore,
+    req: &ShowRequest<'_>,
+    get_env: FEnv,
+    detect_ancestor: FAncestor,
+    after_read: FAfterRead,
+) -> Result<ShowResponse, StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FAncestor: Fn() -> AncestorKind,
+    FAfterRead: FnOnce(),
+{
     if get_env("CLEO_FORMAT").as_deref() == Some("human") {
         return Err(StoreError::Unsupported("human-format"));
     }
@@ -284,7 +311,14 @@ where
     // reflects a single consistent SQLite snapshot.
     let tx = ReadTxGuard::begin(conn)?;
 
-    let session = resolve_session_readonly_with_env(conn, now, &now_iso, &get_env)?;
+    let session = resolve_session_readonly_with_hooks(
+        conn,
+        now,
+        &now_iso,
+        req.caller_worktree_root,
+        &get_env,
+        &detect_ancestor,
+    )?;
 
     let Some(row) = load_task_row(conn, &task_id)? else {
         // Check for a sync-held insert before reporting not-found (§3.5 Rule 5).

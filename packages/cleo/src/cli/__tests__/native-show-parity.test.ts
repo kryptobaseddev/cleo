@@ -883,9 +883,8 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       expect(existsSync(`${restoringDb}-shm`)).toBe(false);
       expect(existsSync(`${restoringDb}-wal`)).toBe(false);
 
-      // 5. Project/worktree env overrides MUST fall back.
+      // 5. Disallowed project env overrides MUST fall back (AC1 / AC4).
       for (const [varName, value] of [
-        ['CLEO_WORKTREE_ROOT', fixtureProject],
         ['CLEO_DIR', join(fixtureProject, '.cleo')],
         ['CLEO_ROOT', fixtureProject],
         ['CLEO_PROJECT_ROOT', fixtureProject],
@@ -898,22 +897,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         expect(res.status, `expected fallback when ${varName} is set`).toBe(91);
       }
 
-      // 6. Linked git worktree & bare-repo worktree MUST fall back.
-      const linkedWt = join(rootDir, 'linked-worktree');
-      mkdirSync(join(linkedWt, 'nested'), { recursive: true });
-      mkdirSync(join(fixtureProject, '.git/worktrees/wt1'), { recursive: true });
-      writeFileSync(
-        join(linkedWt, '.git'),
-        `gitdir: ${join(fixtureProject, '.git/worktrees/wt1')}\n`,
-      );
-      const linkedRes = runNativeWithFallbackSpy(
-        join(linkedWt, 'nested'),
-        fixtureHome,
-        ['show', activeTaskId],
-        { CLEO_NATIVE: '1', ...sEnv },
-      );
-      expect(linkedRes.status).toBe(91);
-
+      // 6. Bare-repo worktree, `.bare` hub, submodule gitlink, and bare CLEO_WORKTREE_ROOT MUST fall back.
       const bareRepo = join(rootDir, 'bare-app.git');
       mkdirSync(join(bareRepo, 'worktrees/wt1'), { recursive: true });
       mkdirSync(join(bareRepo, 'objects'), { recursive: true });
@@ -927,6 +911,23 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         ...sEnv,
       });
       expect(bareRes.status).toBe(91);
+      expect(
+        runNativeWithFallbackSpy(fixtureProject, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+          CLEO_WORKTREE_ROOT: bareWt,
+        }).status,
+      ).toBe(91);
+
+      const subDir = join(rootDir, 'submodule-dir');
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, '.git'), `gitdir: ${join(fixtureProject, '.git/modules/sub')}\n`);
+      expect(
+        runNativeWithFallbackSpy(subDir, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+        }).status,
+      ).toBe(91);
 
       // 7. Relocation tombstone (.cleo-moved.json) & invalid project root MUST fall back.
       const tombProject = copySeededProject('tombstone-project');
@@ -944,6 +945,21 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       });
       expect(tombRes.status).toBe(91);
 
+      // Linked worktree pointing at a tombstoned main repo MUST also fall back.
+      const tombWt = join(rootDir, 'tombstone-wt');
+      mkdirSync(join(tombProject, '.git/worktrees/tomb-wt'), { recursive: true });
+      mkdirSync(tombWt, { recursive: true });
+      writeFileSync(
+        join(tombWt, '.git'),
+        `gitdir: ${join(tombProject, '.git/worktrees/tomb-wt')}\n`,
+      );
+      expect(
+        runNativeWithFallbackSpy(tombWt, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+        }).status,
+      ).toBe(91);
+
       const strayProject = copySeededProject('stray-project');
       rmSync(join(strayProject, '.git'), { recursive: true, force: true });
       rmSync(join(strayProject, '.cleo/project-info.json'), { force: true });
@@ -953,11 +969,10 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       });
       expect(strayRes.status).toBe(91);
 
-      // 8. Session-binding inputs MUST fall back.
+      // 8. Unprovable session-binding inputs MUST fall back (AC4).
       for (const extra of [
         { CLEO_AGENT_ID: 'agent-1', ...sEnv },
-        { CLAUDE_CODE_SESSION_ID: 'claude-sess-1' },
-        { TMUX_PANE: '%1' },
+        { CLEO_AGENT_ID: 'agent-bare-without-provider-or-worktree' },
         { CLEO_SESSION_ID: 'ses_unknown_does_not_exist' },
       ]) {
         const res = runNativeWithFallbackSpy(fixtureProject, fixtureHome, ['show', activeTaskId], {
@@ -1041,5 +1056,322 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       installLauncher(pkgRoot, { platform: 'linux', heapMb: 512 });
       expect(existsSync(join(pkgRoot, 'bin', 'cleo-warm'))).toBe(false);
     });
+
+    it('T15414 AC1: answers natively from linked git worktrees (root, subdir, CLEO_WORKTREE_ROOT, relative gitdir, nested .claude/worktrees) byte-identical to Node', () => {
+      const wtProject = copySeededProject('t15414-wt-main');
+      mkdirSync(join(wtProject, '.git/worktrees/wt-abs'), { recursive: true });
+      mkdirSync(join(wtProject, '.git/worktrees/wt-rel'), { recursive: true });
+      mkdirSync(join(wtProject, '.git/worktrees/wt-nested'), { recursive: true });
+
+      // 1. External linked worktree carrying a seeded `.cleo/project-info.json` (like CLEO worktrees)
+      //    and a nested subdirectory.
+      const wtAbs = join(rootDir, 't15414-wt-abs');
+      mkdirSync(join(wtAbs, 'packages/core'), { recursive: true });
+      mkdirSync(join(wtAbs, '.cleo'), { recursive: true });
+      copyFileSync(
+        join(wtProject, '.cleo/project-info.json'),
+        join(wtAbs, '.cleo/project-info.json'),
+      );
+      writeFileSync(join(wtAbs, '.git'), `gitdir: ${join(wtProject, '.git/worktrees/wt-abs')}\n`);
+
+      // 2. External linked worktree using a relative gitdir (`worktree.useRelativePaths`).
+      const wtRel = join(rootDir, 't15414-wt-rel');
+      mkdirSync(wtRel, { recursive: true });
+      writeFileSync(join(wtRel, '.git'), 'gitdir: ../t15414-wt-main/.git/worktrees/wt-rel\n');
+
+      // 3. Nested worktree inside `<main>/.claude/worktrees/wt-nested` with no own `.cleo/`.
+      const wtNested = join(wtProject, '.claude/worktrees/wt-nested');
+      mkdirSync(wtNested, { recursive: true });
+      writeFileSync(
+        join(wtNested, '.git'),
+        `gitdir: ${join(wtProject, '.git/worktrees/wt-nested')}\n`,
+      );
+
+      const sEnv = { CLEO_SESSION_ID: sessionId };
+      const wtCases: Array<{
+        label: string;
+        cwd: string;
+        args: string[];
+        extraEnv?: Record<string, string>;
+      }> = [
+        { label: 'linked worktree root MVI', cwd: wtAbs, args: ['show', activeTaskId] },
+        {
+          label: 'linked worktree root --full',
+          cwd: wtAbs,
+          args: ['show', activeTaskId, '--full'],
+        },
+        {
+          label: 'linked worktree subdir MVI',
+          cwd: join(wtAbs, 'packages/core'),
+          args: ['show', activeTaskId],
+        },
+        {
+          label: 'linked worktree subdir --field withheld',
+          cwd: join(wtAbs, 'packages/core'),
+          args: ['show', activeTaskId, '--field', '/data/task/description'],
+        },
+        {
+          label: 'linked worktree not-found',
+          cwd: wtAbs,
+          args: ['show', 'T999999'],
+        },
+        {
+          label: 'CLEO_WORKTREE_ROOT pointing at linked worktree (cwd=worktree)',
+          cwd: wtAbs,
+          args: ['show', activeTaskId],
+          extraEnv: { CLEO_WORKTREE_ROOT: wtAbs },
+        },
+        {
+          label: 'CLEO_WORKTREE_ROOT pointing at linked worktree (cwd=main)',
+          cwd: wtProject,
+          args: ['show', activeTaskId],
+          extraEnv: { CLEO_WORKTREE_ROOT: wtAbs },
+        },
+        {
+          label: 'relative gitdir linked worktree',
+          cwd: wtRel,
+          args: ['show', activeTaskId],
+        },
+        {
+          label: 'nested .claude/worktrees linked worktree',
+          cwd: wtNested,
+          args: ['show', activeTaskId],
+        },
+      ];
+
+      for (const tc of wtCases) {
+        const env = { ...sEnv, ...(tc.extraEnv ?? {}) };
+        const nodeRes = runNode(tc.cwd, fixtureHome, tc.args, env);
+        const nativeRes = runNativeStrict(tc.cwd, fixtureHome, tc.args, env);
+
+        expect(nativeRes.status, `${tc.label} exit (stderr=${nativeRes.stderr})`).toBe(
+          nodeRes.status,
+        );
+        expect(normalizeEnvelope(nativeRes.stdout), `${tc.label} byte parity`).toBe(
+          normalizeEnvelope(nodeRes.stdout),
+        );
+      }
+    }, 60_000);
+
+    it('T15414 AC2 & AC4: matches Node terminal-binding precedence for tmux, iTerm, Terminal, Claude Code, Codex, CI, worktree, and CLEO_AGENT_ID, and falls back on write/unprovable cases', () => {
+      const bindProject = copySeededProject('t15414-bindings');
+      mkdirSync(join(bindProject, '.git/worktrees/wt-bound'), { recursive: true });
+      mkdirSync(join(bindProject, '.git/worktrees/wt-agent'), { recursive: true });
+      const wtBound = join(rootDir, 't15414-wt-bound');
+      mkdirSync(join(wtBound, 'src'), { recursive: true });
+      writeFileSync(
+        join(wtBound, '.git'),
+        `gitdir: ${join(bindProject, '.git/worktrees/wt-bound')}\n`,
+      );
+      const wtAgent = join(rootDir, 't15414-wt-agent');
+      mkdirSync(wtAgent, { recursive: true });
+      writeFileSync(
+        join(wtAgent, '.git'),
+        `gitdir: ${join(bindProject, '.git/worktrees/wt-agent')}\n`,
+      );
+
+      // Start one real session via Node CLI per terminal key source so every
+      // `session_terminal_bindings` row is created by Node's own binding code.
+      const startBoundSession = (
+        cwd: string,
+        name: string,
+        env: Record<string, string>,
+      ): string => {
+        const res = runNode(
+          cwd,
+          fixtureHome,
+          ['session', 'start', '--scope', 'global', '--name', name, '--agent', name],
+          env,
+        );
+        expect(res.status, `session start ${name}: ${res.stderr} ${res.stdout}`).toBe(0);
+        return (JSON.parse(res.stdout) as { data: { id: string } }).data.id;
+      };
+
+      const tmuxEnv = { TMUX: '/tmp/tmux-parity,100,0', TMUX_PANE: '%1' };
+      const itermEnv = { ITERM_SESSION_ID: 'w0t0p0:ITERM-PARITY-1' };
+      const termEnv = { TERM_SESSION_ID: 'TERM-PARITY-1' };
+      const claudeEnv = { CLAUDE_CODE_SESSION_ID: 'claude-parity-1' };
+      const codexEnv = { CODEX_THREAD_ID: 'codex-parity-1' };
+      const ghaEnv = {
+        GITHUB_RUN_ID: '555123',
+        GITHUB_RUN_ATTEMPT: '2',
+        GITHUB_JOB: 'native-parity',
+      };
+      const gitlabEnv = { CI_JOB_ID: '888456' };
+
+      const sesTmux = startBoundSession(bindProject, 'tmux-sess', tmuxEnv);
+      const sesIterm = startBoundSession(bindProject, 'iterm-sess', itermEnv);
+      const sesTerm = startBoundSession(bindProject, 'term-sess', termEnv);
+      const sesClaude = startBoundSession(bindProject, 'claude-sess', claudeEnv);
+      const sesCodex = startBoundSession(bindProject, 'codex-sess', codexEnv);
+      const sesGha = startBoundSession(bindProject, 'gha-sess', ghaEnv);
+      const sesGitlab = startBoundSession(bindProject, 'gitlab-sess', gitlabEnv);
+      const sesWorktree = startBoundSession(wtBound, 'worktree-sess', {});
+      const sesAgentClaude = startBoundSession(bindProject, 'agent-claude-sess', {
+        ...claudeEnv,
+        CLEO_AGENT_ID: 'worker-alpha',
+      });
+      const sesAgentWt = startBoundSession(wtAgent, 'agent-wt-sess', {
+        CLEO_AGENT_ID: 'worker-beta',
+      });
+
+      const parityCases: Array<{
+        label: string;
+        cwd: string;
+        env: Record<string, string>;
+        expectedSessionId: string | undefined;
+        args?: string[];
+      }> = [
+        // Individual terminal key envs (AC2)
+        { label: 'tmux bound', cwd: bindProject, env: tmuxEnv, expectedSessionId: sesTmux },
+        { label: 'iTerm bound', cwd: bindProject, env: itermEnv, expectedSessionId: sesIterm },
+        { label: 'Terminal bound', cwd: bindProject, env: termEnv, expectedSessionId: sesTerm },
+        {
+          label: 'Claude Code bound',
+          cwd: bindProject,
+          env: claudeEnv,
+          expectedSessionId: sesClaude,
+        },
+        { label: 'Codex bound', cwd: bindProject, env: codexEnv, expectedSessionId: sesCodex },
+        {
+          label: 'GitHub Actions CI bound',
+          cwd: bindProject,
+          env: ghaEnv,
+          expectedSessionId: sesGha,
+        },
+        {
+          label: 'GitLab CI bound',
+          cwd: bindProject,
+          env: gitlabEnv,
+          expectedSessionId: sesGitlab,
+        },
+        {
+          label: 'linked worktree bound (root)',
+          cwd: wtBound,
+          env: {},
+          expectedSessionId: sesWorktree,
+        },
+        {
+          label: 'linked worktree bound (subdir)',
+          cwd: join(wtBound, 'src'),
+          env: {},
+          expectedSessionId: sesWorktree,
+        },
+        {
+          label: 'linked worktree bound not-found',
+          cwd: wtBound,
+          env: claudeEnv,
+          expectedSessionId: sesWorktree,
+          args: ['show', 'T999999'],
+        },
+        // Precedence combinations (AC2)
+        {
+          label: 'worktree beats Claude Code + tmux + iTerm',
+          cwd: wtBound,
+          env: { ...claudeEnv, ...tmuxEnv, ...itermEnv },
+          expectedSessionId: sesWorktree,
+        },
+        {
+          label: 'Claude Code beats Codex + tmux + iTerm',
+          cwd: bindProject,
+          env: { ...claudeEnv, ...codexEnv, ...tmuxEnv, ...itermEnv },
+          expectedSessionId: sesClaude,
+        },
+        {
+          label: 'tmux pane beats iTerm + Terminal',
+          cwd: bindProject,
+          env: { ...tmuxEnv, ...itermEnv, ...termEnv },
+          expectedSessionId: sesTmux,
+        },
+        {
+          label: 'unbound tmux pane never falls through to bound iTerm tab',
+          cwd: bindProject,
+          env: { TMUX: '/tmp/tmux-parity,100,0', TMUX_PANE: '%99', ...itermEnv },
+          expectedSessionId: undefined,
+        },
+        {
+          label: 'iTerm beats Terminal + GitHub Actions + GitLab CI',
+          cwd: bindProject,
+          env: { ...itermEnv, ...termEnv, ...ghaEnv, ...gitlabEnv },
+          expectedSessionId: sesIterm,
+        },
+        {
+          label: 'Terminal beats GitHub Actions + GitLab CI',
+          cwd: bindProject,
+          env: { ...termEnv, ...ghaEnv, ...gitlabEnv },
+          expectedSessionId: sesTerm,
+        },
+        {
+          label: 'GitHub Actions beats GitLab CI',
+          cwd: bindProject,
+          env: { ...ghaEnv, ...gitlabEnv },
+          expectedSessionId: sesGha,
+        },
+        // Agent qualification (CLEO_AGENT_ID)
+        {
+          label: 'CLEO_AGENT_ID + Claude Code resolves agent session',
+          cwd: bindProject,
+          env: { ...claudeEnv, CLEO_AGENT_ID: 'worker-alpha' },
+          expectedSessionId: sesAgentClaude,
+        },
+        {
+          label: 'unbound CLEO_AGENT_ID + Claude Code never falls through to shared Claude session',
+          cwd: bindProject,
+          env: { ...claudeEnv, CLEO_AGENT_ID: 'worker-unbound' },
+          expectedSessionId: undefined,
+        },
+        {
+          label: 'CLEO_AGENT_ID + linked worktree resolves worktree agent session',
+          cwd: wtAgent,
+          env: { CLEO_AGENT_ID: 'worker-beta' },
+          expectedSessionId: sesAgentWt,
+        },
+      ];
+
+      for (const tc of parityCases) {
+        const args = tc.args ?? ['show', activeTaskId];
+        const nodeRes = runNode(tc.cwd, fixtureHome, args, tc.env);
+        const nativeRes = runNativeStrict(tc.cwd, fixtureHome, args, tc.env);
+
+        expect(nativeRes.status, `${tc.label} exit (stderr=${nativeRes.stderr})`).toBe(
+          nodeRes.status,
+        );
+        expect(normalizeEnvelope(nativeRes.stdout), `${tc.label} byte parity`).toBe(
+          normalizeEnvelope(nodeRes.stdout),
+        );
+        const parsed = JSON.parse(nativeRes.stdout) as { meta: { sessionId?: string } };
+        expect(parsed.meta.sessionId, `${tc.label} resolved sessionId`).toBe(tc.expectedSessionId);
+      }
+
+      // AC4: Unbound provider over an adoptable human iTerm session triggers a
+      // provider-adoption write in Node -> native MUST fall back to Node.
+      const adoptEnv = {
+        CLAUDE_CODE_SESSION_ID: 'claude-adopts-iterm',
+        ...itermEnv,
+      };
+      const adoptSpy = runNativeWithFallbackSpy(bindProject, fixtureHome, ['show', activeTaskId], {
+        CLEO_NATIVE: '1',
+        ...adoptEnv,
+      });
+      expect(adoptSpy.status, 'provider adoption over human tab must fall back').toBe(91);
+
+      // AC4: A session with a recorded `harness:` process-anchored binding row
+      // MUST fall back so Node runs crash-resume / process-liveness checks.
+      const db = new DatabaseSync(join(bindProject, '.cleo/cleo.db'));
+      db.prepare(
+        `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
+         VALUES (?, 'process', 'harness', ?, 1)`,
+      ).run(
+        `harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=${claudeEnv.CLAUDE_CODE_SESSION_ID}`,
+        sesClaude,
+      );
+      db.close();
+
+      const procSpy = runNativeWithFallbackSpy(bindProject, fixtureHome, ['show', activeTaskId], {
+        CLEO_NATIVE: '1',
+        ...claudeEnv,
+      });
+      expect(procSpy.status, 'session with process-anchored binding must fall back').toBe(91);
+    }, 90_000);
   },
 );

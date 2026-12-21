@@ -33,7 +33,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -350,6 +350,14 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
       verify: verifyShow,
     },
     {
+      id: 'bare:show-agent',
+      mode: 'bare',
+      agentWorktree: true,
+      command: `cleo show ${targets.taskId} (agent: linked worktree + terminal-bound)`,
+      args: ['show', targets.taskId],
+      verify: verifyShow,
+    },
+    {
       id: 'bare:find',
       mode: 'bare',
       command: `cleo find ${targets.findQuery}`,
@@ -461,6 +469,14 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
       id: 'native:show',
       mode: 'native',
       command: `cleo show ${targets.taskId} (native)`,
+      args: ['show', targets.taskId],
+      verify: verifyShow,
+    },
+    {
+      id: 'native:show-agent',
+      mode: 'native',
+      agentWorktree: true,
+      command: `cleo show ${targets.taskId} (native agent: linked worktree + terminal-bound)`,
       args: ['show', targets.taskId],
       verify: verifyShow,
     },
@@ -815,6 +831,82 @@ export async function runScorecard(opts = {}) {
     maxBuffer: 64 * 1024 * 1024,
   };
 
+  // Set up an agent-shaped linked git worktree with a real terminal-bound
+  // session (no CLEO_SESSION_ID exported, no CLEO_ROOT/CLEO_DIR override) for
+  // `bare:show-agent` and `native:show-agent` (T15414 AC3).
+  const agentWorktree = join(sandbox.root, 'agent-worktree');
+  const wtAdd = spawnSync(
+    'git',
+    [
+      '-C',
+      sandbox.project,
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'scorecard-agent-wt',
+      agentWorktree,
+      'HEAD',
+    ],
+    { env: bareExecOpts.env, encoding: 'utf8', timeout: 30_000 },
+  );
+  if (wtAdd.status !== 0) {
+    // Snapshot sandboxes may not carry a git history; construct a standard
+    // `<main>/.git/worktrees/scorecard-agent-wt` gitlink layout instead.
+    const wtGitDir = join(sandbox.project, '.git', 'worktrees', 'scorecard-agent-wt');
+    mkdirSync(wtGitDir, { recursive: true });
+    mkdirSync(agentWorktree, { recursive: true });
+    writeFileSync(join(agentWorktree, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+  }
+  const agentBaseEnv = {
+    ...sandbox.env,
+    CLEO_WARM: '0',
+    CLEO_WARM_AUTOSTART: '0',
+    CLAUDE_CODE_SESSION_ID: 'scorecard-agent-claude',
+    TMUX: '/tmp/tmux-scorecard,100,0',
+    TMUX_PANE: '%7',
+  };
+  delete agentBaseEnv.CLEO_SESSION_ID;
+  delete agentBaseEnv.CLEO_ROOT;
+  delete agentBaseEnv.CLEO_PROJECT_ROOT;
+  delete agentBaseEnv.CLEO_DIR;
+  delete agentBaseEnv.CLEO_WORKTREE_ROOT;
+  const agentBareExecOpts = {
+    cwd: agentWorktree,
+    env: agentBaseEnv,
+    encoding: 'utf8',
+    timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
+  };
+  const agentSessStart = runCheckedTimed(
+    process.execPath,
+    [
+      ...bareBaseArgs,
+      'session',
+      'start',
+      '--scope',
+      'global',
+      '--name',
+      'scorecard-agent',
+      '--agent',
+      'scorecard-agent',
+    ],
+    agentBareExecOpts,
+  );
+  const agentSessionId = JSON.parse(agentSessStart.stdout)?.data?.id;
+  assert.ok(
+    typeof agentSessionId === 'string' && agentSessionId.startsWith('ses_'),
+    `agent worktree session start failed: ${agentSessStart.stdout.slice(0, 300)}`,
+  );
+  const verifyAgentSession = (stdout, label) => {
+    const parsed = JSON.parse(stdout);
+    assert.equal(
+      parsed?.meta?.sessionId,
+      agentSessionId,
+      `${label}: expected terminal-bound sessionId=${agentSessionId}, got ${String(parsed?.meta?.sessionId)}`,
+    );
+  };
+
   try {
     // Obtain a real page-2 cursor for `bare:resume-paged` from page 1 of this store.
     const page1 = runCheckedTimed(
@@ -843,13 +935,18 @@ export async function runScorecard(opts = {}) {
     // 1. Bare workloads (untraced timed runs + 1 spawn-traced run).
     for (const w of catalog.filter((entry) => entry.mode === 'bare')) {
       process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
+      const execOpts = w.agentWorktree ? agentBareExecOpts : bareExecOpts;
+      const checkOut = (stdout) => {
+        w.verify(stdout, build.cleoVersion);
+        if (w.agentWorktree) verifyAgentSession(stdout, w.id);
+      };
       for (let i = 0; i < warmup; i++) {
         const { stdout } = runCheckedTimed(
           process.execPath,
           [...bareBaseArgs, ...w.args],
-          bareExecOpts,
+          execOpts,
         );
-        w.verify(stdout, build.cleoVersion);
+        checkOut(stdout);
       }
       const samples = [];
       let lastStdout = '';
@@ -857,9 +954,9 @@ export async function runScorecard(opts = {}) {
         const { wallMs, stdout } = runCheckedTimed(
           process.execPath,
           [...bareBaseArgs, ...w.args],
-          bareExecOpts,
+          execOpts,
         );
-        w.verify(stdout, build.cleoVersion);
+        checkOut(stdout);
         samples.push(roundTo(wallMs, 2));
         lastStdout = stdout;
       }
@@ -876,21 +973,17 @@ export async function runScorecard(opts = {}) {
           ...w.args,
         ],
         {
-          ...bareExecOpts,
+          ...execOpts,
           env: {
-            ...bareExecOpts.env,
+            ...execOpts.env,
             CLEO_SCORECARD_SPAWN_LOG: spawnLog,
             CLEO_SCORECARD_CP_SHIM: cpShimHref,
           },
         },
       );
-      w.verify(traceRes.stdout, build.cleoVersion);
+      checkOut(traceRes.stdout);
       const { child, commands } = parseSpawnLog(spawnLog);
-      const peakRssKb = measurePeakRssKb(
-        process.execPath,
-        [...bareBaseArgs, ...w.args],
-        bareExecOpts,
-      );
+      const peakRssKb = measurePeakRssKb(process.execPath, [...bareBaseArgs, ...w.args], execOpts);
       const wall = summarize(samples);
       workloads[w.id] = {
         id: w.id,
@@ -907,7 +1000,7 @@ export async function runScorecard(opts = {}) {
 
     // 1b. Native cold workloads (zero daemon, zero Node — ADR-101 Stage 1).
     // Omit CLEO_ROOT/CLEO_PROJECT_ROOT/CLEO_DIR/CLEO_WORKTREE_ROOT so the
-    // native front door resolves sandbox.project on its narrow provable path.
+    // native front door resolves sandbox.project or agentWorktree natively.
     if (warmClient.mode === 'native') {
       const nativeEnv = {
         ...sandbox.env,
@@ -927,21 +1020,37 @@ export async function runScorecard(opts = {}) {
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,
       };
+      const agentNativeOpts = {
+        cwd: agentWorktree,
+        env: {
+          ...agentBaseEnv,
+          CLEO_NATIVE: '1',
+          CLEO_WARM_DIRECT: join(cli, 'bin'),
+        },
+        encoding: 'utf8',
+        timeout: 30_000,
+        maxBuffer: 64 * 1024 * 1024,
+      };
       for (const w of catalog.filter((entry) => entry.mode === 'native')) {
         process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
-        for (let i = 0; i < warmup; i++) {
-          const { stdout } = runCheckedTimed(warmClient.path, w.args, nativeOpts);
+        const runOpts = w.agentWorktree ? agentNativeOpts : nativeOpts;
+        const checkOut = (stdout) => {
           w.verify(stdout, build.cleoVersion);
+          if (w.agentWorktree) verifyAgentSession(stdout, w.id);
+        };
+        for (let i = 0; i < warmup; i++) {
+          const { stdout } = runCheckedTimed(warmClient.path, w.args, runOpts);
+          checkOut(stdout);
         }
         const samples = [];
         let lastStdout = '';
         for (let i = 0; i < runs; i++) {
-          const { wallMs, stdout } = runCheckedTimed(warmClient.path, w.args, nativeOpts);
-          w.verify(stdout, build.cleoVersion);
+          const { wallMs, stdout } = runCheckedTimed(warmClient.path, w.args, runOpts);
+          checkOut(stdout);
           samples.push(roundTo(wallMs, 2));
           lastStdout = stdout;
         }
-        const peakRssKb = measurePeakRssKb(warmClient.path, w.args, nativeOpts);
+        const peakRssKb = measurePeakRssKb(warmClient.path, w.args, runOpts);
         const wall = summarize(samples);
         workloads[w.id] = {
           id: w.id,
@@ -1118,23 +1227,28 @@ export async function runScorecard(opts = {}) {
 
     const bareShow = workloads['bare:show'];
     const nativeShow = workloads['native:show'];
-    const nativeShowComparison =
-      bareShow && nativeShow
+    const buildShowComparison = (bare, native) =>
+      bare && native
         ? {
-            bareP50Ms: bareShow.wallMs.p50,
-            nativeP50Ms: nativeShow.wallMs.p50,
-            speedupP50: roundTo(bareShow.wallMs.p50 / Math.max(nativeShow.wallMs.p50, 0.01), 2),
-            ...(typeof bareShow.peakRssKb === 'number' &&
-            typeof nativeShow.peakRssKb === 'number' &&
-            nativeShow.peakRssKb > 0
+            bareP50Ms: bare.wallMs.p50,
+            nativeP50Ms: native.wallMs.p50,
+            speedupP50: roundTo(bare.wallMs.p50 / Math.max(native.wallMs.p50, 0.01), 2),
+            ...(typeof bare.peakRssKb === 'number' &&
+            typeof native.peakRssKb === 'number' &&
+            native.peakRssKb > 0
               ? {
-                  barePeakRssKb: bareShow.peakRssKb,
-                  nativePeakRssKb: nativeShow.peakRssKb,
-                  rssReductionRatio: roundTo(bareShow.peakRssKb / nativeShow.peakRssKb, 2),
+                  barePeakRssKb: bare.peakRssKb,
+                  nativePeakRssKb: native.peakRssKb,
+                  rssReductionRatio: roundTo(bare.peakRssKb / native.peakRssKb, 2),
                 }
               : {}),
           }
         : undefined;
+    const nativeShowComparison = buildShowComparison(bareShow, nativeShow);
+    const nativeAgentShowComparison = buildShowComparison(
+      workloads['bare:show-agent'],
+      workloads['native:show-agent'],
+    );
 
     const entries = Object.values(workloads);
     const summary = {
@@ -1154,6 +1268,7 @@ export async function runScorecard(opts = {}) {
       totalBytes: entries.reduce((s, w) => s + w.bytes, 0),
       totalO200kTokens: entries.reduce((s, w) => s + w.o200kTokens, 0),
       ...(nativeShowComparison ? { nativeShowComparison } : {}),
+      ...(nativeAgentShowComparison ? { nativeAgentShowComparison } : {}),
     };
 
     const scorecard = {
@@ -1547,6 +1662,17 @@ export function formatScorecardMarkdown(scorecard) {
         : '';
     lines.push(
       `- **Cold native \`cleo show\` vs Node**: **${nsc.nativeP50Ms.toFixed(1)} ms** vs **${nsc.bareP50Ms.toFixed(1)} ms** (**${nsc.speedupP50.toFixed(1)}x** faster at p50${rssPart})`,
+      '',
+    );
+  }
+  if (scorecard.summary.nativeAgentShowComparison) {
+    const nasc = scorecard.summary.nativeAgentShowComparison;
+    const rssPart =
+      typeof nasc.rssReductionRatio === 'number'
+        ? `, peak RSS **${(nasc.nativePeakRssKb / 1024).toFixed(1)} MiB** vs **${(nasc.barePeakRssKb / 1024).toFixed(1)} MiB** (**${nasc.rssReductionRatio.toFixed(1)}x** less)`
+        : '';
+    lines.push(
+      `- **Cold native \`cleo show\` (agent: linked worktree + terminal-bound) vs Node**: **${nasc.nativeP50Ms.toFixed(1)} ms** vs **${nasc.bareP50Ms.toFixed(1)} ms** (**${nasc.speedupP50.toFixed(1)}x** faster at p50${rssPart})`,
       '',
     );
   }
