@@ -25,6 +25,7 @@ import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js'
 import type { AcRow } from './data-accessor.js';
 import type { CiScopeManifestRef } from './release/ci-scope-manifest.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
+import type { SigningMode } from './signing-identity.js';
 import type { CancellationKind, TaskStatus } from './status-registry.js';
 
 export type { TaskStatus };
@@ -1486,7 +1487,7 @@ export interface SignedSeverityAttestation extends SeverityAttestation {
     /** Bound agent role attributed by the signing broker (T15383). */
     role?: string;
     /** Signing mode used by the broker (`raw` for legacy canonical-JSON verification). */
-    mode?: 'domain-separated' | 'raw';
+    mode?: SigningMode;
     /** ISO-8601 timestamp when the broker produced the signature. */
     signedAt?: string;
   };
