@@ -293,6 +293,38 @@ describe('TasksHandler', () => {
       expect(taskShowOperation).toHaveBeenCalledWith('/mock/project', { taskId: 'T001' });
     });
 
+    it('keeps an explicit MCP note page bounded without CLI middleware (T15346)', async () => {
+      const notes = ['unrelated older note', 'checkpoint', 'newer note'];
+      const notePage = { items: [notes[1]], total: 3, nextBeforeNote: 1 };
+      const task = {
+        id: 'T001',
+        title: 'Board',
+        description: 'Test checkpoint history',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: '2026-01-01',
+        updatedAt: null,
+        notes,
+        notePage,
+      };
+      vi.mocked(taskShowOperation).mockResolvedValue({
+        success: true,
+        data: { task, view: null, attachments: [] },
+      });
+      const params = { taskId: task.id, recentNotes: 1, beforeNote: 2 };
+      const page = await handler.query('show', params, 'mcp');
+      expect(page.success).toBe(true);
+      expect(page.data).toMatchObject({
+        task: { notePage, _withheld: { notes: expect.any(Number) } },
+      });
+      expect(page.data).not.toHaveProperty('task.notes');
+      expect((await handler.query('show', params, 'cli')).data).toHaveProperty('task.notes', notes);
+      expect((await handler.query('show', { taskId: task.id }, 'mcp')).data).toHaveProperty(
+        'task.notes',
+        notes,
+      );
+    });
+
     it('list - delegates to taskList', async () => {
       const mockData = {
         tasks: [{ id: 'T001', title: 'Test', status: 'pending', priority: 'medium' }],

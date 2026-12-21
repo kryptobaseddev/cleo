@@ -34,7 +34,7 @@ import {
   typedDispatch,
   wrapCoreResult,
 } from '../adapters/typed.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import {
   envelopeToEngineResult,
   errorResult,
@@ -1049,8 +1049,13 @@ export class TasksHandler implements DomainHandler {
    *
    * @param operation - The tasks query op name (e.g. 'show', 'list').
    * @param params - Raw params from the dispatcher (narrowed internally).
+   * @param source - Gateway transport requesting the record.
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -1140,6 +1145,18 @@ export class TasksHandler implements DomainHandler {
         operation,
         startTime,
       );
+      // Bare MCP gateways do not install CLI projection middleware. The SDK
+      // keeps all notes for --full and --field, even when a page was requested.
+      if (
+        response.success &&
+        source === 'mcp' &&
+        operation === 'show' &&
+        params?.recentNotes !== undefined
+      ) {
+        const { applyProjectionPlan } = await import('@cleocode/core/dispatch/mvi-projection');
+        response.data = applyProjectionPlan(response.data, 'tasks.show', 'mvi');
+        response.meta.projection = 'mvi';
+      }
       return stampSuggestedNext(response, operation, params ?? {});
     } catch (error) {
       getLogger('domain:tasks').error(

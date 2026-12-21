@@ -738,7 +738,17 @@ export interface ResumeProjectAnchors {
   index?: ResumeProjectAnchorResolution;
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
-    latestNote?: ResumeIntentEntry;
+    latestNote?: ResumeIntentEntry & {
+      /** Read the same note after an append. Refresh the board if notePage.total has changed. */
+      fetch: {
+        /** History length when the preview was read, including blank entries. */
+        total: number;
+        /** One-note task page with the full text and history cursor. */
+        cli: string;
+        /** Equivalent local MCP tool and arguments. */
+        mcp: string;
+      };
+    };
   };
   source?: ResumeProjectAnchorResolution;
 }
