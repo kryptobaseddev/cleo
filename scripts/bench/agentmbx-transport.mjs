@@ -24,10 +24,44 @@ import {
 import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
 const FIXTURE_AGENTMBX_VERSION = '0.5.92';
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const ROUND = (n) => Math.round(n * 1000) / 1000;
+
+/** Build an isolated subprocess environment that never inherits live HOME/XDG/MBX paths. */
+function isolatedEnv(baseHome, mbxHome, extra = {}) {
+  const env = { ...process.env };
+  delete env.MBX_HOME;
+  delete env.MBX_AGENT;
+  delete env.MBX_SESSION;
+  delete env.AGENTMBX_DEV;
+  return {
+    ...env,
+    HOME: baseHome,
+    XDG_CONFIG_HOME: join(baseHome, '.config'),
+    XDG_DATA_HOME: join(baseHome, '.local', 'share'),
+    XDG_STATE_HOME: join(baseHome, '.local', 'state'),
+    XDG_CACHE_HOME: join(baseHome, '.cache'),
+    MBX_MCP_RELAY: '0',
+    MBX_NO_DESKTOP: '1',
+    MBX_CHANNEL: '0',
+    MBX_SESSION_SOCKET: '0',
+    ...(mbxHome ? { MBX_HOME: mbxHome } : {}),
+    ...extra,
+  };
+}
+
+/** Compute the deterministic SHA-256 digest of a report excluding provenance.artifactSha256. */
+export function computeArtifactSha256(report) {
+  const { provenance, ...rest } = report ?? {};
+  const { artifactSha256: _ignored, ...provenanceWithoutHash } = provenance ?? {};
+  return createHash('sha256')
+    .update(JSON.stringify({ ...rest, provenance: provenanceWithoutHash }))
+    .digest('hex');
+}
 
 /** Percentile of ascending samples using linear interpolation. */
 export function percentile(sorted, p) {
@@ -39,22 +73,24 @@ export function percentile(sorted, p) {
 }
 
 /** Latency and throughput summary; input order is retained in the returned samples. */
-export function summarize(samples) {
+export function summarize(samples, itemCount = samples.length) {
   if (!samples.length) throw new Error('benchmark samples need at least one finite number');
   if (samples.some((n) => !Number.isFinite(n) || n < 0)) {
     throw new Error('benchmark samples must be non-negative finite numbers');
   }
+  if (!Number.isSafeInteger(itemCount) || itemCount < 1) {
+    throw new Error('benchmark item count must be a positive integer');
+  }
   const sorted = [...samples].sort((a, b) => a - b);
   const totalMs = samples.reduce((sum, n) => sum + n, 0);
-  const round = (n) => Math.round(n * 1000) / 1000;
   return {
     count: samples.length,
-    p50Ms: round(percentile(sorted, 0.5)),
-    p95Ms: round(percentile(sorted, 0.95)),
-    p99Ms: round(percentile(sorted, 0.99)),
-    meanMs: round(totalMs / samples.length),
-    messagesPerSecond: round((samples.length * 1000) / totalMs),
-    samplesMs: samples.map(round),
+    p50Ms: ROUND(percentile(sorted, 0.5)),
+    p95Ms: ROUND(percentile(sorted, 0.95)),
+    p99Ms: ROUND(percentile(sorted, 0.99)),
+    meanMs: ROUND(totalMs / samples.length),
+    messagesPerSecond: ROUND((itemCount * 1000) / totalMs),
+    samplesMs: samples.map(ROUND),
   };
 }
 
@@ -65,10 +101,35 @@ export function compareScenarios(baseline, candidate) {
       throw new Error('both reports must be valid cleo.agentmbx-baseline/v1 results');
     }
   }
+  for (const report of [baseline, candidate]) {
+    if (
+      typeof report.transport !== 'string' ||
+      !report.transport.trim() ||
+      report.transport !== report.configuration?.transport
+    ) {
+      throw new Error('both reports must declare a consistent transport');
+    }
+  }
+  if (baseline.transport !== candidate.transport) {
+    throw new Error(
+      `cannot compare across transports (${baseline.transport} vs ${candidate.transport})`,
+    );
+  }
   const workload = (report) => {
-    const { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
+    const { transport, runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
       report.configuration ?? {};
-    return { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability };
+    return {
+      transport: report.transport,
+      configurationTransport: transport,
+      runs,
+      payloadBytes,
+      backlog,
+      history,
+      concurrency,
+      warmupRuns,
+      durability,
+      notifyConnectorPath: report.environment?.notifyConnectorPath,
+    };
   };
   const hardware = (report) => {
     const { node, platform, arch, cpu, totalMemoryBytes } = report.environment ?? {};
@@ -88,10 +149,26 @@ export function compareScenarios(baseline, candidate) {
   if (names.size === 0) throw new Error('reports contain no scenarios');
   const comparisons = {};
   for (const name of names) {
-    const before = baseline.scenarios?.[name]?.latency;
-    const after = candidate.scenarios?.[name]?.latency;
+    const beforeScenario = baseline.scenarios?.[name];
+    const afterScenario = candidate.scenarios?.[name];
+    const before = beforeScenario?.latency;
+    const after = afterScenario?.latency;
     if (!before || !after || before.count !== after.count) {
       throw new Error(`scenario ${name} is missing or has a different sample count`);
+    }
+    if (beforeScenario.warmupRunsExecuted !== afterScenario.warmupRunsExecuted) {
+      throw new Error(`scenario ${name} warmup counts differ`);
+    }
+    const scenarioPath = (scenario) => ({
+      retryScope: scenario.counters?.retryScope ?? null,
+      notifyConnectorPath: scenario.counters?.notifyConnectorPath ?? null,
+      notifyRecipientCheck: scenario.counters?.notifyRecipientCheck ?? null,
+      tokenizer: scenario.resources?.tokenizer ?? null,
+    });
+    if (
+      JSON.stringify(scenarioPath(beforeScenario)) !== JSON.stringify(scenarioPath(afterScenario))
+    ) {
+      throw new Error(`scenario ${name} measured path differs`);
     }
     if (before.p95Ms <= 0 || after.p95Ms <= 0) {
       throw new Error(`scenario ${name} has a non-positive p95`);
@@ -138,11 +215,11 @@ const REQUIRED_SCENARIOS = [
   'restart-recovery-cli',
 ];
 
-function assertSummary(name, actual, count) {
+function assertSummary(name, actual, count, itemCount = count) {
   if (!actual || !Array.isArray(actual.samplesMs)) {
     throw new Error(`${name} is missing its retained summary samples`);
   }
-  const expected = summarize(actual.samplesMs);
+  const expected = summarize(actual.samplesMs, itemCount);
   if (actual.count !== count || count !== actual.samplesMs.length) {
     throw new Error(`${name} has an invalid expected sample count`);
   }
@@ -163,24 +240,45 @@ function assertSummary(name, actual, count) {
   }
 }
 
-function validateLatency(name, scenario, runs) {
+function validateLatency(name, scenario, runs, warmupRuns) {
   const latency = scenario?.latency;
-  const count =
-    name === 'replay-10k-history-cli'
-      ? latency?.samplesMs?.length
-      : name === 'ack-cli' || name === 'restart-recovery-cli'
-        ? 1
-        : runs;
-  assertSummary(name, latency, count);
+  const isReplay = name === 'replay-10k-history-cli';
+  const isSingleShot = name === 'ack-cli' || name === 'restart-recovery-cli';
+  const count = isReplay ? latency?.samplesMs?.length : isSingleShot ? 1 : runs;
+  const expectedWarmup = isSingleShot ? 0 : warmupRuns;
   if (
-    name === 'replay-10k-history-cli' &&
-    count < Math.ceil(scenario.counters.replayMessages / 50)
+    scenario?.warmupRunsExecuted !== expectedWarmup ||
+    !Array.isArray(scenario?.warmupSamplesMs) ||
+    scenario.warmupSamplesMs.length !== expectedWarmup ||
+    scenario.warmupSamplesMs.some((sample) => !Number.isFinite(sample) || sample < 0)
   ) {
+    throw new Error(`${name} lacks valid executed warm-up evidence`);
+  }
+  let latencyItemCount = count;
+  let steadyItemCount = count > 1 ? count - 1 : 0;
+  if (isReplay) {
+    const totalMessages = scenario?.counters?.replayMessages;
+    const firstPageMessages = scenario?.counters?.firstPageMessages;
+    if (
+      !Number.isSafeInteger(totalMessages) ||
+      totalMessages < 1 ||
+      !Number.isSafeInteger(firstPageMessages) ||
+      firstPageMessages < 1 ||
+      (count === 1 ? firstPageMessages !== totalMessages : firstPageMessages >= totalMessages)
+    ) {
+      throw new Error('replay lacks valid message-count throughput evidence');
+    }
+    latencyItemCount = totalMessages;
+    steadyItemCount = totalMessages - firstPageMessages;
+  }
+  assertSummary(name, latency, count, latencyItemCount);
+  if (isReplay && count < Math.ceil(scenario.counters.replayMessages / 50)) {
     throw new Error('replay has fewer page samples than its retained messages require');
   }
+  const expectedColdStart = expectedWarmup > 0 ? scenario.warmupSamplesMs[0] : latency.samplesMs[0];
   if (
     !Number.isFinite(scenario.coldStartMs) ||
-    Math.abs(scenario.coldStartMs - latency.samplesMs[0]) > 0.0010001
+    Math.abs(scenario.coldStartMs - expectedColdStart) > 0.0010001
   ) {
     throw new Error(`${name} cold start is not finite or does not match its first sample`);
   }
@@ -189,7 +287,7 @@ function validateLatency(name, scenario, runs) {
     throw new Error(`${name} has an invalid steady-state contract`);
   }
   if (steady) {
-    assertSummary(`${name} steady state`, scenario.steadyState, steady.length);
+    assertSummary(`${name} steady state`, scenario.steadyState, steady.length, steadyItemCount);
     if (JSON.stringify(scenario.steadyState.samplesMs) !== JSON.stringify(steady)) {
       throw new Error(`${name} steady-state samples do not align with the retained samples`);
     }
@@ -262,6 +360,32 @@ function validateCoverage(report) {
   ) {
     throw new Error('the npm fixture needs registry integrity or shasum');
   }
+  const provenance = report.provenance;
+  if (
+    !provenance ||
+    typeof provenance !== 'object' ||
+    typeof provenance.command !== 'string' ||
+    !provenance.command.trim() ||
+    provenance.commit !== environment.cleoSha ||
+    provenance.runtime !== `${environment.node} (${environment.platform} ${environment.arch})` ||
+    provenance.hardware !== `${environment.cpu} (${environment.totalMemoryBytes} bytes RAM)` ||
+    !Object.hasOwn(provenance, 'governorClass') ||
+    !(
+      provenance.governorClass === null ||
+      (typeof provenance.governorClass === 'string' && provenance.governorClass.trim().length > 0)
+    ) ||
+    !Object.hasOwn(provenance, 'receiptId') ||
+    !(
+      provenance.receiptId === null ||
+      (typeof provenance.receiptId === 'string' && provenance.receiptId.trim().length > 0)
+    ) ||
+    !/^[0-9a-f]{64}$/.test(provenance.artifactSha256 ?? '')
+  ) {
+    throw new Error('baseline provenance metadata is incomplete');
+  }
+  if (provenance.artifactSha256 !== computeArtifactSha256(report)) {
+    throw new Error('baseline provenance artifactSha256 does not match report contents');
+  }
   if (typeof report.unmeasured?.childCpu !== 'string' || !report.unmeasured.childCpu.trim()) {
     throw new Error('unmeasured child CPU disclosure is required');
   }
@@ -269,7 +393,7 @@ function validateCoverage(report) {
     if (!report.scenarios?.[name]) throw new Error(`missing required scenario ${name}`);
   }
   for (const [name, scenario] of Object.entries(report.scenarios ?? {})) {
-    validateLatency(name, scenario, configuration.runs);
+    validateLatency(name, scenario, configuration.runs, configuration.warmupRuns);
     const counters = scenario?.counters ?? {};
     if (name.endsWith('-direct-cli') || name.endsWith('-group-cli')) {
       const recipients = name.endsWith('-group-cli') ? 2 : 1;
@@ -335,7 +459,8 @@ function validateCoverage(report) {
       }
     }
     if (name === 'replay-10k-history-cli') {
-      const replayMessages = configuration.history + configuration.runs + 1;
+      const replayMessages =
+        configuration.history + configuration.runs + configuration.warmupRuns + 1;
       if (
         counters.history !== configuration.history ||
         counters.replayMessages !== replayMessages ||
@@ -404,12 +529,15 @@ function parseOptions(argv) {
     if (key === '--out') {
       options.out = argv[++i];
       if (!options.out) throw new Error('--out needs a new output path');
-    } else if (['--runs', '--payload-bytes', '--backlog', '--history'].includes(key)) {
+    } else if (
+      ['--runs', '--warmup-runs', '--payload-bytes', '--backlog', '--history'].includes(key)
+    ) {
       const value = Number(argv[++i]);
       if (!Number.isSafeInteger(value) || value < 1)
         throw new Error(`${key} needs a positive integer`);
       const field = {
         '--runs': 'runs',
+        '--warmup-runs': 'warmupRuns',
         '--payload-bytes': 'payloadBytes',
         '--backlog': 'backlog',
         '--history': 'history',
@@ -423,7 +551,12 @@ function parseOptions(argv) {
   if (options.transport !== 'cli') {
     throw new Error('only --transport cli is available before the T929 socket PR');
   }
-  if (options.payloadBytes > 200000 || options.backlog > 100000 || options.history > 100000) {
+  if (
+    options.warmupRuns > 100 ||
+    options.payloadBytes > 200000 ||
+    options.backlog > 100000 ||
+    options.history > 100000
+  ) {
     throw new Error('payload and history bounds exceed the isolated fixture budget');
   }
   if (options.history < options.backlog) throw new Error('--history must be at least --backlog');
@@ -497,8 +630,9 @@ export async function prepareAgentMbx(sandbox) {
   const checkout = process.env.AGENTMBX_CHECKOUT;
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(sandboxHome, { recursive: true });
-  const env = { ...process.env, HOME: sandboxHome, NPM_CONFIG_CACHE: join(sandbox, 'npm-cache') };
-  delete env.AGENTMBX_DEV;
+  const env = isolatedEnv(sandboxHome, undefined, {
+    NPM_CONFIG_CACHE: join(sandbox, 'npm-cache'),
+  });
   const root = join(sandbox, 'agentmbx');
   const sourceRoot = checkout ? resolve(checkout) : root;
   let registry = { integrity: null, shasum: null };
@@ -562,19 +696,10 @@ async function loadFixtureModules(root, moduleDir) {
 }
 
 async function startMcpIdentity(home, bin, name, providerHome = join(home, '..', 'home')) {
-  const env = {
-    ...process.env,
-    HOME: providerHome,
-    XDG_CONFIG_HOME: join(providerHome, '.config'),
-    XDG_DATA_HOME: join(providerHome, '.local', 'share'),
-    MBX_HOME: home,
+  const env = isolatedEnv(providerHome, home, {
     MBX_AGENT: name,
     MBX_CLI: 'claude',
-    MBX_MCP_RELAY: '0',
-    MBX_NO_DESKTOP: '1',
-    MBX_SESSION_SOCKET: '0',
-  };
-  delete env.AGENTMBX_DEV;
+  });
   const child = spawn(process.execPath, [bin, 'mcp'], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -687,14 +812,7 @@ async function providerFixture(home, bin, name) {
         emit({ type: 'hook-result', id: request.id, stdout: '', stderr: 'session mismatch' });
         return;
       }
-      const env = {
-        ...process.env,
-        HOME: providerHome,
-        MBX_HOME: home,
-        MBX_MCP_RELAY: '0',
-        MBX_NO_DESKTOP: '1',
-      };
-      delete env.AGENTMBX_DEV;
+      const env = isolatedEnv(providerHome, home);
       const result = await runProcess(process.execPath, [bin, ...request.args], {
         env,
         input: request.input,
@@ -716,7 +834,9 @@ async function providerFixture(home, bin, name) {
 }
 
 async function startProviderIdentity(home, bin, name) {
-  const child = spawn(process.execPath, [process.argv[1], '--provider-fixture', home, bin, name], {
+  const providerHome = join(home, 'provider-home');
+  const child = spawn(process.execPath, [SCRIPT_PATH, '--provider-fixture', home, bin, name], {
+    env: isolatedEnv(providerHome, home),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
@@ -862,22 +982,21 @@ function seedHistory(node, modules, expectDirect, start, end, payload) {
   });
 }
 
-async function runBaselineInSandbox(options, sandbox) {
+function formatRecordedCommand(rawArgv) {
+  const scriptCmd = ['node', 'scripts/bench/agentmbx-transport.mjs', ...rawArgv].join(' ');
+  const cls = process.env.CLEO_RUN_CLASS;
+  if (!cls) return scriptCmd;
+  const cliClass = cls === 'test-run' ? 'test' : cls;
+  return `cleo run --wait --class ${cliClass} -- ${scriptCmd}`;
+}
+
+async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
   const agentmbx = await prepareAgentMbx(sandbox);
   const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(home, { recursive: true });
-  const env = {
-    ...process.env,
-    HOME: sandboxHome,
-    MBX_HOME: home,
-    MBX_MCP_RELAY: '0',
-    MBX_CHANNEL: '0',
-  };
-  delete env.MBX_AGENT;
-  delete env.MBX_SESSION;
-  delete env.AGENTMBX_DEV;
+  const env = isolatedEnv(sandboxHome, home);
   const cli = async (args, input) =>
     runProcess(process.execPath, [agentmbx.bin, ...args], { env, input });
   const fixture = await makeFixture(modules, home, agentmbx.bin);
@@ -890,10 +1009,17 @@ async function runBaselineInSandbox(options, sandbox) {
   const directSession = sessionOf('direct');
   const directProvider = fixture.clients.find((client) => client.name === 'direct');
   const directCli = (args, input) => directProvider.call(directSession, args, input);
+  const gitEnv = isolatedEnv(sandboxHome);
   const cleoSha = (
-    await runProcess('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '../..') })
+    await runProcess('git', ['rev-parse', 'HEAD'], {
+      cwd: resolve(import.meta.dirname, '../..'),
+      env: gitEnv,
+    })
   ).stdout.trim();
-  const agentMbxSha = await runProcess('git', ['rev-parse', 'HEAD'], { cwd: agentmbx.sourceRoot })
+  const agentMbxSha = await runProcess('git', ['rev-parse', 'HEAD'], {
+    cwd: agentmbx.sourceRoot,
+    env: gitEnv,
+  })
     .then((result) => result.stdout.trim())
     .catch(() => null);
   if (process.env.AGENTMBX_CHECKOUT && !agentMbxSha) {
@@ -904,10 +1030,21 @@ async function runBaselineInSandbox(options, sandbox) {
   );
   const scenarios = {};
   const record = (name, values) => {
+    const warmupSamples = values.warmupSamples ?? [];
+    const latency = summarize(values.samples, values.totalMessages ?? values.samples.length);
+    const steadyState =
+      values.samples.length > 1
+        ? summarize(
+            values.samples.slice(1),
+            values.steadyStateMessages ?? values.samples.length - 1,
+          )
+        : null;
     scenarios[name] = {
-      latency: summarize(values.samples),
-      coldStartMs: values.samples[0],
-      steadyState: values.samples.length > 1 ? summarize(values.samples.slice(1)) : null,
+      latency,
+      coldStartMs: ROUND(warmupSamples.length > 0 ? warmupSamples[0] : values.samples[0]),
+      steadyState,
+      warmupRunsExecuted: warmupSamples.length,
+      warmupSamplesMs: warmupSamples.map(ROUND),
       counters: values.counters ?? {},
       resources: values.resources ?? {},
     };
@@ -992,6 +1129,26 @@ async function runBaselineInSandbox(options, sandbox) {
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
     ]) {
+      const warmupSamples = [];
+      for (let w = 0; w < options.warmupRuns; w += 1) {
+        const sent = await send(to, `${name}:warmup:${w}:${randomUUID()}`, payload);
+        warmupSamples.push(sent.ms);
+        if (name === 'local-direct-cli') {
+          expectDirect(sent.id, payload);
+          const notified = await promptNotification(directProvider, directSession);
+          if (notified.available && notified.unread !== w + 1) {
+            throw new Error(
+              `warmup notification reported ${notified.unread} unread; expected ${w + 1}`,
+            );
+          }
+        }
+        for (const recipient of recipients) {
+          const rows = await deliveryRows(sent.id, recipient);
+          if (rows.length !== 1 || rows[0].state === 'acked') {
+            throw new Error(`${name} warmup delivered ${rows.length} live copies to ${recipient}`);
+          }
+        }
+      }
       const cpu = process.cpuUsage();
       const samples = [];
       const notifySamples = [];
@@ -1004,8 +1161,11 @@ async function runBaselineInSandbox(options, sandbox) {
         if (name === 'local-direct-cli') {
           const notified = await promptNotification(directProvider, directSession);
           if (notified.available) {
-            if (notified.unread !== i + 1) {
-              throw new Error(`notification reported ${notified.unread} unread; expected ${i + 1}`);
+            const expectedUnread = options.warmupRuns + i + 1;
+            if (notified.unread !== expectedUnread) {
+              throw new Error(
+                `notification reported ${notified.unread} unread; expected ${expectedUnread}`,
+              );
             }
             notifySamples.push(notified.ms);
           } else notifyUnavailable += 1;
@@ -1026,6 +1186,7 @@ async function runBaselineInSandbox(options, sandbox) {
       const cpuUsed = process.cpuUsage(cpu);
       record(name, {
         samples,
+        warmupSamples,
         counters: {
           expectedDeliveries: options.runs * recipients.length,
           delivered,
@@ -1069,15 +1230,41 @@ async function runBaselineInSandbox(options, sandbox) {
         ],
       ],
     ]) {
+      const warmupSamples = [];
+      for (let w = 0; w < options.warmupRuns; w += 1) {
+        warmupSamples.push((await directCli(args)).ms);
+      }
       const samples = [];
       for (let i = 0; i < options.runs; i += 1) samples.push((await directCli(args)).ms);
-      record(name, { samples, counters: { backlog: options.backlog } });
+      record(name, { samples, warmupSamples, counters: { backlog: options.backlog } });
     }
 
     seedHistory(node, modules, expectDirect, options.backlog, options.history, payload);
+    const replayWarmupSamples = [];
+    for (let w = 0; w < options.warmupRuns; w += 1) {
+      const warmupResult = await directCli([
+        'replay',
+        '--as',
+        'direct',
+        '--cli',
+        'claude',
+        '--session',
+        directSession,
+        '--limit',
+        '50',
+        '--max-bytes',
+        '262144',
+      ]);
+      const warmupPage = JSON.parse(warmupResult.stdout);
+      if (!Array.isArray(warmupPage.messages)) {
+        throw new Error('replay warmup page has no messages array');
+      }
+      replayWarmupSamples.push(warmupResult.ms);
+    }
     const replaySamples = [];
     let replayTokens = 0;
     const replayRows = [];
+    let firstPageMessages = 0;
     let cursor;
     let lastId = null;
     do {
@@ -1100,12 +1287,16 @@ async function runBaselineInSandbox(options, sandbox) {
       replayTokens += tokenEncoding.encode(result.stdout).length;
       const page = JSON.parse(result.stdout);
       if (!Array.isArray(page.messages)) throw new Error('replay page has no messages array');
+      if (replaySamples.length === 1) firstPageMessages = page.messages.length;
       replayRows.push(...page.messages);
       lastId = page.messages.at(-1)?.id ?? lastId;
       cursor = page.next_cursor;
       if (page.has_more && !cursor) throw new Error('replay has more rows but no cursor');
       if (!page.has_more) break;
-    } while (replaySamples.length < Math.ceil((options.history + options.runs + 1) / 50) + 10);
+    } while (
+      replaySamples.length <
+      Math.ceil((options.history + options.runs + options.warmupRuns + 1) / 50) + 10
+    );
     const replayAudit = auditReplay(replayRows, expectedBodies);
     if (!lastId) throw new Error('replay returned no final stable ID');
     const retrieved = await directCli([
@@ -1124,9 +1315,13 @@ async function runBaselineInSandbox(options, sandbox) {
     }
     record('replay-10k-history-cli', {
       samples: replaySamples,
+      warmupSamples: replayWarmupSamples,
+      totalMessages: replayRows.length,
+      steadyStateMessages: replayRows.length - firstPageMessages,
       counters: {
         history: options.history,
         replayMessages: replayRows.length,
+        firstPageMessages,
         ...replayAudit,
         requiredFactsVerified: options.history,
         stableIdRetrieved: true,
@@ -1198,28 +1393,37 @@ async function runBaselineInSandbox(options, sandbox) {
       },
     });
 
-    return {
+    const environment = {
+      node: process.version,
+      platform: platform(),
+      arch: arch(),
+      cpu: cpus()[0]?.model ?? 'unknown',
+      totalMemoryBytes: totalmem(),
+      cleoSha,
+      agentmbxVersion: agentmbx.version,
+      agentmbxSha: agentMbxSha,
+      agentmbxSource: process.env.AGENTMBX_CHECKOUT ? 'git-checkout' : 'npm-package',
+      agentmbxPackageJsonSha256: agentmbx.packageJsonSha256,
+      agentmbxMeasuredTreeSha256: agentmbx.measuredTreeSha256,
+      agentmbxRegistryIntegrity: agentmbx.registryIntegrity,
+      agentmbxRegistryShasum: agentmbx.registryShasum,
+      fixtureApiVersion: FIXTURE_AGENTMBX_VERSION,
+      notifyConnectorPath: 'direct-mcp-and-cli-hook',
+    };
+    const report = {
       schema: SCHEMA,
       valid: true,
       createdAt: new Date().toISOString(),
       transport: options.transport,
       configuration: options,
-      environment: {
-        node: process.version,
-        platform: platform(),
-        arch: arch(),
-        cpu: cpus()[0]?.model ?? 'unknown',
-        totalMemoryBytes: totalmem(),
-        cleoSha,
-        agentmbxVersion: agentmbx.version,
-        agentmbxSha: agentMbxSha,
-        agentmbxSource: process.env.AGENTMBX_CHECKOUT ? 'declared-checkout' : 'npm-package',
-        agentmbxPackageJsonSha256: agentmbx.packageJsonSha256,
-        agentmbxMeasuredTreeSha256: agentmbx.measuredTreeSha256,
-        agentmbxRegistryIntegrity: agentmbx.registryIntegrity,
-        agentmbxRegistryShasum: agentmbx.registryShasum,
-        fixtureApiVersion: FIXTURE_AGENTMBX_VERSION,
-        notifyConnectorPath: 'direct-mcp-and-cli-hook',
+      environment,
+      provenance: {
+        command: formatRecordedCommand(rawArgv),
+        commit: cleoSha,
+        runtime: `${environment.node} (${environment.platform} ${environment.arch})`,
+        hardware: `${environment.cpu} (${environment.totalMemoryBytes} bytes RAM)`,
+        governorClass: process.env.CLEO_RUN_CLASS ?? null,
+        receiptId: process.env.CLEO_ADMISSION ?? null,
       },
       scenarios,
       unmeasured: {
@@ -1246,6 +1450,8 @@ async function runBaselineInSandbox(options, sandbox) {
           'Node exec does not expose child-resource usage portably; harness CPU is named per scenario',
       },
     };
+    report.provenance.artifactSha256 = computeArtifactSha256(report);
+    return report;
   } finally {
     await Promise.all(fixture.clients.map((client) => stopMcpIdentity(client)));
     try {
@@ -1256,10 +1462,10 @@ async function runBaselineInSandbox(options, sandbox) {
   }
 }
 
-async function runBaseline(options) {
+async function runBaseline(options, rawArgv = []) {
   const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-agentmbx-baseline-')));
   try {
-    return await runBaselineInSandbox(options, sandbox);
+    return await runBaselineInSandbox(options, sandbox, rawArgv);
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
@@ -1272,8 +1478,9 @@ async function main() {
   }
   let options;
   try {
-    options = parseOptions(process.argv.slice(2));
-    const report = await runBaseline(options);
+    const rawArgv = process.argv.slice(2);
+    options = parseOptions(rawArgv);
+    const report = await runBaseline(options, rawArgv);
     const output = JSON.stringify(report, null, 2) + '\n';
     if (options.out) writeFileSync(resolve(options.out), output, { flag: 'wx' });
     process.stdout.write(output);
