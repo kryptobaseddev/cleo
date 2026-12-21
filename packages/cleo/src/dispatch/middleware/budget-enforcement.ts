@@ -25,10 +25,19 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { capEnvelopeData, ENVELOPE_DATA_BYTE_CAP } from '@cleocode/core/dispatch/mvi-projection';
+import {
+  capEnvelopeData,
+  ENVELOPE_DATA_BYTE_CAP,
+  historicalHandoffPreview,
+} from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
-import { BUDGET_EXCEEDED_CODE, type EnforceBudgetOptions, enforceBudget } from '../lib/budget.js';
+import {
+  BUDGET_EXCEEDED_CODE,
+  type EnforceBudgetOptions,
+  enforceBudget,
+  isWithinBudget,
+} from '../lib/budget.js';
 import {
   BUDGET_POLICIES,
   type BudgetPolicy,
@@ -145,11 +154,15 @@ function wantsFullView(req: DispatchRequest): boolean {
  * briefing was truncated (CLI startup budgets, gate 39).
  *
  * @param req - The dispatch request (its `scope` is repeated in each command).
- * @param response - The budget-enforced `session.briefing.show` response.
+ * @param response - The projected briefing or session start receipt.
+ * @param original - The source before projection, for optional historical context.
+ * @param policy - The briefing token ceiling, when applicable.
  */
 async function noteWithheldRecovery(
   req: DispatchRequest,
   response: DispatchResponse,
+  original?: unknown,
+  policy?: BudgetPolicy,
 ): Promise<void> {
   if (req.domain !== 'session' || !['briefing.show', 'start'].includes(req.operation)) return;
   const root = response.data;
@@ -164,6 +177,17 @@ async function noteWithheldRecovery(
   const scope = req.params?.['scope'];
   const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
   if (commands) record['_withheldFetch'] = commands;
+  if (!commands?.['projectHandoff'] || !original || original === root) return;
+  const preview = historicalHandoffPreview(original, record);
+  if (!preview) return;
+  // Try the complete receipt with scoped fetch commands before spending spare bytes.
+  record['historicalHandoff'] = preview;
+  if (
+    Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP ||
+    (policy && !isWithinBudget({ meta: response.meta, data: root }, policy.budget))
+  ) {
+    Reflect.deleteProperty(record, 'historicalHandoff');
+  }
 }
 
 /**
@@ -195,7 +219,7 @@ async function fitProjectBriefing(
     if (hasBoard && !('resume' in cut.data)) continue;
     if (hasHandoff && !('lastSession' in cut.data)) continue;
     const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
-    await noteWithheldRecovery(req, candidate);
+    await noteWithheldRecovery(req, candidate, original, policy);
     if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)
       continue;
     const check = enforceBudget(
@@ -278,7 +302,7 @@ export function createBudgetEnforcement(): Middleware {
       applyByteCap(req, response, fullViewOverride);
       if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
         // Refit the original receipt only if the nested recovery commands put it over budget.
-        await noteWithheldRecovery(req, response);
+        await noteWithheldRecovery(req, response, original);
         let cap = ENVELOPE_DATA_BYTE_CAP;
         while (
           Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
@@ -287,7 +311,7 @@ export function createBudgetEnforcement(): Middleware {
           cap = Math.max(1024, Math.floor(cap * 0.9));
           response.data = original;
           applyByteCap(req, response, fullViewOverride, cap);
-          await noteWithheldRecovery(req, response);
+          await noteWithheldRecovery(req, response, original);
         }
       }
       return response;

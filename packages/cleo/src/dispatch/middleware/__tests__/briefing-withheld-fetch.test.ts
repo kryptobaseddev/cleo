@@ -296,3 +296,105 @@ it('does not advertise absent or empty memory when a token budget drops fields',
     expect(result.data).not.toHaveProperty('_withheldFetch.' + key);
   }
 });
+
+describe.each([false, true])('earlier blocked handoff with session.start=%s (T15409)', (start) => {
+  const lastSession = { endedAt: '2026-12-21T12:02:00Z', handoff: { note: 'Worker stopped' } };
+  const worker = {
+    sessionId: 'last',
+    endedAt: lastSession.endedAt,
+    continuation: { blockers: ['Current'] },
+  };
+  const prior = {
+    sessionId: 'earlier',
+    endedAt: '2026-12-21T12:01:00Z',
+    note: 'Hold this change',
+    nextAction: 'Read review',
+    continuation: {
+      blockers: ['Wait for CI'],
+      refs: Array.from({ length: 80 }, (_, i) => 'ref-' + i + 'x'.repeat(110)),
+    },
+  };
+  const size = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
+  async function dispatch(briefing: object) {
+    const req: DispatchRequest = {
+      ...briefingRequest(),
+      gateway: start ? 'mutate' : 'query',
+      operation: start ? 'start' : 'briefing.show',
+      params: { scope: 'epic:T15409' },
+    };
+    const result = await createBudgetEnforcement()(req, async () => ({
+      success: true,
+      data: start ? { id: 'fresh', briefing } : briefing,
+      meta: { ...meta, gateway: req.gateway, operation: req.operation },
+    }));
+    expect(result.success).toBe(true);
+    const data = result.data as Record<string, unknown>;
+    expect(size(data)).toBeLessThanOrEqual(8192);
+    const view = start ? data['briefing'] : data;
+    expect(view).toMatchObject({
+      lastSession,
+      _withheldFetch: {
+        projectHandoff: 'cleo briefing inject --section projectHandoff --scope epic:T15409',
+      },
+    });
+    return { data, view };
+  }
+
+  it('recovers the complete earlier blocker when only the newer workstream survives', async () => {
+    const briefing = { lastSession, projectHandoff: { workstreams: [worker, prior] } };
+    const { view } = await dispatch(briefing);
+    expect(view).toMatchObject({
+      projectHandoff: { workstreams: [worker] },
+      historicalHandoff: {
+        sessionId: prior.sessionId,
+        note: prior.note,
+        nextAction: prior.nextAction,
+        blockers: prior.continuation.blockers,
+      },
+    });
+    expect(briefing.projectHandoff.workstreams).toHaveLength(2);
+    const large = { ...prior, continuation: { blockers: ['界'.repeat(3000)] } };
+    expect(
+      (await dispatch({ lastSession, projectHandoff: { workstreams: [worker, large] } })).view,
+    ).not.toHaveProperty('historicalHandoff');
+  });
+
+  it('leaves all essential fields intact when the recovery commands consume the spare bytes', async () => {
+    const essential = {
+      lessons: [{ id: 'L1', rule: 'Do not merge' }],
+      currentGuidance: [{ id: 'D1', rule: 'Recheck' }],
+      resume: {
+        totals: { all: 12 },
+        open: { ready: 3 },
+        projectAnchors: { roots: [{ task: { id: 'T1', title: 'Work' } }] },
+      },
+    };
+    const forceMinimal = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['h' + i, 1]));
+    async function projectBriefing(padding: number, blocked: boolean) {
+      const registeredJobs = { preview: [{ hold: 'x'.repeat(padding) }] };
+      const earlier = blocked ? prior : { ...prior, continuation: { blockers: [] } };
+      const result = await dispatch({
+        ...forceMinimal,
+        ...essential,
+        lastSession,
+        resume: { ...essential.resume, registeredJobs },
+        projectHandoff: { workstreams: [worker, earlier] },
+      });
+      expect(result.view).toMatchObject({
+        ...essential,
+        resume: { ...essential.resume, registeredJobs },
+      });
+      expect(result.data).toMatchObject({ _capped: { capBytes: 8192 } });
+      return result;
+    }
+    const padding = 8192 - size((await projectBriefing(0, false)).data) - 8;
+    const control = await projectBriefing(padding, false);
+    expect(size(control.data)).toBeGreaterThan(8170);
+    const tight = await projectBriefing(padding, true);
+    expect(tight.view).not.toHaveProperty('historicalHandoff');
+    expect((await projectBriefing(0, true)).view).toHaveProperty(
+      'historicalHandoff.sessionId',
+      'earlier',
+    );
+  });
+});

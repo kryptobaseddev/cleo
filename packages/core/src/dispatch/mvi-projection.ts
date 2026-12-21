@@ -1181,3 +1181,38 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }
+
+/**
+ * Find the first earlier blocked writer in the original workstreams after the briefing was cut.
+ * @param original - The unabridged briefing or session start receipt.
+ * @param projected - The compact briefing with recovery links.
+ * @returns The earlier writer's whole instructions, if available.
+ * @task T15409
+ */
+export function historicalHandoffPreview(original: unknown, projected: Record<string, unknown>) {
+  if (!isRecord(original)) return;
+  const source = isRecord(original['briefing']) ? original['briefing'] : original;
+  const project = source['projectHandoff'];
+  const last = projected['lastSession'];
+  if (
+    !isRecord(last) ||
+    typeof last['endedAt'] !== 'string' ||
+    !isRecord(project) ||
+    !Array.isArray(project['workstreams'])
+  )
+    return;
+  const end = Date.parse(last['endedAt']);
+  const prior = project['workstreams'].find(
+    (row) =>
+      isRecord(row) &&
+      typeof row['sessionId'] === 'string' &&
+      typeof row['endedAt'] === 'string' &&
+      Date.parse(row['endedAt']) < end &&
+      isRecord(row['continuation']) &&
+      Array.isArray(row['continuation']['blockers']) &&
+      row['continuation']['blockers'].length > 0,
+  );
+  if (!prior) return;
+  const { sessionId, note, nextAction, continuation } = prior;
+  return { sessionId, note, nextAction, blockers: [...continuation.blockers] };
+}
