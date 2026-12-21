@@ -42,6 +42,18 @@ const describeCheck = (check: Check): string => {
 const line = (c: Criterion) =>
   `- ${c.id}${c.essential ? '' : ' (optional)'}: ${c.statement}\n    proof: ${describeCheck(c.check)}${c.proves?.length ? `\n    proves CLEO: ${c.proves.join(', ')}` : ''}`;
 
+/**
+ * Render the byte-stable `<goal_contract>` system block for a run.
+ *
+ * @param contract - The parsed contract.
+ * @param lock - The contract lock; its first 12 characters are shown.
+ * @param goalsRel - Project-relative goals directory.
+ * @returns The system block text.
+ * @example
+ * ```ts
+ * const block = renderSystemBlock(contract, lockOf(yaml));
+ * ```
+ */
 export function renderSystemBlock(
   contract: Contract,
   lock: string,

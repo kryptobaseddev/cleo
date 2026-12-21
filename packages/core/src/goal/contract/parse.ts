@@ -45,18 +45,26 @@ import {
 } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_AC_REF_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
 import { parse as parseYamlPortable } from 'yaml';
+import { resolveOrCwd } from '../../paths.js';
 import { type AdrDecision, adrIssues, loadAdrDecisions } from './adr-guard.js';
 import { gateForCheck } from './helpers.js';
 
+/**
+ * What {@link parseContract} returns: the contract when it has no error-level
+ * issue, every issue found (errors and warnings), and the lock.
+ */
 export type ParseResult = { contract?: Contract; issues: Issue[]; lock: string };
 
+/** Options for {@link parseContract}. */
 export type ParseOptions = {
+  /** The goal's directory name; when set, `id` must equal it. */
   slug?: string;
+  /** Skip the error for budget keys the schema does not name. */
   tolerateUnknownBudgetKeys?: boolean;
   /**
    * T180 — the project root holding the ADR projection
-   * (`docs/adr/decisions.json`). Absent ⇒ the current working directory, which
-   * is the project being validated for the CLI and the tick. A root with no
+   * (`docs/adr/decisions.json`). Absent ⇒ the resolved project root
+   * (`resolveOrCwd`), the project being validated for the CLI and the tick. A root with no
    * projection behaves exactly as before (one stat, no warning).
    */
   projectRoot?: string;
@@ -99,6 +107,16 @@ const ACTIVITY =
  */
 export const AC_REF = GOAL_AC_REF_REGEX;
 
+/**
+ * The contract lock: the sha256 hex digest of the raw goal.yaml text.
+ *
+ * @param text - The goal.yaml bytes as read.
+ * @returns 64 lowercase hex characters.
+ * @example
+ * ```ts
+ * lockOf('schema: goal/v1\n').length; // 64
+ * ```
+ */
 export const lockOf = (text: string) => createHash('sha256').update(text).digest('hex');
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -344,6 +362,18 @@ type YamlParse = (text: string) => unknown;
 const bunYaml = (globalThis as { Bun?: { YAML?: { parse: YamlParse } } }).Bun?.YAML;
 const parseYaml: YamlParse = (text) => (bunYaml ? bunYaml.parse(text) : parseYamlPortable(text));
 
+/**
+ * Parse and validate a goal/v1 contract (goal.yaml) with diagnostics.
+ *
+ * @param text - The goal.yaml text.
+ * @param options - Slug check, budget tolerance and the ADR guard's source.
+ * @returns The contract when no error-level issue was found, every issue, and the lock.
+ * @example
+ * ```ts
+ * const { contract, issues, lock } = parseContract(yaml, { slug: 't123', decisions: [] });
+ * if (!contract) console.error(formatIssues(issues));
+ * ```
+ */
 export function parseContract(text: string, options: ParseOptions = {}): ParseResult {
   const issues: Issue[] = [];
   const lock = lockOf(text);
@@ -661,7 +691,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   // against the project's projection of accepted ADRs. A WARNING and a read-only
   // comparison: no error, no rewrite, and no projection means no change at all.
   // Nothing here touches the .cleo store or shells out to the cleo CLI.
-  const decisions = options.decisions ?? loadAdrDecisions(options.projectRoot ?? process.cwd());
+  const decisions = options.decisions ?? loadAdrDecisions(resolveOrCwd(options.projectRoot));
   if (decisions.length) {
     const fields = [
       { path: 'outcome', text: outcome },
@@ -946,6 +976,17 @@ function yamlHint(text: string): string {
   return '';
 }
 
+/**
+ * Render issues one per line (`✗` error, `!` warning), ending with a
+ * "goal.yaml is valid" line when none is an error.
+ *
+ * @param issues - Issues from {@link parseContract}.
+ * @returns The newline-joined report.
+ * @example
+ * ```ts
+ * formatIssues([]); // '✓ goal.yaml is valid'
+ * ```
+ */
 export const formatIssues = (issues: Issue[]) => {
   const lines = issues.map(
     (i) => `${i.level === 'error' ? '✗' : '!'} ${i.path || 'goal.yaml'}: ${i.message}`,
