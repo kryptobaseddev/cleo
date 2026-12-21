@@ -193,3 +193,52 @@ describe.skipIf(!isSqliteVecAvailable())('vec0 table init and the write lock (T1
     }
   });
 });
+
+describe('extension-loading capability fallback (T15378)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'cleo-omit-ext-'));
+    process.env['CLEO_DIR'] = join(dir, '.cleo');
+  });
+  afterEach(async () => {
+    const { closeBrainDb } = await import('../memory-sqlite.js');
+    const { closeDb } = await import('../sqlite.js');
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    closeBrainDb();
+    closeDb();
+    _setDatabaseSyncCtorForTest(undefined);
+    delete process.env['CLEO_DIR'];
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('a SQLite without extension loading reopens plain once, remembers it, and brain reports vecLoaded:false', async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const asks: boolean[] = [];
+    // Simulates Bun's macOS system SQLite (built with SQLITE_OMIT_LOAD_EXTENSION).
+    class OmitLoadExtension extends DatabaseSync {
+      constructor(path: string, options?: { allowExtension?: boolean }) {
+        asks.push(options?.allowExtension === true);
+        if (options?.allowExtension) {
+          throw new Error('the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.');
+        }
+        super(path, options ?? {});
+      }
+    }
+    const { _setDatabaseSyncCtorForTest } = await import('../dual-scope-db.js');
+    _setDatabaseSyncCtorForTest(OmitLoadExtension);
+
+    const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import('../memory-sqlite.js');
+    await getBrainDb();
+    expect(asks).toEqual([true, false]);
+    expect(getBrainNativeDb()?.isOpen).toBe(true);
+    expect(isBrainVecLoaded()).toBe(false);
+
+    // The refusal is cached: a reopen goes straight to a plain handle.
+    const { closeDb, getDb } = await import('../sqlite.js');
+    closeDb();
+    await getDb();
+    expect(asks).toEqual([true, false, false]);
+  });
+});

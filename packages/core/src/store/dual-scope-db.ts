@@ -753,6 +753,45 @@ function getDatabaseSyncCtor(): DatabaseSyncCtor {
   return _DatabaseSyncCtor;
 }
 
+// ── Extension-loading capability fallback (T15378) ───────────────────────────
+
+/** Set once this process's SQLite library refused extension loading at open. */
+let _extensionLoadingUnsupported = false;
+
+/**
+ * Construct a chokepoint connection. It asks for extension loading (the brain
+ * domain loads `sqlite-vec` on the shared handle, T11522), unless this
+ * process's SQLite library is built with `SQLITE_OMIT_LOAD_EXTENSION` (Bun's
+ * system SQLite on macOS). That refusal reopens the file plain, once, and is
+ * remembered, so every later open is plain and the brain reports vector search
+ * unavailable. Any other construction error is rethrown.
+ */
+function constructNativeDb(path: string): DatabaseSync {
+  const DatabaseSyncCtor = getDatabaseSyncCtor();
+  if (!_extensionLoadingUnsupported) {
+    try {
+      return new DatabaseSyncCtor(path, { allowExtension: true });
+    } catch (err) {
+      if (!(err instanceof Error) || !/LOAD_EXTENSION/.test(err.message)) throw err;
+      _extensionLoadingUnsupported = true;
+    }
+  }
+  return new DatabaseSyncCtor(path);
+}
+
+/**
+ * Test seam (T15378): replace the `node:sqlite` constructor, or pass
+ * `undefined` to restore it; either way the remembered extension refusal is
+ * cleared.
+ *
+ * @param ctor - The constructor to use, or `undefined` for `node:sqlite`'s.
+ * @internal
+ */
+export function _setDatabaseSyncCtorForTest(ctor: DatabaseSyncCtor | undefined): void {
+  _DatabaseSyncCtor = ctor ?? null;
+  _extensionLoadingUnsupported = false;
+}
+
 // ── Existence table for migration reconciliation ──────────────────────────────
 
 /**
@@ -1162,12 +1201,8 @@ async function openDedicatedDualScopeDb(
   }
 
   execution?.assertActive();
-  const DatabaseSyncCtor = getDatabaseSyncCtor();
   // T13258: never open a store file a restore is replacing (before and after the open).
-  const nativeDb = openUnlessRestoring(
-    dbPath,
-    () => new DatabaseSyncCtor(dbPath, { allowExtension: true }),
-  );
+  const nativeDb = openUnlessRestoring(dbPath, () => constructNativeDb(dbPath));
 
   // Every operation after construction is wrapped so any exception —
   // pragmas, Drizzle wrapping, migration-folder resolution, lease, or
@@ -1474,14 +1509,12 @@ export async function openDualScopeDbAtPath(
       // requires the flag at construction time (it cannot be toggled afterwards
       // via `enableLoadExtension`). Enabling the flag is harmless for every other
       // domain — no extension is loaded automatically, and the cache stays
-      // single-keyed regardless of which domain opens the handle first.
+      // single-keyed regardless of which domain opens the handle first. Where the
+      // SQLite library omits extension loading (Bun's system SQLite on macOS),
+      // the open falls back to a plain handle (T15378, constructNativeDb).
       execution?.assertActive();
-      const DatabaseSyncCtor = getDatabaseSyncCtor();
       // T13258: never open a store file a restore is replacing (before and after the open).
-      const nativeDb = openUnlessRestoring(
-        normalizedPath,
-        () => new DatabaseSyncCtor(normalizedPath, { allowExtension: true }),
-      );
+      const nativeDb = openUnlessRestoring(normalizedPath, () => constructNativeDb(normalizedPath));
       openingNative = nativeDb;
 
       // Apply canonical pragma set (specs/sqlite-pragmas.json SSoT), bounding
