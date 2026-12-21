@@ -36,7 +36,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import type { SigningBrokerClient } from '../identity/signing-broker.js';
-import { getCleoDirAbsolute, getConfigPath } from '../paths.js';
+import { getCleoDirAbsolute, getConfigPath, getProjectRoot } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
 
 export type { SeverityAttestation };
@@ -258,7 +258,7 @@ export async function prepareSignedSeverityAttestation(
     const { judgeOwnerState, ownerCheck, ownerKey } = await import(
       '../security/override-cap-setting.js'
     );
-    const projectRoot = cwd ?? process.cwd();
+    const projectRoot = getProjectRoot(cwd);
     const check = ownerCheck(options.ownerCaller);
     if (!check.ok) {
       // @sync-invariant none:local-only T15381 cryptographic owner verification failed
