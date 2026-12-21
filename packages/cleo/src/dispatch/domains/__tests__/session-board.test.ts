@@ -104,15 +104,23 @@ describe('session.board is a read-only project query (T15277)', () => {
 
   it('T15303 shares compact output across CLI and local MCP without changing recovery policy', async () => {
     const openBlockers = Array.from({ length: 92 }, (_, i) => `T${9000 + i}`);
-    const projectHandoff = { openBlockers, workstreams: [{ openBlockers }] };
+    const note = 'Check the current deployment and review status. '.repeat(5);
+    const handoff = { note, agent: 'lead', endedAt: '2026-01-02T00:00:00.000Z' };
+    const projectHandoff = {
+      openBlockers,
+      workstreams: [{ openBlockers, sessionId: 's1', ...handoff }],
+    };
     const board = {
       ...fixture.board,
+      continuity: [{ id: 's1', ...handoff }],
       tasks: { ...fixture.board.tasks, items: [] },
       projectHandoff,
     };
     read.mockResolvedValue({ ...fixture, board });
     await runCommand(resumeCommand, { rawArgs: ['--compact'] });
     const compact = output.mock.calls[0]?.[0];
+    expect(compact.projectHandoff.workstreams[0].note).toEqual({ $ref: '#/continuity/0/note' });
+    expect(compact.continuity[0].note).toBe(note);
     expect(compact.projectHandoff.workstreams[0].openBlockers).toEqual({
       $ref: '#/projectHandoff/openBlockers',
     });
@@ -143,6 +151,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     });
     for (const flags of [
       { field: '/data/projectHandoff/workstreams/0/openBlockers' },
+      { field: '/data/projectHandoff/workstreams/0/note' },
       { fields: 'tasks' },
       { mvi: 'full' },
     ]) {
