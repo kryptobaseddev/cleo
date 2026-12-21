@@ -8,7 +8,7 @@
 use crate::ordered_json::{
     OrderedJson, extract_by_json_pointer, is_json_pointer, serialize_pointer_value,
 };
-use crate::session::{ResolvedSession, resolve_session_readonly};
+use crate::session::{ResolvedSession, resolve_session_readonly_with_env};
 use crate::{ProjectStore, StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -174,20 +174,93 @@ pub fn normalize_task_id(raw: &str) -> Result<String, StoreError> {
     Ok(format!("T{digits}"))
 }
 
+/// RAII guard for a single read-only `SQLite` transaction (`BEGIN DEFERRED`),
+/// guaranteeing `ROLLBACK` on every exit path so every query in `execute_show`
+/// observes one consistent WAL snapshot without leaking an open transaction.
+struct ReadTxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { conn, active: true })
+    }
+
+    fn finish(mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.active = false;
+        }
+    }
+}
+
 /// Execute `cleo show` against an opened read-only `ProjectStore`.
+///
+/// Runs all queries inside ONE `BEGIN DEFERRED` read transaction, builds the
+/// complete response in memory, and calls [`ProjectStore::verify_unchanged`]
+/// before returning so any concurrent restore or DB/`-wal` swap discards the
+/// result and falls back to Node before any stdout bytes are written.
 ///
 /// # Errors
 ///
 /// Returns `StoreError::Unsupported` whenever the request hits an edge case
 /// owned by the Node pipeline (human format, runbook attachment, stale-gate
 /// verification check, legacy reconcile receipt, held sync insert, unresolved
-/// JSON pointer, or session side effect), allowing the caller to fall back to
-/// Node before writing any bytes.
+/// JSON pointer, session side effect, restore marker, or DB/WAL swap),
+/// allowing the caller to fall back to Node before writing any bytes.
 pub fn execute_show(
     store: &ProjectStore,
     req: &ShowRequest<'_>,
 ) -> Result<ShowResponse, StoreError> {
-    if std::env::var("CLEO_FORMAT").as_deref() == Ok("human") {
+    execute_show_with_hooks(store, req, |k| std::env::var(k).ok(), || {})
+}
+
+/// Same as [`execute_show`], injecting an explicit environment reader for
+/// deterministic, runner-independent tests.
+///
+/// # Errors
+///
+/// Same as [`execute_show`].
+pub fn execute_show_with_env<FEnv>(
+    store: &ProjectStore,
+    req: &ShowRequest<'_>,
+    get_env: FEnv,
+) -> Result<ShowResponse, StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+{
+    execute_show_with_hooks(store, req, get_env, || {})
+}
+
+/// Same as [`execute_show_with_env`], invoking `after_read` strictly after the
+/// read transaction completes and strictly before the post-read
+/// [`ProjectStore::verify_unchanged`] restore-race check.
+///
+/// # Errors
+///
+/// Same as [`execute_show`].
+pub fn execute_show_with_hooks<FEnv, FAfterRead>(
+    store: &ProjectStore,
+    req: &ShowRequest<'_>,
+    get_env: FEnv,
+    after_read: FAfterRead,
+) -> Result<ShowResponse, StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FAfterRead: FnOnce(),
+{
+    if get_env("CLEO_FORMAT").as_deref() == Some("human") {
         return Err(StoreError::Unsupported("human-format"));
     }
     if let Some(ptr) = req.field_pointer
@@ -207,14 +280,22 @@ pub fn execute_show(
         return Err(StoreError::Unsupported("legacy-reconcile-receipts"));
     }
 
-    let session = resolve_session_readonly(conn, now, &now_iso)?;
+    // Read every table inside ONE read transaction so the entire show response
+    // reflects a single consistent SQLite snapshot.
+    let tx = ReadTxGuard::begin(conn)?;
+
+    let session = resolve_session_readonly_with_env(conn, now, &now_iso, &get_env)?;
 
     let Some(row) = load_task_row(conn, &task_id)? else {
         // Check for a sync-held insert before reporting not-found (§3.5 Rule 5).
         if has_held_task_insert(conn)? {
             return Err(StoreError::Unsupported("sync-held-task"));
         }
-        return build_not_found_response(&task_id, &session, &now_iso);
+        tx.finish();
+        let response = build_not_found_response(&task_id, &session, &now_iso)?;
+        after_read();
+        store.verify_unchanged()?;
+        return Ok(response);
     };
 
     let depends = load_dependencies(conn, &task_id)?;
@@ -247,6 +328,10 @@ pub fn execute_show(
     let files = safe_parse_json_array(row.files_json.as_deref());
 
     let dep_statuses = load_dep_statuses(conn, &depends, &now_iso)?;
+
+    // All SQLite reads complete; release the read snapshot before serialization
+    // and post-read restore-race verification.
+    tx.finish();
 
     let full_task = build_task_record(
         &row,
@@ -294,7 +379,7 @@ pub fn execute_show(
     );
 
     // Handle `--field <ptr>` (with T12108 transparent MVI -> full fallback).
-    if let Some(pointer) = req.field_pointer {
+    let response = if let Some(pointer) = req.field_pointer {
         let mut applied_mode = if req.full { "full" } else { "mvi" };
         let mut selected_data = if req.full { &full_data } else { &mvi_data };
 
@@ -316,34 +401,41 @@ pub fn execute_show(
         let mut rendered =
             serialize_pointer_value(resolved).map_err(|e| StoreError::Json(e.to_string()))?;
         rendered.push('\n');
-        return Ok(ShowResponse {
+        ShowResponse {
             exit_code: 0,
             stdout: rendered,
-        });
-    }
-
-    let (projection_name, data) = if req.full {
-        ("full", full_data)
+        }
     } else {
-        ("mvi", mvi_data)
+        let (projection_name, data) = if req.full {
+            ("full", full_data)
+        } else {
+            ("mvi", mvi_data)
+        };
+
+        let envelope = build_success_envelope(
+            data,
+            &session,
+            projection_name,
+            &now_iso,
+            req.project_root_display,
+        );
+        let mut json = envelope
+            .to_compact_string()
+            .map_err(|e| StoreError::Json(e.to_string()))?;
+        json.push('\n');
+
+        ShowResponse {
+            exit_code: 0,
+            stdout: json,
+        }
     };
 
-    let envelope = build_success_envelope(
-        data,
-        &session,
-        projection_name,
-        &now_iso,
-        req.project_root_display,
-    );
-    let mut json = envelope
-        .to_compact_string()
-        .map_err(|e| StoreError::Json(e.to_string()))?;
-    json.push('\n');
+    // Optimistic read commit check: verify the restore marker is still absent
+    // and neither `cleo.db` nor `-wal` changed inode before returning stdout.
+    after_read();
+    store.verify_unchanged()?;
 
-    Ok(ShowResponse {
-        exit_code: 0,
-        stdout: json,
-    })
+    Ok(response)
 }
 
 fn has_matching_legacy_reconcile_receipt(cleo_dir: &Path, task_id: &str) -> bool {

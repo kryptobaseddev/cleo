@@ -327,6 +327,15 @@ fn try_native(args: &[String]) -> Option<u8> {
             return None;
         }
     };
+    // Final post-read, pre-stdout restore-race guard: verify the restore marker
+    // is still absent and neither `cleo.db` nor `-wal` changed inode before
+    // emitting any bytes to stdout.
+    if let Err(err) = store.verify_unchanged() {
+        if debug {
+            eprintln!("[cleo-native] fallback before stdout: {err}");
+        }
+        return None;
+    }
     if std::io::stdout()
         .write_all(response.stdout.as_bytes())
         .is_err()

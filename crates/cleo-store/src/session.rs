@@ -73,24 +73,31 @@ pub struct ResolvedSession {
     pub execution_override: Option<String>,
 }
 
-/// Read the first non-empty env var from `keys`.
-fn first_env(keys: &[&str]) -> Option<String> {
+/// Read the first non-empty env var from `keys` using `get_env`.
+fn first_env<F>(keys: &[&str], get_env: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     keys.iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        .find_map(|key| get_env(key).filter(|v| !v.is_empty()))
 }
 
 /// Whether any provider / multiplexer / terminal identity env var is set.
-fn has_any_terminal_key_env() -> bool {
-    TERMINAL_KEY_ENV_VARS.iter().any(|key| {
-        std::env::var(key)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-    })
+fn has_any_terminal_key_env<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    TERMINAL_KEY_ENV_VARS
+        .iter()
+        .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()))
 }
 
 /// Resolve the configured claim lease length in milliseconds.
-fn claim_lease_ms() -> u64 {
-    if let Ok(raw) = std::env::var("CLEO_CLAIM_LEASE_MINUTES")
+fn claim_lease_ms<F>(get_env: &F) -> u64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = get_env("CLEO_CLAIM_LEASE_MINUTES")
         && !raw.is_empty()
         && raw.bytes().all(|b| b.is_ascii_digit())
         && let Ok(minutes) = raw.parse::<u64>()
@@ -102,8 +109,11 @@ fn claim_lease_ms() -> u64 {
 }
 
 /// Compute `now + half_lease` as ISO-8601 UTC millisecond string.
-fn half_lease_cutoff_iso(now: SystemTime) -> String {
-    let half_ms = claim_lease_ms() / 2;
+fn half_lease_cutoff_iso<F>(now: SystemTime, get_env: &F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let half_ms = claim_lease_ms(get_env) / 2;
     let cutoff = now
         .checked_add(Duration::from_millis(half_ms))
         .unwrap_or(now);
@@ -184,22 +194,46 @@ pub fn resolve_session_readonly(
     now: SystemTime,
     now_iso: &str,
 ) -> Result<ResolvedSession, StoreError> {
-    if std::env::var("CLEO_SESSION_GRADE").as_deref() == Ok("true") {
+    resolve_session_readonly_with_env(conn, now, now_iso, &|k| std::env::var(k).ok())
+}
+
+/// Same as [`resolve_session_readonly`], reading environment variables through
+/// `get_env` for deterministic, runner-independent unit tests.
+///
+/// # Errors
+///
+/// Returns `StoreError::Unsupported` when grade mode, `CLEO_AGENT_ID`, an
+/// unknown env session ID, a terminal/provider key env var, a terminal binding
+/// row, or a claim lease renewal requires the Node pipeline; returns
+/// `StoreError::Sqlite` on `SQLite` query failure.
+pub fn resolve_session_readonly_with_env<F>(
+    conn: &Connection,
+    now: SystemTime,
+    now_iso: &str,
+    get_env: &F,
+) -> Result<ResolvedSession, StoreError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if get_env("CLEO_SESSION_GRADE").as_deref() == Some("true") {
         return Err(StoreError::Unsupported("grade-mode"));
     }
 
     // Any CLEO_AGENT_ID can trigger provider/agent binding override in
     // terminal-identity.ts:984 and session-store.ts:2067 — always fall back.
-    if std::env::var("CLEO_AGENT_ID")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    if get_env("CLEO_AGENT_ID").is_some_and(|s| !s.trim().is_empty()) {
         return Err(StoreError::Unsupported("agent-id-present"));
     }
 
-    let env_session_id = first_env(&SESSION_ENV_KEYS);
-    let origin_override = first_env(&["CLEO_ORIGIN_SESSION_ID", "CLEO_SESSION_ORIGIN_ID"]);
-    let execution_override = first_env(&["CLEO_EXECUTION_SESSION_ID", "CLEO_SESSION_EXECUTION_ID"]);
+    let env_session_id = first_env(&SESSION_ENV_KEYS, get_env);
+    let origin_override = first_env(
+        &["CLEO_ORIGIN_SESSION_ID", "CLEO_SESSION_ORIGIN_ID"],
+        get_env,
+    );
+    let execution_override = first_env(
+        &["CLEO_EXECUTION_SESSION_ID", "CLEO_SESSION_EXECUTION_ID"],
+        get_env,
+    );
 
     let (bound_session_id, grade_mode) = if let Some(ref env_id) = env_session_id {
         // Explicit env session ID: provably identical to Node when the row
@@ -214,7 +248,7 @@ pub fn resolve_session_readonly(
     } else {
         // Unbound fast path: only provable when NO terminal/provider env var is
         // set AND session_terminal_bindings has zero rows.
-        if has_any_terminal_key_env() {
+        if has_any_terminal_key_env(get_env) {
             return Err(StoreError::Unsupported("terminal-key-env-present"));
         }
         if has_any_terminal_binding_row(conn)? {
@@ -231,7 +265,7 @@ pub fn resolve_session_readonly(
     // a lease whose remaining lifetime is <= half the lease TTL, let Node run
     // one read to renew it so the claim does not lapse silently.
     if let Some(ref sid) = bound_session_id {
-        let half_cutoff = half_lease_cutoff_iso(now);
+        let half_cutoff = half_lease_cutoff_iso(now, get_env);
         if has_stale_claim_lease(conn, sid, now_iso, &half_cutoff)? {
             return Err(StoreError::Unsupported("claim-heartbeat-due"));
         }

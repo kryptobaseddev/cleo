@@ -5,8 +5,10 @@
 //! schema-version gating, ordered JSON pointer extraction, and `cleo show`.
 
 use cleo_store::ordered_json::{OrderedJson, extract_by_json_pointer, serialize_pointer_value};
-use cleo_store::show::{ShowRequest, execute_show, normalize_task_id};
-use cleo_store::{ProjectStore, StoreError, schema_versions};
+use cleo_store::show::{
+    ShowRequest, execute_show_with_env, execute_show_with_hooks, normalize_task_id,
+};
+use cleo_store::{ProjectStore, StoreError, restore_marker_path, schema_versions, wal_path_for};
 use rusqlite::Connection;
 use std::path::Path;
 
@@ -255,7 +257,7 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
         )?;
     }
     let store = ProjectStore::open_readonly(&db_path)?;
-    let err = execute_show(
+    let err = execute_show_with_env(
         &store,
         &ShowRequest {
             raw_task_id: "T1",
@@ -264,12 +266,289 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
         },
+        |_| None,
     )
     .err();
     assert!(matches!(
         err,
         Some(StoreError::Unsupported("structured-acceptance-gate"))
     ));
+    Ok(())
+}
+
+#[test]
+fn falls_back_when_github_run_id_or_terminal_key_env_is_set()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'CI env test', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
+            [],
+        )?;
+    }
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let req = ShowRequest {
+        raw_task_id: "T1",
+        full: false,
+        field_pointer: None,
+        project_root_display: Some("~/fixture"),
+        cleo_dir: &cleo_dir,
+    };
+
+    // Node's terminal-identity.ts binds GITHUB_RUN_ID as a terminal key; native must fall back.
+    let gh_err = execute_show_with_env(&store, &req, |k| {
+        (k == "GITHUB_RUN_ID").then(|| "156859100814".to_owned())
+    })
+    .err();
+    assert!(matches!(
+        gh_err,
+        Some(StoreError::Unsupported("terminal-key-env-present"))
+    ));
+
+    // CLEO_AGENT_ID also triggers fallback.
+    let agent_err = execute_show_with_env(&store, &req, |k| {
+        (k == "CLEO_AGENT_ID").then(|| "agent-1".to_owned())
+    })
+    .err();
+    assert!(matches!(
+        agent_err,
+        Some(StoreError::Unsupported("agent-id-present"))
+    ));
+
+    // With terminal-key env vars cleared, the exact same store answers natively.
+    let ok = execute_show_with_env(&store, &req, |_| None)?;
+    assert_eq!(ok.exit_code, 0);
+    Ok(())
+}
+
+#[test]
+fn optimistic_read_falls_back_when_restore_marker_appears_between_read_and_emit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Race task', 'Body', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
+            [],
+        )?;
+    }
+    let marker = restore_marker_path(&db_path);
+
+    // 1. Marker appears between read and emit on a FOUND task -> discard and fall back.
+    {
+        let store = ProjectStore::open_readonly(&db_path)?;
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        };
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::write(&marker, r#"{"pid":999}"#);
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-restoring"))
+        ));
+    }
+    std::fs::remove_file(&marker)?;
+
+    // 2. Marker appears between read and emit on a NOT-FOUND task -> discard and fall back.
+    {
+        let store = ProjectStore::open_readonly(&db_path)?;
+        let req = ShowRequest {
+            raw_task_id: "T999",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        };
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::write(&marker, r#"{"pid":999}"#);
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-restoring"))
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Swap task', 'Body', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
+            [],
+        )?;
+    }
+
+    // 1. Atomic swap of cleo.db (new inode) between read and emit -> must fall back.
+    {
+        let store = ProjectStore::open_readonly(&db_path)?;
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        };
+        let tmp_db = cleo_dir.join("cleo.db.new");
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::copy(&db_path, &tmp_db);
+                let _ = std::fs::rename(&tmp_db, &db_path);
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-inode-changed"))
+        ));
+    }
+
+    // 2. Keep an active -wal file present by holding a separate WAL writer open,
+    //    then swap -wal (new inode) between read and emit -> must fall back.
+    {
+        let writer = Connection::open(&db_path)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        writer.execute(
+            "UPDATE main.tasks_tasks SET title = 'WAL active' WHERE id = 'T1'",
+            [],
+        )?;
+        let wal_path = wal_path_for(&db_path);
+        assert!(
+            wal_path.is_file(),
+            "expected -wal to exist while WAL writer is open"
+        );
+
+        let store = ProjectStore::open_readonly(&db_path)?;
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        };
+        let tmp_wal = cleo_dir.join("cleo.db-wal.new");
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::copy(&wal_path, &tmp_wal);
+                let _ = std::fs::rename(&tmp_wal, &wal_path);
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-wal-changed"))
+        ));
+        drop(writer);
+    }
+
+    // 3. Companion -wal disappears (Some -> None) between read and emit -> must fall back.
+    {
+        let wal_path = wal_path_for(&db_path);
+        let store = ProjectStore::open_readonly(&db_path)?;
+        assert!(wal_path.is_file(), "SQLite initialized empty -wal sidecar");
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        };
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::remove_file(&wal_path);
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-wal-changed"))
+        ));
+    }
+
+    // 4. On a DELETE-journal DB (no -wal after open), companion -wal appearing
+    //    between read and emit (None -> Some) -> must fall back.
+    {
+        let delete_dir = tempfile::tempdir()?;
+        let delete_cleo = delete_dir.path().join(".cleo");
+        std::fs::create_dir_all(&delete_cleo)?;
+        let delete_db = delete_cleo.join("cleo.db");
+        {
+            let conn = seed_migrated_project_db(&delete_db)?;
+            conn.pragma_update(None, "journal_mode", "DELETE")?;
+            conn.execute(
+                "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+                 VALUES ('T1', 'Delete journal task', 'Body', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0)",
+                [],
+            )?;
+        }
+        let wal_path = wal_path_for(&delete_db);
+        let store = ProjectStore::open_readonly(&delete_db)?;
+        assert!(!wal_path.exists());
+        let req = ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &delete_cleo,
+        };
+        let err = execute_show_with_hooks(
+            &store,
+            &req,
+            |_| None,
+            || {
+                let _ = std::fs::write(&wal_path, b"appeared-wal");
+            },
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(StoreError::Unsupported("store-wal-changed"))
+        ));
+    }
     Ok(())
 }
 
@@ -311,7 +590,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
 
     let store = ProjectStore::open_readonly(&db_path)?;
 
-    let mvi = execute_show(
+    let mvi = execute_show_with_env(
         &store,
         &ShowRequest {
             raw_task_id: "t1",
@@ -320,6 +599,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
         },
+        |_| None,
     )?;
     assert_eq!(mvi.exit_code, 0);
     let parsed_mvi = OrderedJson::parse(&mvi.stdout)?;
@@ -336,7 +616,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
         Some(&OrderedJson::string("mvi"))
     );
 
-    let field = execute_show(
+    let field = execute_show_with_env(
         &store,
         &ShowRequest {
             raw_task_id: "T1",
@@ -345,11 +625,12 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
         },
+        |_| None,
     )?;
     assert_eq!(field.exit_code, 0);
     assert_eq!(field.stdout, "Long description text\n");
 
-    let arch = execute_show(
+    let arch = execute_show_with_env(
         &store,
         &ShowRequest {
             raw_task_id: "T2",
@@ -358,6 +639,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
         },
+        |_| None,
     )?;
     assert_eq!(arch.exit_code, 0);
     let parsed_arch = OrderedJson::parse(&arch.stdout)?;
@@ -370,7 +652,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
         Some(&OrderedJson::string("already-complete"))
     );
 
-    let missing = execute_show(
+    let missing = execute_show_with_env(
         &store,
         &ShowRequest {
             raw_task_id: "T999",
@@ -379,6 +661,7 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
         },
+        |_| None,
     )?;
     assert_eq!(missing.exit_code, 4);
     let parsed_missing = OrderedJson::parse(&missing.stdout)?;

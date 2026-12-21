@@ -80,6 +80,7 @@ impl From<std::io::Error> for StoreError {
 /// Strictly read-only handle to a project-scope `cleo.db` (`<root>/.cleo/cleo.db`).
 pub struct ProjectStore {
     conn: Connection,
+    guard: RestoreGuard,
 }
 
 impl ProjectStore {
@@ -87,29 +88,50 @@ impl ProjectStore {
     ///
     /// Uses `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` plus
     /// `PRAGMA query_only = ON`: never creates a file, never runs migrations,
-    /// never writes, and never checkpoints the WAL.
+    /// never writes, and never checkpoints the WAL. Captures the pre-open
+    /// `(dev, ino)` identity of `<path>` and `<path>-wal` (if present) so
+    /// callers can call [`Self::verify_unchanged`] after reading and before
+    /// emitting stdout (T13258).
     ///
     /// # Errors
     ///
     /// Returns `StoreError::NotFound` if `path` does not exist,
-    /// `StoreError::SchemaVersionMismatch` if the database schema is older or
-    /// newer than this binary was built for, or `StoreError::Sqlite` on open
+    /// `StoreError::Unsupported` if `<path>.restoring` is present or the DB/WAL
+    /// inode changes, `StoreError::SchemaVersionMismatch` if the database
+    /// schema is not in the embedded known set, or `StoreError::Sqlite` on open
     /// failure.
     pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
-        let conn = open_sqlite_readonly(path)?;
+        let (conn, mut guard) = open_sqlite_readonly(path)?;
         verify_schema_version(
             &conn,
             "main",
             schema_versions::PROJECT_REQUIRED_MIGRATIONS,
             schema_versions::PROJECT_KNOWN_SIBLINGS,
         )?;
-        Ok(Self { conn })
+        // Re-verify after schema queries have read the header and mapped -wal/-shm,
+        // latching a 0-byte -wal inode if SQLite initialized an empty WAL sidecar.
+        guard.verify_and_latch_post_open()?;
+        Ok(Self { conn, guard })
     }
 
     /// Borrow the underlying read-only `rusqlite::Connection`.
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Re-verify that `<dbPath>.restoring` is absent and that the `(dev, ino)`
+    /// identity of `cleo.db` and of `-wal` (if present) has not changed since
+    /// before open. Call after completing a read transaction and BEFORE writing
+    /// anything to stdout so any concurrent restore discards the read and falls
+    /// back to Node.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Unsupported` if a restore marker exists or if the
+    /// database or `-wal` file identity changed.
+    pub fn verify_unchanged(&self) -> Result<(), StoreError> {
+        self.guard.verify()
     }
 
     /// Attach a global `cleo.db` as schema `global` (strictly read-only) and
@@ -118,22 +140,19 @@ impl ProjectStore {
     /// # Errors
     ///
     /// Returns `StoreError::NotFound` if `global_path` is missing,
-    /// `StoreError::Unsupported` if `<global_path>.restoring` is present,
-    /// `StoreError::SchemaVersionMismatch` if the global schema does not match,
-    /// or `StoreError::Sqlite` if `ATTACH` fails.
+    /// `StoreError::Unsupported` if `<global_path>.restoring` is present or the
+    /// global DB/WAL inode changes, `StoreError::SchemaVersionMismatch` if the
+    /// global schema does not match, or `StoreError::Sqlite` if `ATTACH` fails.
     pub fn attach_global_readonly(&self, global_path: &Path) -> Result<(), StoreError> {
-        if has_restore_marker(global_path) {
-            return Err(StoreError::Unsupported("store-restoring"));
-        }
-        let pre_id = file_identity(global_path)?;
+        let mut guard = RestoreGuard::capture(global_path)?;
         let path_str = global_path
             .to_str()
             .ok_or(StoreError::Unsupported("non-utf8-global-path"))?;
         self.conn
             .execute("ATTACH DATABASE ?1 AS global", [path_str])?;
-        if has_restore_marker(global_path) || !identity_matches(global_path, pre_id) {
+        if let Err(err) = guard.verify_and_latch_post_open() {
             let _ = self.conn.execute("DETACH DATABASE global", []);
-            return Err(StoreError::Unsupported("store-restoring"));
+            return Err(err);
         }
         verify_schema_version(
             &self.conn,
@@ -141,6 +160,10 @@ impl ProjectStore {
             schema_versions::GLOBAL_REQUIRED_MIGRATIONS,
             schema_versions::GLOBAL_KNOWN_SIBLINGS,
         )?;
+        if let Err(err) = guard.verify_and_latch_post_open() {
+            let _ = self.conn.execute("DETACH DATABASE global", []);
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -148,6 +171,7 @@ impl ProjectStore {
 /// Strictly read-only handle to a global-scope `cleo.db` (`<cleoHome>/cleo.db`).
 pub struct GlobalStore {
     conn: Connection,
+    guard: RestoreGuard,
 }
 
 impl GlobalStore {
@@ -156,24 +180,36 @@ impl GlobalStore {
     /// # Errors
     ///
     /// Returns `StoreError::NotFound` if `path` does not exist,
-    /// `StoreError::SchemaVersionMismatch` if the global schema is older or
-    /// newer than this binary was built for, or `StoreError::Sqlite` on open
-    /// failure.
+    /// `StoreError::Unsupported` if `<path>.restoring` is present or the DB/WAL
+    /// inode changes, `StoreError::SchemaVersionMismatch` if the global schema
+    /// does not match, or `StoreError::Sqlite` on open failure.
     pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
-        let conn = open_sqlite_readonly(path)?;
+        let (conn, mut guard) = open_sqlite_readonly(path)?;
         verify_schema_version(
             &conn,
             "main",
             schema_versions::GLOBAL_REQUIRED_MIGRATIONS,
             schema_versions::GLOBAL_KNOWN_SIBLINGS,
         )?;
-        Ok(Self { conn })
+        guard.verify_and_latch_post_open()?;
+        Ok(Self { conn, guard })
     }
 
     /// Borrow the underlying read-only `rusqlite::Connection`.
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Re-verify that `<dbPath>.restoring` is absent and the DB/WAL file
+    /// identity has not changed since before open.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Unsupported` if a restore marker exists or if the
+    /// database or `-wal` file identity changed.
+    pub fn verify_unchanged(&self) -> Result<(), StoreError> {
+        self.guard.verify()
     }
 }
 
@@ -182,6 +218,14 @@ impl GlobalStore {
 pub fn restore_marker_path(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".restoring");
+    PathBuf::from(os)
+}
+
+/// Return the `SQLite` WAL sidecar path (`<dbPath>-wal`).
+#[must_use]
+pub fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
     PathBuf::from(os)
 }
 
@@ -198,7 +242,7 @@ type FileIdentity = (u64, u64);
 type FileIdentity = ();
 
 /// Confirm `path` exists as a regular file and snapshot its inode identity on
-/// Unix so we detect a swap between pre-open and post-open checks (T13258).
+/// Unix so we detect a swap between pre-open and post-read checks (T13258).
 fn file_identity(path: &Path) -> Result<FileIdentity, StoreError> {
     let meta = std::fs::metadata(path).map_err(|_| StoreError::NotFound(path.to_path_buf()))?;
     if !meta.is_file() {
@@ -215,41 +259,138 @@ fn file_identity(path: &Path) -> Result<FileIdentity, StoreError> {
     }
 }
 
-/// Return `true` when `path` still refers to the same regular file identity.
-fn identity_matches(path: &Path, expected: FileIdentity) -> bool {
-    file_identity(path).is_ok_and(|current| current == expected)
+/// Snapshot an optional companion file (e.g. `<dbPath>-wal`): returns `Ok(None)`
+/// when absent, `Ok(Some((identity, byte_len)))` when present, or
+/// `Err(Unsupported)` on any non-`NotFound` metadata error.
+fn optional_file_identity_with_len(path: &Path) -> Result<Option<(FileIdentity, u64)>, StoreError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(StoreError::Unsupported("store-wal-changed"));
+            }
+            let len = meta.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(((meta.dev(), meta.ino()), len)))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(Some(((), len)))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(StoreError::Unsupported("store-wal-changed")),
+    }
+}
+
+/// Snapshot an optional companion file identity (without byte length).
+fn optional_file_identity(path: &Path) -> Result<Option<FileIdentity>, StoreError> {
+    Ok(optional_file_identity_with_len(path)?.map(|(id, _)| id))
+}
+
+/// Pre-open snapshot of a database file and its companion `-wal` file used to
+/// detect a concurrent restore or inode swap across an optimistic read.
+#[derive(Debug, Clone)]
+struct RestoreGuard {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    pre_db_id: FileIdentity,
+    pre_wal_id: Option<FileIdentity>,
+}
+
+impl RestoreGuard {
+    /// Capture the pre-open file identities after confirming no restore marker
+    /// is present.
+    fn capture(db_path: &Path) -> Result<Self, StoreError> {
+        if has_restore_marker(db_path) {
+            return Err(StoreError::Unsupported("store-restoring"));
+        }
+        let pre_db_id = file_identity(db_path)?;
+        let wal_path = wal_path_for(db_path);
+        let pre_wal_id = optional_file_identity(&wal_path)?;
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            wal_path,
+            pre_db_id,
+            pre_wal_id,
+        })
+    }
+
+    /// Verify after opening + reading the `SQLite` header: if `-wal` was absent
+    /// before open and `SQLite` itself created an empty (0-byte) `-wal` sidecar
+    /// while `cleo.db`'s inode stayed unchanged and no restore marker exists,
+    /// latch that `-wal` identity as the baseline for post-read verification.
+    /// Any non-empty `-wal` creation or any change to a pre-existing `-wal`
+    /// triggers fallback.
+    fn verify_and_latch_post_open(&mut self) -> Result<(), StoreError> {
+        if has_restore_marker(&self.db_path) {
+            return Err(StoreError::Unsupported("store-restoring"));
+        }
+        let Ok(cur_db_id) = file_identity(&self.db_path) else {
+            return Err(StoreError::Unsupported("store-inode-changed"));
+        };
+        if cur_db_id != self.pre_db_id {
+            return Err(StoreError::Unsupported("store-inode-changed"));
+        }
+        let cur_wal = optional_file_identity_with_len(&self.wal_path)?;
+        match (self.pre_wal_id, cur_wal) {
+            (None, Some((id, 0))) => {
+                // SQLite initialized a fresh 0-byte -wal sidecar for a WAL-mode DB.
+                self.pre_wal_id = Some(id);
+                Ok(())
+            }
+            (pre, cur) if pre == cur.map(|(id, _)| id) => Ok(()),
+            _ => Err(StoreError::Unsupported("store-wal-changed")),
+        }
+    }
+
+    /// Re-check that the restore marker is still absent and that both `cleo.db`
+    /// and `-wal` (if present) retain their baseline identities.
+    fn verify(&self) -> Result<(), StoreError> {
+        if has_restore_marker(&self.db_path) {
+            return Err(StoreError::Unsupported("store-restoring"));
+        }
+        let Ok(cur_db_id) = file_identity(&self.db_path) else {
+            return Err(StoreError::Unsupported("store-inode-changed"));
+        };
+        if cur_db_id != self.pre_db_id {
+            return Err(StoreError::Unsupported("store-inode-changed"));
+        }
+        let cur_wal_id = optional_file_identity(&self.wal_path)?;
+        if cur_wal_id != self.pre_wal_id {
+            return Err(StoreError::Unsupported("store-wal-changed"));
+        }
+        Ok(())
+    }
 }
 
 /// Open an existing `SQLite` file strictly read-only with zero write side effects.
 ///
-/// Checks `<path>.restoring` (T13258) BEFORE opening and again immediately AFTER
-/// opening (before any `PRAGMA` or query that could map `-shm`), and verifies
-/// the file inode did not change across the open.
-fn open_sqlite_readonly(path: &Path) -> Result<Connection, StoreError> {
-    if has_restore_marker(path) {
-        return Err(StoreError::Unsupported("store-restoring"));
-    }
-    let pre_id = file_identity(path)?;
+/// Captures a [`RestoreGuard`] (`<path>.restoring` + pre-open `(dev, ino)` of
+/// `<path>` and `<path>-wal`) BEFORE opening, re-verifies immediately after open
+/// and pragmas, and returns the guard for post-read / pre-stdout verification.
+fn open_sqlite_readonly(path: &Path) -> Result<(Connection, RestoreGuard), StoreError> {
+    let mut guard = RestoreGuard::capture(path)?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
 
-    // Re-check marker and inode BEFORE running any PRAGMA/statement so we never
-    // create or map `-shm` on an inode that may have been replaced by a restore.
-    if has_restore_marker(path) || !identity_matches(path, pre_id) {
+    // Re-check marker and file identities BEFORE running any PRAGMA/statement.
+    if let Err(err) = guard.verify_and_latch_post_open() {
         drop(conn);
-        return Err(StoreError::Unsupported("store-restoring"));
+        return Err(err);
     }
 
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 2000)?;
 
-    if has_restore_marker(path) || !identity_matches(path, pre_id) {
+    if let Err(err) = guard.verify_and_latch_post_open() {
         drop(conn);
-        return Err(StoreError::Unsupported("store-restoring"));
+        return Err(err);
     }
 
-    Ok(conn)
+    Ok((conn, guard))
 }
 
 /// Verify that `<schema>."__drizzle_migrations"` contains every required
