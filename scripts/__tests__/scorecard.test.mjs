@@ -414,4 +414,38 @@ describe('perf-scorecard CI workflow (AC3, AC4)', () => {
     expect(upload).toBeDefined();
     expect(upload.with.path).toContain('perf-scorecard');
   });
+
+  it('stores a valid published baseline scorecard matching the pinned synthetic fixture (AC4)', () => {
+    const baselinePath = join(REPO_ROOT, 'scripts/bench/scorecard-baseline.json');
+    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+    const dataset = generateSyntheticDataset();
+
+    expect(baseline.schemaVersion).toBe(SCORECARD_SCHEMA_VERSION);
+    expect(baseline.workloadSetVersion).toBe(WORKLOAD_SET_VERSION);
+    expect(baseline.fixture.kind).toBe('synthetic');
+    expect(baseline.fixture.hash).toBe(dataset.hash);
+    expect(baseline.hardware.platform).toBe('linux');
+    expect(baseline.hardware.fingerprint).toMatch(/^linux-x64:/);
+    expect(baseline.build.warmClientMode).toBe('native');
+    expect(typeof baseline.citation).toBe('string');
+    expect(baseline.citation).toContain(dataset.hash.slice(0, 12));
+    expect(baseline.citation).toContain(baseline.hardware.fingerprint);
+
+    const catalogIds = buildWorkloadCatalog(SYNTHETIC_FIXTURE_SPEC.targets, 'cursor').map(
+      (w) => w.id,
+    );
+    expect(Object.keys(baseline.workloads)).toEqual(catalogIds);
+    for (const w of Object.values(baseline.workloads)) {
+      expect(w.wallMs.p50).toBeGreaterThan(0);
+      expect(w.wallMs.p95).toBeGreaterThanOrEqual(w.wallMs.p50);
+      expect(w.bytes).toBeGreaterThan(0);
+      expect(w.o200kTokens).toBeGreaterThan(0);
+      expect(w.spawns.total).toBeGreaterThanOrEqual(0);
+    }
+
+    // Comparing the baseline against itself must pass comparability with 1.000x ratio.
+    const selfCmp = compareScorecards(baseline, baseline);
+    expect(selfCmp.comparable).toBe(true);
+    expect(selfCmp.overall.geometricMeanSpeedupP50).toBe(1);
+  });
 });
