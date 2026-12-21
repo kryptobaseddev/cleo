@@ -1134,7 +1134,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'merge-close',
     description:
-      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR, and automatically reclaims a dead or recycled local .cleo/merge-sweep.lock (foreign/legacy locks expire after the heartbeat window); exits non-zero with the reason when nothing was refreshed",
     dispatches: [],
     load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
   },

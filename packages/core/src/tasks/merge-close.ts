@@ -53,6 +53,7 @@ import type {
   MergeReceipt,
   MergeSweepHooks,
   MergeSweepOptions,
+  MergeSweepReclaimedLock,
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
@@ -819,30 +820,91 @@ function writeSweepState(storeRoot: string, state: SweepState): void {
   renameSync(tmp, path);
 }
 
+/** Options for {@link acquireHeartbeatLock} (T14616). */
+export interface HeartbeatLockOptions {
+  /**
+   * Probe a PID's process start time (`ps -o lstart=` in UTC/C locale).
+   * Defaults to {@link readProcessStartTime} when a liveness probe is supplied.
+   */
+  readStartTime?: (pid: number) => string | null;
+  /** Called once when acquisition reclaims a stale lock. */
+  onReclaimed?: (info: MergeSweepReclaimedLock) => void;
+  /**
+   * Release the lock automatically on normal exit, uncaught exception, or
+   * termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`). Defaults to `true`.
+   */
+  releaseOnExit?: boolean;
+}
+
 /**
- * Take the sweep lock for a store (T14101): an `O_EXCL` lock file held for
- * the whole sweep. Reclaim an exited local holder immediately. A late
- * heartbeat alone cannot displace a live sweep. Unrecognized tokens retain
- * the existing heartbeat grace period.
+ * Take the sweep lock for a store (T14101, T14616, T14840): an `O_EXCL` lock
+ * file held for the whole sweep. Records owner PID, host, process start time,
+ * and kernel boot scope; reclaims an exited or PID-recycled local holder
+ * immediately via atomic rename-aside + `O_EXCL`. A live holder is never
+ * displaced. Foreign or unrecognized tokens retain the heartbeat grace period.
  *
  * @param storeRoot - CLEO store root.
+ * @param now - Clock (ms).
+ * @param onReclaimed - Optional callback invoked if a stale lock was reclaimed.
+ * @param options - Optional overrides (e.g. start-time probe for tests).
  * @returns The release function, or null.
  */
 export function acquireMergeSweepLock(
   storeRoot: string,
   now: () => number = Date.now,
+  onReclaimed?: (info: MergeSweepReclaimedLock) => void,
+  options?: Omit<HeartbeatLockOptions, 'onReclaimed'>,
 ): (() => void) | null {
   return acquireHeartbeatLock(
     join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
     MERGE_SWEEP_LOCK_STALE_MS,
     now,
     probePidLiveness,
+    onReclaimed || options ? { ...options, ...(onReclaimed ? { onReclaimed } : {}) } : undefined,
   );
 }
 
 // A boot UUID cannot change within this process. Avoid a sysctl on every
 // retry while a verdict waits for a sweep.
 let cachedSweepPidScope: string | undefined;
+
+// Keep PS locale/TZ pinning inline (matching @cleocode/contracts/process-probe)
+// so merge-close.ts adds zero runtime modules to the built CLI startup graph (Gate 39).
+const PS_STABLE_ENV_OVERRIDES = { TZ: 'UTC', LC_ALL: 'C', LANG: 'C' } as const;
+
+let cachedOwnProcessStartTime: string | null | undefined;
+
+/**
+ * Read a process's start time via `ps -o lstart=` in UTC/C locale (T14616).
+ * Returns `null` on Windows, for invalid PIDs, or when `ps` cannot answer.
+ */
+function readProcessStartTime(pid: number): string | null {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) {
+    return null;
+  }
+  if (pid === process.pid && cachedOwnProcessStartTime !== undefined) {
+    return cachedOwnProcessStartTime;
+  }
+  try {
+    const out = execFileSync(
+      'ps',
+      ['-o', 'lstart=', '-p', String(pid)],
+      boundedExecOptions({
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+        maxBuffer: 1024,
+        env: { ...process.env, ...PS_STABLE_ENV_OVERRIDES },
+      }),
+    ).trim();
+    const normalized = out.length > 0 ? out.replace(/\s+/g, ' ') : null;
+    if (pid === process.pid) cachedOwnProcessStartTime = normalized;
+    return normalized;
+  } catch {
+    if (pid === process.pid) cachedOwnProcessStartTime = null;
+    return null;
+  }
+}
 
 /**
  * A hostname alone does not identify a machine. Require the kernel's boot
@@ -884,15 +946,180 @@ function sweepPidScope(): string | null {
   }
 }
 
+const SCOPED_LOCK_TOKEN_RE =
+  /^([1-9]\d*):(\d+):\d+(?:\.\d+)?(?:e-\d+)?(?::host=([^:\s]+))?(?::start=([^:\s]+))?:v1:([a-f0-9]{64})$/;
+const LEGACY_LOCK_TOKEN_RE = /^([1-9]\d*):(\d+):/;
+
+interface ParsedLockToken {
+  pid: number | null;
+  acquiredAtMs: number | null;
+  host: string | null;
+  startedAt: string | null;
+  scope: string | null;
+}
+
+function decodeTokenField(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseLockToken(raw: string): ParsedLockToken {
+  const scoped = SCOPED_LOCK_TOKEN_RE.exec(raw);
+  if (scoped) {
+    return {
+      pid: Number(scoped[1]),
+      acquiredAtMs: Number(scoped[2]),
+      host: decodeTokenField(scoped[3]),
+      startedAt: decodeTokenField(scoped[4]),
+      scope: scoped[5] ?? null,
+    };
+  }
+  const legacy = LEGACY_LOCK_TOKEN_RE.exec(raw);
+  if (legacy) {
+    return {
+      pid: Number(legacy[1]),
+      acquiredAtMs: Number(legacy[2]),
+      host: null,
+      startedAt: null,
+      scope: null,
+    };
+  }
+  return { pid: null, acquiredAtMs: null, host: null, startedAt: null, scope: null };
+}
+
+function buildLockToken(
+  acquiredAtMs: number,
+  scope: string | null,
+  readStartTime: (pid: number) => string | null,
+): string {
+  let token = `${process.pid}:${acquiredAtMs}:${Math.random()}`;
+  if (scope) {
+    const host = hostname();
+    if (host) token += `:host=${encodeURIComponent(host)}`;
+    const ownStart = readStartTime(process.pid);
+    if (ownStart) token += `:start=${encodeURIComponent(ownStart)}`;
+    token += `:v1:${scope}`;
+  }
+  return token;
+}
+
+function classifyStaleLock(
+  lock: string,
+  parsed: ParsedLockToken,
+  scope: string | null,
+  staleMs: number,
+  now: () => number,
+  probe: typeof probePidLiveness | undefined,
+  readStartTime: (pid: number) => string | null,
+): MergeSweepReclaimedLock['reason'] | null {
+  if (probe && scope && parsed.scope === scope && parsed.pid !== null) {
+    if (parsed.pid <= 1 || parsed.pid > 0x7fffffff) return null;
+    const state = probe(parsed.pid);
+    if (state === 'gone') return 'pid-dead';
+    if (state === 'alive' && parsed.startedAt !== null) {
+      const currentStart = readStartTime(parsed.pid);
+      if (currentStart !== null && currentStart !== parsed.startedAt) return 'pid-reused';
+    }
+    return null;
+  }
+  return now() - statSync(lock).mtimeMs >= staleMs ? 'stale-heartbeat' : null;
+}
+
+const LOCK_RELEASE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+interface ActiveHeartbeatLock {
+  readonly release: () => void;
+}
+
+const activeHeartbeatLocks = new Set<ActiveHeartbeatLock>();
+let heartbeatExitHooksInstalled = false;
+const heartbeatSignalHandlers = new Map<NodeJS.Signals, () => void>();
+
+function releaseAllActiveHeartbeatLocks(): void {
+  for (const entry of [...activeHeartbeatLocks]) {
+    entry.release();
+  }
+}
+
+function onHeartbeatProcessExit(): void {
+  releaseAllActiveHeartbeatLocks();
+}
+
+function onHeartbeatUncaughtException(): void {
+  releaseAllActiveHeartbeatLocks();
+}
+
+function installHeartbeatExitHooks(): void {
+  if (heartbeatExitHooksInstalled) return;
+  heartbeatExitHooksInstalled = true;
+  process.on('exit', onHeartbeatProcessExit);
+  process.on('uncaughtExceptionMonitor', onHeartbeatUncaughtException);
+  for (const sig of LOCK_RELEASE_SIGNALS) {
+    const handler = (): void => {
+      releaseAllActiveHeartbeatLocks();
+      if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+    };
+    heartbeatSignalHandlers.set(sig, handler);
+    // Prepend so our cleanup removes itself before passive exit-hook listeners
+    // (such as proper-lockfile's signal-exit) check process.listeners(sig).length.
+    process.prependListener(sig, handler);
+  }
+}
+
+function uninstallHeartbeatExitHooks(): void {
+  if (!heartbeatExitHooksInstalled) return;
+  heartbeatExitHooksInstalled = false;
+  process.removeListener('exit', onHeartbeatProcessExit);
+  process.removeListener('uncaughtExceptionMonitor', onHeartbeatUncaughtException);
+  for (const [sig, handler] of heartbeatSignalHandlers) {
+    process.removeListener(sig, handler);
+  }
+  heartbeatSignalHandlers.clear();
+}
+
+/**
+ * Describe an existing sweep lock for `skippedReason` (T14840): reports the
+ * holder PID (and host, if recorded) and lock age in seconds.
+ */
+function describeHeldSweepLock(storeRoot: string, now: () => number): string {
+  const lock = join(storeRoot, '.cleo', SWEEP_LOCK_FILE);
+  try {
+    const raw = readFileSync(lock, 'utf-8');
+    const st = statSync(lock);
+    const parsed = parseLockToken(raw);
+    const currentMs = now();
+    const refMs =
+      parsed.acquiredAtMs !== null && parsed.acquiredAtMs <= currentMs
+        ? parsed.acquiredAtMs
+        : st.mtimeMs;
+    const ageSec = Math.max(0, Math.round((currentMs - refMs) / 1000));
+    const parts: string[] = [];
+    if (parsed.pid !== null) {
+      parts.push(parsed.host ? `pid ${parsed.pid} on ${parsed.host}` : `pid ${parsed.pid}`);
+    }
+    parts.push(`lock age ${ageSec}s`);
+    return `another merge sweep is running (${parts.join(', ')})`;
+  } catch {
+    return 'another merge sweep is running';
+  }
+}
+
 /**
  * Take an `O_EXCL` lock file held for a whole run, its mtime refreshed every
- * 30 s while the run lasts. Sweep locks can also prove an exited local
- * holder. Unscoped locks (including the worktree census) use heartbeat age.
+ * 30 s while the run lasts. Sweep locks also prove an exited or PID-recycled
+ * local holder via `kill(pid, 0)` plus process start time, and release on
+ * normal exit, uncaught error, or `SIGINT`/`SIGTERM`/`SIGHUP`. Unscoped locks
+ * (including the worktree census) use heartbeat age.
  *
  * @param lock - The lock file path.
- * @param staleMs - Heartbeat age after which the lock is stale.
+ * @param staleMs - Heartbeat age after which an unscoped/foreign lock is stale.
  * @param now - Clock (ms).
  * @param probe - For local sweep locks, use holder liveness for complete tokens.
+ * @param options - Optional start-time probe, reclaim callback, and exit-hook toggle.
  * @returns The release function, or null.
  */
 export function acquireHeartbeatLock(
@@ -900,60 +1127,111 @@ export function acquireHeartbeatLock(
   staleMs: number,
   now: () => number = Date.now,
   probe?: typeof probePidLiveness,
+  options?: HeartbeatLockOptions,
 ): (() => void) | null {
   const scope = probe ? sweepPidScope() : null;
+  const readStartTime = options?.readStartTime ?? readProcessStartTime;
   let judged: string | null = null;
   try {
     judged = readFileSync(lock, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
+  let token = '';
+  let acquiredAt = 0;
+  const writeOwnLock = (): boolean => {
+    acquiredAt = Math.max(0, Math.trunc(now()));
+    token = buildLockToken(acquiredAt, scope, readStartTime);
+    try {
+      const fd = openSync(lock, 'wx');
+      try {
+        writeFileSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let reclaimedParsed: ParsedLockToken | null = null;
+  let reclaimedReason: MergeSweepReclaimedLock['reason'] | null = null;
+  let prevMtimeMs: number | null = null;
   if (judged !== null) {
     try {
-      // A partial write, a legacy token or a different PID namespace cannot
-      // establish a local exit. Keep the original heartbeat grace for them.
-      const holder = /^([1-9]\d*):\d+:\d+(?:\.\d+)?(?:e-\d+)?:v1:([a-f0-9]{64})$/.exec(judged);
-      const pid = Number(holder?.[1]);
-      const stale =
-        probe && holder && holder[2] === scope
-          ? () => pid > 1 && pid <= 0x7fffffff && probe(pid) === 'gone'
-          : () => now() - statSync(lock).mtimeMs >= staleMs;
-      if (!stale() || !stealStaleLock(lock, judged, stale)) return null;
+      const parsed = parseLockToken(judged);
+      try {
+        prevMtimeMs = statSync(lock).mtimeMs;
+      } catch {
+        prevMtimeMs = null;
+      }
+      const checkStale = (): MergeSweepReclaimedLock['reason'] | null =>
+        classifyStaleLock(lock, parsed, scope, staleMs, now, probe, readStartTime);
+      const initialReason = checkStale();
+      if (initialReason === null) return null;
+      reclaimedReason = initialReason;
+      const won = stealStaleLock(
+        lock,
+        judged,
+        () => {
+          const rechecked = checkStale();
+          if (rechecked !== null) reclaimedReason = rechecked;
+          return rechecked !== null;
+        },
+        writeOwnLock,
+      );
+      if (!won) return null;
+      reclaimedParsed = parsed;
     } catch {
       return null;
     }
-  }
-  const token = `${process.pid}:${Date.now()}:${Math.random()}` + (scope ? ':v1:' + scope : '');
-  try {
-    const fd = openSync(lock, 'wx');
-    try {
-      writeFileSync(fd, token);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
+  } else if (!writeOwnLock()) {
     return null;
   }
   // T14139: a third party may have swapped the lock between our steal and our
   // create; sweep only if the lock path holds our own token.
   if (!lockHolds(lock, token)) return null;
+  if (reclaimedParsed !== null && reclaimedReason !== null && options?.onReclaimed) {
+    const refMs =
+      reclaimedParsed.acquiredAtMs !== null && reclaimedParsed.acquiredAtMs <= acquiredAt
+        ? reclaimedParsed.acquiredAtMs
+        : (prevMtimeMs ?? acquiredAt);
+    options.onReclaimed({
+      pid: reclaimedParsed.pid,
+      host: reclaimedParsed.host,
+      reason: reclaimedReason,
+      ageMs: Math.max(0, acquiredAt - refMs),
+    });
+  }
   const heartbeat = setInterval(() => {
     try {
-      const now = new Date();
-      utimesSync(lock, now, now);
+      const refreshed = new Date();
+      utimesSync(lock, refreshed, refreshed);
     } catch {
       // A lost lock is noticed at release.
     }
   }, 30_000);
   heartbeat.unref();
-  return () => {
-    clearInterval(heartbeat);
-    try {
-      if (lockHolds(lock, token)) unlinkSync(lock);
-    } catch {
-      // Already gone or taken over: nothing of ours to remove.
-    }
+  let released = false;
+  const entry: ActiveHeartbeatLock = {
+    release: () => {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      activeHeartbeatLocks.delete(entry);
+      if (activeHeartbeatLocks.size === 0) uninstallHeartbeatExitHooks();
+      try {
+        if (lockHolds(lock, token)) unlinkSync(lock);
+      } catch {
+        // Already gone or taken over: nothing of ours to remove.
+      }
+    },
   };
+  if (options?.releaseOnExit !== false) {
+    activeHeartbeatLocks.add(entry);
+    installHeartbeatExitHooks();
+  }
+  return entry.release;
 }
 
 /**
@@ -973,28 +1251,37 @@ export function lockHolds(lock: string, token: string): boolean {
 }
 
 /**
- * Serialize stale takeovers and recheck the judged token before removing
- * anything. Renaming first can temporarily expose an empty path after a
- * different contender has already replaced the stale holder.
+ * Serialize stale takeovers, recheck the judged token while holding the
+ * takeover guard, atomically rename the stale lock aside before unlinking it,
+ * and optionally run `afterRemove` (e.g. `O_EXCL` create) before releasing the
+ * takeover guard.
  *
  * @param lock - The lock path.
  * @param judged - The token read from the lock judged stale.
  * @param stillStale - Recheck the heartbeat or PID while holding the takeover guard.
- * @returns True when the judged lock was removed.
+ * @param afterRemove - Optional callback run while still holding the takeover guard.
+ * @returns True when the judged lock was removed (and `afterRemove`, if given, succeeded).
  * @internal Exported for tests.
  */
 export function stealStaleLock(
   lock: string,
   judged: string,
   stillStale: () => boolean = () => true,
+  afterRemove?: () => boolean,
 ): boolean {
   try {
     return withLockSync(
       lock + '.takeover',
       () => {
         if (!lockHolds(lock, judged) || !stillStale()) return false;
-        unlinkSync(lock);
-        return true;
+        const aside = `${lock}.reclaimed.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+        renameSync(lock, aside);
+        try {
+          unlinkSync(aside);
+        } catch {
+          // Best-effort cleanup of the renamed-aside stale lock file.
+        }
+        return afterRemove ? afterRemove() : true;
       },
       { waitMs: 0 },
     );
@@ -2176,7 +2463,12 @@ async function sweepUnderLock(
   if (!(await deps.ghAvailable()))
     return { ...empty, skippedReason: 'gh is not available or not authenticated' };
   // One sweep at a time per store, for the whole sweep (a dry run writes nothing).
-  let release = dryRun ? () => undefined : acquireMergeSweepLock(storeRoot, deps.now);
+  let reclaimedLock: MergeSweepReclaimedLock | undefined;
+  const takeLock = () =>
+    acquireMergeSweepLock(storeRoot, deps.now, (info) => {
+      reclaimedLock = info;
+    });
+  let release = dryRun ? () => undefined : takeLock();
   // T14817: a verdict's refresh waits for the running sweep instead of being dropped.
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   for (
@@ -2185,11 +2477,14 @@ async function sweepUnderLock(
     tries--
   ) {
     await sleep(MERGE_LOCK_POLL_MS);
-    release = acquireMergeSweepLock(storeRoot, deps.now);
+    release = takeLock();
   }
-  if (release === null) return { ...empty, skippedReason: 'another merge sweep is running' };
+  if (release === null) {
+    return { ...empty, skippedReason: describeHeldSweepLock(storeRoot, deps.now ?? Date.now) };
+  }
   try {
-    return await runSweep(storeRoot, opts, deps, empty, targeted);
+    const result = await runSweep(storeRoot, opts, deps, empty, targeted);
+    return reclaimedLock !== undefined ? { ...result, reclaimedLock } : result;
   } finally {
     release();
   }
@@ -2263,6 +2558,7 @@ export async function refreshMergeCloseStatus(
     dryRun,
     ...(openCheck !== undefined ? { openCheck } : {}),
     ...(merged !== undefined ? { merged } : {}),
+    ...(result.reclaimedLock !== undefined ? { reclaimedLock: result.reclaimedLock } : {}),
   };
 }
 

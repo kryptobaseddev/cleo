@@ -1334,6 +1334,7 @@ export type {
   MergeReceipt,
   MergeSweepHooks,
   MergeSweepOptions,
+  MergeSweepReclaimedLock,
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,

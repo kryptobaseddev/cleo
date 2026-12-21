@@ -163,7 +163,7 @@ export const doneCommand = defineCommand({
     'from-merge': {
       type: 'string',
       description:
-        'Close the tasks a merged PR names (T14101): "<pr>" for one PR, "all" for every PR merged since the last sweep. Reads the body\'s "Closes: T#### AC1,AC2" (complete once merged PRs bind every criterion) and "Refs: T#### AC1" (bind, stay open) lines; needs green required checks on the PR head and evidence.ciSatisfies. Idempotent; refusals are commented on the PR once.',
+        'Close the tasks a merged PR names (T14101): "<pr>" for one PR, "all" for every PR merged since the last sweep. Reads the body\'s "Closes: T#### AC1,AC2" (complete once merged PRs bind every criterion) and "Refs: T#### AC1" (bind, stay open) lines; needs green required checks on the PR head and evidence.ciSatisfies. Idempotent; refusals are commented on the PR once. Re-running automatically reclaims a stale .cleo/merge-sweep.lock from a dead or recycled local holder (foreign/legacy locks expire after the heartbeat window).',
     },
     since: {
       type: 'string',
