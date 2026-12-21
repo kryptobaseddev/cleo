@@ -25,7 +25,7 @@
 import type { BrainNode, BrainStreamEvent } from '@cleocode/brain';
 import { derivedStatusSqlAt } from '@cleocode/core/store/task-claim';
 import { createSseStream, encodeSseFrame, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
-import { getBrainDb, getConduitDb, getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getBrainDb, getConduitDb, getTasksDb } from '$lib/server/db/connections.js';
 import type { ProjectContext } from '$lib/server/project-context.js';
 import type { RequestHandler } from './$types';
 
@@ -138,8 +138,9 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
     lastMsgRowid: 0,
   };
 
+  let brainDb: ReturnType<typeof getBrainDb> = null;
   try {
-    const brainDb = getBrainDb(ctx);
+    brainDb = getBrainDb(ctx);
     if (brainDb) {
       // Highest rowid in brain_observations
       const obsMax = brainDb
@@ -157,10 +158,13 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
     }
   } catch {
     // DB absent — watermarks stay at 0 / empty
+  } finally {
+    closeDbHandle(brainDb);
   }
 
+  let tasksDb: ReturnType<typeof getTasksDb> = null;
   try {
-    const tasksDb = getTasksDb(ctx);
+    tasksDb = getTasksDb(ctx);
     if (tasksDb) {
       // Highest rowid in tasks
       const taskMax = tasksDb
@@ -180,10 +184,13 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
     }
   } catch {
     // DB absent
+  } finally {
+    closeDbHandle(tasksDb);
   }
 
+  let conduitDb: ReturnType<typeof getConduitDb> = null;
   try {
-    const conduitDb = getConduitDb(ctx);
+    conduitDb = getConduitDb(ctx);
     if (conduitDb) {
       const msgMax = conduitDb
         .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM conduit_messages')
@@ -192,6 +199,8 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
     }
   } catch {
     // DB absent
+  } finally {
+    closeDbHandle(conduitDb);
   }
 
   return state;
@@ -210,8 +219,9 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
  */
 function detectNewObservations(state: WatermarkState, ctx: ProjectContext): BrainStreamEvent[] {
   const events: BrainStreamEvent[] = [];
+  let db: ReturnType<typeof getBrainDb> = null;
   try {
-    const db = getBrainDb(ctx);
+    db = getBrainDb(ctx);
     if (!db) return events;
 
     const rows = db
@@ -242,6 +252,8 @@ function detectNewObservations(state: WatermarkState, ctx: ProjectContext): Brai
     }
   } catch {
     // DB unavailable — skip this poll cycle
+  } finally {
+    closeDbHandle(db);
   }
   return events;
 }
@@ -258,8 +270,9 @@ function detectNewObservations(state: WatermarkState, ctx: ProjectContext): Brai
  */
 function detectEdgeWeightChanges(state: WatermarkState, ctx: ProjectContext): BrainStreamEvent[] {
   const events: BrainStreamEvent[] = [];
+  let db: ReturnType<typeof getBrainDb> = null;
   try {
-    const db = getBrainDb(ctx);
+    db = getBrainDb(ctx);
     if (!db) return events;
 
     const rows = db
@@ -289,6 +302,8 @@ function detectEdgeWeightChanges(state: WatermarkState, ctx: ProjectContext): Br
     }
   } catch {
     // DB unavailable — skip
+  } finally {
+    closeDbHandle(db);
   }
   return events;
 }
@@ -305,8 +320,9 @@ function detectEdgeWeightChanges(state: WatermarkState, ctx: ProjectContext): Br
  */
 function detectTaskStatusChanges(state: WatermarkState, ctx: ProjectContext): BrainStreamEvent[] {
   const events: BrainStreamEvent[] = [];
+  let db: ReturnType<typeof getTasksDb> = null;
   try {
-    const db = getTasksDb(ctx);
+    db = getTasksDb(ctx);
     if (!db) return events;
 
     // Check for new tasks inserted after our watermark
@@ -355,6 +371,8 @@ function detectTaskStatusChanges(state: WatermarkState, ctx: ProjectContext): Br
     }
   } catch {
     // DB unavailable — skip
+  } finally {
+    closeDbHandle(db);
   }
   return events;
 }
@@ -363,13 +381,14 @@ function detectTaskStatusChanges(state: WatermarkState, ctx: ProjectContext): Br
  * Checks conduit messages for rows inserted since the last poll.
  *
  * @param state - Current watermark state (mutated on new rows).
- * @param ctx - Active project context for resolving conduit.db path.
+ * @param ctx - Active project context for resolving project cleo.db path.
  * @returns Array of `message.send` events to emit.
  */
 function detectNewMessages(state: WatermarkState, ctx: ProjectContext): BrainStreamEvent[] {
   const events: BrainStreamEvent[] = [];
+  let db: ReturnType<typeof getConduitDb> = null;
   try {
-    const db = getConduitDb(ctx);
+    db = getConduitDb(ctx);
     if (!db) return events;
 
     const rows = db
@@ -398,6 +417,8 @@ function detectNewMessages(state: WatermarkState, ctx: ProjectContext): BrainStr
     }
   } catch {
     // DB unavailable — skip
+  } finally {
+    closeDbHandle(db);
   }
   return events;
 }

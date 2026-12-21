@@ -18,7 +18,7 @@
  * @wave 1E
  */
 
-import { getBrainDb, getNexusDb, getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getBrainDb, getNexusDb, getTasksDb } from '$lib/server/db/connections.js';
 import type { PageServerLoad } from './$types';
 
 export interface DashboardStat {
@@ -117,8 +117,9 @@ export const load: PageServerLoad = ({ locals }) => {
   const recentActivity: RecentActivityRow[] = [];
 
   // -------- Nexus ----------
+  let nexus: ReturnType<typeof getNexusDb> = null;
   try {
-    const nexus = getNexusDb();
+    nexus = getNexusDb(locals.projectCtx);
     if (nexus) {
       const nodeRow = nexus.prepare('SELECT COUNT(*) AS cnt FROM nexus_nodes').get() as {
         cnt: number;
@@ -133,11 +134,14 @@ export const load: PageServerLoad = ({ locals }) => {
     }
   } catch {
     // leave null
+  } finally {
+    closeDbHandle(nexus);
   }
 
   // -------- Brain ----------
+  let brain: ReturnType<typeof getBrainDb> = null;
   try {
-    const brain = getBrainDb(locals.projectCtx);
+    brain = getBrainDb(locals.projectCtx);
     if (brain) {
       const nodeRow = brain.prepare('SELECT COUNT(*) AS cnt FROM brain_page_nodes').get() as {
         cnt: number;
@@ -213,11 +217,14 @@ export const load: PageServerLoad = ({ locals }) => {
     }
   } catch {
     // leave null
+  } finally {
+    closeDbHandle(brain);
   }
 
   // -------- Tasks ----------
+  let tasks: ReturnType<typeof getTasksDb> = null;
   try {
-    const tasks = getTasksDb(locals.projectCtx);
+    tasks = getTasksDb(locals.projectCtx);
     if (tasks) {
       const taskRow = tasks.prepare('SELECT COUNT(*) AS cnt FROM tasks_tasks').get() as {
         cnt: number;
@@ -291,6 +298,8 @@ export const load: PageServerLoad = ({ locals }) => {
     }
   } catch {
     // leave null
+  } finally {
+    closeDbHandle(tasks);
   }
 
   // Sort the cross-feed (newest first) + trim to 20

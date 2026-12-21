@@ -25,7 +25,7 @@
  */
 
 import { json } from '@sveltejs/kit';
-import { getNexusDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getNexusDb } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
 
 export interface CommunityRecord {
@@ -82,24 +82,25 @@ function cycleColor(idx: number): string {
   return CLUSTER_CSS_CYCLE[idx % CLUSTER_CSS_CYCLE.length] ?? 'var(--accent)';
 }
 
-export const GET: RequestHandler = ({ url }) => {
-  const db = getNexusDb();
+export const GET: RequestHandler = ({ locals, url }) => {
+  const db = getNexusDb(locals.projectCtx);
   if (!db) {
-    return json({ error: 'nexus.db not available' }, { status: 503 });
+    return json({ error: 'Project code graph database not available' }, { status: 503 });
   }
 
-  const onlyCommunities = url.searchParams.get('only') === 'communities';
+  try {
+    const onlyCommunities = url.searchParams.get('only') === 'communities';
 
-  const totalNodes = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM nexus_nodes').get() as { cnt: number }
-  ).cnt;
-  const totalRelations = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM nexus_relations').get() as { cnt: number }
-  ).cnt;
+    const totalNodes = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM nexus_nodes').get() as { cnt: number }
+    ).cnt;
+    const totalRelations = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM nexus_relations').get() as { cnt: number }
+    ).cnt;
 
-  const communityRows = db
-    .prepare(
-      `SELECT n1.community_id AS community_id,
+    const communityRows = db
+      .prepare(
+        `SELECT n1.community_id AS community_id,
               COUNT(*) AS size,
               (SELECT kind FROM nexus_nodes n2
                WHERE n2.community_id = n1.community_id
@@ -111,36 +112,36 @@ export const GET: RequestHandler = ({ url }) => {
        WHERE n1.community_id IS NOT NULL
        GROUP BY n1.community_id
        ORDER BY size DESC`,
-    )
-    .all() as {
-    community_id: string;
-    size: number;
-    top_kind: string;
-    community_label: string | null;
-  }[];
+      )
+      .all() as {
+      community_id: string;
+      size: number;
+      top_kind: string;
+      community_label: string | null;
+    }[];
 
-  const communities: CommunityRecord[] = communityRows.map((row, idx) => {
-    const rawLabel = (row.community_label ?? '').trim();
-    const clusterNum = row.community_id.replace('comm_', '');
-    const name =
-      rawLabel && rawLabel !== row.community_id
-        ? `${rawLabel} (${row.size})`
-        : `Cluster ${clusterNum} (${row.size})`;
-    return {
-      id: row.community_id,
-      name,
-      rawLabel: rawLabel && rawLabel !== row.community_id ? rawLabel : `Cluster ${clusterNum}`,
-      size: row.size,
-      color: cycleColor(idx),
-      topKind: row.top_kind ?? 'function',
-    };
-  });
+    const communities: CommunityRecord[] = communityRows.map((row, idx) => {
+      const rawLabel = (row.community_label ?? '').trim();
+      const clusterNum = row.community_id.replace('comm_', '');
+      const name =
+        rawLabel && rawLabel !== row.community_id
+          ? `${rawLabel} (${row.size})`
+          : `Cluster ${clusterNum} (${row.size})`;
+      return {
+        id: row.community_id,
+        name,
+        rawLabel: rawLabel && rawLabel !== row.community_id ? rawLabel : `Cluster ${clusterNum}`,
+        size: row.size,
+        color: cycleColor(idx),
+        topKind: row.top_kind ?? 'function',
+      };
+    });
 
-  let edges: MacroEdgeRecord[] = [];
-  if (!onlyCommunities) {
-    const edgeRows = db
-      .prepare(
-        `SELECT s.community_id AS src_comm,
+    let edges: MacroEdgeRecord[] = [];
+    if (!onlyCommunities) {
+      const edgeRows = db
+        .prepare(
+          `SELECT s.community_id AS src_comm,
                 t.community_id AS tgt_comm,
                 r.type        AS rel_type,
                 COUNT(*)      AS weight
@@ -151,47 +152,50 @@ export const GET: RequestHandler = ({ url }) => {
            AND t.community_id IS NOT NULL
            AND s.community_id != t.community_id
          GROUP BY src_comm, tgt_comm, rel_type`,
-      )
-      .all() as {
-      src_comm: string;
-      tgt_comm: string;
-      rel_type: string;
-      weight: number;
-    }[];
+        )
+        .all() as {
+        src_comm: string;
+        tgt_comm: string;
+        rel_type: string;
+        weight: number;
+      }[];
 
-    // Fold the type breakdown into the aggregate edge record.
-    type Accum = { weight: number; typeCounts: Map<string, number> };
-    const accum = new Map<string, Accum>();
-    for (const row of edgeRows) {
-      const key = `${row.src_comm}::${row.tgt_comm}`;
-      const cur = accum.get(key) ?? { weight: 0, typeCounts: new Map<string, number>() };
-      cur.weight += row.weight;
-      cur.typeCounts.set(row.rel_type, (cur.typeCounts.get(row.rel_type) ?? 0) + row.weight);
-      accum.set(key, cur);
+      // Fold the type breakdown into the aggregate edge record.
+      type Accum = { weight: number; typeCounts: Map<string, number> };
+      const accum = new Map<string, Accum>();
+      for (const row of edgeRows) {
+        const key = `${row.src_comm}::${row.tgt_comm}`;
+        const cur = accum.get(key) ?? { weight: 0, typeCounts: new Map<string, number>() };
+        cur.weight += row.weight;
+        cur.typeCounts.set(row.rel_type, (cur.typeCounts.get(row.rel_type) ?? 0) + row.weight);
+        accum.set(key, cur);
+      }
+
+      edges = [...accum.entries()]
+        .map(([key, value]) => {
+          const [src, tgt] = key.split('::');
+          let dominantType = 'calls';
+          let bestCount = 0;
+          for (const [t, c] of value.typeCounts) {
+            if (c > bestCount) {
+              bestCount = c;
+              dominantType = t;
+            }
+          }
+          return { source: src, target: tgt, weight: value.weight, dominantType };
+        })
+        .sort((a, b) => b.weight - a.weight)
+        .slice(0, 600);
     }
 
-    edges = [...accum.entries()]
-      .map(([key, value]) => {
-        const [src, tgt] = key.split('::');
-        let dominantType = 'calls';
-        let bestCount = 0;
-        for (const [t, c] of value.typeCounts) {
-          if (c > bestCount) {
-            bestCount = c;
-            dominantType = t;
-          }
-        }
-        return { source: src, target: tgt, weight: value.weight, dominantType };
-      })
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 600);
+    const payload: MacroPayload = {
+      communities,
+      edges,
+      totalNodes,
+      totalRelations,
+    };
+    return json(payload);
+  } finally {
+    closeDbHandle(db);
   }
-
-  const payload: MacroPayload = {
-    communities,
-    edges,
-    totalNodes,
-    totalRelations,
-  };
-  return json(payload);
 };

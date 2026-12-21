@@ -28,6 +28,7 @@
  * @epic T11559
  */
 
+import { DEFAULT_GATEWAY_URL } from '@cleocode/contracts/gateway/defaults.js';
 import { createCleoClient } from '@cleocode/core/gateway-client';
 
 /** Successful LAFS envelope. */
@@ -118,7 +119,7 @@ export function optionalString(body: Record<string, unknown>, key: string): stri
  */
 export function resolveGatewayBaseUrl(): string {
   const fromEnv = process.env.CLEO_GATEWAY_URL?.trim();
-  return (fromEnv && fromEnv.length > 0 ? fromEnv : 'http://127.0.0.1:7421').replace(/\/+$/, '');
+  return (fromEnv && fromEnv.length > 0 ? fromEnv : DEFAULT_GATEWAY_URL).replace(/\/+$/, '');
 }
 
 /**

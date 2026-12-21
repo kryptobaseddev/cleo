@@ -48,6 +48,26 @@ describe('isSameOriginRequest', () => {
     expect(isSameOriginRequest(req)).toBe(false);
   });
 
+  it('rejects scheme-crossing Origin and Referer on the same host and port', () => {
+    const httpsOrigin = new Request('http://localhost:3456/api/project/scan', {
+      method: 'POST',
+      headers: { origin: 'https://localhost:3456' },
+    });
+    expect(isSameOriginRequest(httpsOrigin)).toBe(false);
+
+    const httpsReferer = new Request('http://localhost:3456/api/project/scan', {
+      method: 'POST',
+      headers: { referer: 'https://localhost:3456/projects' },
+    });
+    expect(isSameOriginRequest(httpsReferer)).toBe(false);
+
+    const differentPort = new Request('http://localhost:3456/api/project/scan', {
+      method: 'POST',
+      headers: { origin: 'http://localhost:9999' },
+    });
+    expect(isSameOriginRequest(differentPort)).toBe(false);
+  });
+
   it('falls back to Referer when Origin is absent', () => {
     const good = new Request('http://localhost:3456/api/project/scan', {
       method: 'POST',

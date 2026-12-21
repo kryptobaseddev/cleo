@@ -90,8 +90,8 @@
 <Modal bind:open title="Project Doctor" maxWidth={48} onclose={handleClose}>
   <div class="body">
     <p class="description">
-      Runs <code>cleo nexus doctor</code> against the active project. Reports schema versions, row
-      counts, orphaned references, and broken links.
+      Runs <code>cleo doctor</code> against the active project. Reports store health, configuration,
+      and diagnostic checks.
     </p>
 
     {#if loading}

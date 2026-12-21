@@ -30,6 +30,7 @@ import type { CanonicalDomain, Gateway, Tier } from '../dispatch/identity.js';
 import type { ProblemDetails } from '../engine-result.js';
 
 export { CANONICAL_DOMAINS } from '../dispatch/identity.js';
+export { DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_GATEWAY_URL } from './defaults.js';
 export type { CanonicalDomain, Gateway, Tier };
 
 /**

@@ -288,7 +288,7 @@
       <Button variant="secondary" size="sm" onclick={() => (showMigration = true)}>
         Schema
       </Button>
-      <Button variant="secondary" size="sm" onclick={() => (showGc = true)}>GC</Button>
+      <Button variant="secondary" size="sm" onclick={() => (showGc = true)}>GC Report</Button>
       <Button variant="ghost" size="sm" onclick={runBulkReindex} loading={bulkRunning}>
         Reindex all
       </Button>

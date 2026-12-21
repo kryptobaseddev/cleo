@@ -53,37 +53,51 @@ function safePragma(db: DbProbe): string | null {
 
 export const GET: RequestHandler = async ({ locals }) => {
   // Lazy-import SQLite to keep the module snappy during SSR eval
-  const { getBrainDb, getNexusDb, getTasksDb } = await import('$lib/server/db/connections.js');
+  const { closeDbHandle, getBrainDb, getNexusDb, getTasksDb } = await import(
+    '$lib/server/db/connections.js'
+  );
 
   const status = getDbStatus(locals.projectCtx);
 
   const nexusReport: MigrationReport = {
     schemaVersion: null,
     migrationPending: null,
-    message: status.nexus ? 'ok' : 'nexus.db not found',
+    message: status.nexus ? 'ok' : 'nexus code graph not found',
   };
   const brainReport: MigrationReport = {
     schemaVersion: null,
     migrationPending: null,
-    message: status.brain ? 'ok' : 'brain.db not found',
+    message: status.brain ? 'ok' : 'brain store not found',
   };
   const tasksReport: MigrationReport = {
     schemaVersion: null,
     migrationPending: null,
-    message: status.tasks ? 'ok' : 'tasks.db not found',
+    message: status.tasks ? 'ok' : 'tasks store not found',
   };
 
   if (status.nexus) {
-    const db = getNexusDb();
-    if (db) nexusReport.schemaVersion = safePragma(db);
+    const db = getNexusDb(locals.projectCtx);
+    try {
+      if (db) nexusReport.schemaVersion = safePragma(db);
+    } finally {
+      closeDbHandle(db);
+    }
   }
   if (status.brain) {
     const db = getBrainDb(locals.projectCtx);
-    if (db) brainReport.schemaVersion = safePragma(db);
+    try {
+      if (db) brainReport.schemaVersion = safePragma(db);
+    } finally {
+      closeDbHandle(db);
+    }
   }
   if (status.tasks) {
     const db = getTasksDb(locals.projectCtx);
-    if (db) tasksReport.schemaVersion = safePragma(db);
+    try {
+      if (db) tasksReport.schemaVersion = safePragma(db);
+    } finally {
+      closeDbHandle(db);
+    }
   }
 
   return json({

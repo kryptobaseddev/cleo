@@ -6,7 +6,7 @@
  */
 
 import { createSseStream, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
-import { getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getTasksDb } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
 
 /** Poll interval (ms) for the tasks-events change detector. */
@@ -37,8 +37,9 @@ export const GET: RequestHandler = ({ locals, request }) => {
         return;
       }
 
+      let db: ReturnType<typeof getTasksDb> = null;
       try {
-        const db = getTasksDb(projectCtx);
+        db = getTasksDb(projectCtx);
         if (!db) return;
 
         const row = db
@@ -64,6 +65,8 @@ export const GET: RequestHandler = ({ locals, request }) => {
         }
       } catch {
         // DB temporarily unavailable — skip this tick
+      } finally {
+        closeDbHandle(db);
       }
     }, POLL_INTERVAL_MS);
 

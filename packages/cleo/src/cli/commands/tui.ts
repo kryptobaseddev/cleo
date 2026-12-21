@@ -27,6 +27,7 @@
  * @epic T11916
  */
 
+import { DEFAULT_GATEWAY_URL } from '@cleocode/contracts/gateway/defaults.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 
 /**
@@ -57,8 +58,7 @@ export const tuiCommand = defineCommand({
   args: {
     'base-url': {
       type: 'string',
-      description:
-        'Gateway base URL (default http://127.0.0.1:7777 — the `cleo daemon serve` listener)',
+      description: `Gateway base URL (default ${DEFAULT_GATEWAY_URL} — the \`cleo daemon serve\` listener)`,
     },
     once: {
       type: 'boolean',

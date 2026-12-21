@@ -14,6 +14,14 @@
       "types": "./dist/gateway/index.d.ts",
       "import": "./dist/gateway/index.js"
     },
+    "./gateway/defaults": {
+      "types": "./dist/gateway/defaults.d.ts",
+      "import": "./dist/gateway/defaults.js"
+    },
+    "./gateway/defaults.js": {
+      "types": "./dist/gateway/defaults.d.ts",
+      "import": "./dist/gateway/defaults.js"
+    },
     "./gateway/rpc": {
       "types": "./dist/gateway/rpc/index.d.ts",
       "import": "./dist/gateway/rpc/index.js"
