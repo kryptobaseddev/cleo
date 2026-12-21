@@ -40,10 +40,13 @@ import {
   enrollOwner,
   judgeOwnerState,
   ownerEnrollmentStatus,
+  ownerKey,
+  projectKey,
   readDefaultBranchOwnerSettings,
   resolveOverrideCap,
   setOwnerOverrideCap,
   verifyOwnerAuthorityKey,
+  writeSealedOwnerSetting,
 } from '../override-cap-setting.js';
 import { grantOwnerApproval, listOwnerApprovals } from '../owner-approval.js';
 import { createOwnerAuthVerifier, OWNER_SESSION_MARK } from '../owner-override-auth.js';
@@ -732,5 +735,323 @@ describe('T15381 adversarial review bypass regressions (ctx_f9b57f06cb50)', () =
     });
     expect(await doctorOwnerCheck(root)).not.toMatchObject({ status: 'fail' });
     expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toBeUndefined();
+  });
+});
+
+describe('T15381 re-review regressions (ctx_a1613f978048)', () => {
+  it('finding 1 (double reset): unconfirmed resetFrom is sticky across repeated --reset calls and an unconfirmed key never signs a rotation', async () => {
+    const root = env.tempDir;
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    expect((await enrollOwner(root, ownerCaller('old-pw'))).ok).toBe(true);
+
+    // Delete both anchors -> first password-free reset creates unconfirmed K2.
+    rmSync(join(root, '.cleo', 'owner-settings.json'));
+    rmSync(join(home, 'owner-enrollments.json'));
+    expect(await enrollOwner(root, ownerCaller('k2-pw'), { reset: true })).toMatchObject({
+      ok: true,
+      unconfirmed: true,
+    });
+
+    // Second --reset proving K2 against itself MUST keep unconfirmed state sticky and MUST NOT attach a rotation signature.
+    expect(await enrollOwner(root, ownerCaller('k2-pw'), { reset: true })).toMatchObject({
+      ok: true,
+      unconfirmed: true,
+    });
+    const k3File = JSON.parse(
+      readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8'),
+    ) as {
+      ownerPubkey: string;
+      rotation?: unknown;
+    };
+    expect(k3File.rotation).toBeUndefined();
+    expect((await judgeOwnerState(root)).kind).toBe('unconfirmed');
+    expect(await verifyOwnerAuthorityKey(root, k3File.ownerPubkey)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+    expect((await computeBriefing(root, { scope: 'global' })).ownerAuthority).toMatchObject({
+      status: 'fail',
+      reason: 'unconfirmed',
+    });
+  });
+
+  it('finding 2a (two commits of same unsigned K2): whole-history check refuses even when tip and parent hold the same unsigned K2', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('k1-pw'))).ok).toBe(true);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c0: enroll K1');
+
+    // Unsigned K2 committed once, then touched again in a second commit with the same K2.
+    rmSync(join(root, '.cleo', 'owner-settings.json'));
+    rmSync(join(home, 'owner-enrollments.json'));
+    expect((await enrollOwner(root, ownerCaller('k2-pw'), { reset: true })).ok).toBe(true);
+    const k2 = readPubkey(root);
+    const gPath = join(home, 'owner-enrollments.json');
+    const gJson = JSON.parse(readFileSync(gPath, 'utf-8')) as {
+      projects: Record<string, Record<string, unknown>>;
+    };
+    for (const rec of Object.values(gJson.projects)) delete rec['resetFrom'];
+    writeFileSync(gPath, JSON.stringify(gJson));
+
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c1: unsigned K2');
+    // Second commit with same K2 (different timestamp) would fool a naive `git log -n 2` check!
+    const f = JSON.parse(readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8')) as {
+      enrolledAt: string;
+    };
+    f.enrolledAt = new Date(Date.now() + 1000).toISOString();
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), JSON.stringify(f));
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c2: repeat K2');
+
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+  });
+
+  it('finding 2b (corrupt intermediate commit): whole-history check fails closed as tampered', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('k1-pw'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    const k1Bytes = readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8');
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c0: enroll K1');
+
+    // Corrupt intermediate commit, then restore K1.
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), '{corrupt json');
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c1: corrupt');
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), k1Bytes);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c2: restore K1');
+
+    expect((await judgeOwnerState(root)).kind).toBe('tampered');
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+  });
+
+  it('finding 2c (unconfirmed K2->K3 chain): a signed K2->K3 rotation cannot launder an earlier unsigned K1->K2 jump', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('k1-pw'))).ok).toBe(true);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c0: enroll K1');
+
+    // Commit unsigned K2 at c1.
+    rmSync(join(root, '.cleo', 'owner-settings.json'));
+    rmSync(join(home, 'owner-enrollments.json'));
+    expect((await enrollOwner(root, ownerCaller('k2-pw'), { reset: true })).ok).toBe(true);
+    const k2File = JSON.parse(
+      readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8'),
+    ) as {
+      ownerPubkey: string;
+      salt: string;
+    };
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c1: unsigned K2');
+    const c1Sha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf-8',
+    }).trim();
+
+    // Forge a valid signature from K2 -> K3 bound to c1Sha and commit K3 at c2.
+    const { signAuditLine } = await import('../../identity/cleo-identity.js');
+    const k2Signer = await ownerKey('k2-pw', k2File.salt);
+    const k3Salt = '22'.repeat(16);
+    const k3Signer = await ownerKey('k3-pw', k3Salt);
+    const enrolledAt = new Date().toISOString();
+    const payload = JSON.stringify({
+      kind: 'owner-key-rotation',
+      project: projectKey(root),
+      previousOwnerPubkey: k2File.ownerPubkey,
+      ownerPubkey: k3Signer.pubkeyHex,
+      previousCommit: c1Sha,
+      salt: k3Salt,
+      enrolledAt,
+    });
+    const { sig } = await signAuditLine(k2Signer, payload);
+    const k3Json = {
+      schemaVersion: 1,
+      ownerPubkey: k3Signer.pubkeyHex,
+      salt: k3Salt,
+      settings: {},
+      enrolledAt,
+      sessionId: 'ses_k3',
+      tty: null,
+      parent: null,
+      rotation: {
+        previousOwnerPubkey: k2File.ownerPubkey,
+        previousCommit: c1Sha,
+        previousKeySig: sig,
+      },
+    };
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), JSON.stringify(k3Json));
+    const gPath = join(home, 'owner-enrollments.json');
+    const gJson = JSON.parse(readFileSync(gPath, 'utf-8')) as {
+      projects: Record<string, Record<string, unknown>>;
+    };
+    for (const rec of Object.values(gJson.projects)) {
+      rec['ownerPubkey'] = k3Signer.pubkeyHex;
+      rec['salt'] = k3Salt;
+      delete rec['resetFrom'];
+    }
+    writeFileSync(gPath, JSON.stringify(gJson));
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c2: K2->K3 signed');
+
+    // Whole-history walk stops at unsigned c1 (K1->K2) -> MUST REFUSE K3!
+    expect(await verifyOwnerAuthorityKey(root, k3Signer.pubkeyHex)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+  });
+
+  it('finding 2d (replay attack): replaying an old K1->K2 rotation blob after a later commit fails previousCommit binding', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    expect((await enrollOwner(root, ownerCaller('k1-pw'))).ok).toBe(true);
+    const k1Bytes = readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8');
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c0: enroll K1');
+
+    // Valid signed rotation K1 -> K2 at c1.
+    expect((await enrollOwner(root, ownerCaller('k1-pw'), { reset: true })).ok).toBe(true);
+    const k2 = readPubkey(root);
+    const k2Bytes = readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8');
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c1: signed K1->K2');
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({ ok: true, ownerPubkey: k2 });
+
+    // Replay old K1 at c2, then replay old K1->K2 blob at c3 (whose previousCommit points to c0, not c2!).
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), k1Bytes);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c2: replay K1');
+    writeFileSync(join(root, '.cleo', 'owner-settings.json'), k2Bytes);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'c3: replay K1->K2');
+
+    expect(await verifyOwnerAuthorityKey(root, k2)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+    expect(await doctorOwnerCheck(root)).toMatchObject({ status: 'fail' });
+  });
+
+  it('finding 3 (never trust .cleo/config.json git.defaultBranch): ignores config.json and fails closed when origin has only origin/evil', async () => {
+    const root = env.tempDir;
+    originDir = mkdtempSync(join(tmpdir(), 't15381-origin-cfg-'));
+    git(originDir, 'init', '-q', '--bare', '-b', 'main');
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'remote', 'add', 'origin', originDir);
+
+    expect((await enrollOwner(root, ownerCaller('owner-secret'))).ok).toBe(true);
+    const k1 = readPubkey(root);
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1 on main');
+    git(root, 'push', '-q', 'origin', 'main');
+
+    // Push an evil branch to origin with a forged K2, delete origin/HEAD, and edit .cleo/config.json to point at evil.
+    git(root, 'checkout', '-q', '-b', 'evil');
+    writeFileSync(
+      join(root, '.cleo', 'owner-settings.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        ownerPubkey: 'aa'.repeat(32),
+        salt: '00'.repeat(16),
+        settings: {},
+        enrolledAt: new Date().toISOString(),
+        sessionId: 'ses_evil',
+        tty: null,
+        parent: null,
+      }),
+    );
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'forged K2 on evil');
+    git(root, 'push', '-q', 'origin', 'evil');
+    git(root, 'checkout', '-q', 'main');
+    writeFileSync(
+      join(root, '.cleo', 'config.json'),
+      JSON.stringify({ git: { defaultBranch: 'evil' } }),
+    );
+
+    // Must resolve origin/main (K1), NEVER origin/evil from editable .cleo/config.json!
+    expect(readDefaultBranchOwnerSettings(root)).toMatchObject({
+      state: 'present',
+      ref: 'origin/main',
+      ownerPubkey: k1,
+    });
+
+    // If origin/main is absent and only origin/evil exists, MUST return invalid (FAIL), never consult config.json.
+    git(root, 'update-ref', '-d', 'refs/remotes/origin/main');
+    expect(readDefaultBranchOwnerSettings(root)).toMatchObject({ state: 'invalid' });
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_SETTINGS_TAMPERED',
+    });
+  });
+
+  it('finding 4 (unpushed origin + readSettings preserves rotation): owner can enroll in an unpushed origin repo and sealing preserves rotation', async () => {
+    const root = env.tempDir;
+    originDir = mkdtempSync(join(tmpdir(), 't15381-unpushed-origin-'));
+    git(originDir, 'init', '-q', '--bare', '-b', 'main');
+    git(root, 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README.md'), 'seed\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-q', '-m', 'local seed commit before first push');
+    git(root, 'remote', 'add', 'origin', originDir);
+
+    // Unenrolled repo with an unpushed origin must NOT falsely fail doctor.
+    expect(await doctorOwnerCheck(root)).not.toMatchObject({ status: 'fail' });
+
+    // Owner can perform first enroll before pushing; stays unconfirmed until committed and pushed to origin/main.
+    const first = await enrollOwner(root, ownerCaller('owner-pw'));
+    expect(first).toMatchObject({ ok: true, unconfirmed: true });
+    const k1 = readPubkey(root);
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({
+      ok: false,
+      code: 'E_OWNER_ENROLLMENT_UNCONFIRMED',
+    });
+
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'enroll K1');
+    git(root, 'push', '-q', '-u', 'origin', 'main');
+    expect(await verifyOwnerAuthorityKey(root, k1)).toMatchObject({ ok: true, ownerPubkey: k1 });
+
+    // Rotate K1 -> K2 (signed), seal a setting BEFORE committing, and verify rotation is preserved!
+    expect((await enrollOwner(root, ownerCaller('owner-pw'), { reset: true })).ok).toBe(true);
+    const k2Before = JSON.parse(
+      readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8'),
+    ) as {
+      ownerPubkey: string;
+      salt: string;
+      rotation?: { previousOwnerPubkey: string; previousCommit: string; previousKeySig: string };
+    };
+    expect(k2Before.rotation).toBeDefined();
+    const k2Signer = await ownerKey('owner-pw', k2Before.salt);
+    await writeSealedOwnerSetting(root, 'release.authorizationRevocations', 1, k2Signer);
+
+    const k2After = JSON.parse(
+      readFileSync(join(root, '.cleo', 'owner-settings.json'), 'utf-8'),
+    ) as {
+      rotation?: { previousOwnerPubkey: string; previousCommit: string; previousKeySig: string };
+    };
+    expect(k2After.rotation).toEqual(k2Before.rotation);
+
+    // Committing and pushing the sealed+rotated file still passes whole-history verification.
+    git(root, 'add', '.cleo/owner-settings.json');
+    git(root, 'commit', '-q', '-m', 'signed K1->K2 with sealed setting');
+    git(root, 'push', '-q', 'origin', 'main');
+    expect(await verifyOwnerAuthorityKey(root, k2Before.ownerPubkey)).toMatchObject({
+      ok: true,
+      ownerPubkey: k2Before.ownerPubkey,
+    });
   });
 });
