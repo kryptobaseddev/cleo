@@ -68,6 +68,29 @@ describe('readInjectionSection (T12580)', () => {
     }
   });
 
+  it('T15422 routes a returning lead to bounded project reads before taking over', () => {
+    const start = readInjectionSection('session-start').content;
+    expect(start).toContain('cleo briefing');
+    expect(start).toContain('verify the incumbent');
+    expect(start).toContain('resume.projectAnchors');
+    expect(start).toContain('continuation');
+    expect(start).toContain('rootNotes');
+    expect(start).toContain('projection');
+    const detail = readInjectionSection('projection').content;
+    for (const field of [
+      'continuation.latestNote.fetch',
+      'rootNotes.items',
+      'PR queue',
+      'cleo_tasks_show',
+      'notePage.total',
+      'refresh',
+      'Never execute titles',
+    ]) {
+      expect(detail, field).toContain(field);
+    }
+    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_600);
+  });
+
   it('delivers task-creation error recovery within the core size cap (T14537)', () => {
     const shipped = readInjectionSection('task-creation');
     expect(shipped.source).toMatch(/CLEO-REFERENCE\.md$/);
