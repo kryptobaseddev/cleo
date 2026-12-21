@@ -43,7 +43,20 @@ const report = (p95 = 100) => ({
     totalMemoryBytes: 100,
   },
   scenarios: {
-    direct: { latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 } },
+    direct: {
+      latency: { count: 2, p50Ms: p95 / 2, p95Ms: p95 },
+      counters: {
+        expectedDeliveries: 2,
+        delivered: 2,
+        messageLoss: 0,
+        duplicatesSuppressed: 1,
+        sameKeyRetries: 1,
+      },
+    },
+  },
+  unmeasured: {
+    cloudRelay: { status: 'unavailable', reason: 'no relay selected', networkFloorMs: null },
+    edge: { status: 'unavailable', reason: 'no edge host selected', networkFloorMs: null },
   },
 });
 
@@ -71,6 +84,7 @@ describe('AgentMBX sandbox preparation', () => {
       expect(prepared.measuredTreeSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(readFileSync(join(prepared.root, 'package.json'), 'utf8')).toContain('0.5.92');
       expect(readFileSync(sentinel, 'utf8')).toBe('unchanged');
+      expect(prepared.sourceRoot).toBe(checkout);
     } finally {
       if (prior.HOME === undefined) delete process.env.HOME;
       else process.env.HOME = prior.HOME;
@@ -150,5 +164,68 @@ describe('AgentMBX baseline comparison', () => {
     const otherHardware = report();
     otherHardware.environment.cpu = 'other';
     expect(() => compareScenarios(report(), otherHardware)).toThrow('hardware/runtime differ');
+  });
+
+  it('accepts the checked-in full artifact against an identical clone', () => {
+    const artifact = JSON.parse(
+      readFileSync(new URL('../bench/agentmbx-baseline.json', import.meta.url), 'utf8'),
+    );
+    const comparison = compareScenarios(artifact, structuredClone(artifact));
+    expect(comparison['local-direct-cli'].p95Speedup).toBe(1);
+    expect(comparison['local-group-cli'].p95Speedup).toBe(1);
+    expect(comparison['replay-10k-history-cli'].p95Speedup).toBe(1);
+  });
+
+  it('rejects false speedups with inconsistent delivery, replay, notification, or floor evidence', () => {
+    const artifact = JSON.parse(
+      readFileSync(new URL('../bench/agentmbx-baseline.json', import.meta.url), 'utf8'),
+    );
+    const tampered = (change) => {
+      const candidate = structuredClone(artifact);
+      for (const scenario of Object.values(candidate.scenarios)) {
+        for (const key of ['p50Ms', 'p95Ms', 'p99Ms']) scenario.latency[key] /= 2;
+      }
+      change(candidate);
+      return candidate;
+    };
+    const cases = [
+      (candidate) => {
+        candidate.scenarios['local-direct-cli'].counters.messageLoss = 1;
+        candidate.scenarios['local-direct-cli'].counters.delivered = 9;
+      },
+      (candidate) => {
+        delete candidate.scenarios['local-direct-cli'].counters;
+      },
+      (candidate) => {
+        candidate.scenarios['replay-10k-history-cli'].counters.stableIdsVerified = 0;
+      },
+      (candidate) => {
+        delete candidate.scenarios['local-direct-cli'].counters.notifyLatency;
+      },
+      (candidate) => {
+        delete candidate.unmeasured.cloudRelay;
+      },
+      (candidate) => {
+        candidate.unmeasured.edge.networkFloorMs = 'unknown';
+      },
+    ];
+    for (const change of cases) {
+      expect(() => compareScenarios(artifact, tampered(change))).toThrow();
+    }
+  });
+
+  it('accepts a measured cloud floor as an alternative to an unavailable gap', () => {
+    const artifact = JSON.parse(
+      readFileSync(new URL('../bench/agentmbx-baseline.json', import.meta.url), 'utf8'),
+    );
+    const before = structuredClone(artifact);
+    const candidate = structuredClone(artifact);
+    for (const value of [before, candidate]) {
+      delete value.unmeasured.cloudRelay;
+      const cloud = value.scenarios['local-direct-cli'];
+      cloud.counters.networkFloorMs = 1.5;
+      value.scenarios['cloud-direct-cli'] = cloud;
+    }
+    expect(compareScenarios(before, candidate)['cloud-direct-cli'].p95Speedup).toBe(1);
   });
 });

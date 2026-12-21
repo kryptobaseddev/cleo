@@ -64,6 +64,7 @@ export function compareScenarios(baseline, candidate) {
     if (report.valid !== true || report.schema !== SCHEMA) {
       throw new Error('both reports must be valid cleo.agentmbx-baseline/v1 results');
     }
+    validateCoverage(report);
   }
   const workload = (report) => {
     const { runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
@@ -125,6 +126,81 @@ export function auditReplay(messages, expectedBodies) {
   if (missing.length)
     throw new Error(`replay dropped ${missing.length} message(s), starting with ${missing[0]}`);
   return { stableIdsVerified: seen.size, exactBodiesVerified: seen.size };
+}
+
+function validateCoverage(report) {
+  const configuration = report.configuration ?? {};
+  for (const [name, scenario] of Object.entries(report.scenarios ?? {})) {
+    const counters = scenario?.counters ?? {};
+    if (name.endsWith('-direct-cli') || name.endsWith('-group-cli')) {
+      const recipients = name.endsWith('-group-cli') ? 2 : 1;
+      if (
+        counters.expectedDeliveries !== configuration.runs * recipients ||
+        counters.delivered !== counters.expectedDeliveries ||
+        counters.messageLoss !== 0 ||
+        counters.duplicatesSuppressed !== 1 ||
+        counters.sameKeyRetries !== 1
+      ) {
+        throw new Error(`${name} lacks complete delivery, loss, and retry evidence`);
+      }
+      if (
+        name === 'local-direct-cli' &&
+        (counters.notifyLatency?.count !== configuration.runs || counters.notifyUnavailable !== 0)
+      ) {
+        throw new Error('local direct comparison lacks equivalent notification coverage');
+      }
+    }
+    if (name.startsWith('cloud-') || name.startsWith('edge-')) {
+      if (!Number.isFinite(counters.networkFloorMs) || counters.networkFloorMs < 0) {
+        throw new Error(`${name} lacks a measured network floor`);
+      }
+    }
+    if (name === 'replay-10k-history-cli') {
+      const replayMessages = configuration.history + configuration.runs + 1;
+      if (
+        counters.history !== configuration.history ||
+        counters.replayMessages !== replayMessages ||
+        counters.stableIdsVerified !== replayMessages ||
+        counters.exactBodiesVerified !== replayMessages ||
+        counters.requiredFactsVerified !== configuration.history ||
+        counters.stableIdRetrieved !== true ||
+        counters.requiredFactRetained !== true ||
+        !Number.isSafeInteger(scenario?.resources?.inputTokens)
+      ) {
+        throw new Error(
+          'replay comparison lacks complete stable-ID, content, recall, or token evidence',
+        );
+      }
+    }
+    if (name === 'ack-cli' && counters.acknowledged !== true) {
+      throw new Error('acknowledgement evidence is missing');
+    }
+    if (
+      name === 'restart-recovery-cli' &&
+      (counters.messagePreserved !== true || counters.acknowledgementPersisted !== true)
+    ) {
+      throw new Error('restart recovery evidence is missing');
+    }
+  }
+  for (const [gapName, prefix] of [
+    ['cloudRelay', 'cloud-'],
+    ['edge', 'edge-'],
+  ]) {
+    const measured = Object.keys(report.scenarios ?? {}).some((name) => name.startsWith(prefix));
+    const gap = report.unmeasured?.[gapName];
+    if (!measured && !gap) throw new Error(`${gapName} has neither measured scenarios nor a gap`);
+    if (gap) {
+      const floor = gap.networkFloorMs;
+      if (
+        gap.status !== 'unavailable' ||
+        typeof gap.reason !== 'string' ||
+        !gap.reason.trim() ||
+        !(floor === null || (Number.isFinite(floor) && floor >= 0))
+      ) {
+        throw new Error(`${gapName} has an invalid unavailable/network-floor contract`);
+      }
+    }
+  }
 }
 
 function parseOptions(argv) {
@@ -240,7 +316,7 @@ export async function prepareAgentMbx(sandbox) {
   const env = { ...process.env, HOME: sandboxHome, NPM_CONFIG_CACHE: join(sandbox, 'npm-cache') };
   delete env.AGENTMBX_DEV;
   const root = join(sandbox, 'agentmbx');
-  let sourceRoot = checkout ? resolve(checkout) : root;
+  const sourceRoot = checkout ? resolve(checkout) : root;
   let registry = { integrity: null, shasum: null };
   if (!checkout) {
     const answer = await runProcess(
@@ -280,7 +356,6 @@ export async function prepareAgentMbx(sandbox) {
     for (const directory of ['bin', 'src']) {
       cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
     }
-    sourceRoot = root;
   }
   return {
     root,
