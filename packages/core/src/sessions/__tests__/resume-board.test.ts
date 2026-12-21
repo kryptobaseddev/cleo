@@ -326,7 +326,8 @@ describe('T15342: verify ownership before offering a restart', () => {
   });
   it('refuses ambiguous expiry and a still-live lease even when the holder row says ended', async () => {
     const db = getNativeTasksDb(root)!;
-    for (const lease of [null, 'bad', FUTURE]) {
+    // The store accepts a date without a time, which cannot prove the expiry instant.
+    for (const lease of [null, '2026-01-02', FUTURE]) {
       db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(lease);
       const board = await computeResumeBoard(root, { ...options, state: 'paused', limit: 1 });
       expect(board.tasks.items[0]).toMatchObject({
