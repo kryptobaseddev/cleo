@@ -60,6 +60,7 @@ function data(stdout) {
 
 /** Use the installed writer to create one focused and one ready task. */
 function seed(run, env) {
+  run(['init', '--name', 'warm-benchmark']);
   const session = data(run(['session', 'start', '--scope', 'global', '--name', 'Warm benchmark']));
   assert.match(session.id, /^ses_/);
   env.CLEO_SESSION_ID = session.id;
@@ -264,9 +265,21 @@ async function benchmark(root, dir, report) {
       .replace(/"timestamp":"[^"]+"/g, '"timestamp":"<ts>"')
       .replace(/"duration_ms":\d+/g, '"duration_ms":0');
   const showActiveId = reads[0][0][1];
+  const cleanNativeEnv = (base) => {
+    const out = { ...base };
+    delete out.CLEO_ROOT;
+    delete out.CLEO_PROJECT_ROOT;
+    delete out.CLEO_DIR;
+    delete out.CLEO_WORKTREE_ROOT;
+    return out;
+  };
   const showParityOpts = {
     ...options,
-    env: { ...env, CLEO_EXECUTION_SESSION_ID: 'warm-bench-show-exec', CLEO_WARM: '0' },
+    env: cleanNativeEnv({
+      ...env,
+      CLEO_EXECUTION_SESSION_ID: 'warm-bench-show-exec',
+      CLEO_WARM: '0',
+    }),
   };
   for (const args of [
     ['show', showActiveId],
@@ -341,7 +354,7 @@ async function benchmark(root, dir, report) {
   const [showArgs, verifyShow] = reads[0];
   const nativeOnlyOpts = {
     ...options,
-    env: { ...env, CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0', CLEO_NATIVE: '1' },
+    env: cleanNativeEnv({ ...env, CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0', CLEO_NATIVE: '1' }),
   };
   const nativeShowLauncherMs = (() => {
     const samples = [];

@@ -339,6 +339,7 @@ name = "cleo-warm-client"
 version = "2026.5.105"
 dependencies = [
  "cleo-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "uuid",

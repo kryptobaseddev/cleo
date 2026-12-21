@@ -7,12 +7,16 @@
  *   byte-identical to the real Node CLI path (after normalizing `requestId`,
  *   `timestamp`, and `duration_ms`) on a fixture store AND on a temp copy of a
  *   real store (when available), covering MVI `_withheld`, hoisted `acRows`,
- *   withheld-field `--field` promotion (T12108), archived tasks, and not-found.
+ *   withheld-field `--field` promotion (T12108), archived tasks, not-found,
+ *   pointer-miss fallback, unicode, large descriptions, and relations +
+ *   verification + evidence.
  * - AC3: strictly read-only open (no writes, no WAL checkpoint, works on a
- *   0444 read-only DB file), and clean fallback to Node on every fallback
- *   reason: unsupported verb, unsupported flag, schema version mismatch
- *   (behind AND ahead), missing/unloadable binary, `CLEO_NATIVE=0`, and
- *   native error (corrupt DB / malformed task ID).
+ *   0444 read-only DB file, respects `<dbPath>.restoring` before/after open
+ *   without creating `-shm`), narrow provable project resolution (falls back on
+ *   env overrides, linked/bare worktrees, tombstones, invalid roots), exact
+ *   known migration set (rejects missing, future, NULL-name, and non-timestamp
+ *   migrations), structured/malformed acceptance gate fallback, session-binding
+ *   fallback, missing/unloadable binary, `CLEO_NATIVE=0`, and native errors.
  *
  * @task T15412
  * @epic T15357
@@ -25,7 +29,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -54,9 +60,11 @@ function normalizeEnvelope(stdout: string): string {
 function resolveNativeBinary(): string | null {
   const exe = process.platform === 'win32' ? 'cleo-warm.exe' : 'cleo-warm';
   const candidates = [
+    process.env.CLEO_TEST_NATIVE_BIN,
     process.env.CLEO_NATIVE_BIN,
     join(REPO_ROOT, 'target/release', exe),
     join(REPO_ROOT, 'target/debug', exe),
+    join(BIN_DIR, 'native', `warm-${process.platform}-${process.arch}`, exe),
   ].filter((p): p is string => Boolean(p));
   for (const c of candidates) {
     if (existsSync(c)) return c;
@@ -64,22 +72,42 @@ function resolveNativeBinary(): string | null {
   return null;
 }
 
-/** Locate a runnable Node CLI invocation (PR dist build first, else `cleo` on PATH). */
-function resolveNodeCli(): { cmd: string; prefixArgs: string[] } | null {
+/** Locate a runnable Node CLI invocation and its `bin/` directory for real fallback tests. */
+function resolveNodeCli(): { cmd: string; prefixArgs: string[]; directBinDir: string } | null {
   const distEntry = join(CLEO_PKG_ROOT, 'dist/cli/index.js');
   if (existsSync(distEntry)) {
     return {
       cmd: process.execPath,
       prefixArgs: ['--disable-warning=ExperimentalWarning', join(BIN_DIR, 'cleo.js')],
+      directBinDir: BIN_DIR,
     };
   }
-  const probe = spawnSync('cleo', ['--version'], {
-    env: { ...process.env, CLEO_WARM: '0', CLEO_NATIVE: '0' },
-    encoding: 'utf8',
-    timeout: 15_000,
-  });
-  if (probe.status === 0) {
-    return { cmd: 'cleo', prefixArgs: [] };
+  const npmRoot = spawnSync('npm', ['root', '-g'], { encoding: 'utf8', timeout: 5_000 });
+  if (npmRoot.status === 0) {
+    const globalBinDir = join(npmRoot.stdout.trim(), '@cleocode/cleo/bin');
+    const globalCleoJs = join(globalBinDir, 'cleo.js');
+    if (existsSync(globalCleoJs)) {
+      return {
+        cmd: process.execPath,
+        prefixArgs: ['--disable-warning=ExperimentalWarning', globalCleoJs],
+        directBinDir: globalBinDir,
+      };
+    }
+  }
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const which = spawnSync(whichCmd, ['cleo'], { encoding: 'utf8', timeout: 5_000 });
+  const installedBin = which.status === 0 ? which.stdout.trim().split(/\r?\n/)[0] : '';
+  if (installedBin && existsSync(installedBin)) {
+    const resolvedBin = realpathSync(installedBin);
+    const installedDir = dirname(resolvedBin);
+    const cleoJs = join(installedDir, 'cleo.js');
+    if (existsSync(cleoJs)) {
+      return {
+        cmd: process.execPath,
+        prefixArgs: ['--disable-warning=ExperimentalWarning', cleoJs],
+        directBinDir: installedDir,
+      };
+    }
   }
   return null;
 }
@@ -104,6 +132,16 @@ function resolveRealStoreDb(): string | null {
 const nativeBin = resolveNativeBinary();
 const nodeCli = resolveNodeCli();
 const posix = process.platform !== 'win32';
+const requireNativeParity = process.env.CLEO_TEST_REQUIRE_NATIVE_PARITY === '1';
+
+describe('native parity CI guard (T15412)', () => {
+  it('never skips native parity tests when CLEO_TEST_REQUIRE_NATIVE_PARITY=1', () => {
+    if (!requireNativeParity) return;
+    expect(posix, 'CI native parity requires a POSIX runner').toBe(true);
+    expect(nativeBin, 'CLEO_TEST_NATIVE_BIN or built cleo-warm binary must exist').not.toBeNull();
+    expect(nodeCli, 'Built packages/cleo/dist/cli/index.js must exist').not.toBeNull();
+  });
+});
 
 describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
   'native read-only cleo show parity and safety (T15412)',
@@ -112,41 +150,39 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
     let fixtureProject = '';
     let fixtureHome = '';
     let fakeNodeDir = '';
+    let realNodeDir = '';
     let activeTaskId = '';
     let archivedTaskId = '';
+    let unicodeTaskId = '';
+    let largeDescTaskId = '';
+    let richTaskId = '';
+    let evidencedTaskId = '';
+    let malformedGateTaskId = '';
     let sessionId = '';
 
-    function baseEnv(
-      project: string,
-      home: string,
-      extra: Record<string, string> = {},
-    ): NodeJS.ProcessEnv {
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
+    /**
+     * Minimal isolated environment with NO project-override vars (`CLEO_ROOT`,
+     * `CLEO_DIR`, `CLEO_PROJECT_ROOT`, `CLEO_WORKTREE_ROOT`) and NO leaked
+     * terminal/provider/CI session-binding vars (`GITHUB_RUN_ID`, `TMUX_PANE`,
+     * `TERM_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLEO_AGENT_ID`, etc.).
+     */
+    function baseEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+      return {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        LANG: 'C.UTF-8',
+        TZ: 'UTC',
         HOME: home,
         XDG_DATA_HOME: join(home, 'xdg-data'),
         XDG_CONFIG_HOME: join(home, 'xdg-config'),
         XDG_CACHE_HOME: join(home, 'xdg-cache'),
+        XDG_STATE_HOME: join(home, 'xdg-state'),
         CLEO_HOME: join(home, 'cleo-home'),
-        CLEO_ROOT: project,
-        CLEO_PROJECT_ROOT: project,
-        CLEO_DIR: join(project, '.cleo'),
         CLEO_WARM: '0',
         CLEO_WARM_AUTOSTART: '0',
         CLEO_NO_UPDATE_NOTICE: '1',
         CLEO_EXECUTION_SESSION_ID: 't15412-parity-exec',
+        ...extra,
       };
-      delete env.CLEO_WORKTREE_ROOT;
-      delete env.CLEO_SESSION_ID;
-      delete env.CLEO_SESSION;
-      delete env.CLAUDE_SESSION_ID;
-      delete env.AIDER_SESSION_ID;
-      delete env.CLEO_ORIGIN_SESSION_ID;
-      delete env.CLEO_SESSION_ORIGIN_ID;
-      delete env.CLEO_AGENT_ID;
-      delete env.CLEO_SESSION_GRADE;
-      delete env.CLEO_FORMAT;
-      return { ...env, ...extra };
     }
 
     function runNode(
@@ -158,7 +194,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const cli = nodeCli as NonNullable<typeof nodeCli>;
       return spawnSync(cli.cmd, [...cli.prefixArgs, ...args], {
         cwd: project,
-        env: baseEnv(project, home, { CLEO_NATIVE: '0', ...extraEnv }),
+        env: baseEnv(home, { CLEO_NATIVE: '0', ...extraEnv }),
         encoding: 'utf8',
         timeout: 30_000,
       });
@@ -172,11 +208,11 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
     ) {
       return spawnSync(nativeBin as string, args, {
         cwd: project,
-        env: baseEnv(project, home, {
+        env: baseEnv(home, {
           CLEO_NATIVE: '1',
           CLEO_WARM_DIRECT: BIN_DIR,
           // Fake `node` exits 91 so any unintended fallback fails immediately.
-          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? ''}`,
+          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           ...extraEnv,
         }),
         encoding: 'utf8',
@@ -192,9 +228,9 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
     ) {
       return spawnSync(nativeBin as string, args, {
         cwd: project,
-        env: baseEnv(project, home, {
+        env: baseEnv(home, {
           CLEO_WARM_DIRECT: BIN_DIR,
-          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? ''}`,
+          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           ...extraEnv,
         }),
         encoding: 'utf8',
@@ -202,17 +238,60 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       });
     }
 
+    /** Run `cleo-warm` with the real `node` on PATH so fallback paths execute end-to-end. */
+    function runNativeWithRealFallback(
+      project: string,
+      home: string,
+      args: string[],
+      extraEnv: Record<string, string> = {},
+    ) {
+      const cli = nodeCli as NonNullable<typeof nodeCli>;
+      return spawnSync(nativeBin as string, args, {
+        cwd: project,
+        env: baseEnv(home, {
+          CLEO_NATIVE: '1',
+          CLEO_WARM_DIRECT: cli.directBinDir,
+          PATH: `${realNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+          ...extraEnv,
+        }),
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+    }
+
+    /** Copy a seeded fixture store into a valid standalone project root (.git + project-info.json). */
+    function copySeededProject(name: string): string {
+      const dir = join(rootDir, name);
+      mkdirSync(join(dir, '.cleo'), { recursive: true });
+      mkdirSync(join(dir, '.git'), { recursive: true });
+      copyFileSync(join(fixtureProject, '.cleo/cleo.db'), join(dir, '.cleo/cleo.db'));
+      if (existsSync(join(fixtureProject, '.cleo/project-info.json'))) {
+        copyFileSync(
+          join(fixtureProject, '.cleo/project-info.json'),
+          join(dir, '.cleo/project-info.json'),
+        );
+      }
+      return dir;
+    }
+
     beforeAll(() => {
       rootDir = mkdtempSync(join(tmpdir(), 'cleo-t15412-'));
       fixtureProject = join(rootDir, 'project');
       fixtureHome = join(rootDir, 'home');
       fakeNodeDir = join(rootDir, 'fake-node');
+      realNodeDir = join(rootDir, 'real-node');
       mkdirSync(fixtureProject, { recursive: true });
+      mkdirSync(join(fixtureProject, '.git'), { recursive: true });
       mkdirSync(fixtureHome, { recursive: true });
       mkdirSync(fakeNodeDir, { recursive: true });
+      mkdirSync(realNodeDir, { recursive: true });
 
       // Fake `node` spy prints `FALLBACK:<args>` and exits 91.
       writeFileSync(join(fakeNodeDir, 'node'), '#!/bin/sh\necho "FALLBACK:$*"\nexit 91\n', {
+        mode: 0o755,
+      });
+      // Wrapper pinning the exact test-runner Node executable for real fallback parity checks.
+      writeFileSync(join(realNodeDir, 'node'), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, {
         mode: 0o755,
       });
 
@@ -326,17 +405,215 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       expect(archAddRes.status, archAddRes.stderr + archAddRes.stdout).toBe(0);
       archivedTaskId = archAddRes.stdout.trim();
 
-      // Mark as archived directly in the fixture DB so we cover archived status cleanly.
+      // Unicode task: CJK, 4-byte emoji surrogate pairs, accents, quotes, backslashes.
+      const unicodeRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--title',
+          '日本語タスク 🚀 café',
+          '--description',
+          'Unicode body: 漢字 · Ω · 🧪🚀✨ · "quoted" & \\backslash\\path\nSecond line — naïve résumé',
+          '--acceptance',
+          '基準一 🚀|Critère café',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(unicodeRes.status, unicodeRes.stderr + unicodeRes.stdout).toBe(0);
+      unicodeTaskId = unicodeRes.stdout.trim();
+
+      // Large description task (~20 KiB with newlines, tabs, quotes, backslashes, unicode).
+      const largeDesc = Array.from(
+        { length: 240 },
+        (_, i) =>
+          `Line ${i.toString().padStart(3, '0')}: "parity" \\t\t\\n check — 日本語 🚀 payload chunk ${'abcdefghij'.repeat(4)}`,
+      ).join('\n');
+      const largeRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--title',
+          'Large description parity task',
+          '--description',
+          largeDesc,
+          '--acceptance',
+          'Large description matches byte-for-byte',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(largeRes.status, largeRes.stderr + largeRes.stdout).toBe(0);
+      largeDescTaskId = largeRes.stdout.trim();
+
+      // Dependency + relations + verification task.
+      const depRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--title',
+          'Dependency target task',
+          '--description',
+          'Dependency target for relations/verification parity',
+          '--acceptance',
+          'Dep criterion',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(depRes.status, depRes.stderr + depRes.stdout).toBe(0);
+      const depTaskId = depRes.stdout.trim();
+
+      const richRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--depends',
+          depTaskId,
+          '--title',
+          'Relations and verification parity task',
+          '--description',
+          'Task with depends, relates, and verification payload',
+          '--acceptance',
+          'Relations AC|Verification AC',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(richRes.status, richRes.stderr + richRes.stdout).toBe(0);
+      richTaskId = richRes.stdout.trim();
+
+      const rel1 = runNode(
+        fixtureProject,
+        fixtureHome,
+        ['relates', 'add', richTaskId, activeTaskId, 'blocks', 'Blocks parity check'],
+        sEnv,
+      );
+      expect(rel1.status, rel1.stderr + rel1.stdout).toBe(0);
+      const rel2 = runNode(
+        fixtureProject,
+        fixtureHome,
+        ['relates', 'add', richTaskId, depTaskId, 'related', 'Related parity check'],
+        sEnv,
+      );
+      expect(rel2.status, rel2.stderr + rel2.stdout).toBe(0);
+
+      // Task with passed gate + evidence (triggers Node's offline gateStaleness fallback).
+      const evidencedRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--title',
+          'Evidenced verification task',
+          '--description',
+          'Has recorded passed gate evidence so native falls back to Node',
+          '--acceptance',
+          'Evidenced AC',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(evidencedRes.status, evidencedRes.stderr + evidencedRes.stdout).toBe(0);
+      evidencedTaskId = evidencedRes.stdout.trim();
+
+      // Task whose acceptance_json will be mutated to a malformed structured gate.
+      const malformedRes = runNode(
+        fixtureProject,
+        fixtureHome,
+        [
+          'add',
+          '--type',
+          'task',
+          '--parent',
+          epicId,
+          '--title',
+          'Malformed acceptance gate task',
+          '--description',
+          'Tests fallback on malformed stored acceptance gate',
+          '--acceptance',
+          'Placeholder AC',
+          '--field',
+          '/data/created/0',
+        ],
+        sEnv,
+      );
+      expect(malformedRes.status, malformedRes.stderr + malformedRes.stdout).toBe(0);
+      malformedGateTaskId = malformedRes.stdout.trim();
+
+      // Seed DB-only state transitions (archived status, non-passed verification JSON,
+      // passed-with-evidence verification JSON, and malformed acceptance gate),
+      // then checkpoint WAL so copies inherit all rows cleanly.
       const db = new DatabaseSync(join(fixtureProject, '.cleo/cleo.db'));
       db.prepare(
         "UPDATE tasks_tasks SET status = 'archived', archived_at = '2026-12-20T00:00:00.000Z' WHERE id = ?",
       ).run(archivedTaskId);
+      db.prepare('UPDATE tasks_tasks SET verification_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          passed: false,
+          round: 1,
+          gates: { implemented: false, testsPassed: false },
+          lastAgent: 'worker',
+          lastUpdated: '2026-12-21T00:00:00.000Z',
+          failureLog: [{ round: 1, gate: 'testsPassed', reason: 'initial test failure' }],
+        }),
+        richTaskId,
+      );
+      db.prepare('UPDATE tasks_tasks SET verification_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          passed: false,
+          round: 1,
+          gates: { implemented: true },
+          lastAgent: 'worker',
+          lastUpdated: '2026-12-21T00:00:00.000Z',
+          evidence: {
+            implemented: {
+              atoms: [{ kind: 'note', text: 'recorded evidence' }],
+              recordedAt: '2026-12-21T00:00:00.000Z',
+            },
+          },
+        }),
+        evidencedTaskId,
+      );
+      db.prepare('UPDATE tasks_tasks SET acceptance_json = ? WHERE id = ?').run(
+        JSON.stringify([{ kind: 'test', description: 'missing required command and expect' }]),
+        malformedGateTaskId,
+      );
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       db.close();
-    }, 60_000);
+    }, 90_000);
 
     afterAll(() => {
       if (rootDir) {
-        // Restore write permissions on any chmod 0444 test files before cleanup.
         try {
           const roDb = join(rootDir, 'ro-project/.cleo/cleo.db');
           if (existsSync(roDb)) chmodSync(roDb, 0o644);
@@ -347,7 +624,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       }
     });
 
-    it('AC1: matches Node byte-for-byte on fixture store (MVI, --full, --field, withheld, archived, not-found)', () => {
+    it('AC1: matches Node byte-for-byte on fixture store (MVI, --full, --field, withheld, archived, not-found, unicode, large-description, relations/verification)', () => {
       const sEnv = { CLEO_SESSION_ID: sessionId };
       const cases: Array<{ label: string; args: string[]; expectedExit: number }> = [
         { label: 'MVI default', args: ['show', activeTaskId], expectedExit: 0 },
@@ -375,6 +652,49 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         { label: 'archived MVI', args: ['show', archivedTaskId], expectedExit: 0 },
         { label: 'archived --full', args: ['show', archivedTaskId, '--full'], expectedExit: 0 },
         { label: 'not-found', args: ['show', 'T999999'], expectedExit: 4 },
+        { label: 'unicode MVI', args: ['show', unicodeTaskId], expectedExit: 0 },
+        { label: 'unicode --full', args: ['show', unicodeTaskId, '--full'], expectedExit: 0 },
+        {
+          label: 'unicode --field title',
+          args: ['show', unicodeTaskId, '--field', '/data/task/title'],
+          expectedExit: 0,
+        },
+        {
+          label: 'unicode --field description',
+          args: ['show', unicodeTaskId, '--field', '/data/task/description'],
+          expectedExit: 0,
+        },
+        { label: 'large description MVI', args: ['show', largeDescTaskId], expectedExit: 0 },
+        {
+          label: 'large description --full',
+          args: ['show', largeDescTaskId, '--full'],
+          expectedExit: 0,
+        },
+        {
+          label: 'large description --field',
+          args: ['show', largeDescTaskId, '--field', '/data/task/description'],
+          expectedExit: 0,
+        },
+        {
+          label: 'relations + verification MVI',
+          args: ['show', richTaskId],
+          expectedExit: 0,
+        },
+        {
+          label: 'relations + verification --full',
+          args: ['show', richTaskId, '--full'],
+          expectedExit: 0,
+        },
+        {
+          label: 'relations --field',
+          args: ['show', richTaskId, '--field', '/data/task/relates'],
+          expectedExit: 0,
+        },
+        {
+          label: 'verification --field',
+          args: ['show', richTaskId, '--field', '/data/task/verification'],
+          expectedExit: 0,
+        },
       ];
 
       for (const tc of cases) {
@@ -391,31 +711,74 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       }
     });
 
+    it('AC1: matches Node byte-for-byte via clean fallback on pointer-miss, passed-evidence staleness, and malformed acceptance gate', () => {
+      const sEnv = { CLEO_SESSION_ID: sessionId };
+      const fallbackParityCases: Array<{ label: string; args: string[] }> = [
+        {
+          label: 'pointer-miss',
+          args: ['show', activeTaskId, '--field', '/data/task/doesNotExist'],
+        },
+        {
+          label: 'passed gate with evidence (offline gateStaleness)',
+          args: ['show', evidencedTaskId, '--full'],
+        },
+        {
+          label: 'malformed structured acceptance gate (converters.ts:183)',
+          args: ['show', malformedGateTaskId],
+        },
+      ];
+
+      for (const tc of fallbackParityCases) {
+        // Prove the native binary delegates to Node rather than guessing.
+        const spyRes = runNativeWithFallbackSpy(fixtureProject, fixtureHome, tc.args, {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+        });
+        expect(spyRes.status, `${tc.label} must fall back to Node`).toBe(91);
+
+        // Prove end-to-end output with real Node fallback is byte-identical.
+        const nodeRes = runNode(fixtureProject, fixtureHome, tc.args, sEnv);
+        const endToEndRes = runNativeWithRealFallback(fixtureProject, fixtureHome, tc.args, sEnv);
+        expect(endToEndRes.status, `${tc.label} exit parity`).toBe(nodeRes.status);
+        expect(normalizeEnvelope(endToEndRes.stdout), `${tc.label} stdout parity`).toBe(
+          normalizeEnvelope(nodeRes.stdout),
+        );
+      }
+    }, 60_000);
+
     it('AC1: matches Node byte-for-byte on a temp copy of the real store when present', () => {
       const realDb = resolveRealStoreDb();
       if (!realDb) return;
 
       const copyProject = join(rootDir, 'real-copy');
       mkdirSync(join(copyProject, '.cleo'), { recursive: true });
+      mkdirSync(join(copyProject, '.git'), { recursive: true });
       copyFileSync(realDb, join(copyProject, '.cleo/cleo.db'));
       for (const suffix of ['-wal', '-shm']) {
         if (existsSync(`${realDb}${suffix}`)) {
           copyFileSync(`${realDb}${suffix}`, join(copyProject, `.cleo/cleo.db${suffix}`));
         }
       }
+      const realInfo = join(dirname(realDb), 'project-info.json');
+      if (existsSync(realInfo)) {
+        copyFileSync(realInfo, join(copyProject, '.cleo/project-info.json'));
+      }
 
-      // Pick one active/pending task and one archived task from the copied DB.
+      // Pick one active/pending task (without structured acceptance gates or recorded pass)
+      // and one archived task from the copied DB.
       const db = new DatabaseSync(join(copyProject, '.cleo/cleo.db'), { readOnly: true });
       const sampleOpen = db
         .prepare(
-          "SELECT id FROM tasks_tasks WHERE status IN ('pending', 'active') AND (verification_json IS NULL OR verification_json NOT LIKE '%\"implemented\":true%') LIMIT 1",
+          "SELECT id FROM tasks_tasks WHERE status IN ('pending', 'active') AND (verification_json IS NULL OR verification_json NOT LIKE '%\"implemented\":true%') AND (acceptance_json IS NULL OR acceptance_json NOT LIKE '%{\"kind\":%') LIMIT 1",
         )
         .get() as { id: string } | undefined;
       const sampleArchived = db
-        .prepare("SELECT id FROM tasks_tasks WHERE status = 'archived' LIMIT 1")
+        .prepare(
+          "SELECT id FROM tasks_tasks WHERE status = 'archived' AND (acceptance_json IS NULL OR acceptance_json NOT LIKE '%{\"kind\":%') LIMIT 1",
+        )
         .get() as { id: string } | undefined;
-      // Clear active terminal bindings in the isolated temp copy so unbound session parity is deterministic.
       db.close();
+      // Clear terminal bindings in the isolated temp copy so unbound session parity is deterministic.
       const rw = new DatabaseSync(join(copyProject, '.cleo/cleo.db'));
       rw.exec('DELETE FROM session_terminal_bindings');
       rw.close();
@@ -444,14 +807,8 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
     }, 60_000);
 
     it('AC3: opens strictly read-only without mutating DB mtime/size or creating WAL/SHM', () => {
-      const roProject = join(rootDir, 'ro-project');
-      mkdirSync(join(roProject, '.cleo'), { recursive: true });
+      const roProject = copySeededProject('ro-project');
       const roDbPath = join(roProject, '.cleo/cleo.db');
-      // Checkpoint fixture DB into a standalone rollback-journal snapshot first.
-      const src = new DatabaseSync(join(fixtureProject, '.cleo/cleo.db'));
-      src.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-      src.close();
-      copyFileSync(join(fixtureProject, '.cleo/cleo.db'), roDbPath);
       const roInit = new DatabaseSync(roDbPath);
       roInit.exec('PRAGMA journal_mode = DELETE');
       roInit.close();
@@ -473,14 +830,14 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
     });
 
     it('AC3: falls back to Node on every required fallback reason', () => {
+      const sEnv = { CLEO_SESSION_ID: sessionId };
+
       // 1. CLEO_NATIVE=0
       const disabled = runNativeWithFallbackSpy(
         fixtureProject,
         fixtureHome,
         ['show', activeTaskId],
-        {
-          CLEO_NATIVE: '0',
-        },
+        { CLEO_NATIVE: '0', ...sEnv },
       );
       expect(disabled.status).toBe(91);
       expect(disabled.stdout).toContain('FALLBACK:');
@@ -488,6 +845,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       // 2. Unsupported verb
       const verb = runNativeWithFallbackSpy(fixtureProject, fixtureHome, ['list'], {
         CLEO_NATIVE: '1',
+        ...sEnv,
       });
       expect(verb.status).toBe(91);
 
@@ -501,56 +859,172 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       ]) {
         const res = runNativeWithFallbackSpy(fixtureProject, fixtureHome, args, {
           CLEO_NATIVE: '1',
+          ...sEnv,
         });
         expect(res.status, `expected fallback for ${args.join(' ')}`).toBe(91);
       }
 
-      // 4a. Schema version mismatch — missing migration (store behind)
-      const behindProject = join(rootDir, 'schema-behind');
-      mkdirSync(join(behindProject, '.cleo'), { recursive: true });
-      copyFileSync(join(fixtureProject, '.cleo/cleo.db'), join(behindProject, '.cleo/cleo.db'));
-      const behindDb = new DatabaseSync(join(behindProject, '.cleo/cleo.db'));
-      behindDb.exec(
-        'DELETE FROM __drizzle_migrations WHERE id = (SELECT MAX(id) FROM __drizzle_migrations)',
-      );
-      behindDb.close();
-      const behindRes = runNativeWithFallbackSpy(
-        behindProject,
+      // 4. Restore marker (<dbPath>.restoring) — must fall back and create NO -shm.
+      const restoringProject = copySeededProject('restoring-project');
+      const restoringDb = join(restoringProject, '.cleo/cleo.db');
+      const walSetup = new DatabaseSync(restoringDb);
+      walSetup.exec('PRAGMA journal_mode = WAL');
+      walSetup.close();
+      rmSync(`${restoringDb}-shm`, { force: true });
+      rmSync(`${restoringDb}-wal`, { force: true });
+      writeFileSync(`${restoringDb}.restoring`, '{"pid":1,"startedAt":"2026-12-21T00:00:00.000Z"}');
+      const restoringRes = runNativeWithFallbackSpy(
+        restoringProject,
         fixtureHome,
         ['show', activeTaskId],
-        {
+        { CLEO_NATIVE: '1', ...sEnv },
+      );
+      expect(restoringRes.status).toBe(91);
+      expect(existsSync(`${restoringDb}-shm`)).toBe(false);
+      expect(existsSync(`${restoringDb}-wal`)).toBe(false);
+
+      // 5. Project/worktree env overrides MUST fall back.
+      for (const [varName, value] of [
+        ['CLEO_WORKTREE_ROOT', fixtureProject],
+        ['CLEO_DIR', join(fixtureProject, '.cleo')],
+        ['CLEO_ROOT', fixtureProject],
+        ['CLEO_PROJECT_ROOT', fixtureProject],
+      ] as const) {
+        const res = runNativeWithFallbackSpy(fixtureProject, fixtureHome, ['show', activeTaskId], {
           CLEO_NATIVE: '1',
-        },
-      );
-      expect(behindRes.status).toBe(91);
+          ...sEnv,
+          [varName]: value,
+        });
+        expect(res.status, `expected fallback when ${varName} is set`).toBe(91);
+      }
 
-      // 4b. Schema version mismatch — unknown future migration (store ahead)
-      const aheadProject = join(rootDir, 'schema-ahead');
-      mkdirSync(join(aheadProject, '.cleo'), { recursive: true });
-      copyFileSync(join(fixtureProject, '.cleo/cleo.db'), join(aheadProject, '.cleo/cleo.db'));
-      const aheadDb = new DatabaseSync(join(aheadProject, '.cleo/cleo.db'));
-      aheadDb.exec(
-        "INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('deadbeefdeadbeef', 9999999999999, '20991231235959_future_schema')",
+      // 6. Linked git worktree & bare-repo worktree MUST fall back.
+      const linkedWt = join(rootDir, 'linked-worktree');
+      mkdirSync(join(linkedWt, 'nested'), { recursive: true });
+      mkdirSync(join(fixtureProject, '.git/worktrees/wt1'), { recursive: true });
+      writeFileSync(
+        join(linkedWt, '.git'),
+        `gitdir: ${join(fixtureProject, '.git/worktrees/wt1')}\n`,
       );
-      aheadDb.close();
-      const aheadRes = runNativeWithFallbackSpy(aheadProject, fixtureHome, ['show', activeTaskId], {
+      const linkedRes = runNativeWithFallbackSpy(
+        join(linkedWt, 'nested'),
+        fixtureHome,
+        ['show', activeTaskId],
+        { CLEO_NATIVE: '1', ...sEnv },
+      );
+      expect(linkedRes.status).toBe(91);
+
+      const bareRepo = join(rootDir, 'bare-app.git');
+      mkdirSync(join(bareRepo, 'worktrees/wt1'), { recursive: true });
+      mkdirSync(join(bareRepo, 'objects'), { recursive: true });
+      writeFileSync(join(bareRepo, 'HEAD'), 'ref: refs/heads/main\n');
+      writeFileSync(join(bareRepo, 'config'), '[core]\n\tbare = true\n');
+      const bareWt = join(rootDir, 'bare-worktree');
+      mkdirSync(bareWt, { recursive: true });
+      writeFileSync(join(bareWt, '.git'), `gitdir: ${join(bareRepo, 'worktrees/wt1')}\n`);
+      const bareRes = runNativeWithFallbackSpy(bareWt, fixtureHome, ['show', activeTaskId], {
         CLEO_NATIVE: '1',
+        ...sEnv,
       });
-      expect(aheadRes.status).toBe(91);
+      expect(bareRes.status).toBe(91);
 
-      // 5. Native error — corrupt DB file
-      const corruptProject = join(rootDir, 'corrupt-project');
-      mkdirSync(join(corruptProject, '.cleo'), { recursive: true });
+      // 7. Relocation tombstone (.cleo-moved.json) & invalid project root MUST fall back.
+      const tombProject = copySeededProject('tombstone-project');
+      writeFileSync(
+        join(tombProject, '.cleo-moved.json'),
+        JSON.stringify({
+          projectId: 'proj-1',
+          movedTo: join(tombProject, 'moved'),
+          at: '2026-12-21T00:00:00.000Z',
+        }),
+      );
+      const tombRes = runNativeWithFallbackSpy(tombProject, fixtureHome, ['show', activeTaskId], {
+        CLEO_NATIVE: '1',
+        ...sEnv,
+      });
+      expect(tombRes.status).toBe(91);
+
+      const strayProject = copySeededProject('stray-project');
+      rmSync(join(strayProject, '.git'), { recursive: true, force: true });
+      rmSync(join(strayProject, '.cleo/project-info.json'), { force: true });
+      const strayRes = runNativeWithFallbackSpy(strayProject, fixtureHome, ['show', activeTaskId], {
+        CLEO_NATIVE: '1',
+        ...sEnv,
+      });
+      expect(strayRes.status).toBe(91);
+
+      // 8. Session-binding inputs MUST fall back.
+      for (const extra of [
+        { CLEO_AGENT_ID: 'agent-1', ...sEnv },
+        { CLAUDE_CODE_SESSION_ID: 'claude-sess-1' },
+        { TMUX_PANE: '%1' },
+        { CLEO_SESSION_ID: 'ses_unknown_does_not_exist' },
+      ]) {
+        const res = runNativeWithFallbackSpy(fixtureProject, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...extra,
+        });
+        expect(res.status, `expected fallback for session env ${JSON.stringify(extra)}`).toBe(91);
+      }
+
+      // 9a. Schema version mismatch — missing required drizzle-cleo-project migration (store behind)
+      const behindProject = copySeededProject('schema-behind');
+      const projectMigrationsDir = join(REPO_ROOT, 'packages/core/migrations/drizzle-cleo-project');
+      const latestRequiredMigration = readdirSync(projectMigrationsDir)
+        .filter((name) => existsSync(join(projectMigrationsDir, name, 'migration.sql')))
+        .sort()
+        .at(-1);
+      expect(latestRequiredMigration).toBeTruthy();
+      const behindDb = new DatabaseSync(join(behindProject, '.cleo/cleo.db'));
+      behindDb
+        .prepare('DELETE FROM __drizzle_migrations WHERE name = ?')
+        .run(latestRequiredMigration as string);
+      behindDb.close();
+      expect(
+        runNativeWithFallbackSpy(behindProject, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+        }).status,
+      ).toBe(91);
+
+      // 9b. Schema version mismatch — unknown future, NULL-name, and non-timestamp migrations
+      for (const [label, sql] of [
+        [
+          'future',
+          "INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('deadbeef01', 9999999999999, '20991231235959_future_schema')",
+        ],
+        [
+          'null-name',
+          "INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('deadbeef02', 1, NULL)",
+        ],
+        [
+          'non-timestamp',
+          "INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('deadbeef03', 1, 'custom_non_timestamp_migration')",
+        ],
+      ] as const) {
+        const migProject = copySeededProject(`schema-${label}`);
+        const migDb = new DatabaseSync(join(migProject, '.cleo/cleo.db'));
+        migDb.exec(sql);
+        migDb.close();
+        const res = runNativeWithFallbackSpy(migProject, fixtureHome, ['show', activeTaskId], {
+          CLEO_NATIVE: '1',
+          ...sEnv,
+        });
+        expect(res.status, `expected schema fallback for ${label}`).toBe(91);
+      }
+
+      // 10. Native error — corrupt DB file
+      const corruptProject = copySeededProject('corrupt-project');
       writeFileSync(join(corruptProject, '.cleo/cleo.db'), 'not-a-valid-sqlite-database');
       const corruptRes = runNativeWithFallbackSpy(
         corruptProject,
         fixtureHome,
         ['show', activeTaskId],
-        { CLEO_NATIVE: '1' },
+        { CLEO_NATIVE: '1', ...sEnv },
       );
       expect(corruptRes.status).toBe(91);
 
-      // 6. Missing or unloadable binary rejected by install-launcher probe-before-enable
+      // 11. Missing or unloadable binary rejected by install-launcher probe-before-enable
       const pkgRoot = join(rootDir, 'node_modules', '@cleocode', 'cleo');
       mkdirSync(join(pkgRoot, 'bin', 'native', `warm-linux-${process.arch}`), { recursive: true });
       for (const f of ['cleo.js', 'heap-cap.js', 'launcher.sh', 'install-launcher.js']) {

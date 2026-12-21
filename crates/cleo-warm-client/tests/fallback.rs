@@ -324,6 +324,7 @@ fn supervised_fallback_reports_sigabrt_as_cli_aborted_envelope() {
     );
     let out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
         .args(["show", "T1"])
+        .env_remove("NODE_OPTIONS")
         .env("CLEO_HOME", f.root.join("home"))
         .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
         .env("CLEO_LAUNCH_HEAP_MB", "512")
@@ -422,4 +423,241 @@ fn native_show_falls_back_on_unsupported_flags_disabled_corrupt_or_missing_db() 
     // 4. CLEO_NATIVE=0 -> falls back cleanly to direct node (exit 7).
     let disabled = run_native(&["show", "T1"], &[("CLEO_NATIVE", "0")]);
     assert_eq!(disabled.status.code(), Some(7));
+}
+
+fn seed_valid_native_project(project: &Path) {
+    std::fs::create_dir_all(project.join(".cleo")).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(
+        project.join(".cleo/project-info.json"),
+        r#"{"projectId":"proj_test_1"}"#,
+    )
+    .unwrap();
+    let db_path = project.join(".cleo/cleo.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE main.__drizzle_migrations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            hash TEXT NOT NULL,
+            created_at NUMERIC,
+            name TEXT,
+            applied_at TEXT
+        );
+        CREATE TABLE main.tasks_tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            priority TEXT NOT NULL DEFAULT 'medium',
+            type TEXT,
+            role TEXT NOT NULL DEFAULT 'work',
+            scope TEXT NOT NULL DEFAULT 'feature',
+            severity TEXT,
+            parent_id TEXT,
+            phase TEXT,
+            size TEXT,
+            position INTEGER,
+            position_version INTEGER DEFAULT 0,
+            labels_json TEXT DEFAULT '[]',
+            notes_json TEXT DEFAULT '[]',
+            acceptance_json TEXT DEFAULT '[]',
+            files_json TEXT DEFAULT '[]',
+            origin TEXT,
+            blocked_by TEXT,
+            epic_lifecycle TEXT,
+            no_auto_complete INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT,
+            completed_at TEXT,
+            cancelled_at TEXT,
+            cancellation_reason TEXT,
+            cancellation_kind TEXT,
+            replaced_by TEXT,
+            waiting_on TEXT,
+            waiting_for TEXT,
+            waiting_until TEXT,
+            archived_at TEXT,
+            archive_reason TEXT,
+            cycle_time_days INTEGER,
+            verification_json TEXT,
+            created_by TEXT,
+            modified_by TEXT,
+            session_id TEXT,
+            pipeline_stage TEXT,
+            assignee TEXT,
+            claimed_by_session TEXT,
+            claimed_by_agent TEXT,
+            claimed_at TEXT,
+            lease_expires_at TEXT
+        );
+        CREATE TABLE main.tasks_task_dependencies (task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY (task_id, depends_on));
+        CREATE TABLE main.tasks_task_relations (task_id TEXT NOT NULL, related_to TEXT NOT NULL, relation_type TEXT NOT NULL, reason TEXT);
+        CREATE TABLE main.tasks_task_acceptance_criteria (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, ordinal INTEGER NOT NULL, text TEXT NOT NULL);
+        CREATE TABLE main.docs_attachments (id TEXT PRIMARY KEY, attachment_json TEXT NOT NULL, slug TEXT, type TEXT);
+        CREATE TABLE main.docs_attachment_refs (attachment_id TEXT NOT NULL, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL);
+        CREATE TABLE main.tasks_lifecycle_pipelines (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, current_stage_id TEXT);
+        CREATE TABLE main.tasks_lifecycle_stages (id TEXT PRIMARY KEY, pipeline_id TEXT NOT NULL, stage_name TEXT NOT NULL, status TEXT NOT NULL);
+        CREATE TABLE main.tasks_sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL, grade_mode INTEGER, agent_handle TEXT, agent_identifier TEXT);
+        CREATE TABLE main.session_terminal_bindings (binding_key TEXT PRIMARY KEY, key_source TEXT NOT NULL, key_kind TEXT NOT NULL, session_id TEXT NOT NULL, bound_by_provider INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO main.tasks_tasks (id, title, description, status, priority, type, role, scope, created_at, position_version)
+        VALUES ('T1', 'Native fixture', 'Body', 'pending', 'medium', 'task', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0);",
+    )
+    .unwrap();
+    for (name, hash) in cleo_store::schema_versions::PROJECT_REQUIRED_MIGRATIONS {
+        conn.execute(
+            "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES (?1, 1, ?2)",
+            rusqlite::params![hash, name],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_session_bindings() {
+    let f = Fixture::new();
+    let project = f.root.join("clean-proj");
+    seed_valid_native_project(&project);
+
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let run_clean = |cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", f.root.join("home"))
+            .env("CLEO_HOME", f.root.join("home"))
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env("CLEO_WARM", "0")
+            .env("CLEO_NATIVE", "1")
+            .env("PATH", &path);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Baseline control: the clean project MUST answer natively (exit 0, not fallback 7).
+    let baseline = run_clean(
+        &project,
+        &["show", "T1", "--field", "/data/task/title"],
+        &[],
+    );
+    assert_eq!(baseline.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&baseline.stdout),
+        "Native fixture\n"
+    );
+
+    // 1. Project/worktree env overrides MUST fall back to Node (exit 7).
+    let proj_str = project.to_string_lossy().into_owned();
+    let cleo_dir_str = project.join(".cleo").to_string_lossy().into_owned();
+    for (var, val) in [
+        ("CLEO_WORKTREE_ROOT", proj_str.as_str()),
+        ("CLEO_DIR", cleo_dir_str.as_str()),
+        ("CLEO_ROOT", proj_str.as_str()),
+        ("CLEO_PROJECT_ROOT", proj_str.as_str()),
+    ] {
+        let out = run_clean(&project, &["show", "T1"], &[(var, val)]);
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "expected Node fallback when {var} is set"
+        );
+    }
+
+    // 2. Session-binding env inputs MUST fall back to Node (exit 7).
+    for (var, val) in [
+        ("CLEO_AGENT_ID", "agent-1"),
+        ("CLAUDE_CODE_SESSION_ID", "claude-sess-1"),
+        ("TMUX_PANE", "%1"),
+        ("CLEO_SESSION_ID", "ses_does_not_exist"),
+    ] {
+        let out = run_clean(&project, &["show", "T1"], &[(var, val)]);
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "expected Node fallback when {var} is set"
+        );
+    }
+
+    // 3. Linked git worktree (.git file -> <main>/.git/worktrees/wt1) MUST fall back.
+    let linked_wt = f.root.join("linked-wt");
+    std::fs::create_dir_all(linked_wt.join("sub")).unwrap();
+    std::fs::create_dir_all(project.join(".git/worktrees/wt1")).unwrap();
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", project.join(".git/worktrees/wt1").display()),
+    )
+    .unwrap();
+    let linked_out = run_clean(&linked_wt.join("sub"), &["show", "T1"], &[]);
+    assert_eq!(
+        linked_out.status.code(),
+        Some(7),
+        "linked git worktree must fall back to Node"
+    );
+
+    // 4. Bare-repo worktree (.git file -> <bare>.git/worktrees/wt1) MUST fall back.
+    let bare_repo = f.root.join("app.git");
+    std::fs::create_dir_all(bare_repo.join("worktrees/wt1")).unwrap();
+    std::fs::create_dir_all(bare_repo.join("objects")).unwrap();
+    std::fs::write(bare_repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(bare_repo.join("config"), "[core]\n\tbare = true\n").unwrap();
+    let bare_wt = f.root.join("bare-wt");
+    std::fs::create_dir_all(&bare_wt).unwrap();
+    std::fs::write(
+        bare_wt.join(".git"),
+        format!("gitdir: {}\n", bare_repo.join("worktrees/wt1").display()),
+    )
+    .unwrap();
+    let bare_out = run_clean(&bare_wt, &["show", "T1"], &[]);
+    assert_eq!(
+        bare_out.status.code(),
+        Some(7),
+        "bare-repo worktree must fall back to Node"
+    );
+
+    // 5. Stray .cleo/ failing validateProjectRoot (no project-info.json, no .git/) MUST fall back.
+    let stray = f.root.join("stray-proj");
+    seed_valid_native_project(&stray);
+    std::fs::remove_dir_all(stray.join(".git")).unwrap();
+    std::fs::remove_file(stray.join(".cleo/project-info.json")).unwrap();
+    let stray_out = run_clean(&stray, &["show", "T1"], &[]);
+    assert_eq!(
+        stray_out.status.code(),
+        Some(7),
+        "stray .cleo without project-info.json or .git must fall back to Node"
+    );
+
+    // 6. Relocation tombstone (.cleo-moved.json) MUST fall back.
+    let tomb = f.root.join("tombstone-proj");
+    seed_valid_native_project(&tomb);
+    std::fs::write(
+        tomb.join(".cleo-moved.json"),
+        r#"{"projectId":"proj_test_1","movedTo":"/tmp/other","at":"2026-12-21T00:00:00.000Z"}"#,
+    )
+    .unwrap();
+    let tomb_out = run_clean(&tomb, &["show", "T1"], &[]);
+    assert_eq!(
+        tomb_out.status.code(),
+        Some(7),
+        "project with .cleo-moved.json tombstone must fall back to Node"
+    );
+
+    // 7. Restore marker (<dbPath>.restoring) MUST fall back and create no -shm.
+    let restoring = f.root.join("restoring-proj");
+    seed_valid_native_project(&restoring);
+    let db_path = restoring.join(".cleo/cleo.db");
+    std::fs::write(cleo_store::restore_marker_path(&db_path), "{}").unwrap();
+    let restoring_out = run_clean(&restoring, &["show", "T1"], &[]);
+    assert_eq!(
+        restoring_out.status.code(),
+        Some(7),
+        "project with cleo.db.restoring must fall back to Node"
+    );
+    assert!(!restoring.join(".cleo/cleo.db-shm").exists());
 }

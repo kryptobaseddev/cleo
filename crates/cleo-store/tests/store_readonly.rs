@@ -150,7 +150,48 @@ fn opens_strictly_read_only_and_refuses_writes() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn refuses_missing_or_future_schema_version() -> Result<(), Box<dyn std::error::Error>> {
+fn refuses_restore_marker_without_creating_shm() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    // Remove any -shm/-wal left by seeding so we verify open_readonly creates neither.
+    let shm_path = dir.path().join("cleo.db-shm");
+    let wal_path = dir.path().join("cleo.db-wal");
+    let _ = std::fs::remove_file(&shm_path);
+    let _ = std::fs::remove_file(&wal_path);
+
+    let marker = cleo_store::restore_marker_path(&db_path);
+    std::fs::write(
+        &marker,
+        r#"{"pid":1,"startedAt":"2026-12-21T00:00:00.000Z"}"#,
+    )?;
+
+    let err = ProjectStore::open_readonly(&db_path).err();
+    assert!(matches!(
+        err,
+        Some(StoreError::Unsupported("store-restoring"))
+    ));
+    assert!(
+        !shm_path.exists(),
+        "opening while .restoring marker is present must not create -shm"
+    );
+    assert!(
+        !wal_path.exists(),
+        "opening while .restoring marker is present must not create -wal"
+    );
+
+    // Removing the marker lets the read-only open succeed cleanly.
+    std::fs::remove_file(&marker)?;
+    let _store = ProjectStore::open_readonly(&db_path)?;
+    Ok(())
+}
+
+#[test]
+fn refuses_missing_unknown_null_or_nontimestamp_schema_migrations()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("cleo.db");
     {
@@ -160,27 +201,75 @@ fn refuses_missing_or_future_schema_version() -> Result<(), Box<dyn std::error::
             [schema_versions::PROJECT_LATEST_MIGRATION],
         )?;
     }
-    let err = ProjectStore::open_readonly(&db_path).err();
-    assert!(matches!(err, Some(StoreError::SchemaVersionMismatch(_))));
+    assert!(matches!(
+        ProjectStore::open_readonly(&db_path).err(),
+        Some(StoreError::SchemaVersionMismatch(_))
+    ));
 
-    // Restore head and add a future unknown migration.
+    // Restore head, then test three unknown-migration shapes:
+    // (a) unknown future timestamp, (b) NULL name, (c) non-timestamp name with old/custom text.
+    let (latest_name, latest_hash) = schema_versions::PROJECT_REQUIRED_MIGRATIONS
+        .last()
+        .copied()
+        .ok_or("empty migrations")?;
+    for (hash, name) in [
+        ("deadbeef01", Some("20991231235959_future-schema")),
+        ("deadbeef02", None),
+        ("deadbeef03", Some("custom_non_timestamp_migration")),
+        ("deadbeef04", Some("20200101000000_unknown-older-timestamp")),
+    ] {
+        let case_db = dir.path().join(format!("cleo-{hash}.db"));
+        {
+            let conn = seed_migrated_project_db(&case_db)?;
+            let _ = (latest_name, latest_hash);
+            conn.execute(
+                "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES (?1, 1, ?2)",
+                rusqlite::params![hash, name],
+            )?;
+        }
+        assert!(
+            matches!(
+                ProjectStore::open_readonly(&case_db).err(),
+                Some(StoreError::SchemaVersionMismatch(_))
+            ),
+            "expected SchemaVersionMismatch for hash={hash} name={name:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
     {
-        let conn = Connection::open(&db_path)?;
-        let (latest_name, latest_hash) = schema_versions::PROJECT_REQUIRED_MIGRATIONS
-            .last()
-            .copied()
-            .ok_or("empty migrations")?;
+        let conn = seed_migrated_project_db(&db_path)?;
+        // Malformed test gate: has kind + description but lacks required command/expect.
         conn.execute(
-            "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES (?1, 1, ?2)",
-            rusqlite::params![latest_hash, latest_name],
-        )?;
-        conn.execute(
-            "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES ('deadbeef', 9999999999999, '20991231235959_future-schema')",
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version, acceptance_json)
+             VALUES ('T1', 'Malformed gate', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0, '[{\"kind\":\"test\",\"description\":\"missing command\"}]')",
             [],
         )?;
     }
-    let err2 = ProjectStore::open_readonly(&db_path).err();
-    assert!(matches!(err2, Some(StoreError::SchemaVersionMismatch(_))));
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let err = execute_show(
+        &store,
+        &ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+        },
+    )
+    .err();
+    assert!(matches!(
+        err,
+        Some(StoreError::Unsupported("structured-acceptance-gate"))
+    ));
     Ok(())
 }
 
@@ -230,7 +319,6 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
-            worktree_root: None,
         },
     )?;
     assert_eq!(mvi.exit_code, 0);
@@ -256,7 +344,6 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: Some("/data/task/description"),
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
-            worktree_root: None,
         },
     )?;
     assert_eq!(field.exit_code, 0);
@@ -270,7 +357,6 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
-            worktree_root: None,
         },
     )?;
     assert_eq!(arch.exit_code, 0);
@@ -292,7 +378,6 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             field_pointer: None,
             project_root_display: Some("~/fixture"),
             cleo_dir: &cleo_dir,
-            worktree_root: None,
         },
     )?;
     assert_eq!(missing.exit_code, 4);

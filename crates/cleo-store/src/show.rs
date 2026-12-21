@@ -50,8 +50,6 @@ pub struct ShowRequest<'a> {
     pub project_root_display: Option<&'a str>,
     /// Absolute `.cleo` directory path (checked for legacy reconcile receipts).
     pub cleo_dir: &'a Path,
-    /// Linked worktree root if invoked inside a linked git worktree.
-    pub worktree_root: Option<&'a Path>,
 }
 
 /// Output produced by a native `cleo show` execution.
@@ -209,7 +207,7 @@ pub fn execute_show(
         return Err(StoreError::Unsupported("legacy-reconcile-receipts"));
     }
 
-    let session = resolve_session_readonly(conn, req.worktree_root, now, &now_iso)?;
+    let session = resolve_session_readonly(conn, now, &now_iso)?;
 
     let Some(row) = load_task_row(conn, &task_id)? else {
         // Check for a sync-held insert before reporting not-found (§3.5 Rule 5).
@@ -726,6 +724,11 @@ fn safe_parse_json_array(raw: Option<&str>) -> Option<OrderedJson> {
 }
 
 /// Mirror `readStoredAcceptance` in `packages/core/src/store/converters.ts`.
+///
+/// Plain non-blank string acceptance criteria are validated directly; any
+/// structured `AcceptanceGate` object (valid or malformed) falls back to Node
+/// so `isStoredAcceptanceGate` (`converters.ts:183`) remains the sole validator
+/// and produces Node's exact error on malformed gates.
 fn parse_stored_acceptance(raw: Option<&str>) -> Result<Option<OrderedJson>, StoreError> {
     let Some(text) = raw else {
         return Ok(None);
@@ -739,20 +742,7 @@ fn parse_stored_acceptance(raw: Option<&str>) -> Result<Option<OrderedJson>, Sto
         match item {
             OrderedJson::String(s) if !s.trim().is_empty() => {}
             OrderedJson::Object(_) => {
-                // Delegate complex structured acceptance gate validation to Node
-                // if the object does not look like a known gate variant.
-                let kind = item.get("kind").and_then(OrderedJson::as_str);
-                let desc = item
-                    .get("description")
-                    .and_then(OrderedJson::as_str)
-                    .filter(|s| !s.is_empty());
-                if !matches!(
-                    kind,
-                    Some("test" | "file" | "command" | "lint" | "http" | "manual")
-                ) || desc.is_none()
-                {
-                    return Err(StoreError::Unsupported("unvalidated-acceptance-gate"));
-                }
+                return Err(StoreError::Unsupported("structured-acceptance-gate"));
             }
             _ => return Err(StoreError::Unsupported("invalid-acceptance-item")),
         }

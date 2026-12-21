@@ -101,8 +101,7 @@ impl ProjectStore {
             &conn,
             "main",
             schema_versions::PROJECT_REQUIRED_MIGRATIONS,
-            schema_versions::PROJECT_LATEST_MIGRATION,
-            schema_versions::PROJECT_KNOWN_SIBLING_HASHES,
+            schema_versions::PROJECT_KNOWN_SIBLINGS,
         )?;
         Ok(Self { conn })
     }
@@ -119,23 +118,28 @@ impl ProjectStore {
     /// # Errors
     ///
     /// Returns `StoreError::NotFound` if `global_path` is missing,
+    /// `StoreError::Unsupported` if `<global_path>.restoring` is present,
     /// `StoreError::SchemaVersionMismatch` if the global schema does not match,
     /// or `StoreError::Sqlite` if `ATTACH` fails.
     pub fn attach_global_readonly(&self, global_path: &Path) -> Result<(), StoreError> {
-        if !global_path.is_file() {
-            return Err(StoreError::NotFound(global_path.to_path_buf()));
+        if has_restore_marker(global_path) {
+            return Err(StoreError::Unsupported("store-restoring"));
         }
+        let pre_id = file_identity(global_path)?;
         let path_str = global_path
             .to_str()
             .ok_or(StoreError::Unsupported("non-utf8-global-path"))?;
         self.conn
             .execute("ATTACH DATABASE ?1 AS global", [path_str])?;
+        if has_restore_marker(global_path) || !identity_matches(global_path, pre_id) {
+            let _ = self.conn.execute("DETACH DATABASE global", []);
+            return Err(StoreError::Unsupported("store-restoring"));
+        }
         verify_schema_version(
             &self.conn,
             "global",
             schema_versions::GLOBAL_REQUIRED_MIGRATIONS,
-            schema_versions::GLOBAL_LATEST_MIGRATION,
-            schema_versions::GLOBAL_KNOWN_SIBLING_HASHES,
+            schema_versions::GLOBAL_KNOWN_SIBLINGS,
         )?;
         Ok(())
     }
@@ -161,8 +165,7 @@ impl GlobalStore {
             &conn,
             "main",
             schema_versions::GLOBAL_REQUIRED_MIGRATIONS,
-            schema_versions::GLOBAL_LATEST_MIGRATION,
-            schema_versions::GLOBAL_KNOWN_SIBLING_HASHES,
+            schema_versions::GLOBAL_KNOWN_SIBLINGS,
         )?;
         Ok(Self { conn })
     }
@@ -174,33 +177,89 @@ impl GlobalStore {
     }
 }
 
-/// Open an existing `SQLite` file strictly read-only with zero write side effects.
-fn open_sqlite_readonly(path: &Path) -> Result<Connection, StoreError> {
-    if !path.is_file() {
+/// Return the restore-in-progress marker path (`<dbPath>.restoring`, T13258).
+#[must_use]
+pub fn restore_marker_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".restoring");
+    PathBuf::from(os)
+}
+
+/// Return `true` when `<dbPath>.restoring` exists on disk (even as a dangling
+/// symlink). Any presence forces a fallback to Node's `openUnlessRestoring`.
+fn has_restore_marker(db_path: &Path) -> bool {
+    std::fs::symlink_metadata(restore_marker_path(db_path)).is_ok()
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+/// Confirm `path` exists as a regular file and snapshot its inode identity on
+/// Unix so we detect a swap between pre-open and post-open checks (T13258).
+fn file_identity(path: &Path) -> Result<FileIdentity, StoreError> {
+    let meta = std::fs::metadata(path).map_err(|_| StoreError::NotFound(path.to_path_buf()))?;
+    if !meta.is_file() {
         return Err(StoreError::NotFound(path.to_path_buf()));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+/// Return `true` when `path` still refers to the same regular file identity.
+fn identity_matches(path: &Path, expected: FileIdentity) -> bool {
+    file_identity(path).is_ok_and(|current| current == expected)
+}
+
+/// Open an existing `SQLite` file strictly read-only with zero write side effects.
+///
+/// Checks `<path>.restoring` (T13258) BEFORE opening and again immediately AFTER
+/// opening (before any `PRAGMA` or query that could map `-shm`), and verifies
+/// the file inode did not change across the open.
+fn open_sqlite_readonly(path: &Path) -> Result<Connection, StoreError> {
+    if has_restore_marker(path) {
+        return Err(StoreError::Unsupported("store-restoring"));
+    }
+    let pre_id = file_identity(path)?;
+
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
+
+    // Re-check marker and inode BEFORE running any PRAGMA/statement so we never
+    // create or map `-shm` on an inode that may have been replaced by a restore.
+    if has_restore_marker(path) || !identity_matches(path, pre_id) {
+        drop(conn);
+        return Err(StoreError::Unsupported("store-restoring"));
+    }
+
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 2000)?;
+
+    if has_restore_marker(path) || !identity_matches(path, pre_id) {
+        drop(conn);
+        return Err(StoreError::Unsupported("store-restoring"));
+    }
+
     Ok(conn)
 }
 
-/// Extract the leading 14-digit timestamp prefix (`YYYYMMDDHHMMSS`) from a
-/// Drizzle migration folder name.
-fn migration_timestamp_prefix(name: &str) -> Option<&str> {
-    let prefix = name.get(..14)?;
-    prefix.bytes().all(|b| b.is_ascii_digit()).then_some(prefix)
-}
-
 /// Verify that `<schema>."__drizzle_migrations"` contains every required
-/// migration hash and contains no unknown migration newer than `latest_name`.
+/// `(name, hash)` migration and contains NO unknown applied migration (including
+/// `NULL` names, non-timestamp names, or any unknown hash).
 fn verify_schema_version(
     conn: &Connection,
     schema: &str,
     required: &[(&str, &str)],
-    latest_name: &str,
-    sibling_hashes: &[&str],
+    siblings: &[(&str, &str)],
 ) -> Result<(), StoreError> {
     let has_table: Option<i64> = conn
         .query_row(
@@ -232,45 +291,36 @@ fn verify_schema_version(
         ));
     }
 
+    let known_pairs: HashSet<(&str, &str)> =
+        required.iter().chain(siblings.iter()).copied().collect();
+
     let mut stmt = conn.prepare(&format!(
         "SELECT hash, name FROM {schema}.\"__drizzle_migrations\""
     ))?;
-    let mut db_hashes: HashSet<String> = HashSet::new();
-    let mut rows_meta: Vec<(String, Option<String>)> = Vec::new();
+    let mut db_pairs: HashSet<(String, String)> = HashSet::new();
     let iter = stmt.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })?;
     for item in iter {
         let (hash, name) = item?;
-        db_hashes.insert(hash.clone());
-        rows_meta.push((hash, name));
-    }
-
-    // 1. Refuse stores behind our expected schema (missing any required hash).
-    let mut required_hashes: HashSet<&str> = HashSet::with_capacity(required.len());
-    for (mig_name, expected_hash) in required {
-        required_hashes.insert(expected_hash);
-        if !db_hashes.contains(*expected_hash) {
+        let Some(row_name) = name else {
             return Err(StoreError::SchemaVersionMismatch(format!(
-                "missing required migration {mig_name} ({expected_hash})"
+                "applied migration has NULL name (hash={hash})"
+            )));
+        };
+        if !known_pairs.contains(&(row_name.as_str(), hash.as_str())) {
+            return Err(StoreError::SchemaVersionMismatch(format!(
+                "unknown applied migration {row_name} ({hash})"
             )));
         }
+        db_pairs.insert((row_name, hash));
     }
 
-    // 2. Refuse stores ahead of our expected schema (an unknown migration whose
-    // timestamp prefix is newer than `latest_name`).
-    let sibling_set: HashSet<&str> = sibling_hashes.iter().copied().collect();
-    let latest_ts = migration_timestamp_prefix(latest_name);
-    for (hash, name) in &rows_meta {
-        if required_hashes.contains(hash.as_str()) || sibling_set.contains(hash.as_str()) {
-            continue;
-        }
-        if let Some(row_name) = name.as_deref()
-            && let (Some(row_ts), Some(max_ts)) = (migration_timestamp_prefix(row_name), latest_ts)
-            && row_ts > max_ts
-        {
+    // Refuse stores behind our expected schema (missing any required migration).
+    for (mig_name, expected_hash) in required {
+        if !db_pairs.contains(&((*mig_name).to_owned(), (*expected_hash).to_owned())) {
             return Err(StoreError::SchemaVersionMismatch(format!(
-                "store has newer migration {row_name} beyond supported head {latest_name}"
+                "missing required migration {mig_name} ({expected_hash})"
             )));
         }
     }

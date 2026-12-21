@@ -13,14 +13,17 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Sibling migration lineages that may share `cleo.db`'s `__drizzle_migrations`
-/// table (mirrors `CONSOLIDATED_JOURNAL_LINEAGES` in
-/// `packages/core/src/store/resolve-migrations-folder.ts`).
+/// Sibling migration lineages that may share a consolidated `cleo.db`'s
+/// `__drizzle_migrations` table (mirrors `CONSOLIDATED_JOURNAL_LINEAGES` in
+/// `packages/core/src/store/resolve-migrations-folder.ts`, plus `sync-journal`).
 const PROJECT_SIBLING_LINEAGES: &[&str] = &[
     "drizzle-tasks",
     "drizzle-nexus",
     "drizzle-brain",
     "drizzle-conduit",
+    "drizzle-cleo-global",
+    "drizzle-agent-registry",
+    "drizzle-skills",
     "drizzle-telemetry",
     "sync-journal",
 ];
@@ -30,6 +33,9 @@ const GLOBAL_SIBLING_LINEAGES: &[&str] = &[
     "drizzle-skills",
     "drizzle-nexus",
     "drizzle-brain",
+    "drizzle-tasks",
+    "drizzle-conduit",
+    "drizzle-cleo-project",
     "drizzle-telemetry",
     "sync-journal",
 ];
@@ -70,31 +76,21 @@ fn read_lineage_migrations(folder: &Path) -> Vec<(String, String)> {
     out
 }
 
-fn read_sibling_hashes(migrations_root: &Path, lineages: &[&str]) -> Vec<String> {
-    let mut hashes = Vec::new();
+fn read_sibling_migrations(migrations_root: &Path, lineages: &[&str]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
     for lineage in lineages {
         let folder = migrations_root.join(lineage);
-        for (_, hash) in read_lineage_migrations(&folder) {
-            hashes.push(hash);
-        }
+        pairs.extend(read_lineage_migrations(&folder));
     }
-    hashes.sort();
-    hashes.dedup();
-    hashes
+    pairs.sort();
+    pairs.dedup();
+    pairs
 }
 
 fn write_pair_slice(buf: &mut String, name: &str, items: &[(String, String)]) {
     buf.push_str(&format!("pub const {name}: &[(&str, &str)] = &[\n"));
     for (mig_name, hash) in items {
         buf.push_str(&format!("    ({mig_name:?}, {hash:?}),\n"));
-    }
-    buf.push_str("];\n");
-}
-
-fn write_str_slice(buf: &mut String, name: &str, items: &[String]) {
-    buf.push_str(&format!("pub const {name}: &[&str] = &[\n"));
-    for item in items {
-        buf.push_str(&format!("    {item:?},\n"));
     }
     buf.push_str("];\n");
 }
@@ -130,8 +126,8 @@ fn main() {
         .map(|(n, _)| n.as_str())
         .unwrap_or("");
 
-    let project_siblings = read_sibling_hashes(&migrations_root, PROJECT_SIBLING_LINEAGES);
-    let global_siblings = read_sibling_hashes(&migrations_root, GLOBAL_SIBLING_LINEAGES);
+    let project_siblings = read_sibling_migrations(&migrations_root, PROJECT_SIBLING_LINEAGES);
+    let global_siblings = read_sibling_migrations(&migrations_root, GLOBAL_SIBLING_LINEAGES);
 
     let mut code = String::new();
     code.push_str(
@@ -145,12 +141,12 @@ fn main() {
     code.push_str(&format!(
         "pub const PROJECT_LATEST_MIGRATION: &str = {project_latest:?};\n"
     ));
-    write_str_slice(&mut code, "PROJECT_KNOWN_SIBLING_HASHES", &project_siblings);
+    write_pair_slice(&mut code, "PROJECT_KNOWN_SIBLINGS", &project_siblings);
     write_pair_slice(&mut code, "GLOBAL_REQUIRED_MIGRATIONS", &global_migrations);
     code.push_str(&format!(
         "pub const GLOBAL_LATEST_MIGRATION: &str = {global_latest:?};\n"
     ));
-    write_str_slice(&mut code, "GLOBAL_KNOWN_SIBLING_HASHES", &global_siblings);
+    write_pair_slice(&mut code, "GLOBAL_KNOWN_SIBLINGS", &global_siblings);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
     let out_path = out_dir.join("schema_versions.rs");

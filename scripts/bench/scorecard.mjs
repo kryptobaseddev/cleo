@@ -906,16 +906,23 @@ export async function runScorecard(opts = {}) {
     }
 
     // 1b. Native cold workloads (zero daemon, zero Node — ADR-101 Stage 1).
+    // Omit CLEO_ROOT/CLEO_PROJECT_ROOT/CLEO_DIR/CLEO_WORKTREE_ROOT so the
+    // native front door resolves sandbox.project on its narrow provable path.
     if (warmClient.mode === 'native') {
+      const nativeEnv = {
+        ...sandbox.env,
+        CLEO_WARM: '0',
+        CLEO_WARM_AUTOSTART: '0',
+        CLEO_NATIVE: '1',
+        CLEO_WARM_DIRECT: join(cli, 'bin'),
+      };
+      delete nativeEnv.CLEO_ROOT;
+      delete nativeEnv.CLEO_PROJECT_ROOT;
+      delete nativeEnv.CLEO_DIR;
+      delete nativeEnv.CLEO_WORKTREE_ROOT;
       const nativeOpts = {
         cwd: sandbox.project,
-        env: {
-          ...sandbox.env,
-          CLEO_WARM: '0',
-          CLEO_WARM_AUTOSTART: '0',
-          CLEO_NATIVE: '1',
-          CLEO_WARM_DIRECT: join(cli, 'bin'),
-        },
+        env: nativeEnv,
         encoding: 'utf8',
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,

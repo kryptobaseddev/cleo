@@ -382,9 +382,18 @@ jobs:
               - 'crates/cleo-warm-client/**'
               - 'packages/core/migrations/drizzle-cleo-project/**'
               - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/core/src/tasks/show.ts'
+              - 'packages/core/src/tasks/engine-converters.ts'
+              - 'packages/core/src/store/converters.ts'
+              - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/project-scope.ts'
+              - 'packages/core/src/project-tombstone.ts'
+              - 'packages/core/src/sessions/terminal-identity.ts'
               - 'packages/cleo/bin/**'
+              - 'packages/cleo/src/cli/commands/show.ts'
               - 'packages/cleo/src/cli/warm/**'
               - 'packages/cleo/src/cli/help-renderer.ts'
+              - 'packages/cleo/src/cli/__tests__/native-show-parity.test.ts'
               - 'scripts/bench/installed-warm*.mjs'
               - 'scripts/render-warm-help.sh'
               - '.github/workflows/cleo-warm-prebuild.yml'
@@ -2955,6 +2964,13 @@ jobs:
         with:
           pattern: warm-*
           path: packages/cleo/bin/native
+      - name: Run native cleo show parity & safety tests (T15412)
+        env:
+          CLEO_TEST_NATIVE_BIN: ${{ github.workspace }}/packages/cleo/bin/native/warm-linux-x64/cleo-warm
+          CLEO_TEST_REQUIRE_NATIVE_PARITY: '1'
+        run: |
+          chmod +x "$CLEO_TEST_NATIVE_BIN"
+          pnpm exec vitest run packages/cleo/src/cli/__tests__/native-show-parity.test.ts
       - run: node scripts/bench/installed-warm.mjs --pack "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/before"
       - uses: actions/upload-artifact@v4
         with:
