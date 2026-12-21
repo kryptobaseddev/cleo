@@ -1417,8 +1417,8 @@ export async function validateGateVerify(
           ? [...multiTargets]
           : all
             ? [...configGates]
-            : gate
-              ? [gate]
+            : gate && VALID_GATES.includes(gate as VerificationGate)
+              ? [gate as VerificationGate]
               : [];
         if (attestedGates.length > 0) {
           const nextAttestation = { ...(verification.attestation ?? {}) };
