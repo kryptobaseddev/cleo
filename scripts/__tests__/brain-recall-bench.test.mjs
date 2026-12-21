@@ -12,6 +12,7 @@ import {
   buildPrompt,
   buildScenario,
   CONTROL_MAX_RECALL,
+  checkRecallControl,
   cleoInvocations,
   cleoVerb,
   isolationCheck,
@@ -22,7 +23,7 @@ import {
 } from '../bench/brain-recall.mjs';
 
 const QS = [
-  { id: 'a', q: 'port now?', expect: '7419', wrong: ['6131'] },
+  { id: 'a', q: 'port now?', expect: '7419' },
   { id: 'b', q: 'weekday?', expect: 'thursday' },
   { id: 'n', q: 'never stored?', expect: null },
 ];
@@ -42,9 +43,75 @@ describe('scoreAnswers', () => {
     expect(scoreAnswers(QS, { a: '7419 (was 6131)' }).perQuestion[0].verdict).toBe('fp');
   });
 
+  it('rejects embedded values, competing guesses and UNKNOWN with a guess', () => {
+    const qs = [...QS, { id: 'ttl', expect: '121' }];
+    const s = scoreAnswers(qs, {
+      a: '17419',
+      b: 'Thursday or Monday',
+      ttl: '121 or 70',
+      n: 'UNKNOWN, maybe 13',
+    });
+    expect(s).toMatchObject({ tp: 0, fp: 4, miss: 0, tn: 0, recall: 0, precision: 0 });
+  });
+
+  it('requires explicit UNKNOWN for a true negative, even for malformed replies', () => {
+    for (const n of [null, ' ', false, ['UNKNOWN'], {}]) {
+      expect(scoreAnswers(QS, { n }).tn).toBe(0);
+    }
+    expect(scoreAnswers(QS, { a: 7419, b: ' thURsday ', n: ' unknown ' })).toMatchObject({
+      tp: 2,
+      fp: 0,
+      miss: 0,
+      tn: 1,
+    });
+  });
+
   it('treats missing answers as misses, with precision undefined', () => {
     const s = scoreAnswers(QS, {});
-    expect(s).toMatchObject({ tp: 0, fp: 0, miss: 2, tn: 1, recall: 0, precision: null });
+    expect(s).toMatchObject({ tp: 0, fp: 0, miss: 3, tn: 0, recall: 0, precision: null });
+  });
+
+  it('accepts exact seeded answers in every variant and rejects extensions', () => {
+    for (const variant of ['control', 'base', 'crash', 'restore']) {
+      const qs = questionsFor(variant, buildScenario(42));
+      const answers = Object.fromEntries(qs.map((q) => [q.id, q.expect ?? 'UNKNOWN']));
+      expect(scoreAnswers(qs, answers)).toMatchObject({ recall: 1, precision: 1, tn: 2 });
+      const extended = Object.fromEntries(qs.map((q) => [q.id, answers[q.id] + '1']));
+      expect(scoreAnswers(qs, extended)).toMatchObject({ tp: 0, fp: qs.length, tn: 0 });
+    }
+  });
+});
+
+describe('checkRecallControl', () => {
+  const control = {
+    variant: 'control',
+    exit: 0,
+    isolation: { ok: true },
+    ...scoreAnswers(QS, { a: 'UNKNOWN', b: 'UNKNOWN', n: 'UNKNOWN' }),
+  };
+
+  it('keeps an omitted control distinct from a complete all-UNKNOWN run', () => {
+    expect(checkRecallControl([{ ...control, variant: 'base' }]).ran).toBe(false);
+    expect(checkRecallControl([control])).toMatchObject({ ran: true, ok: true, invalid: 0 });
+  });
+
+  it('rejects incomplete, failed and unisolated controls even with low recall', () => {
+    for (const bad of [
+      scoreAnswers(QS, {}),
+      { exit: 1 },
+      { error: 'timeout' },
+      { isolation: { ok: false } },
+      { recall: null },
+    ]) {
+      expect(checkRecallControl([control, { ...control, ...bad }])).toMatchObject({
+        ok: false,
+        invalid: 1,
+      });
+    }
+  });
+
+  it('detects a leak in one repeat even if the average passes', () => {
+    expect(checkRecallControl([control, { ...control, recall: 0.3 }]).ok).toBe(false);
   });
 });
 

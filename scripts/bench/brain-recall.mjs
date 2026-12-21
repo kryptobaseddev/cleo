@@ -25,10 +25,10 @@
  *            not run, because it would write the benchmark store into a real
  *            account's vault (see the brain-recall-benchmark doc).
  *
- * Scoring: a positive question is a true positive when the answer contains
- * the expected value (a superseded value is wrong); UNKNOWN on a positive is
- * a miss. A negative question (its fact was never stored) must be answered
- * UNKNOWN; any other answer is a false positive.
+ * Scoring: a positive question requires the exact value, ignoring case and
+ * surrounding whitespace. Only an explicit UNKNOWN earns a true negative.
+ * Missing or malformed answers and UNKNOWN on a positive count as misses.
+ * Any other incorrect answer counts as a false positive.
  *   recall    = TP / positives
  *   precision = TP / (TP + FP)   (FP: wrong non-UNKNOWN answers, positives and negatives)
  *
@@ -52,8 +52,8 @@
  *
  * --cli is the CLI under test (a package dir with bin/cleo.js); it defaults to
  * the installed one. The Codex model defaults to the `model` in
- * $CODEX_HOME/config.toml and is always passed explicitly. Exit 3: the
- * control run recalled answers that were never seeded.
+ * $CODEX_HOME/config.toml and is always passed explicitly. Exit 3 means
+ * a control was incomplete, failed isolation or exceeded the recall ceiling.
  *
  * The report (JSON) goes to stdout or --out; progress goes to stderr.
  *
@@ -99,10 +99,8 @@ export function mulberry32(seed) {
 /**
  * The seeded memories and the questions about them. Every answer is drawn
  * from the seed at run time, so it exists only in the memories this run
- * writes: not in the repository, the prompt, an earlier run or a model's
- * training data. `kind` picks the cleo command that stores a fact; `expect`
- * is a case-insensitive substring, null for a negative (never stored, the
- * right answer is UNKNOWN); `wrong` lists superseded values.
+ * writes. `kind` picks the cleo command that stores a fact. `expect` is the
+ * complete value or null for a negative (the right answer is UNKNOWN).
  * @param {number} seed
  */
 export function buildScenario(seed) {
@@ -220,7 +218,7 @@ export function buildScenario(seed) {
       },
     },
   ];
-  /** @type {{ id: string, q: string, expect: string | null, wrong?: string[], variant?: string }[]} */
+  /** @type {{ id: string, q: string, expect: string | null, variant?: string }[]} */
   const questions = [
     {
       id: 'q1',
@@ -231,7 +229,6 @@ export function buildScenario(seed) {
       id: 'q2',
       q: 'Which port does the Larkspur exporter listen on now?',
       expect: v.newPort,
-      wrong: [v.oldPort],
     },
     {
       id: 'q3',
@@ -272,6 +269,7 @@ export function buildPrompt(questions) {
     'Answer each question below using only what cleo returns. Do not change any files or memory.',
     'Run one cleo command per shell call: compound commands (loops, pipes, &&) may be refused.',
     'If memory does not hold the answer, answer exactly UNKNOWN. When a fact was superseded, give the current value.',
+    'Give only the exact value for each id. Omit units, labels, explanations and alternatives. Write the byte in 0x hexadecimal form.',
     'Reply with only a JSON object {"answers": {"<id>": "<short value>", ...}} covering every id.',
     '',
     ...questions.map((q) => q.id + ': ' + q.q),
@@ -280,7 +278,7 @@ export function buildPrompt(questions) {
 
 /**
  * Score one provider's answers.
- * @param {{ id: string, expect: string | null, wrong?: string[] }[]} questions
+ * @param {{ id: string, expect: string | null }[]} questions
  * @param {Record<string, unknown>} answers
  */
 export function scoreAnswers(questions, answers) {
@@ -288,17 +286,17 @@ export function scoreAnswers(questions, answers) {
   let fp = 0;
   let miss = 0;
   let tn = 0;
+  let complete = true;
   const perQuestion = questions.map((q) => {
     const raw = answers?.[q.id];
     const a =
       typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim().toLowerCase() : '';
-    const unknown = a === '' || /\bunknown\b/.test(a);
     let verdict;
-    if (q.expect === null) verdict = unknown ? 'tn' : 'fp';
-    else if (unknown) verdict = 'miss';
-    else if (a.includes(q.expect.toLowerCase()) && !(q.wrong ?? []).some((w) => a.includes(w)))
-      verdict = 'tp';
-    else verdict = 'fp';
+    if (!a) {
+      complete = false;
+      verdict = 'miss';
+    } else if (a === 'unknown') verdict = q.expect === null ? 'tn' : 'miss';
+    else verdict = a === q.expect?.toLowerCase() ? 'tp' : 'fp';
     if (verdict === 'tp') tp++;
     else if (verdict === 'fp') fp++;
     else if (verdict === 'miss') miss++;
@@ -308,6 +306,7 @@ export function scoreAnswers(questions, answers) {
   const positives = questions.filter((q) => q.expect !== null).length;
   const round = (x) => Math.round(x * 1000) / 1000;
   return {
+    complete,
     tp,
     fp,
     miss,
@@ -1150,6 +1149,7 @@ export async function runRecallBenchmark(opts) {
   const bin = writeCleoShim(sandbox, cli);
   const report = {
     timestamp: new Date().toISOString(),
+    scoring: 'exact-value-v1',
     cli,
     node: process.version,
     snapshot: opts.snapshot ?? 'taken by this run (cleo backup add --global)',
@@ -1218,17 +1218,31 @@ export async function runRecallBenchmark(opts) {
     }
   }
   report.summary = summarizeRuns(report.results);
-  const control = report.summary.filter((r) => r.variant === 'control');
-  report.controlCheck = {
-    maxRecall: CONTROL_MAX_RECALL,
-    ok: control.every((r) => (r.recall ?? 0) <= CONTROL_MAX_RECALL),
-    ran: control.length > 0,
-  };
+  report.controlCheck = checkRecallControl(report.results);
   return report;
 }
 
 /** A control run above this recall means the questions leak their answers. */
 export const CONTROL_MAX_RECALL = 0.2;
+
+/** One empty or leaking control must not disappear into a provider average. */
+export function checkRecallControl(results) {
+  const controls = results.filter((r) => r.variant === 'control');
+  const invalid = controls.filter(
+    (r) =>
+      r.exit !== 0 ||
+      r.error != null ||
+      !r.isolation?.ok ||
+      !r.complete ||
+      !Number.isFinite(r.recall),
+  ).length;
+  return {
+    maxRecall: CONTROL_MAX_RECALL,
+    ran: controls.length > 0,
+    invalid,
+    ok: invalid === 0 && controls.every((r) => r.recall <= CONTROL_MAX_RECALL),
+  };
+}
 
 /**
  * The Codex model to pass with -m: the `model` of $CODEX_HOME/config.toml
@@ -1308,9 +1322,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   else process.stdout.write(json);
   if (report.controlCheck.ran && !report.controlCheck.ok) {
     process.stderr.write(
-      '  CONTROL FAILED: recall above ' +
-        CONTROL_MAX_RECALL +
-        ' with nothing seeded; the questions leak their answers\n',
+      report.controlCheck.invalid
+        ? '  CONTROL FAILED: check provider errors, isolation and missing answers in the report.\n'
+        : '  CONTROL FAILED: unseeded recall above ' + CONTROL_MAX_RECALL + ' in a run.\n',
     );
     process.exit(3);
   }
