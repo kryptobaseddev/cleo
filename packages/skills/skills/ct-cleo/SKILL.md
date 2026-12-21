@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.41.0
+  version: 2.42.0
   tier: core
   install: harness
   covers:
@@ -155,7 +155,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |
 | Run typed gates (error/fail: E_GATE_RUN_FAILED, exit 6; warn/skipped stay successful; writes read the cache) | `cleo verify T### --run [--req A,B]` |
-| Save memory | `cleo memory observe "..." --title "..."` |
+| Save memory | `cleo memory observe "why" --title "rule"`. For project rules add `--type lesson --scope project`. Lessons default to global owner memory. |
 | Spawn subagent | `cleo orchestrate spawn <taskId> --tier 2` |
 | Create a Saga | `cleo saga create --title "..." --acceptance "..."` |
 | Saga-level ready | `cleo orchestrate ready <sagaId>` |

@@ -159,7 +159,7 @@ describe('CLEO-INJECTION CLI-only template', () => {
           /Recency or similarity alone does not establish authority/,
           /`UNKNOWN` means assessment is incomplete; `NONE` means no impact detected/,
           /Static analysis cannot prove all runtime callers/,
-          /Preserve historical handoffs; present corrections separately/,
+          /Preserve historical handoffs and present corrections separately/,
         ],
       },
       {
@@ -206,6 +206,7 @@ describe('CLEO-INJECTION CLI-only template', () => {
           /Automatic repairs must be bounded and reversible/,
           /owner decisions stay explicit/,
           /No background LLM is required for repair/,
+          /Lessons default to global\. Use `--type lesson --scope project` for project rules/,
           /Avoid empty completion traces/,
         ],
       },
