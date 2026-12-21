@@ -162,6 +162,7 @@ export async function signPayloadForBoundSession(
 ): Promise<SessionSignatureEnvelope> {
   const client = options.client ?? resolveBrokerClientFromEnv(options.env);
   if (!client) {
+    // @sync-invariant none:local-only broker session authentication is device-local IPC
     throw new SigningBrokerError(
       'E_SIGNING_UNAUTHORIZED',
       'E_SIGNING_UNAUTHORIZED: no active signing broker session token in environment.',

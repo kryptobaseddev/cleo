@@ -202,6 +202,7 @@ export class SigningBroker implements SessionIdentityLookup {
     this.#keyStore = options.keyStore ?? new MemorySigningKeyStore();
     const adminToken = options.adminToken ?? randomBytes(32).toString('hex');
     if (adminToken.length < 16) {
+      // @sync-invariant none:input-shape broker admin token length check
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         'Signing broker admin token must be at least 16 characters.',
@@ -234,6 +235,7 @@ export class SigningBroker implements SessionIdentityLookup {
    */
   #authenticateSessionToken(token: string): string {
     if (typeof token !== 'string' || token.length === 0) {
+      // @sync-invariant none:local-only broker token authentication is device-local
       throw new SigningBrokerError(
         'E_SIGNING_UNAUTHORIZED',
         'E_SIGNING_UNAUTHORIZED: missing session signing token.',
@@ -243,6 +245,7 @@ export class SigningBroker implements SessionIdentityLookup {
     const hex = digest.toString('hex');
     const entry = this.#tokenHashHexToSession.get(hex);
     if (!entry || !digestsMatch(digest, entry.digest)) {
+      // @sync-invariant none:local-only broker token authentication is device-local
       throw new SigningBrokerError(
         'E_SIGNING_UNAUTHORIZED',
         'E_SIGNING_UNAUTHORIZED: invalid or unrecognized session signing token.',
@@ -269,30 +272,35 @@ export class SigningBroker implements SessionIdentityLookup {
     input: RegisterSessionIdentityInput,
   ): Promise<ProvisionedSessionIdentity> {
     if (!this.#isAdminToken(adminToken)) {
+      // @sync-invariant none:local-only broker admin authentication is device-local
       throw new SigningBrokerError(
         'E_SIGNING_ADMIN_REQUIRED',
         'E_SIGNING_ADMIN_REQUIRED: registering a session signing identity requires the broker admin token.',
       );
     }
     if (!input || typeof input.sessionId !== 'string' || input.sessionId.trim().length === 0) {
+      // @sync-invariant none:input-shape sessionId shape validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         'E_SIGNING_BAD_REQUEST: sessionId must be a non-empty string.',
       );
     }
     if (typeof input.agentId !== 'string' || input.agentId.trim().length === 0) {
+      // @sync-invariant none:input-shape agentId shape validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         'E_SIGNING_BAD_REQUEST: agentId must be a non-empty string.',
       );
     }
     if (!VALID_ROLES.has(input.role)) {
+      // @sync-invariant none:input-shape signing role enum validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         `E_SIGNING_BAD_REQUEST: unsupported signing role '${String(input.role)}'.`,
       );
     }
     if (this.#identities.has(input.sessionId)) {
+      // @sync-invariant none:local-only broker session registry is device-local memory
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_EXISTS',
         `E_SIGNING_SESSION_EXISTS: session '${input.sessionId}' already has a registered signing identity.`,
@@ -355,6 +363,7 @@ export class SigningBroker implements SessionIdentityLookup {
     options: SignPayloadOptions = {},
   ): Promise<SessionSignatureEnvelope> {
     if (typeof payload !== 'string') {
+      // @sync-invariant none:input-shape signing payload type validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         'E_SIGNING_BAD_REQUEST: payload must be a string.',
@@ -362,6 +371,7 @@ export class SigningBroker implements SessionIdentityLookup {
     }
     const mode: SigningMode = options.mode ?? 'session-bound';
     if (mode !== 'session-bound' && mode !== 'raw') {
+      // @sync-invariant none:input-shape signing mode enum validation
       throw new SigningBrokerError(
         'E_SIGNING_BAD_REQUEST',
         `E_SIGNING_BAD_REQUEST: invalid signing mode '${String(mode)}'.`,
@@ -371,12 +381,14 @@ export class SigningBroker implements SessionIdentityLookup {
     const sessionId = this.#authenticateSessionToken(sessionToken);
     const identity = this.#identities.get(sessionId);
     if (!identity) {
+      // @sync-invariant none:local-only broker session lookup is device-local memory
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_NOT_FOUND',
         `E_SIGNING_SESSION_NOT_FOUND: session '${sessionId}' is not registered.`,
       );
     }
     if (identity.revokedAt !== null) {
+      // @sync-invariant none:local-only broker revocation check is device-local memory
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_REVOKED',
         `E_SIGNING_SESSION_REVOKED: signing identity for session '${sessionId}' was revoked at ${identity.revokedAt}.`,
@@ -386,6 +398,7 @@ export class SigningBroker implements SessionIdentityLookup {
       options.expectedSessionId !== undefined &&
       options.expectedSessionId !== identity.sessionId
     ) {
+      // @sync-invariant none:local-only broker session binding check is device-local
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_MISMATCH',
         `E_SIGNING_SESSION_MISMATCH: calling token is bound to '${identity.sessionId}' (${identity.role}), not '${options.expectedSessionId}'.`,
@@ -394,6 +407,7 @@ export class SigningBroker implements SessionIdentityLookup {
 
     const seed = await this.#keyStore.getSeed(sessionId);
     if (seed === null) {
+      // @sync-invariant none:local-only broker private key lookup is device-local
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_REVOKED',
         `E_SIGNING_SESSION_REVOKED: private key material for session '${sessionId}' is no longer available.`,
@@ -431,6 +445,7 @@ export class SigningBroker implements SessionIdentityLookup {
     const sessionId = this.#authenticateSessionToken(sessionToken);
     const identity = this.#identities.get(sessionId);
     if (!identity) {
+      // @sync-invariant none:local-only broker session lookup is device-local memory
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_NOT_FOUND',
         `E_SIGNING_SESSION_NOT_FOUND: session '${sessionId}' is not registered.`,
@@ -458,6 +473,7 @@ export class SigningBroker implements SessionIdentityLookup {
     let sessionId: string;
     if (this.#isAdminToken(token)) {
       if (!targetSessionId) {
+        // @sync-invariant none:input-shape admin revoke requires target sessionId
         throw new SigningBrokerError(
           'E_SIGNING_BAD_REQUEST',
           'E_SIGNING_BAD_REQUEST: admin revoke requires a target sessionId.',
@@ -467,6 +483,7 @@ export class SigningBroker implements SessionIdentityLookup {
     } else {
       const callerSessionId = this.#authenticateSessionToken(token);
       if (targetSessionId !== undefined && targetSessionId !== callerSessionId) {
+        // @sync-invariant none:local-only broker cross-session revoke guard is device-local
         throw new SigningBrokerError(
           'E_SIGNING_ADMIN_REQUIRED',
           `E_SIGNING_ADMIN_REQUIRED: session '${callerSessionId}' cannot revoke foreign session '${targetSessionId}'.`,
@@ -477,6 +494,7 @@ export class SigningBroker implements SessionIdentityLookup {
 
     const existing = this.#identities.get(sessionId);
     if (!existing) {
+      // @sync-invariant none:local-only broker session lookup is device-local memory
       throw new SigningBrokerError(
         'E_SIGNING_SESSION_NOT_FOUND',
         `E_SIGNING_SESSION_NOT_FOUND: session '${sessionId}' is not registered.`,
@@ -591,6 +609,7 @@ export class SigningBroker implements SessionIdentityLookup {
           const _exhaustive: never = req;
           return {
             ok: false,
+            // @sync-invariant none:input-shape unknown broker RPC op
             code: 'E_SIGNING_BAD_REQUEST',
             message: `Unsupported broker operation: ${String((_exhaustive as { op?: unknown }).op)}`,
           };
@@ -601,6 +620,7 @@ export class SigningBroker implements SessionIdentityLookup {
         return { ok: false, code: err.code, message: err.message };
       }
       const message = err instanceof Error ? err.message : String(err);
+      // @sync-invariant none:local-only broker RPC error envelope is device-local IPC
       return { ok: false, code: 'E_SIGNING_BAD_REQUEST', message };
     }
   }
@@ -919,6 +939,7 @@ export async function startSigningBrokerServer(
         handled = true;
         const errResp: SigningBrokerResponse = {
           ok: false,
+          // @sync-invariant none:input-shape broker socket frame size cap
           code: 'E_SIGNING_BAD_REQUEST',
           message: 'Request exceeds maximum signing broker frame size.',
         };
@@ -933,6 +954,7 @@ export async function startSigningBrokerServer(
       if (!request) {
         const errResp: SigningBrokerResponse = {
           ok: false,
+          // @sync-invariant none:input-shape malformed broker socket JSON
           code: 'E_SIGNING_BAD_REQUEST',
           message: 'Malformed JSON-RPC signing broker request.',
         };
@@ -1003,6 +1025,18 @@ export interface SigningBrokerClientOptions {
   readonly timeoutMs?: number;
 }
 
+/** Response payload type mapped cleanly by broker RPC op name. */
+interface BrokerResponseDataByOp {
+  readonly ping: { readonly pong: true };
+  readonly register: ProvisionedSessionIdentity;
+  readonly sign: SessionSignatureEnvelope;
+  readonly whoami: SessionPublicIdentity;
+  readonly revoke: SessionPublicIdentity;
+  readonly getIdentity: SessionPublicIdentity | null;
+  readonly lookupByPubkey: SessionPublicIdentity | null;
+  readonly listIdentities: readonly SessionPublicIdentity[];
+}
+
 /**
  * Thin client for talking to a {@link startSigningBrokerServer} over its Unix
  * domain socket. Implements {@link SessionIdentityLookup} so audit verifiers
@@ -1036,10 +1070,10 @@ export class SigningBrokerClient implements SessionIdentityLookup {
    *
    * @internal
    */
-  #send<T extends Extract<SigningBrokerResponse, { ok: true }>['op']>(
-    request: SigningBrokerRequest,
-  ): Promise<Extract<SigningBrokerResponse, { ok: true; op: T }>['data']> {
-    return new Promise((resolve, reject) => {
+  #send<Op extends keyof BrokerResponseDataByOp>(
+    request: Extract<SigningBrokerRequest, { readonly op: Op }>,
+  ): Promise<BrokerResponseDataByOp[Op]> {
+    return new Promise<BrokerResponseDataByOp[Op]>((resolve, reject) => {
       const socket = createConnection(this.#socketPath);
       let buffer = '';
       let settled = false;
@@ -1050,6 +1084,7 @@ export class SigningBrokerClient implements SessionIdentityLookup {
         socket.destroy();
         reject(
           new SigningBrokerError(
+            // @sync-invariant none:local-only broker socket timeout is device-local IPC
             'E_SIGNING_BAD_REQUEST',
             `Signing broker request '${request.op}' timed out after ${this.#timeoutMs}ms.`,
           ),
@@ -1084,6 +1119,7 @@ export class SigningBrokerClient implements SessionIdentityLookup {
           finish(() =>
             reject(
               new SigningBrokerError(
+                // @sync-invariant none:local-only broker socket JSON parse error is device-local IPC
                 'E_SIGNING_BAD_REQUEST',
                 'Invalid JSON response from signing broker.',
               ),
@@ -1095,15 +1131,14 @@ export class SigningBrokerClient implements SessionIdentityLookup {
           finish(() => reject(new SigningBrokerError(parsed.code, parsed.message)));
           return;
         }
-        finish(() =>
-          resolve(parsed.data as Extract<SigningBrokerResponse, { ok: true; op: T }>['data']),
-        );
+        finish(() => resolve(parsed.data as BrokerResponseDataByOp[Op]));
       });
       socket.once('end', () => {
         if (!settled) {
           finish(() =>
             reject(
               new SigningBrokerError(
+                // @sync-invariant none:local-only broker socket unexpected EOF is device-local IPC
                 'E_SIGNING_BAD_REQUEST',
                 'Signing broker closed connection without responding.',
               ),

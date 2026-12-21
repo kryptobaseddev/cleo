@@ -130,6 +130,7 @@ export async function verifyKeyFilePermissions(
 ): Promise<KeyPermissionCheckResult> {
   const stats = await lstat(keyPath);
   if (stats.isSymbolicLink()) {
+    // @sync-invariant none:local-only key-file symlink check is device-local filesystem enforcement
     throw new KeyFilePermissionError(
       'E_KEY_SYMLINK_REFUSED',
       keyPath,
@@ -158,6 +159,7 @@ export async function verifyKeyFilePermissions(
       await chmod(keyPath, constants.S_IRUSR | constants.S_IWUSR);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_PERMISSIONS_UNSAFE',
         keyPath,
@@ -167,6 +169,7 @@ export async function verifyKeyFilePermissions(
     }
     const after = await lstat(keyPath);
     if (after.isSymbolicLink()) {
+      // @sync-invariant none:local-only key-file symlink check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_SYMLINK_REFUSED',
         keyPath,
@@ -176,6 +179,7 @@ export async function verifyKeyFilePermissions(
     }
     const repairedMode = after.mode & 0o777;
     if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
+      // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_PERMISSIONS_UNSAFE',
         keyPath,
@@ -191,6 +195,7 @@ export async function verifyKeyFilePermissions(
     };
   }
 
+  // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
   throw new KeyFilePermissionError(
     'E_KEY_PERMISSIONS_UNSAFE',
     keyPath,
@@ -218,6 +223,7 @@ export function verifyKeyFilePermissionsSync(
 ): KeyPermissionCheckResult {
   const stats = lstatSync(keyPath);
   if (stats.isSymbolicLink()) {
+    // @sync-invariant none:local-only key-file symlink check is device-local filesystem enforcement
     throw new KeyFilePermissionError(
       'E_KEY_SYMLINK_REFUSED',
       keyPath,
@@ -246,6 +252,7 @@ export function verifyKeyFilePermissionsSync(
       chmodSync(keyPath, constants.S_IRUSR | constants.S_IWUSR);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_PERMISSIONS_UNSAFE',
         keyPath,
@@ -255,6 +262,7 @@ export function verifyKeyFilePermissionsSync(
     }
     const after = lstatSync(keyPath);
     if (after.isSymbolicLink()) {
+      // @sync-invariant none:local-only key-file symlink check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_SYMLINK_REFUSED',
         keyPath,
@@ -264,6 +272,7 @@ export function verifyKeyFilePermissionsSync(
     }
     const repairedMode = after.mode & 0o777;
     if (repairedMode !== REQUIRED_KEY_FILE_MODE) {
+      // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
       throw new KeyFilePermissionError(
         'E_KEY_PERMISSIONS_UNSAFE',
         keyPath,
@@ -279,6 +288,7 @@ export function verifyKeyFilePermissionsSync(
     };
   }
 
+  // @sync-invariant none:local-only key-file permission check is device-local filesystem enforcement
   throw new KeyFilePermissionError(
     'E_KEY_PERMISSIONS_UNSAFE',
     keyPath,

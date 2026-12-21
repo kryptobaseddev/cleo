@@ -51,6 +51,7 @@ export interface SigningKeyStore {
  */
 function assertSeedBytes(seed: Uint8Array): Uint8Array {
   if (seed.byteLength !== ED25519_SEED_BYTES) {
+    // @sync-invariant none:input-shape Ed25519 seed length validation
     throw new TypeError(`Ed25519 seed must be ${ED25519_SEED_BYTES} bytes, got ${seed.byteLength}`);
   }
   return Uint8Array.from(seed);
@@ -181,6 +182,7 @@ const SAFE_KEYCHAIN_ID_RE = /^[A-Za-z0-9._:@/-]{1,256}$/;
  */
 function assertSafeKeychainIdentifier(label: string, value: string): void {
   if (!SAFE_KEYCHAIN_ID_RE.test(value)) {
+    // @sync-invariant none:input-shape keychain identifier validation
     throw new TypeError(`Invalid keychain ${label}: must match ${SAFE_KEYCHAIN_ID_RE.source}`);
   }
 }
@@ -290,6 +292,7 @@ export class OsKeychainKeyStore implements SigningKeyStore {
       const script = `add-generic-password -U -s "${this.#service}" -a "${sessionId}" -w "${hex}"\n`;
       const res = await this.#runner('/usr/bin/security', ['-i'], script);
       if (res.exitCode !== 0) {
+        // @sync-invariant none:local-only OS keychain write is device-local secret storage
         throw new Error(
           `OS keychain put failed (macOS security exit ${res.exitCode}): ${res.stderr.trim()}`,
         );
@@ -312,6 +315,7 @@ export class OsKeychainKeyStore implements SigningKeyStore {
         hex,
       );
       if (res.exitCode !== 0) {
+        // @sync-invariant none:local-only OS keychain write is device-local secret storage
         throw new Error(
           `OS keychain put failed (secret-tool exit ${res.exitCode}): ${res.stderr.trim()}`,
         );
@@ -320,6 +324,7 @@ export class OsKeychainKeyStore implements SigningKeyStore {
       return;
     }
 
+    // @sync-invariant none:local-only OS keychain backend availability is device-local
     throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
   }
 
@@ -352,6 +357,7 @@ export class OsKeychainKeyStore implements SigningKeyStore {
       return hexToSeedBytes(res.stdout);
     }
 
+    // @sync-invariant none:local-only OS keychain backend availability is device-local
     throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
   }
 
@@ -376,6 +382,7 @@ export class OsKeychainKeyStore implements SigningKeyStore {
       return;
     }
 
+    // @sync-invariant none:local-only OS keychain backend availability is device-local
     throw new Error(`OS keychain backend is unsupported on platform '${this.#platform}'`);
   }
 
