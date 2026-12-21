@@ -43,7 +43,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
-import { resolveOriginDefault } from '../git/base-ref.js';
+import { resolveDefaultBranchRef } from '../git/base-ref.js';
 import {
   deriveAffectedPackages,
   inPackageDir,
@@ -642,7 +642,7 @@ export async function affectedTestReport(cwd: string, base?: string): Promise<Af
     }
   };
   const root = line(['rev-parse', '--show-toplevel']) ?? cwd;
-  const ref = base ?? resolveOriginDefault(root);
+  const ref = base ?? resolveDefaultBranchRef(root)?.ref ?? null;
   const mergeBase = ref ? line(['merge-base', ref, 'HEAD']) : null;
   const diff = mergeBase ? gitList(root, ['diff', '--name-only', '--no-renames', mergeBase]) : null;
   const untracked = gitList(root, ['ls-files', '--others', '--exclude-standard']);

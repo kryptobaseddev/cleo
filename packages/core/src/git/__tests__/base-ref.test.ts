@@ -19,8 +19,12 @@ import { measureAgainstBase } from '../../nexus/freshness.js';
 import {
   changedFilesSince,
   commitsBetween,
+  defaultBranchMergeBase,
+  isLocalOnlyGitRepo,
   originDefaultMergeBase,
   resolveBaseRef,
+  resolveDefaultBranch,
+  resolveDefaultBranchRef,
   resolveOriginDefault,
   revParse,
 } from '../base-ref.js';
@@ -178,5 +182,80 @@ describe('base ref (T14007)', () => {
       ageDays: null,
     });
     native.close();
+  });
+
+  it('resolves local default branch from init.defaultBranch, else main or master, only when no remotes exist (T15353 AC1)', () => {
+    const trunkRepo = join(dir, 'local-trunk');
+    git(dir, ['init', '-q', '-b', 'trunk', trunkRepo]);
+    git(trunkRepo, ['config', 'user.name', 't']);
+    git(trunkRepo, ['config', 'user.email', 't@example.com']);
+    git(trunkRepo, ['config', 'commit.gpgsign', 'false']);
+    git(trunkRepo, ['config', 'init.defaultBranch', 'trunk']);
+    writeFileSync(join(trunkRepo, 'f.txt'), 'a\n');
+    git(trunkRepo, ['add', 'f.txt']);
+    git(trunkRepo, ['commit', '-q', '-m', 'init trunk']);
+    const trunkSha = git(trunkRepo, ['rev-parse', 'HEAD']);
+    git(trunkRepo, ['switch', '-q', '-c', 'task/T1']);
+    writeFileSync(join(trunkRepo, 'f.txt'), 'b\n');
+    git(trunkRepo, ['commit', '-q', '-am', 'task work']);
+
+    expect(isLocalOnlyGitRepo(trunkRepo)).toBe(true);
+    expect(resolveOriginDefault(trunkRepo)).toBeNull();
+    expect(resolveDefaultBranch(trunkRepo)).toEqual({
+      kind: 'local',
+      ref: 'trunk',
+      fullRef: 'refs/heads/trunk',
+      branch: 'trunk',
+      unborn: false,
+      reason: expect.stringMatching(/no git remotes.*init\.defaultBranch/i),
+    });
+    expect(resolveDefaultBranchRef(trunkRepo)).toEqual({
+      ref: 'trunk',
+      fullRef: 'refs/heads/trunk',
+      branch: 'trunk',
+      mode: 'local',
+      reason: expect.stringMatching(/no git remotes.*init\.defaultBranch/i),
+    });
+    expect(resolveBaseRef(trunkRepo)).toBe('trunk');
+    expect(defaultBranchMergeBase(trunkRepo)).toBe(trunkSha);
+
+    // Master fallback when init.defaultBranch is absent (or non-existent) and main does not exist.
+    const masterRepo = join(dir, 'local-master');
+    git(dir, ['init', '-q', '-b', 'master', masterRepo]);
+    git(masterRepo, ['config', 'user.name', 't']);
+    git(masterRepo, ['config', 'user.email', 't@example.com']);
+    git(masterRepo, ['config', 'commit.gpgsign', 'false']);
+    git(masterRepo, ['config', 'init.defaultBranch', 'nonexistent']);
+    writeFileSync(join(masterRepo, 'f.txt'), 'm\n');
+    git(masterRepo, ['add', 'f.txt']);
+    git(masterRepo, ['commit', '-q', '-m', 'init master']);
+
+    expect(resolveDefaultBranchRef(masterRepo)).toEqual({
+      ref: 'master',
+      fullRef: 'refs/heads/master',
+      branch: 'master',
+      mode: 'local',
+      reason: expect.stringMatching(/no git remotes.*master/i),
+    });
+  });
+
+  it('never falls back to local default branch when any remote is configured (T15353 AC3)', () => {
+    const withOrigin = join(dir, 'unpushed-origin');
+    repo(withOrigin, 2);
+    git(withOrigin, ['remote', 'add', 'origin', 'https://example.invalid/repo.git']);
+    expect(isLocalOnlyGitRepo(withOrigin)).toBe(false);
+    expect(resolveDefaultBranch(withOrigin)).toMatchObject({ kind: 'unpushed-origin' });
+    expect(resolveDefaultBranchRef(withOrigin)).toBeNull();
+    expect(defaultBranchMergeBase(withOrigin)).toBeNull();
+
+    const withOtherRemote = join(dir, 'other-remote');
+    repo(withOtherRemote, 2);
+    git(withOtherRemote, ['remote', 'add', 'upstream', 'https://example.invalid/repo.git']);
+    expect(isLocalOnlyGitRepo(withOtherRemote)).toBe(false);
+    expect(resolveDefaultBranch(withOtherRemote)).toMatchObject({
+      kind: 'none',
+      hasRemotes: true,
+    });
+    expect(resolveDefaultBranchRef(withOtherRemote)).toBeNull();
   });
 });

@@ -59,6 +59,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
+import { resolveDefaultBranch } from '../git/base-ref.js';
 import { getCleoHome } from '../paths.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import {
@@ -432,8 +433,6 @@ function settingsHistory(projectRoot: string): 'none' | 'present' | 'unavailable
   return log.trim() === '' ? 'none' : 'present';
 }
 
-const SAFE_BRANCH_NAME = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-
 function parseRotation(raw: unknown): OwnerKeyRotation | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Partial<OwnerKeyRotation>;
@@ -456,15 +455,8 @@ function parseRotation(raw: unknown): OwnerKeyRotation | undefined {
 
 /**
  * Resolve the repository's default branch ref without ever consulting
- * agent-editable `.cleo/config.json` or the current worktree `HEAD` (T15381):
- * - When `origin` remote exists: `refs/remotes/origin/HEAD` (guarded strictly
- *   under `refs/remotes/origin/`), then `refs/remotes/origin/main` or
- *   `refs/remotes/origin/master`. If `origin` has zero remote-tracking refs
- *   (unpushed remote), reports `unpushedOrigin: true` so the owner can enroll
- *   and push without false doctor failures on unenrolled repos; if `origin`
- *   has tracking refs yet none of those resolve, fails closed (`invalid`).
- * - When NO remotes exist (local-only repo, aligned with T15353): existing
- *   `refs/heads/main`, `refs/heads/master`, or global `init.defaultBranch`.
+ * agent-editable `.cleo/config.json`, repo-local `.git/config`, or the current
+ * worktree `HEAD` (T15381, aligned with T15353 via shared {@link resolveDefaultBranch}).
  *
  * Also reports whether the current worktree is detached or a linked (non-main)
  * worktree so callers fail closed there.
@@ -481,8 +473,18 @@ function resolveDefaultBranchRef(projectRoot: string):
       linkedWorktree: boolean;
     }
   | { state: 'invalid'; ref: string; why: string } {
-  if (gitRead(projectRoot, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true') {
-    return { state: 'not-git' };
+  const resolved = resolveDefaultBranch(projectRoot, {
+    globalConfigOnly: true,
+    allowUnborn: true,
+  });
+  if (resolved.kind === 'none') {
+    return resolved.notGit
+      ? { state: 'not-git' }
+      : {
+          state: 'invalid',
+          ref: resolved.invalidRef ?? 'default-branch',
+          why: resolved.reason,
+        };
   }
   const headSym = gitRead(projectRoot, ['symbolic-ref', '-q', 'HEAD'])?.trim() ?? null;
   const detached = headSym === null;
@@ -496,153 +498,34 @@ function resolveDefaultBranchRef(projectRoot: string):
     gitDir && commonDir && safeRealpath(gitDir) !== safeRealpath(commonDir),
   );
 
-  // 1. refs/remotes/origin/HEAD — MUST point under refs/remotes/origin/ (never refs/heads/*).
-  const originHead =
-    gitRead(projectRoot, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'])?.trim() ?? null;
-  if (originHead !== null) {
-    const originPrefix = 'refs/remotes/origin/';
-    const shortName = originHead.startsWith(originPrefix)
-      ? originHead.slice(originPrefix.length)
-      : '';
-    if (!shortName || !SAFE_BRANCH_NAME.test(shortName) || shortName.includes('..')) {
-      return {
-        state: 'invalid',
-        ref: 'origin/HEAD',
-        why: `refs/remotes/origin/HEAD points to "${originHead}", outside refs/remotes/origin/`,
-      };
-    }
-    if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', originHead]) === null) {
-      return {
-        state: 'invalid',
-        ref: 'origin/HEAD',
-        why: `refs/remotes/origin/HEAD target "${originHead}" does not resolve`,
-      };
-    }
+  if (resolved.kind === 'origin') {
     return {
       state: 'ok',
-      fullRef: originHead,
-      displayRef: originHead.slice('refs/remotes/'.length),
+      fullRef: resolved.fullRef,
+      displayRef: resolved.ref,
       unborn: false,
       detached,
       linkedWorktree,
     };
   }
-
-  const standardBranches = ['main', 'master'];
-  const hasOrigin = gitRead(projectRoot, ['remote', 'get-url', 'origin']) !== null;
-  const hasAnyCommit = gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
-
-  // 2. Repo with `origin` remote: check ONLY origin/main or origin/master (never editable config).
-  if (hasOrigin) {
-    for (const branch of standardBranches) {
-      const fullRef = `refs/remotes/origin/${branch}`;
-      if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
-        return {
-          state: 'ok',
-          fullRef,
-          displayRef: `origin/${branch}`,
-          unborn: false,
-          detached,
-          linkedWorktree,
-        };
-      }
-    }
-    const anyOriginRef =
-      (gitRead(projectRoot, ['for-each-ref', '--count=1', 'refs/remotes/origin'])?.trim() ?? '') !==
-      '';
-    if (!anyOriginRef) {
-      // Unpushed origin remote (zero refs/remotes/origin/* exist yet): let the
-      // owner enroll locally and stay unconfirmed until pushed to origin/<branch>.
-      let target = 'main';
-      for (const branch of standardBranches) {
-        if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])) {
-          target = branch;
-          break;
-        }
-      }
-      if (
-        !hasAnyCommit &&
-        headSym !== null &&
-        standardBranches.some((branch) => headSym === `refs/heads/${branch}`)
-      ) {
-        target = headSym.slice('refs/heads/'.length);
-      }
-      return {
-        state: 'ok',
-        fullRef: `refs/remotes/origin/${target}`,
-        displayRef: `origin/${target}`,
-        unborn: true,
-        unpushedOrigin: true,
-        detached,
-        linkedWorktree,
-      };
-    }
-    return {
-      state: 'invalid',
-      ref: 'origin/HEAD',
-      why: 'remote origin has tracking refs, but refs/remotes/origin/HEAD, origin/main, and origin/master cannot be resolved',
-    };
-  }
-
-  // 3. Repos with another remote (not origin): fail closed per T15353 AC3.
-  const anyRemote = (gitRead(projectRoot, ['remote'])?.trim() ?? '') !== '';
-  if (anyRemote) {
-    return {
-      state: 'invalid',
-      ref: 'origin/HEAD',
-      why: 'git remote is configured without origin; refs/remotes/origin/HEAD cannot be resolved',
-    };
-  }
-
-  // 4. Local-only repo (zero remotes, aligned with T15353): main, master, or global init.defaultBranch.
-  const globalDefault = gitRead(projectRoot, [
-    'config',
-    '--global',
-    '--get',
-    'init.defaultBranch',
-  ])?.trim();
-  const localCandidates =
-    globalDefault &&
-    SAFE_BRANCH_NAME.test(globalDefault) &&
-    !globalDefault.includes('..') &&
-    !standardBranches.includes(globalDefault)
-      ? [...standardBranches, globalDefault]
-      : standardBranches;
-
-  for (const branch of localCandidates) {
-    const fullRef = `refs/heads/${branch}`;
-    if (gitRead(projectRoot, ['rev-parse', '--verify', '--quiet', fullRef]) !== null) {
-      return {
-        state: 'ok',
-        fullRef,
-        displayRef: branch,
-        unborn: false,
-        detached,
-        linkedWorktree,
-      };
-    }
-  }
-
-  if (
-    !hasAnyCommit &&
-    headSym !== null &&
-    localCandidates.some((branch) => headSym === `refs/heads/${branch}`)
-  ) {
-    const branch = headSym.slice('refs/heads/'.length);
+  if (resolved.kind === 'unpushed-origin') {
     return {
       state: 'ok',
-      fullRef: headSym,
-      displayRef: branch,
+      fullRef: resolved.fullRef,
+      displayRef: resolved.ref,
       unborn: true,
-      detached: false,
+      unpushedOrigin: true,
+      detached,
       linkedWorktree,
     };
   }
-
   return {
-    state: 'invalid',
-    ref: 'default-branch',
-    why: 'cannot resolve default branch (no refs/remotes/origin/HEAD and no local main/master branch)',
+    state: 'ok',
+    fullRef: resolved.fullRef,
+    displayRef: resolved.ref,
+    unborn: resolved.unborn,
+    detached: resolved.unborn ? false : detached,
+    linkedWorktree,
   };
 }
 

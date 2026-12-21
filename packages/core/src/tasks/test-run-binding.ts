@@ -85,11 +85,11 @@ import { discoveryEnv } from '../git/work-tree.js';
 import { TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import {
   cleoConfigSchemaFor,
+  defaultBranchMergeBase,
   dependentsClosure,
   deriveAffectedPackages,
   inPackageDir,
   listWorkspacePackages,
-  originDefaultMergeBase,
   type ScopedChangedPaths,
   scopedChangedPaths,
   TEST_FILE,
@@ -245,7 +245,7 @@ function dirtyTracked(root: string): string[] {
 
 /** The newest committer time among HEAD and the branch's own commits. */
 function newestChangeCommit(root: string): { sha: string; at: number } | null {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const rows = [
     ...lines(git(root, ['log', '-n', '1', '--format=%H %ct', 'HEAD'])),
     ...(mergeBase
@@ -466,7 +466,7 @@ function committedAfterRunUnseen(root: string, clock: RunClock): string | null {
  */
 function landedSinceRun(root: string, clock: RunClock): string | null {
   const head = git(root, ['rev-parse', 'HEAD'])?.trim();
-  if (!head || originDefaultMergeBase(root)?.trim() !== head) return null;
+  if (!head || defaultBranchMergeBase(root)?.trim() !== head) return null;
   const atRun = headAtRunFor(root, clock);
   if (atRun === null || atRun === head) return null;
   return git(root, ['merge-base', '--is-ancestor', atRun, head]) === null ? null : atRun;
@@ -758,7 +758,7 @@ const MIGRATION_FILE =
 export function isMigrationArtifact(
   root: string,
   path: string,
-  base: string | null = originDefaultMergeBase(root),
+  base: string | null = defaultBranchMergeBase(root),
 ): boolean {
   if (!MIGRATION_FILE.test(path)) return false;
   if (MIGRATIONS_DIR.test(path)) return true;
@@ -808,7 +808,7 @@ export function migrationReceiptCoversChange(
   });
   const configPaths = changed.filter((p) => cleoConfigSchemaFor(p) !== null);
   const code = changed.filter((p) => cleoConfigSchemaFor(p) === null);
-  const base = originDefaultMergeBase(root);
+  const base = defaultBranchMergeBase(root);
   const other = code.filter((p) => !isMigrationArtifact(root, p, base));
   if (other.length > 0)
     return refuse(

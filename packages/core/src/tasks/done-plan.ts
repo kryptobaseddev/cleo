@@ -49,6 +49,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
+import { isLocalOnlyGitRepo } from '../git/base-ref.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../project-scope.js';
@@ -1035,7 +1036,16 @@ function wholeSuiteRefusedBlocker(
   ciUsable: boolean,
   context: TaskCommandContext,
   configSuffix = '',
+  localOnly = false,
 ): DonePlanBlocker {
+  const ciNote = localOnly
+    ? ' (in a local-only repository, a scoped test-run recorded on the local default branch at or after the merge commit satisfies the post-merge gate)'
+    : ciUsable
+      ? ", or ci:<pr> once the merged PR's CI is green"
+      : // T13745: a change outside every package (root config) has no targeted
+        // run; merged CI is its honest route (T14260: a filter skip of the
+        // gate jobs stands in outside the package code roots).
+        ', or ci:<pr> once the PR merges if you set evidence.ciSatisfies and evidence.ciChecks';
   return {
     code: 'test-run-needed',
     gate,
@@ -1049,12 +1059,7 @@ function wholeSuiteRefusedBlocker(
       ),
       'Run the tests that cover the change with a JSON reporter (vitest run <files> --reporter=json ' +
         '--outputFile=<path>) and record the report' +
-        (ciUsable
-          ? ", or ci:<pr> once the merged PR's CI is green"
-          : // T13745: a change outside every package (root config) has no targeted
-            // run; merged CI is its honest route (T14260: a filter skip of the
-            // gate jobs stands in outside the package code roots).
-            ', or ci:<pr> once the PR merges if you set evidence.ciSatisfies and evidence.ciChecks') +
+        ciNote +
         ', or declare testing.affectedCommand in .cleo/project-context.json so cleo done can plan a ' +
         'scoped tool:test-affected. A full run is your explicit choice: cleo verify --gate testsPassed --evidence tool:test.',
     ),
@@ -1514,7 +1519,9 @@ export async function deriveTaskEvidence(
   // implementation (as `cleo complete` records it), never one that merely
   // cites the task. T12671: a component landed by an integration PR is judged
   // on the integration PR's CI, linked through the component (`<c>@<n>`).
+  const localOnly = changeSet.baseRefMode === 'local' || isLocalOnlyGitRepo(root);
   const ciUsable =
+    !localOnly &&
     readCiSatisfies(storeRoot) &&
     ciPlannable(
       storeRoot,
@@ -1612,6 +1619,7 @@ export async function deriveTaskEvidence(
               ciUsable,
               context,
               configSuffix,
+              localOnly,
             ),
           );
           continue;

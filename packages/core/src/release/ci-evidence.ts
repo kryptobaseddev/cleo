@@ -73,6 +73,7 @@ import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/proj
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
+import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
 import type { ViewComponentPr } from '../tasks/component-pr.js';
 import {
@@ -303,8 +304,10 @@ export interface ResolveCiEvidenceOptions {
   /** First parent of a commit, or null; defaults to `git rev-parse <sha>^1`. */
   firstParentOf?: (sha: string, cwd: string) => string | null;
   /**
-   * Whether a commit has landed on origin's default branch; defaults to
-   * `origin/HEAD` (else origin/main, origin/master) and `merge-base --is-ancestor`.
+   * Whether a commit has landed on the default branch; defaults to
+   * `origin/HEAD` (else `origin/main`, `origin/master`) when remotes exist, or
+   * the local default branch in a remote-less repository (T15353), plus
+   * `merge-base --is-ancestor`.
    */
   onDefaultBranch?: (sha: string, cwd: string) => { ref: string | null; landed: boolean };
   /**
@@ -3284,26 +3287,16 @@ function defaultIsAncestor(ancestor: string, descendant: string, cwd: string): b
 }
 
 function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null; landed: boolean } {
+  // T15353: a local-only repository (zero remotes) checks ancestry on its local
+  // default branch without calling `gh`. Repos with any remote keep the forge
+  // check and never silently fall back to local.
+  const resolved = resolveDefaultBranch(cwd);
+  if (resolved.kind === 'local' && !resolved.unborn) {
+    return { ref: resolved.ref, landed: defaultIsAncestor(sha, resolved.ref, cwd) };
+  }
   // The forge is authoritative; a local origin/HEAD can be stale or unset.
   const fromGh = ghDefaultBranch(cwd);
-  const symbolic = fromGh
-    ? null
-    : gitRead(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  let ref = fromGh
-    ? `origin/${fromGh}`
-    : symbolic
-      ? symbolic.replace(/^refs\/remotes\//, '')
-      : null;
-  if (ref === null) {
-    for (const candidate of ['origin/main', 'origin/master']) {
-      if (
-        gitRead(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/${candidate}`]) !== null
-      ) {
-        ref = candidate;
-        break;
-      }
-    }
-  }
+  const ref = fromGh ? `origin/${fromGh}` : resolved.kind === 'origin' ? resolved.ref : null;
   if (ref === null) return { ref: null, landed: false };
   return { ref, landed: defaultIsAncestor(sha, ref, cwd) };
 }

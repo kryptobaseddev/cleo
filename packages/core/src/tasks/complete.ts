@@ -12,6 +12,7 @@ import type {
   ClosureWaiver,
   DisposeWorktreeResult,
   KnowledgeCoverage,
+  LocalAncestryMode,
   Task,
   TaskRecord,
   TaskRef,
@@ -187,6 +188,10 @@ export interface TaskCompletionReceiptSummary {
   receiptId: string;
   /** Ed25519 signature (present for RemoteBackend; stub until llmtxt T461). */
   signature?: string;
+  /** Ancestry mode recorded when completed in a local-only git repository (T15353). */
+  ancestryMode?: 'local-ancestry';
+  /** Local default branch used for local-ancestry verification (T15353). */
+  defaultBranch?: string;
 }
 
 /** Result of completing a task. */
@@ -211,6 +216,11 @@ export interface CompleteTaskResult {
    * when running in VITEST with no audit layer.
    */
   receipt?: TaskCompletionReceiptSummary;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * What completion did with the task's worktree branch (T14053). Absent only
    * when the integration helper could not load.
@@ -646,6 +656,8 @@ export async function completeTask(
 
   // T14163: a manifest-only change's post-merge stand-in, recorded on completion.
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
+  // T15353: local-ancestry mode when completing in a remote-less git repo.
+  let localAncestry: LocalAncestryMode | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -707,7 +719,10 @@ export async function completeTask(
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
-    if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    if (mergedCi.kind === 'skipped') {
+      testsPassedStandIn = mergedCi.testsPassedStandIn;
+      localAncestry = mergedCi.localAncestry;
+    }
     // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
     // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
     // while 'cleo complete' succeeded. The decision uses the structured flag from the
@@ -1160,16 +1175,26 @@ export async function completeTask(
         task.status = 'done';
         task.completedAt = now;
         task.updatedAt = nextTaskVersion(current, now);
-        // T14163: record why a scoped post-merge run stood in for a
-        // manifest-only workspace change, so the reason outlives this command.
+        // T14163 / T15353: record why a scoped run stood in (manifest-scoped
+        // importers or local-ancestry mode in a no-remote repo), so the reason
+        // outlives this command on the persisted task record.
         const testsEvidence = task.verification?.evidence?.testsPassed;
-        if (testsPassedStandIn && testsEvidence)
+        if (testsPassedStandIn && testsEvidence) {
           testsEvidence.standIn = {
             kind: 'manifest-scoped',
             mergeCommit: testsPassedStandIn.mergeCommit,
             importers: testsPassedStandIn.importers,
             recordedAt: now,
           };
+        } else if (localAncestry && testsEvidence && !testsEvidence.standIn) {
+          testsEvidence.standIn = {
+            kind: 'local-ancestry',
+            defaultBranch: localAncestry.defaultBranch,
+            reason: localAncestry.reason,
+            ...(localAncestry.mergeCommitSha ? { mergeCommit: localAncestry.mergeCommitSha } : {}),
+            recordedAt: now,
+          };
+        }
 
         if (options.notes) {
           const timestampedNote = `${new Date()
@@ -1442,7 +1467,20 @@ export async function completeTask(
             action: 'task_completed',
             taskId: options.taskId,
             actor: 'system',
-            details: { title: task.title, previousStatus: before.status },
+            details: {
+              title: task.title,
+              previousStatus: before.status,
+              ...(localAncestry
+                ? {
+                    ancestryMode: localAncestry.mode,
+                    defaultBranch: localAncestry.defaultBranch,
+                    localAncestryReason: localAncestry.reason,
+                    ...(localAncestry.mergeCommitSha
+                      ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                      : {}),
+                  }
+                : {}),
+            },
             before: null,
             after: { title: task.title, previousStatus: before.status },
           });
@@ -1650,6 +1688,9 @@ export async function completeTask(
       ? {
           receiptId: receipt.sessionId,
           ...(receipt.signature ? { signature: receipt.signature } : {}),
+          ...(localAncestry
+            ? { ancestryMode: localAncestry.mode, defaultBranch: localAncestry.defaultBranch }
+            : {}),
         }
       : undefined;
 
@@ -1660,6 +1701,7 @@ export async function completeTask(
     ...(autoCompleted.length > 0 && { autoCompleted }),
     ...(unblockedTasks.length > 0 && { unblockedTasks }),
     ...(receiptSummary ? { receipt: receiptSummary } : {}),
+    ...(localAncestry ? { localAncestry } : {}),
     ...(integration ? { integration } : {}),
     ...(worktreeRelease.length > 0 ? { worktreeRelease } : {}),
   };
@@ -1674,6 +1716,11 @@ interface CompleteEngineSuccess {
   task: TaskRecord;
   autoCompleted?: string[];
   unblockedTasks?: Array<{ id: string; title: string }>;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * `true` when the task was already `done` and the complete call was an
    * idempotent no-op (T12102 / gh#1196). Accompanies {@link note}; exit
@@ -1954,6 +2001,7 @@ export async function taskComplete(
       task: completedTask,
       ...(result.autoCompleted && { autoCompleted: result.autoCompleted }),
       ...(result.unblockedTasks && { unblockedTasks: result.unblockedTasks }),
+      ...(result.localAncestry && { localAncestry: result.localAncestry }),
       ...(result.integration && { integration: result.integration }),
       ...(result.worktreeRelease && { worktreeRelease: result.worktreeRelease }),
       ...(await clearFinishedFocus(projectRoot, [taskId, ...(result.autoCompleted ?? [])])),

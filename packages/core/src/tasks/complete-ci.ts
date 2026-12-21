@@ -28,8 +28,9 @@
  * @task T12965
  */
 
-import type { AcRow, Task, VerificationGate } from '@cleocode/contracts';
+import type { AcRow, LocalAncestryMode, Task, VerificationGate } from '@cleocode/contracts';
 import type { EngineResult } from '../engine-result.js';
+import { resolveDefaultBranchRef } from '../git/base-ref.js';
 import { readCiSatisfies, TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import type { GateVerifyParams, GateVerifyResult } from '../validation/engine-ops.js';
 import {
@@ -40,7 +41,7 @@ import {
   taskChangeMergeState,
   testsPassedSupersededReason,
 } from './affected-scope.js';
-import { isLandedOnOriginDefault, resolveChangeSetRoot } from './change-set.js';
+import { isLandedOnDefaultBranch, resolveChangeSetRoot } from './change-set.js';
 import { captureTreeHash } from './tool-cache.js';
 
 /** Gates merged CI can attest (D11149). */
@@ -116,6 +117,11 @@ export type MergedCiOutcome =
        * importers (T14163); `cleo complete` records it on the gate.
        */
       testsPassedStandIn?: { mergeCommit: string; importers: string[] };
+      /**
+       * Local-ancestry completion mode resolved in a remote-less repository
+       * without a remote merge-status lookup (T15353).
+       */
+      localAncestry?: LocalAncestryMode;
     };
 
 /**
@@ -252,18 +258,50 @@ async function mergedCiOutcome(
           root: () => resolveChangeSetRoot(storeRoot, task.id).root,
         })
       : null;
+  const resolveLocalAncestry = (): LocalAncestryMode | undefined => {
+    if (merge !== undefined) return merge.localAncestry;
+    const hasPrEvidence = (task.verification?.evidence?.implemented?.atoms ?? []).some(
+      (a) => a.kind === 'pr',
+    );
+    if (hasPrEvidence || deps.merge?.derived?.source === 'pr') return undefined;
+    const at = deps.merge?.executionRoot ?? resolveChangeSetRoot(storeRoot, task.id).root;
+    const resolved = resolveDefaultBranchRef(at);
+    return resolved !== null && resolved.mode === 'local'
+      ? { mode: 'local-ancestry', defaultBranch: resolved.ref, reason: resolved.reason }
+      : undefined;
+  };
   const needs = ciGates.filter(
     (g) =>
       task.verification?.gates?.[g] !== true ||
       (g === 'testsPassed' && testsPassedReason !== null) ||
       (g === 'qaPassed' && qaPassedReason !== null),
   );
-  if (needs.length === 0) return { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+  if (needs.length === 0) {
+    const localAncestry = resolveLocalAncestry();
+    return {
+      kind: 'skipped',
+      testsPassedReason: null,
+      qaPassedReason: null,
+      ...(localAncestry ? { localAncestry } : {}),
+    };
+  }
   if (!(deps.ciSatisfies ?? readCiSatisfies)(storeRoot)) {
-    return { kind: 'skipped', testsPassedReason, qaPassedReason };
+    const localAncestry = resolveLocalAncestry();
+    return {
+      kind: 'skipped',
+      testsPassedReason,
+      qaPassedReason,
+      ...(localAncestry ? { localAncestry } : {}),
+    };
   }
 
-  const { state, prRef, changeSet, landing, unproven, lookupFailed } = await mergeInfo();
+  const { state, prRef, changeSet, landing, unproven, lookupFailed, localAncestry } =
+    await mergeInfo();
+  // T15353: a local-only repository has no remotes, PRs, or CI — never emit a
+  // merged-CI refusal; return the local gate reasons and local-ancestry metadata.
+  if (localAncestry !== undefined) {
+    return { kind: 'skipped', testsPassedReason, qaPassedReason, localAncestry };
+  }
   // T13623: merged CI concluded without proving the change. A targeted
   // test-run recorded on the default branch after the merge, covering the
   // change, stands in for testsPassed; the refusal says why one did not.
@@ -283,7 +321,7 @@ async function mergedCiOutcome(
         task.verification?.evidence?.testsPassed?.atoms ?? [],
         target,
         await (deps.currentTree ?? defaultCurrentTree)(storeRoot, task.id),
-        deps.landed ?? isLandedOnOriginDefault,
+        deps.landed ?? isLandedOnDefaultBranch,
         'testsPassed',
         manifestScopedChange,
       );

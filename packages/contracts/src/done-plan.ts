@@ -159,8 +159,12 @@ export interface TaskChangeSet {
   commitSha?: string;
   /** Ref that was diffed (`HEAD` or `task/<id>`), for `source === 'branch'`. */
   headRef?: string;
-  /** Origin default branch the merge-base was taken against. */
+  /** Default branch ref the merge-base or ancestry was taken against (`origin/main` or local `main`). */
   baseRef?: string;
+  /** Whether {@link baseRef} resolved from `origin` or a local-only repository (T15353). */
+  baseRefMode?: DefaultBranchMode;
+  /** Human-readable reason explaining how {@link baseRef} was resolved (T15353). */
+  baseRefReason?: string;
   /** Merge-base commit between {@link baseRef} and {@link headRef}. */
   mergeBase?: string;
   /** Repo-relative paths that still exist in the change set (the `files:` atom). */
@@ -207,6 +211,24 @@ export interface TaskChangeSet {
 
 /** Whether a task's change has merged to the default branch. */
 export type ChangeSetMergeState = 'merged' | 'unmerged' | 'unknown';
+
+/** Whether a default branch ref came from `origin` or a local-only repository (T15353). */
+export type DefaultBranchMode = 'origin' | 'local';
+
+/**
+ * Local-ancestry completion mode recorded when a no-remote git repository
+ * proves default-branch ancestry locally without a remote merge-status lookup (T15353).
+ */
+export interface LocalAncestryMode {
+  /** Always `'local-ancestry'` when resolved in a remote-less git repository. */
+  mode: 'local-ancestry';
+  /** Local default branch used for ancestry and change-set resolution (e.g. `'main'`). */
+  defaultBranch: string;
+  /** Why {@link defaultBranch} was chosen (e.g. from `init.defaultBranch` or existing `main`). */
+  reason: string;
+  /** Local merge or landing commit on {@link defaultBranch}, when the change landed. */
+  mergeCommitSha?: string;
+}
 
 /** Planned state of one verification gate. */
 export interface DonePlanGate {

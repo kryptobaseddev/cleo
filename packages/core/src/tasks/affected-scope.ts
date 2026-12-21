@@ -22,8 +22,14 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ChangeSetMergeState, EvidenceAtom, TaskChangeSet } from '@cleocode/contracts';
+import type {
+  ChangeSetMergeState,
+  EvidenceAtom,
+  LocalAncestryMode,
+  TaskChangeSet,
+} from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import { isLocalOnlyGitRepo, resolveDefaultBranchRef } from '../git/base-ref.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { cleoConfigSchemaFor, listWorkspacePackages } from './affected-packages.js';
 import type {
@@ -32,6 +38,7 @@ import type {
   CommitPr,
   PatchEquivalenceUnknown,
 } from './change-set.js';
+import { landingCommitOn } from './component-pr.js';
 import type { ManifestScoper } from './manifest-scope.js';
 import {
   QA_RUN_KINDS,
@@ -644,7 +651,7 @@ export async function qaPassedSupersededReason(
   const target = verdict.landing ?? verdict.changeSet ?? null;
   const carried = scopedRunCarriedAcrossMerge(atoms, target);
   if (carried.ok) return null;
-  const landed = probe.landed ?? (await import('./change-set.js')).isLandedOnOriginDefault;
+  const landed = probe.landed ?? (await import('./change-set.js')).isLandedOnDefaultBranch;
   const stands = scopedRunStandsAfterRedCi(
     atoms,
     target,
@@ -653,11 +660,13 @@ export async function qaPassedSupersededReason(
     'qaPassed',
   );
   if (stands.ok) return null;
-  return (
-    `qaPassed rests on qa-run receipts and the change has merged, but ${carried.why}, and no ` +
-    `qa-run on main after the merge stands in (${stands.why}). Record ci:<pr>, or on the default ` +
-    `branch run typecheck and lint over the change's roots and record a qa-run for each.`
-  );
+  const localRef = verdict.localAncestry?.defaultBranch;
+  return localRef
+    ? `qaPassed rests on qa-run receipts and the change has merged into local ${localRef}, but ${carried.why}, and no ` +
+        `qa-run on ${localRef} after the merge stands in (${stands.why}). On ${localRef}, run typecheck and lint over the change's roots and record a qa-run for each.`
+    : `qaPassed rests on qa-run receipts and the change has merged, but ${carried.why}, and no ` +
+        `qa-run on main after the merge stands in (${stands.why}). Record ci:<pr>, or on the default ` +
+        `branch run typecheck and lint over the change's roots and record a qa-run for each.`;
 }
 
 /**
@@ -740,10 +749,10 @@ export async function testsPassedSupersededReason(
     const carried = scopedRunCarriedAcrossMerge(atoms, target);
     if (carried.ok) return null;
     // T13673 (owner decision 2026-10-13): a targeted test-run recorded on a
-    // main commit that descends from the merge, on the current tree, covering
-    // the task's change, stands in for any merged change, whatever the merge's
-    // own CI concluded. Byte identity stays the rule for every other run.
-    const landed = probe.landed ?? (await import('./change-set.js')).isLandedOnOriginDefault;
+    // default-branch commit that descends from the merge, on the current tree,
+    // covering the task's change, stands in for any merged change, whatever the
+    // merge's own CI concluded (or in a local-only repo with no CI, T15353).
+    const landed = probe.landed ?? (await import('./change-set.js')).isLandedOnDefaultBranch;
     // T14163: loaded here only, so the YAML parser stays off CLI startup paths.
     const { manifestScopedChange } = await import('./manifest-scope.js');
     const stands = scopedRunStandsAfterRedCi(
@@ -761,6 +770,13 @@ export async function testsPassedSupersededReason(
           importers: stands.manifestScoped,
         });
       return null;
+    }
+    if (verdict.localAncestry) {
+      return (
+        `testsPassed was recorded from a scoped run, and it does not carry across the local merge on ${verdict.localAncestry.defaultBranch} ` +
+        `because ${carried.why}, and no test-run on ${verdict.localAncestry.defaultBranch} at or after the merge stands in (${stands.why}); ` +
+        `record a covering test-run on ${verdict.localAncestry.defaultBranch} at or after the merge commit.`
+      );
     }
     // T13096: a project with workflows but no ciSatisfies is told the block to add.
     const ciRemedy = probe.ciRemedy
@@ -1086,11 +1102,15 @@ export function scopedRunStandsAfterRedCi(
         why: `${label} was recorded at ${run.headSha.slice(0, 12)}, which does not descend from merge commit ${merge.slice(0, 12)}`,
       };
     }
-    if (!landed(root, run.headSha))
+    if (!landed(root, run.headSha)) {
+      const branchLabel = isLocalOnlyGitRepo(root)
+        ? 'the local default branch'
+        : "origin's default branch";
       return {
         ok: false,
-        why: `${label} was recorded at ${run.headSha.slice(0, 12)}, which is not on origin's default branch; run it on the default branch`,
+        why: `${label} was recorded at ${run.headSha.slice(0, 12)}, which is not on ${branchLabel}; run it on the default branch`,
       };
+    }
   }
   if (qa) {
     const receipts = runs.filter(
@@ -1145,6 +1165,8 @@ export function scopedRunStandsAfterRedCi(
 export type MergedVerdict = MergeVerdict & {
   changeSet?: TaskChangeSet | null;
   landing?: LandedCarryTarget | null;
+  /** Present when evaluated in a local-only git repository with zero remotes (T15353). */
+  localAncestry?: LocalAncestryMode;
 };
 
 /**
@@ -1246,6 +1268,11 @@ export interface TaskMergeInfo extends MergeVerdict {
    * (T13634).
    */
   landing?: LandedCarryTarget | null;
+  /**
+   * Present when the repository has zero remotes and merge state was resolved
+   * from local default-branch ancestry without any remote lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
 }
 
 /**
@@ -1501,6 +1528,20 @@ export async function taskChangeMergeState(
   const ofDerived = (changeSet: TaskChangeSet): LandedCarryTarget | null =>
     own(mergeCarryTarget(at, changeSet.mergeCommitSha));
 
+  // T15353: resolve default-branch provenance once; a local-only repository
+  // (zero remotes and zero remote-tracking refs) uses local default-branch
+  // ancestry instead of remote GitHub lookups, unless the task already carries
+  // recorded `pr:` evidence or the caller explicitly injected PR/GitHub seams.
+  const resolvedDefault = resolveDefaultBranchRef(at);
+  const baseLocal: LocalAncestryMode | null =
+    resolvedDefault !== null && resolvedDefault.mode === 'local'
+      ? {
+          mode: 'local-ancestry',
+          defaultBranch: resolvedDefault.ref,
+          reason: resolvedDefault.reason,
+        }
+      : null;
+
   if (commits.length === 0) {
     const newest = prs[0];
     if (newest)
@@ -1511,12 +1552,25 @@ export async function taskChangeMergeState(
         landing: own(prCarryTarget(newest, at)),
       };
     const changeSet = await derive();
+    const landing = ofDerived(changeSet);
+    if (baseLocal !== null && changeSet.source !== 'pr') {
+      return {
+        state: mergeStateOfChangeSet(changeSet),
+        changeSet,
+        prRef: null,
+        landing,
+        localAncestry: {
+          ...baseLocal,
+          ...(landing?.mergeCommitSha ? { mergeCommitSha: landing.mergeCommitSha } : {}),
+        },
+      };
+    }
     derivedFailure(changeSet);
     return {
       state: mergeStateOfChangeSet(changeSet),
       changeSet,
       prRef: changeSetPrRef(changeSet),
-      landing: ofDerived(changeSet),
+      landing,
       ...lookupFailed(),
     };
   }
@@ -1540,6 +1594,41 @@ export async function taskChangeMergeState(
         prRef: prRefOf(pr),
         landing: own(prCarryTarget(pr, at)),
       };
+  }
+
+  if (
+    baseLocal !== null &&
+    deps.derived?.source !== 'pr' &&
+    deps.changeSet?.listPrsForCommit === undefined
+  ) {
+    const isLanded = deps.isLanded ?? cs.isLandedOnDefaultBranch;
+    if (commits.every((sha) => isLanded(at, sha))) {
+      const newest = commits.find((c) =>
+        commits.every((o) => o === c || probes.contains(at, o, c)),
+      );
+      const landingSha = newest
+        ? (landingCommitOn(at, newest, baseLocal.defaultBranch) ?? newest)
+        : null;
+      const mergeTarget =
+        landingSha !== null && landingSha !== newest ? mergeCarryTarget(at, landingSha) : null;
+      const landing = own(mergeTarget ?? landedCarryTarget(at, commits, probes.contains));
+      return {
+        state: 'merged',
+        changeSet: deps.derived ?? null,
+        prRef: null,
+        landing,
+        localAncestry: {
+          ...baseLocal,
+          ...(landing?.mergeCommitSha ? { mergeCommitSha: landing.mergeCommitSha } : {}),
+        },
+      };
+    }
+    return {
+      state: 'unmerged',
+      changeSet: deps.derived ?? null,
+      prRef: null,
+      localAncestry: baseLocal,
+    };
   }
   const changeSet = await derive();
   derivedFailure(changeSet);
