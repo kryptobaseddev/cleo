@@ -512,12 +512,22 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
         process.stdout.write(`${serializePointerValue(absent)}\n`);
         return;
       }
-      const fix = contract
-        ? `Valid pointers for ${opts.operation}: ${contract.fieldPointers.join(', ')}` +
-          (contract.shapeNote ? ` — ${contract.shapeNote}` : '')
+      // Briefing sections depend on project state. Its generic contract lists no fields.
+      const pointers =
+        opts.operation === 'session.briefing.show' && data && typeof data === 'object'
+          ? Object.keys(data)
+              .filter(
+                (key) =>
+                  /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) && Reflect.get(data, key) !== undefined,
+              )
+              .map((key) => '/data/' + key)
+          : contract?.fieldPointers;
+      const fix = pointers?.length
+        ? `Valid pointers for ${opts.operation}: ${pointers.join(', ')}` +
+          (contract?.shapeNote ? ` — ${contract.shapeNote}` : '')
         : `Run: cleo ${opts.command} --describe`;
-      const alternatives = contract
-        ? contract.fieldPointers.slice(0, 5).map((pointer) => ({
+      const alternatives = pointers?.length
+        ? pointers.slice(0, 5).map((pointer) => ({
             action: `extract ${pointer}`,
             command: `cleo ${opts.command} --field ${pointer}`,
           }))

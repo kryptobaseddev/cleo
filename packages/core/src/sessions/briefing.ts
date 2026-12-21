@@ -941,18 +941,18 @@ export async function computeBriefing(
 
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
+    ...(resume && { resume }),
+    ...(unownedClaims && { unownedClaims }),
+    lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
     ...(lessons.length > 0 && { lessons }),
     corrections: compactKnowledgeCorrections(corrections),
     nextTasks,
-    lastSession: cleanedLastSession,
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
-    ...(resume && { resume }),
     ...(stuckAgents.length > 0 && { stuckAgents }),
-    ...(unownedClaims && { unownedClaims }),
     ...(projectHandoff && { projectHandoff }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,

@@ -77,6 +77,7 @@ interface CliEnvelope {
     id?: string;
     sessionId?: string;
     ended?: boolean;
+    created?: string[];
     job?: { id: string };
     restartHold?: { id: string };
   };
@@ -238,4 +239,67 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
       if (!l.result?.snapshotted.includes('tasks')) expect(l.result?.skipped).toBe('covered');
     }
   }, 180_000);
+
+  it('T15369: an independent lead finds the handoff without an old session or task ID', () => {
+    const owner = startSession('outgoing');
+    const session = { CLEO_SESSION_ID: owner };
+    const saga = cli(
+      [
+        'saga',
+        'create',
+        '--title',
+        'Recovery',
+        '--description',
+        'Cold start fixture',
+        '--acceptance',
+        'Board|Ready|Handoff|Blocker|Next',
+      ],
+      session,
+    ).json;
+    const parent = saga.data?.created?.[0];
+    if (!parent) throw new Error(JSON.stringify(saga));
+    const tasks = Array.from({ length: 30 }, (_, i) => ({
+      title: 'Recovery workstream ' + i,
+      type: 'epic',
+      acceptance: ['Checkpoint is visible'],
+    }));
+    const batch = ['add-batch', '--parent', parent, '--params', JSON.stringify({ tasks })];
+    expect(cli([...batch, '--dry-run'], session).json.data).toMatchObject({ insertedCount: 0 });
+    const seeded = cli(batch, session).json;
+    expect(seeded.success, JSON.stringify(seeded)).toBe(true);
+    const note = 'Review the published change. ' + '历史记录。'.repeat(440);
+    const next = 'Check queue';
+    const wait = 'Wait for independent review';
+    const end = cli(['session', 'end', '--note', note, '--next-action', next, '--blocker', wait], {
+      CLEO_SESSION_ID: owner,
+    });
+    expect(end.json.data?.ended).toBe(true);
+    const fresh = join(sandbox, 'new-home');
+    mkdirSync(fresh);
+    env = sandboxEnv(fresh);
+    const incoming = cli(['session', 'start', '--agent', 'incoming', '--briefing']);
+    expect(incoming.json.success).toBe(true);
+    expect(incoming.json.data?.id).not.toBe(owner);
+    const handoff = {
+      note: expect.stringMatching(/^Review the published change/),
+      continuation: { nextActions: [next], blockers: [wait] },
+    };
+    expect(incoming.json.data).toMatchObject({ briefing: { lastSession: { handoff } } });
+    const brief = cli(['briefing']).json.data;
+    expect(brief).toMatchObject({ lastSession: { handoff }, _truncated: true });
+    expect(Object.keys(brief ?? {}).slice(0, 2)).toEqual(['resume', 'lastSession']);
+    const full = cli(['briefing', '--full']).json.data as Record<string, unknown>;
+    expect(full['resume']).toMatchObject({ totals: { all: tasks.length + 1 } });
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(8192);
+    for (const key of Object.keys(full)) {
+      const pointer = '/data/' + key;
+      const { stdout, status } = spawnSync(
+        process.execPath,
+        [CLI_DIST, 'briefing', '--field', pointer],
+        { cwd: project, env, encoding: 'utf8', timeout: 60_000 },
+      );
+      expect(status, pointer).toBe(0);
+      if (key === 'resume') expect(JSON.parse(stdout)).toEqual(full[key]);
+    }
+  }, 90_000);
 });

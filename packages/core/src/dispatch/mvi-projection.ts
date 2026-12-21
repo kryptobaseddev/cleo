@@ -931,6 +931,61 @@ function reserveResume(
   };
 }
 
+function handoffPreview(handoff: Record<string, unknown>) {
+  const { note, noteChars, nextAction, nextActionChars, continuation, openBlockers } = handoff;
+  const clip = (v: unknown) =>
+    typeof v === 'string' && v.length > 140 ? v.slice(0, 139) + '…' : v;
+  const first = (rows: unknown) => (Array.isArray(rows) ? rows.slice(0, 2).map(clip) : undefined);
+  return {
+    note: clip(note),
+    noteChars,
+    nextAction: clip(nextAction),
+    nextActionChars,
+    continuation: isRecord(continuation)
+      ? {
+          nextActions: first(continuation['nextActions']),
+          blockers: first(continuation['blockers']),
+        }
+      : continuation,
+    openBlockers: first(openBlockers),
+  };
+}
+
+/** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
+function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
+  const resume = root['resume'];
+  if (isRecord(resume) && Array.isArray(resume['ready'])) {
+    // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
+    if (resume['ready'].length > 10) {
+      resume['ready'] = resume['ready'].slice(0, 10);
+      trimmed.push('/resume/ready');
+    }
+    paths.push('/resume/ready');
+  }
+  const protect = (key: string, value: unknown) => {
+    root[key] = value;
+    paths.push('/' + key);
+    trimmed.push('/' + key);
+  };
+  const unowned = root['unownedClaims'];
+  if (isRecord(unowned) && Array.isArray(unowned['items'])) {
+    protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
+  }
+  const last = root['lastSession'];
+  if (isRecord(last) && isRecord(last['handoff'])) {
+    protect('lastSession', {
+      endedAt: last['endedAt'],
+      authority: 'historical',
+      handoff: handoffPreview(last['handoff']),
+    });
+  }
+  const coverage = root['knowledgeCoverage'];
+  if (isRecord(coverage)) {
+    const { status, reasonCount, evidenceCount, detailsCommand } = coverage;
+    protect('knowledgeCoverage', { status, reasonCount, evidenceCount, detailsCommand });
+  }
+}
+
 /**
  * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
  *
@@ -964,6 +1019,30 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     : { value: structuredClone(data) };
   const reserve = reserveResume(root, capBytes);
   const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  if ('lastSession' in root) {
+    reserveBriefing(root, reserve.paths, trimmed);
+  }
+  // Session start embeds a briefing and a separate, sometimes different predecessor.
+  if (isRecord(root['briefing'])) {
+    const prior = root['previousDebrief'];
+    const handoff = isRecord(prior) ? prior['handoff'] : root['previousHandoff'];
+    if (isRecord(handoff)) {
+      const preview = handoffPreview(handoff);
+      const key = isRecord(prior) ? 'previousDebrief' : 'previousHandoff';
+      root[key] = isRecord(prior) ? { handoff: preview } : preview;
+      trimmed.push('/' + key);
+      reserve.paths.push('/' + key);
+    }
+    // Only the essential receipt competes with the briefing. The outer pass trims the rest.
+    reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
+    const receipt = Object.fromEntries(reserve.paths.map((path) => [path, root[path.slice(1)]]));
+    root['briefing'] = capEnvelopeData(root['briefing'], {
+      fullView: 'cleo briefing --full',
+      capBytes: Math.max(1024, capBytes - jsonBytes(receipt) - 384),
+    }).data;
+    trimmed.push('/briefing');
+    reserve.paths.push('/briefing');
+  }
   const trimmedPaths = new Set<string>(trimmed);
   const marker: EnvelopeCapMarker = {
     capBytes,
@@ -1032,6 +1111,18 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
       jobs['truncated'] = true;
+    }
+    // When the root details alone crowd out the handoff, keep their references and resolution.
+    const anchors = summary['projectAnchors'];
+    if (
+      essential['lastSession'] &&
+      isRecord(anchors) &&
+      Array.isArray(anchors['roots']) &&
+      jsonBytes(minimal) > capBytes
+    ) {
+      anchors['roots'] = anchors['roots'].map((entry) =>
+        isRecord(entry) ? { ...entry, task: undefined } : entry,
+      );
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
