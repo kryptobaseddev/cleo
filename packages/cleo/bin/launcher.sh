@@ -16,15 +16,27 @@
 # with exit 1, the same envelope bin/cleo.js prints, and to forward signals so
 # the CLI never outlives it.
 
-# Offline probes and warm-eligible reads exec the native client directly;
-# cleo-warm handles its own warm-gating and supervises any fallback Node child.
+# Offline probes, native read-only show, and warm-eligible reads exec the native front door;
+# cleo-warm handles native/warm gating and supervises any fallback Node child.
 case ${1-} in
   --version|--help)
     if [ "$#" -eq 1 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
       CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
         exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
     fi ;;
-  show|find|current|next|list)
+  show)
+    if {
+      [ "${CLEO_NATIVE-}" != 0 ] || {
+        [ "${CLEO_WARM-}" != 0 ] && {
+          [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] ||
+          { [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }
+        }
+      }
+    } && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+    fi ;;
+  find|current|next|list)
     # Match warmEnabled in warm-client.js. Missing token goes through the JS
     # client's guarded autostart so the first read can prime later calls.
     if [ "${CLEO_WARM-}" != 0 ] && {

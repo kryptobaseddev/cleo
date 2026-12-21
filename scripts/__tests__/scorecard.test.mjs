@@ -23,6 +23,7 @@ import {
   formatComparisonMarkdown,
   formatScorecardMarkdown,
   geometricMean,
+  parsePeakRssKb,
   parseSpawnLog,
   SCORECARD_SCHEMA_VERSION,
   SPAWN_TRACER_SOURCE,
@@ -234,6 +235,7 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
       'bare:docs-fetch',
       'bare:verify-plan',
       'bare:orchestrate-status',
+      'native:show',
       'warm:version',
       'warm:show',
       'warm:find',
@@ -244,6 +246,12 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
     ]) {
       expect(ids, `missing workload ${required}`).toContain(required);
     }
+  });
+
+  it('parses peak RSS in KiB from Linux and macOS /usr/bin/time output', () => {
+    expect(parsePeakRssKb('\tMaximum resident set size (kbytes): 135168\n', 'linux')).toBe(135168);
+    expect(parsePeakRssKb('  5242880  maximum resident set size\n', 'darwin')).toBe(5120);
+    expect(parsePeakRssKb('no rss line', 'linux')).toBeNull();
   });
 
   it('counts exact o200k_base tokens and computes geometric means accurately', () => {

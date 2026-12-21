@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 kryptobaseddev
+#
+# This file is part of crates/cleo-store in the CleoCode monorepo.
+#
+# Read-only native SQLite store kernel for CLEO hot paths (ADR-101 Stage 1).
+# Drizzle SQL migrations under `packages/core/migrations/` remain the schema
+# SSoT: `build.rs` embeds their SHA-256 hashes at compile time and every open
+# verifies the database matches before executing any query.
+
+[package]
+name = "cleo-store"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+description = "Read-only native SQLite store kernel for CLEO hot-path commands (ADR-101 Stage 1)"
+license = "MIT"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

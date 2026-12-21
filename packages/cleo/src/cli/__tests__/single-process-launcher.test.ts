@@ -103,7 +103,15 @@ if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native;
       'native\n',
     );
     expect(exec(bin, ['list'], { CLEO_WARM: '0' }).stdout).toBe('node');
+    // ADR-101 Stage 1: `show` routes through the native front door even when CLEO_WARM=0 and CI=true,
+    // and falls back to Node when CLEO_NATIVE=0 (with CLEO_WARM=0).
+    expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe('native\n');
+    expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe('node');
     expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
+    // Unloadable / broken binary fails the probe and is dropped so Node handles everything.
+    writeFileSync(join(native, 'cleo-warm'), 'NOT_AN_EXECUTABLE_BINARY');
+    installLauncher(pkg, { platform: 'linux' });
+    expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0' }).stdout).toBe('node');
     rmSync(join(native, 'cleo-warm'));
     installLauncher(pkg, { platform: 'linux' });
     expect(exec(bin, ['list'], { CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' }).stdout).toBe('node');
