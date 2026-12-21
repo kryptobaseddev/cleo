@@ -127,7 +127,10 @@ function isByteCapped(req: DispatchRequest): boolean {
 function wantsFullView(req: DispatchRequest): boolean {
   return (
     ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
-    getProjectionOptOut() &&
+    (getProjectionOptOut() ||
+      (req.domain === 'session' &&
+        req.operation === 'briefing.show' &&
+        getFieldContext().field?.startsWith('/') === true)) &&
     req.params?.['_budget'] === undefined
   );
 }

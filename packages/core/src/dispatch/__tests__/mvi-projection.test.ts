@@ -171,6 +171,50 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
   }
 });
 
+it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
+  const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
+  const handoff = { note: 'Lead checkpoint', nextAction: 'Check queue', continuation };
+  const stored = { knowledgeCoverage: { reasons: ['x'.repeat(3_600_000)] }, ...handoff };
+  const roots = Array.from({ length: 8 }, (_, i) => ({ reference: { id: 'T' + i } }));
+  const resume = {
+    projectAnchors: { roots },
+    totals: { all: 4233 },
+    open: { ready: 2803 },
+    ready: ['T12'],
+  };
+  const knowledgeCoverage = {
+    status: 'stale',
+    reasonCount: 20000,
+    detailsCommand: 'cleo doctor knowledge',
+  };
+  const briefing = {
+    knowledgeCoverage: { ...knowledgeCoverage, reasons: ['y'.repeat(2100)] },
+    lastSession: { endedAt: '2026-12-21', handoff: stored },
+    resume,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }, { taskId: 'T2' }] },
+  };
+  const expected = {
+    resume,
+    lastSession: { handoff },
+    knowledgeCoverage,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }] },
+  };
+  const plain = capEnvelopeData(briefing, { fullView: 'cleo briefing --full', capBytes: 6553 });
+  expect(plain.data).toMatchObject(expected);
+  expect(plain.bytes).toBeLessThanOrEqual(6553);
+  const start = capEnvelopeData(
+    { id: 'session', briefing, previousDebrief: { handoff: stored } },
+    { fullView: 'cleo session show' },
+  );
+  expect(start.data).toMatchObject({
+    id: 'session',
+    briefing: expected,
+    previousDebrief: { handoff },
+  });
+  expect(start.bytes).toBeLessThanOrEqual(8192);
+  expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
+});
+
 const FULL_TASK = {
   id: 'T9922',
   title: 'MVI projection default',

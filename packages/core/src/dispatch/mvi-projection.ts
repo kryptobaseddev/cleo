@@ -924,6 +924,54 @@ function reserveResume(
   };
 }
 
+function handoffPreview(handoff: Record<string, unknown>) {
+  const { note, noteChars, nextAction, nextActionChars, continuation, openBlockers } = handoff;
+  const clip = (v: unknown) =>
+    typeof v === 'string' && v.length > 140 ? v.slice(0, 139) + '…' : v;
+  const first = (rows: unknown) => (Array.isArray(rows) ? rows.slice(0, 2).map(clip) : undefined);
+  return {
+    note: clip(note),
+    noteChars,
+    nextAction: clip(nextAction),
+    nextActionChars,
+    continuation: isRecord(continuation)
+      ? {
+          nextActions: first(continuation['nextActions']),
+          blockers: first(continuation['blockers']),
+        }
+      : continuation,
+    openBlockers: first(openBlockers),
+  };
+}
+
+/** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
+function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
+  const protect = (key: string, value: unknown) => {
+    root[key] = value;
+    paths.push('/' + key);
+    trimmed.push('/' + key);
+  };
+  const last = root['lastSession'];
+  if (isRecord(last) && isRecord(last['handoff'])) {
+    protect('lastSession', {
+      endedAt: last['endedAt'],
+      authority: 'historical',
+      handoff: handoffPreview(last['handoff']),
+    });
+  }
+  const unowned = root['unownedClaims'];
+  if (isRecord(unowned) && Array.isArray(unowned['items'])) {
+    protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
+  }
+  const coverage = root['knowledgeCoverage'];
+  if (isRecord(coverage)) {
+    const { status, reasonCount, evidenceCount, detailsCommand } = coverage;
+    protect('knowledgeCoverage', { status, reasonCount, evidenceCount, detailsCommand });
+  }
+  if (isRecord(root['resume']) && Array.isArray(root['resume']['ready']))
+    paths.push('/resume/ready');
+}
+
 /**
  * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
  *
@@ -957,6 +1005,29 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     : { value: structuredClone(data) };
   const reserve = reserveResume(root, capBytes);
   const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  if (isRecord(root['resume']) && 'lastSession' in root) {
+    reserveBriefing(root, reserve.paths, trimmed);
+  }
+  // Session start embeds a briefing and a separate, sometimes different predecessor.
+  if (isRecord(root['briefing']) && isRecord(root['briefing']['resume'])) {
+    const prior = root['previousDebrief'];
+    const handoff = isRecord(prior) ? prior['handoff'] : root['previousHandoff'];
+    if (isRecord(handoff)) {
+      const preview = handoffPreview(handoff);
+      const key = isRecord(prior) ? 'previousDebrief' : 'previousHandoff';
+      root[key] = isRecord(prior) ? { handoff: preview } : preview;
+      trimmed.push('/' + key);
+      reserve.paths.push('/' + key);
+    }
+    // Leave the actual session receipt and the outer cut marker intact.
+    const { briefing, ...receipt } = root;
+    root['briefing'] = capEnvelopeData(briefing, {
+      fullView: 'cleo briefing --full',
+      capBytes: Math.max(1024, capBytes - jsonBytes(receipt) - 384),
+    }).data;
+    trimmed.push('/briefing');
+    reserve.paths.push('/briefing', '/id', '/sessionId', '/previousSessionId');
+  }
   const trimmedPaths = new Set<string>(trimmed);
   const marker: EnvelopeCapMarker = {
     capBytes,

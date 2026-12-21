@@ -195,4 +195,31 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
       if (!l.result?.snapshotted.includes('tasks')) expect(l.result?.skipped).toBe('covered');
     }
   }, 180_000);
+
+  it('T15369: an independent lead finds the handoff without an old session or task ID', () => {
+    const owner = startSession('outgoing');
+    const note = 'Review the published change';
+    const next = 'Check queue';
+    const wait = 'Wait for independent review';
+    const end = cli(['session', 'end', '--note', note, '--next-action', next, '--blocker', wait], {
+      CLEO_SESSION_ID: owner,
+    });
+    expect(end.json.data?.ended).toBe(true);
+    const fresh = join(sandbox, 'new-home');
+    mkdirSync(fresh);
+    env = sandboxEnv(fresh);
+    const incoming = cli(['session', 'start', '--agent', 'incoming', '--briefing']);
+    expect(incoming.json.success).toBe(true);
+    expect(incoming.json.data?.id).not.toBe(owner);
+    const handoff = { note, continuation: { nextActions: [next], blockers: [wait] } };
+    expect(incoming.json.data).toMatchObject({ briefing: { lastSession: { handoff } } });
+    expect(cli(['briefing']).json.data).toMatchObject({ lastSession: { handoff } });
+    const { stdout, status } = spawnSync(
+      process.execPath,
+      [CLI_DIST, 'briefing', '--field', '/data/resume'],
+      { cwd: project, env, encoding: 'utf8', timeout: 60_000 },
+    );
+    expect(status).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ open: expect.any(Object) });
+  }, 90_000);
 });
