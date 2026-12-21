@@ -431,6 +431,7 @@ export function selectHandoffWorkstreams(
       row.key.startsWith('session:') &&
       !row.note?.trim() &&
       !row.nextAction?.trim() &&
+      !row.continuation &&
       !row.tasksCompleted.length
     ) {
       snapshots.push(row);
@@ -535,6 +536,7 @@ export async function aggregateProjectHandoff(
     sessionsRead++;
     const key = workstreamKey(session, handoff);
     if (byKey.has(key)) continue;
+    const continuation = normalizeContinuation(handoff.continuation);
     byKey.set(key, {
       key,
       sessionId: session.id,
@@ -545,7 +547,8 @@ export async function aggregateProjectHandoff(
       nextAction:
         typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
           ? handoff.nextAction
-          : (normalizeContinuation(handoff.continuation)?.nextActions[0] ?? null),
+          : (continuation?.nextActions[0] ?? null),
+      ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],

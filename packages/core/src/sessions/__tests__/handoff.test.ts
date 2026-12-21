@@ -24,7 +24,12 @@ vi.mock('../decisions.js', () => ({
 }));
 
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
-import { computeHandoff, getLastHandoff } from '../handoff.js';
+import {
+  computeHandoff,
+  getLastHandoff,
+  getProjectHandoff,
+  selectHandoffWorkstreams,
+} from '../handoff.js';
 import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
@@ -330,6 +335,39 @@ describe('computeHandoff scope resolution', () => {
 // ---------------------------------------------------------------------------
 // getLastHandoff tests
 // ---------------------------------------------------------------------------
+
+it('keeps a blocker-only continuation ahead of newer empty snapshots (T15403)', async () => {
+  const rows = Array.from({ length: 21 }, (_, i) =>
+    makeSession({
+      id: 'session-' + i,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 12, i)).toISOString(),
+      handoffJson: JSON.stringify({
+        openBlockers: ['T102'],
+        ...(i === 0 && {
+          continuation: {
+            blockers: [' Wait for the review ', 'Wait for the review'],
+            refs: ['D123'],
+          },
+        }),
+      }),
+    }),
+  );
+  setupMockAccessor(rows);
+  const result = await getProjectHandoff('/fake/project');
+  expect(result.openBlockers).toEqual(['T102']);
+  expect(result.workstreams).toHaveLength(20);
+  expect(result.workstreams[0]).not.toHaveProperty('continuation');
+  const preview = selectHandoffWorkstreams(result.workstreams, 1, 'resume');
+  expect(preview).toMatchObject([
+    {
+      sessionId: 'session-0',
+      openBlockers: ['T102'],
+      continuation: { blockers: ['Wait for the review'], refs: ['D123'] },
+    },
+  ]);
+});
 
 describe('getLastHandoff', () => {
   beforeEach(() => {

@@ -630,6 +630,8 @@ export interface ProjectHandoffWorkstream {
   note: string | null;
   /** Next action, when written. */
   nextAction: string | null;
+  /** Structured handoff including written blockers, separate from blocked task IDs. */
+  continuation?: SessionContinuation;
   /** Suggested next tasks at the time. */
   nextSuggested: string[];
   /** Tasks with blockers at the time. */
