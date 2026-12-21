@@ -17,7 +17,7 @@
  *   cleo session record-assumption— record an assumption made during the session
  *   cleo session record-decision  — record a decision made during the session
  *   cleo session decision-log     — show decisions recorded in a session
- *   cleo session job add|list|remove — register background jobs to restart after a reboot (T14923)
+ *   cleo session job add|list|hold|release|remove — register jobs and control restart guidance
  *
  * @task T4463
  * @epic T4454
@@ -493,14 +493,62 @@ const jobListCommand = defineCommand({
     description: 'List registered background jobs and whether each still runs',
   },
   args: {
-    gone: { type: 'boolean', description: 'Only jobs whose process is gone' },
+    gone: { type: 'boolean', description: 'Only jobs whose process is gone, including held jobs' },
+    id: { type: 'string', description: 'Only this registered job' },
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
     const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
     const all = await listBackgroundJobs(await getProjectRoot());
-    const jobs = args.gone === true ? all.filter((job) => job.state === 'gone') : all;
+    const jobs = all.filter(
+      (job) =>
+        (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+    );
     cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
+  },
+});
+
+/** Record a deliberate stop before stopping the process. */
+const jobHoldCommand = defineCommand({
+  meta: { name: 'hold', description: 'Withhold restart guidance without stopping the job' },
+  args: {
+    id: { type: 'positional', description: 'Job id from cleo session job list', required: true },
+    reason: {
+      type: 'string',
+      description: 'Why to wait and what to verify before release',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'job.hold',
+      { id: args.id, reason: args.reason },
+      { command: 'session job hold', operation: 'session.job.hold' },
+    );
+  },
+});
+
+/** Clear the observed hold only. The agent decides separately whether to start the job. */
+const jobReleaseCommand = defineCommand({
+  meta: { name: 'release', description: 'Release a restart hold without running the job' },
+  args: {
+    id: { type: 'positional', description: 'Registered job id', required: true },
+    'hold-id': {
+      type: 'string',
+      description: 'Current restartHold.id from cleo session job list',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'job.release',
+      { id: args.id, holdId: args['hold-id'] },
+      { command: 'session job release', operation: 'session.job.release' },
+    );
   },
 });
 
@@ -561,6 +609,8 @@ const jobCommand = defineCommand({
   subCommands: {
     add: jobAddCommand,
     list: jobListCommand,
+    hold: jobHoldCommand,
+    release: jobReleaseCommand,
     remove: jobRemoveCommand,
     supervise: jobSuperviseCommand,
   },

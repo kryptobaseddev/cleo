@@ -44,7 +44,6 @@ import type {
   ResumeTask,
   ResumeWaitingOnGroups,
   Session,
-  SessionBackgroundJobStatus,
   TaskPriority,
   TaskStatus,
   TaskType,
@@ -668,7 +667,17 @@ async function summarize(
  */
 export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
   await getTaskAccessor(projectRoot); // opens the store
-  return summarize(projectRoot, nativeDb(projectRoot), claimClockNow());
+  const [summary, jobs] = await Promise.all([
+    summarize(projectRoot, nativeDb(projectRoot), claimClockNow()),
+    readRegisteredJobs(projectRoot, []),
+  ]);
+  if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
+  return summary;
+}
+
+async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+  const { registeredJobRecovery } = await import('./background-jobs.js');
+  return registeredJobRecovery(projectRoot, warnings);
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -1780,7 +1789,7 @@ async function readResumeBoardSnapshot(
     async () => readContinuity(accessor, await handoffs),
     [],
   );
-  const [summary, owner, projectHandoff, orphans, stoppedJobs, unowned, epicRollups] =
+  const [summary, owner, projectHandoff, orphans, registered, unowned, epicRollups] =
     await Promise.all([
       summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
       guarded<ResumeOwnerItem[]>(
@@ -1809,15 +1818,7 @@ async function readResumeBoardSnapshot(
         },
         [],
       ),
-      guarded<SessionBackgroundJobStatus[]>(
-        warnings,
-        'registered jobs',
-        async () => {
-          const { listGoneBackgroundJobs } = await import('./background-jobs.js');
-          return listGoneBackgroundJobs(projectRoot);
-        },
-        [],
-      ),
+      readRegisteredJobs(projectRoot, warnings),
       // T14926: claims whose agent went offline past the threshold, with the one release command.
       guarded(
         warnings,
@@ -1830,6 +1831,7 @@ async function readResumeBoardSnapshot(
       ),
       rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT),
     ]);
+  if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
   const decisionOf = new Map(
@@ -2050,7 +2052,7 @@ async function readResumeBoardSnapshot(
     mergeQueue,
     ownerInput: owner,
     backgroundJobs: jobPreview?.backgroundJobs ?? [],
-    stoppedJobs,
+    stoppedJobs: registered.stoppedJobs,
     orphans,
     ...(recovery ? { recovery } : {}),
     respawn,

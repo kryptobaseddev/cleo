@@ -393,6 +393,53 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 });
 
+it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
+  const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const options = { prs: false, mbx: false, limit: 1 };
+  const job = {
+    sessionId: 'previous',
+    command: 'private-command',
+    purpose: 'x'.repeat(1024),
+    restartHint: 'private-hint',
+  };
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, job);
+  await registerBackgroundJob(root, { ...job, purpose: 'deploy', pid: process.pid });
+  const beforeBoot = { isAlive: () => false, bootAtMs: () => 1 };
+  const watch = await registerBackgroundJob(root, { ...job, purpose: 'merge' }, beforeBoot);
+  await holdBackgroundJob(root, watch.id, 'Wait for release');
+  const summary = await computeResumeSummary(root);
+  const board = await computeResumeBoard(root, options);
+  expect(board.summary.registeredJobs).toEqual(summary.registeredJobs);
+  expect(summary.registeredJobs).toMatchObject({
+    available: true,
+    truncated: true,
+    counts: { held: 1, running: 1, unknown: 6, gone: 0 },
+    cli: 'cleo session job list',
+    mcp: 'cleo_session_job_list {}',
+  });
+  expect(summary.registeredJobs?.preview).toHaveLength(4);
+  expect(summary.registeredJobs?.preview.slice(0, 2)).toMatchObject([
+    { id: watch.id, state: 'gone', holdReason: 'Wait for release' },
+    { purpose: 'deploy', state: 'running' },
+  ]);
+  expect(board.stoppedJobs).toEqual([]);
+  expect(JSON.stringify(summary.registeredJobs)).not.toMatch(/private-|x{100}/);
+  const stopped = await registerBackgroundJob(root, { ...job, purpose: 'restartable' }, beforeBoot);
+  expect((await computeResumeBoard(root, options)).stoppedJobs.map((j) => j.id)).toEqual([
+    stopped.id,
+  ]);
+});
+
+it('T15362: an unreadable registry does not imply that the project has no holds', async () => {
+  const { BACKGROUND_JOBS_FILE } = await import('../background-jobs.js');
+  await writeFile(join(root, BACKGROUND_JOBS_FILE), '{');
+  expect((await computeResumeSummary(root)).registeredJobs?.available).toBe(false);
+  const board = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(board.summary.registeredJobs?.available).toBe(false);
+  expect(board.warnings.some((w) => w.startsWith('registered jobs:'))).toBe(true);
+  expect(board.stoppedJobs).toEqual([]);
+});
+
 it('counts stale jobs separately and pages every problem without taking ownership (T15279)', async () => {
   const db = getNativeTasksDb(root);
   if (!db) throw new Error('no store');

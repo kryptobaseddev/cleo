@@ -47,6 +47,7 @@ export const CLAIM_HEARTBEAT_BUDGET_MS = 250;
 export const HEARTBEAT_EXEMPT_READS: ReadonlySet<string> = new Set([
   'tasks.claim.show',
   'session.board',
+  'session.job.list',
 ]);
 
 /**

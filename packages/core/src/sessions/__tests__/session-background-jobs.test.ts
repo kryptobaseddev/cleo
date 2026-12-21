@@ -11,9 +11,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   BACKGROUND_JOBS_FILE,
   type BackgroundJobProbe,
+  holdBackgroundJob,
   listBackgroundJobs,
   listGoneBackgroundJobs,
   registerBackgroundJob,
+  releaseBackgroundJob,
   removeBackgroundJob,
 } from '../background-jobs.js';
 
@@ -128,5 +130,49 @@ describe('background job registry (T14923)', () => {
     await removeBackgroundJob(root, job.id);
     expect(await listBackgroundJobs(root, probe(new Set()))).toEqual([]);
     await expect(removeBackgroundJob(root, job.id)).rejects.toThrow(/No background job/);
+  });
+
+  it('keeps intentional stops out of recovery through process exit, reboot and stale release', async () => {
+    const alive = new Set([10]);
+    const current = probe(alive);
+    const reboot = probe(new Set([10]), BOOT + 3_600_000);
+    const { id } = await registerBackgroundJob(
+      root,
+      {
+        command: 'watch',
+        purpose: 'merge watcher',
+        restartHint: 'verify branch first',
+        pid: 10,
+        sessionId: 'ses_a',
+      },
+      current,
+    );
+    const first = await holdBackgroundJob(root, id, '  wait for deployment  ');
+    expect(first.reason).toBe('wait for deployment');
+    expect(await listBackgroundJobs(root, current)).toMatchObject([
+      { state: 'running', restartHold: first },
+    ]);
+    alive.clear();
+    for (const p of [current, reboot]) {
+      expect(await listBackgroundJobs(root, p)).toMatchObject([
+        { state: 'gone', restartHold: first },
+      ]);
+      expect(await listGoneBackgroundJobs(root, p)).toEqual([]);
+    }
+    await expect(holdBackgroundJob(root, id, 'overwrite')).rejects.toThrow(/already/);
+    await releaseBackgroundJob(root, id, first.id);
+    const second = await holdBackgroundJob(root, id, first.reason);
+    await expect(releaseBackgroundJob(root, id, first.id)).rejects.toThrow(/changed/);
+    expect(await listGoneBackgroundJobs(root, reboot)).toEqual([]);
+    await releaseBackgroundJob(root, id, second.id);
+    expect(await listGoneBackgroundJobs(root, reboot)).toMatchObject([
+      { id, restartHint: 'verify branch first' },
+    ]);
+  });
+
+  it('refuses empty reasons, missing jobs and invalid release ids', async () => {
+    await expect(holdBackgroundJob(root, 'missing', ' ')).rejects.toThrow(/reason/);
+    await expect(holdBackgroundJob(root, 'missing', 'later')).rejects.toThrow(/No background job/);
+    await expect(releaseBackgroundJob(root, 'missing', '')).rejects.toThrow(/hold/);
   });
 });

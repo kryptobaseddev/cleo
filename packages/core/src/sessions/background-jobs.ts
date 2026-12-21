@@ -27,6 +27,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   SessionBackgroundJob,
   SessionBackgroundJobStatus,
+  SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
@@ -132,7 +133,23 @@ async function readRegistry(path: string): Promise<BackgroundJobsFile> {
   }
   if (text.trim() === '') return { jobs: [] };
   const parsed = JSON.parse(text) as Partial<BackgroundJobsFile>;
-  return { jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [] };
+  if (
+    !Array.isArray(parsed.jobs) ||
+    parsed.jobs.some(
+      (job) =>
+        !job ||
+        typeof job.id !== 'string' ||
+        typeof job.purpose !== 'string' ||
+        (job.restartHold !== undefined &&
+          (!job.restartHold?.id ||
+            typeof job.restartHold.reason !== 'string' ||
+            !job.restartHold.reason.trim())),
+    )
+  ) {
+    // @sync-invariant none:local-only preserve unreadable local job state
+    throw new CleoError(ExitCode.INVALID_INPUT, 'Invalid background job registry');
+  }
+  return { jobs: parsed.jobs };
 }
 
 /**
@@ -233,10 +250,8 @@ export async function listBackgroundJobs(
 }
 
 /**
- * List the registered jobs whose process is gone: what to restart.
- *
- * Returns the gone jobs of EVERY session in the project, not only one
- * session's: after a reboot the resuming agent restarts them all.
+ * List gone jobs across this project whose restart can be considered.
+ * An explicit hold survives process exit, a new session and a reboot.
  *
  * @param projectRoot - Absolute project root.
  * @param probe - Host probe; defaults to the real host.
@@ -247,7 +262,111 @@ export async function listGoneBackgroundJobs(
   projectRoot: string,
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
 ): Promise<SessionBackgroundJobStatus[]> {
-  return (await listBackgroundJobs(projectRoot, probe)).filter((job) => job.state === 'gone');
+  return (await listBackgroundJobs(projectRoot, probe)).filter(isRestartCandidate);
+}
+
+const jobLookup = { cli: 'cleo session job list', mcp: 'cleo_session_job_list {}' };
+
+/** Keep liveness and restart eligibility consistent even during a concurrent hold. */
+export async function registeredJobRecovery(projectRoot: string, warnings: string[]) {
+  let jobs: SessionBackgroundJobStatus[];
+  try {
+    jobs = await listBackgroundJobs(projectRoot);
+  } catch {
+    warnings.push(
+      'registered jobs: .cleo/background-jobs.json is unreadable. Inspect the registry before restarting any jobs.',
+    );
+    return {
+      registeredJobs: { available: false, preview: [], truncated: true, ...jobLookup },
+      stoppedJobs: [],
+    };
+  }
+  if (!jobs.length) return { stoppedJobs: [] };
+  const counts = { held: 0, running: 0, gone: 0, unknown: 0 };
+  const preview: SessionRegisteredJobs['preview'] = [];
+  let truncated = false;
+  const clip = (value: string) => {
+    if (value.length <= 96) return value;
+    truncated = true;
+    return value.slice(0, 95) + '…';
+  };
+  // Keep held work visible even after a long history of stopped workers.
+  for (const group of ['held', 'running', 'unknown', 'gone'] as const) {
+    for (const job of jobs) {
+      if ((job.restartHold === undefined ? job.state : 'held') !== group) continue;
+      counts[group]++;
+      if (preview.length < 4)
+        preview.push({
+          id: job.id,
+          state: job.state,
+          purpose: clip(job.purpose),
+          ...(job.restartHold && { holdReason: clip(job.restartHold.reason) }),
+        });
+    }
+  }
+  return {
+    registeredJobs: {
+      available: true,
+      counts,
+      preview,
+      truncated: truncated || preview.length < jobs.length,
+      ...jobLookup,
+    },
+    stoppedJobs: jobs.filter(isRestartCandidate),
+  };
+}
+
+/** Only an unheld, gone job may return a restart hint during recovery. */
+export function isRestartCandidate(job: SessionBackgroundJobStatus): boolean {
+  return job.state === 'gone' && job.restartHold === undefined;
+}
+
+/** Persist an intentional restart hold without changing the process or its instructions. */
+export async function holdBackgroundJob(projectRoot: string, id: string, reason: string) {
+  if (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 300) {
+    // @sync-invariant none:local-only invalid restart hold metadata
+    throw new CleoError(ExitCode.INVALID_INPUT, 'A hold reason of 1 to 300 characters is required');
+  }
+  const hold = { id: randomUUID(), reason: reason.trim(), heldAt: new Date().toISOString() };
+  const updated = await updateBackgroundJob(projectRoot, id, (job) => {
+    if (job.restartHold !== undefined) {
+      // @sync-invariant none:local-only preserve a concurrent hold
+      throw new CleoError(
+        ExitCode.VERSION_CONFLICT,
+        'Job already held. Inspect with cleo session job list.',
+      );
+    }
+    return { ...job, restartHold: hold };
+  });
+  if (!updated) {
+    // @sync-invariant none:local-only missing local registry entry
+    throw new CleoError(ExitCode.NOT_FOUND, `No background job ${id}`);
+  }
+  return hold;
+}
+
+/** Release only the observed hold under the registry lock. Never start the job. */
+export async function releaseBackgroundJob(projectRoot: string, id: string, holdId: string) {
+  if (typeof holdId !== 'string' || !holdId.trim()) {
+    // @sync-invariant none:local-only require the observed hold id
+    throw new CleoError(ExitCode.INVALID_INPUT, 'A hold id from cleo session job list is required');
+  }
+  const updated = await updateBackgroundJob(projectRoot, id, (job) => {
+    if (job.restartHold?.id !== holdId) {
+      // @sync-invariant none:local-only reject a delayed hold release
+      throw new CleoError(
+        ExitCode.VERSION_CONFLICT,
+        'Restart hold changed. Inspect with cleo session job list.',
+      );
+    }
+    const { restartHold: _released, ...rest } = job;
+    return rest;
+  });
+  if (!updated) {
+    // @sync-invariant none:local-only missing local registry entry
+    throw new CleoError(ExitCode.NOT_FOUND, `No background job ${id}`);
+  }
+  return { id, released: holdId };
 }
 
 /**

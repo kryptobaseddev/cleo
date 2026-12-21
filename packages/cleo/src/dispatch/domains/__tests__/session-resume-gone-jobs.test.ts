@@ -29,6 +29,44 @@ import { SessionHandler } from '../session.js';
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe('session resume lists gone background jobs (T14923)', () => {
+  it('T15363: distinguishes a deliberate hold from a restart after a reboot in a fresh handler', async () => {
+    const { registerBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    const { id } = await registerBackgroundJob(
+      root,
+      {
+        command: './watch-private.sh',
+        purpose: 'merge watcher',
+        restartHint: 'restart-private',
+        sessionId: 'old',
+      },
+      { bootAtMs: () => 0, isAlive: () => false },
+    );
+    const handler = new SessionHandler();
+    const reason = 'Wait for deployment';
+    expect((await handler.query('job.hold', { id, reason })).success).toBe(false);
+    expect((await handler.mutate('job.hold', { id, reason })).success).toBe(true);
+    const fresh = new SessionHandler();
+    const result = await fresh.mutate('resume', { sessionId: 'successor' });
+    expect(result.data).toMatchObject({
+      registeredJobs: { counts: { held: 1 }, preview: [{ id, state: 'gone', holdReason: reason }] },
+      goneBackgroundJobs: [],
+    });
+    const inspected = await fresh.query('job.list', { id, gone: true });
+    expect(inspected.data).toMatchObject({
+      jobs: [{ id, state: 'gone', restartHold: { reason } }],
+    });
+    expect(JSON.stringify([result.data, inspected.data])).not.toContain('private');
+    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+    const holdId = (await listBackgroundJobs(root)).find((job) => job.id === id)?.restartHold?.id;
+    expect(holdId).toBeTruthy();
+    expect((await fresh.mutate('job.release', { id, holdId: 'stale' })).success).toBe(false);
+    expect((await fresh.mutate('job.release', { id, holdId })).success).toBe(true);
+    expect((await fresh.mutate('resume', { sessionId: 'successor' })).data).toMatchObject({
+      goneBackgroundJobs: [{ id, restartHint: 'restart-private' }],
+    });
+  });
+
   it('returns each gone job with its restart hint', async () => {
     mkdirSync(join(root, '.cleo'), { recursive: true });
     writeFileSync(
