@@ -222,3 +222,77 @@ it('keeps the handoff through both caps when the board is unavailable (T15369)',
     expect(result.data).not.toHaveProperty('_withheldFetch.' + key);
   }
 });
+
+it.each([
+  null,
+  { handoff: { note: 'Hold until review' } },
+])('keeps scoped memory on a heavy session start with predecessor %j', async (lastSession) => {
+  const roots = Array.from({ length: 8 }, (_, i) => ({
+    status: 'resolved',
+    reference: { kind: 'task', id: 'T' + i },
+    task: {
+      title: 'x'.repeat(100),
+      linkedPrs: [{ headSha: 'a'.repeat(40), verdicts: [{ reason: 'x'.repeat(770) }] }],
+    },
+  }));
+  const jobs = { counts: { held: 1 }, preview: [{ id: 'j1', holdReason: 'Do not restart' }] };
+  const scope = 'epic:T4';
+  const request = {
+    ...briefingRequest(scope),
+    gateway: 'mutate' as const,
+    operation: 'start',
+    params: { scope, briefing: true },
+  };
+  const lesson = { id: 'O-2', rule: 'Check holds', _next: { fetch: 'cleo memory fetch O-2' } };
+  const decision = { id: 'D2', title: 'Owner rule', _next: { fetch: 'cleo memory fetch D2' } };
+  const result = await createBudgetEnforcement()(request, async () => ({
+    success: true,
+    meta: { ...meta, operation: 'start', gateway: 'mutate' },
+    data: {
+      id: 's1',
+      briefing: {
+        lastSession,
+        resume: {
+          projectAnchors: { roots },
+          open: { active: 8 },
+          totals: { all: 8 },
+          registeredJobs: jobs,
+        },
+        unownedClaims: { items: [{ taskId: 'T2' }] },
+        lessons: [lesson, { rule: 'more'.repeat(4000) }],
+        currentGuidance: [decision, { title: 'more'.repeat(4000) }],
+      },
+    },
+  }));
+  expect(result.data).toMatchObject({
+    id: 's1',
+    briefing: {
+      lastSession,
+      unownedClaims: { items: [{ taskId: 'T2' }] },
+      resume: {
+        projectAnchors: { roots: roots.map(({ status, reference }) => ({ status, reference })) },
+        registeredJobs: jobs,
+      },
+      lessons: [lesson],
+      currentGuidance: [decision],
+      _withheldFetch: {
+        lessons: 'cleo briefing --field /data/lessons --scope epic:T4',
+        currentGuidance: 'cleo briefing --field /data/currentGuidance --scope epic:T4',
+      },
+    },
+  });
+  expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThanOrEqual(8192);
+});
+
+it('does not advertise absent or empty memory when a token budget drops fields', async () => {
+  const result = await createBudgetEnforcement()(briefingRequest(), async () => ({
+    success: true,
+    meta,
+    data: { warnings: [], lastSession: { note: 'l'.repeat(4000) }, currentGuidance: [] },
+  }));
+  expect(result.data).toHaveProperty('_withheld.currentGuidance', 2);
+  for (const key of ['currentGuidance', 'lessons']) {
+    expect(result.data).not.toHaveProperty(key);
+    expect(result.data).not.toHaveProperty('_withheldFetch.' + key);
+  }
+});

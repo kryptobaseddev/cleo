@@ -972,6 +972,7 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
     protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
   }
   const last = root['lastSession'];
+  if (last === null) paths.push('/lastSession');
   if (isRecord(last) && isRecord(last['handoff'])) {
     protect('lastSession', {
       endedAt: last['endedAt'],
@@ -987,6 +988,7 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
   // Keep rules and their fetch commands together. A partial rule can reverse its meaning.
   for (const key of ['lessons', 'currentGuidance']) {
     const rows = root[key];
+    if (Array.isArray(rows) && !rows.length) Reflect.deleteProperty(root, key);
     if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
     const first = rows[0];
     if (jsonBytes(rows) <= 384) {
@@ -1121,6 +1123,19 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       } else essential[key] = source;
     }
     const minimal: Record<string, unknown> = { ...essential, ...disclosure };
+    const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
+    const anchors = summary['projectAnchors'];
+    // Retain root identity and resolution before sacrificing any startup instructions.
+    if (
+      'lastSession' in essential &&
+      isRecord(anchors) &&
+      Array.isArray(anchors['roots']) &&
+      jsonBytes(minimal) > capBytes
+    ) {
+      anchors['roots'] = anchors['roots'].map((entry) =>
+        isRecord(entry) ? { ...entry, task: undefined } : entry,
+      );
+    }
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
       for (const key of ['lessons', 'currentGuidance']) {
@@ -1131,29 +1146,18 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       }
       if (jsonBytes(minimal) > capBytes) {
         for (const key of ['lessons', 'currentGuidance']) {
-          if (key in essential) disclosure._capped.trimmed.push('/' + key);
+          if (key in essential) {
+            disclosure._capped.trimmed.push('/' + key);
+            Reflect.deleteProperty(minimal, key);
+          }
         }
         disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
-        Object.assign(minimal, { lessons: undefined, currentGuidance: undefined });
       }
     }
-    const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const jobs = summary['registeredJobs'];
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
       jobs['truncated'] = true;
-    }
-    // When the root details alone crowd out the handoff, keep their references and resolution.
-    const anchors = summary['projectAnchors'];
-    if (
-      essential['lastSession'] &&
-      isRecord(anchors) &&
-      Array.isArray(anchors['roots']) &&
-      jsonBytes(minimal) > capBytes
-    ) {
-      anchors['roots'] = anchors['roots'].map((entry) =>
-        isRecord(entry) ? { ...entry, task: undefined } : entry,
-      );
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

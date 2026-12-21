@@ -92,11 +92,12 @@ function applyByteCap(
   req: DispatchRequest,
   response: DispatchResponse,
   fullViewOverride: string | undefined,
+  capBytes = ENVELOPE_DATA_BYTE_CAP,
 ): void {
   if (!isByteCapped(req)) return;
   const fullView =
     fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
-  const { data, capped } = capEnvelopeData(response.data, { fullView });
+  const { data, capped } = capEnvelopeData(response.data, { fullView, capBytes });
   if (capped) response.data = data;
 }
 
@@ -150,8 +151,12 @@ async function noteWithheldRecovery(
   req: DispatchRequest,
   response: DispatchResponse,
 ): Promise<void> {
-  if (req.domain !== 'session' || req.operation !== 'briefing.show') return;
-  const data = response.data;
+  if (req.domain !== 'session' || !['briefing.show', 'start'].includes(req.operation)) return;
+  const root = response.data;
+  const data =
+    req.operation === 'start'
+      ? root && typeof root === 'object' && 'briefing' in root && root.briefing
+      : root;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   const record = data as Record<string, unknown>;
   if (!record['_withheld'] && !record['_capped']) return;
@@ -269,7 +274,22 @@ export function createBudgetEnforcement(): Middleware {
     // Only enforce on successful responses with a payload.
     if (!response.success || response.data === undefined) return response;
     if (!policy) {
+      const original = response.data;
       applyByteCap(req, response, fullViewOverride);
+      if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
+        // Refit the original receipt only if the nested recovery commands put it over budget.
+        await noteWithheldRecovery(req, response);
+        let cap = ENVELOPE_DATA_BYTE_CAP;
+        while (
+          Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
+          cap > 1024
+        ) {
+          cap = Math.max(1024, Math.floor(cap * 0.9));
+          response.data = original;
+          applyByteCap(req, response, fullViewOverride, cap);
+          await noteWithheldRecovery(req, response);
+        }
+      }
       return response;
     }
 

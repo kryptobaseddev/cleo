@@ -93,7 +93,9 @@ export function withheldRecoveryCommands(
       (path) =>
         path.split('/')[1] === key || (path === '/' && Array.isArray(rows) && rows.length > 0),
     );
-    if (dropped(key) || cut)
+    // The token budget records an empty array as two JSON bytes.
+    const withheldBytes = dropped(key) ? (withheld as Record<string, number>)[key] : 0;
+    if (withheldBytes > 2 || cut)
       commands[key] = `cleo briefing --field /data/${key}${scope ? ' --scope ' + scope : ''}`;
   }
   return Object.keys(commands).length > 0 ? commands : null;

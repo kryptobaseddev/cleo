@@ -231,6 +231,9 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
     _capped: { trimmed: expect.arrayContaining(['/lessons', '/currentGuidance']) },
   });
   expect(smaller.bytes).toBeLessThanOrEqual(370);
+  for (const key of ['lessons', 'currentGuidance']) {
+    expect(smaller.data).not.toHaveProperty(key);
+  }
   expect(direct.bytes).toBeLessThanOrEqual(8192);
   expect(nested.bytes).toBeLessThanOrEqual(8192);
   expect(input.lessons).toHaveLength(2);
