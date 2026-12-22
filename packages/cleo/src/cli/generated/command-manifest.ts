@@ -1239,7 +1239,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'runCommand',
     name: 'run',
     description:
-      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
   {

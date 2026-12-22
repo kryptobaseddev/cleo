@@ -91,7 +91,7 @@ import {
   runGoverned,
 } from '@cleocode/core/resources/run-governed.js';
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
-import { defineCommand } from '../lib/define-cli-command.js';
+import { defineCommand, runCommand as runCitty } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
 
@@ -204,12 +204,19 @@ function exitFailed(
   });
 }
 
+const statusCommand = defineCommand({
+  meta: { name: 'status', description: 'Show reservations, measured memory and queue positions' },
+  run() {
+    cliOutput(runStatus(), { command: 'run', operation: 'resources.run.status' });
+  },
+});
+
 /** cleo run — admit a heavy command through the machine-wide governor. */
 export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
   },
   args: {
     class: {
@@ -279,8 +286,9 @@ export const runCommand = defineCommand({
   },
   async run({ args, rawArgs }) {
     const passthrough = args.passthrough === true;
-    if (rawArgs?.[0] === 'status' && !rawArgs.includes('--') && !passthrough) {
-      cliOutput(runStatus(), { command: 'run', operation: 'resources.run.status' });
+    // Citty's automatic subcommand lookup also scans flag values and children after --.
+    if (!rawArgs.includes('--') && !passthrough && args._.length === 1) {
+      await runCitty({ subCommands: { status: statusCommand } }, { rawArgs: args._ });
       return;
     }
     const argv = commandAfterDashes(rawArgs ?? []);

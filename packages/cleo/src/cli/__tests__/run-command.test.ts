@@ -13,10 +13,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  admissionCapacityBytes,
   admissionDir,
   GIB,
   type LedgerEntry,
   LIGHT_TREE_CEILING_BYTES,
+  planRunFootprint,
 } from '@cleocode/core/resources/admission-ledger.js';
 import { writeRunJob } from '@cleocode/core/resources/run-admission.js';
 import type {
@@ -166,7 +168,11 @@ describe('cleo run --passthrough (#1777 R7)', () => {
   const argv = ['npx', 'vitest', 'run', 'a.test.ts'];
   const opts = (): RunGovernedOptions => runGoverned.mock.calls[0]?.[0] as RunGovernedOptions;
 
-  it('run status reports actual reservations, samples and priority order without exposing command data', async () => {
+  it.each([
+    ['status'],
+    ['--json', 'status'],
+    ['status', '--json'],
+  ])('run %s reports reservations, samples and priority order without exposing command data', async (...rawArgs) => {
     const home = mkdtempSync(join(tmpdir(), 'cleo-run-status-'));
     vi.stubEnv('CLEO_HOME', home);
     try {
@@ -218,7 +224,7 @@ describe('cleo run --passthrough (#1777 R7)', () => {
         heartbeatAtMs: now,
         measuredRssBytes: 0.6 * GIB,
       });
-      await runCitty(runCommand, { rawArgs: ['status'] });
+      await runCitty(runCommand, { rawArgs });
       expect(runGoverned).not.toHaveBeenCalled();
       expect(JSON.parse(out.join(''))).toMatchObject({
         success: true,
@@ -235,6 +241,9 @@ describe('cleo run --passthrough (#1777 R7)', () => {
               id: 'holder',
               queuePosition: null,
               reservedBytes: GIB,
+              burstReserveBytes: Math.ceil(
+                (Math.min(24 * GIB, admissionCapacityBytes()) - GIB) / 2,
+              ),
               measuredPeakBytes: 0.8 * GIB,
               measuredRssBytes: 0.6 * GIB,
             },
@@ -254,9 +263,11 @@ describe('cleo run --passthrough (#1777 R7)', () => {
     expect(opts().argv).toEqual(['status']);
   });
 
-  it('bounds the local remote-build waiter and leaves the remote payload unchanged', async () => {
+  it('bounds a registered remote waiter locally and leaves the remote payload unchanged', async () => {
+    const runner = 'scripts/hel1/run';
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), runner));
     const argv = [
-      'scripts/hel1/run',
+      runner,
       '--host',
       'hel1',
       '--cmd',
@@ -264,21 +275,55 @@ describe('cleo run --passthrough (#1777 R7)', () => {
       '--wait',
     ];
     runGoverned.mockResolvedValue(exited());
-    await invoke({ class: 'full-build' }, argv);
+    await invoke({}, argv);
     expect(opts()).toMatchObject({
       argv,
       cls: 'light',
       footprintBytes: GIB,
       treeCeilingBytes: LIGHT_TREE_CEILING_BYTES,
     });
+    const measured = planRunFootprint(
+      'light',
+      argv,
+      process.env,
+      64,
+      undefined,
+      undefined,
+      process.cwd(),
+      undefined,
+      {
+        commandPeak: () => 1024,
+      },
+    );
+    expect(measured.footprintBytes).toBe(256 * 1024 ** 2);
+  });
+
+  it('keeps an unregistered runner on the ordinary admission path', async () => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', undefined);
+    runGoverned.mockResolvedValue(exited());
+    await invoke({}, ['scripts/hel1/run', '--host', 'hel1', '--wait']);
+    expect(opts().cls).toBe('scoped-build');
   });
 
   it.each([
     [['scripts/hel1/run', '--host', 'hel1']],
     [['scripts/hel1/run', '--host', 'localhost', '--wait']],
     [['scripts/hel1/run', '--', '--host', 'hel1', '--wait']],
+    [['scripts/hel1/run', '--cmd', '--wait', '--host', 'hel1']],
+    [['scripts/hel1/run', '--host', 'local', '--host', 'hel1', '--wait']],
+    [['other/scripts/hel1/run', '--host', 'hel1', '--wait']],
+  ])('does not infer a remote waiter for %j', async (argv) => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), 'scripts/hel1/run'));
+    runGoverned.mockResolvedValue(exited());
+    await invoke({}, argv);
+    expect(opts().cls).toBe('scoped-build');
+  });
+
+  it.each([
+    [['scripts/hel1/run', '--host', 'hel1', '--wait']],
     [['pnpm', 'run', 'build', '--host', 'hel1', '--wait']],
-  ])('keeps the local full-build reservation for %j', async (argv) => {
+  ])('never downgrades an explicit full-build for %j', async (argv) => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), 'scripts/hel1/run'));
     runGoverned.mockResolvedValue(exited());
     await invoke({ class: 'full-build' }, argv);
     expect(opts().cls).toBe('full-build');

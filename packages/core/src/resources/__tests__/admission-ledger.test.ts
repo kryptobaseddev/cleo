@@ -26,7 +26,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultTemplatesDir } from '../../git/hooks-install.js';
 import {
   ADMISSION_ENV,
+  type AdmissionGrant,
   admissionCapacityBytes,
+  admissionCostBytes,
   admissionToken,
   admit,
   budgetShare,
@@ -255,11 +257,36 @@ describe('schedulePass', () => {
     expect(admittedIds(out)).toEqual(['held']);
   });
 
+  it('counts earlier backfill on every pass and starts the head as soon as the original holder drains', () => {
+    const capacityBytes = 24 * GIB;
+    let ledger = [
+      entry({ id: 'holder', state: 'admitted', footprintBytes: 12 * GIB, admittedAtMs: 0 }),
+      entry({ id: 'head', enqueuedAtMs: 1, footprintBytes: 16 * GIB }),
+    ];
+    for (let i = 1; i <= 6; i++) {
+      const nowMs = LEDGER_RESERVATION_MS + i * 10_000;
+      ledger.push(
+        entry({ id: `small-${i}`, enqueuedAtMs: nowMs, footprintBytes: (i === 5 ? 1 : 4) * GIB }),
+      );
+      ledger = schedulePass(ledger, { ...ctx, capacityBytes, nowMs });
+      expect(admittedIds(ledger)).toEqual(['holder', 'small-1', ...(i > 1 ? ['small-2'] : [])]);
+    }
+    ledger = schedulePass(
+      ledger.filter((e) => e.id !== 'holder'),
+      {
+        ...ctx,
+        capacityBytes,
+        nowMs: LEDGER_RESERVATION_MS + 70_000,
+      },
+    );
+    expect(admittedIds(ledger)).toEqual(['head', 'small-1', 'small-2']);
+  });
+
   it('the tiny lane passes a blocked head: at most TINY_LANE_SLOTS runs of 1 GiB or less (T13367)', () => {
     const out = schedulePass(
       [
         entry({ id: 'held', state: 'admitted', footprintBytes: 4 * GIB }),
-        entry({ id: 'big', enqueuedAtMs: 0, footprintBytes: 8 * GIB }),
+        entry({ id: 'big', enqueuedAtMs: 0, footprintBytes: 7 * GIB }),
         ...[1, 2, 3, 4].map((n) =>
           entry({ id: `fmt${n}`, enqueuedAtMs: 900 + n, footprintBytes: GIB }),
         ),
@@ -445,7 +472,7 @@ describe('schedulePass', () => {
   });
 
   it('keeps worker limits after a cut and does not put a restored build in the tiny reserve', () => {
-    const heavy = entry({ id: 'next', footprintBytes: 8 * GIB });
+    const heavy = entry({ id: 'next', footprintBytes: 7 * GIB });
     const held = entry({
       id: 'held',
       state: 'admitted',
@@ -453,8 +480,9 @@ describe('schedulePass', () => {
       chargedBytes: GIB,
       measuredPeakBytes: 0.8 * GIB,
     });
-    expect(admittedIds(schedulePass([held, heavy], ctx))).toEqual(['held', 'next']);
-    expect(admittedIds(schedulePass([held, heavy], { ...ctx, share: 'one' }))).toEqual(['held']);
+    const enough = { ...ctx, capacityBytes: 12 * GIB };
+    expect(admittedIds(schedulePass([held, heavy], enough))).toEqual(['held', 'next']);
+    expect(admittedIds(schedulePass([held, heavy], { ...enough, share: 'one' }))).toEqual(['held']);
     const restored = { ...held, footprintBytes: GIB, planBytes: 8 * GIB, chargedBytes: 8 * GIB };
     const small = entry({ id: 'small', footprintBytes: 2 * GIB });
     expect(admittedIds(schedulePass([restored, small], { ...ctx, share: 'half' }))).toEqual([
@@ -1359,16 +1387,36 @@ describe('a run is admitted at its measured charge; a climb past it restores the
     expect(nextCharge({ planBytes: plan, chargedBytes: GIB, rssBytes: 800 * MIB })).toBeNull();
     // The tree climbs past it: back to the plan.
     expect(nextCharge({ planBytes: plan, chargedBytes: GIB, rssBytes: 3 * GIB })).toBe(plan);
-    // A single sample never lowers the plan.
-    expect(nextCharge({ planBytes: plan, chargedBytes: plan, rssBytes: 13 * GIB })).toBeNull();
+    // Even the initial plan cannot hide a larger measured peak.
+    expect(nextCharge({ planBytes: plan, chargedBytes: plan, rssBytes: 13 * GIB })).toBe(13 * GIB);
     expect(nextCharge({ planBytes: plan, chargedBytes: plan, rssBytes: 170 * MIB })).toBeNull();
+  });
+
+  it.each([
+    ['run:full-build', 180_000],
+    ['run:scoped-build', 120_000],
+    ['run:test-run', 120_000],
+    ['tool:other', 60_000],
+  ] as const)('waits for the entire observation window for %s', (label, windowMs) => {
+    const o = {
+      label,
+      planBytes: 24 * GIB,
+      chargedBytes: 24 * GIB,
+      rssBytes: 0.8 * GIB,
+      samples: 30,
+    };
+    expect(nextCharge({ ...o, observedMs: windowMs - 1 })).toBeNull();
+    expect(nextCharge({ ...o, observedMs: windowMs })).toBe(GIB);
+    expect(nextCharge({ ...o, samples: 1, observedMs: windowMs })).toBeNull();
   });
 
   it('releases unused bytes to a waiter, preserves peak headroom and restores on a burst', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cleo-live-charge-'));
     _resetMemoryGateForTest();
+    let now = Date.now();
     const opts = {
       ...injectedReaders,
+      now: () => now,
       dir,
       capacityBytes: 24 * GIB,
       sample: async () => sampleAt(0),
@@ -1398,6 +1446,10 @@ describe('a run is admitted at its measured charge; a climb past it restores the
           samples: 1,
         }),
       ).toBeNull();
+      now += 10_000;
+      observe(0.4 * GIB);
+      expect(readLedger(dir)[1]?.state).toBe('waiting');
+      now += 110_000;
       observe(0.4 * GIB);
       const status = () => {
         const [holder] = readLedger(dir);
@@ -1563,11 +1615,65 @@ describe('admit (one ledger, real critical section)', () => {
   // No live `top`/`ps`/memory/pid reads in these tests: every reader is injected (T15301).
   const base = { ...injectedReaders, capacityBytes, sample: calm, pollMs: 5 };
 
+  it('keeps burst room for two simultaneous rebounds while admitting a third job', async () => {
+    const capacityBytes = 48 * GIB;
+    let now = Date.now();
+    const grants: AdmissionGrant[] = [];
+    const start = async (footprintBytes: number) => {
+      const result = await admit(
+        { label: 'run:test-run', footprintBytes },
+        { ...base, dir, wait: false, capacityBytes, pid: TEST_PID + grants.length, now: () => now },
+      );
+      if (!result.admitted) throw new Error(result.refusal.reason);
+      grants.push(result.grant);
+      return result.grant;
+    };
+    try {
+      const holders = [await start(24 * GIB), await start(24 * GIB)];
+      const observe = (bytes: number) => {
+        for (const holder of holders) holder.observeRss?.(bytes);
+      };
+      observe(8 * GIB);
+      now += 120_000;
+      observe(GIB);
+      await vi.waitFor(() =>
+        expect(readLedger(dir).map((e) => e.chargedBytes)).toEqual([10 * GIB, 10 * GIB]),
+      );
+      const third = await start(14 * GIB);
+      observe(8 * GIB);
+      const ledger = readLedger(dir);
+      expect(ledger.reduce((sum, e) => sum + admissionCostBytes(e, capacityBytes), 0)).toBe(
+        capacityBytes,
+      );
+      const extra = entry({ id: 'extra', footprintBytes: GIB, enqueuedAtMs: now });
+      for (const share of ['full', 'half', 'none'] as const) {
+        const out = schedulePass([...ledger, extra], {
+          capacityBytes,
+          share,
+          nowMs: now,
+          reclaimableBytes: 4 * GIB,
+        });
+        expect(admittedIds(out)).not.toContain('extra');
+      }
+      // Both can spike another 7 GiB above their charges before the next sample.
+      observe(17 * GIB);
+      await vi.waitFor(() => {
+        const [a, b] = readLedger(dir);
+        expect(
+          (a?.measuredPeakBytes ?? 0) + (b?.measuredPeakBytes ?? 0) + third.footprintBytes,
+        ).toBe(capacityBytes);
+      });
+    } finally {
+      for (const grant of grants) await grant.release();
+    }
+  });
+
   it('a burst while a cut awaits the pressure probe never lends the bytes to a waiter', async () => {
     const sample = vi.fn(calm);
+    let now = Date.now();
     const held = await admit(
       { label: 'run:test-run', footprintBytes: capacityBytes },
-      { ...base, dir, wait: false, sample },
+      { ...base, dir, wait: false, sample, now: () => now },
     );
     if (!held.admitted) throw new Error('expected admission');
     const pending = Promise.withResolvers<ResourceSample>();
@@ -1587,6 +1693,7 @@ describe('admit (one ledger, real critical section)', () => {
       await vi.waitFor(() => expect(readLedger(dir)[1]?.state).toBe('waiting'));
       sample.mockReturnValueOnce(pending.promise);
       held.grant.observeRss?.(0.5 * GIB);
+      now += 120_000;
       held.grant.observeRss?.(0.5 * GIB);
       await vi.waitFor(() => expect(sample).toHaveBeenCalledTimes(2));
       held.grant.observeRss?.(4 * GIB);

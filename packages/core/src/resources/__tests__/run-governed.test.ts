@@ -305,6 +305,7 @@ function harness(opts: {
     groupOf: opts.groupOf ?? (() => null),
     ancestorsOf: opts.ancestorsOf ?? (() => []),
     treeUsage: opts.treeUsage ?? (() => null),
+    treeFootprint: () => null,
     chargesDir: join(dir, 'hooks'),
   };
   return h;
@@ -394,7 +395,7 @@ describe('a hooked run records its measured peak (T13921)', () => {
 });
 
 describe("the ledger charge follows the run's measured tree (T14116)", () => {
-  it('every tree measurement of an admitted run reaches the ledger grant', async () => {
+  it('charges the larger of RSS and physical footprint, including compressed pages', async () => {
     const MIB = 1024 ** 2;
     const seen: number[] = [];
     const h = harness({
@@ -404,6 +405,10 @@ describe("the ledger charge follows the run's measured tree (T14116)", () => {
     const admitted = h.deps.admit;
     h.deps = {
       ...h.deps,
+      treeFootprint: vi
+        .fn((): number | null => null)
+        .mockReturnValueOnce(400 * MIB)
+        .mockReturnValueOnce(100 * MIB),
       admit: async (req, o) => {
         const out = await admitted?.(req, o);
         if (out === undefined || !out.admitted) throw new Error('expected a grant');
@@ -412,7 +417,8 @@ describe("the ledger charge follows the run's measured tree (T14116)", () => {
     };
     await runGoverned(base(h, { ...BUILD, hookKey: 'pre-push:k' }));
     expect(seen.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(seen)).toEqual(new Set([170 * MIB]));
+    expect(seen[0]).toBe(400 * MIB);
+    expect(new Set(seen.slice(1))).toEqual(new Set([170 * MIB]));
   });
 });
 

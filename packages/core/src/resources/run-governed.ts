@@ -382,7 +382,7 @@ interface RunAdmission {
   readonly holdsShare: boolean;
   /** Record the spawned child on the ledger entry (T13046); absent for governor slots. */
   readonly recordChild?: (child: LedgerChild) => void;
-  /** Report the child tree's RSS, so the ledger charge follows it (T14116); ledger shares only. */
+  /** Report child tree memory to the ledger (T14116). */
   readonly observeRss?: (rssBytes: number) => void;
 }
 
@@ -486,6 +486,7 @@ function defaultDeps(): RunGovernedDeps {
     groupOf: processGroupOf,
     ancestorsOf: processAncestors,
     treeUsage: processTreeUsage,
+    ...(process.platform === 'darwin' ? { treeFootprint: processTreeFootprint } : {}),
     chargesDir: chargesDir(),
   };
 }
@@ -1107,6 +1108,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   const limits = runWatchLimits(opts.cls);
   let watch: RunWatchState = RUN_WATCH_START;
   let treeSampledAtMs = Number.NEGATIVE_INFINITY;
+  let ceilingFootprint: number | null = null;
   let peakRssBytes = 0;
   let treeSamples = 0;
   // T13972: a sample counts toward the hook's measurement only while the hook
@@ -1125,12 +1127,15 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     if (childPid === undefined || now - treeSampledAtMs < treeSampleMs) return;
     treeSampledAtMs = now;
     const usage = d.treeUsage(childPid, hookName !== undefined);
-    if (usage && hookInTree(usage.commands)) {
+    // macOS RSS omits compressed and swapped pages. Reuse the light watchdog's read.
+    const footprint =
+      treeCeilingBytes === undefined ? d.treeFootprint?.(childPid) : ceilingFootprint;
+    const measuredBytes = Math.max(usage?.rssBytes ?? 0, footprint ?? 0);
+    if (measuredBytes > 0 && hookInTree(usage?.commands)) {
       treeSamples++;
-      peakRssBytes = Math.max(peakRssBytes, usage.rssBytes);
+      peakRssBytes = Math.max(peakRssBytes, measuredBytes);
     }
-    // T14116, T14281: a tree climbing past its measured charge restores the plan.
-    if (usage) admission.observeRss?.(usage.rssBytes);
+    if (measuredBytes > 0) admission.observeRss?.(measuredBytes);
     // A pause still in progress is not run time either (T13570).
     const pausedMs = pausedTotalMs + (pausedAtMs !== null ? now - pausedAtMs : 0);
     const step = watchRun(
@@ -1218,6 +1223,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     if (now - footprintSampledAtMs < footprintSampleMs) return;
     footprintSampledAtMs = now;
     const footprint = readTreeFootprint(childPid);
+    ceilingFootprint = footprint;
     if (footprint === null || !Number.isFinite(footprint)) return;
     peakRssBytes = Math.max(peakRssBytes, footprint);
     if (footprint > treeCeilingBytes) {

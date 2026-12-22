@@ -144,6 +144,7 @@ import {
   type GitAliasLookup,
   gitHookFor,
   heavyScriptReason,
+  isRemoteWaitClient,
   lightCommandReason,
   namedTestFileCount,
   nativeLightToolOf,
@@ -224,14 +225,30 @@ export interface ChargeObservation {
   readonly planBytes: number;
   /** The current reservation. */
   readonly chargedBytes: number;
-  /** Peak tree RSS so far. */
+  /** Peak tree memory so far, including physical footprint when available. */
   readonly rssBytes: number;
   /** Positive samples of this run. A single reading cannot lower a reservation. */
   readonly samples?: number;
+  /** Time between the first and latest positive samples, excluding queue time. */
+  readonly observedMs?: number;
+  /** Ledger class label, for late-peaking compilers and test runners. */
+  readonly label?: string;
 }
 
 function measuredFootprint(peakBytes: number): number {
   return Math.max(LIGHT_FOOTPRINT_BYTES, Math.ceil(peakBytes * MEASURED_PEAK_MARGIN));
+}
+
+function observationWindowMs(label: string | undefined): number {
+  switch (label) {
+    case 'run:full-build':
+      return 180_000;
+    case 'run:scoped-build': // Includes tsc.
+    case 'run:test-run':
+      return 120_000;
+    default:
+      return 60_000;
+  }
 }
 
 /**
@@ -251,10 +268,14 @@ export function nextCharge(o: ChargeObservation): number | null {
   if (!Number.isFinite(o.rssBytes) || o.rssBytes <= 0) return null;
   const target =
     o.rssBytes > o.chargedBytes
-      ? o.planBytes
-      : Math.min(o.planBytes, measuredFootprint(o.rssBytes));
+      ? Math.max(o.planBytes, o.rssBytes)
+      : Math.max(o.rssBytes, Math.min(o.planBytes, measuredFootprint(o.rssBytes)));
   if (target > o.chargedBytes) return target;
-  return (o.samples ?? 0) >= MEASURED_MIN_SAMPLES && target < o.chargedBytes ? target : null;
+  return (o.samples ?? 0) >= MEASURED_MIN_SAMPLES &&
+    (o.observedMs ?? 0) >= observationWindowMs(o.label) &&
+    target < o.chargedBytes
+    ? target
+    : null;
 }
 
 /** What a light run (audit, security scan, single-file test under `--class light`) or a config probe is charged. */
@@ -664,12 +685,13 @@ export function planRunFootprint(
     const commandKey = commandChargeKey(options.projectRoot ?? cwd, argv);
     const commandPeak =
       commandKey === null ? null : (options.commandPeak ?? ((k) => readCountedPeak(k)))(commandKey);
+    // T15385 observed 145 MiB locally with wrappers, above the child tree alone.
+    const minimum = isRemoteWaitClient(argv, cwd, env)
+      ? 256 * 1024 ** 2
+      : LIGHT_CALIBRATED_MIN_BYTES;
     const charged =
       commandPeak !== null
-        ? Math.min(
-            staticBytes,
-            Math.max(LIGHT_CALIBRATED_MIN_BYTES, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)),
-          )
+        ? Math.min(staticBytes, Math.max(minimum, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)))
         : staticBytes;
     const { overlay, resources } = planLightToolEnv(env, totalRamGib);
     return {
@@ -943,7 +965,7 @@ export interface LedgerEntry {
   readonly planBytes?: number;
   /** Current reservation after a live adjustment. Defaults to `footprintBytes`. */
   readonly chargedBytes?: number;
-  /** The largest tree RSS measured while admitted (T14116). */
+  /** The largest tree memory measurement while admitted (T14116). */
   readonly measuredPeakBytes?: number;
   /**
    * True for a bounded `--class light` run with enforced heap, single-worker,
@@ -1585,7 +1607,9 @@ function firstFittingWaiter(
   if (typeof reclaimableBytes !== 'number' || !(reclaimableBytes > 0)) return null;
   return (
     entries
-      .filter((e) => e.state === 'waiting' && charged(e, capacityBytes) <= reclaimableBytes)
+      .filter(
+        (e) => e.state === 'waiting' && admissionCostBytes(e, capacityBytes) <= reclaimableBytes,
+      )
       .sort(queueOrder(nowMs))[0] ?? null
   );
 }
@@ -1680,9 +1704,13 @@ function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContex
   const candidates = entries.filter(
     (e) => e.state === 'waiting' && (boundedLight(e) || light(e) || (idle && measuredSmall(e))),
   );
+  const used = entries.reduce(
+    (sum, e) => (e.state === 'admitted' ? sum + admissionCostBytes(e, ctx.capacityBytes) : sum),
+    ctx.foreign?.bytes ?? 0,
+  );
   const fitting = firstFittingWaiter(
     candidates,
-    ctx.reclaimableBytes,
+    Math.min(ctx.reclaimableBytes ?? 0, ctx.capacityBytes - used),
     ctx.capacityBytes,
     ctx.nowMs,
   );
@@ -1700,8 +1728,11 @@ function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContex
   );
 }
 
-function charged(entry: LedgerEntry, capacityBytes: number): number {
-  return Math.min(entryCharge(entry).chargedBytes, capacityBytes);
+/** Keep half of every live reduction unavailable for admission between tree samples. */
+export function admissionCostBytes(entry: LedgerEntry, capacityBytes: number): number {
+  const { chargedBytes } = entryCharge(entry);
+  const freed = Math.max(0, Math.min(entry.footprintBytes, capacityBytes) - chargedBytes);
+  return Math.min(chargedBytes + Math.ceil(freed / 2), capacityBytes);
 }
 
 /**
@@ -1787,7 +1818,7 @@ function latchCause(
     `one run at a time that fits the reclaimable memory is still admitted, in queue order, until pressure resumes ` +
     (fitting === null
       ? `(largest fitting run: none; reclaimable ${reclaim})`
-      : `(next run that fits: ${fitting.label} ${gib(charged(fitting, capacityBytes))}; reclaimable ${reclaim})`)
+      : `(next run that fits: ${fitting.label} ${gib(admissionCostBytes(fitting, capacityBytes))}; reclaimable ${reclaim})`)
   );
 }
 
@@ -1949,15 +1980,20 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   // can hold the whole capacity, more than the narrowed budget allows; a
   // two-file formatter must not wait behind them. Only then may a waiting
   // tiny run take the reserve past the capacity (at most TINY_LANE_SLOTS
-  // gigabytes), and never beside an exclusive run. At a full share the
+  // gigabytes), and never beside an exclusive run or into a burst reserve. At a full share the
   // capacity bounds the reserve as before (T13367), and the memory gate
   // (`none`) still admits nothing.
+  let hasBurstReserve = false;
   const narrowedOverfull = (): boolean =>
-    lightBudget < ctx.capacityBytes && used > lightBudget && exclusiveRunning === 0;
+    lightBudget < ctx.capacityBytes &&
+    used > lightBudget &&
+    exclusiveRunning === 0 &&
+    !hasBurstReserve;
   const reservedIds = new Set<string>();
   for (const e of entries) {
     if (e.state === 'admitted') {
-      const cost = charged(e, ctx.capacityBytes);
+      const cost = admissionCostBytes(e, ctx.capacityBytes);
+      if (cost < Math.min(e.footprintBytes, ctx.capacityBytes)) hasBurstReserve = true;
       if (isTiny(e)) tinyRunning++;
       // A reserve run still counts as running: the oldest-starts-when-idle rule
       // must not put a capacity-sized run beside it.
@@ -1983,7 +2019,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
     let a = w.parentId === undefined ? undefined : byId.get(w.parentId);
     while (a !== undefined && a.state === 'admitted' && !seen.has(a.id)) {
       seen.add(a.id);
-      const cost = charged(a, ctx.capacityBytes);
+      const cost = admissionCostBytes(a, ctx.capacityBytes);
       held.running++;
       if (reservedIds.has(a.id)) {
         held.reserved += cost;
@@ -2025,7 +2061,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   const fifoHeadId = byAge[0]?.id;
   const reserveOpen =
     oldestHead === undefined ||
-    (charged(oldestHead, ctx.capacityBytes) < ctx.capacityBytes &&
+    (admissionCostBytes(oldestHead, ctx.capacityBytes) < ctx.capacityBytes &&
       ctx.nowMs - oldestHead.enqueuedAtMs < reservationMs * TINY_LANE_WINDOWS);
   const admit = new Set<string>();
   let blocked = false;
@@ -2034,6 +2070,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   let reservedForHead: number | null = null;
   // Remaining space beside a byte-blocked head for single-worker backfill.
   let backfillBytes: number | null = null;
+  let tinyOnly = false;
   /** Admit `w` (every admission goes through here, so the counters stay true). */
   const take = (w: LedgerEntry, cost: number): void => {
     admit.add(w.id);
@@ -2048,16 +2085,17 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   for (const w of waiting) {
     const held = ancestorsHeld(w);
     if (held.running === 0) continue;
-    const cost = charged(w, ctx.capacityBytes);
+    const cost = admissionCostBytes(w, ctx.capacityBytes);
     if (startable(w, cost, held)) take(w, cost);
   }
   for (const w of waiting) {
     if (admit.has(w.id)) continue;
-    const cost = charged(w, ctx.capacityBytes);
+    const cost = admissionCostBytes(w, ctx.capacityBytes);
     // T13587: the tiny reserve admits a tiny run wherever it waits; the memory
     // gate (`none`) still admits nothing.
     if (
       reserveOpen &&
+      (backfillBytes === null || cost <= backfillBytes) &&
       lightShare !== 'none' &&
       (reserveTakes(w, cost) ||
         (isTiny(w) && w.exclusive !== true && reserved < TINY_LANE_SLOTS && narrowedOverfull()))
@@ -2065,6 +2103,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       admit.add(w.id);
       reserved++;
       reservedBytes += cost;
+      if (backfillBytes !== null) backfillBytes -= cost;
       tinyRunning++;
       running++;
       continue;
@@ -2073,7 +2112,8 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       if (
         w.exclusive !== true &&
         !isHeavy(w) &&
-        (isTiny(w) ? tinyRunning < TINY_LANE_SLOTS : cost <= backfillBytes) &&
+        cost <= backfillBytes &&
+        (isTiny(w) ? tinyRunning < TINY_LANE_SLOTS : !tinyOnly) &&
         fits(w, cost)
       ) {
         take(w, cost);
@@ -2125,7 +2165,17 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
           const ageMs = ctx.nowMs - w.enqueuedAtMs;
           if (cost >= lightBudget || ageMs >= reservationMs * TINY_LANE_WINDOWS) break;
           const headBudget = isHeavy(w) ? heavyBudget : lightBudget;
-          backfillBytes = ageMs < 2 * reservationMs ? headBudget - cost : 0;
+          // Only holders already running when the head queued are assumed to drain.
+          const backfilled = entries.reduce(
+            (sum, e) =>
+              admit.has(e.id) ||
+              (e.state === 'admitted' && (e.admittedAtMs ?? e.enqueuedAtMs) > w.enqueuedAtMs)
+                ? sum + admissionCostBytes(e, ctx.capacityBytes)
+                : sum,
+            0,
+          );
+          backfillBytes = headBudget - cost - backfilled;
+          tinyOnly = ageMs >= 2 * reservationMs;
           continue;
         }
         reservedForHead = cost;
@@ -2332,13 +2382,13 @@ export interface EntryCharge {
   readonly chargedBytes: number;
   /** Its class plan (`planBytes`, else `footprintBytes`). */
   readonly plannedBytes: number;
-  /** The largest tree RSS measured while admitted, or `null` before any. */
+  /** The largest tree memory measurement while admitted, or `null` before any. */
   readonly measuredPeakBytes: number | null;
 }
 
 /**
- * An entry's current charge, its plan and its measured peak (T14116). The
- * current charge is never above the plan.
+ * An entry's current charge, its plan and its measured peak (T14116).
+ * Even a peak above the initial plan must count against the budget.
  *
  * @param e - a ledger entry.
  */
@@ -2346,13 +2396,11 @@ export function entryCharge(e: LedgerEntry): EntryCharge {
   const asked = Math.max(0, e.footprintBytes);
   const plannedBytes = Math.max(asked, e.planBytes ?? asked);
   // Only trust a reduction backed by a real measurement of a running tree.
-  const peak = e.measuredPeakBytes;
-  const floor =
-    e.state === 'admitted' && typeof peak === 'number' && Number.isFinite(peak) && peak > 0
-      ? Math.min(asked, measuredFootprint(peak))
-      : asked;
+  const peak =
+    e.state === 'admitted' && Number.isFinite(e.measuredPeakBytes) ? (e.measuredPeakBytes ?? 0) : 0;
+  const floor = peak > 0 ? Math.min(asked, measuredFootprint(peak)) : asked;
   return {
-    chargedBytes: Math.min(Math.max(floor, e.chargedBytes ?? asked), plannedBytes),
+    chargedBytes: Math.max(peak, Math.min(Math.max(floor, e.chargedBytes ?? asked), plannedBytes)),
     plannedBytes,
     measuredPeakBytes: e.measuredPeakBytes ?? null,
   };
@@ -2368,6 +2416,7 @@ export function runStatus() {
   const runners = new Map(jobs.map((job) => [job.pid, job]));
   const rows = runAdmissionEntries(entries, jobs).map((e) => {
     const charge = entryCharge(e);
+    const reservedBytes = e.state === 'admitted' ? Math.min(capacityBytes, charge.chargedBytes) : 0;
     const measuredRssBytes = runners.get(e.pid)?.measuredRssBytes ?? null;
     runners.delete(e.pid);
     return {
@@ -2378,7 +2427,9 @@ export function runStatus() {
       queuePosition: positions.get(e.id) ?? null,
       plannedBytes: charge.plannedBytes,
       requestedBytes: e.footprintBytes,
-      reservedBytes: e.state === 'admitted' ? Math.min(capacityBytes, charge.chargedBytes) : 0,
+      reservedBytes,
+      burstReserveBytes:
+        e.state === 'admitted' ? admissionCostBytes(e, capacityBytes) - reservedBytes : 0,
       measuredRssBytes,
       measuredPeakBytes: charge.measuredPeakBytes,
     };
@@ -2394,6 +2445,7 @@ export function runStatus() {
       plannedBytes: 0,
       requestedBytes: 0,
       reservedBytes: 0,
+      burstReserveBytes: 0,
       measuredRssBytes: job.measuredRssBytes ?? null,
       measuredPeakBytes: null,
     });
@@ -2653,7 +2705,7 @@ export interface AdmissionGrant {
   /** `idle` when the idle rule admitted it (T14088, T14098). */
   readonly admittedBy?: 'idle' | 'latch';
   /**
-   * Report tree RSS to adjust the reservation against the running peak.
+   * Report tree memory to adjust the reservation against the running peak.
    * Absent or a no-op on a pass-through grant.
    */
   observeRss?(rssBytes: number): void;
@@ -3202,7 +3254,7 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
             ? `another full build holds the machine-wide full-build slot (${exclusiveHolder.label} pid ` +
               `${exclusiveHolder.pid}); one runs at a time, whatever its size${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
             : `machine budget in use: ${gib(load.bytes)} of ${budgetPhrase(entry, ledgerBudget(doc.pressure, capacityBytes), load.bytes)} by ${load.runs} run(s); ` +
-              `this run needs ${gib(charged(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
+              `this run needs ${gib(admissionCostBytes(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
     return {
       reason,
       retryAfterMs: reading !== null ? MEMORY_GATE_RETRY_AFTER_MS : 2_000,
@@ -3473,7 +3525,7 @@ function budgetLoad(
   const admitted = doc.entries.filter((e) => e.state === 'admitted');
   const foreign = foreignLoad(doc.foreign, capacityBytes);
   return {
-    bytes: admitted.reduce((n, e) => n + charged(e, capacityBytes), 0) + foreign.bytes,
+    bytes: admitted.reduce((n, e) => n + admissionCostBytes(e, capacityBytes), 0) + foreign.bytes,
     runs: admitted.length + foreign.count,
   };
 }
@@ -3795,6 +3847,7 @@ function holdGrant(
   // T14116: what the run's tree measured, and the charge it holds now.
   let peakBytes = 0;
   let samples = 0;
+  let firstSampleMs: number | undefined;
   // Keep historical charges and a restored plan as floors for the rest of the run.
   let canShrink = entry.planBytes === undefined && entry.footprintBytes > LIGHT_FOOTPRINT_BYTES;
   let chargedBytes = entry.footprintBytes;
@@ -3819,13 +3872,17 @@ function holdGrant(
     ...(entry.admittedBy !== undefined ? { admittedBy: entry.admittedBy } : {}),
     observeRss: (rssBytes) => {
       if (released || !Number.isFinite(rssBytes) || rssBytes <= 0) return;
+      const sampledAt = now();
+      firstSampleMs ??= sampledAt;
       samples++;
       peakBytes = Math.max(peakBytes, rssBytes);
       const next = nextCharge({
         planBytes: entry.planBytes ?? entry.footprintBytes,
         chargedBytes,
         rssBytes: peakBytes,
-        samples: canShrink ? samples : 0,
+        samples,
+        label: entry.label,
+        observedMs: canShrink ? sampledAt - firstSampleMs : 0,
       });
       if (next !== null) {
         chargedBytes = next;

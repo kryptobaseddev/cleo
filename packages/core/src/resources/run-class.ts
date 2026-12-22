@@ -20,7 +20,8 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parseArgs } from 'node:util';
 import type { ResourceClass } from '@cleocode/contracts';
 import type { CanonicalTool } from '../tasks/tool-resolver.js';
 
@@ -624,31 +625,49 @@ function isWorkspaceRoot(cwd: string): boolean {
   );
 }
 
-/** Match the remote runner itself, never a local tool with a --host flag or a remote payload. */
-function isRemoteWaitClient(argv: readonly string[]): boolean {
-  const words = unwrapped(argv);
-  if (!words) return false;
-  const host = /(?:^|\/)scripts\/([a-zA-Z][\w-]*)\/run$/.exec(words[0] ?? '')?.[1];
+/** Only the configured absolute runner path may claim a local wait for its named host. */
+export function isRemoteWaitClient(
+  argv: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const runner = env.CLEO_REMOTE_RUNNER;
+  const program = argv[0];
   if (
-    !host ||
+    !runner ||
+    !isAbsolute(runner) ||
+    !program?.includes(sep) ||
+    program.split(sep).includes('..') ||
+    resolve(cwd, program) !== runner
+  )
+    return false;
+  const host = basename(dirname(runner));
+  if (
+    !/^[a-z][\w-]*$/i.test(host) ||
     /^(local|localhost)$/i.test(host) ||
     host.toLowerCase() === hostname().split('.')[0]?.toLowerCase()
   )
     return false;
-  const flags = words.slice(1, words.includes('--') ? words.indexOf('--') : undefined);
-  return (
-    flags.includes('--wait') &&
-    flags.some(
-      (flag, i) => flag === `--host=${host}` || (flag === '--host' && flags[i + 1] === host),
-    )
-  );
+  try {
+    const { values } = parseArgs({
+      args: argv.slice(1),
+      options: {
+        host: { type: 'string', multiple: true },
+        wait: { type: 'boolean' },
+        cmd: { type: 'string' },
+      },
+    });
+    return values.wait === true && values.host?.length === 1 && values.host[0] === host;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * The governor class for a command.
  *
- * A remote wait client uses the bounded light class locally. Otherwise an
- * explicit `--class` wins (aliases above). Without it, a test runner, a
+ * An explicit `--class` wins (aliases above). Otherwise a registered remote
+ * wait client uses the bounded light class locally. A test runner, a
  * `test` script, `npm t`, `bun test`, `cargo|go test`, or turbo/nx running
  * only test tasks is `test-run`; a build that spans the workspace (`-r`,
  * `--workspaces`, `yarn workspaces foreach`, an unscoped build at a workspace
@@ -673,9 +692,9 @@ export function resolveRunClass(
         `unknown --class '${explicit}' (expected one of: ${Object.keys(RUN_CLASS_ALIASES).join(', ')})`,
       );
     }
-    return cls !== 'db-heavy' && isRemoteWaitClient(argv) ? 'light' : cls;
+    return cls;
   }
-  if (isRemoteWaitClient(argv)) return 'light';
+  if (isRemoteWaitClient(argv, cwd, process.env)) return 'light';
   const t = commandTarget(argv);
   if (TEST_RUNNERS.test(t.tool)) return 'test-run';
   if (t.pm !== null && t.script !== null && (/^test(:|$)/.test(t.script) || t.script === 't')) {
