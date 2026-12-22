@@ -49,12 +49,14 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { assertKnownFlags, CLI_GLOBAL_VALUE_FLAGS, UnknownFlagError } from '../lib/strict-args.js';
 import {
   reportMergeCloseNotRefreshed,
   reviewRefreshReceipt,
   startMergeSweep,
 } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+import { strayArguments } from '../repeated-flags.js';
 
 /** A positive PR number, or null. */
 function prOf(raw: unknown): number | null {
@@ -63,8 +65,8 @@ function prOf(raw: unknown): number | null {
 }
 
 /** Refuse invalid input with E_VALIDATION (exit 6). */
-function invalid(message: string): void {
-  cliError(message, 6, { name: 'E_VALIDATION' });
+function invalid(message: string, fix?: string): void {
+  cliError(message, 6, { name: 'E_VALIDATION', fix });
   process.exitCode = 6;
 }
 
@@ -164,37 +166,37 @@ async function refreshPr(root: string, pr: number) {
   return { mergeClose: reviewRefreshReceipt(pr, started) };
 }
 
+const approveArgs = {
+  pr: prArg,
+  task: {
+    type: 'string',
+    description:
+      'Task ids, comma-separated (default: the tasks the PR body names). Approves every criterion of these tasks, including criteria the PR body does not name',
+  },
+  reason: {
+    type: 'string',
+    description: 'What in the diff delivers the criteria (recorded on every verdict)',
+    required: true,
+  },
+} as const;
+
 const approveCommand = defineCommand({
   meta: {
     name: 'approve',
     description:
       'Approve a PR in CLEO in one call: a met verdict for every criterion its Closes:/Refs: lines name (or every criterion of --task), on its current head, under your own session; refused from an author of the task',
   },
-  args: {
-    pr: prArg,
-    task: {
-      type: 'string',
-      description:
-        'Task ids, comma-separated (default: the tasks the PR body names). Approves every criterion of these tasks, including criteria the PR body does not name',
-    },
-    reason: {
-      type: 'string',
-      description: 'What in the diff delivers the criteria (recorded on every verdict)',
-      required: true,
-    },
-  },
-  async run({ args }) {
+  args: approveArgs,
+  async run({ args, rawArgs }) {
     const pr = prOf(args.pr);
     if (pr === null) return invalid('PR must be a positive number');
-    const taskIds = String(args.task ?? '')
-      .split(',')
-      .map((t) => t.trim())
-      .filter((t) => t !== '');
+    const taskIds = reviewScope('review approve', rawArgs, args);
+    if (taskIds === null) return;
     const root = getProjectRoot();
     const result = await approvePr(root, {
       prNumber: pr,
       reason: String(args.reason ?? ''),
-      ...(taskIds.length > 0 ? { taskIds } : {}),
+      ...(taskIds ? { taskIds } : {}),
     });
     // T14817: approve records counted met verdicts, so it refreshes the PR's cleo/merge-close
     // status the same way `review verdict` does.
@@ -407,15 +409,69 @@ const linkCommand = defineCommand({
   },
 });
 
+const scopeArgs = {
+  task: { type: 'string', description: 'Task ids, comma-separated (default: all)' },
+} as const;
+
+/** Only an omitted selector means all tasks. Validate before resolving the store. */
+function reviewScope(
+  command: 'review approve' | 'review refresh' | 'review links',
+  rawArgs: string[],
+  args: { _?: unknown; task?: string },
+) {
+  const approving = command === 'review approve';
+  const fix = approving ? 'cleo review approve --help' : 'cleo ' + command + ' --task T123,T456';
+  const hint =
+    'Use --task T123,T456 to select tasks or omit it for ' +
+    (approving ? 'the PR criteria.' : 'all linked PRs.');
+  try {
+    // The PR is positional. Never accept a second PR via a named flag.
+    assertKnownFlags(
+      rawArgs,
+      approving ? { task: approveArgs.task, reason: approveArgs.reason } : scopeArgs,
+      command,
+    );
+  } catch (error) {
+    if (!(error instanceof UnknownFlagError)) throw error;
+    invalid(error.message + ' ' + hint, fix);
+    return null;
+  }
+  const flags = rawArgs.filter((arg) => arg === '--task' || arg.startsWith('--task='));
+  const ids =
+    typeof args.task === 'string' ? args.task.split(',').map((id) => id.trim()) : undefined;
+  if (
+    strayArguments(args, approving ? 1 : 0).length ||
+    rawArgs.some((arg) =>
+      CLI_GLOBAL_VALUE_FLAGS.some(
+        (flag) => arg === flag + '=--task' || arg.startsWith(flag + '=--task='),
+      ),
+    ) ||
+    flags.length !== (ids ? 1 : 0) ||
+    (args.task !== undefined && !ids) ||
+    (ids && (ids.some((id) => !id || id.startsWith('-')) || new Set(ids).size !== ids.length))
+  ) {
+    invalid(
+      command +
+        ' requires a single --task selector with distinct, nonempty IDs when filtering. ' +
+        hint,
+      fix,
+    );
+    return null;
+  }
+  return ids;
+}
+
 const refreshCommand = defineCommand({
   meta: {
     name: 'refresh',
     description:
       'Re-read every linked PR from gh (of --task, else of every task) and record a changed head, state or CI state (T14922)',
   },
-  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
-  async run({ args }) {
-    const refreshed = await refreshPrLinks(getProjectRoot(), taskList(args.task));
+  args: scopeArgs,
+  async run({ args, rawArgs }) {
+    const ids = reviewScope('review refresh', rawArgs, args);
+    if (ids === null) return;
+    const refreshed = await refreshPrLinks(getProjectRoot(), ids);
     cliOutput({ refreshed }, { command: 'review', operation: 'review.refresh' });
     if (refreshed.some((r) => r.error !== undefined)) process.exitCode = 1;
   },
@@ -427,9 +483,11 @@ const linksCommand = defineCommand({
     description:
       'Show the PRs linked to tasks with head, CI state and review verdicts; a verdict on another head is flagged stale (T14922)',
   },
-  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
-  async run({ args }) {
-    const links = await linkedPrsFor(getProjectRoot(), taskList(args.task));
+  args: scopeArgs,
+  async run({ args, rawArgs }) {
+    const ids = reviewScope('review links', rawArgs, args);
+    if (ids === null) return;
+    const links = await linkedPrsFor(getProjectRoot(), ids);
     cliOutput(
       { links, staleVerdictCount: links.reduce((n, l) => n + l.staleVerdictCount, 0) },
       { command: 'review', operation: 'review.links' },
