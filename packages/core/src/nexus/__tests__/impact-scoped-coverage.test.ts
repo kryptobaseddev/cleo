@@ -44,7 +44,10 @@ vi.mock('node:child_process', async (importOriginal) => {
     [promisify.custom]: (file: string, args: string[], options: object) => {
       if (!args.includes('ls-files')) return run(file, args, options);
       // `cat-file --batch` waits on stdin for as long as it is left open.
-      const listing = run(file, fault.hangListing ? ['cat-file', '--batch'] : args, options);
+      // Otherwise answer late enough that a blocked event loop has not read it yet.
+      const listing = fault.hangListing
+        ? run(file, ['cat-file', '--batch'], options)
+        : run('sh', ['-c', 'sleep 0.3; exec git "$@"', 'sh', ...args], options);
       fault.listings.push(listing.child);
       return listing;
     },
@@ -199,11 +202,12 @@ describe('nexus impact scoped coverage (T14365)', () => {
 
   it('T15476: a listing that finished while the inventory blocked the event loop still counts', async () => {
     await seed({ failed: [] });
+    writeFileSync(join(projectRoot, 'src/unindexed.ts'), 'export {};\n');
     fault.blockMs = 800;
     const coverage = await assessKnowledgeCoverage(projectRoot, PROJECT_ID, 10_000);
     expect(fault.blockMs).toBe(0);
-    expect(coverage.reasons).toEqual([]);
-    expect(coverage.status).toBe('current');
+    // An expired timeout either fails the listing or drops its unread output.
+    expect(coverage.reasons).toEqual(['Unindexed files exist in the configured source root.']);
   });
 
   it('T15476: a hung listing is bounded, and stopped on an early deadline return', async () => {
