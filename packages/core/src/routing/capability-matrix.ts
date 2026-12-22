@@ -1346,6 +1346,13 @@ const CAPABILITY_MATRIX: OperationCapability[] = [
   },
   {
     domain: 'tools',
+    operation: 'adapter.capabilities',
+    gateway: 'query',
+    mode: 'native',
+    preferredChannel: 'cli',
+  },
+  {
+    domain: 'tools',
     operation: 'adapter.detect',
     gateway: 'query',
     mode: 'native',

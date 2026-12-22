@@ -6504,6 +6504,25 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tools',
+    operation: 'adapter.capabilities',
+    description: 'tools.adapter.capabilities (query) — negotiated host capabilities and gaps',
+    tier: 2,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['id'],
+    params: [
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Host ID from the host-plugin specification',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tools',
     operation: 'adapter.detect',
     description: 'tools.adapter.detect (query) — detect active providers in current environment',
     tier: 2,

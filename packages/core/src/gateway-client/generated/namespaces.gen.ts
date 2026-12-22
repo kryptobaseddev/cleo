@@ -462,6 +462,7 @@ import {
   queryTasksTree,
   queryTasksTree2,
   queryTasksWorkgraphAudit,
+  queryToolsAdapterCapabilities,
   queryToolsAdapterDetect,
   queryToolsAdapterHealth,
   queryToolsAdapterList,
@@ -984,6 +985,7 @@ export const GENERATED_NAMESPACES = {
   },
   tools: {
     adapterActivate: mutateToolsAdapterActivate,
+    adapterCapabilities: queryToolsAdapterCapabilities,
     adapterDetect: queryToolsAdapterDetect,
     adapterDispose: mutateToolsAdapterDispose,
     adapterHealth: queryToolsAdapterHealth,

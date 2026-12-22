@@ -10304,6 +10304,39 @@ export type QueryToolsAdapterShowResponses = {
 
 export type QueryToolsAdapterShowResponse = QueryToolsAdapterShowResponses[keyof QueryToolsAdapterShowResponses];
 
+export type QueryToolsAdapterCapabilitiesData = {
+    body: {
+        /**
+         * Host ID from the host-plugin specification
+         */
+        id: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tools/adapter.capabilities';
+};
+
+export type QueryToolsAdapterCapabilitiesResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryToolsAdapterCapabilitiesResponse = QueryToolsAdapterCapabilitiesResponses[keyof QueryToolsAdapterCapabilitiesResponses];
+
 export type QueryToolsAdapterDetectData = {
     body?: never;
     path?: never;

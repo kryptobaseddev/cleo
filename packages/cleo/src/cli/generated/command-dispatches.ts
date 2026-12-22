@@ -23,9 +23,10 @@ export interface CommandToolIndexEntry {
 export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'adapter',
-    description: 'Provider adapter management: list, show, detect, health, activate, dispose',
+    description: 'Provider adapter management and host capability reports',
     dispatches: [
       'tools.adapter.activate',
+      'tools.adapter.capabilities',
       'tools.adapter.detect',
       'tools.adapter.dispose',
       'tools.adapter.health',

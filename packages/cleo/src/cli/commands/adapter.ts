@@ -3,9 +3,10 @@
  *
  * Exposes all tools.adapter.* operations as a native citty subcommand group:
  *
- *   cleo adapter list     — list all discovered provider adapters
- *   cleo adapter show     — show details for a specific adapter
- *   cleo adapter detect   — detect active providers in current environment
+ *   cleo adapter list         — list all discovered provider adapters
+ *   cleo adapter show         — show details for a specific adapter
+ *   cleo adapter capabilities — show negotiated host capabilities and gaps
+ *   cleo adapter detect       — detect active providers in current environment
  *   cleo adapter health   — health status for adapters
  *   cleo adapter activate — load and activate a provider adapter
  *   cleo adapter dispose  — dispose one or all adapters
@@ -51,6 +52,27 @@ const showCommand = defineCommand({
       'adapter.show',
       { id: args.adapterId },
       { command: 'adapter', operation: 'tools.adapter.show' },
+    );
+  },
+});
+
+/** cleo adapter capabilities — show negotiated capabilities for a bundled host */
+const capabilitiesCommand = defineCommand({
+  meta: { name: 'capabilities', description: 'Show negotiated host capabilities and gaps' },
+  args: {
+    hostId: {
+      type: 'positional',
+      description: 'Host ID from the host-plugin specification',
+      required: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'tools',
+      'adapter.capabilities',
+      { id: args.hostId },
+      { command: 'adapter', operation: 'tools.adapter.capabilities' },
     );
   },
 });
@@ -142,11 +164,12 @@ const disposeCommand = defineCommand({
 export const adapterCommand = defineCommand({
   meta: {
     name: 'adapter',
-    description: 'Provider adapter management: list, show, detect, health, activate, dispose',
+    description: 'Provider adapter management and host capability reports',
   },
   subCommands: {
     list: listCommand,
     show: showCommand,
+    capabilities: capabilitiesCommand,
     detect: detectCommand,
     health: healthCommand,
     activate: activateCommand,
