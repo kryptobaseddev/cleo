@@ -279,6 +279,28 @@ describe('task/v1 durable operation results', () => {
     ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'blocked' } } });
   });
 
+  it('does not mark a dry-run batch as ledger-applied', async () => {
+    const store = createTaskV1ReplayStore(env.tempDir);
+    await seedTasks(env.accessor, [
+      { id: 'T100', title: 'Parent', status: 'pending', priority: 'medium' },
+    ]);
+    await store.begin(pendingResult({ key: 'effect-dry-run', grantJti: 'effect-dry-run' }));
+    const result = await withTaskV1LedgerEffect('effect-dry-run', () =>
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Preview child', acceptance: [] }],
+          defaultParent: 'T100',
+          expectedEpoch: 0,
+          dryRun: true,
+        },
+        env.accessor,
+        env.tempDir,
+      ),
+    );
+    expect(result).toMatchObject({ created: 0, dryRun: true });
+    expect(await store.get('effect-dry-run')).toMatchObject({ ledgerApplied: false });
+  });
+
   it('does not return an expired result', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
     const stored = storedResult({ expiresAt: '2000-01-01T00:00:00.000Z' });

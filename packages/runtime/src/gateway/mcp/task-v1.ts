@@ -510,6 +510,7 @@ export function projectTaskV1Result(
         : null;
   if (taskId === null || !Number.isSafeInteger(seq) || seq < 1) return null;
   const data = isRecord(response.data) ? response.data : null;
+  if (data?.dryRun === true) return null;
   const stage: 'applied' | 'refused' = response.success ? 'applied' : 'refused';
   const base = {
     task: taskId,

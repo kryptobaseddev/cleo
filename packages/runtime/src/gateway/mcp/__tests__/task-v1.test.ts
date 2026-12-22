@@ -1142,6 +1142,37 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
     }
   });
 
+  it('does not project dry-run mutations as applied task facts', () => {
+    const update = request('tasks', 'update', { taskId: 'T100', status: 'blocked', dryRun: true });
+    expect(
+      projectTaskV1Result(update, response(update, { dryRun: true, task: { id: 'T100' } }), 1),
+    ).toBeNull();
+    const batch = request('tasks', 'add-batch', {
+      defaultParent: 'T100',
+      tasks: [{ title: 'Preview child', acceptance: [] }],
+      dryRun: true,
+    });
+    expect(
+      projectTaskV1Result(
+        batch,
+        response(batch, {
+          created: 0,
+          dryRun: true,
+          tasks: [{ task: { id: 'T???', status: 'pending' } }],
+        }),
+        1,
+      ),
+    ).toBeNull();
+    const complete = request('tasks', 'complete', { taskId: 'T100', dryRun: true });
+    expect(
+      projectTaskV1Result(
+        complete,
+        response(complete, { dryRun: true, task: { id: 'T100', status: 'done' } }),
+        1,
+      ),
+    ).toBeNull();
+  });
+
   it('projects start/stop, refuses failed operations, and rejects malformed successes', () => {
     const started = request('tasks', 'start', { taskId: 'T100' });
     expect(projectTaskV1Result(started, response(started, claim), 1)).toMatchObject({
