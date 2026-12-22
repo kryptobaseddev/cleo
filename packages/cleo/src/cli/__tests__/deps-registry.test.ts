@@ -12,10 +12,37 @@
  * @epic T1855
  */
 
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { renderTree } from '@cleocode/core/render/index';
-import { describe, expect, it } from 'vitest';
+import { runCommand } from 'citty';
+import { describe, expect, it, vi } from 'vitest';
 import { resolve, validateRequiredParams } from '../../dispatch/registry.js';
+import { treeCommand } from '../commands/deps.js';
 import { COMMAND_TOOL_INDEX } from '../generated/command-dispatches.js';
+import * as renderers from '../renderers/index.js';
+
+it.each([
+  '--blockers',
+  '--with-deps',
+  '--withDeps',
+])('rejects %s on a containment page', async (flag) => {
+  const before = process.exitCode;
+  const error = vi.spyOn(renderers, 'cliError').mockImplementation(() => {});
+  try {
+    process.exitCode = 0;
+    await runCommand(treeCommand, { rawArgs: ['T100', '--containment', flag] });
+    expect(process.exitCode).toBe(ExitCode.INVALID_INPUT);
+    expect(error).toHaveBeenCalledWith(
+      expect.any(String),
+      ExitCode.INVALID_INPUT,
+      { name: 'E_INVALID_INPUT' },
+      { operation: 'tasks.tree' },
+    );
+  } finally {
+    process.exitCode = before;
+    error.mockRestore();
+  }
+});
 
 it('renders a containment page even if its parent is on a previous page', () => {
   const data = {

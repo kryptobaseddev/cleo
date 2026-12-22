@@ -135,6 +135,17 @@ describe('generateOpenApi', () => {
     expect(Object.keys(doc.paths)).toHaveLength(OPERATIONS.length);
   });
 
+  it('rejects a duplicate registration instead of inventing an unserved numeric URL', () => {
+    const tree = OPERATIONS.find((op) => op.domain === 'tasks' && op.operation === 'tree');
+    if (!tree) throw new Error('Missing canonical tree operation');
+    OPERATIONS.push(tree);
+    try {
+      expect(() => generateOpenApi()).toThrow('Duplicate registry operation: query.tasks.tree');
+    } finally {
+      OPERATIONS.pop();
+    }
+  });
+
   it('publishes an executable tasks.tree response schema on the canonical route', () => {
     const op = doc.paths['/v1/tasks/tree'].post;
     expect(op.operationId).toBe('query.tasks.tree');
