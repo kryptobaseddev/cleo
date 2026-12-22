@@ -213,6 +213,16 @@ try {
     results: [{ task: 'T123', message: null }],
   });
 
+  const [parallelInbox, parallelStatus] = await Promise.all([
+    client.inbox('direct', selector),
+    client.status(selector),
+  ]);
+  assert.equal(parallelInbox.ok, true);
+  assert.equal(parallelStatus.ok, true);
+  await rpc.close?.();
+  const reconnected = await client.status(selector);
+  assert.equal(reconnected.ok, true);
+
   const proxy = await disconnectingSocket();
   try {
     const disconnectedRpc = createMbxRpcClient({
@@ -280,6 +290,7 @@ try {
   const unlocked = parentState('unlocked');
   process.send({ action: 'unlock' });
   await unlocked;
+  await rpc.close?.();
 
   process.stdout.write(
     JSON.stringify({
@@ -289,6 +300,7 @@ try {
       authRefusal: true,
       busy: true,
       disconnect: true,
+      persistentReconnect: true,
     }) + '\n',
   );
 } finally {

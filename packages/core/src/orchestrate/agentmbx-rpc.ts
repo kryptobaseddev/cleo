@@ -66,16 +66,20 @@ export interface MbxRpcCapabilities {
   agentmbx: string;
   /** Supported RPC protocol versions. */
   rpc: number[];
+  /** MBXRPC1 revision; revision 1 supports persistent, pipelined connections. */
+  rpcRevision: number;
   /** Supported daemon verbs. */
   verbs: MbxRpcVerb[];
 }
 
 /** A configured MBXRPC1 client. */
 export interface MbxRpcClient {
-  /** Invoke one request on a new socket connection. */
+  /** Invoke one request, using a shared connection when the daemon supports revision 1. */
   call(call: MbxRpcCall): Promise<MbxRpcResult>;
   /** Read and cache supported capabilities; unsupported or unreachable daemons return null. */
   capabilities(): Promise<MbxRpcCapabilities | null>;
+  /** Close the pooled connection and reject its outstanding requests. */
+  close?(): Promise<void>;
 }
 
 /** Options for {@link createMbxRpcClient}. */
@@ -123,11 +127,14 @@ function isOutcome(value: unknown): value is MbxRpcOutcome {
 
 function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
   if (!isRecord(data)) return null;
-  const { agentmbx, rpc, verbs } = data;
+  const { agentmbx, rpc, rpc_revision: rpcRevision = 0, verbs } = data;
   if (
     typeof agentmbx !== 'string' ||
     !Array.isArray(rpc) ||
     !rpc.every((version): version is number => Number.isSafeInteger(version)) ||
+    typeof rpcRevision !== 'number' ||
+    !Number.isSafeInteger(rpcRevision) ||
+    rpcRevision < 0 ||
     !Array.isArray(verbs)
   ) {
     return null;
@@ -136,7 +143,7 @@ function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
     (verb): verb is MbxRpcVerb =>
       typeof verb === 'string' && (MBX_RPC_VERBS as readonly string[]).includes(verb),
   );
-  return { agentmbx, rpc, verbs: supported };
+  return { agentmbx, rpc, rpcRevision, verbs: supported };
 }
 
 function parseResponse(encoded: string, id: string): MbxRpcResult {
@@ -168,10 +175,10 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
 }
 
 /**
- * Create a client for the AgentMBX daemon's one-request-per-connection MBXRPC1 socket.
+ * Create a client for the AgentMBX daemon's MBXRPC1 socket.
  *
  * @param options - Socket path, default deadline, and response budget.
- * @returns A client that validates responses and records whether transport failures may have sent a write.
+ * @returns A client that pools revision-1 connections and safely falls back to one-shot framing.
  */
 export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcClient {
   const socketPath =
@@ -181,23 +188,22 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   let cached: Promise<MbxRpcCapabilities | null> | null = null;
 
-  const call = async (input: MbxRpcCall): Promise<MbxRpcResult> => {
+  const prepare = (input: MbxRpcCall) => {
     const deadline = normalizeTimeout(input.timeoutMs ?? defaultTimeout);
     const id = randomUUID();
     const request = Buffer.from(
-      JSON.stringify({
-        v: 1,
-        id,
-        verb: input.verb,
-        args: input.args,
-        deadline_ms: deadline,
-      }),
+      JSON.stringify({ v: 1, id, verb: input.verb, args: input.args, deadline_ms: deadline }),
       'utf8',
     );
     const line = Buffer.from(`MBXRPC1 ${request.toString('base64')}\n`, 'utf8');
     if (line.byteLength > MAX_REQUEST_BYTES) {
       throw new Error('AgentMBX RPC request exceeds the 1 MiB protocol limit'); // @sync-invariant none:input-shape oversized requests are refused before socket writes
     }
+    return { deadline, id, line };
+  };
+
+  const callOneShot = async (input: MbxRpcCall): Promise<MbxRpcResult> => {
+    const { deadline, id, line } = prepare(input);
     return new Promise<MbxRpcResult>((resolve, reject) => {
       const socket = connect(socketPath);
       let response = Buffer.alloc(0);
@@ -249,8 +255,146 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
     });
   };
 
+  interface Pending {
+    input: MbxRpcCall;
+    id: string;
+    line: Buffer;
+    requestSent: boolean;
+    timer: NodeJS.Timeout | undefined;
+    resolve: (result: MbxRpcResult) => void;
+    reject: (error: Error) => void;
+  }
+  interface Pool {
+    socket: ReturnType<typeof connect>;
+    pending: Map<string, Pending>;
+    queue: Pending[];
+    input: Buffer;
+    connected: boolean;
+    closed: boolean;
+  }
+  let pooled: Pool | null = null;
+
+  const pump = (pool: Pool) => {
+    while (pool.connected && !pool.closed && pool.pending.size < 16 && pool.queue.length > 0) {
+      const pending = pool.queue.shift();
+      if (!pending) return;
+      pool.pending.set(pending.id, pending);
+      pending.requestSent = true;
+      pool.socket.write(pending.line);
+    }
+  };
+  const finish = (pool: Pool, pending: Pending, error?: Error, result?: MbxRpcResult) => {
+    clearTimeout(pending.timer);
+    pool.pending.delete(pending.id);
+    const queued = pool.queue.indexOf(pending);
+    if (queued >= 0) pool.queue.splice(queued, 1);
+    if (error) pending.reject(error);
+    else if (result) pending.resolve(result);
+    pump(pool);
+  };
+  const failPool = (pool: Pool, message: string, cause?: Error) => {
+    if (pool.closed) return;
+    pool.closed = true;
+    if (pooled === pool) pooled = null;
+    for (const pending of [...pool.pending.values(), ...pool.queue]) {
+      clearTimeout(pending.timer);
+      pending.reject(
+        new MbxRpcTransportError(
+          `AgentMBX RPC ${pending.input.verb} ${message}`,
+          pending.requestSent,
+          cause,
+        ), // @sync-invariant none:local-only connection invalidation does not mutate CLEO state
+      );
+    }
+    pool.pending.clear();
+    pool.queue.length = 0;
+    pool.socket.destroy();
+  };
+  const openPool = (): Pool => {
+    const pool: Pool = {
+      socket: connect(socketPath),
+      pending: new Map(),
+      queue: [],
+      input: Buffer.alloc(0),
+      connected: false,
+      closed: false,
+    };
+    pooled = pool;
+    pool.socket.unref();
+    pool.socket.once('connect', () => {
+      pool.socket.unref();
+      pool.connected = true;
+      pump(pool);
+    });
+    pool.socket.on('data', (chunk: Buffer) => {
+      if (pool.closed) return;
+      pool.input = Buffer.concat([pool.input, chunk]);
+      for (;;) {
+        const end = pool.input.indexOf(0x0a);
+        if (end < 0) {
+          if (pool.input.byteLength > maxResponseBytes) {
+            failPool(pool, 'response exceeded the output budget');
+          }
+          return;
+        }
+        const encoded = pool.input.subarray(0, end).toString('utf8').trim();
+        pool.input = pool.input.subarray(end + 1);
+        try {
+          if (Buffer.byteLength(encoded) > maxResponseBytes) {
+            throw new Error('response exceeded the output budget');
+          }
+          const value: unknown = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+          if (!isRecord(value) || typeof value['id'] !== 'string') {
+            throw new Error('AgentMBX RPC returned an invalid correlation id');
+          }
+          const pending = pool.pending.get(value['id']);
+          if (!pending) throw new Error('AgentMBX RPC returned an unknown correlation id');
+          const result = parseResponse(encoded, pending.id);
+          finish(pool, pending, undefined, result);
+          if (!result.ok && result.code === 'E_RPC_PEER') {
+            failPool(pool, 'peer binding was invalidated');
+            return;
+          }
+        } catch (error) {
+          failPool(pool, error instanceof Error ? error.message : String(error));
+          return;
+        }
+      }
+    });
+    pool.socket.once('error', (error) => failPool(pool, 'transport failed', error));
+    pool.socket.once('end', () => failPool(pool, 'returned no response'));
+    pool.socket.once('close', () => failPool(pool, 'closed before outstanding responses'));
+    return pool;
+  };
+  const callPooled = async (input: MbxRpcCall): Promise<MbxRpcResult> => {
+    const { deadline, id, line } = prepare(input);
+    const pool = pooled ?? openPool();
+    return new Promise<MbxRpcResult>((resolve, reject) => {
+      const pending: Pending = {
+        input,
+        id,
+        line,
+        requestSent: false,
+        timer: undefined,
+        resolve,
+        reject,
+      };
+      pending.timer = setTimeout(
+        () =>
+          finish(
+            pool,
+            pending,
+            new MbxRpcTransportError(`AgentMBX RPC ${input.verb} timed out`, pending.requestSent),
+          ), // @sync-invariant none:local-only socket timeout handling does not mutate CLEO state
+        deadline + RPC_GRACE_MS,
+      );
+      pool.queue.push(pending);
+      pump(pool);
+    });
+  };
+
   const capabilities = (): Promise<MbxRpcCapabilities | null> => {
-    cached ??= call({ verb: 'version', args: {} })
+    cached ??= callOneShot({ verb: 'version', args: {} })
       .then((result) => {
         if (!result.ok) return null;
         const parsed = parseCapabilities(result.data);
@@ -262,6 +406,13 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
       });
     return cached;
   };
+  const call = async (input: MbxRpcCall): Promise<MbxRpcResult> => {
+    const supported = await capabilities();
+    return supported && supported.rpcRevision >= 1 ? callPooled(input) : callOneShot(input);
+  };
+  const close = async (): Promise<void> => {
+    if (pooled) failPool(pooled, 'client closed');
+  };
 
-  return { call, capabilities };
+  return { call, capabilities, close };
 }

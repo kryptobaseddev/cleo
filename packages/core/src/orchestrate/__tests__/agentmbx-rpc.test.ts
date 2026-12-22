@@ -21,6 +21,7 @@ interface RpcFixture {
 
 async function fixture(
   answer: (request: Record<string, unknown>, socket: Socket) => unknown | string | undefined,
+  persistent = false,
 ): Promise<RpcFixture> {
   const directory = mkdtempSync(join(tmpdir(), 'cleo-mbx-rpc-'));
   const socketPath = join(directory, 'mcp.sock');
@@ -34,19 +35,29 @@ async function fixture(
     let input = '';
     socket.on('data', (chunk: Buffer) => {
       input += chunk.toString('utf8');
-      const end = input.indexOf('\n');
-      if (end < 0) return;
-      const request = JSON.parse(
-        Buffer.from(input.slice(0, end).trim().split(' ')[1] ?? '', 'base64').toString('utf8'),
-      ) as Record<string, unknown>;
-      requests.push(request);
-      const response = answer(request, socket);
-      if (response === undefined) return;
-      const encoded =
-        typeof response === 'string'
-          ? response
-          : Buffer.from(JSON.stringify(response)).toString('base64');
-      socket.end(`${encoded}\n`);
+      for (;;) {
+        const end = input.indexOf('\n');
+        if (end < 0) return;
+        const request = JSON.parse(
+          Buffer.from(input.slice(0, end).trim().split(' ')[1] ?? '', 'base64').toString('utf8'),
+        ) as Record<string, unknown>;
+        input = input.slice(end + 1);
+        requests.push(request);
+        const response = answer(request, socket);
+        if (response === undefined) {
+          if (!persistent) return;
+          continue;
+        }
+        const encoded =
+          typeof response === 'string'
+            ? response
+            : Buffer.from(JSON.stringify(response)).toString('base64');
+        if (persistent) socket.write(`${encoded}\n`);
+        else {
+          socket.end(`${encoded}\n`);
+          return;
+        }
+      }
     });
   });
   await new Promise<void>((resolve, reject) => {
@@ -98,6 +109,116 @@ describe('AgentMBX MBXRPC1 client', () => {
         deadline_ms: 100,
       });
       expect(typeof server.requests[1]?.['id']).toBe('string');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('pipelines revision-1 calls by id, closes explicitly, and reconnects', async () => {
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      const response = Buffer.from(
+        JSON.stringify({
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: request['verb'] === 'inbox' ? [] : { state: 'bound' },
+        }),
+      ).toString('base64');
+      setTimeout(() => socket.write(`${response}\n`), request['verb'] === 'status' ? 30 : 0);
+      return undefined;
+    }, true);
+    try {
+      expect(await server.client.capabilities()).toMatchObject({ rpcRevision: 1 });
+      const slow = server.client.call({ verb: 'status', args: {} });
+      const fast = server.client.call({ verb: 'inbox', args: {} });
+      expect(await fast).toEqual({ ok: true, data: [] });
+      expect(await slow).toEqual({ ok: true, data: { state: 'bound' } });
+      expect(server.connections()).toBe(2);
+      await server.client.close?.();
+      expect(await server.client.call({ verb: 'status', args: {} })).toEqual({
+        ok: true,
+        data: { state: 'bound' },
+      });
+      expect(server.connections()).toBe(3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('limits a pooled connection to 16 requests in flight', async () => {
+    let active = 0;
+    let maximum = 0;
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      active += 1;
+      maximum = Math.max(maximum, active);
+      const response = Buffer.from(
+        JSON.stringify({ v: 1, id: request['id'], ok: true, data: { state: 'bound' } }),
+      ).toString('base64');
+      setTimeout(() => {
+        active -= 1;
+        socket.write(`${response}\n`);
+      }, 5);
+      return undefined;
+    }, true);
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () => server.client.call({ verb: 'status', args: {} })),
+      );
+      expect(results.every((result) => result.ok)).toBe(true);
+      expect(maximum).toBe(16);
+      expect(server.connections()).toBe(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('invalidates a pool after E_RPC_PEER and uses a fresh connection next time', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      return statusCalls === 1
+        ? {
+            v: 1,
+            id: request['id'],
+            ok: false,
+            error: { code: 'E_RPC_PEER', message: 'peer changed', outcome: 'none' },
+          }
+        : { v: 1, id: request['id'], ok: true, data: { state: 'bound' } };
+    }, true);
+    try {
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({
+        ok: false,
+        code: 'E_RPC_PEER',
+      });
+      expect(await server.client.call({ verb: 'status', args: {} })).toEqual({
+        ok: true,
+        data: { state: 'bound' },
+      });
+      expect(server.connections()).toBe(3);
     } finally {
       await server.close();
     }
@@ -177,7 +298,7 @@ describe('AgentMBX MBXRPC1 client', () => {
       await expect(
         server.client.call({ verb: 'status', args: {}, timeoutMs: 1.5 }),
       ).rejects.toThrow('positive integer');
-      expect(server.requests).toHaveLength(2);
+      expect(server.requests).toHaveLength(3);
     } finally {
       await server.close();
     }
@@ -217,6 +338,7 @@ describe('AgentMBX MBXRPC1 client', () => {
       expect(await server.client.capabilities()).toEqual({
         agentmbx: '0.5.93',
         rpc: [1],
+        rpcRevision: 0,
         verbs: ['version', 'agents', 'search.tasks'],
       });
       expect(await server.client.call({ verb: 'agents', args: {} })).toEqual({
@@ -301,7 +423,7 @@ function adapterFixture(result: MbxRpcResult | Error, supported = true) {
   });
   const rpc: MbxRpcClient = {
     capabilities: vi.fn(async () =>
-      supported ? { agentmbx: '0.5.93', rpc: [1], verbs: [...allVerbs] } : null,
+      supported ? { agentmbx: '0.5.93', rpc: [1], rpcRevision: 0, verbs: [...allVerbs] } : null,
     ),
     call,
   };
@@ -329,6 +451,7 @@ describe('AgentMbxClient RPC transport', () => {
       capabilities: vi.fn(async () => ({
         agentmbx: '0.5.93',
         rpc: [1],
+        rpcRevision: 0,
         verbs: [...allVerbs],
       })),
       call: vi.fn(async (call: MbxRpcCall): Promise<MbxRpcResult> => {
@@ -629,5 +752,13 @@ describe('AgentMbxClient RPC transport', () => {
       expectedRoot,
       '--json',
     ]);
+  });
+
+  it('closes an injected RPC transport through the adapter lifecycle', async () => {
+    const fixture = adapterFixture({ ok: true, data: null });
+    const close = vi.fn(async () => {});
+    const client = createAgentMbxClient(fixture.runner, { ...fixture.rpc, close });
+    await client.close?.();
+    expect(close).toHaveBeenCalledOnce();
   });
 });
