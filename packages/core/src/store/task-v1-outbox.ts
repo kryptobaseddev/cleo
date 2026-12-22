@@ -1,8 +1,8 @@
 /**
  * Durable local outbound facts for the canonical CLEO to AgentMBX task/v1
- * projection. A request id allocates one sender/task sequence and one sealed
- * result; transport acceptance is recorded separately so retry never mutates
- * the ledger or allocates another sequence.
+ * projection. A stable request or caller-scoped retry identity allocates one
+ * sender/task sequence and one sealed result; transport acceptance is recorded
+ * separately so retry never mutates the ledger or allocates another sequence.
  *
  * Code placed in `packages/core/` per Package-Boundary Check — verified against AGENTS.md.
  *
@@ -19,7 +19,7 @@ import { withWriteRetry } from './with-retry.js';
 
 /** One durable outbound task fact. */
 export interface TaskV1OutboxEntry {
-  /** Canonical dispatch request id. */
+  /** Stable dispatch request or caller-scoped retry identity. */
   requestId: string;
   /** Signed result to send or replay. */
   result: TaskV1ResultMessage;
@@ -29,7 +29,7 @@ export interface TaskV1OutboxEntry {
 
 /** Input for {@link TaskV1Outbox.enqueue}. */
 export interface TaskV1OutboxEnqueueInput {
-  /** Canonical dispatch request id. */
+  /** Stable dispatch request or caller-scoped retry identity. */
   requestId: string;
   /** Bare sender mailbox. */
   sender: string;

@@ -37,7 +37,7 @@ const codec: TaskV1Codec = {
   buildMetadata: (input) => ({ task: { v: 'task/v1', ...input } }),
 };
 
-function request(operation = 'claim'): DispatchRequest {
+function request(operation = 'claim', over: Partial<DispatchRequest> = {}): DispatchRequest {
   return {
     gateway: 'mutate',
     domain: 'tasks',
@@ -45,6 +45,7 @@ function request(operation = 'claim'): DispatchRequest {
     params: { taskId: 'T100' },
     source: 'cli',
     requestId: 'req-local-1',
+    ...over,
   };
 }
 
@@ -129,6 +130,37 @@ describe('task/v1 local projection emitter', () => {
       metadata: { task: { op: 'claim', stage: 'applied', seq: 1 } },
     });
     expect(receipts).toEqual(['req-local-1']);
+  });
+
+  it('deduplicates a caller-scoped idempotency key across request ids', async () => {
+    const { emit, sent, facts, receipts } = fixture();
+    const first = request('claim', {
+      requestId: 'req-1',
+      idempotencyKey: 'retry-1',
+      sessionId: 'ses-remote',
+      source: 'mcp',
+    });
+    const failure = (req: DispatchRequest): DispatchResponse => ({
+      ...response(req),
+      success: false,
+      error: { code: 'E_TASK_CLAIMED', message: 'already claimed' },
+    });
+    await emit(first, failure(first));
+    const retry = { ...first, requestId: 'req-2' };
+    await emit(retry, failure(retry));
+    expect(facts.size).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      idempotencyKey: 'T100-claim-refused-1',
+      metadata: { task: { stage: 'refused', code: 'E_TASK_CLAIMED', seq: 1 } },
+    });
+    expect(receipts).toEqual(['mcp\0ses-remote\0retry-1']);
+
+    const otherCaller = { ...first, requestId: 'req-3', sessionId: 'ses-other' };
+    await emit(otherCaller, failure(otherCaller));
+    expect(facts.size).toBe(2);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ idempotencyKey: 'T100-claim-refused-2' });
   });
 
   it('suppresses inbound echo and unrelated operations', async () => {

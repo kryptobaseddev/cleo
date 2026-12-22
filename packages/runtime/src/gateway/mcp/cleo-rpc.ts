@@ -1018,6 +1018,7 @@ export function createCleoRpcHandler(
       params,
       source: 'mcp',
       requestId: req.rpc_id,
+      ...(req.idempotency_key !== undefined ? { idempotencyKey: req.idempotency_key } : {}),
       ...(sessionId ? { sessionId } : {}),
     };
     if (!sessionId) return gateway.handle(dreq);

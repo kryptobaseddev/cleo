@@ -55,8 +55,12 @@ export function createTaskV1ProjectionEmitter(
     const draft = projectTaskV1Result(request, response, 1);
     if (!draft) return;
     const task = draft.task;
+    const outboxRequestId =
+      request.idempotencyKey === undefined
+        ? request.requestId
+        : [request.source, request.sessionId ?? '', request.idempotencyKey].join('\0');
     const pending = await options.outbox.enqueue({
-      requestId: request.requestId,
+      requestId: outboxRequestId,
       sender: as,
       taskId: task,
       resultForSeq: (seq) => {

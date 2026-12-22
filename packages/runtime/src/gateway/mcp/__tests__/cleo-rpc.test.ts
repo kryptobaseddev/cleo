@@ -709,6 +709,7 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     expect(first).toMatchObject({ status: 'ok', replayed: false });
     expect(retry).toMatchObject({ status: 'ok', replayed: true });
     expect(calls).toHaveLength(1);
+    expect(calls[0]?.idempotencyKey).toBe('k1');
   });
 
   it('replays a single-use result after restart and refuses a new operation with the same grant', async () => {
