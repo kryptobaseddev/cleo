@@ -440,6 +440,25 @@ function ensureTrigger(nativeDb: DatabaseSync, name: string, ddl: string): void 
 }
 
 /**
+ * Whether every `nexus_nodes` row is already in the FTS5 index (T15476): all three
+ * sync triggers were in place when the store opened, and the row counts agree. The
+ * count reads the `_docsize` shadow table, which holds one row per indexed row.
+ */
+function isNexusFtsInSync(nativeDb: DatabaseSync): boolean {
+  const synced = ['nexus_nodes_fts_ai', 'nexus_nodes_fts_ad', 'nexus_nodes_fts_au'].every((name) =>
+    objectExists(nativeDb, 'trigger', name),
+  );
+  if (!synced || !objectExists(nativeDb, 'table', 'nexus_symbols_fts_docsize')) return false;
+  const row = nativeDb
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM main.nexus_nodes) =
+              (SELECT COUNT(*) FROM main.nexus_symbols_fts_docsize) AS same`,
+    )
+    .get();
+  return row?.['same'] === 1;
+}
+
+/**
  * Idempotent FTS5 setup for nexus_symbols_fts (T1839).
  *
  * Creates the FTS5 virtual table indexed on label + file_path, installs the
@@ -457,6 +476,8 @@ function ensureTrigger(nativeDb: DatabaseSync, name: string, ddl: string): void 
 function ensureNexusFts5(nativeDb: DatabaseSync): void {
   // Only run if nexus_nodes exists (it is populated before FTS5 is useful).
   if (!tableExists(nativeDb, 'nexus_nodes')) return;
+  // Read before the triggers below are (re)created.
+  const inSync = isNexusFtsInSync(nativeDb);
 
   // 1. FTS5 virtual table — skip if already present.
   if (!objectExists(nativeDb, 'table', 'nexus_symbols_fts')) {
@@ -517,7 +538,9 @@ function ensureNexusFts5(nativeDb: DatabaseSync): void {
   );
 
   // 5. Backfill existing nexus_nodes rows not yet in the FTS5 table.
-  // The NOT IN guard makes this idempotent across repeated calls.
+  // The NOT IN guard makes this idempotent across repeated calls. It scans both
+  // tables (~180 ms on a large graph), so an index already in sync skips it.
+  if (inSync) return;
   nativeDb.exec(`
     INSERT INTO nexus_symbols_fts(rowid, node_id, label, file_path)
     SELECT rowid, id, label, file_path

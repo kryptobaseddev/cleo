@@ -297,6 +297,19 @@ describe('project handoff aggregated across sessions (T14958)', () => {
     expect(handoff.workstreams.length).toBeLessThanOrEqual(20);
   });
 
+  it('reads a handoff stored with a full coverage report as if it had none (T15476)', async () => {
+    const accessor = await getTaskAccessor(root);
+    const at = '2026-01-06T00:00:00.000Z';
+    const note = 'quoted ,"lastTask":"T999" and {"knowledgeCoverage":{';
+    const lean = ended('ses_big', at, { lastTask: 'T400', note });
+    const knowledgeCoverage = { status: 'failed', reasons: ['x ,"lastTask":"T998"'] };
+    const full = { knowledgeCoverage, ...JSON.parse(lean.handoffJson as string) };
+    await accessor.upsertSingleSession({ ...lean, handoffJson: JSON.stringify(full) });
+    const { workstreams } = await getProjectHandoff(root);
+    expect(workstreams[0]).toMatchObject({ key: 'task:T400', sessionId: 'ses_big', note });
+    expect((await getLastHandoff(root))?.handoff).toEqual(full);
+  });
+
   it('cleo briefing and cleo resume both carry the aggregated handoff', async () => {
     const briefing = await computeBriefing(root, { scope: 'global' });
     expect(briefing.projectHandoff?.workstreams.map((w) => w.sessionId)).toEqual([

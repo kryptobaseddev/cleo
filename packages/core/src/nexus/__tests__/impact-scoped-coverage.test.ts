@@ -12,12 +12,48 @@ import { mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GraphIndexFileReport } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTempDirSync } from '../../__tests__/test-cleanup.js';
 import { getNexusDb, getNexusNativeDb, resetNexusDbState } from '../../store/nexus-sqlite.js';
 import { getSymbolImpact } from '../impact.js';
 import { assessKnowledgeCoverage } from '../knowledge.js';
 import { resolveSourceRoots } from '../source-roots.js';
+
+/** T15476: block the event loop in the next source stat, or make the file listing hang. */
+const fault = vi.hoisted(() => ({
+  blockMs: 0,
+  hangListing: false,
+  listings: [] as { killed: boolean }[],
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const statSync = (...args: Parameters<typeof actual.statSync>) => {
+    if (fault.blockMs > 0 && String(args[0]).includes('/src/')) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, fault.blockMs);
+      fault.blockMs = 0;
+    }
+    return actual.statSync(...args);
+  };
+  return { ...actual, statSync };
+});
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const { promisify } = await import('node:util');
+  const run = promisify(actual.execFile);
+  const execFile = Object.assign(actual.execFile.bind(null), {
+    [promisify.custom]: (file: string, args: string[], options: object) => {
+      if (!args.includes('ls-files')) return run(file, args, options);
+      // `cat-file --batch` waits on stdin for as long as it is left open.
+      // Otherwise answer late enough that a blocked event loop has not read it yet.
+      const listing = fault.hangListing
+        ? run(file, ['cat-file', '--batch'], options)
+        : run('sh', ['-c', 'sleep 0.3; exec git "$@"', 'sh', ...args], options);
+      fault.listings.push(listing.child);
+      return listing;
+    },
+  });
+  return { ...actual, execFile };
+});
 
 const PROJECT_ID = 'fixture-project';
 const TARGET_FILE = 'src/target.ts';
@@ -51,6 +87,7 @@ describe('nexus impact scoped coverage (T14365)', () => {
   let prevCleoHome: string | undefined;
 
   beforeEach(async () => {
+    Object.assign(fault, { blockMs: 0, hangListing: false, listings: [] });
     projectRoot = realpathSync(mkdtempSync(join(tmpdir(), 'impact-scoped-')));
     mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
     prevCleoDir = process.env['CLEO_DIR'];
@@ -161,6 +198,30 @@ describe('nexus impact scoped coverage (T14365)', () => {
     expect(impact.targetNodeId).toBe(TARGET_ID);
     expect(impact.totalImpactedNodes).toBe(1);
     expect(impact.riskLevel).toBe('LOW');
+  });
+
+  it('T15476: a listing that finished while the inventory blocked the event loop still counts', async () => {
+    await seed({ failed: [] });
+    writeFileSync(join(projectRoot, 'src/unindexed.ts'), 'export {};\n');
+    fault.blockMs = 800;
+    const coverage = await assessKnowledgeCoverage(projectRoot, PROJECT_ID, 10_000);
+    expect(fault.blockMs).toBe(0);
+    // An expired timeout either fails the listing or drops its unread output.
+    expect(coverage.reasons).toEqual(['Unindexed files exist in the configured source root.']);
+  });
+
+  it('T15476: a hung listing is bounded, and stopped on an early deadline return', async () => {
+    await seed({ failed: [] });
+    fault.hangListing = true;
+    const bounded = await assessKnowledgeCoverage(projectRoot, PROJECT_ID, 10_000);
+    expect(bounded.reasons).toEqual(['Unindexed-file detection was unavailable.']);
+    fault.blockMs = 2100;
+    const late = await assessKnowledgeCoverage(projectRoot, PROJECT_ID, 2000);
+    expect(late.maintenanceState).toBe('pending');
+    expect(fault.listings).toHaveLength(2);
+    await vi.waitFor(() =>
+      expect(fault.listings.map((child) => child.killed)).toEqual([true, true]),
+    );
   });
 
   it('AC1: an unrelated failed file leaves callers visible and reports partial with the failed count', async () => {

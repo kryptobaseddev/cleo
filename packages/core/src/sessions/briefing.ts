@@ -71,7 +71,13 @@ import {
   staleFocusPointer,
   staleFocusWarning,
 } from './focus-state-store.js';
-import { getLastHandoff, getProjectHandoff, type HandoffData } from './handoff.js';
+import {
+  getLastHandoff,
+  getProjectHandoff,
+  type HandoffData,
+  type HandoffWindow,
+  readHandoffWindow,
+} from './handoff.js';
 import type { TaskWorkStateExt } from './types.js';
 
 /**
@@ -374,15 +380,16 @@ export interface SessionBriefing {
    */
   docsContext?: BriefingDocsContext;
   /**
-   * Owner authority failure state (T15381): present only when the project's
+   * Owner authority failure state (T15381), or `unknown` when git history could
+   * not be checked within the briefing budget (T15476). `fail` is present only when the project's
    * owner key differs from tracked `.cleo/owner-settings.json` on the default
    * branch, is unconfirmed after a password-free reset, or is tampered.
    * Absent when no owner is enrolled or the enrolled key is confirmed and
    * matches the default branch.
    */
   ownerAuthority?: {
-    status: 'fail';
-    reason: 'unconfirmed' | 'tampered';
+    status: 'fail' | 'unknown';
+    reason: 'unconfirmed' | 'tampered' | 'history-unproven';
     message: string;
     fingerprint?: string;
     defaultBranchRef?: string;
@@ -414,6 +421,15 @@ export async function computeBriefing(
   projectRoot: string,
   params: SessionBriefingShowParams = {},
 ): Promise<SessionBriefing> {
+  // T15476: these two only wait on subprocesses, so they overlap the store reads
+  // below. Each is awaited, and its failure handled, where its section is built.
+  const stuckProbe = import('../orchestrate/agentmbx.js').then((m) =>
+    m.listStuckAgents(projectRoot),
+  );
+  stuckProbe.catch(() => undefined);
+  const ownerAnchor = hasPotentialOwnerAnchor(projectRoot);
+  ownerAnchor.catch(() => undefined);
+
   const accessor = await getTaskAccessor(projectRoot);
   // Determine scope
   const scopeFilter = await parseScope(params.scope, accessor);
@@ -615,8 +631,17 @@ export async function computeBriefing(
     );
   }
 
+  // T15476: the last session and the project handoff come from one read of the
+  // recent handoffs. Without it each section reads, and reports, on its own.
+  let handoffWindow: HandoffWindow | undefined;
+  try {
+    handoffWindow = await readHandoffWindow(accessor);
+  } catch {
+    handoffWindow = undefined;
+  }
+
   // 1. Last session handoff
-  const lastSession = await computeLastSession(projectRoot, scopeFilter);
+  const lastSession = await computeLastSession(projectRoot, scopeFilter, handoffWindow);
 
   // T14302: open owner questions, and answers that arrived since the last session.
   let openQuestions: OpenOwnerQuestion[] = [];
@@ -634,7 +659,7 @@ export async function computeBriefing(
   // T14958: every workstream's newest handoff, not only the newest session's.
   let projectHandoff: ProjectHandoff | undefined;
   try {
-    const aggregated = await getProjectHandoff(projectRoot);
+    const aggregated = await getProjectHandoff(projectRoot, handoffWindow);
     if (aggregated.workstreams.length > 0) projectHandoff = aggregated;
   } catch (error) {
     knowledgeWarnings.push(
@@ -895,8 +920,8 @@ export async function computeBriefing(
   // T14924: agents that show live but have stopped acting, and failed wakes.
   let stuckAgents: MbxStuckAgent[] = [];
   try {
-    const { listStuckAgents, stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
-    const stuck = await listStuckAgents(projectRoot);
+    const { stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
+    const stuck = await stuckProbe;
     if (stuck.ok) {
       stuckAgents = stuck.value;
       const line = stuckAgentsLine(stuckAgents);
@@ -954,7 +979,16 @@ export async function computeBriefing(
   // its Gate 39 module budget).
   let ownerAuthority: SessionBriefing['ownerAuthority'];
   try {
-    if (await hasPotentialOwnerAnchor(projectRoot)) {
+    const anchor = await ownerAnchor;
+    if (anchor === 'unknown') {
+      // T15476: undetermined is reported as such, never as "no owner enrolled".
+      const message =
+        'W_OWNER_HISTORY_UNKNOWN: owner enrollment history was not determined within the briefing budget; run `cleo doctor` for the full check.';
+      ownerAuthority = { status: 'unknown', reason: 'history-unproven', message };
+      warnings.push(message);
+      // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
+      pushWarning({ code: 'W_OWNER_HISTORY_UNKNOWN', severity: 'warn', message });
+    } else if (anchor) {
       const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
       const owner = await ownerEnrollmentStatus(projectRoot);
       if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
@@ -1107,7 +1141,7 @@ export async function computeBriefing(
  * from loading the security module (staying within the Gate 39 briefing module
  * budget) without swallowing unexpected git errors.
  */
-async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
+async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean | 'unknown'> {
   const { getCleoHome } = await import('../paths.js');
   const home = getCleoHome();
   const local = existsSync(join(projectRoot, '.cleo', 'owner-settings.json'));
@@ -1211,11 +1245,12 @@ async function idsInSubtree(
 async function computeLastSession(
   projectRoot: string,
   scopeFilter: { type: 'global' | 'epic'; epicId?: string } | undefined,
+  handoffWindow?: HandoffWindow,
 ): Promise<LastSessionInfo | null> {
   try {
     const scope = scopeFilter ? { type: scopeFilter.type, epicId: scopeFilter.epicId } : undefined;
 
-    const handoffResult = await getLastHandoff(projectRoot, scope);
+    const handoffResult = await getLastHandoff(projectRoot, scope, handoffWindow);
     if (handoffResult) {
       const { sessionId, handoff } = handoffResult;
 
