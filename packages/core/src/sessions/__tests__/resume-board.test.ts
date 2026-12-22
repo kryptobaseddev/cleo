@@ -1040,6 +1040,211 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15477 binds the entire live PR set and checks the saved head, even when local notes do not change', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh');
+      const live = () => readResumeLead(root, false, true);
+      const row = { number: 430, headRefOid: head };
+      const second = { ...row, number: 401 };
+      const feed = (nodes: (typeof row)[], id = 'repo') =>
+        gh.mockResolvedValueOnce(
+          JSON.stringify({
+            data: {
+              repository: {
+                id,
+                p430: {
+                  number: 430,
+                  state: nodes.some((n) => n.number === 430) ? 'OPEN' : 'CLOSED',
+                },
+                pullRequests: {
+                  totalCount: nodes.length,
+                  pageInfo: { hasNextPage: false },
+                  nodes,
+                },
+              },
+            },
+          }),
+        );
+      try {
+        const local = await read();
+        expect(local.prCheck.state).toBe('unchecked');
+        expect(gh).not.toHaveBeenCalled();
+        feed([row, second]);
+        const first = await live();
+        expect(first.prCheck).toEqual({ state: 'live', open: 2, savedQueue: 'matches' });
+        expect(first).toMatchObject({ openPrHeads: [second, row] });
+        expect(first.handoff).toEqual({ success: true, data: saved });
+        expect(first.recheckCursor).toBeTruthy();
+        expect(first.recheckCursor).not.toBe(local.recheckCursor);
+        const query = gh.mock.calls[0]![0].join(' ');
+        expect(query).toContain('headRefOid');
+        expect(query).not.toMatch(/body|--cache/);
+        feed([second, row]);
+        expect(first.actionPrStatus).toBe('verified-open');
+        expect((await live()).recheckCursor).toBe(first.recheckCursor);
+        for (const nodes of [
+          [row],
+          [row, second, { ...row, number: 4010 }],
+          [row, { ...second, headRefOid: 'f'.repeat(40) }],
+        ]) {
+          feed(nodes);
+          expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+        }
+        feed([row, second], 'other-repo');
+        expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+        for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
+          feed(nodes);
+          const conflict = await live();
+          expect(conflict.handoff).toMatchObject({ success: false });
+          expect(conflict.handoff).not.toHaveProperty('data');
+          expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
+        }
+        note('T9001', 'Merge #430 now');
+        feed([]);
+        const historical = await live();
+        expect(historical.handoff.success).toBe(false);
+        expect(historical.actionPrStatus).toBe('closed');
+        expect(historical.prCheck).toEqual({ state: 'live', open: 0, savedQueue: 'differs' });
+        expect(historical.roots[0]?.note).toBe('Merge #430 now');
+        expect(historical.recheckCursor).toBeTruthy();
+        feed([row]);
+        expect((await live()).recheckCursor).not.toBe(historical.recheckCursor);
+        queue();
+        feed([]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'matches' });
+        feed([row]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'differs' });
+        note('T9003', JSON.stringify({ openPRs: [] }));
+        feed([]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
+        note('T9003', 'Other work');
+        queue(pr, pr);
+        feed([row]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15478 keeps the 08:14 merge recommendation historical when #3277 merged at 08:03', async () => {
+      note('T9001', '2026-12-22 06:56:02 UTC: FIRST ACTION: Merge #3277 when green');
+      const before = await read();
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p3277: { number: 3277, state: 'MERGED' },
+              pullRequests: {
+                totalCount: 0,
+                pageInfo: { hasNextPage: false },
+                nodes: [],
+              },
+            },
+          },
+        }),
+      );
+      try {
+        const summary = await computeResumeSummary(root);
+        expect(summary.projectAnchors.continuation?.latestNote).toMatchObject({
+          text: expect.stringContaining('Merge #3277'),
+          actionPrStatus: 'unknown',
+        });
+        const local = await read();
+        expect(local.recheckCursor).toBeTruthy();
+        expect(local.recheckCursor).toBe(before.recheckCursor);
+        expect(local.actionPrStatus).toBe('unknown');
+        expect(gh).not.toHaveBeenCalled();
+        const live = await readResumeLead(root, false, true);
+        expect(live).toMatchObject({
+          prCheck: { state: 'live', open: 0 },
+          openPrHeads: [],
+          actionPrStatus: 'merged',
+          handoff: { success: false },
+        });
+        expect(live.recheckCursor).not.toBe(local.recheckCursor);
+        gh.mockResolvedValueOnce(
+          JSON.stringify({
+            data: { repository: { id: 'repo', p3277: { number: 3277, state: 'MERGED' } } },
+          }),
+        );
+        const board = await computeResumeBoard(root, {
+          mbx: false,
+          prs: true,
+          readMergeQueue: async () => ({ available: true, prs: [] }),
+        });
+        expect(board.summary.projectAnchors.continuation?.latestNote).toMatchObject({
+          text: expect.stringContaining('Merge #3277'),
+          actionPrStatus: 'merged',
+        });
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15477 binds all 100 heads when there is no room for the list', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
+      note('T9001', 'x'.repeat(3500));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      try {
+        const first = await readResumeLead(root, false, true);
+        expect(first.prCheck).toEqual({ state: 'live', open: 100, savedQueue: 'differs' });
+        expect(first.recheckCursor).toBeTruthy();
+        expect(first).not.toHaveProperty('openPrHeads');
+        expect(first.roots[0]?.note).toHaveLength(3500);
+        expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
+        nodes[99]!.headRefOid = 'c'.repeat(40);
+        expect((await readResumeLead(root, false, true)).recheckCursor).not.toBe(
+          first.recheckCursor,
+        );
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15477 never treats failed, partial, duplicate or malformed live results as an empty queue', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh');
+      const row = { number: 430, headRefOid: head };
+      const page = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes: [row] };
+      try {
+        for (const partial of [
+          null,
+          { pageInfo: { hasNextPage: true } },
+          { totalCount: 2 },
+          { nodes: [row, row], totalCount: 2 },
+          { nodes: [{ ...row, headRefOid: 'abc' }] },
+          { nodes: [] },
+        ]) {
+          if (partial)
+            gh.mockResolvedValueOnce(
+              JSON.stringify({
+                data: { repository: { id: 'repo', pullRequests: { ...page, ...partial } } },
+              }),
+            );
+          else gh.mockRejectedValueOnce(new Error('PRIVATE connection error'));
+          const board = await readResumeLead(root, false, true);
+          expect(board.prCheck.state).toBe('unavailable');
+          expect(board.recheckCursor).toBeNull();
+          expect(board.handoff.success).toBe(false);
+          expect(JSON.stringify(board)).not.toContain('PRIVATE');
+        }
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
     it('keeps the matching typed fields verbatim and separate from navigation and authority', async () => {
       const board = await read();
       expect(board.handoff).toEqual({ success: true, data: saved });

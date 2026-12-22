@@ -744,7 +744,7 @@ describe('crash-safe sessions (T14996)', () => {
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
     // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
-    // - continuity[].continuation and projectHandoff: a clean end with no note
+    // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
     const comparable = (board: ResumeBoard): unknown =>
@@ -755,7 +755,9 @@ describe('crash-safe sessions (T14996)', () => {
           recovery: undefined,
           orphans: undefined,
           projectHandoff: undefined,
-          continuity: board.continuity.map((c) => ({ ...c, continuation: undefined })),
+          continuity: board.continuity.map((c) =>
+            c.id === HOLDER ? { ...c, continuation: undefined, actionPrStatus: undefined } : c,
+          ),
           summary: {
             ...board.summary,
             projectAnchors: {
@@ -780,6 +782,8 @@ describe('crash-safe sessions (T14996)', () => {
     const derived = crashed.continuity.find((c) => c.id === HOLDER)?.continuation;
     expect(clean.continuity.find((c) => c.id === HOLDER)?.continuation ?? null).toBeNull();
     expect(derived?.nextActions[0]).toContain('continue T001');
+    expect(clean.continuity.find((c) => c.id === HOLDER)?.actionPrStatus).toBeUndefined();
+    expect(crashed.continuity.find((c) => c.id === HOLDER)?.actionPrStatus).toBe('unknown');
     // Nothing the clean board carries is missing after the crash.
     for (const ws of clean.projectHandoff.workstreams) {
       expect(crashed.projectHandoff.workstreams.map((w) => w.key)).toContain(ws.key);

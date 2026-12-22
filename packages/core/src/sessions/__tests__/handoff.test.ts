@@ -376,6 +376,7 @@ describe('shared task handoff (T14961)', () => {
       agent: 'same-provider',
       note: 'current revision',
       nextAction: 'Check the queue',
+      actionPrStatus: 'unknown',
       continuation: { blockers: ['Await consent'] },
     });
     expect(handoff.nextSuggested).toEqual(['T102']);
@@ -585,6 +586,22 @@ describe('getLastHandoff', () => {
 
     const result = await getLastHandoff('/fake/project');
     expect(result).toBeNull();
+  });
+
+  it('T15478 never replays PR status in a stored handoff or legacy debrief', async () => {
+    const handoff = { nextAction: 'Merge #3277', actionPrStatus: 'verified-open' };
+    for (const data of [
+      { handoffJson: JSON.stringify(handoff) },
+      { debriefJson: JSON.stringify({ handoff }) },
+    ]) {
+      setupMockAccessor([
+        makeSession({ status: 'ended', endedAt: '2026-12-22T08:03:00Z', ...data }),
+      ]);
+      expect((await getLastHandoff('/fake/project'))?.handoff).toMatchObject({
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'unknown',
+      });
+    }
   });
 
   it('returns handoff from most recent ended session', async () => {

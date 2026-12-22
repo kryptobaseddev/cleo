@@ -25,6 +25,7 @@ describe('briefing recovery sections (T15051)', () => {
       sessionId: 'ses_' + i,
       note: '界'.repeat(4000),
       nextAction: 'Review ' + i,
+      actionPrStatus: 'unknown',
       continuation: { blockers: ['Hold ' + i], refs: ['D' + i], changedWork: ['x'.repeat(9000)] },
     }));
     computeBriefingRecoverySection.mockResolvedValue({ workstreams });
@@ -36,6 +37,7 @@ describe('briefing recovery sections (T15051)', () => {
       expect(rows[i]).toMatchObject({
         sessionId: row.sessionId,
         nextAction: row.nextAction,
+        actionPrStatus: 'unknown',
         continuation: { blockers: row.continuation.blockers, refs: row.continuation.refs },
       });
       expect(rows[i]).not.toHaveProperty('note');

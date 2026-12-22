@@ -1271,7 +1271,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Read incumbent evidence and latest root notes. No transfer. Set mbx=false offline. Retain the result and pass its recheckCursor as cursor to check for changes. Omit paging, jobs and compact.',
+          'Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.',
       },
       {
         name: 'jobs',
@@ -1304,7 +1304,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'prs',
         type: 'boolean',
         required: false,
-        description: 'Read the live GitHub merge queue by default. Set false to skip.',
+        description:
+          'With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.',
       },
       {
         name: 'mbx',
@@ -1325,6 +1326,12 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Check PR states for saved actions',
+      },
       { name: 'maxNextTasks', type: 'number', required: false, description: 'Cap on next tasks' },
       { name: 'maxBugs', type: 'number', required: false, description: 'Cap on bugs' },
       { name: 'maxBlocked', type: 'number', required: false, description: 'Cap on blocked tasks' },
