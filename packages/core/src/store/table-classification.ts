@@ -1396,6 +1396,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T14981 durable task/v1 idempotency and single-use grant consumption',
     note: 'one verified sender/project/task/sequence result and one consumed grant jti per operation; replay prevents duplicate ledger mutations across restarts and devices',
   },
+  tasks_task_claim_reservations: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T14981 bounded task/v1 handoff reservation',
+    note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
+  },
   tasks_task_relations: {
     class: 'portable-project',
     status: 'draft',

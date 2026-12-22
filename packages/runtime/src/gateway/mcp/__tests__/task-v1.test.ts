@@ -112,6 +112,22 @@ function success(req: DispatchRequest): DispatchResponse {
   };
 }
 
+function withData(data: unknown): (req: DispatchRequest) => DispatchResponse {
+  return (req) => ({
+    meta: {
+      gateway: req.gateway,
+      domain: req.domain,
+      operation: req.operation,
+      timestamp: '2026-12-12T00:00:00.000Z',
+      duration_ms: 1,
+      source: req.source,
+      requestId: req.requestId,
+    },
+    success: true,
+    data,
+  });
+}
+
 function claimed(req: DispatchRequest): DispatchResponse {
   return {
     meta: {
@@ -148,7 +164,7 @@ function adapterFor(
       org_id: 'org-a',
       project_id: 'proj-a',
       agent_label: req.caller.agent_label,
-      op: 'tasks.claim',
+      op: `${req.domain}.${req.operation}`,
       args_sha256: cleoRpcArgsSha256(
         grant.signature === 'wrong-task-grant' ? { taskId: 'T999' } : req.params,
       ),
@@ -178,7 +194,7 @@ function adapterFor(
   };
 }
 
-function memoryReplayStore() {
+function memoryReplayStore(failFinalPut = false) {
   const rows = new Map<string, TaskV1StoredResult>();
   const store: TaskV1ReplayStore = {
     get: async (key) => {
@@ -190,7 +206,25 @@ function memoryReplayStore() {
       const row = [...rows.values()].find((result) => result.grantJti === jti);
       return row ? { key: row.key, fingerprint: row.fingerprint } : null;
     },
+    begin: async (result) => {
+      const existing = rows.get(result.key);
+      if (existing) {
+        if (existing.fingerprint !== result.fingerprint) {
+          throw Object.assign(new Error('idempotency conflict'), { code: 23 });
+        }
+        return 'exists' as const;
+      }
+      if ([...rows.values()].some((row) => row.grantJti === result.grantJti)) {
+        throw Object.assign(new Error('grant conflict'), {
+          code: 23,
+          codeName: 'E_TASK_AUTHORIZATION_REQUIRED',
+        });
+      }
+      rows.set(result.key, result);
+      return 'started' as const;
+    },
     put: async (result) => {
+      if (failFinalPut) throw new Error('simulated crash before final put');
       const existing = rows.get(result.key);
       if (existing && existing.fingerprint !== result.fingerprint) {
         throw Object.assign(new Error('idempotency conflict'), { code: 23 });
@@ -259,6 +293,39 @@ describe('task/v1 claim mapping', () => {
     expect((await restarted.adapter.handle(input))?.metadata.task.stage).toBe('applied');
     expect(first.calls).toHaveLength(1);
     expect(restarted.calls).toHaveLength(0);
+  });
+
+  it('does not dispatch again after a crash between begin and the final result write', async () => {
+    const { store } = memoryReplayStore(true);
+    const first = adapterFor(success, store);
+    const input = {
+      envelope: envelope(intent()),
+      body: '',
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    expect(first.calls).toHaveLength(1);
+    const restarted = adapterFor(success, store);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_IN_PROGRESS',
+    });
+    expect(restarted.calls).toHaveLength(0);
+  });
+
+  it('reserves the grant atomically when two listeners race one intent', async () => {
+    const { store } = memoryReplayStore();
+    const first = adapterFor(success, store);
+    const second = adapterFor(success, store);
+    const input = {
+      envelope: envelope(intent()),
+      body: '',
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    const replies = await Promise.all([first.adapter.handle(input), second.adapter.handle(input)]);
+    expect(first.calls.length + second.calls.length).toBe(1);
+    expect(replies.map((reply) => reply?.metadata.task.code)).toContain('E_TASK_IN_PROGRESS');
+    expect(replies.some((reply) => reply?.metadata.task.stage === 'applied')).toBe(true);
   });
 
   it('isolates equal task sequences by verified address and rejects operation reuse', async () => {
@@ -427,6 +494,159 @@ describe('task/v1 claim mapping', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each([
+    {
+      name: 'release',
+      task: intent({ op: 'release', epoch: 1 }),
+      body: '',
+      data: { released: true },
+      operation: 'unclaim',
+      params: { taskId: 'T100', expectedEpoch: 1 },
+    },
+    {
+      name: 'progress',
+      task: intent({ op: 'progress', epoch: 1, state: 'testing', pct: 50 }),
+      body: '50% tested',
+      data: {
+        claim: {
+          epoch: 1,
+          leaseExpiresAt: '2099-01-01T01:00:00.000Z',
+        },
+      },
+      operation: 'claim',
+      params: { taskId: 'T100', renew: true, expectedEpoch: 1, note: '50% tested' },
+    },
+    {
+      name: 'block',
+      task: intent({ op: 'block', epoch: 1, blocked_by: ['T200'], needs: 'agent' }),
+      body: 'blocked by T200',
+      data: { task: { status: 'blocked' } },
+      operation: 'update',
+      params: {
+        taskId: 'T100',
+        status: 'blocked',
+        addDepends: ['T200'],
+        blockedBy: 'blocked by T200',
+        expectedEpoch: 1,
+      },
+    },
+    {
+      name: 'unblock',
+      task: intent({ op: 'unblock', epoch: 1 }),
+      body: '',
+      data: { task: { status: 'active' } },
+      operation: 'update',
+      params: {
+        taskId: 'T100',
+        status: 'active',
+        depends: [],
+        clearBlockedBy: true,
+        expectedEpoch: 1,
+      },
+    },
+    {
+      name: 'decompose',
+      task: intent({ op: 'decompose', epoch: 1, children: 2 }),
+      body: `Split the work\n~~~task-body/v1\n${JSON.stringify({
+        children: [
+          { title: 'First child', acceptance: ['First is done'] },
+          { title: 'Second child', acceptance: ['Second is done'] },
+        ],
+      })}\n~~~`,
+      data: { tasks: [{ task: { id: 'T101' } }, { task: { id: 'T102' } }] },
+      operation: 'add-batch',
+      params: {
+        defaultParent: 'T100',
+        tasks: [
+          { title: 'First child', acceptance: ['First is done'] },
+          { title: 'Second child', acceptance: ['Second is done'] },
+        ],
+        expectedEpoch: 1,
+      },
+    },
+    {
+      name: 'handoff',
+      task: intent({ op: 'handoff', epoch: 1, to: 'worker@host-b' }),
+      body: 'Please continue this task.',
+      data: { released: true },
+      operation: 'unclaim',
+      params: {
+        taskId: 'T100',
+        expectedEpoch: 1,
+        reserveFor: 'worker@host-b',
+        reserveUntil: expect.any(String),
+        note: 'Please continue this task.',
+      },
+    },
+    {
+      name: 'review_request',
+      task: intent({
+        op: 'review_request',
+        pr: 7,
+        head: 'a'.repeat(40),
+        acs: ['AC2'],
+        reviewer: 'reviewer@host-b',
+      }),
+      body: '',
+      data: { headSha: 'a'.repeat(40), packetSha256: 'a'.repeat(64) },
+      operation: 'review.packet',
+      params: { prNumber: 7, taskId: 'T100' },
+    },
+    {
+      name: 'verdict',
+      task: intent({
+        op: 'verdict',
+        epoch: 1,
+        pr: 7,
+        head: 'a'.repeat(40),
+        ac: 'AC2',
+        verdict: 'unmet',
+        packet_sha256: 'a'.repeat(64),
+      }),
+      body: 'The negative-limit check is missing.',
+      data: { id: 'verdict-1' },
+      operation: 'review.verdict',
+      params: {
+        prNumber: 7,
+        taskId: 'T100',
+        ac: 'AC2',
+        verdict: 'unmet',
+        reason: 'The negative-limit check is missing.',
+        packetSha256: 'a'.repeat(64),
+        expectedEpoch: 1,
+      },
+    },
+    {
+      name: 'done',
+      task: intent({ op: 'done', epoch: 1, pr: 7, commit: 'a'.repeat(40) }),
+      body: 'Completed with the evidence path.',
+      data: { task: { status: 'done' } },
+      operation: 'complete',
+      params: {
+        taskId: 'T100',
+        expectedEpoch: 1,
+        prNumber: 7,
+        notes: 'Completed with the evidence path.',
+      },
+    },
+  ])('maps $name to its canonical CLEO operation', async ({
+    task,
+    body,
+    data,
+    operation,
+    params,
+  }) => {
+    const { adapter, calls } = adapterFor(withData(data));
+    const reply = await adapter.handle({
+      envelope: envelope(task),
+      body,
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    expect(reply?.metadata.task).toMatchObject({ stage: 'applied' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ operation, params });
+  });
+
   it('drops a forged sender and refuses expired or unsupported intents without dispatch', async () => {
     const { adapter, calls } = adapterFor(success);
     expect(
@@ -448,7 +668,7 @@ describe('task/v1 claim mapping', () => {
     expect(
       (
         await adapter.handle({
-          envelope: envelope(intent({ op: 'progress', state: 'active' })),
+          envelope: envelope(intent({ op: 'handoff', epoch: 1, to: 'role:reviewer' })),
           body: '',
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })

@@ -158,6 +158,36 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     expect(completed.task.status).toBe('done');
   });
 
+  it('does not release a lease replaced since the expected generation', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-release-epoch'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    const stale = await rpc.handle(
+      rpcReq('unclaim', 'k-stale-release', { taskId: 'T001', expectedEpoch: 1 }),
+      AUTH,
+    );
+    expect(stale.status).toBe('ok');
+    if (stale.status !== 'ok') return;
+    expect(stale.response).toMatchObject({ success: true, data: { released: false } });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.epoch).toBe(2);
+    const current = await rpc.handle(
+      rpcReq('unclaim', 'k-current-release', {
+        taskId: 'T001',
+        expectedEpoch: 2,
+        forceClaim: true,
+      }),
+      AUTH,
+    );
+    expect(current.status).toBe('ok');
+    if (current.status !== 'ok') return;
+    expect(current.response).toMatchObject({ success: true, data: { released: true } });
+  });
+
   it('a retry of the same claim replays instead of re-claiming', async () => {
     const rpc = handler();
     expect((await rpc.handle(rpcReq('claim', 'k-twice'), AUTH)).status).toBe('ok');

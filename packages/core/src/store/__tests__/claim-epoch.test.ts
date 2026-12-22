@@ -48,8 +48,10 @@ describe('claim epochs (T14981)', () => {
       mode: 'renew',
       expectedEpoch: 1,
       now: T1,
+      note: '50% tested',
     });
     expect(renewed?.epoch).toBe(1);
+    expect((await env.accessor.loadSingleTask('T1'))?.notes).toContain('50% tested');
 
     const replaced = await env.accessor.claimTask('T1', {
       sessionId: 'ses_b',
@@ -120,6 +122,39 @@ describe('claim epochs (T14981)', () => {
       now: T4,
     });
     expect(reclaimed?.epoch).toBe(3);
+  });
+
+  it('admits only the reserved handoff target and clears the reservation on acquire', async () => {
+    await env.accessor.claimTask('T1', { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+    const until = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    expect(
+      await env.accessor.unclaimTask('T1', {
+        sessionId: 'ses_a',
+        reserveFor: 'worker@host-b',
+        reserveUntil: until,
+        note: 'Continue this work',
+      }),
+    ).toBe(true);
+    await expect(
+      env.accessor.claimTask('T1', {
+        sessionId: 'ses_other',
+        agentId: 'other@host-c',
+        mode: 'acquire',
+      }),
+    ).rejects.toMatchObject({ codeName: 'E_TASK_RESERVED' });
+    const target = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_target',
+      agentId: 'worker@host-b',
+      mode: 'acquire',
+    });
+    expect(target?.epoch).toBe(2);
+    expect(target?.sessionId).toBe('ses_target');
+    expect(
+      getNativeTasksDb(env.tempDir)
+        ?.prepare('SELECT COUNT(*) AS count FROM tasks_task_claim_reservations WHERE task_id = ?')
+        .get('T1'),
+    ).toMatchObject({ count: 0 });
+    expect((await env.accessor.loadSingleTask('T1'))?.notes).toContain('Continue this work');
   });
 
   it('keeps a legacy zero epoch on renewal and advances it on replacement', async () => {

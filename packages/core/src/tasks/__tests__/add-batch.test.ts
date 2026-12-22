@@ -513,4 +513,42 @@ describe('addBatchTasks', () => {
     expect(childResult.tasks[0]!.task.parentId).toBe(epicId);
     expect(childResult.tasks[1]!.task.parentId).toBe(epicId);
   });
+
+  it('fences child creation to the parent claim generation', async () => {
+    const parent = await addBatchTasks(
+      { tasks: [{ title: 'Epoch parent', type: 'epic', skipContainmentInvariant: true }] },
+      accessor,
+      env.tempDir,
+    );
+    const parentId = parent.tasks[0]!.task.id;
+    await accessor.claimTask(parentId, { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+    await accessor.claimTask(parentId, {
+      sessionId: 'ses_b',
+      agentId: null,
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Stale child' }],
+          defaultParent: parentId,
+          expectedEpoch: 1,
+        },
+        accessor,
+        env.tempDir,
+      ),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(await accessor.getChildren(parentId)).toEqual([]);
+    const current = await addBatchTasks(
+      {
+        tasks: [{ title: 'Current child' }],
+        defaultParent: parentId,
+        expectedEpoch: 2,
+      },
+      accessor,
+      env.tempDir,
+    );
+    expect(current.created).toBe(1);
+  });
 });

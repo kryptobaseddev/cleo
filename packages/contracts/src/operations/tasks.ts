@@ -1445,6 +1445,8 @@ export interface TasksAddBatchParams {
   }>;
   /** Optional default parent ID applied when a task spec omits `parent`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Dry-run mode: validate each spec and return predicted IDs without
    * writing to the database. Created count is always 0 in dry-run.
@@ -1720,6 +1722,8 @@ export interface TasksUpdateQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
 }
 /**
  * Result of `tasks.update` — the updated task record with change list.
@@ -1997,6 +2001,8 @@ export interface TasksClaimParams {
   forceClaim?: boolean;
   /** Reject the claim when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 /**
  * Result of `tasks.claim` — the lease now held.
@@ -2055,6 +2061,14 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the release when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Reserve the released task for one full target mailbox address (task/v1 handoff). */
+  reserveFor?: string;
+  /** ISO-8601 reservation expiry, at most 15 minutes ahead and never past the intent horizon. */
+  reserveUntil?: string;
+  /** Handoff note appended atomically with the release. */
+  note?: string;
   /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
   abandonLocal?: boolean;
   /** T14776: why the unsaved local work may be left behind. */

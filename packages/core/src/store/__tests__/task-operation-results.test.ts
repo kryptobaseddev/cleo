@@ -80,6 +80,19 @@ describe('task/v1 durable operation results', () => {
     ).rejects.toMatchObject({ code: 23, codeName: 'E_TASK_AUTHORIZATION_REQUIRED' });
   });
 
+  it('reserves a pending grant once before its final result exists', async () => {
+    const store = createTaskV1ReplayStore(env.tempDir);
+    const stored = storedResult();
+    expect(await store.begin(stored)).toBe('started');
+    expect(await store.begin(stored)).toBe('exists');
+    expect(await store.getByGrantJti(stored.grantJti)).toEqual({
+      key: stored.key,
+      fingerprint: stored.fingerprint,
+    });
+    await store.put(stored);
+    expect((await store.get(stored.key))?.result).toEqual(stored.result);
+  });
+
   it('does not return an expired result', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
     const stored = storedResult({ expiresAt: '2000-01-01T00:00:00.000Z' });

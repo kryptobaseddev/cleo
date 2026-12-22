@@ -511,6 +511,7 @@ export async function taskClaim(
       ...claimant,
       mode,
       ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
+      ...(params.note !== undefined ? { note: params.note } : {}),
     });
     if (!claim) return engineError('E_INTERNAL', `Claim on ${taskId} returned no lease`);
     return engineSuccess({ taskId, agentId: claim.agentId, claim });
@@ -601,9 +602,23 @@ export async function taskUnclaim(
       ...(params.reason !== undefined ? { reason: params.reason } : {}),
     });
     const acc = await getTaskAccessor(projectRoot);
+    const current = params.expectedEpoch === undefined ? null : await acc.loadSingleTask(taskId);
+    const currentClaim = current?.claim;
     const released = await acc.unclaimTask(taskId, {
       sessionId: claimant.sessionId,
       force: params.forceClaim === true,
+      ...(params.reserveFor !== undefined ? { reserveFor: params.reserveFor } : {}),
+      ...(params.reserveUntil !== undefined ? { reserveUntil: params.reserveUntil } : {}),
+      ...(params.note !== undefined ? { note: params.note } : {}),
+      ...(params.expectedEpoch !== undefined && currentClaim
+        ? {
+            expect: {
+              sessionId: currentClaim.sessionId,
+              leaseExpiresAt: currentClaim.leaseExpiresAt,
+              epoch: params.expectedEpoch,
+            },
+          }
+        : {}),
     });
     return engineSuccess({ taskId, released });
   } catch (err: unknown) {

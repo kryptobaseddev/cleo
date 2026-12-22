@@ -263,6 +263,14 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     'one verified sender, task and sequence names one operation result',
   ),
   rule(
+    'task.claim.reservation',
+    'T14981',
+    'tasks_task_claim_reservations',
+    ['task_id', 'reserved_for', 'until'],
+    ['E_TASK_RESERVED'],
+    'a live handoff reservation admits only its named target persona',
+  ),
+  rule(
     'task.claim.stale-epoch',
     'T14981',
     'tasks_tasks',

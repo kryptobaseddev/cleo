@@ -442,6 +442,8 @@ export interface TaskClaimRequest {
   handoffFrom?: string | null;
   /** Reject the claim when its stored generation differs. */
   expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 
 /**
@@ -1060,7 +1062,14 @@ export interface DataAccessor {
    */
   unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
+    release: {
+      sessionId: string | null;
+      force?: boolean;
+      expect?: TaskClaimGeneration;
+      reserveFor?: string;
+      reserveUntil?: string;
+      note?: string;
+    },
   ): Promise<boolean>;
 
   /**

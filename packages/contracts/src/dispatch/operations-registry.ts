@@ -3366,6 +3366,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional default parent task ID applied when a task spec omits parent',
       },
       {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          "Reject the batch when the parent's retained claim generation differs (task/v1 fencing)",
+      },
+      {
         name: 'dryRun',
         type: 'boolean',
         required: false,
@@ -3636,6 +3643,13 @@ export const OPERATIONS: OperationDef[] = [
           'Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value',
         cli: { flag: 'expected-updated-at' },
       },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the update when its retained claim generation differs (task/v1 fencing)',
+      },
     ] satisfies ParamDef[],
     inputSchema: tasksUpdateInputContract,
     outputSchema: OUTPUT_CONTRACTS['tasks.update'],
@@ -3657,6 +3671,18 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'taskId parameter',
         cli: { positional: true },
+      },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Optional completion note recorded on the task',
+      },
+      {
+        name: 'prNumber',
+        type: 'number',
+        required: false,
+        description: 'PR carrying the completion evidence',
       },
       {
         name: 'expectedUpdatedAt',
@@ -4566,6 +4592,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Reject the claim when its retained generation differs (task/v1 fencing)',
       },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Optional progress note appended atomically with the claim renewal',
+      },
     ],
     mcpExposed: true,
   },
@@ -4612,6 +4644,33 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: "Release another session's lease (audited)",
+      },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the release when its retained claim generation differs (task/v1 fencing)',
+      },
+      {
+        name: 'reserveFor',
+        type: 'string',
+        required: false,
+        description:
+          'Reserve the released task for one full target mailbox address (task/v1 handoff)',
+      },
+      {
+        name: 'reserveUntil',
+        type: 'string',
+        required: false,
+        description:
+          'Reservation expiry, at most 15 minutes ahead and never past the intent horizon',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Handoff note appended atomically with the release',
       },
     ],
     mcpExposed: true,

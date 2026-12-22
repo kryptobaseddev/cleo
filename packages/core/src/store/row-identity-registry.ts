@@ -664,6 +664,13 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
       task: 'T14981',
     },
     {
+      table: 'tasks_task_claim_reservations',
+      kind: 'natural',
+      key: ['task_id'],
+      keyRefs: [{ column: 'task_id', table: TASKS }],
+      task: 'T14981',
+    },
+    {
       // The uid IS the primary key: display-id-alias.ts computes it on write.
       table: 'tasks_display_id_aliases',
       kind: 'natural',

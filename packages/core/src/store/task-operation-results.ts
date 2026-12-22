@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   TaskV1Meta,
@@ -15,6 +16,8 @@ export interface TaskV1ReplayStore {
   get(key: string): Promise<{ fingerprint: string; result: TaskV1ResultMessage } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Atomically reserve a single-use grant before dispatch. */
+  begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
   put(result: TaskV1StoredResult): Promise<void>;
 }
@@ -74,6 +77,61 @@ function parseResult(value: string): TaskV1ResultMessage {
   };
 }
 
+async function writeResult(
+  native: DatabaseSync,
+  result: TaskV1StoredResult,
+  conflict: 'nothing' | 'update',
+): Promise<number> {
+  try {
+    return await withWriteRetry(async () =>
+      runWithWriteActorOp('tasks.task-operation-result', () => {
+        const write = native
+          .prepare(
+            `INSERT INTO tasks_task_operation_results
+               (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ${
+               conflict === 'update'
+                 ? `ON CONFLICT(key) DO UPDATE SET
+                     response_json = excluded.response_json,
+                     expires_at = excluded.expires_at,
+                     updated_at = excluded.updated_at
+                   WHERE tasks_task_operation_results.fingerprint = excluded.fingerprint`
+                 : 'ON CONFLICT(key) DO NOTHING'
+             }`,
+          )
+          .run(
+            result.key,
+            result.fingerprint,
+            result.grantJti,
+            JSON.stringify(result.result),
+            result.expiresAt,
+            result.createdAt,
+            result.updatedAt,
+          );
+        return Number(write.changes);
+      }),
+    );
+  } catch (error) {
+    if (
+      isRecord(error) &&
+      typeof error.message === 'string' &&
+      error.message.includes('tasks_task_operation_results.grant_jti')
+    ) {
+      // @sync-invariant task.operation.idempotency-conflict a single-use grant cannot authorize two operations
+      throw new CleoError(
+        ExitCode.VERSION_CONFLICT,
+        'The single-use mutation grant was already consumed',
+        {
+          codeName: 'E_TASK_AUTHORIZATION_REQUIRED',
+          fix: 'Request a new grant bound to the intended task operation',
+        },
+      );
+    }
+    throw error;
+  }
+}
+
 /** Create the canonical durable replay store for task/v1 operation results. */
 export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore {
   return {
@@ -94,58 +152,33 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         .get(jti) as { key: string; fingerprint: string } | undefined;
       return row ?? null;
     },
+    async begin(result) {
+      const { native } = await bindTasksDomain(projectRoot);
+      const changed = await writeResult(native, result, 'nothing');
+      if (changed === 1) return 'started';
+      const existing = native
+        .prepare('SELECT fingerprint FROM tasks_task_operation_results WHERE key = ?')
+        .get(result.key) as { fingerprint: string } | undefined;
+      if (existing && existing.fingerprint !== result.fingerprint) {
+        // @sync-invariant task.operation.idempotency-conflict one verified task sequence names one operation
+        throw new CleoError(
+          ExitCode.VERSION_CONFLICT,
+          'A different task operation already uses this verified task sequence',
+          { fix: 'Use a new task sequence or inspect the stored operation before retrying' },
+        );
+      }
+      return 'exists';
+    },
     async put(result) {
       const { native } = await bindTasksDomain(projectRoot);
-      try {
-        await withWriteRetry(async () => {
-          runWithWriteActorOp('tasks.task-operation-result', () => {
-            const write = native
-              .prepare(
-                `INSERT INTO tasks_task_operation_results
-                   (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(key) DO UPDATE SET
-                   response_json = excluded.response_json,
-                   expires_at = excluded.expires_at,
-                   updated_at = excluded.updated_at
-                 WHERE tasks_task_operation_results.fingerprint = excluded.fingerprint`,
-              )
-              .run(
-                result.key,
-                result.fingerprint,
-                result.grantJti,
-                JSON.stringify(result.result),
-                result.expiresAt,
-                result.createdAt,
-                result.updatedAt,
-              );
-            if (Number(write.changes) === 0) {
-              // @sync-invariant task.operation.idempotency-conflict one verified task sequence names one operation
-              throw new CleoError(
-                ExitCode.VERSION_CONFLICT,
-                'A different task operation already uses this verified task sequence',
-                { fix: 'Use a new task sequence or inspect the stored operation before retrying' },
-              );
-            }
-          });
-        });
-      } catch (error) {
-        if (
-          isRecord(error) &&
-          typeof error.message === 'string' &&
-          error.message.includes('tasks_task_operation_results.grant_jti')
-        ) {
-          // @sync-invariant task.operation.idempotency-conflict a single-use grant cannot authorize two operations
-          throw new CleoError(
-            ExitCode.VERSION_CONFLICT,
-            'The single-use mutation grant was already consumed',
-            {
-              codeName: 'E_TASK_AUTHORIZATION_REQUIRED',
-              fix: 'Request a new grant bound to the intended task operation',
-            },
-          );
-        }
-        throw error;
+      const changed = await writeResult(native, result, 'update');
+      if (changed === 0) {
+        // @sync-invariant task.operation.idempotency-conflict one verified task sequence names one operation
+        throw new CleoError(
+          ExitCode.VERSION_CONFLICT,
+          'A different task operation already uses this verified task sequence',
+          { fix: 'Use a new task sequence or inspect the stored operation before retrying' },
+        );
       }
     },
   };

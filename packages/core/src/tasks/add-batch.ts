@@ -42,6 +42,8 @@ export interface AddBatchOptions {
   tasks: AddTaskOptions[];
   /** Optional default parent ID applied when a task spec omits `parentId`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * When true, validate and predict IDs without writing to the database.
    * All tasks in the batch receive a synthetic ID of the form
@@ -196,6 +198,22 @@ export async function addBatchTasks(
   const results: AddTaskResult[] = [];
 
   await dataAccessor.transaction(async () => {
+    if (opts.expectedEpoch !== undefined && defaultParent) {
+      // @sync-side-effect task.claim.stale-epoch the parent generation is checked before any child is created
+      await dataAccessor.updateTaskFields(
+        defaultParent,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch: opts.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
     for (let i = 0; i < taskSpecs.length; i++) {
       const spec = taskSpecs[i]!;
       const merged: AddTaskOptions = {
@@ -283,9 +301,14 @@ export async function tasksAddBatchOp(
   params: {
     tasks: AddBatchTaskSpec[];
     defaultParent?: string;
+    expectedEpoch?: number;
     dryRun?: boolean;
   },
 ): Promise<EngineResult<AddBatchResult>> {
+  if (params.expectedEpoch !== undefined && !params.defaultParent) {
+    // @sync-invariant none:input-shape an epoch guard without its parent is invalid before any write
+    return engineError('E_INVALID_INPUT', 'expectedEpoch requires defaultParent');
+  }
   // Map wire-format specs (parent) → AddTaskOptions (parentId)
   let taskOpts: AddTaskOptions[];
   try {
@@ -302,6 +325,7 @@ export async function tasksAddBatchOp(
       {
         tasks: taskOpts,
         defaultParent: params.defaultParent,
+        expectedEpoch: params.expectedEpoch,
         dryRun: params.dryRun,
       },
       accessor,

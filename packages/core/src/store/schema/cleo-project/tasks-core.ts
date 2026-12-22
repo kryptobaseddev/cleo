@@ -1,5 +1,5 @@
 /**
- * Project-scope `cleo.db` — consolidated **tasks-core** domain (13 tables).
+ * Project-scope `cleo.db` — consolidated **tasks-core** domain (15 tables).
  *
  * Part of the consolidated PROJECT-scope `cleo.db` target shape authored for
  * SG-DB-SUBSTRATE-V2 (saga T11242, epic T11245/E2, task T11360). Target-shape
@@ -15,7 +15,8 @@
  *   tasks_acceptance_projection_state · tasks_acceptance_projection_dirty ·
  *   tasks_task_dependencies · tasks_task_relations · tasks_sessions ·
  *   tasks_session_handoff_entries · tasks_task_work_history ·
- *   tasks_task_acceptance_criteria_history · tasks_external_task_links.
+ *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
+ *   tasks_task_operation_results · tasks_task_claim_reservations.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -461,6 +462,29 @@ export const taskOperationResults = sqliteTable(
     index('idx_tasks_task_operation_results_expires_at').on(table.expiresAt),
     uniqueIndex('uq_tasks_task_operation_results_grant_jti').on(table.grantJti),
     uniqueIndex('uq_tasks_task_operation_results_uid').on(table.uid),
+  ],
+);
+
+/** Bounded handoff reservations that name the only persona allowed to acquire next (T14981). */
+export const taskClaimReservations = sqliteTable(
+  'tasks_task_claim_reservations',
+  {
+    /** Task reserved for one target persona. */
+    taskId: text('task_id')
+      .primaryKey()
+      .references(() => tasksTasks.id, { onDelete: 'cascade' }),
+    /** Full mailbox address of the target persona. */
+    reservedFor: text('reserved_for').notNull(),
+    /** ISO-8601 instant after which any persona may acquire. */
+    until: text('until').notNull(),
+    /** ISO-8601 reservation creation instant. */
+    createdAt: text('created_at').notNull(),
+    /** Natural row identity over task_id (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_task_claim_reservations_until').on(table.until),
+    uniqueIndex('uq_tasks_task_claim_reservations_uid').on(table.uid),
   ],
 );
 

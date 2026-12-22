@@ -215,6 +215,8 @@ export interface UpdateTaskOptions {
    * operations below are atomic either way. @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
 }
 
 /**
@@ -449,7 +451,11 @@ export async function updateTask(
     // The complete flow owns its own write transaction and checks the guard
     // inside it. @task T12503
     const result = await completeTask(
-      { taskId: options.taskId, expectedUpdatedAt: options.expectedUpdatedAt },
+      {
+        taskId: options.taskId,
+        expectedUpdatedAt: options.expectedUpdatedAt,
+        expectedEpoch: options.expectedEpoch,
+      },
       cwd,
       accessor,
     );
@@ -861,6 +867,22 @@ export async function updateTask(
       });
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
+    if (options.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the update is refused when the retained generation differs
+      await tx.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
     written.updatedAt = nextTaskVersion(current, now);
     // T13474: the resulting labels hold at most one known gate profile, and a

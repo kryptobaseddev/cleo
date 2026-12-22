@@ -1511,7 +1511,11 @@ const CLAIM_COLUMNS = {
  * @param allowedHolders - Holders `acquire` / `take-over` may replace even
  *   while live (hand-off source, spawn-edge parent and children).
  */
-function claimPredicate(guard: TaskClaimGuard, allowedHolders: readonly string[]): SQL | undefined {
+function claimPredicate(
+  guard: TaskClaimGuard,
+  allowedHolders: readonly string[],
+  taskId: string,
+): SQL | undefined {
   const holder = schema.tasks.claimedBySession;
   if (guard.mode === 'force') {
     return guard.expectedEpoch === undefined
@@ -1531,10 +1535,21 @@ function claimPredicate(guard: TaskClaimGuard, allowedHolders: readonly string[]
       ? or(isNull(schema.tasks.leaseExpiresAt), lte(schema.tasks.leaseExpiresAt, guard.now))
       : undefined;
   const base = or(isNull(holder), mine, related, expired);
+  const reservation =
+    guard.mode === 'acquire' || guard.mode === 'take-over'
+      ? sql`NOT EXISTS (
+          SELECT 1 FROM tasks_task_claim_reservations
+          WHERE task_id = ${taskId} AND until > ${guard.now} AND reserved_for <> ${guard.agentId ?? ''}
+        )`
+      : undefined;
   // @sync-invariant task.claim.stale-epoch the compare-and-set refuses a stale generation
-  return guard.expectedEpoch === undefined
-    ? base
-    : and(base, eq(schema.tasks.claimEpoch, guard.expectedEpoch));
+  return and(
+    base,
+    guard.expectedEpoch === undefined
+      ? undefined
+      : eq(schema.tasks.claimEpoch, guard.expectedEpoch),
+    reservation,
+  );
 }
 
 /** How long after a local rename a write to the old id is still read as meant for the renamed task. */
@@ -3039,7 +3054,7 @@ async function createOwnedSqliteDataAccessor(
         const where = and(
           eq(schema.tasks.id, taskId),
           versionMatch,
-          claimGuard ? claimPredicate(claimGuard, allowedHolders) : undefined,
+          claimGuard ? claimPredicate(claimGuard, allowedHolders, taskId) : undefined,
         );
 
         // gh#391: this is the chokepoint for `cleo update <id> --add-labels`.
@@ -3610,150 +3625,249 @@ async function createOwnedSqliteDataAccessor(
         agentId: request.agentId,
         ...(request.expectedEpoch !== undefined ? { expectedEpoch: request.expectedEpoch } : {}),
       };
-      return accessor.transaction(async () => {
-        const task = await accessor.loadSingleTask(taskId);
-        if (!task) throw new Error(`Task not found: ${taskId}`);
-        const before = task.claim;
-        if (request.sessionId === null) {
-          // An override names who takes the task; an unbound caller has no
-          // session to record, so it is refused rather than silently ignored.
-          if (request.mode === 'take-over' || request.mode === 'force') {
-            const flag = request.mode === 'force' ? '--force-claim' : '--take-over';
-            throw new CleoError(
-              ExitCode.SESSION_UNBOUND,
-              `Cannot ${flag} task ${taskId}: this caller is not bound to a session, so there is no session to hand the claim to.`,
-              {
-                fix: `Bind a session first (cleo session start --scope global --name "<work>", cleo session resume <id>, or export CLEO_SESSION_ID=<id>), then retry with ${flag}.`,
-              },
+      return accessor.transaction(
+        // @sync-side-effect task.claim.reservation claim acquisition and reservation cleanup commit atomically
+        async () => {
+          const task = await accessor.loadSingleTask(taskId);
+          if (!task) throw new Error(`Task not found: ${taskId}`);
+          const before = task.claim;
+          if (request.mode === 'acquire' || request.mode === 'take-over') {
+            const reservation = getNativeTasksDb(cwd)
+              ?.prepare(
+                'SELECT reserved_for FROM tasks_task_claim_reservations WHERE task_id = ? AND until > ?',
+              )
+              .get(taskId, now) as { reserved_for: string } | undefined;
+            if (reservation && reservation.reserved_for !== request.agentId) {
+              // @sync-invariant task.claim.reservation only the named target may acquire during the handoff window
+              throw new CleoError(
+                ExitCode.TASK_CLAIMED,
+                `Task ${taskId} is reserved for another agent until it expires`,
+                {
+                  codeName: 'E_TASK_RESERVED',
+                  fix: `Read the current claim before retrying: cleo claim show ${taskId}`,
+                },
+              );
+            }
+          }
+          if (request.sessionId === null) {
+            // An override names who takes the task; an unbound caller has no
+            // session to record, so it is refused rather than silently ignored.
+            if (request.mode === 'take-over' || request.mode === 'force') {
+              const flag = request.mode === 'force' ? '--force-claim' : '--take-over';
+              throw new CleoError(
+                ExitCode.SESSION_UNBOUND,
+                `Cannot ${flag} task ${taskId}: this caller is not bound to a session, so there is no session to hand the claim to.`,
+                {
+                  fix: `Bind a session first (cleo session start --scope global --name "<work>", cleo session resume <id>, or export CLEO_SESSION_ID=<id>), then retry with ${flag}.`,
+                },
+              );
+            }
+            // An unbound caller holds no lease; the guarded no-op write still
+            // proves, under the write lock, that no other session holds it.
+            await accessor.updateTaskFields(taskId, {}, { claim: guard, keepVersion: true });
+            return null;
+          }
+          const renewing = before?.sessionId === request.sessionId;
+          const lease: TaskClaim = {
+            sessionId: request.sessionId,
+            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            claimedAt: renewing && before ? before.claimedAt : now,
+            leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
+            epoch:
+              request.mode === 'renew'
+                ? (before?.epoch ?? task.claimEpoch ?? 0)
+                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+          };
+          await accessor.updateTaskFields(
+            taskId,
+            {
+              claimedBySession: lease.sessionId,
+              claimedByAgent: lease.agentId,
+              claimedAt: lease.claimedAt,
+              leaseExpiresAt: lease.leaseExpiresAt,
+              claimEpoch: lease.epoch,
+            },
+            // Renewing one's own lease is bookkeeping, not an edit: it must not
+            // move the version another writer holds for --if-match.
+            { claim: guard, keepVersion: renewing },
+          );
+          if (request.mode !== 'renew') {
+            getNativeTasksDb(cwd)
+              ?.prepare(
+                `DELETE FROM tasks_task_claim_reservations
+               WHERE task_id = ? AND (until <= ? OR reserved_for = ? OR ? = 1)`,
+              )
+              .run(taskId, now, request.agentId ?? '', request.mode === 'force' ? 1 : 0);
+          }
+          if (request.note?.trim()) {
+            // @sync-side-effect task.claim.stale-epoch a progress note commits atomically with its lease renewal
+            await accessor.updateTaskFields(
+              taskId,
+              { notesJson: JSON.stringify([...(task.notes ?? []), request.note]) },
+              { keepVersion: true },
             );
           }
-          // An unbound caller holds no lease; the guarded no-op write still
-          // proves, under the write lock, that no other session holds it.
-          await accessor.updateTaskFields(taskId, {}, { claim: guard, keepVersion: true });
-          return null;
-        }
-        const renewing = before?.sessionId === request.sessionId;
-        const lease: TaskClaim = {
-          sessionId: request.sessionId,
-          agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
-          claimedAt: renewing && before ? before.claimedAt : now,
-          leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-          epoch:
-            request.mode === 'renew'
-              ? (before?.epoch ?? task.claimEpoch ?? 0)
-              : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
-        };
-        await accessor.updateTaskFields(
-          taskId,
-          {
-            claimedBySession: lease.sessionId,
-            claimedByAgent: lease.agentId,
-            claimedAt: lease.claimedAt,
-            leaseExpiresAt: lease.leaseExpiresAt,
-            claimEpoch: lease.epoch,
-          },
-          // Renewing one's own lease is bookkeeping, not an edit: it must not
-          // move the version another writer holds for --if-match.
-          { claim: guard, keepVersion: renewing },
-        );
-        const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
-        if (replaced) {
-          // A write the predicate allowed over a LIVE lease without `force` is
-          // a claim-family hand-off (spawn source, spawn-edge parent or child).
-          const handoff = request.mode !== 'force' && !isClaimExpired(replaced, now);
-          await accessor.appendLog({
-            action: handoff
-              ? 'task_claim_handoff'
-              : request.mode === 'force'
-                ? 'task_claim_force'
-                : 'task_claim_takeover',
-            taskId,
-            actor: request.agentId ?? request.sessionId,
-            sessionId: request.sessionId,
-            timestamp: now,
-            details: {
-              mode: request.mode,
-              leaseExpired: replaced.leaseExpiresAt <= now,
-            },
-            before: replaced,
-            after: lease,
-          });
-        } else if (!before) {
-          // T14213: a fresh claim names the task's author in the audit log, so
-          // review independence survives the claim's later release or refocus.
-          await accessor.appendLog({
-            action: 'task_claimed',
-            taskId,
-            actor: request.agentId ?? request.sessionId,
-            sessionId: request.sessionId,
-            timestamp: now,
-            details: { mode: request.mode },
-            after: lease,
-          });
-        }
-        return lease;
-      });
+          const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
+          if (replaced) {
+            // A write the predicate allowed over a LIVE lease without `force` is
+            // a claim-family hand-off (spawn source, spawn-edge parent or child).
+            const handoff = request.mode !== 'force' && !isClaimExpired(replaced, now);
+            await accessor.appendLog({
+              action: handoff
+                ? 'task_claim_handoff'
+                : request.mode === 'force'
+                  ? 'task_claim_force'
+                  : 'task_claim_takeover',
+              taskId,
+              actor: request.agentId ?? request.sessionId,
+              sessionId: request.sessionId,
+              timestamp: now,
+              details: {
+                mode: request.mode,
+                leaseExpired: replaced.leaseExpiresAt <= now,
+              },
+              before: replaced,
+              after: lease,
+            });
+          } else if (!before) {
+            // T14213: a fresh claim names the task's author in the audit log, so
+            // review independence survives the claim's later release or refocus.
+            await accessor.appendLog({
+              action: 'task_claimed',
+              taskId,
+              actor: request.agentId ?? request.sessionId,
+              sessionId: request.sessionId,
+              timestamp: now,
+              details: { mode: request.mode },
+              after: lease,
+            });
+          }
+          return lease;
+        },
+      );
     },
 
     async unclaimTask(
       taskId: string,
-      release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
+      release: {
+        sessionId: string | null;
+        force?: boolean;
+        expect?: TaskClaimGeneration;
+        reserveFor?: string;
+        reserveUntil?: string;
+        note?: string;
+      },
     ): Promise<boolean> {
       const now = new Date().toISOString();
-      return accessor.transaction(async () => {
-        const task = await accessor.loadSingleTask(taskId);
-        if (!task) throw new Error(`Task not found: ${taskId}`);
-        const held = task.claim;
-        if (!held) return false;
-        // T14996: a lease renewed or replaced since the caller read it is not
-        // the one it judged; leave it alone.
-        const expected = release.expect;
-        if (
-          expected &&
-          (held.sessionId !== expected.sessionId ||
-            held.leaseExpiresAt !== expected.leaseExpiresAt ||
-            (expected.epoch !== undefined && (held.epoch ?? 0) !== expected.epoch))
-        ) {
-          return false;
-        }
-        await accessor.updateTaskFields(
-          taskId,
-          { claimedBySession: null, claimedByAgent: null, claimedAt: null, leaseExpiresAt: null },
-          {
-            claim: {
-              sessionId: release.sessionId,
-              mode: release.force ? 'force' : 'release',
-              now,
-              ...(expected?.epoch !== undefined ? { expectedEpoch: expected.epoch } : {}),
+      return accessor.transaction(
+        // @sync-side-effect task.claim.reservation a release and its reservation commit atomically
+        async () => {
+          const task = await accessor.loadSingleTask(taskId);
+          if (!task) throw new Error(`Task not found: ${taskId}`);
+          const held = task.claim;
+          if (!held) return false;
+          // T14996: a lease renewed or replaced since the caller read it is not
+          // the one it judged; leave it alone.
+          const expected = release.expect;
+          if (
+            expected &&
+            (held.sessionId !== expected.sessionId ||
+              held.leaseExpiresAt !== expected.leaseExpiresAt ||
+              (expected.epoch !== undefined && (held.epoch ?? 0) !== expected.epoch))
+          ) {
+            return false;
+          }
+          await accessor.updateTaskFields(
+            taskId,
+            { claimedBySession: null, claimedByAgent: null, claimedAt: null, leaseExpiresAt: null },
+            {
+              claim: {
+                sessionId: release.sessionId,
+                mode: release.force ? 'force' : 'release',
+                now,
+                ...(expected?.epoch !== undefined ? { expectedEpoch: expected.epoch } : {}),
+              },
+              keepVersion: true,
             },
-            keepVersion: true,
-          },
-        );
-        if (held.sessionId !== release.sessionId) {
-          await accessor.appendLog({
-            action: 'task_claim_force_release',
-            taskId,
-            actor: release.sessionId ?? 'unbound',
-            sessionId: release.sessionId,
-            timestamp: now,
-            details: { mode: 'force', leaseExpired: held.leaseExpiresAt <= now },
-            before: held,
-          });
-        } else {
-          // T14213: the holder's own release (cleo stop, a refocus onto another
-          // task) keeps a record of who held it.
-          await accessor.appendLog({
-            action: 'task_claim_released',
-            taskId,
-            actor: held.agentId ?? held.sessionId,
-            sessionId: held.sessionId,
-            timestamp: now,
-            details: { mode: 'release' },
-            before: held,
-          });
-        }
-        return true;
-      });
+          );
+          // @sync-side-effect task.claim.reservation a release and its reservation commit atomically
+          if (release.reserveFor) {
+            const reserveUntil = release.reserveUntil;
+            const untilMs = Date.parse(reserveUntil ?? '');
+            const nowMs = Date.parse(now);
+            if (
+              !release.reserveFor.trim() ||
+              typeof reserveUntil !== 'string' ||
+              !Number.isFinite(untilMs) ||
+              untilMs <= nowMs ||
+              untilMs > nowMs + 15 * 60 * 1000
+            ) {
+              // @sync-invariant none:input-shape an invalid reservation target or expiry is refused before writing
+              throw new CleoError(
+                ExitCode.VALIDATION_ERROR,
+                'A handoff reservation needs a target address and an expiry within 15 minutes',
+                { fix: 'Pass reserveFor as name@host and reserveUntil within the intent horizon' },
+              );
+            }
+            const native = getNativeTasksDb(cwd);
+            // @sync-invariant none:local-only the local store must be open before reserving a handoff
+            if (!native) throw new Error('Task database not initialized');
+            const reserved = native
+              .prepare(
+                `INSERT INTO tasks_task_claim_reservations (task_id, reserved_for, until, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(task_id) DO UPDATE SET
+                 reserved_for = excluded.reserved_for,
+                 until = excluded.until,
+                 created_at = excluded.created_at
+               WHERE tasks_task_claim_reservations.until <= ?`,
+              )
+              .run(taskId, release.reserveFor, reserveUntil, now, now);
+            if (Number(reserved.changes) !== 1) {
+              // @sync-invariant task.claim.reservation another live reservation blocks this handoff
+              throw new CleoError(
+                ExitCode.TASK_CLAIMED,
+                `Task ${taskId} is already reserved for another agent`,
+                {
+                  codeName: 'E_TASK_RESERVED',
+                  fix: `Read the current claim before retrying: cleo claim show ${taskId}`,
+                },
+              );
+            }
+          }
+          if (release.note?.trim()) {
+            await accessor.updateTaskFields(
+              taskId,
+              { notesJson: JSON.stringify([...(task.notes ?? []), release.note]) },
+              { keepVersion: true },
+            );
+          }
+          if (held.sessionId !== release.sessionId) {
+            await accessor.appendLog({
+              action: release.reserveFor ? 'task_claim_handoff' : 'task_claim_force_release',
+              taskId,
+              actor: release.sessionId ?? 'unbound',
+              sessionId: release.sessionId,
+              timestamp: now,
+              details: { mode: 'force', leaseExpired: held.leaseExpiresAt <= now },
+              before: held,
+            });
+          } else {
+            // T14213: the holder's own release (cleo stop, a refocus onto another
+            // task) keeps a record of who held it.
+            await accessor.appendLog({
+              action: release.reserveFor ? 'task_claim_handoff' : 'task_claim_released',
+              taskId,
+              actor: held.agentId ?? held.sessionId,
+              sessionId: held.sessionId,
+              timestamp: now,
+              details: { mode: 'release' },
+              before: held,
+            });
+          }
+          return true;
+        },
+      );
     },
 
     async renewSessionClaims(sessionId: string, leaseExpiresAt: string): Promise<number> {

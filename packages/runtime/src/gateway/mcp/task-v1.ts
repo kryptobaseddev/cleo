@@ -125,6 +125,8 @@ export interface TaskV1ReplayStore {
   get(key: string): Promise<{ fingerprint: string; result: TaskV1RpcReply } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Atomically reserve a single-use grant before dispatch. */
+  begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
   put(result: TaskV1StoredResult): Promise<void>;
 }
@@ -174,16 +176,8 @@ function commonResult(task: TaskV1Meta, stage: 'applied' | 'refused', code?: str
   return { ...rest, stage, ...(code === undefined ? {} : { code }) } as const;
 }
 
-function refusedResult(task: TaskV1Meta, code: string) {
-  return {
-    v: 'task/v1' as const,
-    op: task.op,
-    stage: 'refused' as const,
-    task: task.task,
-    seq: task.seq,
-    ...(task.project === undefined ? {} : { project: task.project }),
-    code,
-  };
+function refusedResult(task: TaskV1Meta, code: string): Omit<TaskV1Meta, 'v'> & { code: string } {
+  return { ...commonResult(task, 'refused', code), code };
 }
 
 function resultCode(response: CleoRpcResponse): string {
@@ -192,15 +186,19 @@ function resultCode(response: CleoRpcResponse): string {
   }
   if (response.status === 'ask') return 'E_TASK_AUTHORIZATION_REQUIRED';
   if (response.status === 'error') return 'E_TASK_DISPATCH_FAILED';
-  if (response.response.success) return 'E_TASK_RESULT_INVALID';
+  if (response.response.success) {
+    return isRecord(response.response.data) && response.response.data.released === false
+      ? 'E_TASK_CLAIMED'
+      : 'E_TASK_RESULT_INVALID';
+  }
   return response.response.error?.code ?? 'E_TASK_DISPATCH_FAILED';
 }
 
 function resultMessage(response: CleoRpcResponse): string {
   if (response.status === 'ok') {
     return response.response.success
-      ? 'CLEO claim applied'
-      : (response.response.error?.message ?? 'CLEO claim failed');
+      ? 'CLEO result invalid'
+      : (response.response.error?.message ?? 'CLEO operation failed');
   }
   if (response.status === 'ask') return 'CLEO requires a delegated mutation grant';
   return response.message;
@@ -220,6 +218,205 @@ function claimResult(response: CleoRpcResponse): { epoch: number; leaseExpiresAt
     return null;
   }
   return { epoch: epoch ?? 0, leaseExpiresAt };
+}
+
+interface TaskV1Operation {
+  domain: 'tasks' | 'check';
+  operation: string;
+  gateway: 'query' | 'mutate';
+  params: Record<string, unknown>;
+}
+
+function operationFor(
+  codec: TaskV1Codec,
+  task: TaskV1Meta,
+  body: string,
+): TaskV1Operation | { code: string } {
+  const epoch = task.epoch;
+  if (
+    task.op !== 'claim' &&
+    task.op !== 'verdict' &&
+    task.op !== 'review_request' &&
+    epoch === undefined
+  ) {
+    return { code: 'E_TASK_EPOCH_REQUIRED' };
+  }
+  const parsed = codec.parseBody(body);
+  if (parsed && !parsed.ok) return { code: 'E_TASK_BODY_INVALID' };
+  const text = parsed?.ok ? parsed.summary : body;
+  switch (task.op) {
+    case 'claim':
+      return {
+        domain: 'tasks',
+        operation: 'claim',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          ...(task.mode === 'renew' ? { renew: true } : {}),
+          ...(task.mode === 'take-over' ? { takeOver: true } : {}),
+          ...(epoch === undefined ? {} : { expectedEpoch: epoch }),
+        },
+      };
+    case 'release':
+      return {
+        domain: 'tasks',
+        operation: 'unclaim',
+        gateway: 'mutate',
+        params: { taskId: task.task, expectedEpoch: epoch },
+      };
+    case 'progress':
+      return {
+        domain: 'tasks',
+        operation: 'claim',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          renew: true,
+          expectedEpoch: epoch,
+          ...(text.trim() ? { note: text } : {}),
+        },
+      };
+    case 'block':
+      return {
+        domain: 'tasks',
+        operation: 'update',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          status: 'blocked',
+          ...(task.blocked_by ? { addDepends: task.blocked_by } : {}),
+          ...(text.trim() ? { blockedBy: text } : {}),
+          expectedEpoch: epoch,
+        },
+      };
+    case 'unblock':
+      return {
+        domain: 'tasks',
+        operation: 'update',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          status: 'active',
+          ...(task.blocked_by ? { removeDepends: task.blocked_by } : { depends: [] }),
+          clearBlockedBy: true,
+          expectedEpoch: epoch,
+        },
+      };
+    case 'decompose': {
+      const children = parsed?.ok ? parsed.content.children : undefined;
+      if (!children || children.length === 0 || task.children !== children.length) {
+        return { code: 'E_TASK_BODY_INVALID' };
+      }
+      return {
+        domain: 'tasks',
+        operation: 'add-batch',
+        gateway: 'mutate',
+        params: {
+          defaultParent: task.task,
+          tasks: children.map((child) => ({ title: child.title, acceptance: child.acceptance })),
+          expectedEpoch: epoch,
+        },
+      };
+    }
+    case 'review_request':
+      return {
+        domain: 'check',
+        operation: 'review.packet',
+        gateway: 'query',
+        params: { prNumber: task.pr, taskId: task.task },
+      };
+    case 'verdict':
+      return {
+        domain: 'check',
+        operation: 'review.verdict',
+        gateway: 'mutate',
+        params: {
+          prNumber: task.pr,
+          taskId: task.task,
+          ac: task.ac,
+          verdict: task.verdict,
+          reason: text,
+          packetSha256: task.packet_sha256,
+          ...(epoch === undefined ? {} : { expectedEpoch: epoch }),
+        },
+      };
+    case 'done':
+      return {
+        domain: 'tasks',
+        operation: 'complete',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          expectedEpoch: epoch,
+          ...(task.pr === undefined ? {} : { prNumber: task.pr }),
+          ...(text.trim() ? { notes: text } : {}),
+        },
+      };
+    case 'handoff': {
+      if (!/^[a-z0-9][a-z0-9-]{1,39}@[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(task.to ?? '')) {
+        return { code: 'E_TASK_OP_UNSUPPORTED' };
+      }
+      const reservationUntil = new Date(
+        Math.min(Date.now() + 15 * 60 * 1000, Date.parse(task.expires_at ?? '')),
+      ).toISOString();
+      return {
+        domain: 'tasks',
+        operation: 'unclaim',
+        gateway: 'mutate',
+        params: {
+          taskId: task.task,
+          expectedEpoch: epoch,
+          reserveFor: task.to,
+          reserveUntil: reservationUntil,
+          ...(text.trim() ? { note: text } : {}),
+        },
+      };
+    }
+  }
+}
+
+function appliedResult(
+  task: TaskV1Meta,
+  response: CleoRpcResponse,
+  actor: TaskV1Actor,
+): Omit<TaskV1Meta, 'v'> | null {
+  if (response.status !== 'ok' || !response.response.success) return null;
+  const data = response.response.data;
+  if (!isRecord(data)) return null;
+  if (task.op === 'claim' || task.op === 'progress') {
+    const claim = claimResult(response);
+    if (!claim) return null;
+    if (task.op === 'progress') return { ...commonResult(task, 'applied'), epoch: claim.epoch };
+    return {
+      ...commonResult(task, 'applied'),
+      epoch: claim.epoch,
+      lease_expires_at: claim.leaseExpiresAt,
+      holder: { agent: actor.address },
+    };
+  }
+  if (task.op === 'release' || task.op === 'handoff') {
+    return data.released === true ? commonResult(task, 'applied') : null;
+  }
+  if (task.op === 'block' || task.op === 'unblock') return commonResult(task, 'applied');
+  if (task.op === 'decompose') {
+    if (!Array.isArray(data.tasks)) return null;
+    const ids = data.tasks.map((entry) =>
+      isRecord(entry) && isRecord(entry.task) && typeof entry.task.id === 'string'
+        ? entry.task.id
+        : null,
+    );
+    if (ids.some((id) => id === null)) return null;
+    return { ...commonResult(task, 'applied'), child_ids: ids as string[] };
+  }
+  if (task.op === 'review_request') {
+    if (typeof data.headSha !== 'string' || typeof data.packetSha256 !== 'string') return null;
+    return {
+      ...commonResult(task, 'applied'),
+      head: data.headSha,
+    };
+  }
+  if (task.op === 'done' && (!isRecord(data.task) || data.task.status !== 'done')) return null;
+  return commonResult(task, 'applied');
 }
 
 function operationKey(
@@ -318,8 +515,9 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (task.project !== undefined && task.project !== expectedTaskProject) {
         return respond('refused', 'E_PROJECT_MISMATCH');
       }
-      if (task.op !== 'claim') {
-        const result = refusedResult(task, 'E_TASK_OP_UNSUPPORTED');
+      const mapped = operationFor(codec, task, input.body);
+      if ('code' in mapped) {
+        const result = refusedResult(task, mapped.code);
         const metadata = codec.buildMetadata(result);
         return {
           body: result.code,
@@ -346,15 +544,10 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       const request: CleoRpcRequest = {
         rpc_id: id,
         idempotency_key: codec.idempotencyKey(task),
-        gateway: 'mutate',
-        domain: 'tasks',
-        operation: 'claim',
-        params: {
-          taskId: task.task,
-          ...(task.mode === 'renew' ? { renew: true } : {}),
-          ...(task.mode === 'take-over' ? { takeOver: true } : {}),
-          ...(task.epoch === undefined ? {} : { expectedEpoch: task.epoch }),
-        },
+        gateway: mapped.gateway,
+        domain: mapped.domain,
+        operation: mapped.operation,
+        params: mapped.params,
         caller: {
           org_id: expectedOrgId,
           project_id: expectedProjectId,
@@ -373,6 +566,25 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       const replayStore = options.replayStore;
       const key = operationKey(task, actor, input.auth.senderKeyId, expectedTaskProject);
       const fingerprint = operationFingerprint(task, actor, input.auth.senderKeyId);
+      const now = new Date().toISOString();
+      const pending: TaskV1StoredResult = {
+        key,
+        fingerprint,
+        grantJti: claims.jti,
+        result: respond('refused', 'E_TASK_IN_PROGRESS'),
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const replayRefusal = (error: unknown): TaskV1RpcReply | null => {
+        if (!isRecord(error) || error.code !== ExitCode.VERSION_CONFLICT) return null;
+        return respond(
+          'refused',
+          error.codeName === 'E_TASK_AUTHORIZATION_REQUIRED'
+            ? 'E_TASK_AUTHORIZATION_REQUIRED'
+            : 'E_TASK_IDEMPOTENCY_CONFLICT',
+        );
+      };
       if (replayStore) {
         const cached = await replayStore.get(key);
         if (cached) {
@@ -384,28 +596,34 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         if (await replayStore.getByGrantJti(claims.jti)) {
           return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
         }
+        try {
+          const started = await replayStore.begin(pending);
+          if (started === 'exists') {
+            const current = await replayStore.get(key);
+            return current?.result ?? respond('refused', 'E_TASK_IN_PROGRESS');
+          }
+        } catch (error) {
+          const refusal = replayRefusal(error);
+          if (refusal) return refusal;
+          throw error;
+        }
       }
       const response = await handler.handle(request, input.auth);
       let reply: TaskV1RpcReply | null = null;
-      if (response.status === 'ok' && response.response.success) {
-        const claim = claimResult(response);
-        if (claim) {
-          const result = {
-            ...commonResult(task, 'applied'),
-            epoch: claim.epoch,
-            lease_expires_at: claim.leaseExpiresAt,
-            holder: { agent: actor.address },
-          };
-          const metadata = codec.buildMetadata(result);
-          reply = {
-            body: 'CLEO claim applied',
-            metadata,
-            subject: codec.subject(result),
-            kind: codec.envelopeKind(result).kind,
-            needsReply: codec.envelopeKind(result).needs_reply,
-            idempotencyKey: codec.idempotencyKey(result),
-          };
-        }
+      const applied = appliedResult(task, response, actor);
+      if (applied) {
+        const metadata = codec.buildMetadata(applied);
+        reply = {
+          body:
+            task.op === 'handoff' && typeof mapped.params.reserveUntil === 'string'
+              ? `CLEO handoff applied: released; reserved for ${task.to} until ${mapped.params.reserveUntil}`
+              : `CLEO ${task.op} applied`,
+          metadata,
+          subject: codec.subject(applied),
+          kind: codec.envelopeKind(applied).kind,
+          needsReply: codec.envelopeKind(applied).needs_reply,
+          idempotencyKey: codec.idempotencyKey(applied),
+        };
       }
       if (reply === null) {
         const code = resultCode(response);
@@ -421,27 +639,16 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         };
       }
       if (replayStore) {
-        const now = new Date().toISOString();
         const stored: TaskV1StoredResult = {
-          key,
-          fingerprint,
-          grantJti: claims.jti,
+          ...pending,
           result: reply,
-          expiresAt,
-          createdAt: now,
-          updatedAt: now,
+          updatedAt: new Date().toISOString(),
         };
         try {
           await replayStore.put(stored);
         } catch (error) {
-          if (isRecord(error) && error.code === ExitCode.VERSION_CONFLICT) {
-            return respond(
-              'refused',
-              error.codeName === 'E_TASK_AUTHORIZATION_REQUIRED'
-                ? 'E_TASK_AUTHORIZATION_REQUIRED'
-                : 'E_TASK_IDEMPOTENCY_CONFLICT',
-            );
-          }
+          const refusal = replayRefusal(error);
+          if (refusal) return refusal;
           throw error;
         }
       }

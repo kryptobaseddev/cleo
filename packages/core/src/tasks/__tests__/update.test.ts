@@ -1256,4 +1256,42 @@ describe('updateTask', () => {
       expect(result.task.files ?? []).toHaveLength(0);
     });
   });
+
+  describe('claim epoch fencing', () => {
+    it('rejects a stale update and applies the current generation', async () => {
+      await seedTasks(accessor, [
+        {
+          id: 'T001',
+          title: 'Epoch update fixture',
+          status: 'pending',
+          priority: 'medium',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      await accessor.claimTask('T001', { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+      await accessor.claimTask('T001', {
+        sessionId: 'ses_b',
+        agentId: null,
+        mode: 'force',
+        expectedEpoch: 1,
+      });
+      const stale = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'stale progress',
+        expectedEpoch: 1,
+      });
+      expect(stale.success).toBe(false);
+      if (stale.success) throw new Error('stale update unexpectedly succeeded');
+      expect(stale.error.code).toBe('E_TASK_CLAIMED');
+      const current = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'current progress',
+        expectedEpoch: 2,
+      });
+      expect(current.success).toBe(true);
+      expect(
+        (await accessor.loadSingleTask('T001'))?.notes?.some((note) =>
+          note.includes('current progress'),
+        ),
+      ).toBe(true);
+    });
+  });
 });
