@@ -19,7 +19,8 @@
  *    turn. CLEO renders the block in the provider's protocol using only
  *    the reason (capped at {@link MAX_REASON_CHARS}). Other fields are dropped.
  * 3. `{"final":false}`: a live goal that is not finished but does not
- *    continue the turn (paused, waiting on the owner). Nothing is printed.
+ *    continue the turn (paused, waiting on the owner). Only a bounded
+ *    `systemMessage`, when supplied, reaches the harness.
  * 4. An interrupted tick blocks at most twice in a row per session (T15445).
  *    The third interruption warns and falls through to ask-enforce (T13420),
  *    as do absent, failed and malformed ticks. Ask-enforce errors fail open.
@@ -34,13 +35,14 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
+import { atomicWrite } from '@cleocode/core/store/atomic.js';
 import { getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
@@ -121,8 +123,8 @@ export interface StopDispatchDeps {
 export type TickDecision =
   | { readonly kind: 'block'; readonly answer: string }
   | { readonly kind: 'interrupted' }
-  | { readonly kind: 'hold' }
-  | { readonly kind: 'final' };
+  | { readonly kind: 'hold'; readonly answer: string }
+  | { readonly kind: 'final'; readonly answer?: string };
 
 /**
  * A child that started but died without an exit status may have left a
@@ -143,12 +145,16 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
     return { kind: 'final' };
   }
   if (!isRecord(answer)) return { kind: 'final' };
-  // Only {decision, reason} reaches the harness; every other field the tick wrote is dropped.
+  // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
     const reason = answer.reason.slice(0, MAX_REASON_CHARS);
     return { kind: 'block', answer: blockAnswer(reason, provider) };
   }
-  return answer.final === false ? { kind: 'hold' } : { kind: 'final' };
+  const systemMessage =
+    typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
+  const notice = systemMessage ? `${JSON.stringify({ systemMessage })}\n` : '';
+  if (answer.final === false) return { kind: 'hold', answer: notice };
+  return notice ? { kind: 'final', answer: notice } : { kind: 'final' };
 }
 
 function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
@@ -160,7 +166,11 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
 }
 
 /** Only grant a retry if we can persist its count across separate Stop processes. */
-function recordTick(input: string, interrupted: boolean, stateDir?: string): boolean {
+async function recordTick(
+  input: string,
+  interrupted: boolean,
+  stateDir?: string,
+): Promise<boolean> {
   try {
     const payload = JSON.parse(input) as HookJsonValue;
     const id = isRecord(payload) && payload.session_id;
@@ -168,16 +178,24 @@ function recordTick(input: string, interrupted: boolean, stateDir?: string): boo
     const dir = stateDir ?? join(getCleoStateDir(), 'stop-dispatch');
     const file = join(dir, `${id}.count`);
     const prior = lstatSync(file, { throwIfNoEntry: false });
-    if (prior) {
-      if (!prior.isFile() || prior.size !== 1) return false;
-      const retry = interrupted && readFileSync(file, 'utf8') === '1';
-      unlinkSync(file);
-      if (!retry) return false;
-    } else {
-      if (!interrupted) return false;
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!interrupted) {
+      if (prior) unlinkSync(file);
+      return false;
     }
-    writeFileSync(file, prior ? '2' : '1', { flag: 'wx', mode: 0o600 });
+    let count = '';
+    if (prior?.isFile() && prior.size === 1) {
+      try {
+        count = readFileSync(file, 'utf8');
+      } catch {
+        // An unreadable count starts a fresh retry sequence.
+      }
+    }
+    if (prior && count !== '1') {
+      unlinkSync(file);
+      if (count === '2') return false;
+    }
+    if (!prior) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    await atomicWrite(file, count === '1' ? '2' : '1', { mode: 0o600 });
     return true;
   } catch {
     return false;
@@ -224,18 +242,21 @@ export async function stopDispatch(
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string }> {
-  const timeout = Math.min(
-    Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || DEFAULT_TICK_TIMEOUT_MS,
-    MAX_TICK_TIMEOUT_MS,
-  );
+  const requested = Number(env.CLEO_GOAL_TICK_TIMEOUT_MS);
+  const timeout =
+    Number.isFinite(requested) && requested > 0
+      ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
+      : DEFAULT_TICK_TIMEOUT_MS;
   const command =
     env.CLEO_GOAL_TICK?.trim().toLowerCase() === 'off' || !deps.hasGoalWorkspace(stdin)
       ? null
       : env.CLEO_GOAL_TICK_COMMAND?.trim() || (await deps.goalTick());
+  let notice = '';
   if (command !== null) {
     const run = await deps.runTick(command, stdin, timeout);
     const decision = parseTick(run, deps.provider);
-    const retry = run.started && recordTick(stdin, decision.kind === 'interrupted', deps.stateDir);
+    const retry =
+      run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
     if (decision.kind === 'interrupted') {
       const reason = `Goal tick interrupted at the ${timeout / 1000}s deadline. Check cleo-goal status before continuing.`;
       if (retry) return { stdout: blockAnswer(reason, deps.provider) };
@@ -243,15 +264,15 @@ export async function stopDispatch(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
     }
-    if (decision.kind === 'block') return { stdout: decision.answer };
-    if (decision.kind === 'hold') return { stdout: '' };
+    if (decision.kind === 'block' || decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'final') notice = decision.answer ?? '';
   }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
     deps.warn?.(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   );
-  return { stdout: asked };
+  return { stdout: asked || notice };
 }
 
 /**

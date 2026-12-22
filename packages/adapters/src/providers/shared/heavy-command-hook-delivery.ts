@@ -306,7 +306,7 @@ function syncProjectKimiStop(projectDir: string): HeavyHookDeliveryOutcome {
     // Refuse shared directories, redirects and configs we don't own.
     if (
       !existing.isDirectory() ||
-      (existing.mode & 0o077) !== 0 ||
+      (process.platform !== 'win32' && (existing.mode & 0o077) !== 0) ||
       !matches(ignore, '*\n') ||
       !matches(target, hook)
     ) {

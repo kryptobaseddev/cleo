@@ -106,16 +106,29 @@ export function goalStatus(
     !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
-  const harness = run?.harness;
-  if (
-    run?.status === 'running' &&
-    run.goal &&
+  if (!run?.goal) return engineSuccess(report);
+  const { refusal, harness } = run;
+  const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;
+  // Older status replies advertise capabilities but omit the tick's refusal.
+  const profileOnly =
+    !refusal &&
     harness?.name === 'kimi' &&
-    harness.continuationLimit === 1 &&
     Array.isArray(harness.capabilities) &&
-    !harness.capabilities.includes('continuation')
-  ) {
-    report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically. Its Stop hook can retry only once. Send another prompt or use a harness that supports continuation.`;
+    !harness.capabilities.includes('continuation') &&
+    !['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
+  if (refused || profileOnly) {
+    const limit = refusal ? refusal.limit : harness?.continuationLimit;
+    const retries =
+      limit === 1
+        ? ' Its Stop hook can retry only once.'
+        : typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0
+          ? ` Its Stop hook can retry at most ${limit} times.`
+          : '';
+    const remedy =
+      typeof refusal?.remedy === 'string' && refusal.remedy.trim()
+        ? refusal.remedy
+        : 'Send another prompt or use a harness that supports continuation.';
+    report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
   }
   return engineSuccess(report);
 }

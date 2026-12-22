@@ -71,6 +71,13 @@ export interface GoalRuntimeStatus {
     readonly capabilities: readonly string[] | null;
     readonly continuationLimit?: number;
   };
+  /** The tick's continuation refusal, when the runtime includes it in status. */
+  readonly refusal?: {
+    readonly harness: string;
+    readonly goal: string;
+    readonly limit: number | null;
+    readonly remedy: string;
+  };
   readonly priority?: string;
   readonly turn: number;
   readonly reason: string | null;

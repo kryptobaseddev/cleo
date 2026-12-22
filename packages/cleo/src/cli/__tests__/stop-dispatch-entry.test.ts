@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -94,6 +94,30 @@ describe('stopDispatch (T13796)', () => {
     expect(d.askEnforce).not.toHaveBeenCalled();
   });
 
+  it('forwards only the bounded systemMessage on a Kimi refusal without blocking', async () => {
+    const message = 'Kimi cannot continue goal ship-a. Send another prompt.';
+    const stdout = JSON.stringify({
+      final: false,
+      systemMessage: message.padEnd(MAX_REASON_CHARS + 1, '!'),
+      continue: false,
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+    const d = deps({ started: true, status: 0, stdout }, async () => ASK_BLOCK);
+    const result = await stopDispatch(STOP, {}, { ...d.deps, provider: 'kimi' });
+    expect(JSON.parse(result.stdout)).toEqual({
+      systemMessage: message.padEnd(MAX_REASON_CHARS, '!'),
+    });
+    expect(d.askEnforce).not.toHaveBeenCalled();
+  });
+
+  it('forwards a standalone tick notice without suppressing ask-enforce', async () => {
+    const stdout = '{"systemMessage":"Kimi cannot continue."}\n';
+    const d = deps({ started: true, status: 0, stdout });
+    expect(await stopDispatch(STOP, {}, d.deps)).toEqual({ stdout });
+    d.askEnforce.mockResolvedValueOnce(ASK_BLOCK);
+    expect(await stopDispatch(STOP, {}, d.deps)).toEqual({ stdout: ASK_BLOCK });
+  });
+
   it('with no goal, ask-enforce answers: a block or a warning is forwarded', async () => {
     const d = deps({ started: true, status: 127, stdout: '' }, async () => ASK_BLOCK);
     expect(await stopDispatch(STOP, {}, d.deps)).toEqual({ stdout: ASK_BLOCK });
@@ -157,6 +181,26 @@ describe('stopDispatch (T13796)', () => {
     expect(readdirSync(stateDir)).toEqual([]);
     expect(JSON.parse((await stop()).stdout).decision).toBe('block');
     expect(d.askEnforce).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '',
+    'garbage',
+    'x',
+  ])('recovers from a corrupt retry count %j and clears it on a clean tick', async (contents) => {
+    const file = join(stateDir, 's.count');
+    const d = deps({ started: true, status: null, stdout: '' });
+    const stop = () => stopDispatch(STOP, {}, d.deps);
+    writeFileSync(file, contents);
+    expect(JSON.parse((await stop()).stdout).decision).toBe('block');
+    expect(readFileSync(file, 'utf8')).toBe('1');
+    expect(JSON.parse((await stop()).stdout).decision).toBe('block');
+    expect(await stop()).toEqual({ stdout: '' });
+    expect(readdirSync(stateDir)).toEqual([]);
+    writeFileSync(file, contents);
+    d.runTick.mockResolvedValueOnce({ started: true, status: 0, stdout: '{"final":false}' });
+    await stop();
+    expect(readdirSync(stateDir)).toEqual([]);
   });
 
   it.each([
@@ -261,6 +305,18 @@ describe('stopDispatch (T13796)', () => {
       custom.deps,
     );
     expect(custom.runTick).toHaveBeenCalledWith('my-goal tick', STOP, 500);
+  });
+
+  it.each([
+    '-1',
+    '0',
+    'NaN',
+    'Infinity',
+  ])('uses the default deadline for invalid timeout %s', async (value) => {
+    const d = deps({ started: true, status: null, stdout: '' });
+    const result = await stopDispatch(STOP, { CLEO_GOAL_TICK_TIMEOUT_MS: value }, d.deps);
+    expect(d.runTick).toHaveBeenCalledWith(TICK, STOP, 30_000);
+    expect(JSON.parse(result.stdout).reason).toContain('30s deadline');
   });
 
   it('real processes: a missing tick fails open, a real tick answers, ask-enforce off stays silent', async () => {
