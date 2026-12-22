@@ -17,6 +17,7 @@ import {
   auditReplay,
   compareScenarios,
   computeArtifactSha256,
+  countCl100kTokens,
   percentile,
   prepareAgentMbx,
   summarize,
@@ -492,40 +493,48 @@ describe('AgentMBX sandbox isolation', () => {
       const beforeHome = snapshotTree(realHome);
       const beforeMbx = snapshotTree(trapMbxHome);
 
-      const stdout = execFileSync(
-        process.execPath,
-        [
-          BENCH_SCRIPT,
-          '--runs',
-          '2',
-          '--warmup-runs',
-          '1',
-          '--payload-bytes',
-          '128',
-          '--backlog',
-          '2',
-          '--history',
-          '4',
-        ],
-        {
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            HOME: realHome,
-            XDG_CONFIG_HOME: join(realHome, '.config'),
-            XDG_DATA_HOME: join(realHome, '.local', 'share'),
-            XDG_STATE_HOME: join(realHome, '.local', 'state'),
-            XDG_CACHE_HOME: join(realHome, '.cache'),
-            MBX_HOME: trapMbxHome,
-            PATH: `${trapBinDir}:${process.env.PATH ?? ''}`,
-            AGENTMBX_CHECKOUT: checkout,
-            AGENTMBX_TEST_FORBIDDEN_HOME: resolve(realHome),
-            AGENTMBX_TEST_FORBIDDEN_MBX_HOME: resolve(trapMbxHome),
-            CLEO_RUN_CLASS: 'test-run',
-            CLEO_ADMISSION: 'test-admission-receipt-001',
+      let stdout;
+      try {
+        stdout = execFileSync(
+          process.execPath,
+          [
+            BENCH_SCRIPT,
+            '--runs',
+            '2',
+            '--warmup-runs',
+            '1',
+            '--payload-bytes',
+            '128',
+            '--backlog',
+            '2',
+            '--history',
+            '4',
+          ],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              HOME: realHome,
+              XDG_CONFIG_HOME: join(realHome, '.config'),
+              XDG_DATA_HOME: join(realHome, '.local', 'share'),
+              XDG_STATE_HOME: join(realHome, '.local', 'state'),
+              XDG_CACHE_HOME: join(realHome, '.cache'),
+              MBX_HOME: trapMbxHome,
+              PATH: `${trapBinDir}:${process.env.PATH ?? ''}`,
+              AGENTMBX_CHECKOUT: checkout,
+              AGENTMBX_TEST_FORBIDDEN_HOME: resolve(realHome),
+              AGENTMBX_TEST_FORBIDDEN_MBX_HOME: resolve(trapMbxHome),
+              CLEO_RUN_CLASS: 'test-run',
+              CLEO_ADMISSION: 'test-admission-receipt-001',
+            },
           },
-        },
-      );
+        );
+      } catch (error) {
+        throw new Error(
+          `full benchmark failed: stdout=${error?.stdout ?? ''}; stderr=${error?.stderr ?? ''}`,
+          { cause: error },
+        );
+      }
 
       expect(existsSync(trapCallLog)).toBe(false);
       expect(snapshotTree(realHome)).toEqual(beforeHome);
@@ -606,6 +615,16 @@ describe('AgentMBX replay audit', () => {
 });
 
 describe('AgentMBX baseline comparison', () => {
+  it('counts exact cl100k tokens independently per replay page in parallel', async () => {
+    const texts = ['hello', 'required-fact-1', 'group message', 'stable id retrieval'];
+    const encoding = await import('js-tiktoken').then((module) =>
+      module.getEncoding('cl100k_base'),
+    );
+    expect(await countCl100kTokens(texts)).toEqual(
+      texts.map((text) => encoding.encode(text).length),
+    );
+  });
+
   it('reports p95 and p50 changes for an identical workload', () => {
     const before = report();
     const candidate = report();
@@ -615,6 +634,28 @@ describe('AgentMBX baseline comparison', () => {
     expect(comparison.candidateP95Ms).toBe(candidate.scenarios['local-direct-cli'].latency.p95Ms);
     expect(comparison.p95Speedup).toBeGreaterThan(99.9);
     expect(comparison.p95Speedup).toBeLessThan(100.1);
+  });
+
+  it('permits an explicit transport-only comparison with per-scenario transport receipts', () => {
+    const baseline = report();
+    const candidate = report();
+    candidate.transport = 'mbxrpc1-pooled';
+    candidate.configuration.transport = 'mbxrpc1-pooled';
+    candidate.scenarios['local-direct-cli'].transport = 'mbxrpc1-pooled';
+    scaleScenario(candidate, 'local-direct-cli', 0.1);
+    const comparison = compareScenarios(baseline, candidate, {
+      allowTransportChange: true,
+    })['local-direct-cli'];
+    expect(comparison).toMatchObject({
+      baselineTransport: 'cli',
+      candidateTransport: 'mbxrpc1-pooled',
+      p95Speedup: 10,
+    });
+    candidate.configuration.runs += 1;
+    rehash(candidate);
+    expect(() => compareScenarios(baseline, candidate, { allowTransportChange: true })).toThrow(
+      'workloads differ',
+    );
   });
 
   it('refuses comparisons across transports or differing measured paths', () => {

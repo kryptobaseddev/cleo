@@ -162,6 +162,8 @@ export interface AgentMbxClient {
   holder(name: string, projectRoot: string): Promise<MbxOutcome<Required<MbxSession> | null>>;
   /** Release the mailbox a provider session holds (a lead's exit or reap, T14363). */
   release(session: Required<MbxSession>): Promise<MbxOutcome<MbxIdentityStatus>>;
+  /** Close the RPC connection when this client created or received one. */
+  close?(): Promise<void>;
 }
 
 /** Timeout for one agentmbx call; a slow or stuck call fails open (AgentMBX Dev, 2026-12-10). */
@@ -471,6 +473,10 @@ export function createAgentMbxClient(
     s ? { cli: s.cli, ...(s.session ? { session: s.session } : {}) } : {};
 
   return {
+    async close() {
+      if (rpcClient !== undefined) await rpcClient?.close?.();
+      else if (defaultRpc) await (await defaultRpc).close?.();
+    },
     async available() {
       const rpc = await resolveRpc();
       if (rpc && (await rpc.capabilities())) return true;

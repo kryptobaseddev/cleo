@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Reproducible AgentMBX CLI baseline against an isolated, leased local store.
- * The T929 socket transport is added by T15334 after its authoritative PR lands.
+ * Reproducible AgentMBX CLI baseline and pooled-RPC comparison against isolated, leased local stores.
+ * RPC covers send, inbox, and status; replay, stable-ID reads, acknowledgement, and restart stay on the CLI.
  *
  * @task T15333
+ * @task T15334
  */
 
 import { spawn } from 'node:child_process';
@@ -25,11 +26,17 @@ import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
 const FIXTURE_AGENTMBX_VERSION = '0.5.92';
+const RPC_FIXTURE_AGENTMBX_VERSION = '0.5.99';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROUND = (n) => Math.round(n * 1000) / 1000;
+const trace = (message) => {
+  if (process.env.AGENTMBX_BENCH_TRACE === '1')
+    process.stderr.write(`[agentmbx-bench] ${message}\n`);
+};
 
 /** Build an isolated subprocess environment that never inherits live HOME/XDG/MBX paths. */
 function isolatedEnv(baseHome, mbxHome, extra = {}) {
@@ -94,8 +101,34 @@ export function summarize(samples, itemCount = samples.length) {
   };
 }
 
+/** Count exact cl100k tokens per page, parallelizing large replays without joining page boundaries. */
+export async function countCl100kTokens(texts) {
+  const encoding = await import('js-tiktoken').then((module) => module.getEncoding('cl100k_base'));
+  if (texts.length < 4) return texts.map((text) => encoding.encode(text).length);
+  const size = Math.ceil(texts.length / 4);
+  const chunks = Array.from({ length: 4 }, (_, index) =>
+    texts.slice(index * size, (index + 1) * size),
+  ).filter((chunk) => chunk.length > 0);
+  const counts = await Promise.all(
+    chunks.map(
+      (chunk) =>
+        new Promise((resolveCounts, reject) => {
+          const worker = new Worker(SCRIPT_PATH, {
+            workerData: { tokenCounter: true, texts: chunk },
+          });
+          worker.once('message', resolveCounts);
+          worker.once('error', reject);
+          worker.once('exit', (code) => {
+            if (code !== 0) reject(new Error(`token counter worker exited ${code}`));
+          });
+        }),
+    ),
+  );
+  return counts.flat();
+}
+
 /** Compare identical workloads without hiding an empty or invalid candidate. */
-export function compareScenarios(baseline, candidate) {
+export function compareScenarios(baseline, candidate, { allowTransportChange = false } = {}) {
   for (const report of [baseline, candidate]) {
     if (report.valid !== true || report.schema !== SCHEMA) {
       throw new Error('both reports must be valid cleo.agentmbx-baseline/v1 results');
@@ -110,7 +143,7 @@ export function compareScenarios(baseline, candidate) {
       throw new Error('both reports must declare a consistent transport');
     }
   }
-  if (baseline.transport !== candidate.transport) {
+  if (!allowTransportChange && baseline.transport !== candidate.transport) {
     throw new Error(
       `cannot compare across transports (${baseline.transport} vs ${candidate.transport})`,
     );
@@ -119,8 +152,9 @@ export function compareScenarios(baseline, candidate) {
     const { transport, runs, payloadBytes, backlog, history, concurrency, warmupRuns, durability } =
       report.configuration ?? {};
     return {
-      transport: report.transport,
-      configurationTransport: transport,
+      ...(allowTransportChange
+        ? {}
+        : { transport: report.transport, configurationTransport: transport }),
       runs,
       payloadBytes,
       backlog,
@@ -174,6 +208,8 @@ export function compareScenarios(baseline, candidate) {
       throw new Error(`scenario ${name} has a non-positive p95`);
     }
     comparisons[name] = {
+      baselineTransport: beforeScenario.transport ?? 'cli',
+      candidateTransport: afterScenario.transport ?? 'cli',
       baselineP95Ms: before.p95Ms,
       candidateP95Ms: after.p95Ms,
       p95Speedup: Math.round((before.p95Ms / after.p95Ms) * 1000) / 1000,
@@ -314,7 +350,12 @@ function validateCoverage(report) {
     typeof report.transport !== 'string' ||
     report.transport !== configuration.transport ||
     !Object.hasOwn(configuration, 'out') ||
-    !(typeof configuration.out === 'string' || configuration.out === null)
+    !(typeof configuration.out === 'string' || configuration.out === null) ||
+    !(
+      configuration.compare === undefined ||
+      typeof configuration.compare === 'string' ||
+      configuration.compare === null
+    )
   ) {
     throw new Error('report creation, transport, and output metadata are required');
   }
@@ -529,12 +570,16 @@ function parseOptions(argv) {
     durability: 'agentmbx-default-transaction',
     transport: 'cli',
     out: null,
+    compare: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === '--out') {
       options.out = argv[++i];
       if (!options.out) throw new Error('--out needs a new output path');
+    } else if (key === '--compare') {
+      options.compare = argv[++i];
+      if (!options.compare) throw new Error('--compare needs a baseline report path');
     } else if (
       ['--runs', '--warmup-runs', '--payload-bytes', '--backlog', '--history'].includes(key)
     ) {
@@ -554,8 +599,11 @@ function parseOptions(argv) {
       if (!options.transport) throw new Error('--transport needs a transport name');
     } else throw new Error(`unknown option ${key}`);
   }
-  if (options.transport !== 'cli') {
-    throw new Error('only --transport cli is available before the T929 socket PR');
+  if (!['cli', 'mbxrpc1-pooled'].includes(options.transport)) {
+    throw new Error('--transport must be cli or mbxrpc1-pooled');
+  }
+  if (options.compare && options.transport === 'cli') {
+    throw new Error('--compare requires --transport mbxrpc1-pooled');
   }
   if (
     options.warmupRuns > 100 ||
@@ -632,7 +680,7 @@ function measuredTreeHash(root) {
 }
 
 /** Copy the declared AgentMBX package into the isolated sandbox without invoking its CLI. */
-export async function prepareAgentMbx(sandbox) {
+export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX_VERSION) {
   const checkout = process.env.AGENTMBX_CHECKOUT;
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(sandboxHome, { recursive: true });
@@ -641,24 +689,39 @@ export async function prepareAgentMbx(sandbox) {
   });
   const root = join(sandbox, 'agentmbx');
   const sourceRoot = checkout ? resolve(checkout) : root;
-  let registry = { integrity: null, shasum: null };
+  let registry = { integrity: null, shasum: null, gitHead: null };
   if (!checkout) {
     const answer = await runProcess(
       'npm',
-      ['pack', `agentmbx@${FIXTURE_AGENTMBX_VERSION}`, '--pack-destination', sandbox, '--json'],
+      ['pack', `agentmbx@${fixtureVersion}`, '--pack-destination', sandbox, '--json'],
       { env, timeoutMs: 30000 },
     );
     const [packed] = JSON.parse(answer.stdout);
     if (
-      packed?.version !== FIXTURE_AGENTMBX_VERSION ||
+      packed?.version !== fixtureVersion ||
       typeof packed.filename !== 'string' ||
       packed.filename !== basename(packed.filename)
     ) {
-      throw new Error(`npm returned an invalid agentmbx@${FIXTURE_AGENTMBX_VERSION} package`);
+      throw new Error(`npm returned an invalid agentmbx@${fixtureVersion} package`);
     }
-    registry = { integrity: packed.integrity ?? null, shasum: packed.shasum ?? null };
+    registry = {
+      integrity: packed.integrity ?? null,
+      shasum: packed.shasum ?? null,
+      gitHead: typeof packed.gitHead === 'string' ? packed.gitHead : null,
+    };
+    if (!registry.gitHead) {
+      const answer = await runProcess(
+        'npm',
+        ['view', `agentmbx@${fixtureVersion}`, 'gitHead', '--json'],
+        { env, timeoutMs: 30000 },
+      );
+      if (answer.stdout.trim()) {
+        const gitHead = JSON.parse(answer.stdout);
+        if (typeof gitHead === 'string') registry.gitHead = gitHead;
+      }
+    }
     if (!registry.integrity && !registry.shasum) {
-      throw new Error(`npm returned no package integrity for agentmbx@${FIXTURE_AGENTMBX_VERSION}`);
+      throw new Error(`npm returned no package integrity for agentmbx@${fixtureVersion}`);
     }
     mkdirSync(root, { recursive: true });
     await runProcess(
@@ -669,9 +732,9 @@ export async function prepareAgentMbx(sandbox) {
   }
   const pkgText = readFileSync(join(sourceRoot, 'package.json'), 'utf8');
   const pkg = JSON.parse(pkgText);
-  if (pkg.version !== FIXTURE_AGENTMBX_VERSION) {
+  if (pkg.version !== fixtureVersion) {
     throw new Error(
-      `private fixture setup requires AgentMBX ${FIXTURE_AGENTMBX_VERSION}; found ${pkg.version}`,
+      `private fixture setup requires AgentMBX ${fixtureVersion}; found ${pkg.version}`,
     );
   }
   if (checkout) {
@@ -691,14 +754,19 @@ export async function prepareAgentMbx(sandbox) {
     measuredTreeSha256: measuredTreeHash(root),
     registryIntegrity: registry.integrity ?? null,
     registryShasum: registry.shasum ?? null,
+    gitHead: registry.gitHead,
   };
 }
 
-async function loadFixtureModules(root, moduleDir) {
+async function loadFixtureModules(root, moduleDir, includeRelay = false) {
   const extension = moduleDir === 'dist' ? '.js' : '.ts';
   const load = (file) => import(pathToFileURL(join(root, moduleDir, file + extension)).href);
-  const [{ MbxNode }, { buildEnvelope }] = await Promise.all([load('node'), load('envelope')]);
-  return { MbxNode, buildEnvelope };
+  const [{ MbxNode }, { buildEnvelope }, relay] = await Promise.all([
+    load('node'),
+    load('envelope'),
+    includeRelay ? load('mcp-relay') : Promise.resolve(null),
+  ]);
+  return { MbxNode, buildEnvelope, startMcpRelay: relay?.startMcpRelay };
 }
 
 async function startMcpIdentity(home, bin, name, providerHome = join(home, '..', 'home')) {
@@ -709,6 +777,9 @@ async function startMcpIdentity(home, bin, name, providerHome = join(home, '..',
   const child = spawn(process.execPath, [bin, 'mcp'], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.on('error', (error) => {
+    stderr = `${stderr}\n${error.message}`.slice(-4000);
   });
   let buffer = '';
   let stderr = '';
@@ -799,7 +870,7 @@ async function stopMcpIdentity(client) {
 }
 
 async function providerFixture(home, bin, name) {
-  const providerHome = join(home, 'provider-home');
+  const providerHome = join(home, `provider-home-${name}`);
   const sessionId = `claude-${name}-${process.pid}`;
   mkdirSync(join(providerHome, '.claude', 'sessions'), { recursive: true });
   writeFileSync(
@@ -807,40 +878,95 @@ async function providerFixture(home, bin, name) {
     JSON.stringify({ pid: process.pid, sessionId }),
   );
   const identity = await startMcpIdentity(home, bin, name, providerHome);
+  let rpcClientPromise;
+  const rpcClient = () => {
+    rpcClientPromise ??= import(
+      pathToFileURL(
+        resolve(import.meta.dirname, '../../packages/core/dist/orchestrate/agentmbx-rpc.js'),
+      ).href
+    ).then(({ createMbxRpcClient }) =>
+      createMbxRpcClient({ socketPath: join(home, 'mcp.sock'), timeoutMs: 8000 }),
+    );
+    return rpcClientPromise;
+  };
   const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
   emit({ type: 'ready', session: identity.session });
   let work = Promise.resolve();
   createInterface({ input: process.stdin }).on('line', (line) => {
     const request = JSON.parse(line);
-    if (request.type !== 'cli') return;
+    if (request.type !== 'cli' && request.type !== 'rpc') return;
     work = work.then(async () => {
       if (request.session !== identity.session) {
         emit({ type: 'hook-result', id: request.id, stdout: '', stderr: 'session mismatch' });
         return;
       }
+      if (request.type === 'rpc') {
+        const started = performance.now();
+        let capabilities;
+        try {
+          const client = await rpcClient();
+          capabilities = await client.capabilities();
+          if (capabilities === null) {
+            const probe = await client.call({ verb: 'version', args: {} });
+            throw new Error(`AgentMBX RPC version failed: ${JSON.stringify(probe)}`);
+          }
+          const result = await client.call({
+            verb: request.verb,
+            args: { ...request.args, cli: 'claude', session: request.session },
+          });
+          emit({
+            type: 'hook-result',
+            id: request.id,
+            stdout: result.ok ? JSON.stringify(result.data) : '',
+            stderr: result.ok
+              ? ''
+              : `${JSON.stringify(result)}; capabilities=${JSON.stringify(capabilities)}`,
+            ms: performance.now() - started,
+          });
+        } catch (error) {
+          emit({
+            type: 'hook-result',
+            id: request.id,
+            stdout: '',
+            stderr: `${error instanceof Error ? error.message : String(error)}; capabilities=${JSON.stringify(capabilities)}`,
+            ms: performance.now() - started,
+          });
+        }
+        return;
+      }
       const env = isolatedEnv(providerHome, home);
-      const result = await runProcess(process.execPath, [bin, ...request.args], {
-        env,
-        input: request.input,
-      });
-      emit({
-        type: 'hook-result',
-        id: request.id,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        ms: result.ms,
-      });
+      try {
+        const result = await runProcess(process.execPath, [bin, ...request.args], {
+          env,
+          input: request.input,
+        });
+        emit({
+          type: 'hook-result',
+          id: request.id,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          ms: result.ms,
+        });
+      } catch (error) {
+        emit({
+          type: 'hook-result',
+          id: request.id,
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+        });
+      }
     });
   });
   process.stdin.on('end', async () => {
     await work;
+    if (rpcClientPromise) await (await rpcClientPromise).close?.();
     await stopMcpIdentity(identity);
     process.exit(0);
   });
 }
 
 async function startProviderIdentity(home, bin, name) {
-  const providerHome = join(home, 'provider-home');
+  const providerHome = join(home, `provider-home-${name}`);
   const child = spawn(process.execPath, [SCRIPT_PATH, '--provider-fixture', home, bin, name], {
     env: isolatedEnv(providerHome, home),
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -848,6 +974,10 @@ async function startProviderIdentity(home, bin, name) {
   const pending = new Map();
   let nextId = 0;
   let stderr = '';
+  let spawnError;
+  child.once('error', (error) => {
+    spawnError = error;
+  });
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-4000);
   });
@@ -875,7 +1005,32 @@ async function startProviderIdentity(home, bin, name) {
         });
       });
       child.stdin.write(JSON.stringify({ type: 'cli', id, session, args, input }) + '\n');
-      return answer;
+      return answer.then((result) => {
+        if (!result.stdout && result.stderr) {
+          throw new Error(`provider CLI failed for ${name}: ${result.stderr}`);
+        }
+        return result;
+      });
+    },
+    rpc: (session, verb, args) => {
+      const id = ++nextId;
+      const answer = new Promise((resolveCall, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`provider RPC ${verb} timed out for ${name}`));
+        }, 10000);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolveCall(value);
+          },
+        });
+      });
+      child.stdin.write(JSON.stringify({ type: 'rpc', id, session, verb, args }) + '\n');
+      return answer.then((result) => {
+        if (result.stderr) throw new Error(`RPC ${verb} failed for ${name}: ${result.stderr}`);
+        return result;
+      });
     },
   };
   lines.on('line', (line) => {
@@ -888,6 +1043,8 @@ async function startProviderIdentity(home, bin, name) {
     }
   });
   for (let i = 0; i < 100 && provider.session === null; i += 1) {
+    if (spawnError)
+      throw new Error(`provider fixture spawn failed for ${name}: ${spawnError.message}`);
     if (child.exitCode !== null) throw new Error(`provider fixture exited: ${stderr}`);
     await new Promise((resolveWait) => setTimeout(resolveWait, 50));
   }
@@ -895,13 +1052,13 @@ async function startProviderIdentity(home, bin, name) {
   return provider;
 }
 
-async function makeFixture(modules, home, bin) {
+async function makeFixture(modules, home, bin, useRpc = false) {
   const node = new modules.MbxNode(home, { host: 'bench-local' });
   const clients = [];
   try {
     for (const name of ['sender', 'direct', 'group-a', 'group-b']) {
       clients.push(
-        name === 'direct'
+        name === 'direct' || useRpc
           ? await startProviderIdentity(home, bin, name)
           : await startMcpIdentity(home, bin, name),
       );
@@ -997,15 +1154,21 @@ function formatRecordedCommand(rawArgv) {
 }
 
 async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
-  const agentmbx = await prepareAgentMbx(sandbox);
-  const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir);
+  const useRpc = options.transport === 'mbxrpc1-pooled';
+  const agentmbx = await prepareAgentMbx(
+    sandbox,
+    useRpc ? RPC_FIXTURE_AGENTMBX_VERSION : FIXTURE_AGENTMBX_VERSION,
+  );
+  const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir, useRpc);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(home, { recursive: true });
   const env = isolatedEnv(sandboxHome, home);
   const cli = async (args, input) =>
     runProcess(process.execPath, [agentmbx.bin, ...args], { env, input });
-  const fixture = await makeFixture(modules, home, agentmbx.bin);
+  const fixture = await makeFixture(modules, home, agentmbx.bin, useRpc);
+  if (useRpc) fixture.relay = modules.startMcpRelay(fixture.node);
+  trace(`fixture ready: transport=${options.transport}`);
   const { node } = fixture;
   const sessionOf = (name) => {
     const session = fixture.clients.find((client) => client.name === name)?.session;
@@ -1014,6 +1177,11 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
   };
   const directSession = sessionOf('direct');
   const directProvider = fixture.clients.find((client) => client.name === 'direct');
+  const providerOf = (name) => {
+    const provider = fixture.clients.find((client) => client.name === name);
+    if (!provider) throw new Error(`fixture has no provider for ${name}`);
+    return provider;
+  };
   const directCli = (args, input) => directProvider.call(directSession, args, input);
   const gitEnv = isolatedEnv(sandboxHome);
   const cleoSha = (
@@ -1027,13 +1195,10 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
     env: gitEnv,
   })
     .then((result) => result.stdout.trim())
-    .catch(() => null);
+    .catch(() => agentmbx.gitHead);
   if (process.env.AGENTMBX_CHECKOUT && !agentMbxSha) {
     throw new Error('AGENTMBX_CHECKOUT must be a git checkout with a readable HEAD');
   }
-  const tokenEncoding = await import('js-tiktoken').then((module) =>
-    module.getEncoding('cl100k_base'),
-  );
   const scenarios = {};
   const record = (name, values) => {
     const warmupSamples = values.warmupSamples ?? [];
@@ -1046,6 +1211,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
           )
         : null;
     scenarios[name] = {
+      transport: values.transport ?? 'cli',
       latency,
       coldStartMs: ROUND(warmupSamples.length > 0 ? warmupSamples[0] : values.samples[0]),
       steadyState,
@@ -1070,33 +1236,52 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       sessionOf(recipient),
       '--json',
     ];
-    const result = recipient === 'direct' ? await directCli(args) : await cli(args);
+    const result = useRpc
+      ? await providerOf(recipient).rpc(sessionOf(recipient), 'inbox', {
+          as: recipient,
+          all: true,
+          newest: true,
+          limit: 50,
+        })
+      : recipient === 'direct'
+        ? await directCli(args)
+        : await cli(args);
     const parsed = JSON.parse(result.stdout);
     const rows = Array.isArray(parsed) ? parsed : parsed.messages;
     if (!Array.isArray(rows)) throw new Error(`inbox for ${recipient} returned no rows`);
     return rows.filter((row) => row.id === id);
   };
   const send = async (to, key, body) => {
-    const result = await cli([
-      'send',
-      '--as',
-      'sender',
-      '--to',
-      to,
-      '--subject',
-      `baseline ${key}`,
-      '-m',
-      body,
-      '--kind',
-      'request',
-      '--idempotency-key',
-      key,
-      '--cli',
-      'claude',
-      '--session',
-      sessionOf('sender'),
-      '--json',
-    ]);
+    const subject = `baseline ${key}`;
+    const result = useRpc
+      ? await providerOf('sender').rpc(sessionOf('sender'), 'send', {
+          as: 'sender',
+          to,
+          subject,
+          body,
+          kind: 'request',
+          idempotency_key: key,
+        })
+      : await cli([
+          'send',
+          '--as',
+          'sender',
+          '--to',
+          to,
+          '--subject',
+          subject,
+          '-m',
+          body,
+          '--kind',
+          'request',
+          '--idempotency-key',
+          key,
+          '--cli',
+          'claude',
+          '--session',
+          sessionOf('sender'),
+          '--json',
+        ]);
     return { ...parseSend(result), ms: result.ms };
   };
   try {
@@ -1110,9 +1295,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       if (expectedBodies.has(id)) throw new Error(`fixture reused message id ${id}`);
       expectedBodies.set(id, body);
     };
-    const directStatus = JSON.parse(
-      (
-        await directCli([
+    const directStatusResult = useRpc
+      ? await directProvider.rpc(directSession, 'status', {})
+      : await directCli([
           'status',
           '--cli',
           'claude',
@@ -1121,9 +1306,8 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
           '--json',
           '--schema',
           'mbx.status/v1',
-        ])
-      ).stdout,
-    );
+        ]);
+    const directStatus = JSON.parse(directStatusResult.stdout);
     const directName = directStatus.identity?.name ?? directStatus.agent;
     if (directName !== 'direct') {
       throw new Error(
@@ -1135,6 +1319,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
     ]) {
+      trace(`${name}: begin`);
       const warmupSamples = [];
       for (let w = 0; w < options.warmupRuns; w += 1) {
         const sent = await send(to, `${name}:warmup:${w}:${randomUUID()}`, payload);
@@ -1191,6 +1376,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
         throw new Error(`${name} idempotency failed`);
       const cpuUsed = process.cpuUsage(cpu);
       record(name, {
+        transport: useRpc ? options.transport : 'cli',
         samples,
         warmupSamples,
         counters: {
@@ -1216,7 +1402,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       });
     }
 
+    trace('direct/group complete; seeding backlog');
     seedHistory(node, modules, expectDirect, 0, options.backlog, payload);
+    trace('backlog seeded');
     for (const [name, args] of [
       [
         'inbox-1k-unread-cli',
@@ -1236,16 +1424,29 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
         ],
       ],
     ]) {
+      const invoke = () => {
+        if (!useRpc) return directCli(args);
+        return name === 'inbox-1k-unread-cli'
+          ? directProvider.rpc(directSession, 'inbox', { as: 'direct' })
+          : directProvider.rpc(directSession, 'status', {});
+      };
       const warmupSamples = [];
       for (let w = 0; w < options.warmupRuns; w += 1) {
-        warmupSamples.push((await directCli(args)).ms);
+        warmupSamples.push((await invoke()).ms);
       }
       const samples = [];
-      for (let i = 0; i < options.runs; i += 1) samples.push((await directCli(args)).ms);
-      record(name, { samples, warmupSamples, counters: { backlog: options.backlog } });
+      for (let i = 0; i < options.runs; i += 1) samples.push((await invoke()).ms);
+      record(name, {
+        transport: useRpc ? options.transport : 'cli',
+        samples,
+        warmupSamples,
+        counters: { backlog: options.backlog },
+      });
     }
 
+    trace('inbox/status complete; seeding history');
     seedHistory(node, modules, expectDirect, options.backlog, options.history, payload);
+    trace('history seeded; replay warm-up');
     const replayWarmupSamples = [];
     for (let w = 0; w < options.warmupRuns; w += 1) {
       const warmupResult = await directCli([
@@ -1268,7 +1469,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       replayWarmupSamples.push(warmupResult.ms);
     }
     const replaySamples = [];
-    let replayTokens = 0;
+    const replayOutputs = [];
     const replayRows = [];
     let firstPageMessages = 0;
     let cursor;
@@ -1290,7 +1491,8 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       ];
       const result = await directCli(args);
       replaySamples.push(result.ms);
-      replayTokens += tokenEncoding.encode(result.stdout).length;
+      if (replaySamples.length % 25 === 0) trace(`replay pages=${replaySamples.length}`);
+      replayOutputs.push(result.stdout);
       const page = JSON.parse(result.stdout);
       if (!Array.isArray(page.messages)) throw new Error('replay page has no messages array');
       if (replaySamples.length === 1) firstPageMessages = page.messages.length;
@@ -1303,6 +1505,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       replaySamples.length <
       Math.ceil((options.history + options.runs + options.warmupRuns + 1) / 50) + 10
     );
+    trace(`counting ${replayOutputs.length} replay pages`);
+    const replayTokens = (await countCl100kTokens(replayOutputs)).reduce((sum, n) => sum + n, 0);
+    trace('token counting complete');
     const replayAudit = auditReplay(replayRows, expectedBodies);
     if (!lastId) throw new Error('replay returned no final stable ID');
     const retrieved = await directCli([
@@ -1336,6 +1541,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       resources: { inputTokens: replayTokens, tokenizer: 'cl100k_base' },
     });
 
+    trace(`replay complete: pages=${replaySamples.length}; acknowledgement`);
     const ack = await directCli([
       'ack',
       lastId,
@@ -1413,7 +1619,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       agentmbxMeasuredTreeSha256: agentmbx.measuredTreeSha256,
       agentmbxRegistryIntegrity: agentmbx.registryIntegrity,
       agentmbxRegistryShasum: agentmbx.registryShasum,
-      fixtureApiVersion: FIXTURE_AGENTMBX_VERSION,
+      fixtureApiVersion: agentmbx.version,
       notifyConnectorPath: 'direct-mcp-and-cli-hook',
     };
     const report = {
@@ -1460,6 +1666,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
     return report;
   } finally {
     await Promise.all(fixture.clients.map((client) => stopMcpIdentity(client)));
+    fixture.relay?.stop();
     try {
       node.close();
     } catch {
@@ -1487,6 +1694,17 @@ async function main() {
     const rawArgv = process.argv.slice(2);
     options = parseOptions(rawArgv);
     const report = await runBaseline(options, rawArgv);
+    if (options.compare) {
+      const baselineText = readFileSync(resolve(options.compare), 'utf8');
+      report.comparison = {
+        baselinePath: options.compare,
+        baselineSha256: createHash('sha256').update(baselineText).digest('hex'),
+        scenarios: compareScenarios(JSON.parse(baselineText), report, {
+          allowTransportChange: true,
+        }),
+      };
+      report.provenance.artifactSha256 = computeArtifactSha256(report);
+    }
     const output = JSON.stringify(report, null, 2) + '\n';
     if (options.out) writeFileSync(resolve(options.out), output, { flag: 'wx' });
     process.stdout.write(output);
@@ -1505,4 +1723,9 @@ async function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
+if (!isMainThread && workerData?.tokenCounter === true) {
+  const encoding = await import('js-tiktoken').then((module) => module.getEncoding('cl100k_base'));
+  parentPort?.postMessage(workerData.texts.map((text) => encoding.encode(text).length));
+} else if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  await main();
+}

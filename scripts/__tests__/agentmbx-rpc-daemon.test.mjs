@@ -72,6 +72,7 @@ describe('CLEO adapter against the real T929 daemon', () => {
         const timer = setTimeout(() => child.kill('SIGKILL'), 25000);
         const [code] = await once(child, 'close');
         clearTimeout(timer);
+        if (code !== 0) throw new Error(JSON.stringify({ code, stderr, stdout }));
         expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
         expect(JSON.parse(stdout)).toMatchObject({
           ok: true,
@@ -79,6 +80,7 @@ describe('CLEO adapter against the real T929 daemon', () => {
           authRefusal: true,
           busy: true,
           disconnect: true,
+          persistentReconnect: true,
         });
       } finally {
         if (storeLocked) node.store.db.exec('ROLLBACK');

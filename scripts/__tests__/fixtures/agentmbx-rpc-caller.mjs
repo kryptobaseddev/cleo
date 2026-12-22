@@ -87,15 +87,26 @@ async function startIdentity() {
 async function disconnectingSocket() {
   const socketPath = join(home, 'disconnect.sock');
   const sockets = new Set();
-  const server = createServer((incoming) => {
+  let requests = 0;
+  const server = createServer({ allowHalfOpen: true }, (incoming) => {
     sockets.add(incoming);
     const outgoing = connect(join(home, 'mcp.sock'));
     sockets.add(outgoing);
     let input = Buffer.alloc(0);
     incoming.on('data', (chunk) => {
       input = Buffer.concat([input, chunk]);
-      if (input.indexOf(0x0a) < 0) return;
-      outgoing.end(input, () => incoming.destroy());
+      for (;;) {
+        const end = input.indexOf(0x0a);
+        if (end < 0) return;
+        const line = input.subarray(0, end + 1);
+        input = input.subarray(end + 1);
+        requests += 1;
+        if (requests === 2) outgoing.end(line, () => incoming.destroy());
+        else outgoing.end(line);
+      }
+    });
+    outgoing.on('data', (chunk) => {
+      if (requests === 1) incoming.write(chunk);
     });
     incoming.on('error', () => {});
     outgoing.on('error', () => {});
@@ -108,6 +119,7 @@ async function disconnectingSocket() {
   });
   return {
     socketPath,
+    requests: () => requests,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise((resolveClose) => server.close(resolveClose));
@@ -137,6 +149,8 @@ try {
   }, rpc);
   const selector = { cli: 'claude', session: identity.session };
   assert.equal(await client.available(), true);
+  const capabilities = await rpc.capabilities();
+  assert.ok((capabilities?.rpcRevision ?? 0) >= 1);
   const status = await client.status(selector);
   assert.equal(status.ok, true, status.ok ? undefined : status.warning);
   assert.equal(status.value.name, 'direct');
@@ -213,12 +227,27 @@ try {
     results: [{ task: 'T123', message: null }],
   });
 
+  const [parallelInbox, parallelStatus] = await Promise.all([
+    client.inbox('direct', selector),
+    client.status(selector),
+  ]);
+  assert.equal(parallelInbox.ok, true);
+  assert.equal(parallelStatus.ok, true);
+  await rpc.close?.();
+  const reconnected = await client.status(selector);
+  assert.equal(reconnected.ok, true);
+
   const proxy = await disconnectingSocket();
   try {
     const disconnectedRpc = createMbxRpcClient({
       socketPath: proxy.socketPath,
       timeoutMs: 5000,
     });
+    const disconnectedCapabilities = await disconnectedRpc.capabilities();
+    if ((disconnectedCapabilities?.rpcRevision ?? 0) < 1) {
+      const probe = await disconnectedRpc.call({ verb: 'version', args: {} });
+      throw new Error(JSON.stringify({ disconnectedCapabilities, probe }));
+    }
     const disconnected = createAgentMbxClient(
       async (args) => {
         cliCalls.push([...args]);
@@ -238,6 +267,7 @@ try {
     });
     assert.equal(interrupted.ok, false);
     assert.match(interrupted.warning, /closed|transport|returned no response/i);
+    assert.equal(proxy.requests(), 2);
     assert.deepEqual(cliCalls, []);
   } finally {
     await proxy.close();
@@ -280,6 +310,7 @@ try {
   const unlocked = parentState('unlocked');
   process.send({ action: 'unlock' });
   await unlocked;
+  await rpc.close?.();
 
   process.stdout.write(
     JSON.stringify({
@@ -289,6 +320,7 @@ try {
       authRefusal: true,
       busy: true,
       disconnect: true,
+      persistentReconnect: true,
     }) + '\n',
   );
 } finally {
