@@ -442,6 +442,12 @@ warning. Check `warnings` and use `cleo merge train` for a fresh check before
 relying on the reviewed head. Local commits may still be unpushed. The Git
 inventory flags mismatched Closes lines separately from Refs.
 
+Use `cleo session board --lead --prs` to recheck saved PR instructions.
+A saved action starts as `unknown`. An issue number stays unknown while
+other PRs in the same query can still be verified. If the head list is
+incomplete or unavailable, fetch it again before acting. A live PR status
+does not authorize a merge. The merge train still stops on GitHub API errors.
+
 `cleo merge train` previews up to three PRs concurrently and returns decisions
 in PR number order. Detailed resume uses the same preview. It can read migration
 files from the exact local commit for a same-repository PR. Branch tips and
