@@ -287,7 +287,7 @@ export const runCommand = defineCommand({
   async run({ args, rawArgs }) {
     const passthrough = args.passthrough === true;
     // Citty's automatic subcommand lookup also scans flag values and children after --.
-    if (!rawArgs.includes('--') && !passthrough && args._.length === 1) {
+    if (!rawArgs.includes('--') && !passthrough && args._.length === 1 && args._[0] === 'status') {
       await runCitty({ subCommands: { status: statusCommand } }, { rawArgs: args._ });
       return;
     }

@@ -257,6 +257,15 @@ describe('cleo run --passthrough (#1777 R7)', () => {
     }
   });
 
+  it('rejects a bare command other than status with the missing -- validation error', async () => {
+    await expect(runCitty(runCommand, { rawArgs: ['vitest'] })).rejects.toThrow('exit 6');
+    expect(JSON.parse(out.join(''))).toMatchObject({
+      success: false,
+      error: { codeName: 'E_VALIDATION', message: 'cleo run needs a command after --' },
+    });
+    expect(runGoverned).not.toHaveBeenCalled();
+  });
+
   it('keeps status after -- as the child command', async () => {
     runGoverned.mockResolvedValue(exited());
     await runCitty(runCommand, { rawArgs: ['--', 'status'] });

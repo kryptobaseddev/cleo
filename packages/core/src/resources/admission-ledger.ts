@@ -227,9 +227,9 @@ export interface ChargeObservation {
   readonly chargedBytes: number;
   /** Peak tree memory so far, including physical footprint when available. */
   readonly rssBytes: number;
-  /** Positive samples of this run. A single reading cannot lower a reservation. */
+  /** Positive, swap-aware samples of this run. */
   readonly samples?: number;
-  /** Time between the first and latest positive samples, excluding queue time. */
+  /** Running time between footprint samples, excluding queue time and pauses. */
   readonly observedMs?: number;
   /** Ledger class label, for late-peaking compilers and test runners. */
   readonly label?: string;
@@ -2706,9 +2706,11 @@ export interface AdmissionGrant {
   readonly admittedBy?: 'idle' | 'latch';
   /**
    * Report tree memory to adjust the reservation against the running peak.
+   * Supply elapsed running time only for a complete physical footprint.
+   * RSS alone can raise the reservation but cannot lower it.
    * Absent or a no-op on a pass-through grant.
    */
-  observeRss?(rssBytes: number): void;
+  observeRss?(rssBytes: number, footprintRunMs?: number): void;
   /**
    * Drain queued updates and give the share back within the cleanup bound.
    * On timeout the retry, or the reaper after process exit, owns retirement.
@@ -3847,13 +3849,13 @@ function holdGrant(
   // T14116: what the run's tree measured, and the charge it holds now.
   let peakBytes = 0;
   let samples = 0;
-  let firstSampleMs: number | undefined;
+  let firstFootprintRunMs: number | undefined;
   // Keep historical charges and a restored plan as floors for the rest of the run.
   let canShrink = entry.planBytes === undefined && entry.footprintBytes > LIGHT_FOOTPRINT_BYTES;
   let chargedBytes = entry.footprintBytes;
   let writtenBytes = entry.footprintBytes;
   const measured = (e: LedgerEntry): LedgerEntry =>
-    samples > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
+    peakBytes > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
   const timer = setInterval(() => {
     update((e) => measured({ ...e, heartbeatAtMs: now() }));
   }, LEDGER_HEARTBEAT_MS);
@@ -3870,19 +3872,22 @@ function holdGrant(
     waitedMs,
     footprintBytes: entry.footprintBytes,
     ...(entry.admittedBy !== undefined ? { admittedBy: entry.admittedBy } : {}),
-    observeRss: (rssBytes) => {
+    observeRss: (rssBytes, footprintRunMs) => {
       if (released || !Number.isFinite(rssBytes) || rssBytes <= 0) return;
-      const sampledAt = now();
-      firstSampleMs ??= sampledAt;
-      samples++;
       peakBytes = Math.max(peakBytes, rssBytes);
+      let observedMs = 0;
+      if (canShrink && footprintRunMs !== undefined && Number.isFinite(footprintRunMs)) {
+        firstFootprintRunMs ??= footprintRunMs;
+        samples++;
+        observedMs = footprintRunMs - firstFootprintRunMs;
+      }
       const next = nextCharge({
         planBytes: entry.planBytes ?? entry.footprintBytes,
         chargedBytes,
         rssBytes: peakBytes,
         samples,
         label: entry.label,
-        observedMs: canShrink ? sampledAt - firstSampleMs : 0,
+        observedMs,
       });
       if (next !== null) {
         chargedBytes = next;

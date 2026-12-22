@@ -1437,7 +1437,7 @@ describe('a run is admitted at its measured charge; a climb past it restores the
       const observe = held.grant.observeRss;
       if (!observe) throw new Error('expected a measured grant');
       for (const invalid of [Number.NaN, -1, 0, Infinity]) observe(invalid);
-      observe(0.8 * GIB);
+      observe(0.8 * GIB, 0);
       expect(
         nextCharge({
           planBytes: 24 * GIB,
@@ -1447,10 +1447,10 @@ describe('a run is admitted at its measured charge; a climb past it restores the
         }),
       ).toBeNull();
       now += 10_000;
-      observe(0.4 * GIB);
+      observe(0.4 * GIB, 10_000);
       expect(readLedger(dir)[1]?.state).toBe('waiting');
       now += 110_000;
-      observe(0.4 * GIB);
+      observe(0.4 * GIB, 120_000);
       const status = () => {
         const [holder] = readLedger(dir);
         return holder && entryCharge(holder);
@@ -1615,6 +1615,34 @@ describe('admit (one ledger, real critical section)', () => {
   // No live `top`/`ps`/memory/pid reads in these tests: every reader is injected (T15301).
   const base = { ...injectedReaders, capacityBytes, sample: calm, pollMs: 5 };
 
+  it('RSS alone cannot start or finish a reduction window, but can raise a reservation', async () => {
+    let now = Date.now();
+    const sample = vi.fn(calm);
+    const held = await admit(
+      { label: 'run:test-run', footprintBytes: capacityBytes },
+      { ...base, dir, wait: false, sample, now: () => now },
+    );
+    if (!held.admitted) throw new Error('expected admission');
+    try {
+      const observe = held.grant.observeRss;
+      if (!observe) throw new Error('expected a measured grant');
+      observe(GIB);
+      now += 120_000;
+      observe(GIB, 120_000);
+      now += 5000;
+      observe(GIB, 125_000);
+      now += 120_000;
+      observe(GIB);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(sample).toHaveBeenCalledTimes(1); // Admission only, no recharge.
+      expect(readLedger(dir).map(entryCharge)).toMatchObject([{ chargedBytes: capacityBytes }]);
+      observe(12 * GIB);
+      await vi.waitFor(() => expect(readLedger(dir)[0]?.chargedBytes).toBe(12 * GIB));
+    } finally {
+      await held.grant.release();
+    }
+  });
+
   it('keeps burst room for two simultaneous rebounds while admitting a third job', async () => {
     const capacityBytes = 48 * GIB;
     let now = Date.now();
@@ -1631,7 +1659,7 @@ describe('admit (one ledger, real critical section)', () => {
     try {
       const holders = [await start(24 * GIB), await start(24 * GIB)];
       const observe = (bytes: number) => {
-        for (const holder of holders) holder.observeRss?.(bytes);
+        for (const holder of holders) holder.observeRss?.(bytes, now);
       };
       observe(8 * GIB);
       now += 120_000;
@@ -1692,9 +1720,9 @@ describe('admit (one ledger, real critical section)', () => {
     try {
       await vi.waitFor(() => expect(readLedger(dir)[1]?.state).toBe('waiting'));
       sample.mockReturnValueOnce(pending.promise);
-      held.grant.observeRss?.(0.5 * GIB);
+      held.grant.observeRss?.(0.5 * GIB, 0);
       now += 120_000;
-      held.grant.observeRss?.(0.5 * GIB);
+      held.grant.observeRss?.(0.5 * GIB, 120_000);
       await vi.waitFor(() => expect(sample).toHaveBeenCalledTimes(2));
       held.grant.observeRss?.(4 * GIB);
       pending.resolve(sampleAt(0));
