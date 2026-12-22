@@ -3,7 +3,7 @@
  * @task T15426
  */
 import { hash } from 'node:crypto';
-import { isSettledChild, TASK_STATUSES, type TasksUpdateQueryParams } from '@cleocode/contracts';
+import type { TasksUpdateQueryParams } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -16,6 +16,7 @@ import type {
   ResumeProjectAnchors,
   ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
+import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
