@@ -1730,6 +1730,10 @@ function cleanHandoff(handoff: HandoffData): HandoffData {
       delete cleaned[key];
     }
   }
+  // Never inherit a claim of live verification from stored session text.
+  delete cleaned['actionPrStatus'];
+  if (handoff.nextAction || handoff.continuation?.nextActions?.length)
+    cleaned['actionPrStatus'] = 'unknown';
   return cleaned as unknown as HandoffData;
 }
 

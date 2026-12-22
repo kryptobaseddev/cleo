@@ -376,6 +376,7 @@ describe('shared task handoff (T14961)', () => {
       agent: 'same-provider',
       note: 'current revision',
       nextAction: 'Check the queue',
+      actionPrStatus: 'unknown',
       continuation: { blockers: ['Await consent'] },
     });
     expect(handoff.nextSuggested).toEqual(['T102']);

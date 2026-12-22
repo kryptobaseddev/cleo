@@ -74,6 +74,79 @@ export function readLeadHandoff(
   return engineSuccess(saved);
 }
 
+// A successful empty connection and an incomplete response must never be
+// confused. Query the count and the heads together, without bodies or cache.
+const liveRepository = z.object({
+  errors: z.never().optional(),
+  data: z.object({
+    repository: z.object({
+      id: nonblank,
+      pullRequests: z.object({
+        totalCount: z.number().int().nonnegative(),
+        pageInfo: z.object({ hasNextPage: z.literal(false) }),
+        nodes: z.array(z.object({ number, headRefOid: revision })),
+      }),
+    }),
+  }),
+});
+
+/** Read one bounded, complete open-head set for this project's evidence repository. */
+export async function readLeadPrHeads(projectRoot: string) {
+  try {
+    const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
+    const { MERGE_TRAIN_PR_LIMIT, runMergeTrainGh } = await import('../tasks/merge-train.js');
+    const out = await runMergeTrainGh(
+      [
+        'api',
+        'graphql',
+        '-F',
+        'owner={owner}',
+        '-F',
+        'name={repo}',
+        '-F',
+        `limit=${MERGE_TRAIN_PR_LIMIT}`,
+        '-f',
+        'query=query($owner:String!, $name:String!, $limit:Int!) { repository(owner:$owner, name:$name){id pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}}}',
+      ],
+      resolveEvidenceExecutionRoot(projectRoot),
+      { timeoutMs: 5000 },
+    );
+    const {
+      id,
+      pullRequests: { nodes, totalCount },
+    } = liveRepository.parse(JSON.parse(out)).data.repository;
+    if (nodes.length !== totalCount || totalCount > MERGE_TRAIN_PR_LIMIT) return null;
+    nodes.sort((a, b) => a.number - b.number);
+    if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
+    return { id, nodes };
+  } catch {
+    // API diagnostics may contain private repository or account details.
+    return null;
+  }
+}
+
+/** Compare one unambiguous structured queue among the visible roots. Never parse PRs from prose. */
+export function compareLeadQueue(
+  notes: ReadonlyMap<string, string>,
+  live: NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>,
+): 'unknown' | 'differs' | 'matches' {
+  let saved: z.infer<typeof queueNote> | undefined;
+  for (const note of notes.values()) {
+    const value = noteValue(note);
+    if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    const parsed = queueNote.safeParse(value);
+    if (saved || !parsed.success) return 'unknown';
+    saved = parsed.data;
+  }
+  if (!saved) return 'unknown';
+  const heads = new Map(saved.openPRs.map((pr) => [pr.number, pr.head]));
+  if (heads.size !== saved.openPRs.length) return 'unknown';
+  return heads.size === live.nodes.length &&
+    live.nodes.every((pr) => heads.get(pr.number) === pr.headRefOid)
+    ? 'matches'
+    : 'differs';
+}
+
 const name = z
   .string()
   .max(128)

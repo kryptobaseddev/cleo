@@ -1201,10 +1201,14 @@ export const sessionCommand = defineCommand({
       ...boardCommand,
       args: {
         ...(await import('./resume.js')).resumeCommand.args,
+        prs: {
+          type: 'boolean' as const,
+          description: 'With --lead, check open GitHub PR heads and include them in the cursor.',
+        },
         lead: {
           type: 'boolean' as const,
           description:
-            'Inspect the incumbent and latest root notes. Evidence only, no transfer. Use --no-mbx offline. Keep the result and pass --cursor <recheckCursor> to check it without repeating notes.',
+            'Inspect incumbent and root notes. No transfer. Add --prs for live open PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
         },
       },
     }),

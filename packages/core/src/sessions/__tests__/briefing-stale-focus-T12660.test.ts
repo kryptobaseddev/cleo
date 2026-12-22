@@ -95,6 +95,23 @@ describe('T12660 — briefing stale focus and handoff suggestions', () => {
     expect(briefing.warnings?.join('\n') ?? '').not.toContain('Stale focus pointer');
   });
 
+  it('T15478 never promotes a saved claim that a PR is open into live briefing evidence', async () => {
+    setupAccessor(null, true);
+    (getLastHandoff as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      sessionId: 'ses_prev',
+      handoff: {
+        nextSuggested: [],
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'verified-open',
+      },
+    });
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+    expect(briefing.lastSession?.handoff).toMatchObject({
+      nextAction: 'Merge #3277',
+      actionPrStatus: 'unknown',
+    });
+  });
+
   it('annotates handoff.nextSuggested with live status and marks done, cancelled and missing ids stale', async () => {
     setupAccessor(null, true);
     (getLastHandoff as ReturnType<typeof vi.fn>).mockResolvedValueOnce({

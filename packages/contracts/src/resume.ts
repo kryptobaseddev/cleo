@@ -652,6 +652,8 @@ export interface ProjectHandoffWorkstream {
   note: string | null;
   /** Next action, when written. */
   nextAction: string | null;
+  /** A historical action or continuation never establishes current PR state. */
+  actionPrStatus?: 'unknown';
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
   /** Suggested next tasks at the time. */
@@ -796,6 +798,8 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
+      /** No remote PR check is performed on saved prose. */
+      actionPrStatus?: 'unknown';
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */

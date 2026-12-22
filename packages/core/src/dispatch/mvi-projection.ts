@@ -943,6 +943,7 @@ function handoffPreview(handoff: Record<string, unknown>) {
     note: clip(note),
     noteChars,
     nextAction: clip(nextAction),
+    actionPrStatus: handoff['actionPrStatus'],
     nextActionChars,
     continuation: isRecord(continuation)
       ? {
@@ -1232,5 +1233,11 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   );
   if (!prior) return;
   const { sessionId, note, nextAction, continuation } = prior;
-  return { sessionId, note, nextAction, blockers: [...continuation.blockers] };
+  return {
+    sessionId,
+    note,
+    nextAction,
+    actionPrStatus: prior['actionPrStatus'],
+    blockers: [...continuation.blockers],
+  };
 }

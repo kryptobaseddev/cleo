@@ -1869,7 +1869,7 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * Read incumbent evidence and latest root notes. No transfer. Set mbx=false offline. Retain the result and pass its recheckCursor as cursor to check for changes. Omit paging, jobs and compact.
+         * Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.
          */
         lead?: boolean;
         /**
@@ -1889,7 +1889,7 @@ export type QuerySessionBoardData = {
          */
         gitPage?: boolean;
         /**
-         * Read the live GitHub merge queue by default. Set false to skip.
+         * With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.
          */
         prs?: boolean;
         /**

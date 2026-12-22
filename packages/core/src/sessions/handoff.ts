@@ -82,6 +82,8 @@ export interface HandoffData {
    * knowingly under-covers the object it names.
    */
   nextAction: string | null;
+  /** On read, saved actions carry no verified PR state. */
+  actionPrStatus?: 'unknown';
   /**
    * Length of {@link nextAction} in characters, `0` when none was set.
    *
@@ -585,6 +587,7 @@ export async function aggregateProjectHandoff(
       lastTask: handoff.lastTask ?? null,
       note,
       nextAction,
+      ...(nextAction && { actionPrStatus: 'unknown' as const }),
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
