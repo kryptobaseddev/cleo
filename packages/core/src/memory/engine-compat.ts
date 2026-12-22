@@ -918,17 +918,10 @@ export async function memoryFind(
             includeHistory: params.includeHistory,
           },
           'defer',
+          'pool',
         );
     const decisionSearch =
       brainTables?.includes('decisions') && !brainTables.includes('observations');
-    if (decisionSearch && params.agent === undefined && params.query.trim()) {
-      const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
-      await getBrainDb(root);
-      const db = getBrainNativeDb(root);
-      const observations = db ? findDecisionObservations(db, { ...params, limit: pool }) : [];
-      result.results.push(...observations);
-      result.total += observations.length;
-    }
     if (withDocs) {
       // T14197: docs are best-effort on a read; a docs store that cannot be
       // read or indexed leaves the BRAIN hits standing alone.

@@ -9,6 +9,7 @@
  * @task T5241
  */
 
+import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import { formatProjectManifest, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -647,6 +648,154 @@ describe('capture bound context', () => {
       observationType: 'decision',
       verified: false,
     };
+
+    async function projectReaders() {
+      const { Cleo } = await import('../../cleo.js');
+      const { searchBrain } = await import('../../brain-tools/brain-search.js');
+      const { searchBrainCompact } = await import('../retrieval/search.js');
+      return [
+        (p: SearchBrainCompactParams) => searchBrainCompact(project, p),
+        (p: SearchBrainCompactParams) => Cleo.forProject(project).memory.find(p),
+        async (params: SearchBrainCompactParams) =>
+          (await searchBrain.invoke({ projectRoot: project, params })).result,
+      ];
+    }
+
+    it('T15461 reopens the same scoped evidence in the SDK, direct search and agent tool', async () => {
+      const { getSessionMemoryContext } = await import('../session-memory.js');
+      const owner = await capture({
+        type: 'decision',
+        scope: 'global',
+        text: 'T4247 handover owner only.',
+      });
+      const id = await capture({
+        type: 'decision',
+        title: 'T4247',
+        text: 'Keep the handover hold for review.',
+      });
+      await capture({ type: 'discovery', text: 'T4247 handover irrelevant discovery.' });
+      const db = await native('project');
+      db.prepare('UPDATE brain_observations SET peer_id = ?, created_at = ? WHERE id = ?').run(
+        'alpha',
+        '2026-12-01 12:34:56',
+        id,
+      );
+      expect(await reopen(id, 'project')).toMatchObject({ peer_id: 'alpha', verified: 0 });
+      const readers = await projectReaders();
+      const lookup: SearchBrainCompactParams = { query, tables: ['decisions'] };
+      const hit = { ...evidence, id, _next: { fetch: `cleo memory fetch ${id}` } };
+      for (const read of readers) {
+        await closeAllDatabases();
+        _resetDualScopeDbCache();
+        expect(await read(lookup)).toMatchObject({ results: [hit], total: 1, tokensEstimated: 50 });
+        expect(await read({ ...lookup, peerId: 'beta' })).toMatchObject({ results: [] });
+        expect(await read({ ...lookup, since: '2026-12-01T12:34:57Z' })).toMatchObject({
+          results: [],
+        });
+        expect(await read({ ...lookup, dateEnd: '2026-11-30' })).toMatchObject({ results: [] });
+        expect(
+          await read({
+            ...lookup,
+            tables: ['decisions', 'observations'],
+            peerId: 'alpha',
+            includeGlobal: false,
+          }),
+        ).toMatchObject({ results: [{ id }], total: 1 });
+      }
+      expect(
+        (await getSessionMemoryContext(project, { type: 'task', rootTaskId: 'T4247' }))
+          .recentDecisions,
+      ).toEqual([]);
+      const accessor = await getBrainAccessor(project);
+      await accessor.updateObservation(id, { invalidAt: new Date().toISOString(), verified: true });
+      for (const read of readers) {
+        expect(await read(lookup)).toMatchObject({ results: [] });
+        expect(
+          await read({ ...lookup, includeHistory: true, peerId: 'alpha', includeGlobal: false }),
+        ).toMatchObject({ results: [{ ...hit, verified: true }], total: 1 });
+      }
+      expect(await memoryFind(typed, project)).toMatchObject({
+        data: { results: [{ id: owner, scope: 'global' }] },
+      });
+    });
+
+    it('T15461 keeps a formal decision first and only counts each project observation once', async () => {
+      const { awaitBackgroundOps } = await import('../../store/background-ops.js');
+      const decision = 'Keep the release gate';
+      expect(
+        (
+          await memoryDecisionStore(
+            { decision, rationale: query, confirmationState: 'accepted' },
+            project,
+          )
+        ).success,
+      ).toBe(true);
+      const id = await capture({
+        type: 'decision',
+        title: query,
+        text: 'T4247 handover alternative still under review.',
+      });
+      (await native('project'))
+        .prepare('UPDATE brain_observations SET created_at = ? WHERE id = ?')
+        .run('2099-01-01 00:00:00', id);
+      await reopen(id, 'project');
+      const params: SearchBrainCompactParams = { query, tables: ['decisions'], limit: 1 };
+      const expected = {
+        results: [{ type: 'decision', title: decision }],
+        total: 1,
+        tokensEstimated: 50,
+      };
+      const both = {
+        results: [...expected.results, { ...evidence, id }],
+        total: 2,
+        tokensEstimated: 100,
+      };
+      for (const read of await projectReaders()) {
+        expect(await read(params)).toMatchObject(expected);
+        expect(await read({ ...params, limit: 2 })).toMatchObject(both);
+        expect(await read({ ...params, peerId: 'beta', includeGlobal: false })).toMatchObject({
+          results: [],
+        });
+      }
+      await awaitBackgroundOps();
+      const rows = (await native('project'))
+        .prepare(
+          'SELECT entry_ids, tokens_used FROM brain_retrieval_log WHERE query = ? ORDER BY id',
+        )
+        .all(query);
+      expect(rows).toHaveLength(6);
+      for (const row of rows) {
+        const ids = JSON.parse(String(row.entry_ids));
+        expect(ids).toEqual(
+          row.tokens_used === 50
+            ? [expect.stringMatching(/^D/)]
+            : [expect.stringMatching(/^D/), id],
+        );
+      }
+      expect((await memoryFind(typed, project)).data).toMatchObject(both);
+    });
+
+    it('T15461 honors strict peer scope even in chronological tool reads', async () => {
+      const { searchBrain } = await import('../../brain-tools/brain-search.js');
+      expect(
+        (await memoryDecisionStore({ decision: query, rationale: 'Shared peer' }, project)).success,
+      ).toBe(true);
+      const params: SearchBrainCompactParams = {
+        query,
+        tables: ['decisions'],
+        mode: 'recency',
+        peerId: 'beta',
+      };
+      expect((await searchBrain.invoke({ projectRoot: project, params })).result.total).toBe(1);
+      expect(
+        (
+          await searchBrain.invoke({
+            projectRoot: project,
+            params: { ...params, includeGlobal: false },
+          })
+        ).result.total,
+      ).toBe(0);
+    });
 
     it('recovers a saved decision after reopen without turning it into an accepted decision', async () => {
       const id = await capture({

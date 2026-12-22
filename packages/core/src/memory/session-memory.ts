@@ -432,11 +432,16 @@ export async function getSessionMemoryContext(
       await Promise.all([
         // Decisions: scope-filtered if we have a task ID, otherwise recent
         scopeQuery
-          ? searchBrainCompact(projectRoot, {
-              query: scopeQuery,
-              limit,
-              tables: ['decisions'],
-            })
+          ? searchBrainCompact(
+              projectRoot,
+              {
+                query: scopeQuery,
+                limit,
+                tables: ['decisions'],
+              },
+              'immediate',
+              'omit',
+            )
           : Promise.resolve({
               results: [],
               total: 0,
