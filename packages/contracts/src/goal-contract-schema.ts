@@ -25,6 +25,7 @@ import {
   GOAL_AUTONOMY_LEVELS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_DELEGABLE_ACTS,
   GOAL_PRIORITIES,
 } from './goal-contract.js';
 
@@ -184,6 +185,7 @@ export const goalAutonomySchema = z.strictObject({
   on_stall: z.enum(['pause', 'continue']),
   visit_new_projects: z.literal(true).optional(),
   continue_past_budget: z.literal(true).optional(),
+  delegate: z.array(z.enum(GOAL_DELEGABLE_ACTS)).min(1).optional(),
 });
 
 /** Zod schema for a CLEO task link. */

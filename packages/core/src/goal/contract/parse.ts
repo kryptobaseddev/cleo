@@ -3,9 +3,9 @@
  * check keys, the autonomy ceiling, the CLEO block and workstreams, and the
  * lock (sha256 of the raw bytes).
  *
- * Ported verbatim from CLEO Goal (open-goal) `src/contract/parse.ts` at
- * f2c49d53ef3f1199d4e568f88eab2b0ce84983d1 (ADR-097 A1 §3, T15397). The body
- * keeps open-goal's local names through import aliases so the two stay
+ * Ported from CLEO Goal (open-goal) `src/contract/parse.ts` at
+ * f701d71732eaddc54aea8c4fde5342e1cb1a1800 (ADR-097 A1 §3, T15397, T15463).
+ * The body keeps open-goal's local names through import aliases so the two stay
  * diffable line for line; `__tests__/goal-contract-parity.test.ts` pins the
  * output byte for byte against open-goal's corpus.
  *
@@ -26,6 +26,7 @@ import type {
   GoalTaskLink as CleoTaskLink,
   GoalContract as Contract,
   GoalCriterion as Criterion,
+  GoalDelegableAct as DelegableAct,
   GoalAcRef,
   GoalContractIssue as Issue,
   GoalPriority as Priority,
@@ -39,6 +40,7 @@ import {
   GOAL_AUTONOMY_LEVELS as AUTONOMY_LEVELS,
   GOAL_CHECK_KINDS as CHECK_KINDS,
   GOAL_CLEO_GATES as CLEO_GATES,
+  GOAL_DELEGABLE_ACTS as DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS as HOST_KINDS,
   GOAL_PRIORITIES as PRIORITIES,
   GOAL_CONTRACT_SCHEMA as SCHEMA,
@@ -575,6 +577,22 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
           );
       }
   }
+  const delegate: DelegableAct[] = [];
+  if (autonomyRaw.delegate !== undefined) {
+    if (!Array.isArray(autonomyRaw.delegate))
+      err('autonomy.delegate', `delegate must be a list of ${DELEGABLE_ACTS.join(', ')}`);
+    else
+      for (const value of autonomyRaw.delegate) {
+        const v = str(value);
+        const act = DELEGABLE_ACTS.find((candidate) => candidate === v);
+        if (!act)
+          err(
+            'autonomy.delegate',
+            `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(', ')}`,
+          );
+        else if (!delegate.includes(act)) delegate.push(act);
+      }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined;
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? [])
@@ -619,6 +637,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     on_stall: onStall,
     ...(autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {}),
     ...(autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}),
+    ...(delegate.length ? { delegate } : {}),
   };
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {};
   const mode = pick<VerificationMode>(

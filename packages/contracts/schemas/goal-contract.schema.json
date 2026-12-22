@@ -754,6 +754,17 @@
         "continue_past_budget": {
           "type": "boolean",
           "const": true
+        },
+        "delegate": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "rebase",
+              "bless"
+            ]
+          }
         }
       },
       "required": [

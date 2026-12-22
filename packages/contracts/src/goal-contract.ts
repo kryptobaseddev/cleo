@@ -280,6 +280,16 @@ export const GOAL_AUTONOMY_LEVEL_POLICY: Readonly<
   full: { on_stall: 'continue', amend: ['timeout', 'budget', 'plan', 'recover'] },
 };
 
+/** Owner acts a lead may perform through `goal_manage`, in diagnostic order. */
+export const GOAL_DELEGABLE_ACTS = ['rebase', 'bless'] as const;
+
+/**
+ * An owner act delegable to a lead outside the worker's subtree. The worker
+ * and its descendants can never act as delegates. Protected changes still
+ * require a merged PR with review from outside the goal's lineage.
+ */
+export type GoalDelegableAct = (typeof GOAL_DELEGABLE_ACTS)[number];
+
 /** Owner-set autonomy policy. */
 export interface GoalAutonomy {
   /** Whether the agent may ask the owner questions mid-run (`defer` queues them). */
@@ -298,6 +308,8 @@ export interface GoalAutonomy {
   visit_new_projects?: boolean;
   /** An exhausted budget does not stop the loop (default false). */
   continue_past_budget?: boolean;
+  /** Owner act classes a non-worker lead may run (default none). */
+  delegate?: GoalDelegableAct[];
 }
 
 /** How completion is decided. */

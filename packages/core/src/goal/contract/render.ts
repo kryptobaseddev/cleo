@@ -3,9 +3,9 @@
  * (prefix cache). Per-turn state (the tail note, board line and trigger text)
  * reads run state and stays in the runtime (packages/goal).
  *
- * Ported verbatim from CLEO Goal (open-goal) `src/contract/render.ts` at
- * f2c49d53ef3f1199d4e568f88eab2b0ce84983d1 (ADR-097 A1 §3, T15397). The body
- * keeps open-goal's local names through import aliases so the two stay
+ * Ported from CLEO Goal (open-goal) `src/contract/render.ts` at
+ * f701d71732eaddc54aea8c4fde5342e1cb1a1800 (ADR-097 A1 §3, T15397, T15463).
+ * The body keeps open-goal's local names through import aliases so the two stay
  * diffable line for line; `__tests__/goal-contract-parity.test.ts` pins the
  * output byte for byte against open-goal's corpus.
  *
@@ -139,6 +139,10 @@ export function renderSystemBlock(
   if (contract.autonomy.level)
     out.push(
       `Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`,
+    );
+  if (contract.autonomy.delegate?.length)
+    out.push(
+      `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(', ')}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`,
     );
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
   out.push('</goal_contract>');
