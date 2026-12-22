@@ -2,9 +2,77 @@
  * Opt-in passive lead evidence. A lead record never licenses a transfer.
  * @task T15426
  */
+import {
+  type EngineResult,
+  engineError,
+  engineSuccess,
+} from '@cleocode/contracts/engine-result.js';
+import type { ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
+
+const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const number = z.number().int().positive().safe();
+const nonblank = z.string().regex(/\S/);
+const continuationNote = z.object({
+  leadHandoff: z
+    .object({
+      sourceTaskIds: z.tuple([nonblank, nonblank]),
+      prNumber: number,
+      receiptId: receipt,
+      revisionSha: revision,
+      blockers: z.array(nonblank),
+      savedNextAction: nonblank,
+    })
+    .strict(),
+});
+const queueNote = z.object({
+  openPRs: z.array(z.object({ number, head: revision, receiptId: receipt.optional() })),
+});
+
+// Only whole JSON notes, optionally prefixed by the stamp from tasks.update.
+// Never extract fields from prose, a preview, a previous note or model output.
+function noteValue(note?: string): unknown {
+  if (!note) return null;
+  try {
+    return JSON.parse(note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''));
+  } catch {
+    return null;
+  }
+}
+
+/** Join only the complete lead snapshot's declared task notes, without another store read. */
+export function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+): EngineResult<ResumeLeadHandoff> {
+  const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
+  if (!parsed.success)
+    // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
+    return engineError('E_VALIDATION', 'No typed handoff.', {
+      fix: 'Verify the latest leadHandoff note.',
+    });
+  const saved = parsed.data.leadHandoff;
+  const [lead, queue] = saved.sourceTaskIds;
+  const other = queueNote.safeParse(noteValue(notes.get(queue)));
+  const matches = other.success
+    ? other.data.openPRs.filter((pr) => pr.number === saved.prNumber)
+    : [];
+  if (
+    lead !== continuation ||
+    queue === lead ||
+    matches.length !== 1 ||
+    matches[0]?.receiptId !== saved.receiptId ||
+    matches[0].head !== saved.revisionSha
+  )
+    // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
+    return engineError('E_VALIDATION', 'Handoff mismatch.', {
+      fix: 'Reconcile sources, PR head and receipt.',
+    });
+  return engineSuccess(saved);
+}
 
 const name = z
   .string()

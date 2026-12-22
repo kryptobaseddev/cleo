@@ -1006,6 +1006,126 @@ describe('project anchors beyond recent sessions', () => {
     });
   });
 
+  describe('T15464 typed lead evidence', () => {
+    const head = '12ab'.repeat(10);
+    const saved = {
+      sourceTaskIds: ['T9001', 'T9002'],
+      prNumber: 430,
+      receiptId: 'Ref-0001',
+      revisionSha: head,
+      blockers: ['Review pending', 'Keep release on hold'],
+      savedNextAction: 'Check receipt  A.\nPreserve Δ.',
+    };
+    const pr = { number: 430, head, receiptId: saved.receiptId };
+    const stamp = '2026-12-22 04:32:01 UTC: ';
+    const note = (id: string, ...entries: string[]) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+        .run(JSON.stringify(entries), id);
+    const continuation = (value: Partial<typeof saved> = {}) =>
+      note('T9001', stamp + JSON.stringify({ leadHandoff: { ...saved, ...value } }));
+    const queue = (...entries: object[]) =>
+      note('T9002', stamp + JSON.stringify({ openPRs: entries }));
+    const read = () => readResumeLead(root, false);
+    const refused = async () => {
+      const board = await read();
+      expect(board.handoff).toMatchObject({ success: false, error: { fix: expect.any(String) } });
+      expect(board.handoff).not.toHaveProperty('data');
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      return board;
+    };
+    beforeEach(() => {
+      writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9002', 'T9003'] }));
+      continuation();
+      queue({ number: 401, head }, pr);
+    });
+
+    it('keeps the matching typed fields verbatim and separate from navigation and authority', async () => {
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.next).toBe('cleo session board');
+      expect(board.authority).toBe('evidence-only');
+      expect(board.recheckCursor).toBeTruthy();
+      expect((await read()).recheckCursor).toBe(board.recheckCursor);
+      continuation({ blockers: [] });
+      const changed = await read();
+      expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+      expect(changed.handoff).toEqual({ success: true, data: { ...saved, blockers: [] } });
+    });
+
+    it('refuses changed, missing and ambiguous PR evidence even when older notes matched', async () => {
+      const first = await read();
+      for (const entries of [
+        [],
+        [pr, pr],
+        [{ ...pr, head: 'f'.repeat(40) }],
+        [{ ...pr, receiptId: 'Ref-0002' }],
+        [{ number: 430, head }],
+        [{ ...pr, number: 431 }],
+      ]) {
+        queue(...entries);
+        expect((await refused()).recheckCursor).not.toBe(first.recheckCursor);
+      }
+      note('T9002', JSON.stringify({ openPRs: [pr] }), 'superseded');
+      await refused();
+      note('T9002', JSON.stringify({ openPRs: [pr] }), ' ');
+      expect((await refused()).recheckCursor).toBeNull();
+    });
+
+    it('requires distinct declared sources, an exact revision and an explicit action', async () => {
+      for (const bad of [
+        { sourceTaskIds: ['T9002', 'T9002'] },
+        { sourceTaskIds: ['T9001', 'T9001'] },
+        { sourceTaskIds: ['T9001', 'T9000'] },
+        { savedNextAction: '  ' },
+        { blockers: [''] },
+        { revisionSha: '12ab' },
+        { receiptId: '' },
+      ]) {
+        continuation(bad);
+        await refused();
+      }
+      note('T9001', 'Review 430. ' + JSON.stringify({ leadHandoff: saved }));
+      await refused();
+      continuation();
+      writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T99999'] }));
+      expect((await refused()).recheckCursor).toBeNull();
+    });
+
+    it('refuses a closed queue even when the notes have not changed', async () => {
+      const before = await read();
+      getNativeTasksDb(root)!
+        .prepare(
+          "UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id='T9002'",
+        )
+        .run();
+      const after = await refused();
+      expect(after.roots).toEqual(before.roots);
+      expect(after.recheckCursor).not.toBe(before.recheckCursor);
+    });
+
+    it('keeps a near-full board recheckable by dropping optional titles before notes', async () => {
+      note('T9003', 'x');
+      const size = Buffer.byteLength(JSON.stringify(await read()));
+      const extra = 'x'.repeat(8192 - size + 2);
+      note('T9003', extra);
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.roots[2]).toMatchObject({ id: 'T9003', note: extra });
+      expect(board.recheckCursor).toBeTruthy();
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
+    it('never truncates data or drops a note to fit the extra copy', async () => {
+      continuation({ savedNextAction: '💡'.repeat(1000) });
+      const full = await refused();
+      expect(full.roots[0]?.note).toContain('💡'.repeat(1000));
+      expect(full.recheckCursor).toBeTruthy();
+      note('T9002', '💡'.repeat(3300));
+      expect((await refused()).recheckCursor).toBeNull();
+    });
+  });
+
   it('T15446 binds the complete latest notes, manifest and counts without retaining plaintext in the cursor', async () => {
     const declaration = anchors({ rootTaskIds: ['T9002', 'T9001', 'T9003'] });
     writeProjectResumeAnchors(root, ANCHOR_PROJECT, declaration);
