@@ -11,13 +11,13 @@ NATS contributes architectural patterns, not a runtime dependency: separate ephe
 - **Source evidence:** file and symbol references in cleocode and agentmbx checkouts listed below.
 - **Maintainer evidence:** agentmbx-lead message 01MAAQQEE2TQJX7JQGACTK1TYF accepted the ownership split and supplied approximate CLI/daemon costs.
 - **Live observation:** AgentMBX 0.5.92 on macOS arm64 reported a reachable daemon, 41 relayed and 39 in-process MCP sessions, connector skew, stranded backlogs, one unreachable LAN peer, and one relay delivery awaiting receipt. `agentmbx doctor --json` exited 2 because warnings exist; this is a diagnostic observation, not a clean bill of health.
-- **Runtime performance evidence:** the unchanged local baseline and T929 checkpoint are recorded below with artifact hashes, versions, workloads, and independent review. The first attempted synthetic benchmark did not start because CLEO returned exit 75, `E_RESOURCE_EXTERNAL_PRESSURE`, after 120 seconds; later admitted runs produced the recorded results. No 100x speedup or cloud/edge result is claimed.
+- **Runtime performance evidence:** the unchanged local baseline and T929 checkpoint are recorded below with artifact hashes, versions, workloads, and independent review. The first attempted synthetic benchmark did not start because CLEO returned exit 75, `E_RESOURCE_EXTERNAL_PRESSURE`, after 120 seconds; later admitted runs produced the recorded results. The locked local direct and group results exceed 100x; cloud and two-host edge results remain unmeasured.
 
 ## Current message architecture
 
 ### Local send and persistence
 
-1. MCP `mbx_send`, CLI send, and `agentmbx/core` converge on `MbxNode.send` in agentmbx `src/node.ts`.
+1. MCP `mbx_send`, CLI send, and `agentmbx/core` converge on `MbxNode.send` in the AgentMBX node module.
 2. Routing resolves direct names, multiple recipients, `role:`, `task:`, project aliases, lead tokens, and paired hosts before the host signature is finalized.
 3. Message, local deliveries, remote outbox rows, and the optional idempotency key commit in one SQLite transaction. A duplicate key returns the original send outcome rather than creating a second message.
 4. Local delivery updates notification markers. Wake policy then uses harness hooks or MCP notifications. Informational full reads auto-ack; requests and work remain open until answered or explicitly acked.
@@ -26,7 +26,7 @@ The store is host-side and persistent. Personas survive release and subsequent c
 
 ### Daemon and harness connections
 
-The daemon listens on loopback TCP and a private Unix socket. The MCP relay in agentmbx `src/mcp-relay.ts` hosts per-session MCP servers on the daemon's store connection while session shims forward stdio over Unix sockets. The same socket already answers Claude prompt and post-tool fast paths. This is the existing architectural precedent for a CLEO request/response API.
+The daemon listens on loopback TCP and a private Unix socket. The MCP relay in the AgentMBX relay module hosts per-session MCP servers on the daemon's store connection while session shims forward stdio over Unix sockets. The same socket already answers Claude prompt and post-tool fast paths. This is the existing architectural precedent for a CLEO request/response API.
 
 The live doctor observation identifies a first-class optimization target: 39 in-process MCP servers still consume approximately 2 GiB in aggregate, while 41 sessions use the daemon relay. These are sessions whose connector predates the relay or whose harness launched `agentmbx mcp` directly. Migrating them is part of the performance and memory work, and matches the external memory pressure observed by CLEO. Performance and conformance fixtures must record connector version and path rather than assuming all sessions use the daemon.
 
@@ -55,7 +55,7 @@ T15265's ten sequential MBX calls describe installed CLEO 2026.12.13. Current so
 
 The LAN outbox retries due rows with backoff. After two failed LAN attempts, relay v2 persists sealed wire bytes before its first push and reuses those bytes for retries. A sender removes an outbox row only after a valid relay accept signed by the pinned relay key, then tracks delivery receipts and expiry. Receiving applies or quarantines messages, checkpoints, and acknowledges through a contiguous sequence. Epoch changes and restores cause explicit replay/re-push behavior. Delivery remains at least once and relies on idempotent application and deduplication.
 
-The stateless relay client supports cloud identities without a local AgentMBX store. CLEO's relay-direct RPC adapter pulls, opens, holds, replies, and cumulatively acknowledges through completed sequence numbers. Its mutation reply cache is process-local; the documented cross-restart mutation contract remains at least once.
+The stateless relay client supports cloud identities without a local AgentMBX store. CLEO's relay-direct RPC adapter pulls, opens, holds, replies, and cumulatively acknowledges through completed sequence numbers. PR #3436 adds durable grant and operation-result stores that preserve replay and recovery across listener restarts, including owner-certified and reusable-grant outcomes; an unresolved pending outcome fails closed without redispatch.
 
 Nexus issues identity assertions and relay grants and stores presence. It does not read sealed bodies or become the mailbox authority. CLEO host presence currently posts at 60-second intervals with a 180-second TTL. Private keys stay host-side.
 
@@ -136,7 +136,7 @@ Which changes to AgentMBX and CLEO produce verifiable improvements in delivery l
 
 ## Findings
 
-The durable store, signed envelope, relay, persona, replay, and task-coordination foundations already exist. The first measured optimization candidate is CLEO's CLI process boundary: the daemon already provides the low-latency local path needed for a versioned adapter. NATS contributes durable-consumer, bounded-pull, explicit-acknowledgement, backpressure, and outbound leaf-link patterns. Current evidence does not establish the 100x target or the 50% catch-up token reduction; both require the baseline harness defined above.
+The durable store, signed envelope, relay, persona, replay, and task-coordination foundations already exist. The first measured optimization candidate is CLEO's CLI process boundary: the daemon already provides the low-latency local path needed for a versioned adapter. NATS contributes durable-consumer, bounded-pull, explicit-acknowledgement, backpressure, and outbound leaf-link patterns. The locked local benchmark establishes more than 100x lower direct and group p95 and more than 50% fewer replay tokens. Two-host cloud/edge performance and the remaining conformance criteria stay open.
 
 ## Sources
 
@@ -152,3 +152,17 @@ The unchanged CLEO baseline is PR #3359 head 9fa9fb5c1, with artifact SHA-256 04
 T929 head 4081046e20240aa9d3cd94c401361727e32c573d also passed the isolated CLEO direct-send adapter integration with no CLI fallback; that fixture does not exercise group RPC. Its own 30-run benchmark reports RPC versus CLI p95: version 0.2/147.5 ms, identity.list 0.7/186.8 ms, agents 0.3/192.0 ms, status 51.7/187.5 ms, leased inbox 190.4/329.4 ms and leased send 168.1/406.5 ms. Thus send is 2.42x and status 3.63x, while 100x remains open. Peer lookup, ancestry/lease inspection, store/statement reuse and the send transaction are the next profiling targets.
 
 Cloud and two-host edge performance remain unmeasured; no network floor or deployment claim is inferred. The durable adapter comparison must use the unchanged baseline workload and retain full replay and recall checks.
+
+## Verified local optimization and task coordination checkpoint
+
+The checked-in candidate receipt is scripts/bench/agentmbx-rpc-0.5.104-candidate.json at PR #3441 commit 12251b680, with provenance commit 2419195f087e4c76ff6b873350950b2205bbaceb. Direct and group p95 figures use 10 runs and therefore sit close to the slowest run; replay p95 uses 201 runs. The acknowledgement check is one 166.240 ms sample and restart-recovery is one 334.797 ms sample; these count-1 observations are not percentile estimates. Its comparison baseline is scripts/bench/agentmbx-baseline.json at CLEO commit 8150f27: direct p95 344.038 ms and 5,741,700 replay tokens, distinct from the original #3359 baseline above. Against that baseline with unchanged workload and durability settings, direct p95 is 2.974 ms (115.682x lower), and group p95 is 2.588 ms versus 363.809 ms (140.575x lower). Replay p95 is 209.559 ms (4.652x lower). Replay, acknowledgement, and restart-recovery checks all ran on the CLI transport rather than RPC. Replay uses 2,750,325 cl100k tokens versus 5,741,700 (52.099% fewer), with all 10,012 stable identifiers and exact bodies passing. Throughput, p99, CPU, memory, and storage overhead remain separately recorded in the artifact rather than being averaged into the headline figures.
+
+Task coordination is implemented in PR #3436. It includes durable single-use grant consumption, restart replay, listener ownership and atomic stale recovery, full reconciliation of expired applied intents, retained-epoch and active-holder checks across guarded task/v1 writes, with applied markers on every guarded write, continued draining after task-pending rows, caller-scoped reverse-projection dedupe, local-refusal coalescing, and suppression of every dry-run response. The canonical T14981 changeset records the protocol and its verification.
+
+The Nexus mutation grant is carried only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field, with no relay-readable metadata fallback; AgentMBX PR #561 merged that parser contract. Overrides are capability-scoped: `tasks.claim:takeover` authorizes expired-lease takeover, `tasks.update:force` authorizes forced blocked/pending updates, and `tasks.unclaim:force` authorizes forced release. Takeover remains fail-closed until Nexus #147 issues `rule_id` and those exact capability strings; lead-delegated overrides also remain closed until authoritative lead registration lands. Independent AgentMBX and CLEO verdicts remain pending on the corrected heads. Four-harness adversarial coordination is recorded below; a real two-host cloud/edge run remains open because no approved second host is available. Live CLI/model evaluation is not-run.
+
+## Cross-harness adversarial coordination proof
+
+T15475 report version 1 executes the real Claude Code, OpenCode, Codex and Kimi provider adapters and MCP transports in separate OS processes against a real AgentMBX daemon, isolated CLEO stores, native identity leases and real signed grants. All four harnesses pass all seven shared scenarios: cross-harness persona refusal, clean release and restart re-claim without a task-epoch change; authorized application; duplicate and redelivery replay protection; stale-epoch refusal; signed handoff; unauthenticated-sender drop with no signed reply; and an actual SIGKILL after CLEO commits but before the operation-result audit, followed by listener restart and exactly-once applied recovery.
+
+Signed result metadata is verified, including applied handoff and E_TASK_OP_UNSUPPORTED for a role-targeted handoff. Live CLI/model execution is not-run; these are protocol and transport proofs, not model-harness evaluations. T3 Code and Antigravity remain discovery-tier, and Pi remains frozen under ADR-098. A physical two-host cloud/edge run remains open.
