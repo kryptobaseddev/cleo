@@ -1402,6 +1402,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T14981 bounded task/v1 handoff reservation',
     note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
   },
+  tasks_task_v1_outbox: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T14981 durable outbound task/v1 projection',
+    note: 'host-local sender sequences, sealed facts and delivery receipts; AgentMBX owns cross-host mailbox replication',
+  },
   tasks_task_relations: {
     class: 'portable-project',
     status: 'draft',

@@ -87,7 +87,10 @@ export interface AgentMbxRpcCoreMailbox {
       prebuilt?: undefined,
       scope?: undefined,
       once?: { key: string },
-    ): { id: string };
+    ):
+      | { id: string }
+      | { envelope: { id: string } }
+      | Promise<{ id: string } | { envelope: { id: string } }>;
   };
   /** Mailbox identity used for a signed task result. */
   selection?: { as?: string };
@@ -263,7 +266,7 @@ export function createAgentMbxCoreRpcMailbox(
         if (!mailbox.node || !mailbox.selection?.as) {
           throw new Error('task/v1 replies require the signed AgentMBX node');
         }
-        return mailbox.node.send(
+        const sent = await mailbox.node.send(
           {
             from: mailbox.selection.as,
             to: [input.to],
@@ -281,6 +284,7 @@ export function createAgentMbxCoreRpcMailbox(
           undefined,
           { key: input.idempotencyKey.slice(0, MAX_IDEMPOTENCY_KEY) },
         );
+        return { id: 'id' in sent ? sent.id : sent.envelope.id };
       }
       const sent = await mailbox.send({
         to: input.to,

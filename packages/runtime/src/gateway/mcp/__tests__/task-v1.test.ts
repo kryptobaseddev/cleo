@@ -17,6 +17,7 @@ import {
 import {
   type AgentMbxTaskModule,
   createTaskV1RpcAdapter,
+  projectTaskV1Result,
   type TaskV1Codec,
   type TaskV1ReplayStore,
 } from '../task-v1.js';
@@ -684,7 +685,7 @@ describe('task/v1 claim mapping', () => {
       node: {
         send: (draft) => {
           drafts.push(draft);
-          return { id: 'reply-1' };
+          return { envelope: { id: 'reply-1' } };
         },
       },
       inbox: () => [],
@@ -704,7 +705,7 @@ describe('task/v1 claim mapping', () => {
       holder: { agent: 'worker@host-a' },
       lease_expires_at: '2099-01-01T00:00:00.000Z',
     };
-    await box.reply({
+    const replied = await box.reply({
       to: 'worker@host-a',
       inReplyTo: 'm1',
       subject: agentmbx.taskSubject(task),
@@ -713,6 +714,7 @@ describe('task/v1 claim mapping', () => {
       metadata: { task },
       kind: 'status',
     });
+    expect(replied).toEqual({ id: 'reply-1' });
     expect(drafts).toHaveLength(1);
     expect(drafts[0]).toMatchObject({
       from: 'cleo-rpc',
@@ -763,5 +765,190 @@ describe('task/v1 claim mapping', () => {
       idempotencyKey: agentmbx.taskIdempotencyKey({ ...task, stage: 'applied' }),
     });
     expect(acked).toEqual(['m1']);
+  });
+});
+
+describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
+  function request(
+    domain: 'tasks' | 'check',
+    operation: string,
+    params: Record<string, unknown>,
+  ): DispatchRequest {
+    return {
+      gateway: operation === 'review.packet' ? 'query' : 'mutate',
+      domain,
+      operation,
+      params,
+      source: 'cli',
+      requestId: 'req-local-1',
+    };
+  }
+
+  function response(req: DispatchRequest, data: unknown, ok = true): DispatchResponse {
+    return {
+      meta: {
+        gateway: req.gateway,
+        domain: req.domain,
+        operation: req.operation,
+        timestamp: '2026-12-22T00:00:00.000Z',
+        duration_ms: 1,
+        source: req.source,
+        requestId: req.requestId,
+      },
+      success: ok,
+      ...(ok ? { data } : { error: { code: 'E_TASK_CLAIMED', message: 'refused' } }),
+    };
+  }
+
+  const claim = {
+    taskId: 'T100',
+    agentId: 'worker@host-a',
+    claim: {
+      agentId: 'worker@host-a',
+      sessionId: 'ses-worker',
+      leaseExpiresAt: '2099-01-01T01:00:00.000Z',
+      epoch: 2,
+    },
+  };
+  const cases: Array<{
+    expected: Partial<TaskV1Meta>;
+    req: DispatchRequest;
+    data: unknown;
+  }> = [
+    {
+      expected: { op: 'claim', epoch: 2, mode: 'acquire', holder: { agent: 'worker@host-a' } },
+      req: request('tasks', 'claim', { taskId: 'T100' }),
+      data: claim,
+    },
+    {
+      expected: { op: 'progress', epoch: 2 },
+      req: request('tasks', 'claim', {
+        taskId: 'T100',
+        renew: true,
+        note: 'working',
+        expectedEpoch: 2,
+      }),
+      data: claim,
+    },
+    {
+      expected: { op: 'release', epoch: 2 },
+      req: request('tasks', 'unclaim', { taskId: 'T100', expectedEpoch: 2 }),
+      data: { taskId: 'T100', released: true },
+    },
+    {
+      expected: { op: 'block', epoch: 2, blocked_by: ['T99'] },
+      req: request('tasks', 'update', {
+        taskId: 'T100',
+        status: 'blocked',
+        addDepends: ['T99'],
+        expectedEpoch: 2,
+      }),
+      data: { task: { id: 'T100', status: 'blocked' } },
+    },
+    {
+      expected: { op: 'unblock', epoch: 2 },
+      req: request('tasks', 'update', {
+        taskId: 'T100',
+        status: 'active',
+        removeDepends: ['T99'],
+        clearBlockedBy: true,
+        expectedEpoch: 2,
+      }),
+      data: { task: { id: 'T100', status: 'active' } },
+    },
+    {
+      expected: { op: 'decompose', epoch: 2, children: 1, child_ids: ['T101'] },
+      req: request('tasks', 'add-batch', {
+        defaultParent: 'T100',
+        tasks: [{ title: 'child', acceptance: [] }],
+        expectedEpoch: 2,
+      }),
+      data: { tasks: [{ task: { id: 'T101' } }] },
+    },
+    {
+      expected: { op: 'handoff', epoch: 2, to: 'reviewer@host-b' },
+      req: request('tasks', 'unclaim', {
+        taskId: 'T100',
+        reserveFor: 'reviewer@host-b',
+        expectedEpoch: 2,
+      }),
+      data: { taskId: 'T100', released: true },
+    },
+    {
+      expected: { op: 'review_request', pr: 42, head: 'a'.repeat(40), acs: ['AC1'] },
+      req: request('check', 'review.packet', { taskId: 'T100', prNumber: 42 }),
+      data: { headSha: 'a'.repeat(40), packetSha256: 'b'.repeat(64), acs: [{ alias: 'AC1' }] },
+    },
+    {
+      expected: {
+        op: 'verdict',
+        pr: 42,
+        ac: 'AC1',
+        verdict: 'met',
+        epoch: 2,
+        head: 'a'.repeat(40),
+      },
+      req: request('check', 'review.verdict', {
+        taskId: 'T100',
+        prNumber: 42,
+        ac: 'AC1',
+        verdict: 'met',
+        packetSha256: 'b'.repeat(64),
+        expectedEpoch: 2,
+      }),
+      data: { id: 'v1', headSha: 'a'.repeat(40) },
+    },
+    {
+      expected: { op: 'done', pr: 42, epoch: 2 },
+      req: request('tasks', 'complete', { taskId: 'T100', prNumber: 42, expectedEpoch: 2 }),
+      data: { task: { id: 'T100', status: 'done' } },
+    },
+  ];
+
+  it('maps and validates every task/v1 operation from a canonical local result', () => {
+    expect(cases.map((entry) => entry.expected.op).sort()).toEqual(
+      [
+        'claim',
+        'release',
+        'progress',
+        'block',
+        'unblock',
+        'decompose',
+        'handoff',
+        'review_request',
+        'verdict',
+        'done',
+      ].sort(),
+    );
+    for (const [index, entry] of cases.entries()) {
+      const projected = projectTaskV1Result(entry.req, response(entry.req, entry.data), index + 1);
+      expect(projected).toMatchObject({ ...entry.expected, task: 'T100', stage: 'applied' });
+      expect(agentmbx.buildTaskMetadata(projected as Omit<TaskV1Meta, 'v'>).task).toMatchObject(
+        entry.expected,
+      );
+    }
+  });
+
+  it('projects start/stop, refuses failed operations, and rejects malformed successes', () => {
+    const started = request('tasks', 'start', { taskId: 'T100' });
+    expect(projectTaskV1Result(started, response(started, claim), 1)).toMatchObject({
+      op: 'claim',
+      stage: 'applied',
+    });
+    const stopped = request('tasks', 'stop', { taskId: 'T100' });
+    expect(projectTaskV1Result(stopped, response(stopped, { released: true }), 1)).toMatchObject({
+      op: 'release',
+      stage: 'applied',
+    });
+    const failed = request('tasks', 'claim', { taskId: 'T100' });
+    expect(projectTaskV1Result(failed, response(failed, null, false), 1)).toMatchObject({
+      op: 'claim',
+      stage: 'refused',
+      code: 'E_TASK_CLAIMED',
+    });
+    expect(projectTaskV1Result(failed, response(failed, { taskId: 'T100' }), 1)).toBeNull();
+    const unrelated = request('tasks', 'update', { taskId: 'T100', title: 'renamed' });
+    expect(projectTaskV1Result(unrelated, response(unrelated, { task: {} }), 1)).toBeNull();
+    expect(projectTaskV1Result(failed, response(failed, claim), 0)).toBeNull();
   });
 });

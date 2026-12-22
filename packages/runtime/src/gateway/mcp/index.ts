@@ -162,6 +162,8 @@ export {
 export {
   type AgentMbxTaskModule,
   createTaskV1RpcAdapter,
+  isTaskV1ProjectionSuppressed,
+  projectTaskV1Result,
   type TaskV1Codec,
   type TaskV1ReplayStore,
   type TaskV1RpcAdapter,
@@ -169,7 +171,13 @@ export {
   type TaskV1RpcInput,
   type TaskV1RpcReply,
   taskV1CodecFrom,
+  withoutTaskV1Projection,
 } from './task-v1.js';
+export {
+  createTaskV1ProjectionEmitter,
+  emitLocalTaskV1Projection,
+  type TaskV1ProjectionEmitterOptions,
+} from './task-v1-emitter.js';
 export {
   type GatewayOperationKey,
   MCP_TOOL_PREFIX,

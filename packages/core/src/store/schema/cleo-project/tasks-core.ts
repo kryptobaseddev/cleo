@@ -16,7 +16,8 @@
  *   tasks_task_dependencies · tasks_task_relations · tasks_sessions ·
  *   tasks_session_handoff_entries · tasks_task_work_history ·
  *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
- *   tasks_task_operation_results · tasks_task_claim_reservations.
+ *   tasks_task_operation_results · tasks_task_claim_reservations ·
+ *   tasks_task_v1_outbox.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -485,6 +486,35 @@ export const taskClaimReservations = sqliteTable(
   (table) => [
     index('idx_tasks_task_claim_reservations_until').on(table.until),
     uniqueIndex('uq_tasks_task_claim_reservations_uid').on(table.uid),
+  ],
+);
+
+/** Local task/v1 facts awaiting sealed AgentMBX delivery (T14981). */
+export const taskV1Outbox = sqliteTable(
+  'tasks_task_v1_outbox',
+  {
+    /** Canonical dispatch request id; retries return the same fact. */
+    requestId: text('request_id').primaryKey(),
+    /** Bare sender mailbox whose sequence this fact uses. */
+    sender: text('sender').notNull(),
+    /** CLEO task id. */
+    taskId: text('task_id').notNull(),
+    /** Strictly increasing sender-local task sequence. */
+    seq: integer('seq').notNull(),
+    /** Complete signed task result input JSON. */
+    resultJson: text('result_json').notNull(),
+    /** ISO-8601 durable enqueue instant. */
+    createdAt: text('created_at').notNull(),
+    /** AgentMBX id after transport acceptance; null while delivery is pending. */
+    sentMessageId: text('sent_message_id'),
+  },
+  (table) => [
+    uniqueIndex('uq_tasks_task_v1_outbox_sender_task_seq').on(
+      table.sender,
+      table.taskId,
+      table.seq,
+    ),
+    index('idx_tasks_task_v1_outbox_pending').on(table.sender, table.sentMessageId, table.seq),
   ],
 );
 

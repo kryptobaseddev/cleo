@@ -49,7 +49,8 @@ function isTaskV1Meta(task: Record<string, unknown>): task is Record<string, unk
   );
 }
 
-function parseResult(value: string): TaskV1ResultMessage {
+/** Parse and validate one stored signed task/v1 result. */
+export function parseTaskV1Result(value: string): TaskV1ResultMessage {
   const parsed = JSON.parse(value) as unknown;
   if (
     !isRecord(parsed) ||
@@ -143,7 +144,7 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         )
         .get(key) as { fingerprint: string; response_json: string; expires_at: string } | undefined;
       if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
-      return { fingerprint: row.fingerprint, result: parseResult(row.response_json) };
+      return { fingerprint: row.fingerprint, result: parseTaskV1Result(row.response_json) };
     },
     async getByGrantJti(jti) {
       const { native } = await bindTasksDomain(projectRoot);
