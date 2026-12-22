@@ -101,6 +101,8 @@ export interface TaskClaimColumns {
   claimedAt: string | null;
   /** `lease_expires_at`. */
   leaseExpiresAt: string | null;
+  /** `claim_epoch`. */
+  claimEpoch: number | null;
 }
 
 /**
@@ -120,6 +122,7 @@ export function claimFromColumns(row: TaskClaimColumns): TaskClaim | undefined {
     agentId: row.claimedByAgent,
     claimedAt: row.claimedAt ?? '',
     leaseExpiresAt: row.leaseExpiresAt ?? '',
+    epoch: row.claimEpoch ?? 0,
   };
 }
 
@@ -139,6 +142,7 @@ export function claimColumnsOf(claim: TaskClaim | undefined): TaskClaimColumns {
     claimedByAgent: claim?.agentId ?? null,
     claimedAt: claim?.claimedAt ?? null,
     leaseExpiresAt: claim?.leaseExpiresAt ?? null,
+    claimEpoch: claim?.epoch ?? 0,
   };
 }
 
@@ -332,7 +336,10 @@ export function claimAllows(
   now: string,
   allowedHolders: readonly string[] = [],
   agentId: string | null = null,
+  expectedEpoch?: number,
 ): boolean {
+  // @sync-invariant task.claim.stale-epoch a mismatched expected generation is a stale writer
+  if (expectedEpoch !== undefined && (stored?.epoch ?? 0) !== expectedEpoch) return false;
   if (mode === 'force') return true;
   if (mode === 'renew' || mode === 'release') {
     return stored !== undefined && sessionId !== null && stored.sessionId === sessionId;

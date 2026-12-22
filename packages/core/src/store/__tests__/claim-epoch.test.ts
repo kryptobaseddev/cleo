@@ -1,0 +1,130 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getNativeTasksDb } from '../sqlite.js';
+import { createTestDb, type TestDbEnv } from './test-db-helper.js';
+
+const T0 = '2026-01-01T00:00:00.000Z';
+const T1 = '2026-01-01T00:01:00.000Z';
+const T2 = '2026-01-01T00:02:00.000Z';
+const T3 = '2026-01-01T00:03:00.000Z';
+const T4 = '2026-01-01T00:04:00.000Z';
+
+describe('claim epochs (T14981)', () => {
+  let env: TestDbEnv;
+
+  beforeEach(async () => {
+    env = await createTestDb();
+    await env.accessor.upsertSingleTask({
+      id: 'T1',
+      title: 'Epoch fixture',
+      status: 'pending',
+      priority: 'medium',
+      createdAt: T0,
+    });
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  it('preserves renewals, advances replacements and never resets on release', async () => {
+    const columns = getNativeTasksDb(env.tempDir)
+      .prepare('PRAGMA table_info(tasks_tasks)')
+      .all() as Array<{ name: string; dflt_value: unknown }>;
+    expect(
+      columns.some((column) => column.name === 'claim_epoch' && String(column.dflt_value) === '0'),
+    ).toBe(true);
+
+    const first = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_a',
+      agentId: null,
+      mode: 'acquire',
+      now: T0,
+    });
+    expect(first?.epoch).toBe(1);
+
+    const renewed = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_a',
+      agentId: null,
+      mode: 'renew',
+      expectedEpoch: 1,
+      now: T1,
+    });
+    expect(renewed?.epoch).toBe(1);
+
+    const replaced = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_b',
+      agentId: null,
+      mode: 'force',
+      expectedEpoch: 1,
+      now: T2,
+    });
+    expect(replaced?.epoch).toBe(2);
+
+    expect(
+      await env.accessor.unclaimTask('T1', {
+        sessionId: 'ses_b',
+        expect: {
+          sessionId: 'ses_b',
+          leaseExpiresAt: replaced?.leaseExpiresAt ?? '',
+          epoch: 1,
+        },
+      }),
+    ).toBe(false);
+
+    expect(
+      await env.accessor.unclaimTask('T1', {
+        sessionId: 'ses_b',
+        expect: {
+          sessionId: 'ses_b',
+          leaseExpiresAt: replaced?.leaseExpiresAt ?? '',
+          epoch: 2,
+        },
+      }),
+    ).toBe(true);
+
+    await expect(
+      env.accessor.claimTask('T1', {
+        sessionId: 'ses_c',
+        agentId: null,
+        mode: 'acquire',
+        expectedEpoch: 99,
+        now: T3,
+      }),
+    ).rejects.toThrow();
+
+    const reclaimed = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_c',
+      agentId: null,
+      mode: 'acquire',
+      expectedEpoch: 2,
+      now: T4,
+    });
+    expect(reclaimed?.epoch).toBe(3);
+  });
+
+  it('keeps a legacy zero epoch on renewal and advances it on replacement', async () => {
+    getNativeTasksDb(env.tempDir)
+      .prepare(
+        'UPDATE tasks_tasks SET claimed_by_session = ?, claimed_at = ?, lease_expires_at = ?, claim_epoch = 0 WHERE id = ?',
+      )
+      .run('ses_legacy', T0, '2099-01-01T00:00:00.000Z', 'T1');
+
+    const renewed = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_legacy',
+      agentId: null,
+      mode: 'renew',
+      expectedEpoch: 0,
+      now: T1,
+    });
+    expect(renewed?.epoch).toBe(0);
+
+    const replaced = await env.accessor.claimTask('T1', {
+      sessionId: 'ses_new',
+      agentId: null,
+      mode: 'force',
+      expectedEpoch: 0,
+      now: T2,
+    });
+    expect(replaced?.epoch).toBe(1);
+  });
+});

@@ -1500,6 +1500,7 @@ const CLAIM_COLUMNS = {
   claimedByAgent: schema.tasks.claimedByAgent,
   claimedAt: schema.tasks.claimedAt,
   leaseExpiresAt: schema.tasks.leaseExpiresAt,
+  claimEpoch: schema.tasks.claimEpoch,
 } as const;
 
 /**
@@ -1520,7 +1521,11 @@ function claimPredicate(guard: TaskClaimGuard, allowedHolders: readonly string[]
     guard.mode === 'take-over'
       ? or(isNull(schema.tasks.leaseExpiresAt), lte(schema.tasks.leaseExpiresAt, guard.now))
       : undefined;
-  return or(isNull(holder), mine, related, expired);
+  const base = or(isNull(holder), mine, related, expired);
+  // @sync-invariant task.claim.stale-epoch the compare-and-set refuses a stale generation
+  return guard.expectedEpoch === undefined
+    ? base
+    : and(base, eq(schema.tasks.claimEpoch, guard.expectedEpoch));
 }
 
 /** How long after a local rename a write to the old id is still read as meant for the renamed task. */
@@ -3582,6 +3587,7 @@ async function createOwnedSqliteDataAccessor(
         now,
         handoffFrom: request.handoffFrom ?? null,
         agentId: request.agentId,
+        ...(request.expectedEpoch !== undefined ? { expectedEpoch: request.expectedEpoch } : {}),
       };
       return accessor.transaction(async () => {
         const task = await accessor.loadSingleTask(taskId);
@@ -3611,6 +3617,10 @@ async function createOwnedSqliteDataAccessor(
           agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
           claimedAt: renewing && before ? before.claimedAt : now,
           leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
+          epoch:
+            request.mode === 'renew'
+              ? (before?.epoch ?? task.claimEpoch ?? 0)
+              : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
         };
         await accessor.updateTaskFields(
           taskId,
@@ -3619,6 +3629,7 @@ async function createOwnedSqliteDataAccessor(
             claimedByAgent: lease.agentId,
             claimedAt: lease.claimedAt,
             leaseExpiresAt: lease.leaseExpiresAt,
+            claimEpoch: lease.epoch,
           },
           // Renewing one's own lease is bookkeeping, not an edit: it must not
           // move the version another writer holds for --if-match.
@@ -3678,7 +3689,9 @@ async function createOwnedSqliteDataAccessor(
         const expected = release.expect;
         if (
           expected &&
-          (held.sessionId !== expected.sessionId || held.leaseExpiresAt !== expected.leaseExpiresAt)
+          (held.sessionId !== expected.sessionId ||
+            held.leaseExpiresAt !== expected.leaseExpiresAt ||
+            (expected.epoch !== undefined && (held.epoch ?? 0) !== expected.epoch))
         ) {
           return false;
         }
@@ -3686,7 +3699,12 @@ async function createOwnedSqliteDataAccessor(
           taskId,
           { claimedBySession: null, claimedByAgent: null, claimedAt: null, leaseExpiresAt: null },
           {
-            claim: { sessionId: release.sessionId, mode: release.force ? 'force' : 'release', now },
+            claim: {
+              sessionId: release.sessionId,
+              mode: release.force ? 'force' : 'release',
+              now,
+              ...(expected?.epoch !== undefined ? { expectedEpoch: expected.epoch } : {}),
+            },
             keepVersion: true,
           },
         );

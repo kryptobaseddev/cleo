@@ -254,6 +254,14 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     [],
     'claim lease timestamps are ISO-8601 (t12736)',
   ),
+  rule(
+    'task.claim.stale-epoch',
+    'T14981',
+    'tasks_tasks',
+    ['claim_epoch'],
+    ['task.claim.stale-epoch'],
+    'claim generations are monotonic per task; a stale expected epoch is refused and a release never resets it',
+  ),
   trigger(
     'task.ac-binding.unique',
     ['tasks_evidence_ac_bindings'],

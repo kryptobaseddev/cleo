@@ -194,6 +194,8 @@ export interface TaskFieldUpdates {
   claimedAt?: string | null;
   /** ISO-8601 UTC instant the lease lapses unless renewed (T12502). */
   leaseExpiresAt?: string | null;
+  /** Monotonic claim generation, incremented on acquire, take-over and force. */
+  claimEpoch?: number;
 }
 
 /**
@@ -404,6 +406,8 @@ export interface TaskClaimGuard {
    * different named agent is not the caller's own.
    */
   agentId?: string | null;
+  /** Reject the write when the stored claim generation differs. */
+  expectedEpoch?: number;
 }
 
 /**
@@ -416,6 +420,8 @@ export interface TaskClaimGeneration {
   sessionId: string;
   /** The lease expiry that was read (ISO-8601 UTC). */
   leaseExpiresAt: string;
+  /** The claim generation that was read, when epochs are supported. */
+  epoch?: number;
 }
 
 /**
@@ -434,6 +440,8 @@ export interface TaskClaimRequest {
   now?: string;
   /** A session whose live lease `acquire` may take over (spawn hand-off). */
   handoffFrom?: string | null;
+  /** Reject the claim when its stored generation differs. */
+  expectedEpoch?: number;
 }
 
 /**

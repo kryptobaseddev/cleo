@@ -208,6 +208,8 @@ export const tasksTasks = sqliteTable(
     claimedAt: text('claimed_at'),
     /** ISO-8601 UTC instant the claim lease lapses unless renewed (T12502). */
     leaseExpiresAt: text('lease_expires_at'),
+    /** Monotonic claim generation (T14981); zero for legacy claims. */
+    claimEpoch: integer('claim_epoch').notNull().default(0),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A); NULL for legacy /
      * non-agent task creates. Sentient propose / stage-drift re-ticks set it so
