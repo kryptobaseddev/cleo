@@ -1653,6 +1653,8 @@ export interface TasksUpdateQueryParams {
   notes?: string;
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
+  /** Bind the action to a separate, open task in this project when no PR is in flight. */
+  checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
   checkpointBlockers?: string[];
   labels?: string[];
@@ -2815,6 +2817,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     phase: { type: 'string' },
     notes: { type: 'string' },
     checkpointPr: { type: 'integer', minimum: 1 },
+    checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },

@@ -14,11 +14,11 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-it('T15503 discovers the original checkpoint from a cold CLI and rechecks it through MCP', async () => {
+async function checkRecovery(kind: 'pr' | 'task') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
-  const cli = (args: string[]) => {
+  const cli = (args: string[], sessionId?: string) => {
     const proc = spawnSync(
       process.execPath,
       [resolve(import.meta.dirname, '../../../../dist/cli/index.js'), ...args],
@@ -27,6 +27,7 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
         env: {
           PATH: process.env.PATH,
           HOME: home,
+          CLEO_SESSION_ID: sessionId,
           CLEO_HOME: home,
           CLEO_WARM: '0',
           CLEO_DISABLE_AUTO_SYNC: '1',
@@ -78,6 +79,7 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
       savedNextAction: 'Preserve both holds.\n' + 'Δ'.repeat(250) + ' Then verify the receipt.',
     };
     const { prNumber: number, revisionSha: head, receiptId } = leadHandoff;
+    const updatedAt = new Date().toISOString();
     const save = async (id: string, note?: string) => {
       const task: Task = {
         id,
@@ -88,16 +90,48 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
         parentId: note ? 'T800' : null,
         priority: 'medium',
         createdAt: new Date().toISOString(),
+        updatedAt,
         notes: note ? [note] : [],
       };
       await (await getTaskAccessor(root)).upsertSingleTask(task);
     };
     await save('T800');
-    await save('T802', JSON.stringify({ openPRs: [{ number, head, receiptId }] }));
-    await save('T801', JSON.stringify({ leadHandoff }));
+    await save(
+      'T802',
+      JSON.stringify({ openPRs: kind === 'pr' ? [{ number, head, receiptId }] : [] }),
+    );
+    await save('T801', kind === 'pr' ? JSON.stringify({ leadHandoff }) : 'Earlier continuation');
+    if (kind === 'task') await save('T803', 'Independent work');
     await awaitBackgroundOps();
     await closeAllDatabases();
 
+    const expected =
+      kind === 'pr'
+        ? leadHandoff
+        : {
+            kind: 'task',
+            sourceTaskIds: ['T801', 'T803'],
+            taskStatus: 'pending',
+            taskUpdatedAt: updatedAt,
+            savedNextAction: leadHandoff.savedNextAction,
+            blockers: leadHandoff.blockers,
+          };
+    if (kind === 'task') {
+      const writer = cli(['session', 'start', '--name', 'Writer', '--agent', 'writer']) as Session;
+      cli(
+        [
+          'update',
+          'T801',
+          '--checkpoint-task',
+          'T803',
+          '--note',
+          leadHandoff.savedNextAction,
+          ...leadHandoff.blockers.flatMap((hold) => ['--blocker', hold]),
+        ],
+        writer.id,
+      );
+      expect(cli(['session', 'end', '--session', writer.id])).toMatchObject({ ended: true });
+    }
     const other = cli(['session', 'start', '--name', 'Unrelated', '--agent', 'other']) as Session;
     expect(other.id).toBeTruthy();
     expect(
@@ -126,7 +160,7 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
     const first = await read();
     expect(first).toMatchObject({
       success: true,
-      data: { authority: 'evidence-only', handoff: { success: true, data: leadHandoff } },
+      data: { authority: 'evidence-only', handoff: { success: true, data: expected } },
     });
     const cursor = first.data.recheckCursor;
     expect(cursor).toMatch(/^lead\./);
@@ -139,8 +173,18 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
       success: true,
       data: { unchanged: true, authority: 'evidence-only' },
     });
-    await save('T802', JSON.stringify({ openPRs: [] }));
-    expect(await read(cursor)).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+    if (kind === 'task') {
+      const editor = cli(['session', 'start', '--name', 'Later', '--agent', 'editor']) as Session;
+      cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
+      cli(['session', 'end', '--session', editor.id]);
+      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
+        handoff: { success: false },
+      });
+    } else await save('T802', JSON.stringify({ openPRs: [] }));
+    expect(await read(cursor)).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE' },
+    });
     const changed = await read();
     expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
     expect(changed.data.handoff).not.toHaveProperty('data');
@@ -150,4 +194,15 @@ it('T15503 discovers the original checkpoint from a cold CLI and rechecks it thr
     vi.unstubAllEnvs();
     releaseScratch(root);
   }
-}, 90000);
+}
+
+it(
+  'T15503 discovers the original checkpoint from a cold CLI and rechecks it through MCP',
+  () => checkRecovery('pr'),
+  90000,
+);
+it(
+  'T15512 rechecks a task checkpoint after the writer and another worker exit',
+  () => checkRecovery('task'),
+  90000,
+);

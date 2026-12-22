@@ -22,6 +22,7 @@ import type {
   TaskStatus,
   TaskType,
 } from './index.js';
+import type { SearchBrainCompactParams } from './memory/search.js';
 import type { AdminExportParams, AdminImportParams } from './operations/admin.js';
 import type { SessionStatusParams } from './operations/session.js';
 
@@ -403,14 +404,22 @@ export interface SessionsAPI {
 export interface MemoryAPI {
   /** Record a brain observation. */
   observe(params: { text: string; title?: string; type?: BrainObservationType }): Promise<unknown>;
-  /** Find brain entries by query. */
-  find(params: {
-    /** Include partial lexical matches and label them in the result. */
-    includePartial?: boolean;
-    query: string;
-    limit?: number;
-    tables?: Array<'decisions' | 'patterns' | 'learnings' | 'observations'>;
-  }): Promise<unknown>;
+  /** Search this project's memory, including labeled evidence for decision queries. */
+  find(
+    params: Pick<
+      SearchBrainCompactParams,
+      | 'query'
+      | 'limit'
+      | 'tables'
+      | 'includePartial'
+      | 'includeHistory'
+      | 'dateStart'
+      | 'dateEnd'
+      | 'since'
+      | 'peerId'
+      | 'includeGlobal'
+    >,
+  ): Promise<unknown>;
   /** Fetch brain entries by IDs. */
   fetch(params: { ids: string[] }): Promise<unknown>;
   /** Get temporal context around an anchor entry. */

@@ -3424,10 +3424,16 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Save notes as the exact next action on the continuation task for a linked PR',
       },
       {
+        name: 'checkpointTask',
+        type: 'string',
+        required: false,
+        description: 'Save notes as the next action for a distinct open project task without a PR',
+      },
+      {
         name: 'checkpointBlockers',
         type: 'array',
         required: false,
-        description: 'Holds to retain with checkpointPr',
+        description: 'Holds to retain with checkpointPr or checkpointTask',
         cli: { flag: 'blocker' },
       },
       {
