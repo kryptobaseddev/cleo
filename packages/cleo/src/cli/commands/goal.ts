@@ -8,7 +8,8 @@
  *
  *   - `cleo goal draft <taskId> [--tasks …] [--out <path>]` — write a goal/v1
  *     draft from task acceptance criteria (T13793).
- *   - `cleo goal start <slug>` — review and start a goal from an owner terminal.
+ *   - `cleo goal start <slug>` — review and start a goal
+ *     as the owner, an orchestrator or a lead; a worker may only request one (T15448).
  *   - `cleo goal close <slug> --outcome <file>` — record a run's per-AC
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — register the CLEO Goal runtime with a
@@ -74,7 +75,8 @@ const draftCommand = defineCommand({
 const startCommand = defineCommand({
   meta: {
     name: 'start',
-    description: 'Validate, review and start a goal through CLEO Goal from an owner terminal.',
+    description:
+      'Validate, review and start a goal through CLEO Goal, as the owner, an orchestrator or a lead (a worker requests one).',
   },
   args: {
     slug: { type: 'positional', description: 'Goal slug to start' },
@@ -240,7 +242,7 @@ export const goalCommand = defineCommand({
   meta: {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it from an owner terminal, close a run, install CLEO Goal or show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
   },
   subCommands: {
     draft: draftCommand,

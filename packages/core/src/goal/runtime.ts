@@ -291,10 +291,26 @@ export function resolveGoalStartBin(projectRoot: string, slug: string): EngineRe
   });
   const state = safeParseJson<JsonLike>(probe.stdout);
   if (
+    state &&
+    typeof state === 'object' &&
+    !Array.isArray(state) &&
+    state.ok === false &&
+    typeof state.code === 'string' &&
+    typeof state.reason === 'string'
+  ) {
+    // The slug reached a current bin, which could not read this goal (E_STATE_CORRUPT, E_INTERNAL).
+    // @sync-invariant none:local-only the external runtime refused a read-only probe
+    return engineError(state.code, state.reason, {
+      exitCode: ExitCode.GENERAL_ERROR,
+      fix: `Repair the run record ocg status --json ${slug} reports, then retry.`,
+    });
+  }
+  if (
     probe.status === 0 &&
     state &&
     typeof state === 'object' &&
     !Array.isArray(state) &&
+    state.schema === 'open-goal.status/v1' &&
     state.slug === slug &&
     (state.state === 'live' || state.state === 'finished' || state.state === 'missing')
   ) {

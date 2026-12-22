@@ -1,5 +1,5 @@
-/** Owner-only terminal launch through open-goal (T15448). */
-import { execFileSync, spawnSync } from 'node:child_process';
+/** Launch a reviewed goal through open-goal for the owner, an orchestrator or a lead (T15448). */
+import { spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -11,142 +11,70 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
-import { isatty } from 'node:tty';
-import type { EngineResult, GoalRuntimeStart } from '@cleocode/contracts';
+import { isAbsolute, join } from 'node:path';
+import type {
+  EngineResult,
+  GoalRuntimeStart,
+  GoalStartProvenance,
+  GoalStartRecord,
+} from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_SLUG_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
-import { boundedExecOptions } from '@cleocode/paths';
 import { z } from 'zod';
 import { isWithin } from '../nexus/stored-roots.js';
-import { resolveSessionIdFromEnv } from '../sessions/session-id.js';
-import {
-  INIT_PROCESSES,
-  OWNER_PROCESS_SHELLS,
-  PPID_CHAIN_MAX_DEPTH,
-} from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
 import { resolveGoalStartBin } from './runtime.js';
+import type { GoalStartDecision } from './start-authority.js';
 
-const launch = { source: 'command', authority: 'guardrail' } as const;
-const agentMarker =
-  /^(?:CLEO_(?:AGENT|PARENT_SESSION|SESSION|WORKER|ORCA|SPAWN|SUPERVISOR)|ORCA|WORKER|AGENT|CLAUDECODE|CLAUDE_CODE|CODEX|KIMI|OPENCODE|GEMINI|CURSOR|AIDER|HERMES)(?:_|$)/i;
-const terminals = new Set([
-  'Terminal',
-  'iTerm2',
-  'iTermServer',
-  'ghostty',
-  'Ghostty',
-  'kitty',
-  'alacritty',
-  'wezterm-gui',
-  'xterm',
-  'gnome-terminal-',
-  'konsole',
-]);
-
-// Environment and a PTY can both be supplied by a worker. Require a complete
-// shell → terminal → init chain, using the OS ps even if PATH was replaced.
-function ownerTerminal(): boolean {
-  if (
-    !isatty(0) ||
-    !isatty(2) ||
-    resolveSessionIdFromEnv() ||
-    Object.keys(process.env).some((key) => agentMarker.test(key))
-  )
-    return false;
-  let pid = process.ppid;
-  let terminal = false;
-  for (let depth = 0; depth < PPID_CHAIN_MAX_DEPTH && pid > 1; depth++) {
-    const row = execFileSync(
-      '/bin/ps',
-      ['-ww', '-p', String(pid), '-o', 'ppid=,comm=,args='],
-      boundedExecOptions({
-        encoding: 'utf8',
-        timeout: 1000,
-        env: { LC_ALL: 'C' },
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
+/** The typed refusal of a caller with no delegation, naming how to get one. */
+function refuseUndelegated(
+  slug: string,
+  refused: Extract<GoalStartDecision, { allowed: false }>,
+): EngineResult<never> {
+  if (refused.reason === 'worker') {
+    // @sync-invariant none:local-only no runtime or synced state is touched
+    return engineError(
+      'E_GOAL_NOT_DELEGATED',
+      `Session ${refused.sessionId} is a worker: it may request a goal but not start one.`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Request it with cleo ask ${refused.taskId ?? '<taskId>'} --request '<question JSON>'; your lead or orchestrator then runs cleo goal start ${slug}`,
+      },
     );
-    const match = /^(\d+)\s+(\S+)\s+(.+)$/.exec(row.trim());
-    if (!match) return false;
-    pid = Number(match[1]);
-    const command = basename(match[2]!).replace(/^-/, '');
-    if (OWNER_PROCESS_SHELLS.has(command)) {
-      if (terminal || !/^\S+(?:\s+(?:-[il]+|--login|--interactive))*$/.test(match[3]!))
-        return false;
-    } else if (depth === 0) return false;
-    else if (terminals.has(command)) terminal = true;
-    else if (terminal ? !INIT_PROCESSES.has(command) : command !== 'login') return false;
-  }
-  return terminal && pid === 1;
-}
-
-async function ownerSession(root: string): Promise<string | null> {
-  try {
-    if (!ownerTerminal()) return null;
-    const { resolveBoundSession } = await import('../store/session-store.js');
-    const bound = await resolveBoundSession(root, undefined, { readOnly: true });
-    // An unbound owner shell has no CLEO session. Keep one runtime identity
-    // for that shell so two starts cannot evade the one-live-goal rule.
-    if (!bound) return `owner-shell-${process.ppid}`;
-    const s = bound.session;
-    if (
-      bound.via !== 'terminal' ||
-      bound.adopted ||
-      s.spawnedBySessionId ||
-      s.parentSessionId ||
-      s.agentHandle ||
-      s.agentIdentifier ||
-      s.agent ||
-      s.providerId
-    )
-      return null;
-    return s.id;
-  } catch {
-    return null;
-  }
-}
-
-function refuseLineage(root: string, slug: string): EngineResult<never> {
-  let message = 'lineage-refused: goal start requires an owner terminal outside any agent lineage.';
-  try {
-    const cleo = join(realpathSync(root), '.cleo');
-    const dir = join(cleo, 'audit');
-    if (realpathSync(cleo) !== cleo || (existsSync(dir) && realpathSync(dir) !== dir)) {
-      // @sync-invariant none:local-only never redirect the refusal journal
-      throw new Error('unsafe audit directory');
-    }
-    const event = {
-      timestamp: new Date().toISOString(),
-      type: 'lineage-refused',
-      slug: GOAL_SLUG_REGEX.test(slug) ? slug : null,
-      ...launch,
-    };
-    mkdirSync(dir, { recursive: true });
-    const fd = openSync(
-      join(dir, 'goal-start.jsonl'),
-      constants.O_APPEND |
-        constants.O_CREAT |
-        constants.O_WRONLY |
-        constants.O_NOFOLLOW |
-        constants.O_NONBLOCK,
-      0o600,
-    );
-    try {
-      appendFileSync(fd, `${JSON.stringify(event)}\n`);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    message += ' Could not append to .cleo/audit/goal-start.jsonl.';
   }
   // @sync-invariant none:local-only no runtime or synced state is touched
-  return engineError('E_GOAL_LINEAGE_REFUSED', message, {
-    exitCode: ExitCode.VALIDATION_ERROR,
-    fix: 'Have the owner run cleo goal start <slug> directly in a standalone terminal.',
-  });
+  return engineError(
+    'E_GOAL_NOT_DELEGATED',
+    refused.reason === 'unbound'
+      ? 'No active CLEO session is bound, so nothing shows who is starting this goal.'
+      : `Session ${refused.sessionId} is not recorded as the owner's, an orchestrator's or a lead's.`,
+    {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: 'A lead starts from the session cleo orchestrate lead <epicId> gave it; an orchestrator from the session it spawns workers in; the owner from cleo session start --scope global --name owner --owner',
+    },
+  );
+}
+
+/** Open the goal-start journal for appending; never through a symlink. */
+function openJournal(root: string): number {
+  const cleo = join(realpathSync(root), '.cleo');
+  const dir = join(cleo, 'audit');
+  if (realpathSync(cleo) !== cleo || (existsSync(dir) && realpathSync(dir) !== dir)) {
+    // @sync-invariant none:local-only never redirect the start journal
+    throw new Error('.cleo/audit must be a real directory inside this project');
+  }
+  mkdirSync(dir, { recursive: true });
+  return openSync(
+    join(dir, 'goal-start.jsonl'),
+    constants.O_APPEND |
+      constants.O_CREAT |
+      constants.O_WRONLY |
+      // Absent on Windows, where the flag has no equivalent.
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+    0o600,
+  );
 }
 
 function readDraft(root: string, slug: string): string {
@@ -176,19 +104,20 @@ const receipt = z.object({
   harness: z.string().min(1),
   lock: z.string(),
 }) satisfies z.ZodType<GoalRuntimeStart>;
-// One fix per typed open-goal 0.13.3 refusal code (open-goal #90).
+// One fix per refusal code of open-goal's START_JSON_CODES (open-goal #90).
 const refusalFixes: Readonly<Record<string, string>> = {
   E_SLUG: 'Check the slug with cleo goal status.',
   E_SESSION_BUSY: 'Finish or stop the goal already running in this session.',
-  E_GOAL_LIVE: 'Close the live goal with cleo goal close before starting another.',
+  E_GOAL_LIVE:
+    'Check the live run with ocg status --json <slug>; once it ends, record it with cleo goal close <slug> --outcome <file>',
   E_CONTRACT: 'Correct goal.yaml and review it again with cleo goal start.',
   E_LOCK: 'The goal changed after review; run cleo goal start again.',
   E_TRIAGE: 'Resolve the triage findings open-goal printed, then retry.',
   E_SUPERSEDES: 'Fix the supersedes field so it names a finished goal.',
-  E_WORKSPACE: 'Make the goal workspace exist and sit inside this project.',
+  E_WORKSPACE: 'Point workspace at a git work-tree root inside this project, or omit it.',
   E_REHEARSAL: 'Make the goal checks pass a rehearsal before starting.',
   E_CAPABILITY: 'Install the harness capability open-goal reported missing.',
-  E_WRITE_REFUSED: 'Make the open-goal state directory writable.',
+  E_WRITE_REFUSED: 'A newer run record exists; check ocg status --json <slug> before retrying.',
   E_INTERRUPTED: 'Check ocg status --json <slug> before retrying.',
   E_USAGE: 'Upgrade open-goal to 0.13.3 or later.',
   E_INTERNAL: 'Report the open-goal error, then check ocg status --json <slug>.',
@@ -199,13 +128,18 @@ const refusal = z.object({
   reason: z.string().min(1),
 });
 
-/** Validate and display the goal in an owner terminal before asking the runtime to start it. */
+/**
+ * Validate a goal, print its launch review and start it through the runtime,
+ * recording who started it, for whom and under which delegation.
+ *
+ * @param slug - Goal to start.
+ * @param projectRoot - Project that holds the goal.
+ * @returns The runtime's receipt with its provenance, or a typed refusal.
+ */
 export async function startGoal(
   slug: string,
   projectRoot: string,
-): Promise<EngineResult<GoalRuntimeStart & typeof launch>> {
-  const session = await ownerSession(projectRoot);
-  if (!session) return refuseLineage(projectRoot, slug);
+): Promise<EngineResult<GoalRuntimeStart & GoalStartProvenance>> {
   if (!GOAL_SLUG_REGEX.test(slug)) {
     // @sync-invariant none:input-shape never treat a slug as a path or CLI option
     return engineError(
@@ -218,10 +152,21 @@ export async function startGoal(
     );
   }
 
-  const {
-    contract: { parseContract, formatIssues },
-  } = await import('./api.js');
+  let journal: number | undefined;
   try {
+    const { resolveGoalStartAuthority } = await import('./start-authority.js');
+    const decision = await resolveGoalStartAuthority(projectRoot);
+    if (!decision.allowed) return refuseUndelegated(slug, decision);
+    const provenance: GoalStartProvenance = {
+      ...decision.authority,
+      source: 'command',
+      command: `cleo goal start ${slug}`,
+      authority: 'guardrail',
+    };
+    const session = provenance.actor.sessionId;
+    const {
+      contract: { parseContract, formatIssues },
+    } = await import('./api.js');
     const text = readDraft(projectRoot, slug);
     const { contract, lock, issues } = parseContract(text, { slug, projectRoot });
     if (!contract) {
@@ -257,32 +202,54 @@ export async function startGoal(
       });
     }
 
+    // Opened before the launch: a start that cannot be recorded does not happen.
+    journal = openJournal(projectRoot);
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
-    const result = spawnSync(bin.data, ['start', slug, '--session', session, '--json'], {
-      cwd: projectRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
+    const result = spawnSync(
+      bin.data,
+      ['start', slug, '--session', session, '--actor', session, '--json'],
+      { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+    );
     // open-goal prints exactly one JSON line on stdout; anything else is unproven.
     const lines = (result.stdout ?? '').trim().split('\n');
     const body = lines.length === 1 ? safeParseJson(lines[0]!) : null;
-    if (result.status === 0) {
-      const parsed = receipt.safeParse(body);
-      if (parsed.success && parsed.data.slug === slug && parsed.data.lock === lock)
-        return engineSuccess({ ...parsed.data, ...launch });
-    } else {
-      const parsed = refusal.safeParse(body);
-      if (parsed.success) {
-        // @sync-invariant none:local-only admission refusal from the external runtime
-        return engineError(parsed.data.code, parsed.data.reason, {
-          exitCode: ExitCode.GENERAL_ERROR,
-          fix: (
-            refusalFixes[parsed.data.code] ??
-            'Check cleo goal status and resolve the refusal before retrying.'
-          ).replace('<slug>', slug),
-        });
-      }
+    const refused = result.status === 0 ? null : refusal.safeParse(body);
+    if (refused?.success) {
+      // @sync-invariant none:local-only admission refusal from the external runtime
+      return engineError(refused.data.code, refused.data.reason, {
+        exitCode: ExitCode.GENERAL_ERROR,
+        fix: (
+          refusalFixes[refused.data.code] ??
+          'Check cleo goal status and resolve the refusal before retrying.'
+        ).replaceAll('<slug>', slug),
+      });
     }
+    const parsed = result.status === 0 ? receipt.safeParse(body) : null;
+    const run = parsed?.success ? parsed.data : null;
+    const confirmed = run !== null && run.slug === slug && run.lock === lock;
+    const entry: GoalStartRecord = {
+      timestamp: new Date().toISOString(),
+      type: confirmed ? 'started' : 'unconfirmed',
+      slug,
+      lock,
+      runId: run?.runId ?? null,
+      harness: run?.harness ?? null,
+      ...provenance,
+    };
+    try {
+      appendFileSync(journal, `${JSON.stringify(entry)}\n`);
+    } catch (error) {
+      // @sync-invariant none:local-only the run exists but its local audit line does not
+      return engineError(
+        'E_GOAL_PROVENANCE_FAILED',
+        `The goal may be running (run ${entry.runId ?? 'unknown'}), but .cleo/audit/goal-start.jsonl could not be written: ${error instanceof Error ? error.message : 'write failed'}`,
+        {
+          exitCode: ExitCode.GENERAL_ERROR,
+          fix: `Do not start it again. Check ocg status --json ${slug} and free space for .cleo/audit`,
+        },
+      );
+    }
+    if (confirmed) return engineSuccess({ ...run, ...provenance });
     // @sync-invariant none:local-only a missing or mismatched receipt cannot prove the run started
     return engineError(
       'E_GOAL_RUNTIME_FAILED',
@@ -293,14 +260,16 @@ export async function startGoal(
       },
     );
   } catch (error) {
-    // @sync-invariant none:local-only contract files or terminal unavailable
+    // @sync-invariant none:local-only contract, session store or journal unavailable
     return engineError(
       'E_GOAL_START_FAILED',
-      error instanceof Error ? error.message : 'Goal review failed.',
+      error instanceof Error ? error.message : 'Goal start failed.',
       {
         exitCode: ExitCode.GENERAL_ERROR,
-        fix: `Check the goal.yaml for ${slug} and the project goal store.`,
+        fix: `Check the goal.yaml for ${slug}, the project goal store and .cleo/audit.`,
       },
     );
+  } finally {
+    if (journal !== undefined) closeSync(journal);
   }
 }

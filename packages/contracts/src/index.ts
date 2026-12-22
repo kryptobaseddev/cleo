@@ -895,6 +895,10 @@ export type {
   GoalRuntimeRunStatus,
   GoalRuntimeStart,
   GoalRuntimeStatus,
+  GoalStartDelegationKind,
+  GoalStartProvenance,
+  GoalStartRecord,
+  GoalStartRole,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
