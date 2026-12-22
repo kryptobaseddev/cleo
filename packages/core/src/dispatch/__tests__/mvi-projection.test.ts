@@ -28,6 +28,7 @@ describe('T15483 project workstream reads on capped session start', () => {
   };
   const start = (workstreams: unknown[]) => ({
     id: 'ses_new',
+    scope: { type: 'global' },
     previousSessionId,
     previousHandoff: { note: 'Worker stopped' },
     briefing: { projectHandoff: { workstreams }, padding: '界'.repeat(12000) },
@@ -51,6 +52,28 @@ describe('T15483 project workstream reads on capped session start', () => {
     });
     expect(source).not.toHaveProperty('projectHandoffRead');
     expect(source.briefing.projectHandoff.workstreams).toHaveLength(3);
+  });
+
+  it('routes an under-cap start only to its own epic and does not alter the full workstream list', () => {
+    const other = { ...writer, sessionId: 'ses_foreign', key: 'epic:T11' };
+    const local = { ...writer, key: 'epic:T10' };
+    const source = start([other, local]);
+    const small = {
+      ...source,
+      scope: { type: 'epic', rootTaskId: 'T10' },
+      briefing: { projectHandoff: source.briefing.projectHandoff },
+    };
+    const result = capEnvelopeData(small, options);
+    expect(result.capped).toBe(false);
+    expect(result.data).toMatchObject({
+      ...small,
+      projectHandoffRead: { mcp: { arguments: { sessionId: 'ses_writer' } } },
+    });
+    for (const scope of [{ type: 'epic', epicId: 'T12' }, { type: 'epic' }, { type: 'invalid' }]) {
+      expect(capEnvelopeData({ ...small, scope }, options).data).not.toHaveProperty(
+        'projectHandoffRead',
+      );
+    }
   });
 
   it('points to blockers even when the projected workstream cannot retain the original instructions', () => {
