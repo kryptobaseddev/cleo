@@ -46,9 +46,24 @@ export async function discoverProviders(): Promise<Map<string, () => Promise<unk
     return new OpenCodeAdapter();
   });
 
+  providers.set('codex', async () => {
+    const { CodexAdapter } = await import('./providers/codex/index.js');
+    return new CodexAdapter();
+  });
+
   providers.set('cursor', async () => {
     const { CursorAdapter } = await import('./providers/cursor/index.js');
     return new CursorAdapter();
+  });
+
+  providers.set('gemini-cli', async () => {
+    const { GeminiCliAdapter } = await import('./providers/gemini-cli/index.js');
+    return new GeminiCliAdapter();
+  });
+
+  providers.set('kimi', async () => {
+    const { KimiAdapter } = await import('./providers/kimi/index.js');
+    return new KimiAdapter();
   });
 
   providers.set('pi', async () => {
