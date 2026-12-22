@@ -1,5 +1,24 @@
 # Changelog
 
+## [2026.12.18] (2026-12-22)
+
+### Added
+
+- Add versioned host capability manifests, negotiation, and adapter capability reports _(provenance: [T15452](https://github.com/kryptobaseddev/cleo/search?q=T15452&type=commits))_
+
+### Changed
+
+- Measure merged AgentMBX latency and replay optimizations against the unchanged baseline _(provenance: [T15462](https://github.com/kryptobaseddev/cleo/search?q=T15462&type=commits))_
+- Avoid repeated shared reflog walks during briefing in projects with many linked worktrees _(provenance: [T15469](https://github.com/kryptobaseddev/cleo/search?q=T15469&type=commits), [T15470](https://github.com/kryptobaseddev/cleo/search?q=T15470&type=commits))_
+- Record AgentMBX T966 statement caching and worker-hop gains with full replay recall _(provenance: [T15474](https://github.com/kryptobaseddev/cleo/search?q=T15474&type=commits))_
+
+### Fixed
+
+- Reject invalid task filters before review refresh, links or approve can silently select a wider scope _(provenance: [T15471](https://github.com/kryptobaseddev/cleo/search?q=T15471&type=commits))_
+- Retry interrupted goal checks at most twice per session and support Kimi Stop hooks in a separate project home. _(provenance: [T15445](https://github.com/kryptobaseddev/cleo/search?q=T15445&type=commits), [T15415](https://github.com/kryptobaseddev/cleo/search?q=T15415&type=commits))_
+- Preserve and validate autonomy.delegate in goal/v1 contracts _(provenance: [T15463](https://github.com/kryptobaseddev/cleo/search?q=T15463&type=commits))_
+- Compare the scripts run under dash when diagnosing a suspected resource wait cycle _(provenance: [T15472](https://github.com/kryptobaseddev/cleo/search?q=T15472&type=commits))_
+
 ## [2026.12.17] (2026-12-22)
 
 
