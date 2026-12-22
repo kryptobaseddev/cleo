@@ -18,6 +18,7 @@
  * @task T12981
  */
 
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -62,6 +63,15 @@ import {
   writeHolderRecord,
 } from '../slot-holder.js';
 import { _resetToolGroupsForTest, activeToolGroups } from '../tool-groups.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 type Level = 'ok' | 'hold' | 'backoff';
 
@@ -2202,16 +2212,59 @@ describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
     expect(notices[0]).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
   });
 
+  it.each([
+    ['linux', 'missing VmSwap'],
+    ['linux', 'vanished child'],
+    ['darwin', 'vanished child'],
+  ])('enforces the light ceiling on %s despite %s and keeps admission strict', async (platform, gap) => {
+    const GIB = 1024 ** 3;
+    const host = process.platform;
+    const observeRss = vi.fn();
+    const h = harness({
+      observeRss,
+      treeUsage: () => ({ cpuMs: 1, rssBytes: GIB, processes: 1 }),
+      onSleep: (n, hh) => n === 2 && hh.exit(0),
+    });
+    const { treeFootprint: _fake, ...deps } = h.deps;
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const swapless = gap === 'missing VmSwap';
+    vi.mocked(execFileSync).mockImplementation((file) =>
+      file === 'ps'
+        ? `500 1\n501 500\n${swapless ? '' : '502 500\n'}`
+        : `node [500]: Footprint: ${GIB} B\nnode [501]: Footprint: ${GIB} B`,
+    );
+    vi.mocked(readFileSync).mockImplementation((path, options) => {
+      if (path === '/proc/502/status') throw new Error('process exited');
+      if (path === '/proc/500/status' || path === '/proc/501/status') {
+        return `VmRSS: ${GIB / 1024} kB\n${swapless ? '' : 'VmSwap: 0 kB'}`;
+      }
+      return fs.readFileSync(path, options);
+    });
+    try {
+      Object.defineProperty(process, 'platform', { value: platform });
+      const result = await runGoverned(base(h, { cls: 'light', deps }));
+      expect(h.signals).toContainEqual([500, 'SIGTERM']);
+      expect(result).toMatchObject({
+        ceilingExceeded: { observedBytes: 2 * GIB, ceilingBytes: 1.5 * GIB },
+      });
+      expect(observeRss.mock.calls).toEqual([[GIB, undefined]]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: host });
+      vi.mocked(readFileSync).mockReset();
+      vi.mocked(execFileSync).mockReset();
+    }
+  });
+
   it('T15243 AC4: bounded --class light tree phys_footprint watchdog sends SIGTERM then SIGKILL on excess, and ignores null/within-ceiling', async () => {
     const GIB = 1024 ** 3;
     const notices: string[] = [];
     const seenReqs: AdmissionRequest[] = [];
     let tick = 0;
     const h = harness({
-      onSample: (_n, hh) => {
+      onSample: (n, hh) => {
         // Exit only after SIGKILL arrives.
         if (h.signals.some(([, s]) => s === 'SIGKILL')) hh.exit(null, 'SIGKILL');
-        else if (tick > 20) hh.exit(0);
+        else if (n > 20) hh.exit(0);
       },
     });
     h.deps = {
@@ -2231,7 +2284,8 @@ describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
           },
         };
       },
-      treeFootprint: () => {
+      treeFootprint: (_pid, _platform, purpose) => {
+        if (purpose === 'admission') return null;
         tick++;
         if (tick === 1) return null; // unknown: never kills
         if (tick === 2) return Math.round(1.2 * GIB); // under 1.5 GiB ceiling

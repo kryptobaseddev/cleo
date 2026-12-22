@@ -181,7 +181,7 @@ export interface RunGovernedDeps {
    * Linux) of the child's process tree, or `null` when unknown (T15243).
    * @defaultValue {@link processTreeFootprint}
    */
-  readonly treeFootprint?: (pid: number) => number | null;
+  readonly treeFootprint?: typeof processTreeFootprint;
   /** Whether the runner's stdin is a terminal (T14169). @defaultValue isatty(0) */
   readonly stdinIsTty?: () => boolean;
   /** Where measured charges are kept (T13921, T14281). @defaultValue `<cleoHome>/run` */
@@ -488,7 +488,7 @@ function defaultDeps(): RunGovernedDeps {
     ancestorsOf: processAncestors,
     treeUsage: processTreeUsage,
     ...(process.platform === 'darwin' || process.platform === 'linux'
-      ? { treeFootprint: (pid: number) => processTreeFootprint(pid, process.platform, 'admission') }
+      ? { treeFootprint: processTreeFootprint }
       : {}),
     chargesDir: chargesDir(),
   };
@@ -1111,7 +1111,6 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   const limits = runWatchLimits(opts.cls);
   let watch: RunWatchState = RUN_WATCH_START;
   let treeSampledAtMs = Number.NEGATIVE_INFINITY;
-  let ceilingFootprint: number | null = null;
   let peakRssBytes = 0;
   let treeSamples = 0;
   let completeFootprints = true;
@@ -1135,10 +1134,9 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     let usage: ProcessTreeUsage | null = null;
     if (pausedAtMs === null) {
       usage = d.treeUsage(childPid, hookName !== undefined);
-      // RSS omits compressed and swapped pages. Reuse the light watchdog's read.
-      const footprint =
-        (treeCeilingBytes === undefined ? d.treeFootprint?.(childPid) : ceilingFootprint) ?? 0;
-      const complete = d.treeFootprint !== undefined && footprint > 0 && Number.isFinite(footprint);
+      // A ceiling can use a partial sum, but only a complete footprint can lower a charge.
+      const footprint = d.treeFootprint?.(childPid, process.platform, 'admission') ?? 0;
+      const complete = footprint > 0 && Number.isFinite(footprint);
       const measuredBytes = Math.max(usage?.rssBytes ?? 0, complete ? footprint : 0);
       if (measuredBytes > 0 && hookInTree(usage?.commands)) {
         treeSamples++;
@@ -1233,8 +1231,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     }
     if (pausedAtMs !== null || now - footprintSampledAtMs < footprintSampleMs) return;
     footprintSampledAtMs = now;
-    const footprint = readTreeFootprint(childPid);
-    ceilingFootprint = footprint;
+    const footprint = readTreeFootprint(childPid, process.platform, 'ceiling');
     if (footprint === null || !Number.isFinite(footprint)) return;
     peakRssBytes = Math.max(peakRssBytes, footprint);
     if (footprint > treeCeilingBytes) {
