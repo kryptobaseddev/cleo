@@ -156,11 +156,7 @@ describe('startMergeSweep (T14817)', () => {
     git('commit', '-q', '--allow-empty', '-m', 'init');
     const worktree = join(root, 'wt');
     git('worktree', 'add', '-q', '-b', 'task/T1', worktree);
-    mkdirSync(join(worktree, '.cleo'), { recursive: true });
-    writeFileSync(
-      join(worktree, '.cleo', 'project-context.json'),
-      JSON.stringify({ evidence: { ciSatisfies: true } }),
-    );
+    // No project-context.json in the worktree: the owner's is the one read.
     const env = { GH_TOKEN: 'x', CLEO_WORKTREE_ROOT: worktree, CLEO_PROJECT_HASH: 'h' };
     const res = await startMergeSweep(worktree, {
       throttled: true,
@@ -181,7 +177,7 @@ describe('startMergeSweep (T14817)', () => {
         prNumber: 1,
         deps: deps(env),
       }),
-    ).toMatchObject({ started: false });
+    ).toEqual({ started: false, reason: 'no CLEO project at ' + worktree });
     expect(existsSync(worktree)).toBe(false);
   });
 

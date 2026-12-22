@@ -847,8 +847,9 @@ const MERGE_SWEEP_COMMANDS = new Set(['briefing', 'next', 'current', 'show', 're
 async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> {
   if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
   try {
-    const { getProjectRoot } = await import('@cleocode/core/project-scope');
-    const root = getProjectRoot();
+    const { getProjectRoot, resolveStoreOwnerRoot } = await import('@cleocode/core/project-scope');
+    // T15505: a worktree's own checkout may lack the context file; its owner has it.
+    const root = resolveStoreOwnerRoot(getProjectRoot());
     // Cheap check first: a project that does not take merged CI as evidence (and every startup
     // probe) never loads the sweep start module (the startup-graph budget counts it).
     const context = JSON.parse(

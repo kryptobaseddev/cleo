@@ -25,10 +25,48 @@ import {
   describeWorktreeOwner,
   isGitLinkedCheckout,
   linkedWorktreeMainRoot,
+  validateProjectRoot,
 } from '../project-scope.js';
 
 /** File name of the consolidated project store under `<root>/.cleo/`. */
 const PROJECT_STORE_FILENAME = 'cleo.db';
+
+/** Error code: a store open would recreate a disposed worktree or a removed project root (T15505). */
+export const E_WT_STORE_ROOT_GONE = 'E_WT_STORE_ROOT_GONE';
+
+/**
+ * Refuse a project store open whose root is gone (T15505).
+ *
+ * Disposing a worktree removes its `.git` gitlink, so a process that outlives it
+ * (its `CLEO_WORKTREE_ROOT` or captured root still names the path) no longer
+ * resolves to the main checkout, and the open used to recreate the path with an
+ * empty store. Refused when:
+ *
+ * - `root` does not exist: opening a store never creates a project directory; or
+ * - `root` is this process's `CLEO_WORKTREE_ROOT`, is no linked checkout (the
+ *   caller checked), and is neither a CLEO project repository nor a project that
+ *   already has a store: the residue of a disposed worktree. A seeded
+ *   `project-info.json` alone does not make it a project.
+ *
+ * There is no fallback to the main checkout: without the gitlink nothing on disk
+ * proves which one owned the path.
+ */
+function assertStoreRootIsLive(role: string, root: string, dbPath: string): void {
+  if (existsSync(root)) {
+    const scoped = process.env['CLEO_WORKTREE_ROOT'];
+    if (!scoped || !sameDirectory(scoped, root)) return;
+    if (validateProjectRoot(root) && (existsSync(join(root, '.git')) || existsSync(dbPath))) return;
+  }
+  // @sync-invariant none:local-only the store's root is gone, so no store is opened and no row is written
+  throw new CleoError(
+    ExitCode.CONFIG_ERROR,
+    `${E_WT_STORE_ROOT_GONE}: refusing to open '${role}' DB at ${dbPath}: ${root} is not a live git worktree or a CLEO project (a disposed worktree?). Nothing was created.`,
+    {
+      codeName: E_WT_STORE_ROOT_GONE,
+      fix: 'Run from the main checkout of the project with CLEO_WORKTREE_ROOT unset (`unset CLEO_WORKTREE_ROOT CLEO_PROJECT_HASH`), or provision the worktree again.',
+    },
+  );
+}
 
 /**
  * Refuse to open a project-scope store file that lives inside a git worktree.
@@ -51,6 +89,9 @@ const PROJECT_STORE_FILENAME = 'cleo.db';
  * @param dbPath - Absolute path of the store file about to be opened.
  * @throws `CleoError('E_WT_DB_ISOLATION_VIOLATION')` when the store's project
  *   root is a linked git checkout and the kill-switch is not set.
+ * @throws `CleoError` {@link E_WT_STORE_ROOT_GONE} when that root no longer
+ *   exists, or is the residue of this process's disposed worktree (T15505). The
+ *   kill-switch does not apply.
  * @example
  * ```ts
  * assertStorePathIsNotWorktreeResident('project', '/wt/T1/.cleo/cleo.db'); // throws
@@ -61,7 +102,10 @@ export function assertStorePathIsNotWorktreeResident(role: string, dbPath: strin
   const cleoDir = dirname(dbPath);
   if (basename(cleoDir) !== '.cleo') return;
   const projectRoot = dirname(cleoDir);
-  if (!isGitLinkedCheckout(projectRoot)) return;
+  if (!isGitLinkedCheckout(projectRoot)) {
+    assertStoreRootIsLive(role, projectRoot, dbPath);
+    return;
+  }
   if (process.env['CLEO_ALLOW_WORKTREE_DB_CREATE'] === '1') {
     process.stderr.write(
       `[T9806 WT-DB-OVERRIDE] role=${role} path=${dbPath} reason=CLEO_ALLOW_WORKTREE_DB_CREATE=1\n`,

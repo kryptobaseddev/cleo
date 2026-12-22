@@ -16,6 +16,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -29,10 +30,15 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { scanWorktreeStores } from '../../doctor/worktree-stores.js';
-import { resolveCleoDir, worktreeScope } from '../../paths.js';
+import { resolveCleoDir, runWithWorktreeScopeFromEnv, worktreeScope } from '../../paths.js';
 import { getTaskAccessor } from '../data-accessor.js';
-import { openDualScopeDbAtPath, resolveDualScopeDbPath } from '../dual-scope-db.js';
+import {
+  openDualScopeDb,
+  openDualScopeDbAtPath,
+  resolveDualScopeDbPath,
+} from '../dual-scope-db.js';
 import { bindBrainDomain } from '../memory-sqlite.js';
+import { openCleoDb } from '../open-cleo-db.js';
 import { autoRecoverFromBackup, resetDbState } from '../sqlite.js';
 
 /** Fixture layout: an initialised parent project and one linked worktree. */
@@ -208,6 +214,60 @@ describe('T12460 — worktree store resolution', () => {
       after.close();
     }
     expect(statSync(stranded).size).toBe(sizeBefore);
+  });
+});
+
+describe('T15505 — a late writer never recreates a disposed worktree', () => {
+  /** Dispose the worktree while this process still carries its scope. */
+  function disposed(): Fixture {
+    const f = makeFixture();
+    vi.stubEnv('CLEO_WORKTREE_ROOT', f.worktree);
+    vi.stubEnv('CLEO_PROJECT_HASH', 'hash');
+    rmSync(f.worktree, { recursive: true, force: true });
+    git(f.parent, ['worktree', 'prune']);
+    return f;
+  }
+
+  it('refuses every store open under a stale CLEO_WORKTREE_ROOT and leaves the path free', async () => {
+    const f = disposed();
+    const opens: Array<() => Promise<unknown>> = [
+      () => getTaskAccessor(),
+      () => bindBrainDomain(),
+      () => openDualScopeDb('project'),
+      () => openCleoDb('project'),
+      () => openDualScopeDbAtPath('project', join(f.worktree, '.cleo', 'cleo.db')),
+    ];
+    for (const open of opens) {
+      await expect(runWithWorktreeScopeFromEnv(open)).rejects.toMatchObject({
+        codeName: 'E_WT_STORE_ROOT_GONE',
+      });
+      expect(existsSync(f.worktree)).toBe(false);
+    }
+    // Provisioning the same path again works, and the same scope then reaches the parent store.
+    git(f.parent, ['worktree', 'add', f.worktree, 'task/T12460']);
+    const handle = await runWithWorktreeScopeFromEnv(() => openDualScopeDb('project'));
+    expect(handle.dbPath).toBe(join(f.parent, '.cleo', 'cleo.db'));
+  });
+
+  it('refuses the residue of a disposed worktree, seeded identity included', async () => {
+    const f = disposed();
+    mkdirSync(join(f.worktree, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(f.worktree, '.cleo', 'project-info.json'),
+      JSON.stringify({ projectId: 'proj-t12460', projectHash: 'hash-t12460' }),
+    );
+    await expect(
+      runWithWorktreeScopeFromEnv(() => openDualScopeDb('project')),
+    ).rejects.toMatchObject({ codeName: 'E_WT_STORE_ROOT_GONE' });
+    expect(readdirSync(join(f.worktree, '.cleo'))).toEqual(['project-info.json']);
+  });
+
+  it('still creates the first store of a new project (cleo init order: .cleo/, then the store)', async () => {
+    const f = makeFixture();
+    const fresh = join(f.tmp, 'fresh');
+    mkdirSync(join(fresh, '.cleo'), { recursive: true });
+    const handle = await openDualScopeDb('project', fresh);
+    expect(handle.dbPath).toBe(join(fresh, '.cleo', 'cleo.db'));
   });
 });
 

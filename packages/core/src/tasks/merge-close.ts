@@ -1382,7 +1382,11 @@ export function mergeSweepSpawnAllowed(env: NodeJS.ProcessEnv, home = homedir())
  * @task T14189
  */
 export function mergeSweepChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const child = { ...discoveryEnv(env), CLEO_MERGE_SWEEP: 'off', CLEO_MERGE_SWEEP_CHILD: '1' };
+  const child: NodeJS.ProcessEnv = {
+    ...discoveryEnv(env),
+    CLEO_MERGE_SWEEP: 'off',
+    CLEO_MERGE_SWEEP_CHILD: '1',
+  };
   // T15505: a worker shell's worktree scope would make the child's project root the worktree,
   // which the sweep may outlive; the child resolves the project from its own cwd instead.
   for (const key of WORKTREE_SCOPE_VARS) delete child[key];

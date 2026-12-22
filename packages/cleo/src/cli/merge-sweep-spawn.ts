@@ -80,11 +80,6 @@ export async function startMergeSweep(
 ): Promise<MergeSweepSpawnResult> {
   try {
     const env = opts.deps?.env ?? process.env;
-    const context = JSON.parse(
-      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
-    ) as { evidence?: { ciSatisfies?: unknown } };
-    if (context.evidence?.ciSatisfies !== true)
-      return { started: false, reason: 'not a ciSatisfies project' };
     const {
       claimMergeSweep,
       lazySweepBlockedReason,
@@ -96,6 +91,11 @@ export async function startMergeSweep(
     // worktree), so a worktree disposed before the child writes is never recreated.
     const storeRoot = mergeSweepStoreRoot(root);
     if (storeRoot === null) return { started: false, reason: 'no CLEO project at ' + root };
+    const context = JSON.parse(
+      readFileSync(join(storeRoot, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { ciSatisfies?: unknown } };
+    if (context.evidence?.ciSatisfies !== true)
+      return { started: false, reason: 'not a ciSatisfies project' };
     if (!mergeSweepSpawnAllowed(env)) return { started: false, reason: 'sweeps are off here' };
     // T14168: never from a worktree-built CLI, never for release from a worktree.
     const cwd = opts.deps?.cwd ?? process.cwd();
