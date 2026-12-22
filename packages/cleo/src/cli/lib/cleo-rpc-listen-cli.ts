@@ -663,6 +663,13 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       await store.endSession(id, 'cleo cloud listen stopped');
     },
   });
+  const projectRoot = (await import('@cleocode/core/project-scope')).getProjectRoot();
+  const taskReplayStore = (
+    await import('@cleocode/core/store/task-operation-results')
+  ).createTaskV1ReplayStore(projectRoot);
+  const grantStore = (await import('@cleocode/core/store/rpc-grant-usage')).createCleoRpcGrantStore(
+    projectRoot,
+  );
   const handler = createCleoRpcHandler(createCliGatewayHandler(), {
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
@@ -674,6 +681,8 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     verifyConfirmTicket: nexus.verifyConfirmTicket,
     resolveSession: (caller, op, auth) => sessions.resolveSession(caller, op, auth),
     isSessionLive: isLive,
+    grantStore,
+    ledgerStore: taskReplayStore,
     onError: (r) =>
       writeLog({
         level: 'error',
@@ -685,11 +694,6 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
-  const taskReplayStore = taskModule
-    ? (await import('@cleocode/core/store/task-operation-results')).createTaskV1ReplayStore(
-        (await import('@cleocode/core/project-scope')).getProjectRoot(),
-      )
-    : undefined;
   const taskHandler = taskModule
     ? createTaskV1RpcAdapter({
         codec: taskV1CodecFrom(taskModule),

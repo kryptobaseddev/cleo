@@ -140,6 +140,7 @@ export const SANCTIONED = new Set([
   'packages/core/src/store/docs-accessor-impl.ts',
   'packages/core/src/store/memory-accessor.ts',
   'packages/core/src/store/role-accessors-impl.ts',
+  'packages/core/src/store/rpc-grant-usage.ts',
   'packages/core/src/store/safety-data-accessor.ts',
   'packages/core/src/store/service-connections-accessor.ts',
   'packages/core/src/store/sqlite-data-accessor.ts',

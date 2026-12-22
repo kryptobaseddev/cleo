@@ -664,6 +664,12 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
       task: 'T14981',
     },
     {
+      table: 'tasks_rpc_grant_usage',
+      kind: 'natural',
+      key: ['jti'],
+      task: 'T14981',
+    },
+    {
       table: 'tasks_task_claim_reservations',
       kind: 'natural',
       key: ['task_id'],

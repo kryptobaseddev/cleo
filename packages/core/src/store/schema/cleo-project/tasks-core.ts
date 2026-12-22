@@ -16,8 +16,8 @@
  *   tasks_task_dependencies · tasks_task_relations · tasks_sessions ·
  *   tasks_session_handoff_entries · tasks_task_work_history ·
  *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
- *   tasks_task_operation_results · tasks_task_claim_reservations ·
- *   tasks_task_v1_outbox.
+ *   tasks_task_operation_results · tasks_rpc_grant_usage ·
+ *   tasks_task_claim_reservations · tasks_task_v1_outbox.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -466,6 +466,34 @@ export const taskOperationResults = sqliteTable(
     index('idx_tasks_task_operation_results_ledger_applied').on(table.ledgerAppliedAt),
     uniqueIndex('uq_tasks_task_operation_results_grant_jti').on(table.grantJti),
     uniqueIndex('uq_tasks_task_operation_results_uid').on(table.uid),
+  ],
+);
+
+/** Durable single-use cleo-rpc grant and confirm-ticket consumption (T14981). */
+export const rpcGrantUsage = sqliteTable(
+  'tasks_rpc_grant_usage',
+  {
+    /** Verified single-use grant or ticket id. */
+    jti: text('jti').primaryKey(),
+    /** Caller, project, operation and idempotency key joined with NUL. */
+    operationKey: text('operation_key').notNull(),
+    /** Canonical operation and arguments digest. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Canonical cleo-rpc response JSON; null while the outcome is pending. */
+    responseJson: text('response_json'),
+    /** ISO-8601 authorization expiry. */
+    expiresAt: text('expires_at').notNull(),
+    /** ISO-8601 first-write instant. */
+    createdAt: text('created_at').notNull(),
+    /** ISO-8601 last-write instant. */
+    updatedAt: text('updated_at').notNull(),
+    /** Natural row identity over jti (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_rpc_grant_usage_operation_key').on(table.operationKey),
+    index('idx_tasks_rpc_grant_usage_expires_at').on(table.expiresAt),
+    uniqueIndex('uq_tasks_rpc_grant_usage_uid').on(table.uid),
   ],
 );
 

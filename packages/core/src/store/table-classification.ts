@@ -1402,6 +1402,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T14981 bounded task/v1 handoff reservation',
     note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
   },
+  tasks_rpc_grant_usage: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T14981 durable cleo-rpc single-use authorization',
+    note: 'one consumed grant or confirm ticket per jti, with its operation response for replay after restart',
+  },
   tasks_task_v1_outbox: {
     class: 'local-only',
     status: 'resolved',

@@ -10,6 +10,9 @@
  */
 
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
+import { createCleoRpcGrantStore } from '@cleocode/core/store/rpc-grant-usage.js';
+import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
 import {
@@ -706,6 +709,59 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     expect(first).toMatchObject({ status: 'ok', replayed: false });
     expect(retry).toMatchObject({ status: 'ok', replayed: true });
     expect(calls).toHaveLength(1);
+  });
+
+  it('replays a single-use result after restart and refuses a new operation with the same grant', async () => {
+    const env = await createTestDb();
+    try {
+      const grantStore = createCleoRpcGrantStore(env.tempDir);
+      const ledgerStore = createTaskV1ReplayStore(env.tempDir);
+      const claims = grantClaims({ single_use: true, jti: 'restart' });
+      const first = withClaims(claims, { grantStore, ledgerStore });
+      expect(
+        await first.rpc.handle(addReq({ idempotency_key: 'restart-key' }), AUTH),
+      ).toMatchObject({ status: 'ok', replayed: false });
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = withClaims(claims, { grantStore, ledgerStore });
+      expect(
+        await restarted.rpc.handle(addReq({ idempotency_key: 'restart-key' }), AUTH),
+      ).toMatchObject({ status: 'ok', replayed: true });
+      expect(
+        await restarted.rpc.handle(
+          addReq({ rpc_id: 'rpc-2', idempotency_key: 'new-operation' }),
+          AUTH,
+        ),
+      ).toMatchObject({ status: 'ask', wake: false });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('fails closed for a pending durable operation after restart instead of dispatching again', async () => {
+    const env = await createTestDb();
+    try {
+      const durable = {
+        grantStore: createCleoRpcGrantStore(env.tempDir),
+        ledgerStore: createTaskV1ReplayStore(env.tempDir),
+      };
+      const claims = grantClaims({ single_use: true, jti: 'pending-restart' });
+      const first = fakeGateway({ throwOnce: new Error('dispatch outcome lost') });
+      const rpc = createCleoRpcHandler(
+        first.handler,
+        opts({ verifyMutationGrant: () => claims, ...durable }),
+      );
+      const request = addReq({ idempotency_key: 'pending-key' });
+      expect(await rpc.handle(request, AUTH)).toMatchObject({ status: 'error' });
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = withClaims(claims, durable);
+      expect(await restarted.rpc.handle(request, AUTH)).toMatchObject({ status: 'error' });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
   });
 });
 

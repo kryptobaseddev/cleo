@@ -55,6 +55,8 @@ import type { OperationDef } from '@cleocode/contracts';
 import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
+import type { CleoRpcGrantStore, CleoRpcGrantUse } from '@cleocode/core/store/rpc-grant-usage.js';
+import type { TaskV1ReplayStore as CleoRpcLedgerStore } from '@cleocode/core/store/task-operation-results.js';
 import type { GatewayHandler } from '../gateway-handler.js';
 import { operationToToolName } from './tool-naming.js';
 import { exposedOperations } from './tools-list.js';
@@ -626,6 +628,10 @@ export interface CleoRpcHandlerOptions {
    * Defaults to a lookup in the host session store; throwing means not live.
    */
   isSessionLive?: (sessionId: string) => boolean | Promise<boolean>;
+  /** Durable single-use grant and confirm-ticket consumption; absent keeps the process-local cache. */
+  grantStore?: CleoRpcGrantStore;
+  /** Recovers a pending result from CLEO's dispatch audit after restart. */
+  ledgerStore?: CleoRpcLedgerStore;
   /** Receives the raw error for every failed dispatch (host-local logging). */
   onError?: (record: CleoRpcErrorRecord) => void;
   /** Exposed-op source; defaults to the stdio MCP filter. Tests only. */
@@ -1307,6 +1313,45 @@ export function createCleoRpcHandler(
       if (idemKey !== undefined) {
         const hit = cache.get(idemKey);
         if (hit) return replay(hit);
+        if (opts.grantStore) {
+          const persisted = await opts.grantStore.getByOperationKey(idemKey);
+          if (persisted) {
+            if (persisted.fingerprint !== fingerprint) {
+              return refuse(
+                'idempotency-key-conflict',
+                req.rpc_id,
+                'idempotency_key was already used for a different tool or params',
+              );
+            }
+            if (persisted.responseJson !== null) {
+              return ok(JSON.parse(persisted.responseJson) as DispatchResponse, true);
+            }
+            if (opts.ledgerStore) {
+              const recovered = await opts.ledgerStore.getLedgerResult(req.rpc_id);
+              if (recovered) {
+                return ok(
+                  {
+                    meta: {
+                      gateway: def.gateway,
+                      domain: def.domain,
+                      operation: def.operation,
+                      timestamp: new Date().toISOString(),
+                      duration_ms: 0,
+                      source: 'mcp',
+                      requestId: req.rpc_id,
+                      ...(sessionId ? { sessionId } : {}),
+                    },
+                    success: recovered.success,
+                    ...(recovered.data !== undefined ? { data: recovered.data } : {}),
+                    ...(recovered.error ? { error: recovered.error } : {}),
+                  },
+                  true,
+                );
+              }
+            }
+            return fail(new Error('The previous cleo-rpc operation has no recoverable outcome'));
+          }
+        }
       }
       // Consume synchronously with the check below so two racing requests with
       // the same single-use grant or ticket cannot both pass.
@@ -1322,6 +1367,22 @@ export function createCleoRpcHandler(
                 wake: false,
               }
             : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+        }
+      }
+      if (opts.grantStore) {
+        for (const use of [grantUse, confirmUse]) {
+          if (use && (await opts.grantStore.getByJti(use.jti))) {
+            return use === grantUse
+              ? {
+                  version: CLEO_RPC_VERSION,
+                  status: 'ask',
+                  reason: 'mutation-grant-required',
+                  rpc_id: req.rpc_id,
+                  tool,
+                  wake: false,
+                }
+              : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+          }
         }
       }
       // Never forget a live jti to make room (that would reopen a replay
@@ -1340,6 +1401,29 @@ export function createCleoRpcHandler(
         }
         for (const u of uses) consumed.set(u.jti, u.exp * 1000);
       }
+      const durableUses: CleoRpcGrantUse[] = [];
+      if (idemKey !== undefined) {
+        for (const use of uses) {
+          durableUses.push({
+            jti: use.jti,
+            operationKey: idemKey,
+            fingerprint,
+            expiresAt: new Date(use.exp * 1000).toISOString(),
+          });
+        }
+      }
+      if (opts.grantStore && (await opts.grantStore.consume(durableUses)) === 'exists') {
+        return grantUse
+          ? {
+              version: CLEO_RPC_VERSION,
+              status: 'ask',
+              reason: 'mutation-grant-required',
+              rpc_id: req.rpc_id,
+              tool,
+              wake: false,
+            }
+          : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+      }
 
       if (idemKey !== undefined) {
         const result = dispatch(req, def, sessionId);
@@ -1351,16 +1435,21 @@ export function createCleoRpcHandler(
         };
         setCapped(cache, idemKey, entry, maxEntries, (e) => e.expiresAt, now());
         try {
-          return ok(await result, false);
+          const response = await result;
+          await opts.grantStore?.put(durableUses, JSON.stringify(response));
+          return ok(response, false);
         } catch (err) {
-          // A thrown dispatch has no outcome to replay; let a retry run it.
+          // Drop the failed process-local result. Durable consumption stays pending so
+          // a retry must recover the ledger outcome or fail closed, never dispatch twice.
           if (cache.get(idemKey) === entry) cache.delete(idemKey);
           return fail(err);
         }
       }
 
       try {
-        return ok(await dispatch(req, def, sessionId), false);
+        const response = await dispatch(req, def, sessionId);
+        await opts.grantStore?.put(durableUses, JSON.stringify(response));
+        return ok(response, false);
       } catch (err) {
         return fail(err);
       }
