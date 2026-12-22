@@ -11,7 +11,7 @@
 
 /**
  * Environment variable naming the harness whose Stop the dispatcher is
- * answering (`claude-code` or `codex`), set on the `cleo-goal tick` child so
+ * answering (`claude-code`, `codex` or `kimi`), set on the `cleo-goal tick` child so
  * the tick can tell harnesses apart (T13884).
  */
 export const GOAL_TICK_PROVIDER_ENV = 'CLEO_HOOK_PROVIDER';
@@ -64,6 +64,13 @@ export interface GoalRuntimeStatus {
   readonly runId: string | null;
   readonly title: string;
   readonly status: GoalRuntimeRunStatus;
+  /** Older runs omit the producer. Null capabilities mean the runtime does not know them. */
+  readonly harness?: {
+    readonly name: string;
+    readonly version: string | null;
+    readonly capabilities: readonly string[] | null;
+    readonly continuationLimit?: number;
+  };
   readonly priority?: string;
   readonly turn: number;
   readonly reason: string | null;

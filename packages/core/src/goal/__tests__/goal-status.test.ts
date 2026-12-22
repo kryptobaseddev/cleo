@@ -98,6 +98,24 @@ describe('goalStatus (T13821)', () => {
     expect(scoped.data.live).toBeNull();
   });
 
+  it('surfaces the Kimi continuation limit only for a relevant running goal without continuation', () => {
+    const harness = { name: 'kimi', version: null, capabilities: ['record'], continuationLimit: 1 };
+    const status = (taskId?: string) =>
+      goalStatus({ projectRoot: root, env: { PATH: bin }, taskId });
+    fakeBin({ ...LIVE, harness });
+    expect(status()).toMatchObject({
+      data: {
+        live: { harness },
+        continuationWarning: expect.stringMatching(/Kimi.*ship-a.*only once.*prompt/),
+      },
+    });
+    expect(status('T9')).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness, status: 'complete' });
+    expect(status()).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness: { ...harness, capabilities: ['continuation'] } });
+    expect(status()).not.toHaveProperty('data.continuationWarning');
+  });
+
   it('refuses a status schema version it does not recognise', () => {
     fakeBin({ ...LIVE, schemaVersion: 2 });
     const r = goalStatus({ projectRoot: root, env: { PATH: bin } });

@@ -104,5 +104,18 @@ export function goalStatus(
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
     !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
-  return engineSuccess({ runtime: 'installed', live: relevant ? live.data : null, goals });
+  const run = relevant ? live.data : null;
+  const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
+  const harness = run?.harness;
+  if (
+    run?.status === 'running' &&
+    run.goal &&
+    harness?.name === 'kimi' &&
+    harness.continuationLimit === 1 &&
+    Array.isArray(harness.capabilities) &&
+    !harness.capabilities.includes('continuation')
+  ) {
+    report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically. Its Stop hook can retry only once. Send another prompt or use a harness that supports continuation.`;
+  }
+  return engineSuccess(report);
 }

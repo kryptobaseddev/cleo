@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.24.0
+version: 3.25.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.24.0
+  version: 3.25.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-20
+  lastReviewed: 2026-12-22
   stability: stable
 ---
 
@@ -696,16 +696,21 @@ Launcher faults allow locally regardless of checker error policy. File inputs an
 provider records use bounded regular-file reads; FIFOs are rejected. Unsupported
 provider bindings remain unsupported in delivery summaries, including mixed bindings.
 
-The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex`
+The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi`
 (T13796), in order goal tick → ask-enforce. Stop fires at every turn end, so it NEVER ends the CLEO
 session (T13913): ending there deleted the terminal binding every turn. Claude Code's `SessionEnd`
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
 at most 20 s; Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
-`.opencode/goals/` exists (`CLEO_GOAL_TICK_COMMAND`, default `ocg tick`, Stop JSON on stdin,
-JSON-only stdout, at most 60 s, its process group SIGKILLed at the deadline): a block is
-re-serialised as exactly `{decision, reason}` (reason capped) and skips the rest. Otherwise
-ask-enforce (T13420) answers. Every step fails open (missing, failing or timed-out tick;
-ask-enforce error); `CLEO_GOAL_TICK=off` skips the tick; `CLEO_ASK_ENFORCE=off` or heavy-command
+`.opencode/goals/` exists. The tick reads Stop JSON on stdin and writes JSON on stdout.
+`CLEO_GOAL_TICK_COMMAND` overrides `cleo-goal tick` (alias `ocg tick`). The dispatcher sets
+`CLEO_HOOK_PROVIDER` and `CLEO_GOAL_TICK_DEADLINE_MS` (epoch ms) on the child. At the deadline
+(`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and
+allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can block a session.
+The third warns and falls through to ask-enforce, as do missing and failed ticks.
+For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
+It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
+one continuation. Check `cleo goal status` for goals that need another prompt.
+`CLEO_GOAL_TICK=off` skips the tick. `CLEO_ASK_ENFORCE=off` or heavy-command
 mode `off` (`CLEO_HEAVY_COMMAND_HOOK` / `resources.heavyCommandHook`, read at run time) skips the
 ask check, as they removed its separate hook before.
 Sync folds the separate ask-enforce and old session-end Stop entries into it in place; both

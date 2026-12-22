@@ -365,6 +365,8 @@ export interface HeavyHookDeliveryApi {
     projectDir: string,
     provider: 'claude-code' | 'codex',
   ) => Promise<HeavyHookDeliveryOutcome>;
+  /** Install the Stop hook in a project-only KIMI_CODE_HOME. Older adapters target global Kimi config. */
+  readonly syncProjectKimiStop?: (projectDir: string) => HeavyHookDeliveryOutcome;
   /**
    * Read-only: the project `.codex/hooks.json` files (the project and its
    * linked worktrees) that still hold CLEO's Codex hooks, and what the

@@ -25,7 +25,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { JsonConfigParseError } from '@cleocode/caamp';
@@ -93,7 +93,7 @@ const CODEX_TRACKED_REMEDY =
 /** Preview, then apply, the move of CLEO's Codex hooks out of project files (T14999). */
 const CODEX_MIGRATION_REMEDY = `preview with: cleo doctor heavy-command-hook --dry-run, then run: ${HEAVY_HOOK_FIX_COMMAND}`;
 
-/** Kimi has no project-level hook config, so CLEO cannot install for it. */
+/** Kimi has no auto-loaded project hook config for heavy-command delivery. */
 const KIMI_REASON =
   'Kimi reads hooks only from its global ~/.kimi/config.toml, and CLEO never writes user-global configs';
 const KIMI_REMEDY =
@@ -270,6 +270,56 @@ export async function syncProjectStopDispatch(
     return { provider, status, target };
   } catch (err) {
     return { provider, status: 'failed', target, reason: errorText(err) };
+  }
+}
+
+/** Kimi reads [[hooks]] only from its own home. Keep this opt-in home private and out of git. */
+function syncProjectKimiStop(projectDir: string): HeavyHookDeliveryOutcome {
+  const home = join(projectDir, '.cleo-kimi');
+  const target = join(home, 'config.toml');
+  const ignore = join(home, '.gitignore');
+  const provider = 'kimi';
+  const hook =
+    '[[hooks]]\nevent = "Stop"\ncommand = "cleo hook stop --provider kimi"\ntimeout = 120\n';
+  try {
+    if (isUserHomeDir(projectDir)) {
+      return {
+        provider,
+        target,
+        status: 'skipped',
+        reason: 'Run from a project outside the user home root.',
+      };
+    }
+    const existing = lstatSync(home, { throwIfNoEntry: false });
+    if (!existing) {
+      mkdirSync(home, { mode: 0o700 });
+      writeFileSync(ignore, '*\n', { flag: 'wx', mode: 0o600 });
+      writeFileSync(target, hook, { flag: 'wx', mode: 0o600 });
+      return { provider, target, status: 'installed' };
+    }
+    const matches = (path: string, expected: string): boolean => {
+      const file = lstatSync(path);
+      return (
+        file.isFile() && file.size === expected.length && readFileSync(path, 'utf8') === expected
+      );
+    };
+    // Refuse shared directories, redirects and configs we don't own.
+    if (
+      !existing.isDirectory() ||
+      (existing.mode & 0o077) !== 0 ||
+      !matches(ignore, '*\n') ||
+      !matches(target, hook)
+    ) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Refusing to replace an existing Kimi home.',
+      };
+    }
+    return { provider, target, status: 'unchanged' };
+  } catch (err) {
+    return { provider, target, status: 'failed', reason: errorText(err) };
   }
 }
 
@@ -820,6 +870,7 @@ export function probeHeavyHookCli(
 export const heavyHookDeliveryApi: HeavyHookDeliveryApi = Object.freeze({
   syncProjectHeavyCommandHooks,
   syncProjectStopDispatch,
+  syncProjectKimiStop,
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
   planCodexProjectHookMigration: (projectDir: string) => planCodexProjectHookMigration(projectDir),
