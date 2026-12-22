@@ -242,6 +242,8 @@ function adapterFor(
           ? {
               delegated_by: 'lead' as const,
               delegator: { session_id: 'ses-lead', host_key_id: 'lead-host-key' },
+              rule_id: 'lead-force-rule',
+              rule_operations: ['tasks.update:force'],
             }
           : {}),
         ...(signature === 'owner-without-id'
@@ -830,6 +832,23 @@ describe('task/v1 claim mapping', () => {
       )?.metadata.task,
     ).toMatchObject({ op: 'unblock', stage: 'applied' });
     expect(calls[0]?.params).toMatchObject({ forceClaim: true, expectedEpoch: 1 });
+  });
+
+  it('refuses a lead force update before consuming the operation grant', async () => {
+    const { rows, store } = memoryReplayStore();
+    const { adapter, calls } = adapterFor(success, store);
+    const task = intent({ op: 'unblock', epoch: 1 });
+    const reply = await adapter.handle({
+      envelope: envelope(task),
+      body: grantBody(task, 'key-a', 'lead-grant'),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    expect(reply?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_LEAD_DELEGATION_UNAVAILABLE',
+    });
+    expect(rows.size).toBe(0);
+    expect(calls).toHaveLength(0);
   });
 
   it('refuses well-formed lead delegation until T15508 lands', async () => {

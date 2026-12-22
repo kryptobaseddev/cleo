@@ -725,6 +725,18 @@ type TaskV1GrantClaims = CleoRpcGrantClaims & {
   op: string;
 };
 
+function taskV1DelegationRequest(
+  claims: CleoRpcGrantClaims | null,
+  request: CleoRpcRequest,
+): CleoRpcRequest {
+  const forceUpdate =
+    request.domain === 'tasks' &&
+    request.operation === 'update' &&
+    (request.params.status === 'blocked' || request.params.status === 'pending') &&
+    claims?.rule_operations?.includes('tasks.update:force') === true;
+  return forceUpdate ? { ...request, params: { ...request.params, forceClaim: true } } : request;
+}
+
 function taskGrantValid(
   claims: CleoRpcGrantClaims | null,
   grant: CleoRpcMutationGrant,
@@ -760,7 +772,8 @@ function taskGrantValid(
     claims.agent_label === request.caller.agent_label &&
     claims.op === `${request.domain}.${request.operation}` &&
     claims.args_sha256 === cleoRpcArgsSha256(request.params) &&
-    cleoRpcDelegationFailure(claims, request, expectedOwnerId) === null
+    cleoRpcDelegationFailure(claims, taskV1DelegationRequest(claims, request), expectedOwnerId) ===
+      null
   );
 }
 
@@ -999,7 +1012,11 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       const verify = options.verifyMutationGrant;
       if (!verify) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
       const claims = await verify(grant, request);
-      if (claims && cleoRpcDelegationFailure(claims, request) === 'lead-unavailable') {
+      if (
+        claims &&
+        cleoRpcDelegationFailure(claims, taskV1DelegationRequest(claims, request)) ===
+          'lead-unavailable'
+      ) {
         return respond(
           'refused',
           'E_TASK_LEAD_DELEGATION_UNAVAILABLE',

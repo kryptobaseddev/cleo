@@ -38,6 +38,7 @@ describe('cleo-rpc durable grant usage', () => {
       fingerprint: 'fp-1',
       responseJson: null,
     });
+    expect(await store.getOperationJtis('op-1')).toEqual(['grant-1', 'confirm-1']);
     const response = JSON.stringify({ success: true, data: { applied: true } });
     await store.put(uses, response);
     expect(await store.getByOperationKey('op-1')).toEqual({

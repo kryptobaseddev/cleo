@@ -1148,6 +1148,18 @@ export function createCleoRpcHandler(
         return refuse('invalid-envelope', id, parsed.message);
       }
       const req = parsed.request;
+      if (
+        req.domain === 'tasks' &&
+        ['claim', 'start', 'unclaim'].includes(req.operation) &&
+        req.params.takeOver === true &&
+        req.params.forceClaim === true
+      ) {
+        return refuse(
+          'invalid-params',
+          req.rpc_id,
+          `${req.operation} takeOver and forceClaim are mutually exclusive`,
+        );
+      }
 
       // Default-deny: the exact stdio MCP filter, narrowed to the remote allowlist.
       const def = exposedSource().find(
@@ -1359,6 +1371,11 @@ export function createCleoRpcHandler(
       const replayable = new Set<string>(
         firstHit && firstHit.fingerprint === fingerprint ? firstHit.jtis : [],
       );
+      if (idemKey !== undefined && opts.grantStore) {
+        for (const jti of await opts.grantStore.getOperationJtis(idemKey)) {
+          replayable.add(jti);
+        }
+      }
 
       let grantUse: null | {
         jti: string;

@@ -39,6 +39,8 @@ export interface CleoRpcGrantStore {
     delegationRuleId?: string;
     delegatorOwnerId?: string;
   } | null>;
+  /** Read every grant or ticket consumed by one idempotent operation. */
+  getOperationJtis(operationKey: string): Promise<readonly string[]>;
   /** Read the latest operation result, including a pending null response. */
   getByOperationKey(
     operationKey: string,
@@ -124,6 +126,13 @@ export function createCleoRpcGrantStore(projectRoot: string): CleoRpcGrantStore 
             ...(row.delegator_owner_id ? { delegatorOwnerId: row.delegator_owner_id } : {}),
           }
         : null;
+    },
+    async getOperationJtis(operationKey) {
+      const { native } = await bindTasksDomain(projectRoot);
+      const rows = native
+        .prepare('SELECT jti FROM tasks_rpc_grant_usage WHERE operation_key = ?')
+        .all(operationKey) as { jti: string }[];
+      return rows.map((row) => row.jti);
     },
     async getByOperationKey(operationKey) {
       const { native } = await bindTasksDomain(projectRoot);

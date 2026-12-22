@@ -794,8 +794,11 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
 
       const restarted = withClaims(claims, durable);
       expect(
-        await restarted.rpc.handle(addReq({ idempotency_key: undefined }), AUTH),
-      ).toMatchObject({ status: 'refused', reason: 'idempotency-key-required' });
+        await restarted.rpc.handle(
+          addReq({ rpc_id: 'rpc-new-operation', idempotency_key: 'new-operation-key' }),
+          AUTH,
+        ),
+      ).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
       expect(restarted.calls).toHaveLength(0);
     } finally {
       await env.cleanup();
@@ -982,6 +985,37 @@ describe('cleo-rpc approval-gated tasks.delete (signed confirm ticket)', () => {
     const c = grantCaller({ confirm_ticket: 'tkt' });
     expect((await rpc.handle(del({ caller: c }), AUTH)).status).toBe('ok');
     expect(gw.calls).toHaveLength(1);
+  });
+
+  it('recovers an owner-certified pending operation after restart without rejecting its ticket', async () => {
+    const env = await createTestDb();
+    try {
+      const durable = {
+        grantStore: createCleoRpcGrantStore(env.tempDir),
+        ledgerStore: createTaskV1ReplayStore(env.tempDir),
+      };
+      const claims = confirmClaims(PARAMS, { jti: 'owner-restart-ticket' });
+      const first = fakeGateway({ throwOnce: new Error('dispatch outcome lost') });
+      const rpc = createCleoRpcHandler(
+        first.handler,
+        opts({ verifyConfirmTicket: () => claims, ...durable }),
+      );
+      const request = del({ rpc_id: 'owner-restart-rpc', idempotency_key: 'owner-restart-key' });
+      expect(await rpc.handle(request, AUTH)).toMatchObject({ status: 'error' });
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = fakeGateway();
+      const restartedRpc = createCleoRpcHandler(
+        restarted.handler,
+        opts({ verifyConfirmTicket: () => claims, ...durable }),
+      );
+      const recovered = await restartedRpc.handle(request, AUTH);
+      expect(recovered).toMatchObject({ status: 'error', reason: 'dispatch-failed' });
+      expect(recovered).not.toMatchObject({ reason: 'confirm-ticket-invalid' });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
   });
 });
 
@@ -1756,6 +1790,30 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
       ).toMatchObject({ status: 'ok' });
       expect(calls).toHaveLength(1);
+    });
+
+    it('refuses takeOver and forceClaim together instead of applying the weaker grant', async () => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', agentId: 'grok-bot', takeOver: true, forceClaim: true };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          expectedOwnerId: 'owner-1',
+          verifyMutationGrant: () =>
+            grantClaims({
+              op: 'tasks.claim',
+              args_sha256: cleoRpcArgsSha256(params),
+              delegated_by: 'owner',
+              delegator: { owner_id: 'owner-1' },
+              rule_id: 'owner-takeover-only',
+              rule_operations: ['tasks.claim:takeover'],
+            }),
+        }),
+      );
+      expect(
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+      ).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+      expect(calls).toHaveLength(0);
     });
 
     it('ordinary delegated updates stay in release mode without requiring force claims', async () => {
