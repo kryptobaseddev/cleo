@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.12.16] (2026-12-22)
+
+### Fixed
+
+- Prevent duplicate warm daemon starts and wait for supervised server descendants to exit _(provenance: [T15182](https://github.com/kryptobaseddev/cleo/search?q=T15182&type=commits))_
+
 ## [2026.12.15] (2026-12-22)
 
 ### Added
