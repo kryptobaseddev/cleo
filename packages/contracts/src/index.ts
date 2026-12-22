@@ -854,6 +854,7 @@ export type {
   GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
   GoalFileCheck,
@@ -880,6 +881,7 @@ export {
   GOAL_CHECK_KINDS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS,
   GOAL_PRIORITIES,
 } from './goal-contract.js';

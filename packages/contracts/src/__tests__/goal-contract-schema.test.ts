@@ -71,6 +71,7 @@ const contract: GoalContract = {
     amend: ['timeout', 'recover'],
     on_stall: 'continue',
     visit_new_projects: true,
+    delegate: ['bless', 'rebase'],
   },
   verification: { mode: 'host+verifier', max_rejections: 3, read: [] },
   execution: {},
@@ -97,6 +98,15 @@ describe('goal/v1 zod schema (T15397)', () => {
 
   it('accepts a full contract with workstreams and autonomy.level', () => {
     expect(goalContractSchema.safeParse(contract).error?.issues ?? []).toEqual([]);
+  });
+
+  it('rejects unknown delegated acts in the parsed contract', () => {
+    expect(
+      goalContractSchema.safeParse({
+        ...contract,
+        autonomy: { ...contract.autonomy, delegate: ['merge'] },
+      }).success,
+    ).toBe(false);
   });
 
   it('refuses a field the contract does not have, an unknown level and a wildcard worker', () => {

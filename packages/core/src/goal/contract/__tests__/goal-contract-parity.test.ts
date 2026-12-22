@@ -1,14 +1,15 @@
 /**
- * Parity of core/goal/contract with CLEO Goal (open-goal) main (T15397 AC2).
+ * Parity of core/goal/contract with CLEO Goal (open-goal) #69.
  *
  * `fixtures/corpus/` holds every tracked goal.yaml of open-goal at
- * f2c49d53ef3f1199d4e568f88eab2b0ce84983d1 (bytes unchanged) plus synthetic
- * contracts for workstreams, autonomy.level and the CLEO rollup block.
+ * f701d71732eaddc54aea8c4fde5342e1cb1a1800 (bytes unchanged) plus synthetic
+ * contracts for workstreams, autonomy.level, autonomy.delegate and CLEO rollup.
  * `fixtures/golden.json` is open-goal's own output for each one, generated
  * with `fixtures/generate-golden.mjs`: the lock, every issue, the sha256 of
  * the parsed contract's JSON (values and key order) and of both renders.
  *
  * @task T15397
+ * @task T15463
  */
 
 import { createHash } from 'node:crypto';
@@ -39,10 +40,10 @@ const manifest: { source: { commit: string }; files: { file: string }[] } = JSON
 );
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
-describe('goal/v1 parity with open-goal main (T15397)', () => {
+describe('goal/v1 parity with open-goal #69 (T15397, T15463)', () => {
   it('golden values come from the recorded open-goal commit and cover the whole corpus', () => {
     expect(golden.source.repo).toBe('open-goal');
-    expect(golden.source.commit).toBe('f2c49d53ef3f1199d4e568f88eab2b0ce84983d1');
+    expect(golden.source.commit).toBe('f701d71732eaddc54aea8c4fde5342e1cb1a1800');
     expect(manifest.source.commit).toBe(golden.source.commit);
     const files = readdirSync(corpus)
       .filter((name) => name.endsWith('.goal.yaml'))

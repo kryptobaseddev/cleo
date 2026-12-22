@@ -1,8 +1,8 @@
 {
   "source": {
     "repo": "open-goal",
-    "commit": "f2c49d53ef3f1199d4e568f88eab2b0ce84983d1",
-    "note": "goal.yaml bytes copied unchanged; synthetic entries add workstreams, autonomy.level and the CLEO rollup block, which no tracked open-goal goal uses yet"
+    "commit": "f701d71732eaddc54aea8c4fde5342e1cb1a1800",
+    "note": "Tracked goal files are unchanged. Synthetic entries cover workstreams, autonomy.level and CLEO rollup. The autonomy.delegate cases use open-goal test/unit/contract-provider.test.ts and test/unit/delegation.test.ts."
   },
   "files": [
     {
@@ -140,6 +140,26 @@
     {
       "file": "synthetic__cleo-rollup.goal.yaml",
       "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "synthetic__delegate-dedup.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-empty.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-invalid.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-rebase.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-scalar.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
     },
     {
       "file": "synthetic__workstreams.goal.yaml",

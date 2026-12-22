@@ -1,7 +1,7 @@
 {
   "source": {
     "repo": "open-goal",
-    "commit": "f2c49d53ef3f1199d4e568f88eab2b0ce84983d1",
+    "commit": "f701d71732eaddc54aea8c4fde5342e1cb1a1800",
     "runtime": "bun 1.4.2"
   },
   "entries": [
@@ -404,6 +404,67 @@
       "contractSha256": "9dc7aca614adf2ed7902efcbc7fd4822f59d589d0440757edcbd651daab2a21f",
       "renderSha256": "9d9bc2866e32ee1873bde45c4e52e3ee8bee21ffbaa72b7d8b82d7fcb2b11c9d",
       "renderCleoSha256": "0268f1568674a8deea76e0fc21d631803190cb8d7311f50b960b3385ccd71663"
+    },
+    {
+      "file": "synthetic__delegate-dedup.goal.yaml",
+      "lock": "c6db04169c7228fe119354398d79e4401e1782f3350b66f8340949331f84dc29",
+      "issues": [],
+      "contractSha256": "12b9c59f92087acb330e8b5a0cebda2cafb63154bafeb32fcf608edea1a1a97d",
+      "renderSha256": "d2c2d8cf3b6f3dbac4bc602b21041845ba8cdfcb27158ede7ff0e76cedce7ba2",
+      "renderCleoSha256": "d4073b851448503b2f422d4b18dd6da5d33013e18b8d515b446e69f40fcceb25"
+    },
+    {
+      "file": "synthetic__delegate-empty.goal.yaml",
+      "lock": "806413a1ab88a775245c466a549ede3e381c0035883dab1475d640ca8542a37f",
+      "issues": [],
+      "contractSha256": "a35d88dd6cfb12beec82c055f7ac6da056697dba7ece88d734fcb95b4d861d11",
+      "renderSha256": "8b7dc5a56780b39ffb7fc5cd78b750152a31a11be3d8370b953c552c6019c0a3",
+      "renderCleoSha256": "b914a1d36c7b87b773291e720765ba6bdac04b030d3f17f8ab8c30bbbd845b6d"
+    },
+    {
+      "file": "synthetic__delegate-invalid.goal.yaml",
+      "lock": "ec42c9cd08d91e22f63c4fb9488672e115910840d9ef31bca82181b3aa0a573c",
+      "issues": [
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"approve\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"merge\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"1\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"null\"; delegable: rebase, bless"
+        }
+      ]
+    },
+    {
+      "file": "synthetic__delegate-rebase.goal.yaml",
+      "lock": "278c650f932865546e0add5cb620d10bb0e956f5e1c0580fc0b270335acadfeb",
+      "issues": [],
+      "contractSha256": "45b3a447c1cc364dcb372b592b43fb327f4f0971d659c9277a798398d03e514a",
+      "renderSha256": "f6389e2a61058e62923f6f2f5db330a6728816654e437969a867f4b8016165eb",
+      "renderCleoSha256": "73f63e451ec4aa9898cc88ba6ccf771a05c2e3199b62a642857ce378313ef05c"
+    },
+    {
+      "file": "synthetic__delegate-scalar.goal.yaml",
+      "lock": "885c3a0ba23f0131767ad78b2f3a7d2000e326c8810a945e58bff12505757696",
+      "issues": [
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "delegate must be a list of rebase, bless"
+        }
+      ]
     },
     {
       "file": "synthetic__workstreams.goal.yaml",
