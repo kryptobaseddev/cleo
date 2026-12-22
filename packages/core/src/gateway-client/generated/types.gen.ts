@@ -10310,6 +10310,10 @@ export type QueryToolsAdapterCapabilitiesData = {
          * Host ID from the host-plugin specification
          */
         id: string;
+        /**
+         * Return the full structured report without duplicate display text
+         */
+        compact?: boolean;
     };
     path?: never;
     query?: never;

@@ -19,6 +19,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { isHumanFormat } from '../format-context.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 
 /** cleo adapter list — list all discovered provider adapters */
@@ -60,6 +61,10 @@ const showCommand = defineCommand({
 const capabilitiesCommand = defineCommand({
   meta: { name: 'capabilities', description: 'Show negotiated host capabilities and gaps' },
   args: {
+    compact: {
+      type: 'boolean',
+      description: 'Return the structured host report without duplicate display text in JSON',
+    },
     hostId: {
       type: 'positional',
       description: 'Host ID from the host-plugin specification',
@@ -71,7 +76,7 @@ const capabilitiesCommand = defineCommand({
       'query',
       'tools',
       'adapter.capabilities',
-      { id: args.hostId },
+      { id: args.hostId, ...(args.compact === true && !isHumanFormat() && { compact: true }) },
       { command: 'adapter', operation: 'tools.adapter.capabilities' },
     );
   },
