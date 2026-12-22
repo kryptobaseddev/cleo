@@ -1751,6 +1751,7 @@ async function recordInjectionVersion(projectRoot: string, sessionId: string): P
 export async function sessionBriefing(
   projectRoot: string,
   options?: {
+    prs?: boolean;
     maxNextTasks?: number;
     maxBugs?: number;
     maxBlocked?: number;

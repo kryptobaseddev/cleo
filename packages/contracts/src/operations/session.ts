@@ -309,6 +309,8 @@ export interface ContractViolation {
 // session.briefing.show
 /** Parameters for `session.briefing.show`. */
 export interface SessionBriefingShowParams {
+  /** Check saved actions against current repository PR states. */
+  prs?: boolean;
   maxNextTasks?: number;
   maxBugs?: number;
   maxBlocked?: number;

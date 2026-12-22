@@ -150,7 +150,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 | Need | Command |
 |------|---------|
 | Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Only `cleo resume` runs project recovery and may release claims. |
-| End or return | Save decisions and actions before `cleo session end --session <id>`. For fresh PR heads use `cleo session board --lead --prs`. Retain the read. Repeat the same flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Without `--prs`, PRs are unchecked. Verify saved actions and authority separately. |
+| End or return | Save decisions and actions before `cleo session end --session <id>`. For fresh PR heads use `cleo session board --lead --prs`. Retain the read. Repeat the same flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Use `cleo briefing --prs` to check saved actions. Without a live check PR status is unknown. Verify authority separately. |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |

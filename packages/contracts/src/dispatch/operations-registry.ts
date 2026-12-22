@@ -1326,6 +1326,12 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Check PR states for saved actions',
+      },
       { name: 'maxNextTasks', type: 'number', required: false, description: 'Cap on next tasks' },
       { name: 'maxBugs', type: 'number', required: false, description: 'Cap on bugs' },
       { name: 'maxBlocked', type: 'number', required: false, description: 'Cap on blocked tasks' },

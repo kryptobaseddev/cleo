@@ -826,6 +826,14 @@ export async function computeBriefing(
       }
     : null;
 
+  if (params.prs === true) {
+    const { checkSavedActions } = await import('./resume-lead.js');
+    await checkSavedActions(projectRoot, resume?.projectAnchors.continuation?.latestNote, [
+      ...(cleanedLastSession ? [cleanedLastSession.handoff] : []),
+      ...(projectHandoff?.workstreams ?? []),
+    ]);
+  }
+
   // Compute warnings
   const warnings: string[] = [...knowledgeWarnings];
   // T12559: a missing or conflicting tracked identity is otherwise invisible

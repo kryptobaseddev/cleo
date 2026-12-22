@@ -652,13 +652,15 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
-  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads } = await import(
-    './resume-lead.js'
-  );
-  const [a, incumbent, live] = await Promise.all([
-    readProjectAnchors(projectRoot, db, now, pages),
+  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
+    await import('./resume-lead.js');
+  const a = await readProjectAnchors(projectRoot, db, now, pages);
+  const continuation =
+    a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
+  const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
+  const [incumbent, live] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
-    prs ? readLeadPrHeads(projectRoot) : undefined,
+    prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
   const prCheck =
     live === undefined
@@ -670,8 +672,6 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
             open: live.nodes.length,
             savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
           };
-  const continuation =
-    a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const items =
     a.continuation && continuation
       ? [
@@ -710,8 +710,8 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     continuation,
     roots,
     prCheck,
-    // PR heads do not establish the meaning or liveness of a prose instruction.
-    actionPrStatus: 'unknown' as const,
+    // A PR's live state never validates the instruction or grants transfer.
+    actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadHandoff>('E_VALIDATION', 'Incomplete evidence.', {
@@ -1658,7 +1658,12 @@ async function readContinuity(
   });
   const notes: ResumeSessionNote[] = [];
   for (const { session, note, continuation } of rows) {
-    const entry: ResumeSessionNote = { ...marker(session), note, continuation };
+    const entry: ResumeSessionNote = {
+      ...marker(session),
+      note,
+      continuation,
+      ...(continuation?.nextActions.length && { actionPrStatus: 'unknown' as const }),
+    };
     if (entry.note || entry.continuation) notes.push(entry);
     if (notes.length === 5) break;
   }
@@ -2315,6 +2320,13 @@ async function readResumeBoardSnapshot(
     },
     warnings,
   };
+  if (options.prs === true) {
+    const { checkSavedActions } = await import('./resume-lead.js');
+    await checkSavedActions(projectRoot, summary.projectAnchors.continuation?.latestNote, [
+      ...workstreams,
+      ...continuity,
+    ]);
+  }
   if (queueRead.finish) {
     // If a large default page needs resizing, keep the already listed PR heads
     // without waiting for a second pass over CI, reviews and migrations.

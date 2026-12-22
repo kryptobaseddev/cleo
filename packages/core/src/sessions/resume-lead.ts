@@ -7,7 +7,7 @@ import {
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
-import type { ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
+import type { ActionPrStatus, ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
@@ -81,20 +81,86 @@ const liveRepository = z.object({
   data: z.object({
     repository: z.object({
       id: nonblank,
-      pullRequests: z.object({
-        totalCount: z.number().int().nonnegative(),
-        pageInfo: z.object({ hasNextPage: z.literal(false) }),
-        nodes: z.array(z.object({ number, headRefOid: revision })),
-      }),
+      pullRequests: z
+        .object({
+          totalCount: z.number().int().nonnegative(),
+          pageInfo: z.object({ hasNextPage: z.literal(false) }),
+          nodes: z.array(z.object({ number, headRefOid: revision })),
+        })
+        .optional(),
     }),
   }),
 });
 
-/** Read one bounded, complete open-head set for this project's evidence repository. */
-export async function readLeadPrHeads(projectRoot: string) {
+// Only repository-local, unambiguous references. Never interpolate saved prose
+// in GraphQL. A state describes a PR, not the validity of the instruction.
+function actionNumber(text?: string | null): number | undefined {
+  if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
+    return;
+  const refs = new Set(
+    Array.from(text.matchAll(/(?:^|[\s(])(?:#|PR\s+#?)([1-9]\d{0,9})\b/gi), (m) => Number(m[1])),
+  );
+  const [id] = refs;
+  return refs.size === 1 && id && id <= 2147483647 ? id : undefined;
+}
+
+/** Recover a typed target or one local PR from a complete recommendation. */
+export function leadActionNumber(note?: string) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  if (parsed.success) return parsed.data.leadHandoff.prNumber;
+  return actionNumber(note);
+}
+
+type SavedAction = {
+  actionPrStatus?: ActionPrStatus;
+  nextAction?: string | null;
+  continuation?: { nextActions?: string[] } | null;
+};
+
+/** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
+export async function checkSavedActions(
+  root: string,
+  preview: { text: string; actionPrStatus?: ActionPrStatus } | undefined,
+  rows: SavedAction[],
+) {
+  const targets = new Map<SavedAction, number>();
+  const add = (row: SavedAction, id?: number) => {
+    row.actionPrStatus = 'unknown';
+    if (id) targets.set(row, id);
+  };
+  if (preview) add(preview, leadActionNumber(preview.text));
+  for (const row of rows) {
+    const actions = row.continuation?.nextActions;
+    if (row.nextAction || actions?.length)
+      add(
+        row,
+        actionNumber(row.nextAction || (Array.isArray(actions) ? actions.join(' ') : undefined)),
+      );
+  }
+  const ids = [...new Set(targets.values())].slice(0, 32);
+  if (!ids.length) return;
+  const live = await readLeadPrHeads(root, ids, false);
+  for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
+}
+
+const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();
+const statuses = { OPEN: 'verified-open', MERGED: 'merged', CLOSED: 'closed' } as const;
+
+/** Read the requested action states alongside the optional complete open-head set. */
+export async function readLeadPrHeads(
+  projectRoot: string,
+  ids: number[] = [],
+  includeHeads = true,
+) {
   try {
     const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
     const { MERGE_TRAIN_PR_LIMIT, runMergeTrainGh } = await import('../tasks/merge-train.js');
+    if (ids.length > 32 || ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647))
+      return null;
+    const actions = ids.map((id) => `p${id}:pullRequest(number:${id}){number state}`).join(' ');
+    const heads = includeHeads
+      ? 'pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}'
+      : '';
     const out = await runMergeTrainGh(
       [
         'api',
@@ -103,22 +169,34 @@ export async function readLeadPrHeads(projectRoot: string) {
         'owner={owner}',
         '-F',
         'name={repo}',
-        '-F',
-        `limit=${MERGE_TRAIN_PR_LIMIT}`,
+        ...(includeHeads ? ['-F', `limit=${MERGE_TRAIN_PR_LIMIT}`] : []),
         '-f',
-        'query=query($owner:String!, $name:String!, $limit:Int!) { repository(owner:$owner, name:$name){id pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}}}',
+        `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${actions}}}`,
       ],
       resolveEvidenceExecutionRoot(projectRoot),
       { timeoutMs: 5000 },
     );
-    const {
-      id,
-      pullRequests: { nodes, totalCount },
-    } = liveRepository.parse(JSON.parse(out)).data.repository;
-    if (nodes.length !== totalCount || totalCount > MERGE_TRAIN_PR_LIMIT) return null;
+    const response = JSON.parse(out);
+    const repo = response.data.repository;
+    const { id, pullRequests } = liveRepository.parse(response).data.repository;
+    if (includeHeads && !pullRequests) return null;
+    const nodes = pullRequests?.nodes ?? [];
+    if (
+      pullRequests &&
+      (nodes.length !== pullRequests.totalCount || nodes.length > MERGE_TRAIN_PR_LIMIT)
+    )
+      return null;
     nodes.sort((a, b) => a.number - b.number);
     if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
-    return { id, nodes };
+    const states: Record<number, ActionPrStatus> = {};
+    for (const number of ids) {
+      const pr = actionState.parse(repo[`p${number}`]);
+      if (pr && pr.number !== number) return null;
+      if (includeHeads && nodes.some((node) => node.number === number) !== (pr?.state === 'OPEN'))
+        return null;
+      states[number] = pr ? statuses[pr.state] : 'unknown';
+    }
+    return { id, nodes, states };
   } catch {
     // API diagnostics may contain private repository or account details.
     return null;

@@ -26,6 +26,7 @@ import type {
   Task,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -83,7 +84,7 @@ export interface HandoffData {
    */
   nextAction: string | null;
   /** On read, saved actions carry no verified PR state. */
-  actionPrStatus?: 'unknown';
+  actionPrStatus?: ActionPrStatus;
   /**
    * Length of {@link nextAction} in characters, `0` when none was set.
    *
@@ -228,7 +229,7 @@ export async function computeHandoff(
     continuation: normalizeContinuation(options.continuation),
   };
 
-  return handoff;
+  return historicalAction(handoff);
 }
 
 /**
@@ -324,7 +325,7 @@ export async function getHandoff(
   // Try to get handoff from handoffJson property
   if (typeof session.handoffJson === 'string') {
     try {
-      return JSON.parse(session.handoffJson) as HandoffData;
+      return historicalAction(JSON.parse(session.handoffJson) as HandoffData);
     } catch {
       // Fall through to null
     }
@@ -333,11 +334,19 @@ export async function getHandoff(
   return null;
 }
 
+/** Status is read-time evidence. Never replay a prior or user-supplied verdict. */
+function historicalAction(handoff: HandoffData): HandoffData {
+  delete handoff.actionPrStatus;
+  if (handoff.nextAction || handoff.continuation?.nextActions?.length)
+    handoff.actionPrStatus = 'unknown';
+  return handoff;
+}
+
 /** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
 function readSessionHandoff(session: Session): HandoffData | null {
   if (typeof session.handoffJson === 'string') {
     try {
-      return JSON.parse(session.handoffJson) as HandoffData;
+      return historicalAction(JSON.parse(session.handoffJson) as HandoffData);
     } catch {
       // Skip invalid handoff data
     }
@@ -350,7 +359,7 @@ export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
     try {
       const debrief = JSON.parse(session.debriefJson);
-      if (debrief?.handoff) return debrief.handoff as HandoffData;
+      if (debrief?.handoff) return historicalAction(debrief.handoff as HandoffData);
     } catch {
       // Skip invalid debrief data
     }

@@ -1926,6 +1926,10 @@ export type QuerySessionBoardResponse = QuerySessionBoardResponses[keyof QuerySe
 export type QuerySessionBriefingShowData = {
     body?: {
         /**
+         * Check PR states for saved actions
+         */
+        prs?: boolean;
+        /**
          * Cap on next tasks
          */
         maxNextTasks?: number;

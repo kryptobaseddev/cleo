@@ -1052,6 +1052,10 @@ describe('project anchors beyond recent sessions', () => {
             data: {
               repository: {
                 id,
+                p430: {
+                  number: 430,
+                  state: nodes.some((n) => n.number === 430) ? 'OPEN' : 'CLOSED',
+                },
                 pullRequests: {
                   totalCount: nodes.length,
                   pageInfo: { hasNextPage: false },
@@ -1076,6 +1080,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(query).toContain('headRefOid');
         expect(query).not.toMatch(/body|--cache/);
         feed([second, row]);
+        expect(first.actionPrStatus).toBe('verified-open');
         expect((await live()).recheckCursor).toBe(first.recheckCursor);
         for (const nodes of [
           [row],
@@ -1098,6 +1103,7 @@ describe('project anchors beyond recent sessions', () => {
         feed([]);
         const historical = await live();
         expect(historical.handoff.success).toBe(false);
+        expect(historical.actionPrStatus).toBe('closed');
         expect(historical.prCheck).toEqual({ state: 'live', open: 0, savedQueue: 'differs' });
         expect(historical.roots[0]?.note).toBe('Merge #430 now');
         expect(historical.recheckCursor).toBeTruthy();
@@ -1129,6 +1135,7 @@ describe('project anchors beyond recent sessions', () => {
           data: {
             repository: {
               id: 'repo',
+              p3277: { number: 3277, state: 'MERGED' },
               pullRequests: {
                 totalCount: 0,
                 pageInfo: { hasNextPage: false },
@@ -1153,10 +1160,24 @@ describe('project anchors beyond recent sessions', () => {
         expect(live).toMatchObject({
           prCheck: { state: 'live', open: 0 },
           openPrHeads: [],
-          actionPrStatus: 'unknown',
+          actionPrStatus: 'merged',
           handoff: { success: false },
         });
         expect(live.recheckCursor).not.toBe(local.recheckCursor);
+        gh.mockResolvedValueOnce(
+          JSON.stringify({
+            data: { repository: { id: 'repo', p3277: { number: 3277, state: 'MERGED' } } },
+          }),
+        );
+        const board = await computeResumeBoard(root, {
+          mbx: false,
+          prs: true,
+          readMergeQueue: async () => ({ available: true, prs: [] }),
+        });
+        expect(board.summary.projectAnchors.continuation?.latestNote).toMatchObject({
+          text: expect.stringContaining('Merge #3277'),
+          actionPrStatus: 'merged',
+        });
       } finally {
         gh.mockRestore();
       }

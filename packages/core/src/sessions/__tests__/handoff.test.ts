@@ -588,6 +588,22 @@ describe('getLastHandoff', () => {
     expect(result).toBeNull();
   });
 
+  it('T15478 never replays PR status in a stored handoff or legacy debrief', async () => {
+    const handoff = { nextAction: 'Merge #3277', actionPrStatus: 'verified-open' };
+    for (const data of [
+      { handoffJson: JSON.stringify(handoff) },
+      { debriefJson: JSON.stringify({ handoff }) },
+    ]) {
+      setupMockAccessor([
+        makeSession({ status: 'ended', endedAt: '2026-12-22T08:03:00Z', ...data }),
+      ]);
+      expect((await getLastHandoff('/fake/project'))?.handoff).toMatchObject({
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'unknown',
+      });
+    }
+  });
+
   it('returns handoff from most recent ended session', async () => {
     const handoffData = {
       lastTask: 'T101',

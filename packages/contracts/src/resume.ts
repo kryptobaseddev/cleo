@@ -511,6 +511,9 @@ export interface SessionContinuation {
   refs: string[];
 }
 
+/** Only a fresh repository read can establish PR state. This never grants authority. */
+export type ActionPrStatus = 'unknown' | 'verified-open' | 'merged' | 'closed';
+
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
   /** Session id. */
@@ -523,6 +526,8 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** State of the PR named by the saved continuation, if checked. */
+  actionPrStatus?: ActionPrStatus;
   /** Its structured continuation (T14959), when one was recorded. */
   continuation: SessionContinuation | null;
 }
@@ -653,7 +658,7 @@ export interface ProjectHandoffWorkstream {
   /** Next action, when written. */
   nextAction: string | null;
   /** A historical action or continuation never establishes current PR state. */
-  actionPrStatus?: 'unknown';
+  actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
   /** Suggested next tasks at the time. */
@@ -798,8 +803,8 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
-      /** No remote PR check is performed on saved prose. */
-      actionPrStatus?: 'unknown';
+      /** A truncated or ambiguous action stays unknown. */
+      actionPrStatus?: ActionPrStatus;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */
