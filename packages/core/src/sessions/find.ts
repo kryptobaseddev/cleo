@@ -45,7 +45,18 @@ export async function findSessions(
   params?: SessionFindParams,
 ): Promise<MinimalSessionRecord[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  let sessions: Session[] = await accessor.loadSessions();
+  // T14686: discovery never needs the serialized handoff or debrief. A name/id
+  // match or a specific root can be older than the first page of its scope.
+  const [scopeType, scopeId] = params?.scope?.split(':') ?? [];
+  const limit = params?.limit;
+  const pushLimit =
+    !params?.query && !scopeId && limit !== undefined && limit > 0 && Number.isSafeInteger(limit);
+  let sessions = await accessor.loadSessions({
+    ...(params?.status ? { status: params.status as Session['status'] } : {}),
+    ...(scopeType ? { scopeType } : {}),
+    newestStarted: pushLimit ? { limit } : {},
+    lean: true,
+  });
 
   // Filter by status
   if (params?.status) {
@@ -54,10 +65,6 @@ export async function findSessions(
 
   // Filter by scope string (e.g. "epic:T001" or "global")
   if (params?.scope) {
-    const scopeParts = params.scope.split(':');
-    const scopeType = scopeParts[0];
-    const scopeId = scopeParts[1];
-
     sessions = sessions.filter((s) => {
       if (s.scope.type !== scopeType) return false;
       if (scopeId && s.scope.rootTaskId !== scopeId && s.scope.epicId !== scopeId) return false;
@@ -93,6 +100,9 @@ function toMinimal(s: Session): MinimalSessionRecord {
     status: s.status,
     startedAt: s.startedAt,
     scope: s.scope,
-    _next: sessionListItemNext(s.id),
+    _next: {
+      status: `cleo session status --session ${s.id}`,
+      ...sessionListItemNext(s.id),
+    },
   };
 }
