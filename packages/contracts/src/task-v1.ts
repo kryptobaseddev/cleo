@@ -164,7 +164,7 @@ export interface TaskV1HarnessConformanceReport {
   /** Report schema and version. */
   schema: 'cleo.task-v1-harness-conformance/v1';
   /** Harness adapter implementation under test. */
-  harness: 'claude-code' | 'opencode';
+  harness: 'claude-code' | 'opencode' | 'codex' | 'kimi';
   /** Outcome of each shared scenario. */
   scenarios: Partial<Record<TaskV1ConformanceScenario, 'pass' | 'fail'>>;
   /** Live CLI/model depth is separately authorized and never implied by this report. */

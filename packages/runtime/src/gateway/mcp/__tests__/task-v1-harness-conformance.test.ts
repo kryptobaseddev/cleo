@@ -70,7 +70,15 @@ class HarnessProcess {
   ): Promise<HarnessProcess> {
     const child = spawn(
       process.execPath,
-      [DRIVER, hostId, MAILBOX, projectRoot, `ses_${hostId.replaceAll('-', '')}conformance`],
+      [
+        DRIVER,
+        hostId,
+        MAILBOX,
+        projectRoot,
+        hostId === 'codex'
+          ? '00000000-0000-4000-8000-000000000001'
+          : `ses_${hostId.replaceAll('-', '')}conformance`,
+      ],
       {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -803,6 +811,8 @@ describe('task/v1 offline harness conformance (T15475)', () => {
   it.each<HarnessId>([
     'claude-code',
     'opencode',
+    'codex',
+    'kimi',
   ])('%s shares the signed coordination scenarios', async (hostId) => {
     const report = await runHarnessScenario(hostId);
     expect(report.live.status).toBe('not-run');
