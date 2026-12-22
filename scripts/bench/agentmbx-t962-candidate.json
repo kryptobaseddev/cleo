@@ -12,7 +12,7 @@
     "warmupRuns": 1,
     "durability": "agentmbx-default-transaction",
     "transport": "mbxrpc1-pooled",
-    "out": "scripts/bench/agentmbx-t962-merged-candidate.json",
+    "out": "scripts/bench/agentmbx-t962-candidate.json",
     "compare": "scripts/bench/agentmbx-baseline.json"
   },
   "environment": {
@@ -33,13 +33,13 @@
     "notifyConnectorPath": "direct-mcp-and-cli-hook"
   },
   "provenance": {
-    "command": "cleo run --wait --class test -- node scripts/bench/agentmbx-transport.mjs --transport mbxrpc1-pooled --compare scripts/bench/agentmbx-baseline.json --out scripts/bench/agentmbx-t962-merged-candidate.json",
+    "command": "cleo run --wait --class test -- node scripts/bench/agentmbx-transport.mjs --transport mbxrpc1-pooled --compare scripts/bench/agentmbx-baseline.json --out scripts/bench/agentmbx-t962-candidate.json",
     "commit": "ce87843feb6e877e03b25b5c1f6ded493e084061",
     "runtime": "v26.12.1 (darwin arm64)",
     "hardware": "Apple M5 Pro (68719476736 bytes RAM)",
     "governorClass": "test-run",
     "receiptId": "47552-1797915332045-207f21.7c793012ca87a720031429d7",
-    "artifactSha256": "2a31ab3c2c823a67f8cf9c39faa011e74756a8de5c1d53761a59063e792db48f"
+    "artifactSha256": "2690a31252ca73266f974b595b39be9a7a1be25492db63aaf00a7e4bcaa04d4a"
   },
   "scenarios": {
     "local-direct-cli": {

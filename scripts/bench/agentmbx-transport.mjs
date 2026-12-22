@@ -670,7 +670,8 @@ function runProcess(command, args, options = {}) {
   });
 }
 
-function measuredTreeHash(root) {
+/** Hash only declared source files, excluding incidental installed dependency trees. */
+export function measuredTreeHash(root) {
   const hash = createHash('sha256');
   const visit = (relative) => {
     for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
@@ -764,6 +765,9 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
         throw new Error('checkout dependencies require a package-lock.json with integrity');
       }
       const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (!Number.isInteger(lock.lockfileVersion) || lock.lockfileVersion < 2) {
+        throw new Error('checkout dependencies require package-lock.json lockfileVersion >= 2');
+      }
       const unlocked = Object.entries(lock.packages ?? {})
         .filter(
           ([name, entry]) =>
