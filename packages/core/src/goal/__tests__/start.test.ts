@@ -14,8 +14,9 @@ import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { setSessionSpawnedBy } from '../../store/session-store.js';
+import { bindTerminalToSession, setSessionSpawnedBy } from '../../store/session-store.js';
 import { getDb } from '../../store/sqlite.js';
 import { sessions } from '../../store/tasks-schema.js';
 import { startGoal } from '../start.js';
@@ -90,10 +91,14 @@ async function seed(id: string, spawner?: string, taskId?: string, extra: Partia
 }
 
 /** Run `cleo goal start` as the given session. */
-function startAs(session: string, goal = slug) {
+function startAs(session: string, goal = slug, harnessSession?: string) {
   vi.stubEnv('CLEO_SESSION_ID', session);
-  return startGoal(goal, root);
+  return startGoal(goal, root, harnessSession);
 }
+
+/** The `--session` value of each start the runtime was asked for. */
+const harnessSessions = () =>
+  [...readFileSync(trace, 'utf8').matchAll(/^start \S+ --session (\S+)/gm)].map((m) => m[1]);
 
 const records = () =>
   existsSync(journal)
@@ -117,6 +122,7 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_HOME', join(root, '.cleo-home'));
   for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION'])
     vi.stubEnv(key, undefined);
+  for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
   vi.stubEnv('PATH', root);
   vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
     appendFileSync(trace, text);
@@ -157,14 +163,20 @@ describe('who may start a goal (D001)', () => {
         lock,
         runId: 'r1',
         harness: 'codex',
+        harnessSessionId: LEAD,
         ...provenance,
+        note: 'provenance not forwarded',
       },
     ]);
     const log = readFileSync(trace, 'utf8');
     expect(log).toContain(`status --json ${slug}\nLaunch review — ${slug} @ ${lock}`);
     expect(log).toContain('Checkout p95 under 250ms');
     expect(log).toMatch(/npm run test:checkout/);
-    expect(log.endsWith(`\nstart ${slug} --session ${LEAD} --actor ${LEAD} --json\n`)).toBe(true);
+    expect(
+      log.endsWith(
+        `\nstart ${slug} --session ${LEAD} --actor ${LEAD} --on-behalf-of ${ORCHESTRATOR} --delegation epic-spawn:T900 --source command --json\n`,
+      ),
+    ).toBe(true);
   });
 
   it('an orchestrator starts for the owner', async () => {
@@ -199,6 +211,21 @@ describe('who may start a goal (D001)', () => {
         delegation: { kind: 'lead-record', epicId: 'T900' },
       },
     });
+    // The record's harness session wins over the environment's; --session wins over both.
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
+    await startAs(ROOT);
+    await startAs(ROOT, slug, 'explicit-1');
+    expect(harnessSessions()).toEqual(['p1', 'p1', 'explicit-1']);
+  });
+
+  it.each([
+    ['CLAUDE_CODE_SESSION_ID', 'claude-1'],
+    ['CODEX_THREAD_ID', 'thread-1'],
+  ])('ties the goal to the harness session in %s, not the CLEO session', async (envVar, id) => {
+    vi.stubEnv(envVar, id);
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(harnessSessions()).toEqual([id]);
+    expect(records()).toMatchObject([{ actor: { sessionId: LEAD }, harnessSessionId: id }]);
   });
 
   it('the owner starts from an owner-marked session', async () => {
@@ -227,13 +254,23 @@ describe('who may start a goal (D001)', () => {
     });
   });
 
-  async function expectRefused(session: string, fix: string) {
+  async function expectRefused(session: string, fix: string, reason = 'worker') {
+    const before = records().length;
     expect(await startAs(session)).toMatchObject({
       success: false,
       error: { code: 'E_GOAL_NOT_DELEGATED', fix: expect.stringContaining(fix) },
     });
     expect(existsSync(trace)).toBe(false);
-    expect(records()).toEqual([]);
+    expect(records().slice(before)).toEqual([
+      {
+        timestamp: expect.stringMatching(/^\d{4}-/),
+        type: 'refused',
+        slug,
+        actor: { sessionId: session, role: reason === 'worker' ? 'worker' : null },
+        code: 'E_GOAL_NOT_DELEGATED',
+        reason,
+      },
+    ]);
   }
 
   it('refuses a worker and names how to request the goal', async () => {
@@ -259,9 +296,44 @@ describe('who may start a goal (D001)', () => {
   });
 
   it('refuses a session with no recorded role, and one that has ended', async () => {
-    await expectRefused(ROOT, 'cleo orchestrate lead');
+    await expectRefused(ROOT, 'cleo orchestrate lead', 'unknown');
     await seed('ses_ended', ORCHESTRATOR, 'T900', { status: 'ended' });
-    await expectRefused('ses_ended', 'cleo session start');
+    await expectRefused('ses_ended', 'cleo session start', 'unbound');
+  });
+
+  it('revokes a spawned lead when its orchestrator ends', async () => {
+    await seed(ORCHESTRATOR, undefined, undefined, { status: 'ended' });
+    await expectRefused(LEAD, 'cleo ask');
+  });
+
+  it.each([
+    ORCHESTRATOR,
+    LEAD,
+    ROOT,
+  ])('gives an agent that adopted the tab of %s no standing', async (id) => {
+    vi.stubEnv('TERM_SESSION_ID', 'tab-1');
+    await bindTerminalToSession(id, root, [
+      { key: 'env:TERM_SESSION_ID=tab-1', source: 'TERM_SESSION_ID', kind: 'terminal' },
+    ]);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    expect(await startGoal(slug, root)).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_NOT_DELEGATED' },
+    });
+    expect(records()).toMatchObject([
+      { type: 'refused', actor: { sessionId: id, role: null }, reason: 'adopted' },
+    ]);
+    expect(existsSync(trace)).toBe(false);
+  });
+
+  it('keeps the refusal when it cannot be recorded', async () => {
+    mkdirSync(join(root, '.cleo', 'audit'), { recursive: true });
+    symlinkSync(path, journal);
+    expect(await startAs(WORKER)).toMatchObject({ error: { code: 'E_GOAL_NOT_DELEGATED' } });
+    expect(readFileSync(path, 'utf8')).toBe(draft);
+    expect(readFileSync(trace, 'utf8')).toContain('Refusal not recorded');
   });
 });
 
@@ -285,6 +357,37 @@ describe('the goal and the open-goal boundary', () => {
       error: { code: 'E_VALIDATION' },
     });
     expect(existsSync(trace)).toBe(false);
+  });
+
+  it.each(['', '--force', 'a b'])('refuses harness session %j before probing', async (invalid) => {
+    expect(await startAs(LEAD, slug, invalid)).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+    expect(existsSync(trace)).toBe(false);
+  });
+
+  it('forwards the provenance to a runtime that records it', async () => {
+    const provenance = {
+      actor: ORCHESTRATOR,
+      onBehalfOf: 'owner',
+      delegation: 'spawned-sessions',
+      source: 'command',
+    };
+    runtime(`echo '${JSON.stringify({ ...receipt, provenance })}'`);
+    expect(await startAs(ORCHESTRATOR)).toMatchObject({ success: true, data: { provenance } });
+    expect(records()).toHaveLength(1);
+    expect(records()[0]).not.toHaveProperty('note');
+  });
+
+  it('starts without the provenance flags when the runtime rejects them, and says so', async () => {
+    runtime(
+      `case "$*" in *--delegation*) echo '{"ok":false,"code":"E_USAGE","reason":"unknown flag"}'; exit 2;; esac
+echo '${JSON.stringify(receipt)}'`,
+    );
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(readFileSync(trace, 'utf8')).toMatch(/start \S+ --session \S+ --json\n$/);
+    expect(records()).toMatchObject([{ type: 'started', note: 'provenance not forwarded' }]);
   });
 
   it('refuses a mismatched contract before probing', async () => {
@@ -311,9 +414,10 @@ describe('the goal and the open-goal boundary', () => {
       success: false,
       error: { code: 'E_STATE_CORRUPT', message: 'Bad run.json' },
     });
+    expect(records()).toMatchObject([{ type: 'refused', code: 'E_STATE_CORRUPT' }]);
   });
 
-  it('keeps the runtime refusal code and reason, and records no start', async () => {
+  it('keeps the runtime refusal code and reason, and records the refusal', async () => {
     runtime(`echo '{"ok":false,"code":"E_GOAL_LIVE","reason":"Already running"}'; exit 1`);
     expect(await startAs(LEAD)).toMatchObject({
       success: false,
@@ -323,7 +427,16 @@ describe('the goal and the open-goal boundary', () => {
         fix: expect.stringContaining(`cleo goal close ${slug} --outcome <file>`),
       },
     });
-    expect(records()).toEqual([]);
+    expect(records()).toEqual([
+      {
+        timestamp: expect.stringMatching(/^\d{4}-/),
+        type: 'refused',
+        slug,
+        actor: { sessionId: LEAD, role: 'lead' },
+        code: 'E_GOAL_LIVE',
+        reason: 'Already running',
+      },
+    ]);
   });
 
   it.each([

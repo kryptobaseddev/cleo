@@ -14,6 +14,7 @@ import type { GoalStartProvenance, Session } from '@cleocode/contracts';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
 import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
+import { resolveTerminalKeys } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession, getSessionOwnerAuth, resolveBoundSession } from '../store/session-store.js';
 
@@ -22,10 +23,15 @@ export type GoalStartAuthority = Pick<GoalStartProvenance, 'actor' | 'onBehalfOf
 
 /** What {@link resolveGoalStartAuthority} decided. */
 export type GoalStartDecision =
-  | { readonly allowed: true; readonly authority: GoalStartAuthority }
+  | {
+      readonly allowed: true;
+      readonly authority: GoalStartAuthority;
+      /** The caller's harness session, which the runtime ties the goal to. */
+      readonly harnessSessionId: string;
+    }
   | {
       readonly allowed: false;
-      readonly reason: 'worker' | 'unbound' | 'unknown';
+      readonly reason: 'worker' | 'unbound' | 'adopted' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
     };
@@ -36,7 +42,6 @@ const OWNER = { sessionId: null, role: 'owner' } as const;
 async function recordedAuthority(
   root: string,
   session: Session,
-  adopted: boolean,
   seen: ReadonlySet<string> = new Set(),
 ): Promise<GoalStartAuthority | null> {
   if (seen.has(session.id)) return null;
@@ -52,10 +57,11 @@ async function recordedAuthority(
       if (task?.type !== 'epic' && task?.type !== 'saga') return null;
       epicId = task.id;
     }
-    // A lead's authority is its spawner's: a worker cannot appoint one.
+    // A lead's authority is its spawner's: a worker cannot appoint one, and it ends with the spawner.
     const spawner = await getSession(session.spawnedBySessionId ?? '', root);
     const from =
-      spawner && (await recordedAuthority(root, spawner, false, new Set([...seen, session.id])));
+      spawner?.status === 'active' &&
+      (await recordedAuthority(root, spawner, new Set([...seen, session.id])));
     if (!from) return null;
     return {
       actor,
@@ -72,8 +78,7 @@ async function recordedAuthority(
     };
   // A session that names a parent no spawn recorded is somebody's child, not a root.
   if (session.parentSessionId) return null;
-  // An agent that only adopted the owner's tab is not the owner.
-  if (!adopted && isOwnerSessionMark((await getSessionOwnerAuth(session.id, root))?.token))
+  if (isOwnerSessionMark((await getSessionOwnerAuth(session.id, root))?.token))
     return {
       actor: { sessionId: session.id, role: 'owner' },
       onBehalfOf: OWNER,
@@ -90,6 +95,18 @@ async function recordedAuthority(
         delegation: { kind: 'spawned-sessions', epicId: null },
       }
     : null;
+}
+
+/**
+ * The harness session id behind a CLEO session: its lead record's, else the one
+ * the harness exports. The CLEO id is the last resort, for a harness that
+ * exports none (OpenCode); such a caller passes `--session`.
+ */
+function harnessSessionOf(root: string, sessionId: string): string {
+  const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
+  if (record) return record.providerSessionId;
+  const provider = resolveTerminalKeys().find((k) => k.kind === 'provider');
+  return provider ? provider.key.slice(`env:${provider.source}=`.length) : sessionId;
 }
 
 /**
@@ -114,13 +131,18 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   if (role === 'worker' || role === 'subagent')
     return { allowed: false, reason: 'worker', ...refused };
 
-  const authority = await recordedAuthority(projectRoot, session, bound.adopted === true);
-  if (authority) return { allowed: true, authority };
+  // An agent that only adopted a human's tab has none of that session's standing.
+  if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
+
+  const harnessSessionId = harnessSessionOf(projectRoot, session.id);
+  const authority = await recordedAuthority(projectRoot, session);
+  if (authority) return { allowed: true, authority, harnessSessionId };
   if (isSpawnedWorkerSession(session) || session.parentSessionId)
     return { allowed: false, reason: 'worker', ...refused };
   if (role === 'lead' || role === 'orchestrator')
     return {
       allowed: true,
+      harnessSessionId,
       authority: {
         actor: { sessionId: session.id, role },
         onBehalfOf: OWNER,

@@ -12,11 +12,13 @@ import {
   statSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   EngineResult,
   GoalRuntimeStart,
   GoalStartProvenance,
   GoalStartRecord,
+  GoalStartRefusalRecord,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -48,7 +50,9 @@ function refuseUndelegated(
     'E_GOAL_NOT_DELEGATED',
     refused.reason === 'unbound'
       ? 'No active CLEO session is bound, so nothing shows who is starting this goal.'
-      : `Session ${refused.sessionId} is not recorded as the owner's, an orchestrator's or a lead's.`,
+      : refused.reason === 'adopted'
+        ? `Session ${refused.sessionId} was started by someone else in this terminal; adopting it does not carry its right to start goals.`
+        : `Session ${refused.sessionId} is not recorded as the owner's, an orchestrator's or a lead's.`,
     {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: 'A lead starts from the session cleo orchestrate lead <epicId> gave it; an orchestrator from the session it spawns workers in; the owner from cleo session start --scope global --name owner --owner',
@@ -77,6 +81,29 @@ function openJournal(root: string): number {
   );
 }
 
+/**
+ * Append a refusal to the goal-start journal. The start is refused either way,
+ * so a journal that cannot be written is reported without hiding the refusal.
+ */
+function recordRefusal(root: string, refusal: Omit<GoalStartRefusalRecord, 'timestamp' | 'type'>) {
+  const entry: GoalStartRefusalRecord = {
+    timestamp: new Date().toISOString(),
+    type: 'refused',
+    ...refusal,
+  };
+  let journal: number | undefined;
+  try {
+    journal = openJournal(root);
+    appendFileSync(journal, `${JSON.stringify(entry)}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `Refusal not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
+    );
+  } finally {
+    if (journal !== undefined) closeSync(journal);
+  }
+}
+
 function readDraft(root: string, slug: string): string {
   const config = join(root, '.cleo', 'goal-store.json');
   const goals = existsSync(config)
@@ -103,6 +130,14 @@ const receipt = z.object({
   slug: z.string(),
   harness: z.string().min(1),
   lock: z.string(),
+  provenance: z
+    .object({
+      actor: z.string().optional(),
+      onBehalfOf: z.string().optional(),
+      delegation: z.string().optional(),
+      source: z.string().optional(),
+    })
+    .optional(),
 }) satisfies z.ZodType<GoalRuntimeStart>;
 // One fix per refusal code of open-goal's START_JSON_CODES (open-goal #90).
 const refusalFixes: Readonly<Record<string, string>> = {
@@ -134,11 +169,13 @@ const refusal = z.object({
  *
  * @param slug - Goal to start.
  * @param projectRoot - Project that holds the goal.
+ * @param harnessSession - Harness session to tie the goal to; the caller's own when omitted.
  * @returns The runtime's receipt with its provenance, or a typed refusal.
  */
 export async function startGoal(
   slug: string,
   projectRoot: string,
+  harnessSession?: string,
 ): Promise<EngineResult<GoalRuntimeStart & GoalStartProvenance>> {
   if (!GOAL_SLUG_REGEX.test(slug)) {
     // @sync-invariant none:input-shape never treat a slug as a path or CLI option
@@ -151,19 +188,37 @@ export async function startGoal(
       },
     );
   }
+  if (harnessSession !== undefined && !/^[^\s\p{Cc}-][^\s\p{Cc}]*$/u.test(harnessSession)) {
+    // @sync-invariant none:input-shape never treat a session id as a CLI option
+    return engineError('E_VALIDATION', 'Expected a harness session id after --session.', {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: `Pass the harness's own session id, or omit --session: cleo goal start ${slug}`,
+    });
+  }
 
   let journal: number | undefined;
   try {
     const { resolveGoalStartAuthority } = await import('./start-authority.js');
     const decision = await resolveGoalStartAuthority(projectRoot);
-    if (!decision.allowed) return refuseUndelegated(slug, decision);
+    if (!decision.allowed) {
+      recordRefusal(projectRoot, {
+        slug,
+        actor: {
+          sessionId: decision.sessionId,
+          role: decision.reason === 'worker' ? 'worker' : null,
+        },
+        code: 'E_GOAL_NOT_DELEGATED',
+        reason: decision.reason,
+      });
+      return refuseUndelegated(slug, decision);
+    }
     const provenance: GoalStartProvenance = {
       ...decision.authority,
       source: 'command',
       command: `cleo goal start ${slug}`,
       authority: 'guardrail',
     };
-    const session = provenance.actor.sessionId;
+    const session = harnessSession ?? decision.harnessSessionId;
     const {
       contract: { parseContract, formatIssues },
     } = await import('./api.js');
@@ -178,7 +233,11 @@ export async function startGoal(
     }
 
     const bin = resolveGoalStartBin(projectRoot, slug);
-    if (!bin.success) return bin;
+    if (!bin.success) {
+      const { code, message } = bin.error;
+      recordRefusal(projectRoot, { slug, actor: provenance.actor, code, reason: message });
+      return bin;
+    }
     const review = [
       `Launch review — ${slug} @ ${lock}`,
       contract.title,
@@ -205,16 +264,44 @@ export async function startGoal(
     // Opened before the launch: a start that cannot be recorded does not happen.
     journal = openJournal(projectRoot);
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
-    const result = spawnSync(
-      bin.data,
-      ['start', slug, '--session', session, '--actor', session, '--json'],
-      { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
-    );
-    // open-goal prints exactly one JSON line on stdout; anything else is unproven.
-    const lines = (result.stdout ?? '').trim().split('\n');
-    const body = lines.length === 1 ? safeParseJson(lines[0]!) : null;
-    const refused = result.status === 0 ? null : refusal.safeParse(body);
+    const launch = (flags: readonly string[]) => {
+      const { status, stdout } = spawnSync(
+        bin.data,
+        ['start', slug, '--session', session, ...flags, '--json'],
+        { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      // open-goal prints exactly one JSON line on stdout; anything else is unproven.
+      const lines = (stdout ?? '').trim().split('\n');
+      const body = lines.length === 1 ? safeParseJson(lines[0]!) : null;
+      return { status, body, refused: status === 0 ? null : refusal.safeParse(body) };
+    };
+    const { actor, onBehalfOf, delegation } = provenance;
+    const sent = {
+      actor: actor.sessionId,
+      onBehalfOf: onBehalfOf.sessionId ?? onBehalfOf.role,
+      delegation: delegation.epicId ? `${delegation.kind}:${delegation.epicId}` : delegation.kind,
+      source: provenance.source,
+    };
+    let result = launch([
+      '--actor',
+      sent.actor,
+      '--on-behalf-of',
+      sent.onBehalfOf,
+      '--delegation',
+      sent.delegation,
+      '--source',
+      sent.source,
+    ]);
+    // A usage refusal starts nothing, so a runtime that rejects the flags is safe to ask again.
+    if (result.refused?.data?.code === 'E_USAGE') result = launch([]);
+    const { body, refused } = result;
     if (refused?.success) {
+      recordRefusal(projectRoot, {
+        slug,
+        actor,
+        code: refused.data.code,
+        reason: refused.data.reason,
+      });
       // @sync-invariant none:local-only admission refusal from the external runtime
       return engineError(refused.data.code, refused.data.reason, {
         exitCode: ExitCode.GENERAL_ERROR,
@@ -234,7 +321,12 @@ export async function startGoal(
       lock,
       runId: run?.runId ?? null,
       harness: run?.harness ?? null,
+      harnessSessionId: session,
       ...provenance,
+      // Older runtimes ignore the flags instead of rejecting them, so only the echo proves it.
+      ...(run && !isDeepStrictEqual(run.provenance, sent)
+        ? { note: 'provenance not forwarded' as const }
+        : {}),
     };
     try {
       appendFileSync(journal, `${JSON.stringify(entry)}\n`);

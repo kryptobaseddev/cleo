@@ -80,10 +80,15 @@ const startCommand = defineCommand({
   },
   args: {
     slug: { type: 'positional', description: 'Goal slug to start' },
+    session: {
+      type: 'string',
+      description:
+        "Harness session id to tie the goal to, not a CLEO session id (default: this harness's own; OpenCode exports none, so pass it there)",
+    },
   },
   async run({ args }) {
     const { startGoal } = await import('@cleocode/core/goal/start.js');
-    const result = await startGoal(String(args.slug ?? ''), getProjectRoot());
+    const result = await startGoal(String(args.slug ?? ''), getProjectRoot(), args.session);
     if (!result.success) {
       cliError(result.error.message, result.error.code, { fix: result.error.fix });
       process.exitCode = result.error.exitCode ?? 1;

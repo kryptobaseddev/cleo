@@ -898,6 +898,7 @@ export type {
   GoalStartDelegationKind,
   GoalStartProvenance,
   GoalStartRecord,
+  GoalStartRefusalRecord,
   GoalStartRole,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
