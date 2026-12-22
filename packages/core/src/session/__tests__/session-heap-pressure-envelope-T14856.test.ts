@@ -7,7 +7,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Session } from '@cleocode/contracts';
@@ -29,6 +29,7 @@ vi.mock('node:v8', async (importOriginal) => {
 });
 
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { inheritedHeapMb, withHeapCeiling } from '../../tasks/heavy-tool-env.js';
 import {
   sessionArchive,
   sessionFind,
@@ -152,6 +153,10 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
       await closeAllDatabases();
       const clean: NodeJS.ProcessEnv = {};
       for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('CLEO_')) clean[k] = v;
+      // The CLI honors the runner's NODE_OPTIONS before CLEO_MAX_OLD_SPACE_MB.
+      // Tighten only the fixture children and preserve any already smaller cap.
+      const inherited = inheritedHeapMb(clean.NODE_OPTIONS, totalmem() / MB);
+      clean.NODE_OPTIONS = withHeapCeiling(clean.NODE_OPTIONS, Math.min(700, inherited ?? 700));
       const home = join(tempDir, 'home');
       mkdirSync(home, { recursive: true });
       for (const args of [
@@ -161,7 +166,7 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
       ]) {
         const run = spawnSync(process.execPath, [BIN, ...args], {
           cwd: tempDir,
-          env: { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home, CLEO_MAX_OLD_SPACE_MB: '700' },
+          env: { ...clean, CLEO_HOME: home, XDG_DATA_HOME: home },
           encoding: 'utf8',
           timeout: 120_000,
         });
