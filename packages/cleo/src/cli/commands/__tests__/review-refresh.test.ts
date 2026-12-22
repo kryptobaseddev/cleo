@@ -6,7 +6,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const startMergeSweep = vi.fn(
   async (): Promise<{ started: true } | { started: false; reason: string }> => ({ started: true }),
@@ -15,6 +16,9 @@ const reportMergeCloseNotRefreshed = vi.fn(async () => undefined);
 const recordReviewVerdict = vi.fn(async () => ({ id: 'v1' }));
 const recordReviewRequest = vi.fn(async () => undefined);
 const cliOutput = vi.fn();
+const cliError = vi.fn();
+const refreshPrLinks = vi.fn(async () => []);
+const linkedPrsFor = vi.fn(async () => []);
 const state = vi.hoisted(() => ({ root: '/proj', rootCalls: 0 }));
 
 vi.mock('../../merge-sweep-spawn.js', async (original) => ({
@@ -39,7 +43,60 @@ vi.mock('@cleocode/core/tasks/review-verdict.js', () => ({
   checkPrReviews: vi.fn(),
   recordReviewVerdict,
 }));
-vi.mock('../../renderers/index.js', () => ({ cliOutput, cliError: vi.fn() }));
+vi.mock('../../renderers/index.js', () => ({ cliOutput, cliError }));
+vi.mock('@cleocode/core/tasks/pr-link.js', () => ({
+  refreshPrLinks,
+  linkedPrsFor,
+  linkPrToTasks: vi.fn(),
+}));
+
+describe.each(['refresh', 'links'])('review %s scope (T15471)', (verb) => {
+  const call = async (...args: string[]) => {
+    const { reviewCommand } = await import('../review.js');
+    await runCommand(reviewCommand, { rawArgs: [verb, ...args] });
+  };
+  const previousExit = process.exitCode;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.rootCalls = 0;
+  });
+  afterEach(() => {
+    process.exitCode = previousExit;
+  });
+
+  it.each([
+    ['3425'],
+    ['T15469'],
+    ['--taks', 'T1'],
+    ['--pr=3425'],
+    ['--task'],
+    ['--task='],
+    ['--task', ' , '],
+    ['--task', 'T1', 'T2'],
+    ['--task=T1', '--task=T2'],
+    ['--', 'T1'],
+  ])('refuses a malformed selector %s before accessing the project', async (...args) => {
+    await call(...args);
+    expect(process.exitCode).toBe(6);
+    expect(cliError).toHaveBeenCalledWith(expect.stringContaining('--task'), 6, {
+      name: 'E_VALIDATION',
+    });
+    expect(state.rootCalls).toBe(0);
+    expect(refreshPrLinks).not.toHaveBeenCalled();
+    expect(linkedPrsFor).not.toHaveBeenCalled();
+  });
+  it('preserves an explicit task list, the equals form and an intentional all-task read', async () => {
+    const fn = verb === 'refresh' ? refreshPrLinks : linkedPrsFor;
+    await call('--task', 'T1, T2');
+    await call('--task=T1', '--json');
+    await call();
+    expect(fn.mock.calls).toEqual([
+      ['/proj', ['T1', 'T2']],
+      ['/proj', ['T1']],
+      ['/proj', undefined],
+    ]);
+  });
+});
 
 type RunFn = (ctx: { args: Record<string, unknown> }) => Promise<void>;
 

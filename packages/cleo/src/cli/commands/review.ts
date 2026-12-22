@@ -49,12 +49,14 @@ import {
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import {
   reportMergeCloseNotRefreshed,
   reviewRefreshReceipt,
   startMergeSweep,
 } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+import { strayArguments } from '../repeated-flags.js';
 
 /** A positive PR number, or null. */
 function prOf(raw: unknown): number | null {
@@ -407,15 +409,44 @@ const linkCommand = defineCommand({
   },
 });
 
+const scopeArgs = {
+  task: { type: 'string', description: 'Task ids, comma-separated (default: all)' },
+} as const;
+
+/** Only an omitted selector means all tasks. Validate before resolving the store. */
+function reviewScope(command: string, rawArgs: string[], args: { _?: unknown; task?: string }) {
+  const hint = 'Use --task T123,T456 to select tasks or omit it for all linked PRs.';
+  try {
+    assertKnownFlags(rawArgs, scopeArgs, command);
+  } catch (error) {
+    if (!(error instanceof UnknownFlagError)) throw error;
+    invalid(error.message + ' ' + hint);
+    return null;
+  }
+  const flags = rawArgs.filter((arg) => arg === '--task' || arg.startsWith('--task='));
+  const ids = taskList(args.task);
+  if (
+    strayArguments(args, 0).length ||
+    flags.length > 1 ||
+    ((flags.length || args.task !== undefined) && (typeof args.task !== 'string' || !ids))
+  ) {
+    invalid(command + ' requires a single, nonempty --task selector when filtering. ' + hint);
+    return null;
+  }
+  return ids;
+}
+
 const refreshCommand = defineCommand({
   meta: {
     name: 'refresh',
     description:
       'Re-read every linked PR from gh (of --task, else of every task) and record a changed head, state or CI state (T14922)',
   },
-  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
-  async run({ args }) {
-    const refreshed = await refreshPrLinks(getProjectRoot(), taskList(args.task));
+  args: scopeArgs,
+  async run({ args, rawArgs }) {
+    const ids = reviewScope('review refresh', rawArgs, args);
+    if (ids === null) return;
+    const refreshed = await refreshPrLinks(getProjectRoot(), ids);
     cliOutput({ refreshed }, { command: 'review', operation: 'review.refresh' });
     if (refreshed.some((r) => r.error !== undefined)) process.exitCode = 1;
   },
@@ -427,9 +458,11 @@ const linksCommand = defineCommand({
     description:
       'Show the PRs linked to tasks with head, CI state and review verdicts; a verdict on another head is flagged stale (T14922)',
   },
-  args: { task: { type: 'string', description: 'Task ids, comma-separated (default: all)' } },
-  async run({ args }) {
-    const links = await linkedPrsFor(getProjectRoot(), taskList(args.task));
+  args: scopeArgs,
+  async run({ args, rawArgs }) {
+    const ids = reviewScope('review links', rawArgs, args);
+    if (ids === null) return;
+    const links = await linkedPrsFor(getProjectRoot(), ids);
     cliOutput(
       { links, staleVerdictCount: links.reduce((n, l) => n + l.staleVerdictCount, 0) },
       { command: 'review', operation: 'review.links' },
