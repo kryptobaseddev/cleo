@@ -1264,7 +1264,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: false,
         description:
-          'Continue tasks with tasks.coverage.nextCursor or jobs with coverage.nextCursor',
+          'Continue tasks with tasks.coverage.nextCursor, read only epic rollups with epics.coverage.nextCursor or continue jobs with coverage.nextCursor',
       },
       {
         name: 'lead',

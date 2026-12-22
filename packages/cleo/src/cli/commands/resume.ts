@@ -66,7 +66,7 @@ export const resumeCommand = defineCommand({
     cursor: {
       type: 'string',
       description:
-        'The nextCursor of the previous page (data.tasks.coverage.nextCursor); with --jobs use data.coverage.nextCursor instead. Git rows stay on their first page unless --git-cursor is given',
+        'Use data.tasks.coverage.nextCursor for tasks or data.epics.coverage.nextCursor for a read-only page of epic rollups only. With --jobs use data.coverage.nextCursor. Use --git-cursor for Git rows.',
     },
     'git-cursor': {
       type: 'string',
@@ -109,9 +109,8 @@ export const resumeCommand = defineCommand({
       return;
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
-    const { computeFittedResumeBoard, readResumeJobs, ResumeCursorStaleError } = await import(
-      '@cleocode/core/sessions/resume-board.js'
-    );
+    const { computeFittedResumeBoard, readResumeEpicPage, readResumeJobs, ResumeCursorStaleError } =
+      await import('@cleocode/core/sessions/resume-board.js');
     if (args.jobs && args.compact) {
       cliError('--compact cannot be used with --jobs', 6, {
         name: 'E_VALIDATION',
@@ -146,6 +145,23 @@ export const resumeCommand = defineCommand({
         { name: 'E_VALIDATION', fix: `cleo resume --state ready --limit 20` },
       );
       process.exitCode = 6;
+      return;
+    }
+    if (cursor?.startsWith('epics.')) {
+      const page = await readResumeEpicPage(getProjectRoot(), {
+        cursor,
+        state,
+        gitCursor,
+        prs: args.prs === true,
+        mbx: args.mbx === true,
+        gitPage: args['git-page'] === true,
+      });
+      if (!page.success) {
+        cliError(page.error.message, 6, { name: page.error.code, fix: page.error.fix });
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(page.data, { command: 'resume', operation: RESUME_BOARD_OPERATION });
       return;
     }
     // This root command calls core directly, bypassing dispatch middleware, so it fits

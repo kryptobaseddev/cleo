@@ -50,8 +50,8 @@ export interface ResumeCoverage {
   /** Whether rows matched past this page. */
   truncated: boolean;
   /**
-   * Opaque keyset cursor of the next page (pass it back as `--cursor`); null on the last page,
-   * and on a list that is not paged (epic rollups: `truncated` then says more exist).
+   * Opaque keyset cursor for the next page, null on the last page.
+   * An epic cursor requests only the next epic rollups via `--cursor`.
    */
   nextCursor: string | null;
 }
@@ -886,7 +886,7 @@ export interface ResumeSectionCap {
   returned: number;
   /** True when rows were left out. */
   truncated: boolean;
-  /** The command that lists the whole section. */
+  /** How to fetch the full section or continue a paged section. */
   full: string;
 }
 
@@ -954,7 +954,7 @@ export interface ResumeBoard {
   summary: ResumeSummary;
   /** Open tasks, grouped by state class in this order, paged. */
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
-  /** Epic rollups, most open work first, capped (see `sections.epics`). */
+  /** Epic rollups, most open work first. Follow coverage.nextCursor independently of tasks. */
   epics: { coverage: ResumeCoverage; items: ResumeEpicRollup[] };
   /** Project-wide Git inventory; an unreadable inventory shows as unassessed with its reason. */
   git: ResumeGitState;
