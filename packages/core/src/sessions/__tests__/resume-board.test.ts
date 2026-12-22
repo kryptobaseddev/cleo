@@ -71,6 +71,7 @@ import {
   RESUME_SECTION_LIMIT,
   RESUME_TOKEN_CEILING,
   readMergeQueue,
+  readResumeEpicPage,
   readResumeJobs,
   readResumeLead,
 } from '../resume-board.js';
@@ -3026,6 +3027,50 @@ it('pages Git refs and five anomalies within the cold resume budget (T14994)', a
   }
 });
 
+it('T14971 pages every epic in order and refuses drift, ambiguous and malformed cursors', async () => {
+  const accessor = await getTaskAccessor(root);
+  const ids = Array.from({ length: 23 }, (_, i) => 'T' + (42000 + i));
+  for (const id of ids) await accessor.upsertSingleTask(task(id, { type: 'epic' }));
+  const board = await computeResumeBoard(root, {
+    prs: false,
+    mbx: false,
+    gitPage: false,
+    limit: 1,
+  });
+  const first = board.epics.coverage.nextCursor;
+  expect(first).toMatch(/^epics\./);
+  if (!first) throw Error('Expected epic continuation');
+  expect(board.sections.epics.full).toBe(`cleo session board --cursor ${first}`);
+  const seen = board.epics.items.map((e) => e.epicId);
+  let cursor: string | null = first;
+  while (cursor) {
+    const result = await readResumeEpicPage(root, { cursor });
+    if (!result.success) throw Error(result.error.message);
+    const { items, coverage } = result.data.epics;
+    expect(coverage.total).toBe(ids.length + 1);
+    expect(coverage.returned).toBe(items.length);
+    expect(coverage.truncated).toBe(Boolean(coverage.nextCursor));
+    seen.push(...items.map((e) => e.epicId));
+    expect(seen.length).toBeLessThanOrEqual(coverage.total);
+    cursor = coverage.nextCursor;
+  }
+  expect(seen).toEqual(['T9000', ...ids]);
+  for (const input of [
+    { cursor: 'epics.' },
+    { cursor: first, gitCursor: 'git' },
+    { cursor: first, prs: true },
+  ])
+    expect(await readResumeEpicPage(root, input)).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+  await accessor.upsertSingleTask(task('T99002', { parentId: 'T42022' }));
+  expect(await readResumeEpicPage(root, { cursor: first })).toMatchObject({
+    success: false,
+    error: { code: 'E_CURSOR_STALE' },
+  });
+});
+
 it('fits a default board on a store as large as cleocode, capping sections with pointers (T14994)', async () => {
   // cleocode at v2026.12.9: 294 open epics, 50+ paused claims, 64 unowned claims,
   // 20 handoff workstreams and more than 50 Git refs.
@@ -3122,7 +3167,7 @@ it('fits a default board on a store as large as cleocode, capping sections with 
       total: 301,
       returned: RESUME_SECTION_LIMIT,
       truncated: true,
-      full: 'cleo list --type epic --limit 0',
+      full: `cleo session board --cursor ${board.epics.coverage.nextCursor}`,
     },
     respawn: {
       total: 71,

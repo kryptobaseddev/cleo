@@ -17,7 +17,7 @@
  * @task T14919
  */
 
-import { hash } from 'node:crypto';
+import { createHash, hash } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -83,7 +83,7 @@ export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
   'proposed',
 ];
 
-/** Default page size for tasks and epics. */
+/** Default page size for tasks and Git rows. */
 export const RESUME_DEFAULT_LIMIT = 50;
 
 /** Largest page a caller may ask for. */
@@ -1206,26 +1206,45 @@ async function rollupEpics(
   db: DatabaseSync,
   accessor: DataAccessor,
   now: string,
-  limit: number,
-): Promise<ResumeBoard['epics']> {
+  project: string,
+  after?: string,
+) {
+  const limit = RESUME_SECTION_LIMIT;
   const perState = RESUME_STATE_ORDER.map(
     (s) => `SUM(CASE WHEN b.state = '${s}' THEN 1 ELSE 0 END) AS "${s}"`,
   ).join(', ');
-  const rows = db
+  const ranked = db
     .prepare(
       `${nearestEpicWithClause()}, ${boardCte(now)},
          epics AS (SELECT epic_id FROM nearest
            UNION SELECT id FROM tasks_tasks t
            WHERE t.type = 'epic' AND t.status NOT IN ('done', 'cancelled', 'archived'))
-       SELECT e.epic_id, x.title, COUNT(b.id) AS open_total, COUNT(*) OVER () AS epic_total, ${perState}
+       SELECT e.epic_id, x.title, COUNT(b.id) AS open_total, ${perState}
        FROM epics e JOIN tasks_tasks x ON x.id = e.epic_id
        LEFT JOIN nearest n ON n.epic_id = e.epic_id
        LEFT JOIN board b ON b.id = n.task_id
        GROUP BY e.epic_id
-       ORDER BY open_total DESC, e.epic_id
-       LIMIT ?`,
+       ORDER BY open_total DESC, e.epic_id`,
     )
-    .all(limit);
+    .iterate();
+  // Bind the continuation to this project's complete order, including ties.
+  // Only the visible page needs subtree counts or retained rows.
+  const order = createHash('sha256').update(JSON.stringify(project));
+  const rows: SqlRow[] = [];
+  let total = 0;
+  let collecting = after === undefined;
+  let more = false;
+  for (const row of ranked) {
+    const id = text(row, 'epic_id');
+    order.update(JSON.stringify([id, num(row, 'open_total')]));
+    total++;
+    if (!collecting) collecting = id === after;
+    else if (rows.length < limit) rows.push(row);
+    else more = true;
+  }
+  const revision = order.digest('base64url');
+  const cursorFor = (id: string) =>
+    `epics.${Buffer.from(id).toString('base64url')}.${hash('sha256', revision + id, 'base64url')}`;
   const ids = rows.map((row) => text(row, 'epic_id'));
   const completion =
     ids.length > 0
@@ -1243,17 +1262,66 @@ async function rollupEpics(
       open,
     };
   });
-  const total = rows.length > 0 ? (rows[0] ? num(rows[0], 'epic_total') : 0) : 0;
-  return {
+  const last = items.at(-1);
+  const epics: ResumeBoard['epics'] = {
     coverage: {
       total,
       returned: items.length,
       limit,
-      truncated: total > items.length,
-      nextCursor: null,
+      truncated: more,
+      nextCursor: more && last ? cursorFor(last.epicId) : null,
     },
     items,
   };
+  return { epics, previous: after && last ? cursorFor(after) : null };
+}
+
+/** Continue an epic page without reconciling claims or re-reading unrelated board sources. */
+export async function readResumeEpicPage(
+  projectRoot: string,
+  {
+    cursor,
+    state,
+    gitCursor,
+    gitPage,
+    prs,
+    mbx,
+  }: Pick<ResumeBoardOptions, 'gitCursor' | 'gitPage' | 'prs' | 'mbx'> & {
+    cursor: string;
+    state?: string;
+  },
+) {
+  const fail = (code: 'E_VALIDATION' | 'E_CURSOR_STALE', message: string) => ({
+    success: false as const,
+    error: {
+      code,
+      exitCode: 6,
+      message,
+      fix: 'Read cleo session board or cleo_session_board again and pass only epics.coverage.nextCursor as cursor.',
+    },
+  });
+  const key = /^epics\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}$/.exec(cursor)?.[1];
+  if (!key || state !== undefined || gitCursor !== undefined || gitPage || prs || mbx)
+    return fail(
+      // @sync-invariant none:input-shape Reject malformed or mixed epic selectors before opening the store.
+      'E_VALIDATION',
+      'Pass an epic cursor without task filters, Git paging or live sources.',
+    );
+  const accessor = await getTaskAccessor(projectRoot);
+  const { epics, previous } = await rollupEpics(
+    nativeDb(projectRoot),
+    accessor,
+    claimClockNow(),
+    readDeclaredProjectIdentity(projectRoot)?.projectId ?? projectRoot,
+    Buffer.from(key, 'base64url').toString('utf8'),
+  );
+  if (previous !== cursor)
+    return fail(
+      // @sync-invariant none:local-only An epic page is read-only. A changed order requires a fresh board.
+      'E_CURSOR_STALE',
+      'The epic cursor does not match this project or the current epic order.',
+    );
+  return { success: true as const, data: { epics } };
 }
 
 /** Run a source; a failure becomes a warning and the fallback. */
@@ -2149,7 +2217,7 @@ async function readResumeBoardSnapshot(
     async () => readContinuity(accessor, await handoffs),
     [],
   );
-  const [summary, owner, projectHandoff, orphans, registered, unowned, epicRollups] =
+  const [summary, owner, projectHandoff, orphans, registered, unowned, { epics: epicRollups }] =
     await Promise.all([
       summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
       guarded<ResumeOwnerItem[]>(
@@ -2189,7 +2257,7 @@ async function readResumeBoardSnapshot(
         },
         { thresholdMinutes: 0, items: [], reassign: 'cleo unclaim --unowned' },
       ),
-      rollupEpics(db, accessor, now, RESUME_SECTION_LIMIT),
+      rollupEpics(db, accessor, now, project),
     ]);
   if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
@@ -2382,7 +2450,9 @@ async function readResumeBoardSnapshot(
     epics: cap(
       epicRollups.coverage.total,
       epicRollups.items.length,
-      'cleo list --type epic --limit 0',
+      epicRollups.coverage.nextCursor
+        ? `cleo session board --cursor ${epicRollups.coverage.nextCursor}`
+        : 'cleo session board',
     ),
     respawn: cap(summary.open.paused, respawn.length, 'cleo resume --state paused --limit 500'),
     unowned: cap(

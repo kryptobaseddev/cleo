@@ -163,6 +163,7 @@ async function sessionBoardOp(
 ) {
   const {
     computeFittedResumeBoard,
+    readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
     RESUME_STATE_ORDER,
@@ -260,6 +261,8 @@ async function sessionBoardOp(
     });
     return 'error' in result ? invalid(result.error) : { success: true as const, data: result };
   }
+  if (cursor?.startsWith('epics.'))
+    return readResumeEpicPage(getProjectRoot(), { cursor, state, gitCursor, prs, mbx, gitPage });
   try {
     const result = await computeFittedResumeBoard(getProjectRoot(), {
       state,

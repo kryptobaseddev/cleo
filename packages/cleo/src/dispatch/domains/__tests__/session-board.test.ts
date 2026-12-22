@@ -17,6 +17,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const epicRead = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/project-scope', async (original) => ({
   ...(await original<typeof import('@cleocode/core/project-scope')>()),
   getProjectRoot: () => '/local-project',
@@ -25,6 +26,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  readResumeEpicPage: epicRead,
 }));
 
 import { SessionHandler } from '../session.js';
@@ -41,6 +43,26 @@ describe('session.board is a read-only project query (T15277)', () => {
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
+  });
+
+  it('T14971 follows an epic cursor without replaying tasks or reconciling sessions', async () => {
+    const cursor = 'epics.VDE.foo';
+    const data = { epics: { coverage: { nextCursor: null }, items: [] } };
+    epicRead.mockResolvedValue({ success: true, data });
+    await runCommand(resumeCommand, { rawArgs: ['--cursor', cursor] });
+    expect(output).toHaveBeenCalledWith(
+      data,
+      expect.objectContaining({ operation: 'resume.board' }),
+    );
+    expect(await handler.query('board', { cursor })).toMatchObject({ success: true, data });
+    expect(epicRead).toHaveBeenCalledTimes(2);
+    expect(read).not.toHaveBeenCalled();
+    const error = { code: 'E_CURSOR_STALE', message: 'Changed', fix: 'Restart' };
+    epicRead.mockResolvedValue({ success: false, error });
+    await runCommand(resumeCommand, { rawArgs: ['--cursor', cursor] });
+    expect(cliError).toHaveBeenCalledWith(error.message, 6, { name: error.code, fix: error.fix });
+    expect(await handler.query('board', { cursor })).toMatchObject({ success: false, error });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('starts at the current project with no user selector and never reconciles', async () => {
