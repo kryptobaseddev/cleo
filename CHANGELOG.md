@@ -1,5 +1,56 @@
 # Changelog
 
+## [2026.12.15] (2026-12-22)
+
+### Added
+
+- add read-only macOS Spotlight indexing audit across CLEO, agent, and dev-cache paths in cleo doctor _(provenance: [T15350](https://github.com/kryptobaseddev/cleo/search?q=T15350&type=commits))_
+- add core Launchpad onboarding state machine, atomic locked run store, read-only DETECT, unified PLAN, and fail-closed upgrade auditing _(provenance: [T15313](https://github.com/kryptobaseddev/cleo/search?q=T15313&type=commits))_
+- Serve read-only cleo show natively via crates/cleo-store and the cleo-native front door with automatic Node fallback _(provenance: [T15412](https://github.com/kryptobaseddev/cleo/search?q=T15412&type=commits))_
+- Extend native read-only cleo show to linked git worktrees and terminal-bound agent sessions _(provenance: [T15414](https://github.com/kryptobaseddev/cleo/search?q=T15414&type=commits))_
+- per-agent process-tree-bound signing identities, in-memory signing broker, exact OS peer resolution, fail-closed agent signing, and 0600 O_NOFOLLOW key verification _(provenance: [T15383](https://github.com/kryptobaseddev/cleo/search?q=T15383&type=commits))_
+- Request cleo resume --compact or cleo_session_board with compact true to share repeated blockers and task updates through JSON Pointers within the returned board. Omit the option for inline records. _(provenance: [T15303](https://github.com/kryptobaseddev/cleo/search?q=T15303&type=commits))_
+- Page through task notes from the latest entry with cleo show --recent-notes or the MCP task reader. _(provenance: [T15325](https://github.com/kryptobaseddev/cleo/search?q=T15325&type=commits))_
+- The full goal/v1 contract moves into CLEO - contracts gain workstreams, autonomy.level and a published JSON Schema; @cleocode/core/goal exports the parser, renderer and lock _(provenance: [T15397](https://github.com/kryptobaseddev/cleo/search?q=T15397&type=commits))_
+
+### Changed
+
+- Upgrade the AgentMBX dependency to the current 0.5.92 release for daemon transport and isolated fixture support _(provenance: [T15337](https://github.com/kryptobaseddev/cleo/search?q=T15337&type=commits))_
+- Load a protocol validator only when its check runs, keeping all twelve protocol wrappers off the verify startup path. _(provenance: [T15307](https://github.com/kryptobaseddev/cleo/search?q=T15307&type=commits))_
+- Check Cleo host operations against the Nexus source and both published tool listings. Report missing routes and reject unexplained changes in tool names, scopes, approvals or session binding. _(provenance: [T15328](https://github.com/kryptobaseddev/cleo/search?q=T15328&type=commits))_
+
+### Fixed
+
+- When a worker finishes last, show an earlier session’s recorded blocker in spare briefing space. Keep the latest handoff and the full project recovery command. _(provenance: [T15409](https://github.com/kryptobaseddev/cleo/search?q=T15409&type=commits))_
+- Local-only git repositories with zero remotes complete tasks with full scoped evidence using local default-branch ancestry and no PR lookup _(provenance: [T15353](https://github.com/kryptobaseddev/cleo/search?q=T15353&type=commits))_
+- pin owner authority checks to tracked .cleo/owner-settings.json on the default branch and fail doctor/briefing on unconfirmed owner key changes _(provenance: [T15381](https://github.com/kryptobaseddev/cleo/search?q=T15381&type=commits))_
+- Preserve written blockers and structured handoff instructions when another session finishes later. _(provenance: [T15403](https://github.com/kryptobaseddev/cleo/search?q=T15403&type=commits))_
+- Inspect a specific session with cleo session status --session or the optional sessionId in the client and RPC. Invalid selections return an error and the caller stays bound to its own session. _(provenance: [T15181](https://github.com/kryptobaseddev/cleo/search?q=T15181&type=commits), [T15407](https://github.com/kryptobaseddev/cleo/search?q=T15407&type=commits), [T15408](https://github.com/kryptobaseddev/cleo/search?q=T15408&type=commits))_
+- fix 6 live CLEO Studio defects, unify default gateway port on 7777, and expose /keys in Studio primary nav _(provenance: [T15314](https://github.com/kryptobaseddev/cleo/search?q=T15314&type=commits))_
+- harden Studio /api/project/clean and /api/project/[id] against unconfirmed purges, moved projects, and cross-project unregisters _(provenance: [T15340](https://github.com/kryptobaseddev/cleo/search?q=T15340&type=commits))_
+- Reclaim merge-sweep.lock immediately when the local holder PID is dead or recycled (mismatched process start time), release the lock on exit/error/signals, report reclaimed locks in the sweep result, and include holder PID and lock age in skippedReason. _(provenance: [T14616](https://github.com/kryptobaseddev/cleo/search?q=T14616&type=commits), [T14840](https://github.com/kryptobaseddev/cleo/search?q=T14840&type=commits))_
+- Allow the session status engine to inspect a named session without rebinding the caller or moving focus. _(provenance: [T15402](https://github.com/kryptobaseddev/cleo/search?q=T15402&type=commits))_
+- Recover merge sweeps after the previous process exits. Review verdicts now report pending or skipped status refreshes and give the command to recheck the PR. _(provenance: [T15300](https://github.com/kryptobaseddev/cleo/search?q=T15300&type=commits))_
+- Show the latest session end on an otherwise empty resume preview, including SDK sessions without a stored handoff or debrief. _(provenance: [T15304](https://github.com/kryptobaseddev/cleo/search?q=T15304&type=commits))_
+- Compact resume boards now share duplicate handoff notes with the matching session on the same page. Default boards and individual field reads keep the text inline. _(provenance: [T15305](https://github.com/kryptobaseddev/cleo/search?q=T15305&type=commits))_
+- Report refused learning and pattern saves with their reason and distinguish new rows from citations in memory capture counts. _(provenance: [T15308](https://github.com/kryptobaseddev/cleo/search?q=T15308&type=commits))_
+- Stop ensureGlobalHome from deleting backups, VERSION, and schemas, and archive legacy global entries with a receipt. _(provenance: [T15309](https://github.com/kryptobaseddev/cleo/search?q=T15309&type=commits))_
+- Return the project proposal queue in one CLI response and reserve the Tier-2 summary for the bare proposal command. _(provenance: [T15311](https://github.com/kryptobaseddev/cleo/search?q=T15311&type=commits))_
+- Finish writing cleo run errors to pipes before exit so agents can read retry guidance and queue details. _(provenance: [T15326](https://github.com/kryptobaseddev/cleo/search?q=T15326&type=commits))_
+- Resume checks checkout status after fitting explicit task pages. Use cleo resume --no-git-page or cleo_session_board with gitPage false to skip the separate Git page while retaining task branch evidence. _(provenance: [T15329](https://github.com/kryptobaseddev/cleo/search?q=T15329&type=commits))_
+- If a task moves between pages, cleo resume and cleo_session_board now return E_CURSOR_STALE. Restart without the task cursor to avoid skipping or repeating work. Older task cursors also require a restart. _(provenance: [T15336](https://github.com/kryptobaseddev/cleo/search?q=T15336&type=commits))_
+- Unify the global config.json path on @cleocode/paths getGlobalConfigPath() with lossless merging migration. _(provenance: [T15338](https://github.com/kryptobaseddev/cleo/search?q=T15338&type=commits), [T15309](https://github.com/kryptobaseddev/cleo/search?q=T15309&type=commits))_
+- Projects with a declared continuation task now show its latest note in resume and briefing, including after an interrupted session. The preview carries the source task and timestamp and keeps the full history available through task show. _(provenance: [T15339](https://github.com/kryptobaseddev/cleo/search?q=T15339&type=commits))_
+- Resume keeps paused tasks visible and offers read-only claim checks when recovery times out or a holder is unconfirmed. A fresh snapshot reflects concurrent lease renewals. Native offline-claim reads now include session activity in the same query. _(provenance: [T15342](https://github.com/kryptobaseddev/cleo/search?q=T15342&type=commits))_
+- Read the full note behind a project continuation preview through the CLI or local MCP. Its position survives later appends. Compare the returned total with the preview to detect new entries. MCP note pages now omit the rest of the history even without CLI middleware. _(provenance: [T15344](https://github.com/kryptobaseddev/cleo/search?q=T15344&type=commits), [T15346](https://github.com/kryptobaseddev/cleo/search?q=T15346&type=commits))_
+- Keep intentionally paused jobs out of restart suggestions across sessions and reboots. Inspect running and held jobs in the briefing and board, then use the CLI or local MCP to place or release a hold without controlling a process. _(provenance: [T15361](https://github.com/kryptobaseddev/cleo/search?q=T15361&type=commits), [T15362](https://github.com/kryptobaseddev/cleo/search?q=T15362&type=commits), [T15363](https://github.com/kryptobaseddev/cleo/search?q=T15363&type=commits), [T15364](https://github.com/kryptobaseddev/cleo/search?q=T15364&type=commits))_
+- Keep the project board, lead handoff, next actions and blockers visible in short briefings. Select individual briefing sections with --field before the default size limit applies. _(provenance: [T15369](https://github.com/kryptobaseddev/cleo/search?q=T15369&type=commits), [T15343](https://github.com/kryptobaseddev/cleo/search?q=T15343&type=commits))_
+- Clarify where lessons are saved so agents can recover project rules without an owner profile. _(provenance: [T15393](https://github.com/kryptobaseddev/cleo/search?q=T15393&type=commits))_
+- Keep a ranked lesson and current guidance discoverable when a large project briefing is shortened. _(provenance: [T15394](https://github.com/kryptobaseddev/cleo/search?q=T15394&type=commits))_
+- Show the last complete PR listing as historical evidence when a restored project cannot reach GitHub. _(provenance: [T15395](https://github.com/kryptobaseddev/cleo/search?q=T15395&type=commits))_
+- Avoid a false missing-core warning when the installed runtime keeps its package metadata private. _(provenance: [T15396](https://github.com/kryptobaseddev/cleo/search?q=T15396&type=commits))_
+- Keep session status compact on large histories and expose the complete debrief on demand. _(provenance: [T15400](https://github.com/kryptobaseddev/cleo/search?q=T15400&type=commits))_
+
 ## [2026.12.14] (2026-12-20)
 
 ### Added
