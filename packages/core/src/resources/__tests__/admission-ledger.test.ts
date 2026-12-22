@@ -1191,6 +1191,17 @@ describe('suspectCycle', () => {
     plain.set(199, { ppid: 1, command: '/bin/zsh -c cleo verify T1' });
     expect(suspectCycle(200, [holder], plain)).toBeNull();
   });
+
+  it('compares the wrappers under dash, even when the other shell differs (T15472)', () => {
+    const commands = new Map(table);
+    commands.set(101, { ppid: 100, command: '/bin/dash -c bun test' });
+    commands.set(199, { ppid: 1, command: '/bin/dash /usr/local/bin/cleo run --wait' });
+    expect(suspectCycle(200, [holder], commands)).toBeNull();
+
+    commands.set(101, { ppid: 100, command: '/bin/dash /Users/x/.cleo-heavy/run.sh vitest' });
+    commands.set(199, { ppid: 1, command: '/bin/bash /Users/x/.cleo-heavy/run.sh cleo verify T1' });
+    expect(suspectCycle(200, [holder], commands)).toContain('run.sh (pid 101)');
+  });
 });
 
 describe('a never-paused run at backoff starts by the idle rule (T14098)', () => {

@@ -2402,7 +2402,7 @@ function programOf(command: string): string | null {
   for (const token of command.trim().split(/\s+/)) {
     if (token.startsWith('-') || token.includes('=')) continue;
     const base = token.split('/').pop() ?? token;
-    if (/^(node|bash|sh|zsh|env|nice|nohup|time|python3?)$/.test(base)) continue;
+    if (/^(node|bash|dash|sh|zsh|env|nice|nohup|time|python3?)$/.test(base)) continue;
     return base;
   }
   return null;
