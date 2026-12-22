@@ -176,6 +176,23 @@ const receipt = z.object({
   harness: z.string().min(1),
   lock: z.string(),
 }) satisfies z.ZodType<GoalRuntimeStart>;
+// One fix per typed open-goal 0.13.3 refusal code (open-goal #90).
+const refusalFixes: Readonly<Record<string, string>> = {
+  E_SLUG: 'Check the slug with cleo goal status.',
+  E_SESSION_BUSY: 'Finish or stop the goal already running in this session.',
+  E_GOAL_LIVE: 'Close the live goal with cleo goal close before starting another.',
+  E_CONTRACT: 'Correct goal.yaml and review it again with cleo goal start.',
+  E_LOCK: 'The goal changed after review; run cleo goal start again.',
+  E_TRIAGE: 'Resolve the triage findings open-goal printed, then retry.',
+  E_SUPERSEDES: 'Fix the supersedes field so it names a finished goal.',
+  E_WORKSPACE: 'Make the goal workspace exist and sit inside this project.',
+  E_REHEARSAL: 'Make the goal checks pass a rehearsal before starting.',
+  E_CAPABILITY: 'Install the harness capability open-goal reported missing.',
+  E_WRITE_REFUSED: 'Make the open-goal state directory writable.',
+  E_INTERRUPTED: 'Check ocg status --json <slug> before retrying.',
+  E_USAGE: 'Upgrade open-goal to 0.13.3 or later.',
+  E_INTERNAL: 'Report the open-goal error, then check ocg status --json <slug>.',
+};
 const refusal = z.object({
   ok: z.literal(false),
   code: z.string().regex(/^E_[A-Z_]+$/),
@@ -246,7 +263,9 @@ export async function startGoal(
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'inherit'],
     });
-    const body = safeParseJson(result.stdout);
+    // open-goal prints exactly one JSON line on stdout; anything else is unproven.
+    const lines = (result.stdout ?? '').trim().split('\n');
+    const body = lines.length === 1 ? safeParseJson(lines[0]!) : null;
     if (result.status === 0) {
       const parsed = receipt.safeParse(body);
       if (parsed.success && parsed.data.slug === slug && parsed.data.lock === lock)
@@ -257,7 +276,10 @@ export async function startGoal(
         // @sync-invariant none:local-only admission refusal from the external runtime
         return engineError(parsed.data.code, parsed.data.reason, {
           exitCode: ExitCode.GENERAL_ERROR,
-          fix: 'Check cleo goal status and resolve the refusal before retrying.',
+          fix: (
+            refusalFixes[parsed.data.code] ??
+            'Check cleo goal status and resolve the refusal before retrying.'
+          ).replace('<slug>', slug),
         });
       }
     }

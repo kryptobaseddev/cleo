@@ -276,8 +276,9 @@ function goalRuntimeMissing<T>(): EngineResult<T> {
 }
 
 /**
- * Resolve a runtime with the JSON start protocol. The read-only per-slug
- * status schema shipped with it. Older bins ignore extra arguments, so
+ * Resolve a runtime with the JSON start protocol (open-goal 0.13.3). The
+ * read-only per-slug `status --json <slug>` (open-goal.status/v1: slug and
+ * state live|finished|missing) shipped with it. Older bins ignore extra arguments, so
  * probing a real start with --json could launch an unreviewable run.
  */
 export function resolveGoalStartBin(projectRoot: string, slug: string): EngineResult<string> {
@@ -294,8 +295,8 @@ export function resolveGoalStartBin(projectRoot: string, slug: string): EngineRe
     state &&
     typeof state === 'object' &&
     !Array.isArray(state) &&
-    state.schema === 'open-goal.status/v1' &&
-    state.slug === slug
+    state.slug === slug &&
+    (state.state === 'live' || state.state === 'finished' || state.state === 'missing')
   ) {
     return engineSuccess(bin);
   }

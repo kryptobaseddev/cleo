@@ -36,7 +36,18 @@ const draft = readFileSync(
 const slug = 'checkout-latency';
 const lock = createHash('sha256').update(draft).digest('hex');
 const receipt = { ok: true, runId: 'r1', slug, harness: 'codex', lock };
-const status = { schema: 'open-goal.status/v1', slug, state: 'missing', status: 'draft' };
+const status = {
+  slug,
+  state: 'missing',
+  status: 'draft',
+  runId: null,
+  lock: null,
+  harness: null,
+  turn: 0,
+  lastTick: null,
+  holds: [],
+  updatedAt: null,
+};
 
 let root: string;
 let path: string;
@@ -152,13 +163,18 @@ describe('cleo goal start', () => {
     runtime(`echo '{"ok":false,"code":"E_GOAL_LIVE","reason":"Already running"}'; exit 1`);
     expect(await startGoal(slug, root)).toMatchObject({
       success: false,
-      error: { code: 'E_GOAL_LIVE', message: 'Already running' },
+      error: {
+        code: 'E_GOAL_LIVE',
+        message: 'Already running',
+        fix: expect.stringContaining('cleo goal close'),
+      },
     });
   });
 
   it.each([
     'started!',
     JSON.stringify({ ...receipt, lock: 'wrong' }),
+    `${JSON.stringify(receipt)}'; echo '${JSON.stringify(receipt)}`,
   ])('does not claim success on %s', async (line) => {
     runtime(`echo '${line}'`);
     expect(await startGoal(slug, root)).toMatchObject({
