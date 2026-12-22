@@ -1,0 +1,434 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
+import {
+  HOST_CAPABILITY_IDS,
+  type HostAttempt,
+  type HostFailure,
+  type HostHookEvent,
+  type HostManifest,
+  type HostPlugin,
+  type HostPorts,
+  type HostRefusalCode,
+  type HostSpawnAdmission,
+  type HostSpawnRequest,
+} from '@cleocode/contracts/host-plugin/index.js';
+import type { ResumeSummary } from '@cleocode/contracts/resume.js';
+import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
+import { boundedExecOptions } from '@cleocode/paths';
+import type { HostConformanceFixture, HostFixtureFaults, HostFixtureState } from './types.js';
+
+const FIXED_TIME = '2026-01-01T00:00:00.000Z';
+
+function ok<T>(data: T): { success: true; data: T } {
+  return { success: true, data };
+}
+
+/** Return a typed refusal with a runnable remediation. */
+export function hostRefusal(code: HostRefusalCode, message: string, fix: string): HostFailure {
+  return { success: false, error: { code, message, fix } };
+}
+
+function digest(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function board(projectRoot: string): ResumeSummary {
+  return {
+    projectAnchors: {
+      status: 'valid',
+      projectRoot,
+      expectedProjectId: 'fixture-project',
+      projectId: 'fixture-project',
+      file: join(projectRoot, '.cleo/project.json'),
+      sha256: null,
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [],
+    },
+    totals: { all: 3, pending: 3, done: 0 },
+    open: { active: 0, paused: 0, 'waiting-on-owner': 0, blocked: 1, ready: 2, proposed: 0 },
+    respawn: [],
+    waitingOn: {
+      owner: { count: 0, ids: [] },
+      person: { count: 0, ids: [] },
+      pr: { count: 0, ids: [] },
+      lab: { count: 0, ids: [] },
+      ci: { count: 0, ids: [] },
+    },
+    waitingOnOwner: [],
+    ready: ['T100', 'T101'],
+    next: 'cleo next',
+  };
+}
+
+function goalStatus(): GoalRuntimeStatus {
+  return {
+    schemaVersion: 1,
+    goal: 'Prove the fixture goal without completing its CLEO task',
+    runId: 'goal-run-1',
+    title: 'Fixture goal',
+    status: 'verifying',
+    turn: 1,
+    reason: null,
+    criteria: [
+      {
+        id: 'AC1',
+        statement: 'Evidence is proven',
+        status: 'pending',
+        essential: true,
+        invariant: true,
+        by: null,
+        detail: null,
+      },
+    ],
+    proven: 0,
+    total: 1,
+    budget: { ratio: 0.1, parts: [{ name: 'turns', used: 1, limit: 10 }] },
+    verdict: null,
+    blocker: null,
+    updatedAt: Date.parse(FIXED_TIME),
+  };
+}
+
+function hookEvent(manifest: HostManifest, native: { event: string; cwd: string }): HostHookEvent {
+  return {
+    request: {
+      cwd: native.cwd,
+      provider: manifest.hostId,
+      nativeEvent: native.event,
+      input: { schemaVersion: 1, source: 'agent', event: native.event },
+    },
+    agentKey: null,
+    continuation: false,
+    lastMessage: null,
+  };
+}
+
+function admission(req: HostSpawnRequest): HostSpawnAdmission {
+  return {
+    hostId: '',
+    attemptId: req.attemptId,
+    taskId: req.context.taskId,
+    role: req.role,
+    worktreePath: req.worktreePath,
+    workerSessionId: req.workerSessionId,
+    promptSha256: digest(req.context.prompt),
+    warnings: [],
+  };
+}
+
+function admissionMatches(req: HostSpawnRequest, admitted: HostSpawnAdmission): boolean {
+  return (
+    admitted.attemptId === req.attemptId &&
+    admitted.taskId === req.context.taskId &&
+    admitted.role === req.role &&
+    admitted.worktreePath === req.worktreePath &&
+    admitted.workerSessionId === req.workerSessionId &&
+    admitted.promptSha256 === digest(req.context.prompt)
+  );
+}
+
+/** Create a manifest-driven host double with no credential, network or home access. */
+export function createScriptedHostPlugin(
+  sourceManifest: HostManifest,
+  state: HostFixtureState,
+  faults: HostFixtureFaults = {},
+): HostPlugin {
+  const manifest = structuredClone(sourceManifest);
+  const ports: Partial<HostPorts> = {};
+  const active = manifest.lifecycle === 'active';
+  const declared = (id: keyof HostPorts): boolean =>
+    active && manifest.capabilities[id].contracts.length > 0;
+
+  if (declared('tasks')) {
+    ports.tasks = {
+      access: async () => ok({ route: 'cli' as const, cleoVersion: 'fixture-1' }),
+      ...(manifest.capabilities.tasks.features.includes('board-view')
+        ? {
+            render: async (view: ResumeSummary) => {
+              state.renderedBoards.push(structuredClone(view));
+              return ok(null);
+            },
+          }
+        : {}),
+    };
+  }
+  if (declared('evidence')) {
+    ports.evidence = {
+      collect: async (ref) => {
+        const original = `receipt:${ref.taskId}:${ref.sessionId}:${ref.nativeRef}`;
+        return ok([
+          {
+            ...ref,
+            kind:
+              manifest.kind === 'goal-runtime'
+                ? ('goal-outcome' as const)
+                : ('worker-report' as const),
+            original,
+            sha256: digest(original),
+            observedAt: FIXED_TIME,
+          },
+        ]);
+      },
+    };
+  }
+  if (declared('goals')) {
+    ports.goals = {
+      install: async (projectRoot, opts) =>
+        ok({
+          schemaVersion: 1 as const,
+          action: opts.dryRun ? ('dry-run' as const) : ('installed' as const),
+          file: join(projectRoot, '.opencode/opencode.json'),
+          spec: '@cleocode/goal@fixture',
+          plugins: ['@cleocode/goal@fixture'],
+        }),
+      status: async () => ok(goalStatus()),
+      startCommand: (contractPath) => ok(`cleo-goal run --contract ${contractPath}`),
+    };
+  }
+  if (declared('identity')) {
+    ports.identity = {
+      resolve: async (env) => {
+        const features = manifest.capabilities.identity.features;
+        if (!features.includes('native-session-id')) {
+          return hostRefusal(
+            'E_SESSION_AMBIGUOUS',
+            'The host cannot distinguish this native conversation',
+            'Pass an explicit CLEO session id',
+          );
+        }
+        if (!features.includes('resumable-id')) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The host has no resumable native session id',
+            'Use the recorded mailbox and CLEO handoff',
+          );
+        }
+        if (env.CLEO_AGENT_KEY && !features.includes('subagent-key')) {
+          return hostRefusal(
+            'E_SESSION_AMBIGUOUS',
+            'The host cannot distinguish agents sharing this native session',
+            'Pass an explicit CLEO session id',
+          );
+        }
+        const nativeSessionId = env.CLEO_NATIVE_SESSION_ID ?? 'native-session-1';
+        return ok({
+          hostId: manifest.hostId,
+          nativeSessionId,
+          stability: 'resumable' as const,
+          agentKey: features.includes('subagent-key') ? (env.CLEO_AGENT_KEY ?? null) : null,
+        });
+      },
+    };
+  }
+  if (declared('presence')) {
+    ports.presence = {
+      list: async () =>
+        ok([
+          {
+            mailbox: state.mailbox,
+            hostId: manifest.hostId,
+            state: 'working' as const,
+            observedAt: FIXED_TIME,
+            taskId: 'T100',
+          },
+        ]),
+    };
+  }
+  if (declared('hooks')) {
+    ports.hooks = {
+      sync: async (opts) =>
+        ok({
+          provider: manifest.hostId,
+          state:
+            opts.mode === 'preview'
+              ? ('planned' as const)
+              : opts.mode === 'apply'
+                ? ('installed' as const)
+                : ('missing' as const),
+          capability: 'unverified' as const,
+          nativeTrust: 'unverified' as const,
+          provenance: 'cleo-receipt' as const,
+          diagnostics: [],
+        }),
+      decode: (native) => ok(hookEvent(manifest, native)),
+      encode: (_event, answer) => ok({ stdout: JSON.stringify(answer), stderr: '', exitCode: 0 }),
+    };
+  }
+  if (declared('spawn')) {
+    ports.spawn = {
+      preflight: async (req) => {
+        if ([...state.attempts.values()].some((attempt) => attempt.state === 'uncertain')) {
+          return hostRefusal(
+            'E_HOST_OPERATION_FAILED',
+            'An uncertain attempt blocks a second editor',
+            'Observe the stored attempt before retrying',
+          );
+        }
+        if (
+          req.role === 'lead' &&
+          !manifest.capabilities.spawn.features.includes('lead-tool-strip')
+        ) {
+          return hostRefusal(
+            'E_LEAD_TOOLS_UNSTRIPPED',
+            'The host cannot strip lead tools',
+            'Use a host with enforced lead-tool stripping',
+          );
+        }
+        if (!manifest.capabilities.spawn.features.includes('distinct-worker-session')) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The host has no distinct worker session',
+            'Use a host with distinct worker sessions',
+          );
+        }
+        return ok({ ...admission(req), hostId: manifest.hostId });
+      },
+      start: async (req, admitted) => {
+        if (admitted.hostId !== manifest.hostId || !admissionMatches(req, admitted)) {
+          return hostRefusal(
+            'E_HOST_ADMISSION_MISMATCH',
+            'The admission does not match this spawn request',
+            'Run preflight again for this exact request',
+          );
+        }
+        if (req.attemptId.startsWith('uncertain')) {
+          state.attempts.set(req.attemptId, {
+            workerSessionId: req.workerSessionId,
+            state: 'uncertain',
+          });
+          return ok({
+            attemptId: req.attemptId,
+            nativeRef: null,
+            state: 'uncertain' as const,
+            lastError: 'Lost start reply',
+          });
+        }
+        state.spawnedWorkerSessionId = faults.lostWorkerIdentity
+          ? (req.context.coordinatorSessionId ?? req.workerSessionId)
+          : req.workerSessionId;
+        state.spawnedWorktreePath = req.worktreePath;
+        state.spawnedDeniedTools =
+          req.role === 'lead' && faults.unstrippedLead ? (req.context.leadDeniedTools ?? []) : [];
+        const attempt: HostAttempt = {
+          attemptId: req.attemptId,
+          nativeRef: `native-${req.attemptId}`,
+          state: 'running',
+          lastError: null,
+        };
+        state.attempts.set(req.attemptId, {
+          workerSessionId: state.spawnedWorkerSessionId ?? req.workerSessionId,
+          state: 'running',
+        });
+        return ok(attempt);
+      },
+      observe: async (attempt) => ok(attempt),
+      stop: async (attempt) => ok({ ...attempt, state: 'stopped' as const }),
+    };
+  }
+  if (declared('resume')) {
+    ports.resume = {
+      deliver: async (_ref, text) => {
+        state.deliveredResume.push(text);
+        return ok({ delivered: true, via: 'scripted-native-resume' });
+      },
+    };
+  }
+  if (declared('context')) {
+    ports.context = {
+      syncInstructions: async (_projectRoot, mode) => {
+        if (mode === 'apply') state.managedInstructionCount = 1;
+        return ok({
+          state: mode === 'apply' ? ('updated' as const) : ('planned' as const),
+          files: ['AGENTS.md'],
+          diagnostics: [],
+          nativeTrust: 'unverified' as const,
+        });
+      },
+    };
+  }
+  if (faults.silentDegradation) delete ports.tasks;
+
+  return {
+    manifest,
+    probe: async () => ({
+      hostPresent: true,
+      hostVersion: manifest.testedHostVersions === null ? null : '1.0.0',
+      versionTested: manifest.testedHostVersions !== null,
+      probedAt: FIXED_TIME,
+      capabilities: Object.fromEntries(
+        HOST_CAPABILITY_IDS.filter((id) => manifest.capabilities[id].contracts.length > 0).map(
+          (id) => [id, { status: 'passed' }],
+        ),
+      ),
+    }),
+    ports,
+  };
+}
+
+/** Build an isolated git project and two manifest-driven host boundaries. */
+export function createHostConformanceFixture(
+  manifest: HostManifest,
+  faults: HostFixtureFaults = {},
+): HostConformanceFixture {
+  const projectRoot = allocateScratch({
+    owner: 'adapters/conformance',
+    purpose: 'isolated-host-project',
+  });
+  const cleoHome = join(projectRoot, '.cleo-home');
+  mkdirSync(cleoHome, { recursive: true });
+  const env = {
+    HOME: projectRoot,
+    CLEO_HOME: cleoHome,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(projectRoot, '.gitconfig-global'),
+    PATH: process.env.PATH,
+  } as const;
+  execFileSync(
+    'git',
+    ['init', '--quiet'],
+    boundedExecOptions({ cwd: projectRoot, env, stdio: 'ignore' }),
+  );
+  const state: HostFixtureState = {
+    cleoEpic: { id: 'E100', title: 'Isolated host conformance' },
+    cleoSessions: ['ses_fixture_worker', 'ses_fixture_peer'],
+    cleoTasks: [
+      { id: 'T100', status: 'pending', depends: [] },
+      { id: 'T101', status: 'pending', depends: [] },
+      { id: 'T102', status: 'pending', depends: ['T101'] },
+    ],
+    cleoClaims: { T100: 'ses_fixture_worker' },
+    mailbox: 'fixture-persona@local',
+    board: board(projectRoot),
+    hostLocalTaskStatus: 'pending',
+    foreignConfig: '{"foreign":{"keep":true}}',
+    foreignInstructionText: 'User-owned instructions\n',
+    managedInstructionCount: 0,
+    renderedBoards: [],
+    receipts: [],
+    deliveredResume: [],
+    spawnedWorkerSessionId: null,
+    spawnedWorktreePath: null,
+    spawnedDeniedTools: [],
+    attempts: new Map(),
+    goalTicks: 0,
+    completeLocally: () => {
+      state.hostLocalTaskStatus = 'completed';
+      if (faults.localOnlyCompletion) {
+        const task = state.cleoTasks[0];
+        if (task) task.status = 'completed';
+      }
+    },
+  };
+  return {
+    projectRoot,
+    env,
+    plugin: createScriptedHostPlugin(manifest, state, faults),
+    peer: createScriptedHostPlugin(manifest, state),
+    state,
+    dispose: () => releaseScratch(projectRoot),
+  };
+}

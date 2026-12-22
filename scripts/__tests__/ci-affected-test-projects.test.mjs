@@ -108,6 +108,23 @@ describe('selectTests (T14366)', () => {
     expect(await selectTests(['pnpm-lock.yaml'], files, byPackage)).toMatchObject({ mode: 'full' });
   });
 
+  it('selects host conformance through the package fallback for CAAMP registry data', async () => {
+    const files = () => ({ mode: 'full', reason: 'the import graph cannot see registry.json' });
+    const deriveCaamp = () => ({
+      scope: 'affected',
+      direct: ['@caamp'],
+      packages: ['@caamp', '@cleocode/adapters'],
+    });
+    const byPackage = async (changed) =>
+      selectTestProjects(changed, deriveCaamp, async (packages) => {
+        expect(packages).toContain('@cleocode/adapters');
+        return { ok: true, projects: ['@cleocode/adapters'], untested: [] };
+      });
+    expect(
+      await selectTests(['packages/caamp/providers/registry.json'], files, byPackage),
+    ).toMatchObject({ mode: 'affected', projects: ['@cleocode/adapters'] });
+  });
+
   it('never asks the file level about an unreadable or empty diff', async () => {
     const never = () => {
       throw new Error('files must not be asked');

@@ -1,0 +1,143 @@
+{
+  "schema": "cleo.host-conformance/v1",
+  "hostId": "opencode",
+  "tier": "contract",
+  "capabilities": {
+    "tasks": {
+      "state": "unverified",
+      "missing": [
+        "mcp",
+        "board-view"
+      ]
+    },
+    "evidence": {
+      "state": "unverified",
+      "missing": [
+        "goal-outcome"
+      ]
+    },
+    "goals": {
+      "state": "unverified",
+      "missing": [
+        "turn-end-tick",
+        "continuation"
+      ]
+    },
+    "identity": {
+      "state": "unavailable",
+      "missing": [
+        "native-session-id",
+        "resumable-id",
+        "subagent-key",
+        "mailbox-claim"
+      ]
+    },
+    "presence": {
+      "state": "unverified",
+      "missing": [
+        "live-state"
+      ]
+    },
+    "hooks": {
+      "state": "unverified",
+      "missing": [
+        "session-start",
+        "prompt-submit",
+        "pre-tool-rewrite",
+        "turn-end",
+        "turn-end-block",
+        "session-end",
+        "subagent-start"
+      ]
+    },
+    "spawn": {
+      "state": "unverified",
+      "missing": [
+        "distinct-worker-session",
+        "lead-tool-strip",
+        "exact-stop",
+        "mcp-profile",
+        "model-choice"
+      ]
+    },
+    "resume": {
+      "state": "unverified",
+      "missing": [
+        "auto-deliver"
+      ]
+    },
+    "context": {
+      "state": "unverified",
+      "missing": [
+        "usage",
+        "transcript"
+      ]
+    }
+  },
+  "scenarios": {
+    "C-01": {
+      "result": "pass"
+    },
+    "C-02": {
+      "result": "pass"
+    },
+    "C-03": {
+      "result": "refused-as-declared"
+    },
+    "C-04": {
+      "result": "pass"
+    },
+    "C-05": {
+      "result": "pass"
+    },
+    "C-06": {
+      "result": "pass"
+    },
+    "C-07": {
+      "result": "refused-as-declared"
+    },
+    "C-08": {
+      "result": "refused-as-declared"
+    },
+    "C-09": {
+      "result": "refused-as-declared"
+    },
+    "C-10": {
+      "result": "refused-as-declared"
+    },
+    "C-11": {
+      "result": "refused-as-declared"
+    },
+    "C-12": {
+      "result": "pass"
+    },
+    "C-13": {
+      "result": "pass"
+    },
+    "C-14": {
+      "result": "pass"
+    },
+    "C-15": {
+      "result": "refused-as-declared"
+    },
+    "C-16": {
+      "result": "refused-as-declared"
+    },
+    "C-17": {
+      "result": "refused-as-declared"
+    },
+    "C-18": {
+      "result": "refused-as-declared"
+    },
+    "C-19": {
+      "result": "pass"
+    },
+    "C-20": {
+      "result": "pass"
+    }
+  },
+  "live": {
+    "status": "not-run",
+    "reason": "Live tier requires an explicit opt-in host, version and credential fixture"
+  }
+}
