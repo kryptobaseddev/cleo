@@ -88,7 +88,7 @@ async function disconnectingSocket() {
   const socketPath = join(home, 'disconnect.sock');
   const sockets = new Set();
   let requests = 0;
-  const server = createServer((incoming) => {
+  const server = createServer({ allowHalfOpen: true }, (incoming) => {
     sockets.add(incoming);
     const outgoing = connect(join(home, 'mcp.sock'));
     sockets.add(outgoing);
@@ -102,7 +102,7 @@ async function disconnectingSocket() {
         input = input.subarray(end + 1);
         requests += 1;
         if (requests === 2) outgoing.end(line, () => incoming.destroy());
-        else outgoing.write(line);
+        else outgoing.end(line);
       }
     });
     outgoing.on('data', (chunk) => incoming.write(chunk));
@@ -241,7 +241,11 @@ try {
       socketPath: proxy.socketPath,
       timeoutMs: 5000,
     });
-    assert.ok((await disconnectedRpc.capabilities())?.rpcRevision >= 1);
+    const disconnectedCapabilities = await disconnectedRpc.capabilities();
+    if ((disconnectedCapabilities?.rpcRevision ?? 0) < 1) {
+      const probe = await disconnectedRpc.call({ verb: 'version', args: {} });
+      throw new Error(JSON.stringify({ disconnectedCapabilities, probe }));
+    }
     const disconnected = createAgentMbxClient(
       async (args) => {
         cliCalls.push([...args]);
