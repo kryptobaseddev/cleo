@@ -712,6 +712,18 @@ export interface ResumeLeadHandoff {
   readonly savedNextAction: string;
 }
 
+/** Evidence for an open project task. No PR, lease or transfer is implied. */
+export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 'savedNextAction'> {
+  readonly kind: 'task';
+  /** The second source is the target, which need not be a project root. */
+  readonly sourceTaskIds: readonly [string, string];
+  readonly taskStatus: TaskStatus;
+  readonly taskUpdatedAt: string;
+}
+
+/** A checked local observation, with the original PR encoding preserved. */
+export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
+
 /** A portable project-local reference, without a dependency on the paths package. */
 export type ResumeProjectAnchorReference =
   | { readonly kind: 'task' | 'decision'; readonly id: string }

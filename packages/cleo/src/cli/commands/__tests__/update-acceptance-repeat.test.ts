@@ -50,6 +50,19 @@ describe('cleo update acceptance handling (T14813)', () => {
     });
   });
 
+  it('T15509 forwards one task and every hold without synthesizing a PR', async () => {
+    await run(
+      { taskId: 'T001', _: ['T001'], note: 'Resume', 'checkpoint-task': 'T500', blocker: 'B' },
+      ['T001', '--checkpoint-task=T500', '--note', 'Resume', '--blocker', 'A', '--blocker=B'],
+    );
+    expect(mockDispatch.mock.calls[0]?.[3]).toEqual({
+      taskId: 'T001',
+      notes: 'Resume',
+      checkpointTask: 'T500',
+      checkpointBlockers: ['A', 'B'],
+    });
+  });
+
   it('T15486 forwards one explicit PR, the exact next action and every hold', async () => {
     const note = 'Review  Δ.\nKeep spacing.';
     await run({ taskId: 'T001', _: ['T001'], note, 'checkpoint-pr': '430', blocker: 'B' }, [
@@ -72,6 +85,9 @@ describe('cleo update acceptance handling (T14813)', () => {
     ['no PR', ['--blocker', 'A']],
     ['missing hold', ['--checkpoint-pr', '430', '--blocker']],
     ['duplicate PR', ['--checkpoint-pr', '430', '--checkpoint-pr', '43']],
+    ['mixed checkpoints', ['--checkpoint-pr', '430', '--checkpoint-task', 'T500']],
+    ['duplicate task', ['--checkpoint-task', 'T500', '--checkpoint-task', 'T500']],
+    ['missing target', ['--checkpoint-task']],
     ['invalid PR', ['--checkpoint-pr', '4b']],
   ] as const)('T15486 refuses %s before appending any note', async (_label, flags) => {
     const exit = vi.spyOn(process, 'exit').mockImplementation(() => {

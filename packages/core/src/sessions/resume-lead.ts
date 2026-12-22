@@ -11,9 +11,12 @@ import {
 } from '@cleocode/contracts/engine-result.js';
 import type {
   ActionPrStatus,
+  ResumeLeadCheckpoint,
   ResumeLeadHandoff,
   ResumeProjectAnchors,
+  ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
+import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
@@ -22,21 +25,36 @@ const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const number = z.number().int().positive().safe();
 const nonblank = z.string().regex(/\S/);
+const sourceIds = z.tuple([nonblank, nonblank]);
+const actionFields = {
+  blockers: z.array(nonblank),
+  savedNextAction: nonblank,
+};
 const continuationNote = z.object({
   queueDigest: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
-  leadHandoff: z
-    .object({
-      sourceTaskIds: z.tuple([nonblank, nonblank]),
-      prNumber: number,
-      revisionSha: revision,
-      receiptId: receipt,
-      blockers: z.array(nonblank),
-      savedNextAction: nonblank,
-    })
-    .strict(),
+  leadHandoff: z.union([
+    z
+      .object({
+        sourceTaskIds: sourceIds,
+        prNumber: number,
+        revisionSha: revision,
+        receiptId: receipt,
+        ...actionFields,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('task'),
+        sourceTaskIds: sourceIds,
+        taskStatus: z.enum(TASK_STATUSES),
+        taskUpdatedAt: nonblank,
+        ...actionFields,
+      })
+      .strict(),
+  ]),
 });
 const queueNote = z.object({
   openPRs: z.array(z.object({ number, head: revision, receiptId: receipt.optional() })),
@@ -51,6 +69,69 @@ function noteValue(note?: string): unknown {
   } catch {
     return null;
   }
+}
+
+// Preserve the exact PR digest format. The task variant separates its evidence by kind.
+function checkpointDigest(
+  action: ResumeLeadCheckpoint,
+  evidence: (string | readonly string[] | undefined)[],
+) {
+  return hash(
+    'sha256',
+    JSON.stringify([...evidence, action.savedNextAction, action.blockers]),
+    'hex',
+  );
+}
+
+async function taskSource(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  target: string,
+  manifest: string,
+) {
+  if (target === continuation) return;
+  let queueId: string | undefined;
+  for (const [id, note] of notes) {
+    if (id === continuation) continue;
+    const value = noteValue(note);
+    if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    const queue = queueNote.safeParse(value);
+    if (queueId || !queue.success || queue.data.openPRs.length) return;
+    queueId = id;
+  }
+  const { getIndependentUnclaimedTask } = await import('../store/tasks-sqlite.js');
+  const row = getIndependentUnclaimedTask(projectRoot, continuation, target);
+  const status = z.enum(TASK_STATUSES).safeParse(row?.status);
+  if (
+    !status.success ||
+    isSettledChild(status.data) ||
+    typeof row?.updated_at !== 'string' ||
+    !row.updated_at.trim()
+  )
+    return;
+  const identity: Pick<
+    ResumeTaskHandoff,
+    'kind' | 'sourceTaskIds' | 'taskStatus' | 'taskUpdatedAt'
+  > = {
+    kind: 'task',
+    sourceTaskIds: [continuation, target],
+    taskStatus: status.data,
+    taskUpdatedAt: row.updated_at,
+  };
+  return {
+    identity,
+    digest: (action: ResumeTaskHandoff) =>
+      checkpointDigest(action, [
+        manifest,
+        identity.kind,
+        identity.sourceTaskIds,
+        identity.taskStatus,
+        identity.taskUpdatedAt,
+        queueId,
+        queueId && notes.get(queueId),
+      ]),
+  };
 }
 
 // A normal review link already contains the full revision, observation time and a
@@ -96,49 +177,65 @@ async function linkedSource(
       return;
   }
   const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
+  const revisionSha = link.headSha;
   return {
-    identity: { sourceTaskIds, prNumber: pr, revisionSha: link.headSha, receiptId: link.id },
+    identity: { sourceTaskIds, prNumber: pr, revisionSha, receiptId: link.id },
     digest: (action: ResumeLeadHandoff) =>
-      hash(
-        'sha256',
-        JSON.stringify([
-          manifest,
-          sourceTaskIds,
-          notes.get(link.taskId),
-          link.id,
-          link.headSha,
-          link.ciState,
-          action.savedNextAction,
-          action.blockers,
-        ]),
-        'hex',
-      ),
+      checkpointDigest(action, [
+        manifest,
+        sourceTaskIds,
+        notes.get(link.taskId),
+        link.id,
+        revisionSha,
+        link.ciState,
+      ]),
     ciState: link.ciState,
   };
 }
 
-/** Prepare the ordinary task note from independently recorded PR evidence. No write or network. */
+/** Prepare an ordinary task note from project evidence. No write or network. */
 export async function linkedCheckpointNote(
   projectRoot: string,
   continuation: string,
   notes: ReadonlyMap<string, string>,
   manifest: string,
-  input: Pick<TasksUpdateQueryParams, 'checkpointPr' | 'notes' | 'checkpointBlockers'>,
+  input: Pick<
+    TasksUpdateQueryParams,
+    'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
+  >,
 ) {
   const parsed = z
     .object({
-      checkpointPr: number,
+      checkpointPr: number.optional(),
+      checkpointTask: nonblank.optional(),
       notes: nonblank,
       checkpointBlockers: z.array(nonblank).default([]),
     })
     .safeParse(input);
   if (!parsed.success) return;
-  const { checkpointPr, notes: savedNextAction, checkpointBlockers: blockers } = parsed.data;
+  const {
+    checkpointPr,
+    checkpointTask,
+    notes: savedNextAction,
+    checkpointBlockers: blockers,
+  } = parsed.data;
+  if (checkpointTask) {
+    if (checkpointPr !== undefined) return;
+    const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
+    if (!source) return;
+    const action = { ...source.identity, blockers, savedNextAction };
+    return encodeCheckpoint(action, source.digest(action));
+  }
+  if (!checkpointPr) return;
   const source = await linkedSource(projectRoot, continuation, notes, checkpointPr, manifest);
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
-  const note = JSON.stringify({ leadHandoff, queueDigest: source.digest(leadHandoff) });
+  return encodeCheckpoint(leadHandoff, source.digest(leadHandoff));
+}
+
+function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string) {
+  const note = JSON.stringify({ leadHandoff, queueDigest });
   // Bound writes independently of the reader's optional lossless projection.
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
@@ -149,7 +246,7 @@ export async function readLeadHandoff(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
-): Promise<EngineResult<ResumeLeadHandoff>> {
+): Promise<EngineResult<ResumeLeadCheckpoint>> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
@@ -157,10 +254,25 @@ export async function readLeadHandoff(
       fix:
         'Verify the queue. Link the PR with `cleo review link <pr> --task <root>`. Save the action with `cleo update ' +
         continuation +
-        ' --checkpoint-pr <pr> --note <action> [--blocker <hold>]`.',
+        ' --checkpoint-pr <pr> --note <action> [--blocker <hold>]`. With no PR use --checkpoint-task <id> instead.',
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
+  if ('kind' in saved) {
+    const source = await taskSource(projectRoot, continuation, notes, queue, manifest);
+    if (
+      lead === continuation &&
+      source &&
+      source.identity.taskUpdatedAt === saved.taskUpdatedAt &&
+      source.identity.taskStatus === saved.taskStatus &&
+      source.digest(saved) === parsed.data.queueDigest
+    )
+      return engineSuccess(saved);
+    // @sync-invariant none:local-only Stale evidence is never a current action.
+    return engineError('E_VALIDATION', 'Task checkpoint source changed.', {
+      fix: 'Recheck the target, claim and queue.',
+    });
+  }
   if (parsed.data.queueDigest) {
     const source = await linkedSource(projectRoot, continuation, notes, saved.prNumber, manifest);
     if (
@@ -250,10 +362,14 @@ export async function leadCheckpointPreview(
   if (!sources) return historical;
   const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
   if (!checked.success) return historical;
-  const { prNumber, blockers, savedNextAction } = checked.data;
+  const { blockers, savedNextAction } = checked.data;
+  const target =
+    'kind' in checked.data
+      ? `task ${checked.data.sourceTaskIds[1]} (${checked.data.taskStatus})`
+      : `PR #${checked.data.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `Unverified PR #${prNumber}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `Unverified ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',
@@ -265,7 +381,9 @@ export async function leadCheckpointPreview(
   if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
   const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
   return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
-    actionNumber(withAction.text) === prNumber
+    ('kind' in checked.data
+      ? !/#\d|\bPR\s*\d|\/pull\//i.test(savedNextAction)
+      : actionNumber(withAction.text) === checked.data.prNumber)
     ? withAction
     : withHolds;
 }
@@ -273,7 +391,8 @@ export async function leadCheckpointPreview(
 /** Recover a typed target or one local PR from a complete recommendation. */
 export function leadActionNumber(note?: string) {
   const parsed = continuationNote.safeParse(noteValue(note));
-  if (parsed.success) return parsed.data.leadHandoff.prNumber;
+  if (parsed.success)
+    return 'kind' in parsed.data.leadHandoff ? undefined : parsed.data.leadHandoff.prNumber;
   return actionNumber(note);
 }
 

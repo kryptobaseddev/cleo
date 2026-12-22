@@ -159,9 +159,15 @@ export const updateCommand = defineCommand({
       description:
         'On the project continuation, save --note as the next action for a PR linked to another root with review link',
     },
+    'checkpoint-task': {
+      type: 'string',
+      description:
+        'Save --note on the continuation for a separate open task when no PR is in flight',
+    },
     blocker: {
       type: 'string',
-      description: 'Hold to retain with --checkpoint-pr (repeatable, leaves task status unchanged)',
+      description:
+        'Hold to retain with either checkpoint (repeatable, leaves task status unchanged)',
     },
     acceptance: {
       type: 'string',
@@ -345,12 +351,13 @@ export const updateCommand = defineCommand({
     // → dispatch directly. The legacy flag-mapping path is skipped.
     const paramsArg = args.params as string | undefined;
     const paramsFileArg = args['params-file'] as string | undefined;
-    if (
-      (paramsArg !== undefined || paramsFileArg !== undefined) &&
-      (args['checkpoint-pr'] !== undefined || args.blocker !== undefined)
-    ) {
+    const checkpoint =
+      args['checkpoint-pr'] !== undefined ||
+      args['checkpoint-task'] !== undefined ||
+      args.blocker !== undefined;
+    if ((paramsArg !== undefined || paramsFileArg !== undefined) && checkpoint) {
       cliError(
-        'Put checkpointPr and checkpointBlockers inside --params or --params-file.',
+        'Put checkpointPr or checkpointTask and any checkpointBlockers inside --params or --params-file.',
         ExitCode.VALIDATION_ERROR,
         { name: 'E_VALIDATION_FAILED' },
         { operation: 'tasks.update' },
@@ -540,19 +547,20 @@ export const updateCommand = defineCommand({
     }
 
     const params: Record<string, unknown> = { taskId: args.taskId };
-    if (args['checkpoint-pr'] !== undefined || args.blocker !== undefined) {
+    if (checkpoint) {
       const count = (name: string) =>
         rawArgs.filter((arg) => arg === '--' + name || arg.startsWith('--' + name + '=')).length;
       const prs = flagValues(rawArgs, 'checkpoint-pr');
+      const tasks = flagValues(rawArgs, 'checkpoint-task');
       const holds = flagValues(rawArgs, 'blocker');
       if (
-        count('checkpoint-pr') !== 1 ||
-        !/^[1-9]\d*$/.test(prs[0] ?? '') ||
+        count('checkpoint-pr') + count('checkpoint-task') !== 1 ||
+        (count('checkpoint-task') ? !tasks[0]?.trim() : !/^[1-9]\d*$/.test(prs[0] ?? '')) ||
         holds.length !== count('blocker') ||
         count('note') + count('notes') !== 1
       ) {
         cliError(
-          'Provide one --checkpoint-pr <number>, one --note <action> and a value for each --blocker.',
+          'Provide either --checkpoint-pr <number> or --checkpoint-task <id>, one --note <action> and a value for each --blocker.',
           ExitCode.VALIDATION_ERROR,
           { name: 'E_VALIDATION_FAILED' },
           { operation: 'tasks.update' },
@@ -560,7 +568,8 @@ export const updateCommand = defineCommand({
         process.exit(ExitCode.VALIDATION_ERROR);
         return;
       }
-      params['checkpointPr'] = Number(prs[0]);
+      if (tasks[0]) params['checkpointTask'] = tasks[0];
+      else params['checkpointPr'] = Number(prs[0]);
       if (holds.length) params['checkpointBlockers'] = holds;
     }
 

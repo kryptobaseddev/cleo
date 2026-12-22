@@ -89,6 +89,7 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'removeDepends',
   'notes',
   'checkpointPr',
+  'checkpointTask',
   'checkpointBlockers',
   'acceptance',
   'files',
@@ -133,6 +134,8 @@ export interface UpdateTaskOptions {
   notes?: string;
   /** Save the note as a lead action, bound to a current linked PR receipt. */
   checkpointPr?: number;
+  /** Bind to a distinct unclaimed task on the same project board. */
+  checkpointTask?: string;
   /** Holds to retain without changing the task's blocked status. */
   checkpointBlockers?: string[];
   acceptance?: string[];
@@ -349,7 +352,10 @@ export async function updateTask(
   if (options.acceptance !== undefined) {
     options = { ...options, acceptance: normalizeAcceptance(options.acceptance) };
   }
-  const checkpoint = options.checkpointPr !== undefined || options.checkpointBlockers !== undefined;
+  const checkpoint =
+    options.checkpointPr !== undefined ||
+    options.checkpointTask !== undefined ||
+    options.checkpointBlockers !== undefined;
   if (checkpoint && options.status !== undefined) {
     // @sync-invariant none:input-shape A checkpoint is independent of task and claim transitions.
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Save a checkpoint separately from --status.');
@@ -408,9 +414,9 @@ export async function updateTask(
       // @sync-invariant none:input-shape Missing checkpoint evidence must not fall back to a plain note.
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        'Cannot bind the checkpoint to one current open PR link.',
+        'Cannot bind the checkpoint to one current open PR link or task.',
         {
-          fix: 'Use the declared continuation with a short --note <action> and --checkpoint-pr <number> without --status. Check the queue and run cleo review link <number> --task <queue-root>.',
+          fix: 'On the continuation, use --note <action> without --status. Supply --checkpoint-pr <number> after cleo review link, or --checkpoint-task <id> for an unrelated open, unclaimed task with no PRs in flight.',
         },
       );
     }
