@@ -2,7 +2,11 @@
  * Opt-in passive lead evidence. A lead record never licenses a transfer.
  * @task T15426
  */
-import { type EngineResult, engineError, engineSuccess } from '@cleocode/contracts';
+import {
+  type EngineResult,
+  engineError,
+  engineSuccess,
+} from '@cleocode/contracts/engine-result.js';
 import type { ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
@@ -46,6 +50,7 @@ export function readLeadHandoff(
 ): EngineResult<ResumeLeadHandoff> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
+    // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
     return engineError('E_VALIDATION', 'No typed handoff.', {
       fix: 'Verify the latest leadHandoff note.',
     });
@@ -62,6 +67,7 @@ export function readLeadHandoff(
     matches[0]?.receiptId !== saved.receiptId ||
     matches[0].head !== saved.revisionSha
   )
+    // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
     return engineError('E_VALIDATION', 'Handoff mismatch.', {
       fix: 'Reconcile sources, PR head and receipt.',
     });

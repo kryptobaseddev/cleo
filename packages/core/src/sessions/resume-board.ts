@@ -650,7 +650,7 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { engineError } = await import('@cleocode/contracts');
+  const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { observeLead, readLeadHandoff } = await import('./resume-lead.js');
   const [a, incumbent] = await Promise.all([
     readProjectAnchors(projectRoot, db, now, pages),
@@ -696,6 +696,7 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
     continuation,
     roots,
     recheckCursor: null as string | null,
+    // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadHandoff>('E_VALIDATION', 'Incomplete evidence.', {
       fix: 'Refresh and verify all lead sources.',
     }),
@@ -802,6 +803,7 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
   return (
     fit(typed) ??
     fit(
+      // @sync-invariant none:local-only The local reply budget cannot fit a second copy.
       engineError('E_VALIDATION', 'Handoff too large.', { fix: 'Shorten the latest lead notes.' }),
     ) ??
     result
