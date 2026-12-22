@@ -2011,7 +2011,12 @@ async function readResumeBoardSnapshot(
   const mailPending =
     options.mbx === false || after || gitAfter
       ? undefined
-      : import('./resume-mail.js').then(({ readResumeMail }) => readResumeMail(projectRoot));
+      : import('./resume-mail.js')
+          .then(({ readResumeMail }) => readResumeMail(projectRoot))
+          .catch(() => {
+            warnings.push('Project mail unavailable');
+            return undefined;
+          });
   const listingStarted = options.reconcile ? new Date().toISOString() : undefined;
   const queuePending =
     options.prs !== false

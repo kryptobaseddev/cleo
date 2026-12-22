@@ -47,10 +47,15 @@ async function readBacklog(root: string): Promise<Mail['backlog']> {
 
 /** Return only validated counts and the fixed path to the caller's private context. */
 export async function readResumeMail(root: string): Promise<Mail> {
+  const backlog = await readBacklog(root);
+  // The MCP process may predate the CLI. 0.5.104 lists ledger and office only.
+  const office = '{"view":"office"} for held leads';
   return {
-    backlog: await readBacklog(root),
+    backlog,
     cli: 'agentmbx lead context --no-cleo --json',
-    mcp: 'mbx_whoami then mbx_project {"view":"context"}',
+    mcp:
+      'mbx_whoami then mbx_project ' +
+      (backlog.state === 'available' ? '{"view":"context"} if listed, else ' + office : office),
     order: [
       'identity and lead',
       'focus, claims and PRs',

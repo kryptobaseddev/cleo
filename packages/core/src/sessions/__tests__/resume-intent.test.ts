@@ -18,7 +18,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskUpdate } from '../../tasks/update.js';
-import { computeResumeBoard } from '../resume-board.js';
+import { computeFittedResumeBoard, computeResumeBoard } from '../resume-board.js';
 import {
   buildIntent,
   mbxIntentFromSearch,
@@ -242,7 +242,9 @@ describe('project mail on first resume (T14983)', () => {
       'handoff',
     ]);
     expect(board.mail?.cli).toContain('lead context --no-cleo');
-    expect(board.mail?.mcp).toContain('mbx_project');
+    expect(board.mail?.mcp).toContain(
+      'mbx_project {"view":"context"} if listed, else {"view":"office"} for held leads',
+    );
     expect(JSON.stringify(board.mail)).not.toContain('private');
     expect(run).toHaveBeenCalledWith(['inbox', '--backlog', '--json', '--project', project], {
       timeoutMs: 1500,
@@ -250,8 +252,13 @@ describe('project mail on first resume (T14983)', () => {
     const cursor = board.tasks.coverage.nextCursor;
     expect(cursor).toBeTruthy();
     expect((await computeResumeBoard(root, { ...options, cursor: cursor! })).mail).toBeUndefined();
+    const gitCursor = Buffer.from('1refs/heads/main').toString('base64url');
+    expect((await computeResumeBoard(root, { prs: false, gitCursor })).mail).toBeUndefined();
     expect((await computeResumeBoard(root, { ...options, mbx: false })).mail).toBeUndefined();
     expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(1);
+    const fit = await computeFittedResumeBoard(root, { ...options, limit: 2 }, 128);
+    expect(fit.withinBudget).toBe(false);
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(2);
     vi.stubEnv('CLEO_AGENT_ID', 'new-reader');
     expect((await computeResumeBoard(root, options)).mail).toEqual(board.mail);
   });
@@ -261,24 +268,28 @@ describe('project mail on first resume (T14983)', () => {
     const run = vi.fn<mbx.MbxRunner>();
     vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
     const reply = { exitCode: 0, missing: false, stdout: '', stderr: 'private' };
-    for (const result of [
-      { ...reply, missing: true },
-      { ...reply, exitCode: null },
-      { ...reply, exitCode: 1 },
-      { ...reply, stdout: '[]' },
-      { ...reply, stdout: 'bad JSON' },
-      ...[
-        { project: project + '-foreign' },
-        { messages: 5 },
-        { urgent: -1 },
-        { digestCovered: 7 },
-        { unknownScope: 0.5 },
-      ].map((change) => ({ ...reply, stdout: JSON.stringify({ project, ...counts, ...change }) })),
-    ]) {
+    for (const [reason, result] of [
+      ['unavailable', { ...reply, missing: true }],
+      ['timeout', { ...reply, exitCode: null }],
+      ['unavailable', { ...reply, exitCode: 1 }],
+      [
+        'project-mismatch',
+        { ...reply, stdout: JSON.stringify({ project: project + '-foreign', ...counts }) },
+      ],
+      ['invalid', { ...reply, stdout: '[]' }],
+      ['invalid', { ...reply, stdout: 'bad JSON' }],
+      ...[{ messages: 5 }, { urgent: -1 }, { digestCovered: 7 }, { unknownScope: 0.5 }].map(
+        (change) =>
+          [
+            'invalid',
+            { ...reply, stdout: JSON.stringify({ project, ...counts, ...change }) },
+          ] as const,
+      ),
+    ] as const) {
       run.mockResolvedValue(result);
       const board = await computeResumeBoard(root, options);
-      expect(board.mail?.backlog.state).toBe('unknown');
-      expect(board.mail?.backlog).not.toHaveProperty('deliveries');
+      expect(board.mail?.backlog).toEqual({ state: 'unknown', reason });
+      expect(board.mail?.mcp).toBe('mbx_whoami then mbx_project {"view":"office"} for held leads');
       expect(JSON.stringify(board.mail)).not.toContain('private');
     }
     run.mockResolvedValue({
