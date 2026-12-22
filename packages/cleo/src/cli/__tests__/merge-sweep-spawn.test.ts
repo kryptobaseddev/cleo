@@ -41,6 +41,8 @@ describe('startMergeSweep (T14817)', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'merge-sweep-spawn-'));
+    // A repository: a bare `.cleo/` alone is residue, not a project (T15505).
+    mkdirSync(join(root, '.git'));
     calls = [];
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -229,8 +231,9 @@ describe("a verdict's refresh that did not start says so (T14878)", () => {
   let root: string;
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'merge-close-refresh-'));
-    // A project root (T15505: the log is never written where no `.cleo/` exists).
+    // A project root (T15505: the log is never written where no live project exists).
     mkdirSync(join(root, '.cleo'));
+    mkdirSync(join(root, '.git'));
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 

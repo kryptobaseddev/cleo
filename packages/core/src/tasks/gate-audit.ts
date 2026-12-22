@@ -26,6 +26,7 @@ import type { GateEvidence } from '@cleocode/contracts';
 import type { SessionIdentityLookup } from '@cleocode/contracts/signing-identity.js';
 import { type AuditSignature, verifyAuditLine } from '../identity/cleo-identity.js';
 import type { SigningBrokerClient } from '../identity/signing-broker.js';
+import { assertLiveProjectRoot } from '../paths.js';
 
 /**
  * One record appended to `.cleo/audit/gates.jsonl`.
@@ -113,7 +114,7 @@ export interface ForceBypassRecord extends GateAuditRecord {
  * @task T832
  */
 export function getGateAuditPath(projectRoot: string): string {
-  return resolvePath(projectRoot, '.cleo', 'audit', 'gates.jsonl');
+  return resolvePath(assertLiveProjectRoot(projectRoot), '.cleo', 'audit', 'gates.jsonl');
 }
 
 /**
@@ -125,7 +126,7 @@ export function getGateAuditPath(projectRoot: string): string {
  * @task T832
  */
 export function getForceBypassPath(projectRoot: string): string {
-  return resolvePath(projectRoot, '.cleo', 'audit', 'force-bypass.jsonl');
+  return resolvePath(assertLiveProjectRoot(projectRoot), '.cleo', 'audit', 'force-bypass.jsonl');
 }
 
 /**

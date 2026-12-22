@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MergedPrRecord } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -155,6 +155,19 @@ describe('merge sweep and a retired worktree (T15505)', () => {
     expect(result.swept).toBe(false);
     expect(result.skippedReason).toMatch(/no CLEO project/);
     expect(existsSync(worktree)).toBe(false);
+  });
+
+  it('the residue of a removed worktree attracts no sweep write', async () => {
+    await seedMerged();
+    dispose();
+    mkdirSync(join(worktree, '.cleo', 'logs'), { recursive: true });
+    writeFileSync(join(worktree, '.cleo', 'project-info.json'), '{"projectId":"p"}');
+    writeFileSync(join(worktree, '.cleo', 'logs', 'session-end-snapshot.log'), '{}\n');
+    expect(mergeSweepStoreRoot(worktree)).toBeNull();
+    const result = await sweepMergedClosures(worktree, { force: true, prNumbers: [7] }, deps());
+    expect(result.swept).toBe(false);
+    expect(readdirSync(join(worktree, '.cleo')).sort()).toEqual(['logs', 'project-info.json']);
+    expect(readdirSync(join(worktree, '.cleo', 'logs'))).toEqual(['session-end-snapshot.log']);
   });
 
   it('the detached child does not inherit the worker shell worktree scope', () => {

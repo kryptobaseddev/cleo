@@ -18,6 +18,7 @@
 import { appendFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DecisionAnswer, DecisionOutcome, DecisionOutcomeSource } from '@cleocode/contracts';
+import { assertLiveProjectRoot } from '../paths.js';
 
 /** Project-relative path of the decision audit log. */
 export const DECISION_AUDIT_FILE = '.cleo/audit/decisions.jsonl';
@@ -202,6 +203,8 @@ export function createJsonlDecisionAudit(
   return {
     write(entry) {
       try {
+        // T15505: checked per write; the sink can outlive the worktree it was made in.
+        assertLiveProjectRoot(projectRoot);
         mkdirSync(dir, { recursive: true });
         let size = 0;
         try {

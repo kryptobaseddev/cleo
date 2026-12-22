@@ -29,6 +29,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { WorktreeLifecycleAuditEntry } from '@cleocode/contracts';
 import { getLogger } from '../logger.js';
+import { assertLiveProjectRoot } from '../paths.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 const log = getLogger('worktree:audit');
@@ -73,7 +74,7 @@ export function appendWorktreeAuditEntry(
     const filePath =
       auditLogPathOverride !== undefined
         ? auditLogPathOverride
-        : join(projectRoot, WORKTREE_LIFECYCLE_AUDIT_FILE);
+        : join(assertLiveProjectRoot(projectRoot), WORKTREE_LIFECYCLE_AUDIT_FILE);
     mkdirSync(dirname(filePath), { recursive: true });
     const record: WorktreeLifecycleAuditEntry = {
       timestamp: entry.timestamp ?? new Date().toISOString(),

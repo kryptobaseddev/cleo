@@ -16,7 +16,7 @@ import type { ContractViolationRecord } from '@cleocode/contracts';
 import type { GatewaySource } from '@cleocode/contracts/gateway';
 import { type JsonLike, redactJsonText, redactSecretFields } from '@cleocode/utils';
 import { getLogger } from './logger.js';
-import { getProjectRoot } from './paths.js';
+import { assertLiveProjectRoot, getProjectRoot } from './paths.js';
 
 export { redactJsonText };
 
@@ -108,7 +108,7 @@ export function appendContractViolation(
   record: Omit<ContractViolationRecord, 'timestamp'> & { timestamp?: string },
 ): void {
   try {
-    const filePath = join(projectRoot, CONTRACT_VIOLATIONS_FILE);
+    const filePath = join(assertLiveProjectRoot(projectRoot), CONTRACT_VIOLATIONS_FILE);
     mkdirSync(dirname(filePath), { recursive: true });
     const entry: ContractViolationRecord = {
       timestamp: record.timestamp ?? new Date().toISOString(),

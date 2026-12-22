@@ -70,6 +70,8 @@ import {
   _resolveMainRepoFromGitlink,
   captureProjectScope,
   isGitLinkedCheckout,
+  retiredWorktreeRoot,
+  withoutWorktreeScope,
   worktreeScope,
 } from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
@@ -1382,23 +1384,18 @@ export function mergeSweepSpawnAllowed(env: NodeJS.ProcessEnv, home = homedir())
  * @task T14189
  */
 export function mergeSweepChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const child: NodeJS.ProcessEnv = {
-    ...discoveryEnv(env),
+  // T15505: a worker shell's worktree scope would make the child's project root the worktree,
+  // which the sweep may outlive; the child resolves the project from its own cwd instead.
+  return {
+    ...withoutWorktreeScope(discoveryEnv(env)),
     CLEO_MERGE_SWEEP: 'off',
     CLEO_MERGE_SWEEP_CHILD: '1',
   };
-  // T15505: a worker shell's worktree scope would make the child's project root the worktree,
-  // which the sweep may outlive; the child resolves the project from its own cwd instead.
-  for (const key of WORKTREE_SCOPE_VARS) delete child[key];
-  return child;
 }
-
-/** The worker-shell variables that bind a process to one worktree (T15505). */
-const WORKTREE_SCOPE_VARS = ['CLEO_WORKTREE_ROOT', 'CLEO_PROJECT_HASH', 'CLEO_WORKTREE_BRANCH'];
 
 /**
  * The root a merge sweep writes under (T15505): the main checkout for a linked worktree, the
- * root itself when it holds a `.cleo/` directory, else null. A worktree is disposed when its
+ * root itself when it is a live project (`.cleo/` beside a `.git` or holding a store), else null. A worktree is disposed when its
  * task merges, often while a detached sweep started from it is still running; a sweep that
  * kept the worktree path recreated it (`.cleo/cleo.db`, `merge-sweep.json`) as an unregistered
  * folder that blocked reprovisioning. Nothing here creates a directory.
@@ -1416,7 +1413,12 @@ export function mergeSweepStoreRoot(root: string): string | null {
   if (main !== null) return main;
   // A linked checkout whose main repository is not a CLEO project owns no store.
   if (isGitLinkedCheckout(root)) return null;
-  return existsSync(join(root, '.cleo')) ? root : null;
+  if (retiredWorktreeRoot(root) !== null) return null;
+  // Residue (`project-info.json`, a snapshot log) is no project: require a repository or a store.
+  const cleoDir = join(root, '.cleo');
+  const live =
+    existsSync(cleoDir) && (existsSync(join(root, '.git')) || existsSync(join(cleoDir, 'cleo.db')));
+  return live ? root : null;
 }
 
 /**

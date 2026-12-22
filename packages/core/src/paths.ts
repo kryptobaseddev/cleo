@@ -51,6 +51,7 @@ import { CleoError } from './errors.js';
 import { registryStorePath, shouldAutoRegisterProject } from './nexus/registry-hygiene.js';
 import {
   _resolveMainRepoFromGitlink,
+  assertLiveProjectRoot,
   captureProjectScope,
   getProjectDisplayName,
   getProjectRoot,
@@ -61,6 +62,7 @@ import {
 
 export type { WorktreeScope } from './project-scope.js';
 export {
+  assertLiveProjectRoot,
   getProjectRoot,
   isGitLinkedCheckout,
   linkedWorktreeMainRoot,
@@ -357,10 +359,11 @@ export function getCleoDirAbsolute(cwd?: string, opts?: { bootstrap?: boolean })
   // Captured ownership has the same precedence as the canonical resolver.
   // Ambient overrides retain their historical behavior only outside a scope.
   if (worktreeScope.getStore() !== undefined) return resolveCleoDir(cwd);
+  const pinned = _cleoDirEnvOverride();
+  if (pinned !== null) return pinned;
+  // T15505: never resolve (or synthesize, below) a `.cleo/` in a disposed worktree.
+  assertLiveProjectRoot(cwd ?? process.cwd());
   const cleoDir = getCleoDir();
-  if (isAbsolutePath(cleoDir)) {
-    return cleoDir;
-  }
 
   // T11022: Deprecation warning + CLEO_PATHS_STRICT enforcement.
   // When callers pass an absolute CLEO_DIR, we return it verbatim above —
@@ -590,7 +593,10 @@ function _resolveProjectByCwdFromNexus(cwd?: string): string | null {
  */
 function _cleoDirEnvOverride(): string | null {
   const cleoDirEnv = process.env['CLEO_DIR'];
-  return cleoDirEnv && isAbsolutePath(cleoDirEnv) ? cleoDirEnv : null;
+  if (!cleoDirEnv || !isAbsolutePath(cleoDirEnv)) return null;
+  // T15505: a pin into a disposed worktree is refused like the worktree itself.
+  assertLiveProjectRoot(cleoDirEnv.replace(/[\\/]\.cleo$/, ''));
+  return cleoDirEnv;
 }
 
 /**
@@ -757,6 +763,7 @@ export function resolveProjectByCwd(cwd?: string): string {
  * @param cwd - Optional working directory. Defaults to `process.cwd()`.
  * @returns Absolute path to the resolved `.cleo/` directory.
  * @throws {CleoError} `ExitCode.NEXUS_PROJECT_NOT_FOUND` when no project resolves.
+ * @throws {CleoError} `E_WT_STORE_ROOT_GONE` when the root is a disposed worktree (T15505).
  *
  * @public
  * @task T11262
@@ -773,6 +780,10 @@ export function resolveCleoDir(cwd?: string): string {
   if (override !== null) {
     return override;
   }
+
+  // T15505: a disposed worktree is refused here, before the walk or the
+  // fallbacks of tryResolveCleoDir callers can name a path inside it.
+  assertLiveProjectRoot(cwd ?? process.cwd());
 
   // 3. Nearest ancestor with a `.cleo/` directory — presence = project root.
   //    A worktree's own `.cleo/` never owns the store (T12460).
@@ -883,10 +894,10 @@ export function resolveStoreCleoDir(projectRoot: string): string {
  * @task T11009
  */
 function _resolveCleoDir(cwd?: string): string {
+  const pinned = _cleoDirEnvOverride();
+  if (pinned !== null) return pinned;
+  assertLiveProjectRoot(cwd ?? process.cwd());
   const cleoDir = getCleoDir();
-  if (isAbsolutePath(cleoDir)) {
-    return cleoDir;
-  }
 
   const project = _pathsResolveProjectByCwd(cwd);
   if (project !== null) {

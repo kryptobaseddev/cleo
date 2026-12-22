@@ -29,17 +29,63 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendContractViolation } from '../../audit.js';
+import { autoPruneAuditLog } from '../../audit-prune.js';
+import { createJsonlDecisionAudit } from '../../decide/audit.js';
 import { scanWorktreeStores } from '../../doctor/worktree-stores.js';
-import { resolveCleoDir, runWithWorktreeScopeFromEnv, worktreeScope } from '../../paths.js';
+import { generateContextAwareContent, writeMemoryBridge } from '../../memory/memory-bridge.js';
+import {
+  getCleoDirAbsolute,
+  getProjectRoot,
+  resolveCleoDir,
+  resolveStoreCleoDir,
+  runWithWorktreeScopeFromEnv,
+  worktreeScope,
+} from '../../paths.js';
+import { retiredWorktreeRoot } from '../../project-scope.js';
+import { getReceiptsAuditPath, openAgentSession } from '../../sessions/agent-session-adapter.js';
+import {
+  requestSessionEndSnapshot,
+  snapshotAfterSessionEnd,
+} from '../../sessions/session-end-snapshot.js';
+import { appendForceBypassLine, appendGateAuditLine } from '../../tasks/gate-audit.js';
+import { mergeSweepStoreRoot } from '../../tasks/merge-close.js';
+import { appendWorktreeAuditEntry } from '../../worktree/audit.js';
 import { getTaskAccessor } from '../data-accessor.js';
 import {
   openDualScopeDb,
   openDualScopeDbAtPath,
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
+import { CleoBlobStore } from '../llmtxt-blob-adapter.js';
 import { bindBrainDomain } from '../memory-sqlite.js';
 import { openCleoDb } from '../open-cleo-db.js';
 import { autoRecoverFromBackup, resetDbState } from '../sqlite.js';
+import { vacuumIntoBackupAll } from '../sqlite-backup.js';
+
+/** Captures detached spawns once armed; every other child process is real. */
+const spawned = vi.hoisted(() => ({
+  armed: false,
+  calls: [] as Array<{ args: readonly string[]; cwd: unknown; env: NodeJS.ProcessEnv }>,
+}));
+vi.mock('node:child_process', async (importActual) => {
+  const actual = await importActual<typeof import('node:child_process')>();
+  const spawn = (
+    command: string,
+    args: readonly string[],
+    options: import('node:child_process').SpawnOptions,
+  ): import('node:child_process').ChildProcess => {
+    if (!spawned.armed) return actual.spawn(command, args, options);
+    spawned.calls.push({ args, cwd: options.cwd, env: options.env ?? {} });
+    return actual.spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  };
+  return { ...actual, spawn };
+});
+
+/** The detached worker resolves its compiled entry, so its spawn needs a built dist. */
+const WORKER_ENTRY_BUILT = existsSync(
+  join(import.meta.dirname, '../../../dist/sessions/session-end-snapshot-entry.js'),
+);
 
 /** Fixture layout: an initialised parent project and one linked worktree. */
 interface Fixture {
@@ -103,6 +149,8 @@ beforeEach(() => {
 
 afterEach(() => {
   resetDbState();
+  spawned.armed = false;
+  spawned.calls.length = 0;
   vi.unstubAllEnvs();
   for (const dir of fixtures.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -261,6 +309,173 @@ describe('T15505 — a late writer never recreates a disposed worktree', () => {
     ).rejects.toMatchObject({ codeName: 'E_WT_STORE_ROOT_GONE' });
     expect(readdirSync(join(f.worktree, '.cleo'))).toEqual(['project-info.json']);
   });
+
+  const gate = {
+    timestamp: '2026-12-22T00:00:00Z',
+    taskId: 'T1',
+    gate: 'implemented' as const,
+    action: 'set' as const,
+    evidence: null,
+    agent: 'late',
+    sessionId: null,
+    passed: true,
+    override: false,
+  };
+
+  /** Every direct `.cleo/` writer, given the root it captured while the worktree was live. */
+  function lateWriters(root: string): Record<string, () => unknown> {
+    const decisions = createJsonlDecisionAudit(root);
+    return {
+      'backup snapshot': () => vacuumIntoBackupAll({ cwd: root, mode: 'required' }),
+      'audit prune': () => autoPruneAuditLog(root),
+      'contract violation audit': () =>
+        appendContractViolation(root, {
+          runId: 'r',
+          nodeId: 'n',
+          field: 'requires',
+          key: 'k',
+          message: 'm',
+          playbookName: 'p',
+        }),
+      'gate audit': () => appendGateAuditLine(root, gate),
+      'force-bypass audit': () =>
+        appendForceBypassLine(root, { ...gate, overrideReason: 'r', pid: 1, command: 'c' }),
+      'decision audit': () =>
+        decisions.write({
+          timestamp: gate.timestamp,
+          site: 's',
+          questionsHash: 'q',
+          stateHash: 's',
+          answers: {},
+          source: 'fallback',
+          latencyMs: 1,
+        }),
+      'worktree audit': () =>
+        appendWorktreeAuditEntry(root, {
+          actor: 'a',
+          action: 'prune',
+          target: root,
+          success: true,
+        }),
+      'agent session store': () => openAgentSession({ projectRoot: root }),
+      'receipts path': () => getReceiptsAuditPath(root),
+      'blob store': () => new CleoBlobStore({ projectRoot: root }).open(),
+      'memory bridge': () => writeMemoryBridge(root),
+      'context-aware memory bridge': () => generateContextAwareContent(root, 'global'),
+      'session-end request': () => requestSessionEndSnapshot(root),
+      'session-end worker body': () => snapshotAfterSessionEnd(root),
+    };
+  }
+
+  /** Run a late writer; a refusal is fine, creating anything is not. */
+  async function attempt(write: () => unknown): Promise<void> {
+    try {
+      await write();
+    } catch (err) {
+      expect(err).toMatchObject({ codeName: 'E_WT_STORE_ROOT_GONE' });
+    }
+  }
+
+  it.each([
+    'stale CLEO_WORKTREE_ROOT',
+    'canonical worktree path',
+  ])('no direct .cleo/ writer recreates the path (%s)', async (how) => {
+    const f = makeFixture();
+    if (how === 'canonical worktree path') vi.stubEnv('CLEO_HOME', join(f.tmp, 'xdg', 'cleo'));
+    else vi.stubEnv('CLEO_WORKTREE_ROOT', f.worktree);
+    vi.stubEnv('CLEO_SESSION_END_SNAPSHOT', 'detached');
+    // The memory bridge writes only in file mode; the config is read before the guard.
+    const bridge = await import('../../system/bridge-mode.js');
+    const mode = vi.spyOn(bridge, 'resolveBridgeMode').mockResolvedValue('file');
+    spawned.armed = true;
+    const writers = lateWriters(f.worktree);
+    rmSync(f.worktree, { recursive: true, force: true });
+    git(f.parent, ['worktree', 'prune']);
+
+    for (const [name, write] of Object.entries(writers)) {
+      await attempt(write);
+      expect(existsSync(f.worktree), name).toBe(false);
+    }
+    expect(spawned.calls).toEqual([]);
+
+    // Residue of the disposal (a seeded identity, a log) attracts no write either.
+    mkdirSync(join(f.worktree, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(f.worktree, '.cleo', 'project-info.json'),
+      JSON.stringify({ projectId: 'proj-t12460', projectHash: 'hash-t12460' }),
+    );
+    for (const [name, write] of Object.entries(writers)) {
+      await attempt(write);
+      expect(readdirSync(join(f.worktree, '.cleo')), name).toEqual(['project-info.json']);
+    }
+    expect(mergeSweepStoreRoot(f.worktree)).toBeNull();
+    mode.mockRestore();
+  });
+
+  it('every resolver refuses a retired root and its subdirectories, and accepts it once provisioned again', () => {
+    const f = makeFixture();
+    vi.stubEnv('CLEO_HOME', join(f.tmp, 'xdg', 'cleo'));
+    const sub = join(f.worktree, 'packages', 'x');
+    expect(retiredWorktreeRoot(sub)).toBeNull();
+    rmSync(f.worktree, { recursive: true, force: true });
+    git(f.parent, ['worktree', 'prune']);
+    for (const dir of [f.worktree, sub]) {
+      expect(retiredWorktreeRoot(dir)).toBe(f.worktree);
+      for (const resolveRoot of [
+        getProjectRoot,
+        getCleoDirAbsolute,
+        resolveCleoDir,
+        resolveStoreCleoDir,
+      ])
+        expect(() => resolveRoot(dir)).toThrow(/E_WT_STORE_ROOT_GONE/);
+    }
+    vi.stubEnv('CLEO_DIR', join(f.worktree, '.cleo'));
+    expect(() => resolveCleoDir(f.parent)).toThrow(/E_WT_STORE_ROOT_GONE/);
+    vi.stubEnv('CLEO_DIR', undefined);
+    git(f.parent, ['worktree', 'add', f.worktree, 'task/T12460']);
+    expect(getProjectRoot(f.worktree)).toBe(f.parent);
+    expect(resolveCleoDir(f.worktree)).toBe(join(f.parent, '.cleo'));
+  });
+
+  it('the session-end worker entry, started before the disposal, creates nothing', async () => {
+    const f = disposed();
+    const argv = process.argv;
+    process.argv = [argv[0] ?? 'node', 'entry', f.worktree, 'token'];
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('worker exit');
+    });
+    try {
+      await expect(import('../../sessions/session-end-snapshot-entry.js')).rejects.toThrow(
+        'worker exit',
+      );
+      expect(exit).toHaveBeenCalledWith(0);
+    } finally {
+      process.argv = argv;
+      exit.mockRestore();
+    }
+    expect(existsSync(f.worktree)).toBe(false);
+  });
+
+  it.skipIf(!WORKER_ENTRY_BUILT)(
+    'a session ended in a live worktree spawns its worker on the main checkout, without the scope',
+    async () => {
+      const f = makeFixture();
+      await getTaskAccessor(f.parent);
+      vi.stubEnv('CLEO_WORKTREE_ROOT', f.worktree);
+      vi.stubEnv('CLEO_PROJECT_HASH', 'hash');
+      vi.stubEnv('CLEO_SESSION_END_SNAPSHOT', 'detached');
+      spawned.armed = true;
+      const request = await requestSessionEndSnapshot(f.worktree);
+      expect(request.mode).toBe('detached');
+      expect(spawned.calls).toHaveLength(1);
+      const call = spawned.calls[0];
+      expect(call?.args[1]).toBe(f.parent);
+      expect(call?.cwd).toBe(f.parent);
+      expect(call?.env).not.toHaveProperty('CLEO_WORKTREE_ROOT');
+      expect(call?.env).not.toHaveProperty('CLEO_PROJECT_HASH');
+      expect(readdirSync(join(f.worktree, '.cleo'))).toEqual(['project-info.json']);
+    },
+  );
 
   it('still creates the first store of a new project (cleo init order: .cleo/, then the store)', async () => {
     const f = makeFixture();

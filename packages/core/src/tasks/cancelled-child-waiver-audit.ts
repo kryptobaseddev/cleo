@@ -14,7 +14,7 @@
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { getProjectRoot } from '../paths.js';
+import { assertLiveProjectRoot, getProjectRoot } from '../paths.js';
 
 /**
  * A single entry in the cancelled-child-waiver audit file.
@@ -54,7 +54,7 @@ export async function appendCancelledChildWaiverAudit(
   projectRoot?: string,
 ): Promise<void> {
   const root = projectRoot ?? getProjectRoot();
-  const auditDir = join(root, '.cleo', 'audit');
+  const auditDir = join(assertLiveProjectRoot(root), '.cleo', 'audit');
 
   await mkdir(auditDir, { recursive: true });
 
