@@ -17,11 +17,11 @@ function unprobedHost(): HostProbeResult {
 
 describe('bundled host report', () => {
   it('returns null for an unknown host', () => {
-    expect(negotiateBundledHost('not-a-host', unprobedHost())).toBeNull();
+    expect(negotiateBundledHost('not-a-host', unprobedHost(), '/repo')).toBeNull();
   });
 
   it('reports unprobed capabilities as unverified with declared gaps', () => {
-    const report = negotiateBundledHost('opencode', unprobedHost());
+    const report = negotiateBundledHost('opencode', unprobedHost(), '/repo');
     expect(report?.capabilities.tasks).toMatchObject({
       state: 'unverified',
       reason: 'Capability probe did not run',
@@ -31,14 +31,14 @@ describe('bundled host report', () => {
   });
 
   it('keeps Pi unavailable under its frozen lifecycle', () => {
-    expect(negotiateBundledHost('pi', unprobedHost())?.capabilities.spawn).toMatchObject({
+    expect(negotiateBundledHost('pi', unprobedHost(), '/repo')?.capabilities.spawn).toMatchObject({
       state: 'unavailable',
       reason: 'Frozen under ADR-098',
     });
   });
 
   it('prints every capability and the reason for degraded states', () => {
-    const report = negotiateBundledHost('opencode', unprobedHost());
+    const report = negotiateBundledHost('opencode', unprobedHost(), '/repo');
     expect(report).not.toBeNull();
     if (!report) return;
     report.capabilities.tasks = {

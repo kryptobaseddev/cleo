@@ -35,6 +35,8 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
+    "gen:host-manifests": "tsx scripts/generate-host-manifests.ts",
+    "gen:host-manifests:check": "tsx scripts/generate-host-manifests.ts --check",
     "lint": "biome lint src tests",
     "lint:fix": "biome lint --write src tests",
     "docs": "forge-ts check && forge-ts build --skip-api",

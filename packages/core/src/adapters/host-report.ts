@@ -30,7 +30,6 @@ const SUPPORTED_CONTRACTS: Record<HostCapabilityId, readonly number[]> = {
  * @param probe - Optional observed facts, primarily for installed-host probes and tests.
  * @defaultValue undefined; detection supplies only host-presence evidence.
  * @param projectRoot - Canonical checkout used for project-relative detection.
- * @defaultValue process.cwd()
  * @returns The negotiation report, or null when the host is unknown.
  * @example
  * ```typescript
@@ -39,8 +38,8 @@ const SUPPORTED_CONTRACTS: Record<HostCapabilityId, readonly number[]> = {
  */
 export function negotiateBundledHost(
   hostId: string,
-  probe?: HostProbeResult,
-  projectRoot = process.cwd(),
+  probe: HostProbeResult | undefined,
+  projectRoot: string,
 ): HostNegotiation | null {
   const manifest = BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === hostId);
   if (!manifest) return null;
