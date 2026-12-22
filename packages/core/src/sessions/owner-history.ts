@@ -205,7 +205,9 @@ function tipQuery(root: string, args: string[], input?: string): Promise<string>
 async function tipsClear(root: string, linked: boolean): Promise<boolean> {
   const raw = await tipQuery(
     root,
-    linked ? ['worktree', 'list', '--porcelain', '-z'] : ['for-each-ref', '--format=%(objectname)'],
+    linked
+      ? [...(await import('@cleocode/worktree/worktree-locate.js')).WORKTREE_LIST_ARGS, '-z']
+      : ['for-each-ref', '--format=%(objectname)'],
   );
   if (!raw.endsWith(linked ? '\0' : '\n')) return false;
   const ids = linked
