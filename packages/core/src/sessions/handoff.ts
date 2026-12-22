@@ -393,7 +393,7 @@ export const PROJECT_HANDOFF_SESSION_WINDOW = 50;
 const PROJECT_HANDOFF_MAX_WORKSTREAMS = 20;
 
 /**
- * The workstream a session's handoff belongs to (T14958): the epic or root
+ * The primary key for a handoff (T14958): the epic or root
  * task a scoped session worked under, else the task its handoff last focused,
  * else the session alone. Never the agent: actor names are provenance.
  */
@@ -549,23 +549,41 @@ export async function aggregateProjectHandoff(
         ).length > 0
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
+  const taskWriters = new Map<string, Set<string>>();
   let sessionsRead = 0;
   for (const { session, handoff, note, continuation } of rows) {
     if (!handoff) continue;
     sessionsRead++;
-    const key = workstreamKey(session, handoff);
-    if (byKey.has(key)) continue;
+    let key = workstreamKey(session, handoff);
+    const agent = session.agentHandle?.trim() || session.agentIdentifier?.trim() || null;
+    const nextAction =
+      typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
+        ? handoff.nextAction
+        : (continuation?.nextActions[0] ?? null);
+    if (key.startsWith('task:')) {
+      // Two global sessions can finish on the same task (T14961). Only the
+      // newest keeps the task key. A writer's older revisions stay retired.
+      const writers = taskWriters.get(key);
+      if (writers) {
+        if (agent && writers.has(agent)) continue;
+        const independent = agent && writers.size > 0;
+        if (agent) writers.add(agent);
+        // With incomplete attribution keep explicit instructions, but let
+        // ordinary snapshots retain their existing replacement semantics.
+        if (!independent && !continuation && !nextAction) continue;
+        key = `session:${session.id}`;
+      } else {
+        taskWriters.set(key, new Set(agent ? [agent] : []));
+      }
+    } else if (byKey.has(key)) continue;
     byKey.set(key, {
       key,
       sessionId: session.id,
-      agent: session.agentIdentifier ?? null,
+      agent,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
       note,
-      nextAction:
-        typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
-          ? handoff.nextAction
-          : (continuation?.nextActions[0] ?? null),
+      nextAction,
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],

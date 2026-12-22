@@ -23,6 +23,7 @@ vi.mock('../decisions.js', () => ({
   getDecisionLog: vi.fn().mockResolvedValue([]),
 }));
 
+import { renderBriefing } from '../../render/session/briefing.js';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { readBriefingRecoverySection } from '../briefing-recovery.js';
 import {
@@ -336,6 +337,122 @@ describe('computeHandoff scope resolution', () => {
 // ---------------------------------------------------------------------------
 // getLastHandoff tests
 // ---------------------------------------------------------------------------
+
+describe('shared task handoff (T14961)', () => {
+  function writer(id: string, minute: number, agentHandle: string | null, note: string) {
+    return makeSession({
+      id,
+      agentHandle,
+      agentIdentifier: agentHandle ? 'same-provider' : null,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString(),
+      handoffJson: JSON.stringify({
+        lastTask: 'T100',
+        note,
+        nextSuggested: ['T102'],
+        ...(id === 'hold' && {
+          continuation: { blockers: ['Await consent'], nextActions: ['Check the queue'] },
+        }),
+      }),
+    });
+  }
+
+  it.each([
+    true,
+    false,
+  ])('retains independent writers with worker last = %s', async (workerLast) => {
+    setupMockAccessor([
+      writer('old', 1, 'blue', 'retired revision'),
+      writer('hold', workerLast ? 2 : 3, 'blue', 'current revision'),
+      writer('other', workerLast ? 3 : 2, 'red', 'formatting done'),
+    ]);
+    const handoff = await getProjectHandoff('/fake/project');
+    const ids = workerLast ? ['other', 'hold'] : ['hold', 'other'];
+    expect(handoff.workstreams.map((w) => w.sessionId)).toEqual(ids);
+    expect(handoff.workstreams.map((w) => w.key)).toEqual(['task:T100', `session:${ids[1]}`]);
+    expect(handoff.workstreams.find((w) => w.sessionId === 'hold')).toMatchObject({
+      lastTask: 'T100',
+      note: 'current revision',
+      nextAction: 'Check the queue',
+      continuation: { blockers: ['Await consent'] },
+    });
+    expect(handoff.nextSuggested).toEqual(['T102']);
+    expect(handoff.truncated).toBe(false);
+    const rendered = renderBriefing({ projectHandoff: handoff }, false);
+    expect(rendered).toContain('current revision');
+    expect(rendered).toContain('Await consent');
+    expect(rendered).toContain('Check the queue');
+    expect(rendered).not.toContain('retired revision');
+    expect(rendered).not.toContain('truncated');
+  });
+
+  it('does not discard a hold when attribution is absent or mistake it for a claim', async () => {
+    setupMockAccessor([writer('hold', 1, null, ''), writer('other', 2, null, '')]);
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.sessionId)).toEqual(['other', 'hold']);
+    expect(handoff.workstreams[1]?.agent).toBeNull();
+  });
+
+  it('uses legacy identifiers when handles are unavailable and retires older instructions', async () => {
+    setupMockAccessor([
+      { ...writer('hold', 1, null, 'old'), agentIdentifier: 'blue' },
+      { ...writer('other', 2, null, 'worker'), agentIdentifier: 'red' },
+      { ...writer('latest', 3, null, 'hold cleared'), agentIdentifier: 'blue' },
+    ]);
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.agent)).toEqual(['blue', 'red']);
+    expect(renderBriefing({ projectHandoff: handoff }, false)).not.toContain('Await consent');
+  });
+
+  it('summarizes the empty Axiom window and still warns about missing history', () => {
+    const workstreams = Array.from({ length: 20 }, (_, i) => ({ key: `session:empty-${i}` }));
+    const rendered = renderBriefing({ projectHandoff: { workstreams, truncated: true } }, false);
+    expect(rendered).toContain('Snapshots without recorded work  20');
+    expect(rendered).not.toContain('session:empty-');
+    expect(rendered).toContain('truncated');
+  });
+
+  it('points to omitted handoffs in a budgeted briefing', () => {
+    const data = {
+      _withheldFetch: { projectHandoff: 'cleo briefing inject --section projectHandoff' },
+    };
+    expect(renderBriefing(data, false)).toContain(data._withheldFetch.projectHandoff);
+    expect(renderBriefing(data, true)).toBe('');
+  });
+
+  it('keeps the newest entry for a scoped epic', async () => {
+    setupMockAccessor(
+      [writer('first', 1, 'blue', 'prior'), writer('other', 2, 'red', 'current')].map((row) => ({
+        ...row,
+        scope: { type: 'epic' as const, epicId: 'T100' },
+      })),
+    );
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.key)).toEqual(['epic:T100']);
+    expect(handoff.workstreams[0]?.note).toBe('current');
+  });
+
+  it('bounds independent writers and labels partial history without changing quiet output', async () => {
+    setupMockAccessor([
+      writer('hold', 0, 'blue', 'older map'),
+      ...Array.from({ length: 20 }, (_, i) => writer(`s${i}`, i + 1, `w${i}`, 'done')),
+    ]);
+    const projectHandoff = await getProjectHandoff('/fake/project');
+    expect(projectHandoff.sessionsRead).toBe(21);
+    expect(projectHandoff.workstreams).toHaveLength(20);
+    expect(projectHandoff.truncated).toBe(true);
+    expect(selectHandoffWorkstreams(projectHandoff.workstreams, 1, 'resume')[0]?.sessionId).toBe(
+      'hold',
+    );
+    const data = { projectHandoff, nextTasks: [{ id: 'T102' }] };
+    const rendered = renderBriefing(data, false);
+    expect(rendered).toContain('Project Handoff');
+    expect(rendered).toContain('truncated');
+    expect(rendered).toContain('Await consent');
+    expect(renderBriefing(data, true)).toBe('T102');
+  });
+});
 
 it('keeps a blocker-only continuation ahead of newer empty snapshots (T15403)', async () => {
   const rows = Array.from({ length: 21 }, (_, i) =>

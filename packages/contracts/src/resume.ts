@@ -628,9 +628,10 @@ export interface ImplicitSessionStart {
 /**
  * One workstream's newest handoff inside the {@link ProjectHandoff} (T14958).
  *
- * A workstream is the epic a scoped session worked under, else the task its
- * handoff last focused, else the session alone. Only a newer handoff on the
- * same workstream replaces it, so ending a small worker never hides another.
+ * A scoped session groups by epic. Otherwise the newest handoff for each
+ * task keeps its task key. Other writers on that task and instructions of
+ * uncertain authorship can appear under session keys with the same lastTask.
+ * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
   /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
@@ -673,7 +674,7 @@ export interface ProjectHandoff {
   openBlockers: string[];
   /** Ended sessions with a handoff that were read. */
   sessionsRead: number;
-  /** True when older ended sessions exist past the read window. */
+  /** True if older sessions exceed the read window or workstreams exceed the return limit. */
   truncated: boolean;
 }
 
