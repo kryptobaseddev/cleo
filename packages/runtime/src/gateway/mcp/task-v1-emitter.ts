@@ -55,10 +55,27 @@ export function createTaskV1ProjectionEmitter(
     const draft = projectTaskV1Result(request, response, 1);
     if (!draft) return;
     const task = draft.task;
-    const outboxRequestId =
+    const retryId =
       request.idempotencyKey === undefined
-        ? request.requestId
+        ? null
         : [request.source, request.sessionId ?? '', request.idempotencyKey].join('\0');
+    const refusalBucket =
+      retryId === null && !response.success
+        ? Math.floor(Date.parse(response.meta.timestamp) / 60_000)
+        : null;
+    const outboxRequestId =
+      retryId ??
+      (refusalBucket !== null && Number.isFinite(refusalBucket)
+        ? [
+            'refusal',
+            request.source,
+            request.sessionId ?? '',
+            task,
+            draft.op,
+            draft.code ?? '',
+            refusalBucket,
+          ].join('\0')
+        : request.requestId);
     const pending = await options.outbox.enqueue({
       requestId: outboxRequestId,
       sender: as,

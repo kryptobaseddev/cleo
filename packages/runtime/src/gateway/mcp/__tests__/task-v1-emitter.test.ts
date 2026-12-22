@@ -163,6 +163,42 @@ describe('task/v1 local projection emitter', () => {
     expect(sent[1]).toMatchObject({ idempotencyKey: 'T100-claim-refused-2' });
   });
 
+  it('coalesces identical local refusals per minute without merging distinct failures', async () => {
+    const { emit, sent, facts } = fixture();
+    const failure = (
+      req: DispatchRequest,
+      code = 'E_TASK_CLAIMED',
+      timestamp = '2026-12-22T00:00:00.000Z',
+    ): DispatchResponse => {
+      const base = response(req);
+      return {
+        ...base,
+        meta: { ...base.meta, timestamp },
+        success: false,
+        error: { code, message: 'refused' },
+      };
+    };
+    const first = request('claim', { requestId: 'local-1', sessionId: 'ses-local' });
+    await emit(first, failure(first));
+    await emit({ ...first, requestId: 'local-2' }, failure({ ...first, requestId: 'local-2' }));
+    expect(facts.size).toBe(1);
+    expect(sent).toHaveLength(1);
+
+    const stale = { ...first, requestId: 'local-3' };
+    await emit(stale, failure(stale, 'E_TASK_STALE'));
+    expect(facts.size).toBe(2);
+    expect(sent).toHaveLength(2);
+
+    const nextMinute = { ...first, requestId: 'local-4' };
+    await emit(nextMinute, failure(nextMinute, 'E_TASK_CLAIMED', '2026-12-22T00:01:00.000Z'));
+    expect(facts.size).toBe(3);
+    expect(sent.map((input) => input.idempotencyKey)).toEqual([
+      'T100-claim-refused-1',
+      'T100-claim-refused-2',
+      'T100-claim-refused-3',
+    ]);
+  });
+
   it('suppresses inbound echo and unrelated operations', async () => {
     const { emit, sent, facts } = fixture();
     const req = request();
