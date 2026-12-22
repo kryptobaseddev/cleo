@@ -4,6 +4,7 @@ import { addBatchTasks } from '../../tasks/add-batch.js';
 import { getNativeTasksDb } from '../sqlite.js';
 import {
   createTaskV1ReplayStore,
+  markTaskV1LedgerApplied,
   type TaskV1LedgerEffect,
   withTaskV1LedgerEffect,
 } from '../task-operation-results.js';
@@ -38,6 +39,19 @@ function storedResult(over: Partial<TaskV1StoredResult> = {}): TaskV1StoredResul
   };
 }
 
+function pendingResult(over: Partial<TaskV1StoredResult> = {}): TaskV1StoredResult {
+  const base = storedResult();
+  return storedResult({
+    ...over,
+    result: {
+      ...base.result,
+      metadata: {
+        task: { ...base.result.metadata.task, stage: 'refused', code: 'E_TASK_IN_PROGRESS' },
+      },
+    },
+  });
+}
+
 describe('task/v1 durable operation results', () => {
   let env: TestDbEnv;
 
@@ -64,6 +78,7 @@ describe('task/v1 durable operation results', () => {
       [
         'idx_tasks_task_operation_results_expires_at',
         'idx_tasks_task_operation_results_ledger_applied',
+        'idx_tasks_task_operation_results_owner_heartbeat',
         'sqlite_autoindex_tasks_task_operation_results_1',
         'uq_tasks_task_operation_results_grant_jti',
         'uq_tasks_task_operation_results_uid',
@@ -73,6 +88,10 @@ describe('task/v1 durable operation results', () => {
     expect(await store.get(stored.key)).toEqual({
       fingerprint: stored.fingerprint,
       result: stored.result,
+      ownerId: null,
+      ownerHeartbeatAt: null,
+      ledgerApplied: false,
+      createdAt: stored.createdAt,
     });
     await expect(store.put({ ...stored, fingerprint: 'fingerprint-b' })).rejects.toMatchObject({
       code: 23,
@@ -89,7 +108,7 @@ describe('task/v1 durable operation results', () => {
 
   it('reserves a pending grant once before its final result exists', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
-    const stored = storedResult();
+    const stored = pendingResult();
     expect(await store.begin(stored)).toBe('started');
     expect(await store.begin(stored)).toBe('exists');
     expect(await store.getByGrantJti(stored.grantJti)).toEqual({
@@ -98,6 +117,37 @@ describe('task/v1 durable operation results', () => {
     });
     await store.put(stored);
     expect((await store.get(stored.key))?.result).toEqual(stored.result);
+  });
+
+  it('heartbeats a pending owner and atomically refuses a stale unapplied operation', async () => {
+    const store = createTaskV1ReplayStore(env.tempDir);
+    const base = storedResult();
+    const pending = pendingResult({
+      ownerId: 'listener-a',
+      ownerHeartbeatAt: '2000-01-01T00:00:00.000Z',
+    });
+    await store.begin(pending);
+    const heartbeatAt = '2026-12-22T00:00:01.000Z';
+    await store.heartbeat(pending.key, 'listener-a', heartbeatAt);
+    expect(await store.get(pending.key)).toMatchObject({ ownerHeartbeatAt: heartbeatAt });
+
+    const refusal = storedResult({
+      ...pending,
+      updatedAt: '2026-12-22T00:00:02.000Z',
+      result: {
+        ...base.result,
+        metadata: {
+          task: { ...base.result.metadata.task, stage: 'refused', code: 'E_TASK_NOT_APPLIED' },
+        },
+      },
+    });
+    expect(await store.refuseStale(refusal, 'listener-a', heartbeatAt)).toBe(true);
+    expect(await store.refuseStale(refusal, 'listener-a', heartbeatAt)).toBe(false);
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    expect(() =>
+      withTaskV1LedgerEffect(pending.key, () => markTaskV1LedgerApplied(native)),
+    ).toThrow('Task/v1 durable operation result is missing before the ledger write');
   });
 
   it('recovers a canonical dispatch result by envelope id', async () => {
@@ -140,7 +190,7 @@ describe('task/v1 durable operation results', () => {
       createdAt: '2026-12-22T00:00:00.000Z',
       params,
     });
-    await store.begin(storedResult({ key: 'effect-claim', grantJti: 'effect-claim' }));
+    await store.begin(pendingResult({ key: 'effect-claim', grantJti: 'effect-claim' }));
     await withTaskV1LedgerEffect('effect-claim', () =>
       env.accessor.claimTask('T100', {
         sessionId: 'ses-a',
@@ -154,7 +204,7 @@ describe('task/v1 durable operation results', () => {
       success: true,
       data: { claim: { agentId: 'worker@host-a', epoch: 1 } },
     });
-    await store.begin(storedResult({ key: 'effect-release', grantJti: 'effect-release' }));
+    await store.begin(pendingResult({ key: 'effect-release', grantJti: 'effect-release' }));
     await withTaskV1LedgerEffect('effect-release', () =>
       env.accessor.unclaimTask('T100', { sessionId: 'ses-a' }),
     );
@@ -171,7 +221,7 @@ describe('task/v1 durable operation results', () => {
       expectedEpoch: 1,
     });
     await bindTestSession(env, 'ses-a');
-    await store.begin(storedResult({ key: 'effect-decompose', grantJti: 'effect-decompose' }));
+    await store.begin(pendingResult({ key: 'effect-decompose', grantJti: 'effect-decompose' }));
     await withTaskV1LedgerEffect('effect-decompose', () =>
       addBatchTasks(
         {
@@ -193,7 +243,7 @@ describe('task/v1 durable operation results', () => {
         }),
       ),
     ).toMatchObject({ success: true, data: { tasks: [{ task: { id: 'T101' } }] } });
-    await store.begin(storedResult({ key: 'effect-done', grantJti: 'effect-done' }));
+    await store.begin(pendingResult({ key: 'effect-done', grantJti: 'effect-done' }));
     await withTaskV1LedgerEffect('effect-done', () =>
       env.accessor.updateTaskFields(
         'T100',
@@ -211,6 +261,22 @@ describe('task/v1 durable operation results', () => {
     expect(
       await store.getLedgerResult('missing', effect('done', { taskId: 'T100' })),
     ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'done' } } });
+
+    await store.begin(pendingResult({ key: 'effect-block', grantJti: 'effect-block' }));
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    native
+      .prepare(
+        "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z' WHERE key = 'effect-block'",
+      )
+      .run();
+    native.prepare("UPDATE tasks_tasks SET status = 'active' WHERE id = 'T100'").run();
+    expect(
+      await store.getLedgerResult(
+        'missing',
+        effect('block', { taskId: 'T100', status: 'blocked' }),
+      ),
+    ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'blocked' } } });
   });
 
   it('does not return an expired result', async () => {

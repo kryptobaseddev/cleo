@@ -458,12 +458,17 @@ export const taskOperationResults = sqliteTable(
     updatedAt: text('updated_at').notNull(),
     /** ISO-8601 instant the canonical mutation committed, set in the same transaction (T14981). */
     ledgerAppliedAt: text('ledger_applied_at'),
+    /** Listener instance that owns a pending operation. */
+    ownerId: text('owner_id'),
+    /** ISO-8601 last listener heartbeat for a pending operation. */
+    ownerHeartbeatAt: text('owner_heartbeat_at'),
     /** Natural row identity (T14981). */
     uid: text('uid'),
   },
   (table) => [
     index('idx_tasks_task_operation_results_expires_at').on(table.expiresAt),
     index('idx_tasks_task_operation_results_ledger_applied').on(table.ledgerAppliedAt),
+    index('idx_tasks_task_operation_results_owner_heartbeat').on(table.ownerHeartbeatAt),
     uniqueIndex('uq_tasks_task_operation_results_grant_jti').on(table.grantJti),
     uniqueIndex('uq_tasks_task_operation_results_uid').on(table.uid),
   ],

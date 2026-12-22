@@ -204,11 +204,36 @@ function memoryReplayStore(failFinalPut = false) {
     get: async (key) => {
       const row = rows.get(key);
       if (!row || Date.parse(row.expiresAt) <= Date.now()) return null;
-      return { fingerprint: row.fingerprint, result: row.result };
+      return {
+        fingerprint: row.fingerprint,
+        result: row.result,
+        ownerId: row.ownerId ?? null,
+        ownerHeartbeatAt: row.ownerHeartbeatAt ?? null,
+        ledgerApplied: false,
+        createdAt: row.createdAt,
+      };
     },
     getByGrantJti: async (jti) => {
       const row = [...rows.values()].find((result) => result.grantJti === jti);
       return row ? { key: row.key, fingerprint: row.fingerprint } : null;
+    },
+    heartbeat: async (key, ownerId, heartbeatAt) => {
+      const row = rows.get(key);
+      if (row?.ownerId === ownerId) rows.set(key, { ...row, ownerHeartbeatAt: heartbeatAt });
+    },
+    refuseStale: async (result, ownerId, ownerHeartbeatAt) => {
+      const row = rows.get(result.key);
+      if (
+        !row ||
+        row.fingerprint !== result.fingerprint ||
+        row.result.metadata.task.code !== 'E_TASK_IN_PROGRESS' ||
+        (row.ownerId ?? null) !== ownerId ||
+        (row.ownerHeartbeatAt ?? null) !== ownerHeartbeatAt
+      ) {
+        return false;
+      }
+      rows.set(result.key, result);
+      return true;
     },
     getLedgerResult: async (requestId) => ledger.get(requestId) ?? null,
     begin: async (result) => {
@@ -328,6 +353,31 @@ describe('task/v1 claim mapping', () => {
     expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
       stage: 'applied',
       op: 'claim',
+    });
+    expect(restarted.calls).toHaveLength(0);
+  });
+
+  it('finalizes a stale unapplied owner without dispatching or blocking a later retry', async () => {
+    const { rows, store } = memoryReplayStore(true);
+    const first = adapterFor(success, store);
+    const input = {
+      envelope: envelope(intent()),
+      body: '',
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    const pending = [...rows.values()][0];
+    if (!pending) throw new Error('pending operation was not stored');
+    rows.set(pending.key, { ...pending, ownerHeartbeatAt: '2000-01-01T00:00:00.000Z' });
+
+    const restarted = adapterFor(success, store);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_NOT_APPLIED',
+    });
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_NOT_APPLIED',
     });
     expect(restarted.calls).toHaveLength(0);
   });
@@ -844,6 +894,59 @@ describe('task/v1 claim mapping', () => {
     expect((await listener.done).deferred).toBe(1);
     expect(replies).toHaveLength(0);
     expect(acked).toHaveLength(0);
+  });
+
+  it('continues draining later mail after one task operation is deferred', async () => {
+    const firstTask = intent();
+    const secondTask = intent({ seq: 2 });
+    const firstEnvelope = envelope(firstTask);
+    const secondEnvelope = envelope(secondTask);
+    const acked: string[] = [];
+    const mailbox: CleoRpcListenerMailbox = {
+      list: async () => [
+        {
+          id: 'm1',
+          from: 'worker@host-a',
+          subject: agentmbx.taskSubject(firstTask),
+          kind: 'request',
+        },
+        {
+          id: 'm2',
+          from: 'worker@host-a',
+          subject: agentmbx.taskSubject(secondTask),
+          kind: 'request',
+        },
+      ],
+      open: async (id) => ({
+        body: '',
+        envelope: id === 'm1' ? firstEnvelope : secondEnvelope,
+        senderKeyId: 'key-a',
+        senderAddress: 'worker@host-a',
+      }),
+      reply: async () => ({ id: 'reply-1' }),
+      ack: async (id) => {
+        acked.push(id);
+      },
+    };
+    const { adapter } = adapterFor(success);
+    const listener = startCleoRpcHostListener({
+      mailbox,
+      handler: {
+        handle: async () => {
+          throw new Error('ordinary RPC path should not run');
+        },
+      },
+      taskHandler: {
+        handle: async (input) => {
+          if (input.envelope === firstEnvelope) throw new TaskV1PendingError();
+          return adapter.handle(input);
+        },
+      },
+      concurrency: 1,
+      maxPolls: 1,
+    });
+    expect(await listener.done).toMatchObject({ replied: 1, deferred: 1 });
+    expect(acked).toEqual(['m2']);
   });
 });
 

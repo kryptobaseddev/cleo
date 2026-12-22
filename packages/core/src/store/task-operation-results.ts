@@ -48,7 +48,8 @@ export function markTaskV1LedgerApplied(native: DatabaseSync): void {
   const changed = native
     .prepare(
       `UPDATE tasks_task_operation_results SET ledger_applied_at = ?
-       WHERE key = ? AND ledger_applied_at IS NULL`,
+       WHERE key = ? AND ledger_applied_at IS NULL
+         AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
     )
     .run(new Date().toISOString(), key);
   if (Number(changed.changes) !== 1) {
@@ -59,10 +60,25 @@ export function markTaskV1LedgerApplied(native: DatabaseSync): void {
 
 /** Durable replay operations for one project store. */
 export interface TaskV1ReplayStore {
-  /** Read one unexpired result, or null when absent or expired. */
-  get(key: string): Promise<{ fingerprint: string; result: TaskV1ResultMessage } | null>;
+  /** Read one unexpired result and its pending ownership, or null when absent or expired. */
+  get(key: string): Promise<{
+    fingerprint: string;
+    result: TaskV1ResultMessage;
+    ownerId: string | null;
+    ownerHeartbeatAt: string | null;
+    ledgerApplied: boolean;
+    createdAt: string;
+  } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Refresh one live listener's pending heartbeat. */
+  heartbeat(key: string, ownerId: string, heartbeatAt: string): Promise<void>;
+  /** Finalize a stale unapplied operation only if its owner and marker are unchanged. */
+  refuseStale(
+    result: TaskV1StoredResult,
+    ownerId: string | null,
+    ownerHeartbeatAt: string | null,
+  ): Promise<boolean>;
   /** Recover the canonical dispatch result for an envelope id, if its audit receipt exists. */
   getLedgerResult(
     requestId: string,
@@ -141,8 +157,9 @@ async function writeResult(
         const write = native
           .prepare(
             `INSERT INTO tasks_task_operation_results
-               (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+               (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at,
+                owner_id, owner_heartbeat_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ${
                conflict === 'update'
                  ? `ON CONFLICT(key) DO UPDATE SET
@@ -161,6 +178,8 @@ async function writeResult(
             result.expiresAt,
             result.createdAt,
             result.updatedAt,
+            result.ownerId ?? null,
+            result.ownerHeartbeatAt ?? null,
           );
         return Number(write.changes);
       }),
@@ -314,39 +333,18 @@ function recoverTaskEffect(
   }
 
   if (task.op === 'release' || task.op === 'handoff') {
-    if (
-      current &&
-      current.claimed_by_session === null &&
-      current.claim_epoch === (task.epoch ?? current.claim_epoch)
-    ) {
-      return { success: true, data: { taskId: task.task, released: true } };
-    }
-    const audit = auditEffect(
-      native,
-      task.task,
-      ['task_claim_released', 'task_claim_handoff', 'task_claim_force_release'],
-      createdAt,
-      actorAddress,
-    );
-    return audit ? { success: true, data: { taskId: task.task, released: true } } : null;
+    return { success: true, data: { taskId: task.task, released: true } };
   }
 
   if (task.op === 'block' || task.op === 'unblock') {
-    if (
-      current &&
-      (task.op === 'block' ? current.status === 'blocked' : current.status !== 'blocked')
-    ) {
-      return { success: true, data: { task: { id: current.id, status: current.status } } };
-    }
-    return null;
+    return {
+      success: true,
+      data: { task: { id: task.task, status: task.op === 'block' ? 'blocked' : 'active' } },
+    };
   }
 
   if (task.op === 'done') {
-    if (current?.status === 'done') {
-      return { success: true, data: { task: { id: current.id, status: 'done' } } };
-    }
-    const audit = auditEffect(native, task.task, ['task_completed'], createdAt);
-    return audit ? { success: true, data: { task: { id: task.task, status: 'done' } } } : null;
+    return { success: true, data: { task: { id: task.task, status: 'done' } } };
   }
 
   if (task.op === 'decompose') {
@@ -387,17 +385,13 @@ function recoverTaskEffect(
   }
 
   if (task.op === 'verdict') {
-    const audit = auditEffect(native, task.task, ['review.verdict'], createdAt, actorAddress);
-    if (
-      audit &&
-      audit.prNumber === params.prNumber &&
-      audit.ac === params.ac &&
-      audit.verdict === params.verdict &&
-      audit.packetSha256 === params.packetSha256 &&
-      typeof audit.headSha === 'string'
-    ) {
-      return { success: true, data: audit };
-    }
+    return {
+      success: true,
+      data: {
+        taskId: task.task,
+        ...(params.verdict !== undefined ? { verdict: params.verdict } : {}),
+      },
+    };
   }
   return null;
 }
@@ -409,11 +403,30 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
       const { native } = await bindTasksDomain(projectRoot);
       const row = native
         .prepare(
-          'SELECT fingerprint, response_json, expires_at FROM tasks_task_operation_results WHERE key = ?',
+          `SELECT fingerprint, response_json, expires_at, owner_id, owner_heartbeat_at,
+                  ledger_applied_at, created_at
+           FROM tasks_task_operation_results WHERE key = ?`,
         )
-        .get(key) as { fingerprint: string; response_json: string; expires_at: string } | undefined;
+        .get(key) as
+        | {
+            fingerprint: string;
+            response_json: string;
+            expires_at: string;
+            owner_id: string | null;
+            owner_heartbeat_at: string | null;
+            ledger_applied_at: string | null;
+            created_at: string;
+          }
+        | undefined;
       if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
-      return { fingerprint: row.fingerprint, result: parseTaskV1Result(row.response_json) };
+      return {
+        fingerprint: row.fingerprint,
+        result: parseTaskV1Result(row.response_json),
+        ownerId: row.owner_id,
+        ownerHeartbeatAt: row.owner_heartbeat_at,
+        ledgerApplied: row.ledger_applied_at !== null,
+        createdAt: row.created_at,
+      };
     },
     async getByGrantJti(jti) {
       const { native } = await bindTasksDomain(projectRoot);
@@ -421,6 +434,44 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         .prepare('SELECT key, fingerprint FROM tasks_task_operation_results WHERE grant_jti = ?')
         .get(jti) as { key: string; fingerprint: string } | undefined;
       return row ?? null;
+    },
+    async heartbeat(key, ownerId, heartbeatAt) {
+      const { native } = await bindTasksDomain(projectRoot);
+      await withWriteRetry(async () =>
+        runWithWriteActorOp('tasks.task-operation-result', () => {
+          native
+            .prepare(
+              `UPDATE tasks_task_operation_results SET owner_heartbeat_at = ?
+               WHERE key = ? AND owner_id = ? AND ledger_applied_at IS NULL
+                 AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
+            )
+            .run(heartbeatAt, key, ownerId);
+        }),
+      );
+    },
+    async refuseStale(result, ownerId, ownerHeartbeatAt) {
+      const { native } = await bindTasksDomain(projectRoot);
+      return withWriteRetry(async () =>
+        runWithWriteActorOp('tasks.task-operation-result', () => {
+          const write = native
+            .prepare(
+              `UPDATE tasks_task_operation_results
+               SET response_json = ?, updated_at = ?
+               WHERE key = ? AND fingerprint = ? AND ledger_applied_at IS NULL
+                 AND owner_id IS ? AND owner_heartbeat_at IS ?
+                 AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
+            )
+            .run(
+              JSON.stringify(result.result),
+              result.updatedAt,
+              result.key,
+              result.fingerprint,
+              ownerId,
+              ownerHeartbeatAt,
+            );
+          return Number(write.changes) === 1;
+        }),
+      );
     },
     async getLedgerResult(requestId, effect) {
       const { native } = await bindTasksDomain(projectRoot);

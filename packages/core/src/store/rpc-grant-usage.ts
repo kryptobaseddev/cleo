@@ -45,6 +45,7 @@ export function createCleoRpcGrantStore(projectRoot: string): CleoRpcGrantStore 
       if (uses.length === 0) return 'started';
       const { native } = await bindTasksDomain(projectRoot);
       return withWriteRetry(async () =>
+        // @sync-side-effect task.rpc-grant.single-use duplicate detection and grant consumption commit atomically
         runWithWriteActorOp('tasks.rpc-grant-usage', () => {
           native.exec('BEGIN IMMEDIATE');
           try {

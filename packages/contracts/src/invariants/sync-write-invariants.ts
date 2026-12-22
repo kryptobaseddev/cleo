@@ -263,6 +263,14 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     'one verified sender, task and sequence names one operation result',
   ),
   rule(
+    'task.rpc-grant.single-use',
+    'T14981',
+    'tasks_rpc_grant_usage',
+    ['jti', 'fingerprint'],
+    ['E_TASK_AUTHORIZATION_REQUIRED'],
+    'one verified grant or confirm ticket is consumed once',
+  ),
+  rule(
     'task.claim.reservation',
     'T14981',
     'tasks_task_claim_reservations',

@@ -124,6 +124,10 @@ export interface TaskV1StoredResult {
   createdAt: string;
   /** ISO-8601 last-write instant. */
   updatedAt: string;
+  /** Listener instance that owns a pending operation. */
+  ownerId?: string;
+  /** ISO-8601 last listener heartbeat for a pending operation. */
+  ownerHeartbeatAt?: string;
 }
 
 /** Sealed prose carried by a task/v1 body. */

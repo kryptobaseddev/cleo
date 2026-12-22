@@ -184,7 +184,8 @@ export type CleoRpcMessageOutcome =
   | 'reply-dropped' // handled, reply refused for good (non-retryable): acked, no reply
   | 'ack-failed' // replied (or dropped), ack failed: retried as ack-only
   | 'open-failed' // could not be opened: left unacked for retry
-  | 'deferred' // key set temporarily unavailable: left unacked, no reply, backoff
+  | 'deferred' // task outcome pending: left unacked, later rows may continue
+  | 'key-deferred' // key set temporarily unavailable: stop the batch and back off
   | 'skipped'; // not cleo-rpc mail: untouched
 
 /** One structured log record. Never carries a body, grant, ticket or token. */
@@ -395,16 +396,13 @@ export function isNonRetryableReplyError(err: unknown): boolean {
  * Delivery is AT-LEAST-ONCE (PR #3107 review N3). A request is acked only
  * after its reply was accepted, so a crash, kill or lost ack between dispatch
  * and ack makes the next poll (or the next process) handle the same mail
- * again. Within one process the handler's idempotency cache replays the
- * original result for a mutation that carries `idempotency_key`, and a
- * single-use grant / confirm-ticket `jti` is refused if presented twice. Both
- * caches are IN MEMORY: after a restart a redelivered mutation runs again
- * (with `idempotency_key` or not) as long as its grant or ticket is still
- * unexpired (5 minutes at most), and a spent jti is accepted once more.
- * Callers that need exactly-once effects must use idempotent operations or
- * check state with a read tool before retrying (Nexus already tells agents
- * this on a timeout). Replies carry a stable per-request idempotency key, so a
- * retried reply is delivered once by AgentMBX.
+ * again. The handler's idempotency cache replays the original result for a
+ * mutation that carries `idempotency_key`, and a single-use grant or
+ * confirm-ticket `jti` is refused if presented twice. The host listener wires
+ * durable grant and result stores so a restart replays or recovers the
+ * original outcome without dispatching the mutation again. Replies carry a
+ * stable per-request idempotency key, so a retried reply is delivered once by
+ * AgentMBX.
  *
  * Backoff: transient `list` errors and batches that make no progress (every
  * row failed or was deferred) sleep with exponential backoff up to
@@ -583,7 +581,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           mailId: row.id,
           error: describeListenerError(err),
         });
-        return 'deferred';
+        return 'key-deferred';
       }
       // The handler never throws for caller input; a throw is a host fault.
       // Leave the mail unacked so a later poll retries it.
@@ -701,7 +699,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
    * later poll (PR #3107 review N5).
    *
    * @returns `progressed`: rows that completed (replied, dropped or ack-retried);
-   *   `deferred`: rows left unacked for a key-source outage.
+   *   `deferred`: rows left unacked for a pending task outcome or key-source outage.
    */
   const drain = async (
     rows: CleoRpcInboxHeader[],
@@ -709,15 +707,19 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     let next = 0;
     let progressed = 0;
     let deferred = 0;
+    let keyDeferred = 0;
     const worker = async (): Promise<void> => {
-      while (next < rows.length && !signal?.aborted && deferred === 0) {
+      while (next < rows.length && !signal?.aborted && keyDeferred === 0) {
         const row = rows[next++];
         if (!row) continue;
         try {
           const outcome = await processOne(row);
           if (outcome === 'replied' || outcome === 'dropped' || outcome === 'reply-dropped') {
             progressed += 1;
-          } else if (outcome === 'deferred') deferred += 1;
+          } else if (outcome === 'deferred' || outcome === 'key-deferred') {
+            deferred += 1;
+            if (outcome === 'key-deferred') keyDeferred += 1;
+          }
         } finally {
           inFlight.delete(row.id);
         }
