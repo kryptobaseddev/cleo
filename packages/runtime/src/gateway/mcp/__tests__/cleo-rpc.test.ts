@@ -740,6 +740,28 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     }
   });
 
+  it('refuses a keyless redelivery after restart without reapplying the grant', async () => {
+    const env = await createTestDb();
+    try {
+      const durable = {
+        grantStore: createCleoRpcGrantStore(env.tempDir),
+        ledgerStore: createTaskV1ReplayStore(env.tempDir),
+      };
+      const claims = grantClaims({ single_use: true, jti: 'keyless-restart' });
+      const first = withClaims(claims, durable);
+      expect((await first.rpc.handle(addReq({ idempotency_key: 'once' }), AUTH)).status).toBe('ok');
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = withClaims(claims, durable);
+      expect(
+        await restarted.rpc.handle(addReq({ idempotency_key: undefined }), AUTH),
+      ).toMatchObject({ status: 'refused', reason: 'idempotency-key-required' });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   it('fails closed for a pending durable operation after restart instead of dispatching again', async () => {
     const env = await createTestDb();
     try {

@@ -60,7 +60,7 @@ export function markTaskV1LedgerApplied(native: DatabaseSync): void {
 
 /** Durable replay operations for one project store. */
 export interface TaskV1ReplayStore {
-  /** Read one unexpired result and its pending ownership, or null when absent or expired. */
+  /** Read one result and its pending ownership; ledger-applied outcomes survive expiry. */
   get(key: string): Promise<{
     fingerprint: string;
     result: TaskV1ResultMessage;
@@ -418,7 +418,9 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
             created_at: string;
           }
         | undefined;
-      if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
+      if (!row || (Date.parse(row.expires_at) <= Date.now() && row.ledger_applied_at === null)) {
+        return null;
+      }
       return {
         fingerprint: row.fingerprint,
         result: parseTaskV1Result(row.response_json),

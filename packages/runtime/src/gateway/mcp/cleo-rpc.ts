@@ -1403,15 +1403,14 @@ export function createCleoRpcHandler(
         for (const u of uses) consumed.set(u.jti, u.exp * 1000);
       }
       const durableUses: CleoRpcGrantUse[] = [];
-      if (idemKey !== undefined) {
-        for (const use of uses) {
-          durableUses.push({
-            jti: use.jti,
-            operationKey: idemKey,
-            fingerprint,
-            expiresAt: new Date(use.exp * 1000).toISOString(),
-          });
-        }
+      const durableOperationKey = idemKey ?? uses.map((use) => use.jti).join('\0');
+      for (const use of uses) {
+        durableUses.push({
+          jti: use.jti,
+          operationKey: durableOperationKey,
+          fingerprint,
+          expiresAt: new Date(use.exp * 1000).toISOString(),
+        });
       }
       if (opts.grantStore && (await opts.grantStore.consume(durableUses)) === 'exists') {
         return grantUse

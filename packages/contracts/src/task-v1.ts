@@ -138,4 +138,6 @@ export interface TaskV1BodyContent {
   reason?: string;
   /** Requested child specifications. */
   children?: { title: string; acceptance: string[] }[];
+  /** Opaque Nexus-issued compact JWS authorizing this intent. */
+  mutation_grant?: string;
 }

@@ -301,10 +301,21 @@ describe('task/v1 durable operation results', () => {
     expect(await store.get('effect-dry-run')).toMatchObject({ ledgerApplied: false });
   });
 
-  it('does not return an expired result', async () => {
+  it('expires unapplied results but retains ledger-applied outcomes', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
     const stored = storedResult({ expiresAt: '2000-01-01T00:00:00.000Z' });
     await store.put(stored);
     expect(await store.get(stored.key)).toBeNull();
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    native
+      .prepare(
+        "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z' WHERE key = ?",
+      )
+      .run(stored.key);
+    expect(await store.get(stored.key)).toMatchObject({
+      result: stored.result,
+      ledgerApplied: true,
+    });
   });
 });

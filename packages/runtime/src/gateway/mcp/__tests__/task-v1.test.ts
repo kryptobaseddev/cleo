@@ -1,5 +1,9 @@
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
-import type { TaskV1Meta, TaskV1StoredResult } from '@cleocode/contracts/task-v1.js';
+import type {
+  TaskV1BodyContent,
+  TaskV1Meta,
+  TaskV1StoredResult,
+} from '@cleocode/contracts/task-v1.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { describe, expect, it } from 'vitest';
 import {
@@ -37,7 +41,23 @@ const codec: TaskV1Codec = {
       : null,
   readMeta: agentmbx.readTaskMeta,
   actor: (envelope, senderVerified) => agentmbx.taskActor(envelope, { senderVerified }),
-  parseBody: agentmbx.parseTaskBody,
+  parseBody: (body) => {
+    if (body.includes('~~~task-body/v1')) {
+      const parsed = agentmbx.parseTaskBody(body);
+      if (parsed?.ok) return parsed;
+      const [summary, block] = body.split('~~~task-body/v1');
+      const [json] = (block ?? '').split('~~~');
+      return {
+        ok: true as const,
+        content: JSON.parse(json ?? '{}') as TaskV1BodyContent,
+        summary: (summary ?? '').trim(),
+      };
+    }
+    if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(body)) {
+      return { ok: true as const, content: { mutation_grant: body }, summary: '' };
+    }
+    return agentmbx.parseTaskBody(body);
+  },
   subject: agentmbx.taskSubject,
   checkIntentHorizon: agentmbx.checkIntentHorizon,
   idempotencyKey: agentmbx.taskIdempotencyKey,
@@ -66,14 +86,40 @@ function envelope(task: TaskV1Meta, hostKey = 'key-a', address = 'worker@host-a'
     meta: {
       sender_verification: 'cloud-delegated',
       task,
-      mutation_grant: {
-        grant_id: `owner-grant-${hostKey}-${task.seq}`,
-        signature: 'owner-grant',
-        expires_at: task.expires_at ?? '',
-      },
     },
     metadata: { task },
   };
+}
+
+function grantBody(
+  task: TaskV1Meta,
+  hostKey = 'key-a',
+  signature = 'owner-grant',
+  body = '',
+): string {
+  const expiresAt =
+    signature === 'expired-grant'
+      ? '2000-01-01T00:00:00.000Z'
+      : signature === 'over-horizon-grant'
+        ? '2099-01-03T00:00:00.000Z'
+        : (task.expires_at ?? '2099-01-01T01:00:00.000Z');
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const token = [
+    encode({ alg: 'EdDSA', typ: 'cleo_rpc_grant_v1' }),
+    encode({
+      grant_id: `owner-grant-${hostKey}-${task.seq}`,
+      exp: Math.floor(Date.parse(expiresAt) / 1000),
+    }),
+    signature,
+  ].join('.');
+  if (body.includes('~~~task-body/v1')) {
+    const [summary, block] = body.split('~~~task-body/v1');
+    const [json] = (block ?? '').split('~~~');
+    const content = JSON.parse(json ?? '{}') as TaskV1BodyContent;
+    return `${summary}~~~task-body/v1\n${JSON.stringify({ ...content, mutation_grant: token })}\n~~~`;
+  }
+  const summary = body.trimEnd();
+  return `${summary}${summary ? '\n' : ''}~~~task-body/v1\n${JSON.stringify({ mutation_grant: token })}\n~~~`;
 }
 
 function gatewayWith(result: (req: DispatchRequest) => DispatchResponse) {
@@ -154,11 +200,12 @@ function adapterFor(
 ) {
   const gateway = gatewayWith(result);
   const verifyMutationGrant = async (grant: CleoRpcMutationGrant, req: CleoRpcRequest) => {
-    if (!authorized() || grant.signature === 'bad-grant') return null;
+    const signature = grant.signature.split('.')[2];
+    if (!authorized() || signature === 'bad-grant') return null;
     const expiresAt =
-      grant.signature === 'expired-grant'
+      signature === 'expired-grant'
         ? '2000-01-01T00:00:00.000Z'
-        : grant.signature === 'over-horizon-grant'
+        : signature === 'over-horizon-grant'
           ? '2099-01-03T00:00:00.000Z'
           : grant.expires_at;
     return {
@@ -168,9 +215,9 @@ function adapterFor(
       agent_label: req.caller.agent_label,
       op: `${req.domain}.${req.operation}`,
       args_sha256: cleoRpcArgsSha256(
-        grant.signature === 'wrong-task-grant' ? { taskId: 'T999' } : req.params,
+        signature === 'wrong-task-grant' ? { taskId: 'T999' } : req.params,
       ),
-      single_use: grant.signature !== 'reusable-grant',
+      single_use: signature !== 'reusable-grant',
       jti: grant.grant_id,
     };
   };
@@ -275,7 +322,7 @@ describe('task/v1 claim mapping', () => {
     stored.meta.on_behalf_of = 'cleo-lead';
     const reply = await adapter.handle({
       envelope: stored,
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     });
     expect(reply?.metadata.task).toMatchObject({
@@ -292,7 +339,7 @@ describe('task/v1 claim mapping', () => {
     const { adapter } = adapterFor(claimed);
     const reply = await adapter.handle({
       envelope: envelope(intent({ epoch: 0 })),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     });
     expect(reply?.metadata.task).toMatchObject({
@@ -305,7 +352,7 @@ describe('task/v1 claim mapping', () => {
     const { adapter, calls } = adapterFor(success);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     expect((await adapter.handle(input))?.metadata.task.stage).toBe('applied');
@@ -318,7 +365,7 @@ describe('task/v1 claim mapping', () => {
     const first = adapterFor(success, store);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     expect((await first.adapter.handle(input))?.metadata.task.stage).toBe('applied');
@@ -333,7 +380,7 @@ describe('task/v1 claim mapping', () => {
     const first = adapterFor(success, store);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
@@ -357,12 +404,83 @@ describe('task/v1 claim mapping', () => {
     expect(restarted.calls).toHaveLength(0);
   });
 
+  it.each([
+    {
+      name: 'claim',
+      task: intent(),
+      data: {
+        taskId: 'T100',
+        agentId: 'worker@host-a',
+        claim: {
+          agentId: 'worker@host-a',
+          sessionId: 'ses-a',
+          leaseExpiresAt: '2099-01-01T01:00:00.000Z',
+          epoch: 1,
+        },
+      },
+    },
+    {
+      name: 'progress',
+      task: intent({ op: 'progress', epoch: 1, state: 'testing', pct: 50 }),
+      data: { claim: { epoch: 1, leaseExpiresAt: '2099-01-01T01:00:00.000Z' } },
+    },
+    {
+      name: 'decompose',
+      task: intent({ op: 'decompose', epoch: 1, children: 1 }),
+      data: { tasks: [{ task: { id: 'T101' } }] },
+    },
+  ])('recovers $name using the original pending timestamp', async ({ task, data }) => {
+    const { store, rows, ledger } = memoryReplayStore(true);
+    const result = withData(data);
+    const first = adapterFor(result, store);
+    const input = {
+      envelope: envelope(task),
+      body:
+        task.op === 'decompose'
+          ? grantBody(
+              task,
+              'key-a',
+              'owner-grant',
+              `Split\n~~~task-body/v1\n${JSON.stringify({ children: [{ title: 'Child', acceptance: ['Done'] }] })}\n~~~`,
+            )
+          : grantBody(task),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    const pending = [...rows.values()][0];
+    if (!pending) throw new Error('pending operation was not stored');
+    const createdAt = pending.createdAt;
+    const original = store.getLedgerResult;
+    store.getLedgerResult = async (requestId, effect) => {
+      expect(effect?.createdAt).toBe(createdAt);
+      return original(requestId, effect);
+    };
+    ledger.set(
+      input.envelope.id,
+      result({
+        gateway: 'mutate',
+        domain: 'tasks',
+        operation: 'claim',
+        params: {},
+        source: 'mcp',
+        requestId: input.envelope.id,
+      }),
+    );
+
+    const restarted = adapterFor(result, store);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      op: task.op,
+      stage: 'applied',
+    });
+    expect(restarted.calls).toHaveLength(0);
+  });
+
   it('finalizes a stale unapplied owner without dispatching or blocking a later retry', async () => {
     const { rows, store } = memoryReplayStore(true);
     const first = adapterFor(success, store);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
@@ -393,7 +511,7 @@ describe('task/v1 claim mapping', () => {
     });
     const input = {
       envelope: envelope(task),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     const result = (request: DispatchRequest): DispatchResponse => ({
@@ -419,7 +537,7 @@ describe('task/v1 claim mapping', () => {
     const second = adapterFor(success, store);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     const replies = await Promise.allSettled([
@@ -447,7 +565,7 @@ describe('task/v1 claim mapping', () => {
       (
         await first.adapter.handle({
           envelope: envelope(intent()),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task.stage,
@@ -456,7 +574,7 @@ describe('task/v1 claim mapping', () => {
       (
         await second.adapter.handle({
           envelope: envelope(intent(), 'key-b', 'worker@host-b'),
-          body: '',
+          body: grantBody(intent(), 'key-b'),
           auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
         })
       )?.metadata.task.stage,
@@ -466,7 +584,7 @@ describe('task/v1 claim mapping', () => {
       (
         await second.adapter.handle({
           envelope: envelope(intent({ epoch: 9 }), 'key-b', 'worker@host-b'),
-          body: '',
+          body: grantBody(intent({ epoch: 9 }), 'key-b'),
           auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
         })
       )?.metadata.task,
@@ -481,7 +599,7 @@ describe('task/v1 claim mapping', () => {
     const first = adapterFor(success, store, () => authorized);
     const input = {
       envelope: envelope(intent()),
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     expect((await first.adapter.handle(input))?.metadata.task.stage).toBe('applied');
@@ -502,19 +620,18 @@ describe('task/v1 claim mapping', () => {
       (
         await first.adapter.handle({
           envelope: firstEnvelope,
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task.stage,
     ).toBe('applied');
     const reusedEnvelope = envelope(intent({ seq: 2 }));
-    reusedEnvelope.meta.mutation_grant.grant_id = firstEnvelope.meta.mutation_grant.grant_id;
     const restarted = adapterFor(success, store);
     expect(
       (
         await restarted.adapter.handle({
           envelope: reusedEnvelope,
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -528,7 +645,7 @@ describe('task/v1 claim mapping', () => {
     const stored = envelope(intent({ project: 'proj-a' }));
     await first.adapter.handle({
       envelope: stored,
-      body: '',
+      body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     });
     const otherProject = adapterFor(success, store, () => true, 'proj-b');
@@ -536,7 +653,7 @@ describe('task/v1 claim mapping', () => {
       (
         await otherProject.adapter.handle({
           envelope: stored,
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -553,12 +670,11 @@ describe('task/v1 claim mapping', () => {
   ])('refuses an unauthorized grant: %s', async (signature) => {
     const { adapter, calls } = adapterFor(success);
     const stored = envelope(intent());
-    stored.meta.mutation_grant.signature = signature;
     expect(
       (
         await adapter.handle({
           envelope: stored,
-          body: '',
+          body: grantBody(intent(), 'key-a', signature),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -569,7 +685,13 @@ describe('task/v1 claim mapping', () => {
   it('refuses to mint authority from the intent envelope', async () => {
     const { adapter, calls } = adapterFor(success);
     const stored = envelope(intent());
-    delete stored.meta.mutation_grant;
+    Object.assign(stored.meta, {
+      mutation_grant: {
+        grant_id: 'owner-grant-key-a-1',
+        signature: 'owner-grant',
+        expires_at: '2099-01-01T01:00:00.000Z',
+      },
+    });
     const reply = await adapter.handle({
       envelope: stored,
       body: '',
@@ -588,7 +710,7 @@ describe('task/v1 claim mapping', () => {
       (
         await adapter.handle({
           envelope: envelope(intent({ project: 'proj-b' })),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -597,7 +719,7 @@ describe('task/v1 claim mapping', () => {
       (
         await adapter.handle({
           envelope: envelope(intent({ expires_at: '2099-01-02T01:00:00.000Z' })),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -750,7 +872,7 @@ describe('task/v1 claim mapping', () => {
     const { adapter, calls } = adapterFor(withData(data));
     const reply = await adapter.handle({
       envelope: envelope(task),
-      body,
+      body: grantBody(task, 'key-a', 'owner-grant', body),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     });
     expect(reply?.metadata.task).toMatchObject({ stage: 'applied' });
@@ -763,7 +885,7 @@ describe('task/v1 claim mapping', () => {
     expect(
       await adapter.handle({
         envelope: envelope(intent()),
-        body: '',
+        body: grantBody(intent()),
         auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-a' },
       }),
     ).toBeNull();
@@ -771,7 +893,7 @@ describe('task/v1 claim mapping', () => {
       (
         await adapter.handle({
           envelope: envelope(intent({ expires_at: '2000-01-01T00:00:00.000Z' })),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -780,7 +902,7 @@ describe('task/v1 claim mapping', () => {
       (
         await adapter.handle({
           envelope: envelope(intent({ op: 'handoff', epoch: 1, to: 'role:reviewer' })),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -789,7 +911,7 @@ describe('task/v1 claim mapping', () => {
       (
         await adapter.handle({
           envelope: envelope(intent({ op: 'handoff', epoch: 1, to: 'worker@host-a' })),
-          body: '',
+          body: grantBody(intent()),
           auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
         })
       )?.metadata.task,
@@ -852,7 +974,7 @@ describe('task/v1 claim mapping', () => {
         { id: 'm1', from: 'worker@host-a', subject: agentmbx.taskSubject(task), kind: 'request' },
       ],
       open: async () => ({
-        body: '',
+        body: grantBody(intent()),
         envelope: stored,
         senderKeyId: 'key-a',
         senderAddress: 'worker@host-a',
@@ -895,7 +1017,7 @@ describe('task/v1 claim mapping', () => {
         { id: 'm1', from: 'worker@host-a', subject: agentmbx.taskSubject(task), kind: 'request' },
       ],
       open: async () => ({
-        body: '',
+        body: grantBody(intent()),
         envelope: envelope(task),
         senderKeyId: 'key-a',
         senderAddress: 'worker@host-a',
@@ -949,7 +1071,7 @@ describe('task/v1 claim mapping', () => {
         },
       ],
       open: async (id) => ({
-        body: '',
+        body: id === 'm1' ? grantBody(firstTask) : grantBody(secondTask),
         envelope: id === 'm1' ? firstEnvelope : secondEnvelope,
         senderKeyId: 'key-a',
         senderAddress: 'worker@host-a',

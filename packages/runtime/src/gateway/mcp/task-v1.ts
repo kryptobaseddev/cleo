@@ -149,7 +149,7 @@ export interface TaskV1RpcAdapter {
 
 /** Durable task/v1 result replay, scoped to one project store. */
 export interface TaskV1ReplayStore {
-  /** Read one unexpired result and its pending ownership, or null when absent or expired. */
+  /** Read one result and its pending ownership; ledger-applied outcomes survive expiry. */
   get(key: string): Promise<{
     fingerprint: string;
     result: TaskV1RpcReply;
@@ -205,22 +205,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function authorityGrant(envelope: unknown): CleoRpcMutationGrant | null {
-  if (!isRecord(envelope) || !isRecord(envelope.meta)) return null;
-  const grant = envelope.meta.mutation_grant;
-  if (!isRecord(grant)) return null;
-  if (
-    typeof grant.grant_id !== 'string' ||
-    typeof grant.signature !== 'string' ||
-    typeof grant.expires_at !== 'string'
-  ) {
+function authorityGrant(
+  content: TaskV1BodyContent | null | undefined,
+): CleoRpcMutationGrant | null {
+  const token = content?.mutation_grant;
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1] ?? '', 'base64url').toString('utf8')) as unknown;
+    if (
+      !isRecord(claims) ||
+      typeof claims.grant_id !== 'string' ||
+      typeof claims.exp !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      grant_id: claims.grant_id,
+      signature: token,
+      expires_at: new Date(claims.exp * 1000).toISOString(),
+    };
+  } catch {
     return null;
   }
-  return {
-    grant_id: grant.grant_id,
-    signature: grant.signature,
-    expires_at: grant.expires_at,
-  };
 }
 
 function commonResult(task: TaskV1Meta, stage: 'applied' | 'refused', code?: string) {
@@ -787,10 +795,22 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           idempotencyKey: codec.idempotencyKey(result),
         };
       }
+      const replayStore = options.replayStore;
+      const key = operationKey(task, actor, input.auth.senderKeyId, expectedTaskProject);
+      const fingerprint = operationFingerprint(task, actor, input.auth.senderKeyId);
       const expiresAt = task.expires_at ?? '';
       const expiryMs = Date.parse(expiresAt);
       if (!Number.isFinite(expiryMs)) return respond('refused', 'E_TASK_INTENT_INVALID');
-      if (expiryMs <= Date.now()) return respond('refused', 'E_TASK_INTENT_EXPIRED');
+      if (expiryMs <= Date.now()) {
+        const cached = replayStore ? await replayStore.get(key) : null;
+        if (cached?.ledgerApplied) {
+          if (cached.fingerprint !== fingerprint) {
+            return respond('refused', 'E_TASK_IDEMPOTENCY_CONFLICT');
+          }
+          return cached.result;
+        }
+        return respond('refused', 'E_TASK_INTENT_EXPIRED');
+      }
       const envelopeTs =
         isRecord(input.envelope) && typeof input.envelope.ts === 'string'
           ? input.envelope.ts
@@ -798,7 +818,8 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (envelopeTs === null || codec.checkIntentHorizon(task, envelopeTs) !== null) {
         return respond('refused', 'E_TASK_INTENT_INVALID');
       }
-      const grant = authorityGrant(input.envelope);
+      const parsedBody = codec.parseBody(input.body);
+      const grant = authorityGrant(parsedBody?.ok ? parsedBody.content : null);
       if (grant === null) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
       const request: CleoRpcRequest = {
         rpc_id: id,
@@ -822,9 +843,6 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (!taskGrantValid(claims, grant, request, envelopeTs)) {
         return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
       }
-      const replayStore = options.replayStore;
-      const key = operationKey(task, actor, input.auth.senderKeyId, expectedTaskProject);
-      const fingerprint = operationFingerprint(task, actor, input.auth.senderKeyId);
       const now = new Date().toISOString();
       const pending: TaskV1StoredResult = {
         key,
@@ -911,7 +929,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           key,
           task,
           actorAddress: actor.address,
-          createdAt: now,
+          createdAt: cached.createdAt,
           params: mapped.params,
         });
         if (!recovered && task.op === 'review_request') {
