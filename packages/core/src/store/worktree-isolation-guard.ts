@@ -33,15 +33,16 @@ import {
 const PROJECT_STORE_FILENAME = 'cleo.db';
 
 /**
- * Refuse a project store open whose root is gone (T15505): it does not exist
- * (opening a store never creates a project directory), or it is the residue of a
- * disposed worktree (see {@link retiredWorktreeRoot}). The caller checked that it
- * is no linked checkout.
+ * Refuse a project store open under a disposed worktree (T15505, see
+ * {@link retiredWorktreeRoot}). Any other root is accepted, existing or not: the
+ * first open of a new project creates its directory. The caller checked that it is
+ * no linked checkout.
  */
 function assertStoreRootIsLive(role: string, root: string, dbPath: string): void {
-  if (existsSync(root) && retiredWorktreeRoot(root) === null) return;
+  const retired = retiredWorktreeRoot(root);
+  if (retired === null) return;
   // @sync-invariant none:local-only the store's root is gone, so no store is opened and no row is written
-  throw projectRootGoneError(root, `open '${role}' DB at ${dbPath}`);
+  throw projectRootGoneError(retired, `open '${role}' DB at ${dbPath}`);
 }
 
 /**
@@ -65,9 +66,8 @@ function assertStoreRootIsLive(role: string, root: string, dbPath: string): void
  * @param dbPath - Absolute path of the store file about to be opened.
  * @throws `CleoError('E_WT_DB_ISOLATION_VIOLATION')` when the store's project
  *   root is a linked git checkout and the kill-switch is not set.
- * @throws `CleoError` `E_WT_STORE_ROOT_GONE` when that root no longer
- *   exists, or is the residue of a disposed worktree (T15505). The
- *   kill-switch does not apply.
+ * @throws `CleoError` `E_WT_STORE_ROOT_GONE` when that root is a disposed
+ *   worktree (T15505). The kill-switch does not apply.
  * @example
  * ```ts
  * assertStorePathIsNotWorktreeResident('project', '/wt/T1/.cleo/cleo.db'); // throws

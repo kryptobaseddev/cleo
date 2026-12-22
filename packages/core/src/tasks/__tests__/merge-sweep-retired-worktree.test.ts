@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MergedPrRecord } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
@@ -58,6 +58,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   resetDbState();
   rmSync(worktree, { recursive: true, force: true });
   await env.cleanup();
@@ -159,6 +160,8 @@ describe('merge sweep and a retired worktree (T15505)', () => {
 
   it('the residue of a removed worktree attracts no sweep write', async () => {
     await seedMerged();
+    // The worker shell's scope is what names this path a worktree once its gitlink is gone.
+    vi.stubEnv('CLEO_WORKTREE_ROOT', worktree);
     dispose();
     mkdirSync(join(worktree, '.cleo', 'logs'), { recursive: true });
     writeFileSync(join(worktree, '.cleo', 'project-info.json'), '{"projectId":"p"}');

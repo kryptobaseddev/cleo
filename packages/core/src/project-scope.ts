@@ -335,7 +335,7 @@ export function isGitLinkedCheckout(dir: string): boolean {
   return basename(dirname(gitdir)) === 'worktrees';
 }
 
-/** Error code: a project root is a disposed worktree, or no longer exists (T15505). */
+/** Error code: a project root is a disposed worktree (T15505). */
 export const E_WT_STORE_ROOT_GONE = 'E_WT_STORE_ROOT_GONE';
 
 /** The worker-shell variables that bind a process to one worktree (T15505). */

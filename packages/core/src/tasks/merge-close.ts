@@ -1394,14 +1394,14 @@ export function mergeSweepChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * The root a merge sweep writes under (T15505): the main checkout for a linked worktree, the
- * root itself when it is a live project (`.cleo/` beside a `.git` or holding a store), else null. A worktree is disposed when its
+ * The root a merge sweep writes under (T15505): the main checkout for a linked worktree, null for
+ * a disposed worktree or a missing directory, else the root itself. A worktree is disposed when its
  * task merges, often while a detached sweep started from it is still running; a sweep that
  * kept the worktree path recreated it (`.cleo/cleo.db`, `merge-sweep.json`) as an unregistered
  * folder that blocked reprovisioning. Nothing here creates a directory.
  *
  * @param root - The root the caller resolved (a worker shell resolves its worktree).
- * @returns The store owner to sweep, or null when no CLEO project is there.
+ * @returns The store owner to sweep, or null when nothing may be written there.
  * @example
  * ```ts
  * mergeSweepStoreRoot('/wt/T1'); // '/home/u/project' while the worktree is live, null once removed
@@ -1413,12 +1413,7 @@ export function mergeSweepStoreRoot(root: string): string | null {
   if (main !== null) return main;
   // A linked checkout whose main repository is not a CLEO project owns no store.
   if (isGitLinkedCheckout(root)) return null;
-  if (retiredWorktreeRoot(root) !== null) return null;
-  // Residue (`project-info.json`, a snapshot log) is no project: require a repository or a store.
-  const cleoDir = join(root, '.cleo');
-  const live =
-    existsSync(cleoDir) && (existsSync(join(root, '.git')) || existsSync(join(cleoDir, 'cleo.db')));
-  return live ? root : null;
+  return existsSync(root) && retiredWorktreeRoot(root) === null ? root : null;
 }
 
 /**
