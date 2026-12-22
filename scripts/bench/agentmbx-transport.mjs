@@ -689,7 +689,7 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
   });
   const root = join(sandbox, 'agentmbx');
   const sourceRoot = checkout ? resolve(checkout) : root;
-  let registry = { integrity: null, shasum: null };
+  let registry = { integrity: null, shasum: null, gitHead: null };
   if (!checkout) {
     const answer = await runProcess(
       'npm',
@@ -704,7 +704,11 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
     ) {
       throw new Error(`npm returned an invalid agentmbx@${fixtureVersion} package`);
     }
-    registry = { integrity: packed.integrity ?? null, shasum: packed.shasum ?? null };
+    registry = {
+      integrity: packed.integrity ?? null,
+      shasum: packed.shasum ?? null,
+      gitHead: typeof packed.gitHead === 'string' ? packed.gitHead : null,
+    };
     if (!registry.integrity && !registry.shasum) {
       throw new Error(`npm returned no package integrity for agentmbx@${fixtureVersion}`);
     }
@@ -739,6 +743,7 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
     measuredTreeSha256: measuredTreeHash(root),
     registryIntegrity: registry.integrity ?? null,
     registryShasum: registry.shasum ?? null,
+    gitHead: registry.gitHead,
   };
 }
 
@@ -1170,7 +1175,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
     env: gitEnv,
   })
     .then((result) => result.stdout.trim())
-    .catch(() => null);
+    .catch(() => agentmbx.gitHead);
   if (process.env.AGENTMBX_CHECKOUT && !agentMbxSha) {
     throw new Error('AGENTMBX_CHECKOUT must be a git checkout with a readable HEAD');
   }
