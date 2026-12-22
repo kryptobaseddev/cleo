@@ -9,7 +9,11 @@ import {
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
-import type { ActionPrStatus, ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
+import type {
+  ActionPrStatus,
+  ResumeLeadHandoff,
+  ResumeProjectAnchors,
+} from '@cleocode/contracts/resume.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
@@ -229,21 +233,24 @@ function actionNumber(text?: string | null): number | undefined {
   return refs.size === 1 && id && id <= 2147483647 ? id : undefined;
 }
 
-/** Identify a saved checkpoint for navigation only. Its sources still need a fresh lead read. */
-export function leadCheckpointPreview(
-  note: string,
+const unavailableCheckpoint = 'Saved checkpoint unavailable. Check the latest sources.';
+
+/** Show a saved checkpoint only after checking its local sources. No remote or role checks here. */
+export async function leadCheckpointPreview(
+  projectRoot: string,
   taskId: string,
-  roots: readonly string[],
+  note: string | undefined,
+  sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
   budget: number,
 ) {
-  const parsed = continuationNote.safeParse(noteValue(note));
-  if (!parsed.success) return;
-  const {
-    sourceTaskIds: [lead, queue],
-    prNumber,
-    blockers,
-  } = parsed.data.leadHandoff;
-  if (lead !== taskId || queue === lead || !roots.includes(queue)) return;
+  const historical = { text: unavailableCheckpoint };
+  if (!note) return { text: 'Large note. Read the pinned source.' };
+  const value = noteValue(note);
+  if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
+  if (!sources) return historical;
+  const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
+  if (!checked.success) return historical;
+  const { prNumber, blockers, savedNextAction } = checked.data;
   const count = blockers.length;
   const preview = {
     text: `Unverified PR #${prNumber}, ${count} blocker${count === 1 ? '' : 's'}.`,
@@ -255,7 +262,12 @@ export function leadCheckpointPreview(
   } as const;
   // Include all holds or just the count. Never clip a hold mid-instruction.
   const withHolds = { ...preview, reportedBlockers: blockers };
-  return Buffer.byteLength(JSON.stringify(withHolds)) <= budget ? withHolds : preview;
+  if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
+  const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
+  return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
+    actionNumber(withAction.text) === prNumber
+    ? withAction
+    : withHolds;
 }
 
 /** Recover a typed target or one local PR from a complete recommendation. */
@@ -271,10 +283,15 @@ type SavedAction = {
   continuation?: { nextActions?: string[] } | null;
 };
 
+type ActionPreview = Pick<
+  NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers'
+>;
+
 /** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
 export async function checkSavedActions(
   root: string,
-  preview: { text: string; actionPrStatus?: ActionPrStatus } | undefined,
+  preview: ActionPreview | undefined,
   rows: SavedAction[],
 ) {
   const targets = new Map<SavedAction, number>();
@@ -295,6 +312,14 @@ export async function checkSavedActions(
   if (!ids.length) return;
   const live = await readLeadPrHeads(root, ids, false);
   for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
+  if (
+    preview?.lead &&
+    (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed')
+  ) {
+    delete preview.lead;
+    delete preview.reportedBlockers;
+    preview.text = unavailableCheckpoint;
+  }
 }
 
 const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();

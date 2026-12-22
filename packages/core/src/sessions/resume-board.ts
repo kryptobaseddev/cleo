@@ -458,6 +458,13 @@ async function readProjectAnchors(
     // a page selector for secondary roots. A task title is never a read instruction.
     type NoteRead = NonNullable<ResumeProjectAnchors['rootNotes']>['items'][number];
     const reads = new Map<string, NoteRead>();
+    const pages = leadPages ?? new Map<string, LeadPage | null>();
+    // Resolve the bounded anchor set together. The passive lead and checkpoint
+    // paths consume only notes and state, never the per-PR verdict projections.
+    const linkIds = new Set(anchors.rootTaskIds);
+    if (continuationId) linkIds.add(continuationId);
+    if (anchors.source.kind === 'task') linkIds.add(anchors.source.id);
+    let links: Promise<LinkedPr[]> | undefined;
     let preview: ResumeIntentEntry | undefined;
     const { latestTaskNote, INTENT_TEXT_MAX } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
@@ -494,40 +501,30 @@ async function readProjectAnchors(
             const note = latestTaskNote(history);
             // A root with no history is normal. A nonempty history that cannot
             // supply a readable page must never look like a complete snapshot.
-            if (
-              leadPages &&
-              history !== null &&
-              !note?.entry.text &&
-              !/^\s*\[\s*\]\s*$/.test(history)
-            )
-              leadPages.set(taskId, null);
+            if (history !== null && !note?.entry.text && !/^\s*\[\s*\]\s*$/.test(history))
+              pages.set(taskId, null);
             if (note?.entry.text) {
               const { beforeNote, total } = note;
-              // Only the explicit lead read captures full notes. Use the exact
-              // row that produced its cursor, never a second, later SELECT.
-              leadPages?.set(taskId, { beforeNote, total, note: note.last });
+              // Reuse the row that produced the selector. A preview must never
+              // join a clipped note to another root or requery a newer note.
+              pages.set(
+                taskId,
+                !leadPages && Buffer.byteLength(note.last) > 8192
+                  ? null
+                  : { beforeNote, total, note: note.last },
+              );
               reads.set(taskId, {
                 total,
                 params: { taskId, recentNotes: 1, beforeNote },
                 cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
               });
-              if (taskId === continuationId) {
-                preview = note.entry;
-                // A clipped JSON object is neither an instruction nor usable evidence.
-                // Keep the pinned raw read alongside the check, even on a small briefing.
-                if (!leadPages && beforeNote === total && preview.text.startsWith('{')) {
-                  const { leadCheckpointPreview } = await import('./resume-lead.js');
-                  const checkpoint = leadCheckpointPreview(
-                    note.last,
-                    taskId,
-                    anchors.rootTaskIds,
-                    INTENT_TEXT_MAX,
-                  );
-                  if (checkpoint) preview = { ...preview, ...checkpoint };
-                }
-              }
+              if (taskId === continuationId) preview = note.entry;
             }
-            const { linkedPrsFor } = await import('../tasks/pr-link.js');
+            if (!leadPages && !links) {
+              links = import('../tasks/pr-link.js').then(({ linkedPrsFor }) =>
+                linkedPrsFor(projectRoot, [...linkIds]),
+              );
+            }
             const sessionId = textOrNull(row, 'claimed_by_session');
             return {
               reference,
@@ -550,7 +547,7 @@ async function readProjectAnchors(
                 lastEvidence: lastEvidenceOf(
                   parseVerification(textOrNull(row, 'verification_json')),
                 ),
-                linkedPrs: await linkedPrsFor(projectRoot, [reference.id]),
+                linkedPrs: links ? (await links).filter((link) => link.taskId === taskId) : [],
               },
             };
           }
@@ -630,6 +627,17 @@ async function readProjectAnchors(
       const taskId = result.continuation.task.id;
       const read = reads.get(taskId);
       if (read) {
+        if (!leadPages && preview.text.startsWith('{')) {
+          const { leadCheckpointPreview } = await import('./resume-lead.js');
+          const checkpoint = await leadCheckpointPreview(
+            projectRoot,
+            taskId,
+            pages.get(taskId)?.note,
+            openLeadSources(result, pages),
+            INTENT_TEXT_MAX,
+          );
+          if (checkpoint) preview = { ...preview, ...checkpoint };
+        }
         // Never mutate the cached resolution shared with other anchor roles.
         result.continuation = {
           ...result.continuation,
@@ -654,14 +662,8 @@ async function readProjectAnchors(
 
 type LeadPage = { beforeNote: number; total: number; note: string };
 
-/** Capture a project checkpoint only for the declared continuation and a distinct open root. */
-export async function prepareLeadCheckpoint(
-  projectRoot: string,
-  input: Pick<TasksUpdateQueryParams, 'taskId' | 'notes' | 'checkpointPr' | 'checkpointBlockers'>,
-) {
-  const pages = new Map<string, LeadPage | null>();
-  const a = await readProjectAnchors(projectRoot, nativeDb(projectRoot), claimClockNow(), pages);
-  const lead = a.continuation;
+/** Resolve only complete local sources from this read, including a separate continuation. */
+function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, LeadPage | null>) {
   if (
     a.status !== 'valid' ||
     !a.sha256 ||
@@ -669,20 +671,31 @@ export async function prepareLeadCheckpoint(
     a.expectedProjectId !== a.projectId ||
     a.source?.status !== 'resolved' ||
     (a.index && a.index.status !== 'resolved') ||
-    lead?.task?.id !== input.taskId ||
-    !lead.task.stateClass
+    !a.continuation?.task?.stateClass
   )
     return;
   const notes = new Map<string, string>();
-  for (const root of a.roots) {
+  for (const root of [...a.roots, a.continuation]) {
     const task = root.task;
     if (root.status !== 'resolved' || !task) return;
     const page = pages.get(task.id);
     if (page === null || page?.beforeNote !== page?.total) return;
     if (task.stateClass) notes.set(task.id, page?.note ?? '');
   }
+  return { notes, manifest: a.sha256 };
+}
+
+/** Capture a project checkpoint only for the declared continuation and a distinct open root. */
+export async function prepareLeadCheckpoint(
+  projectRoot: string,
+  input: Pick<TasksUpdateQueryParams, 'taskId' | 'notes' | 'checkpointPr' | 'checkpointBlockers'>,
+) {
+  const pages = new Map<string, LeadPage | null>();
+  const a = await readProjectAnchors(projectRoot, nativeDb(projectRoot), claimClockNow(), pages);
+  const sources = openLeadSources(a, pages);
+  if (!sources || a.continuation?.task?.id !== input.taskId) return;
   const { linkedCheckpointNote } = await import('./resume-lead.js');
-  return linkedCheckpointNote(projectRoot, input.taskId, notes, a.sha256, input);
+  return linkedCheckpointNote(projectRoot, input.taskId, sources.notes, sources.manifest, input);
 }
 
 /**
