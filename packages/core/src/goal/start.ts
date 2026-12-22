@@ -152,7 +152,8 @@ const refusalFixes: Readonly<Record<string, string>> = {
     'Check the live run with ocg status --json <slug>; once it ends, record it with cleo goal close <slug> --outcome <file>',
   E_CONTRACT: 'Correct goal.yaml and review it again with cleo goal start.',
   E_LOCK: 'The goal changed after review; run cleo goal start again.',
-  E_TRIAGE: 'Finish or close the same work already in flight, then retry.',
+  E_TRIAGE:
+    'The error message names each goal that already covers this work (more output, if any, is in error.details.runtimeStderr). Check it with ocg status --json <other-slug>, finish or close it, then retry.',
   E_SUPERSEDES: 'Fix the supersedes field so it names a finished goal.',
   E_WORKSPACE: 'Point workspace at a git work-tree root inside this project, or omit it.',
   E_REHEARSAL: 'Make the goal checks pass a rehearsal before starting.',
@@ -167,6 +168,20 @@ const refusal = z.object({
   code: z.string().regex(/^E_[A-Z_]+$/),
   reason: z.string().min(1),
 });
+
+const STDERR_LIMIT = 8 * 1024;
+
+/** The end of the runtime's stderr, where the failure is, marked when cut. */
+function boundStderr(text: string): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= STDERR_LIMIT) return text;
+  // A cut inside a multi-byte character decodes to leading replacement characters.
+  const tail = bytes
+    .subarray(-STDERR_LIMIT)
+    .toString()
+    .replace(/^\uFFFD+/, '');
+  return `[truncated to the last ${STDERR_LIMIT} bytes]\n${tail}`;
+}
 
 /**
  * Validate a goal, print its launch review and start it through the runtime,
@@ -288,7 +303,7 @@ export async function startGoal(
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
     const launch = (flags: readonly string[]) => {
       // stderr is captured, not inherited: an older runtime prints prose there.
-      const { status, stdout, stderr } = spawnSync(
+      const { status, stdout, stderr, error } = spawnSync(
         bin.data,
         ['start', '--json', slug, '--session', session, ...flags],
         { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
@@ -302,7 +317,13 @@ export async function startGoal(
         : lines.length === 1
           ? safeParseJson(lines[0]!)
           : null;
-      return { status, body, refused: status === 0 ? null : refusal.safeParse(body) };
+      return {
+        status,
+        body,
+        stderr: stderr ?? '',
+        spawnCode: error && 'code' in error ? String(error.code) : null,
+        refused: status === 0 ? null : refusal.safeParse(body),
+      };
     };
     const { actor, onBehalfOf, delegation } = provenance;
     const sent = {
@@ -323,8 +344,15 @@ export async function startGoal(
     ]);
     // A usage refusal starts nothing, so a runtime that rejects the flags is safe to ask again.
     const flagsRejected = result.refused?.data?.code === 'E_USAGE';
+    const rejectedStderr = flagsRejected ? result.stderr : '';
     if (flagsRejected) result = launch([]);
     const { body, refused } = result;
+    // Reported on failure only: a retry that succeeds keeps the rejected attempt quiet.
+    const details = {
+      runtimeCode: refused?.data?.code ?? result.spawnCode,
+      runtimeExitCode: result.status,
+      runtimeStderr: boundStderr(rejectedStderr + result.stderr),
+    };
     if (refused?.success) {
       refuse(refused.data.code, refused.data.reason);
       // @sync-invariant none:local-only admission refusal from the external runtime
@@ -334,6 +362,7 @@ export async function startGoal(
           refusalFixes[refused.data.code] ??
           'Check cleo goal status and resolve the refusal before retrying.'
         ).replaceAll('<slug>', slug),
+        details,
       });
     }
     const parsed = result.status === 0 ? receipt.safeParse(body) : null;
@@ -374,6 +403,7 @@ export async function startGoal(
       {
         exitCode: ExitCode.GENERAL_ERROR,
         fix: `Check ocg status --json ${slug} before retrying.`,
+        details,
       },
     );
   } catch (error) {

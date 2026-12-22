@@ -444,15 +444,67 @@ echo '${JSON.stringify(receipt)}'`,
   });
 
   it('refuses when the runtime rejects the plain start too', async () => {
-    runtime('echo "usage: older ocg" >&2; exit 2');
+    runtime(
+      `case "$*" in *--delegation*) echo "unknown flag" >&2; exit 2;; esac
+echo "usage: older ocg" >&2; exit 2`,
+    );
     const result = await startAs(LEAD);
     expect(result).toMatchObject({
       success: false,
-      error: { code: 'E_USAGE', fix: expect.stringContaining('Upgrade open-goal') },
+      error: {
+        code: 'E_USAGE',
+        fix: expect.stringContaining('Upgrade open-goal'),
+        details: {
+          runtimeCode: 'E_USAGE',
+          runtimeExitCode: 2,
+          runtimeStderr: 'unknown flag\nusage: older ocg\n',
+        },
+      },
     });
-    expect(JSON.stringify(result)).not.toContain('older ocg');
     expect(harnessSessions()).toHaveLength(2);
     expect(records()).toMatchObject([{ type: 'refused', code: 'E_USAGE' }]);
+  });
+
+  it('returns the runtime stderr with a triage refusal and says where the findings are', async () => {
+    runtime(
+      `echo "triage detail" >&2
+echo '{"ok":false,"code":"E_TRIAGE","reason":"Existing goal \\"other\\" covers this work"}'; exit 1`,
+    );
+    expect(await startAs(LEAD)).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_TRIAGE',
+        message: expect.stringContaining('other'),
+        fix: expect.stringMatching(/error\.details\.runtimeStderr.*ocg status --json <other-slug>/),
+        details: {
+          runtimeCode: 'E_TRIAGE',
+          runtimeExitCode: 1,
+          runtimeStderr: 'triage detail\n',
+        },
+      },
+    });
+  });
+
+  it('keeps the last 8 KiB of a crashed runtime stderr and marks the cut', async () => {
+    runtime(
+      `i=0; while [ $i -lt 1000 ]; do echo "line $i é padding" >&2; i=$((i+1)); done
+echo "fatal: the cause" >&2; exit 70`,
+    );
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_RUNTIME_FAILED',
+        details: {
+          runtimeCode: null,
+          runtimeExitCode: 70,
+          runtimeStderr: expect.stringMatching(
+            /^\[truncated to the last 8192 bytes\]\n[\s\S]*fatal: the cause\n$/,
+          ),
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('line 0 ');
   });
 
   it('records a goal that changed during the launch review', async () => {

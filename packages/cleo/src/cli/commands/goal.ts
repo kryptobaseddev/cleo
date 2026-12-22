@@ -26,7 +26,7 @@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot } from '@cleocode/core';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
-import { cliError, cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
 /**
  * `cleo goal draft <taskId> [--tasks T2,T3] [--out <path>]` — write a goal/v1
@@ -90,8 +90,13 @@ const startCommand = defineCommand({
     const { startGoal } = await import('@cleocode/core/goal/start.js');
     const result = await startGoal(String(args.slug ?? ''), getProjectRoot(), args.session);
     if (!result.success) {
-      cliError(result.error.message, result.error.code, { fix: result.error.fix });
-      process.exitCode = result.error.exitCode ?? 1;
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      // Human output has no details field, so show the runtime's own words.
+      if (details && typeof details === 'object' && 'runtimeStderr' in details) {
+        if (details.runtimeStderr) humanWarn(`open-goal stderr:\n${details.runtimeStderr}`);
+      }
+      process.exitCode = exitCode ?? 1;
       return;
     }
     cliOutput(result.data, { command: 'goal start', operation: 'goal.start' });
