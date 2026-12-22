@@ -19,6 +19,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ResourceClass } from '@cleocode/contracts';
 import type { CanonicalTool } from '../tasks/tool-resolver.js';
@@ -623,10 +624,31 @@ function isWorkspaceRoot(cwd: string): boolean {
   );
 }
 
+/** Match the remote runner itself, never a local tool with a --host flag or a remote payload. */
+function isRemoteWaitClient(argv: readonly string[]): boolean {
+  const words = unwrapped(argv);
+  if (!words) return false;
+  const host = /(?:^|\/)scripts\/([a-zA-Z][\w-]*)\/run$/.exec(words[0] ?? '')?.[1];
+  if (
+    !host ||
+    /^(local|localhost)$/i.test(host) ||
+    host.toLowerCase() === hostname().split('.')[0]?.toLowerCase()
+  )
+    return false;
+  const flags = words.slice(1, words.includes('--') ? words.indexOf('--') : undefined);
+  return (
+    flags.includes('--wait') &&
+    flags.some(
+      (flag, i) => flag === `--host=${host}` || (flag === '--host' && flags[i + 1] === host),
+    )
+  );
+}
+
 /**
  * The governor class for a command.
  *
- * An explicit `--class` wins (aliases above). Otherwise: a test runner, a
+ * A remote wait client uses the bounded light class locally. Otherwise an
+ * explicit `--class` wins (aliases above). Without it, a test runner, a
  * `test` script, `npm t`, `bun test`, `cargo|go test`, or turbo/nx running
  * only test tasks is `test-run`; a build that spans the workspace (`-r`,
  * `--workspaces`, `yarn workspaces foreach`, an unscoped build at a workspace
@@ -651,8 +673,9 @@ export function resolveRunClass(
         `unknown --class '${explicit}' (expected one of: ${Object.keys(RUN_CLASS_ALIASES).join(', ')})`,
       );
     }
-    return cls;
+    return cls !== 'db-heavy' && isRemoteWaitClient(argv) ? 'light' : cls;
   }
+  if (isRemoteWaitClient(argv)) return 'light';
   const t = commandTarget(argv);
   if (TEST_RUNNERS.test(t.tool)) return 'test-run';
   if (t.pm !== null && t.script !== null && (/^test(:|$)/.test(t.script) || t.script === 't')) {

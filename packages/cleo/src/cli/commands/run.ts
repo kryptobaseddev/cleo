@@ -74,7 +74,11 @@ import {
   RUN_INTERRUPTED_CODE,
 } from '@cleocode/contracts/resource-governor.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
-import { describeCharge, planRunFootprint } from '@cleocode/core/resources/admission-ledger.js';
+import {
+  describeCharge,
+  planRunFootprint,
+  runStatus,
+} from '@cleocode/core/resources/admission-ledger.js';
 import { prepareGitPushHook } from '@cleocode/core/resources/hook-footprint.js';
 import {
   isWatchCommand,
@@ -234,7 +238,7 @@ export const runCommand = defineCommand({
     wait: {
       type: 'boolean',
       description:
-        'Join the machine-wide FIFO admission queue instead of returning E_RESOURCE_DEFERRED',
+        'Join the machine-wide admission queue instead of returning E_RESOURCE_DEFERRED. Inspect reservations and queue positions with cleo run status.',
       default: false,
     },
     timeout: {
@@ -275,6 +279,10 @@ export const runCommand = defineCommand({
   },
   async run({ args, rawArgs }) {
     const passthrough = args.passthrough === true;
+    if (rawArgs?.[0] === 'status' && !rawArgs.includes('--') && !passthrough) {
+      cliOutput(runStatus(), { command: 'run', operation: 'resources.run.status' });
+      return;
+    }
     const argv = commandAfterDashes(rawArgs ?? []);
     if (argv.length === 0) {
       return invalid(

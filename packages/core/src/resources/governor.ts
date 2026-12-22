@@ -59,6 +59,7 @@ import {
   admit,
   budgetShare,
   describeAdmissionIoError,
+  entryCharge,
   externalPressureDetails,
   footprintForClass,
   isLedgerClass,
@@ -917,7 +918,7 @@ function ledgerRunsAvailable(
   const admitted = readLedger().filter((e) => e.state === 'admitted');
   if (admitted.length === 0) return Math.max(1, computeClassBudget(cls, sample, opts));
   if (share === 'one') return 0;
-  const used = admitted.reduce((n, e) => n + Math.min(e.footprintBytes, capacity), 0);
+  const used = admitted.reduce((n, e) => n + Math.min(entryCharge(e).chargedBytes, capacity), 0);
   const budget = share === 'half' ? capacity / 2 : capacity;
   const footprint = Math.min(footprintForClass(cls, totalBytes), capacity);
   return Math.max(0, Math.floor((budget - used) / footprint));
