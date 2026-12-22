@@ -139,7 +139,7 @@ const closeCommand = defineCommand({
 
 /**
  * `cleo goal install --harness <h>` — register the CLEO Goal runtime
- * (`cleo-goal`) with one harness for this project, project-level config only.
+ * (`cleo-goal`) with one harness for this project.
  * `--dry-run` previews the opencode change without writing.
  *
  * @task T13820
@@ -149,7 +149,7 @@ const installCommand = defineCommand({
   meta: {
     name: 'install',
     description:
-      'Register the CLEO Goal runtime (cleo-goal) with a harness for this project: opencode runs cleo-goal install --project; claude and codex install the project Stop dispatcher. Never writes user-global config.',
+      'Register cleo-goal with OpenCode or install the Stop dispatcher for Claude Code, Codex (user-global) or Kimi (use the returned launch command for its separate project home).',
   },
   args: {
     harness: {

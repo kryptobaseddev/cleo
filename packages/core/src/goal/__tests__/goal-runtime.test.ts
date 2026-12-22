@@ -14,8 +14,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -227,8 +229,53 @@ describe('cleo goal install --harness', () => {
     expect(result.success ? null : result.error.fix).toBe('npm i -g @cleocode/goal@latest');
   });
 
-  it('hermes and kimi name the pilot task', async () => {
-    const result = await installGoalForHarness(dir, 'kimi', { PATH: dir });
+  it('kimi installs only Stop in a project home and returns the launch command', async () => {
+    const home = join(dir, 'home');
+    const project = join(dir, 'project');
+    mkdirSync(home);
+    mkdirSync(project);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('KIMI_CODE_HOME', join(home, 'custom'));
+    bin('cleo-goal', 'exit 0');
+    const install = () => installGoalForHarness(project, 'kimi', { PATH: dir });
+    const target = join(project, '.cleo-kimi', 'config.toml');
+    expect(await install()).toMatchObject({
+      success: true,
+      data: {
+        harness: 'kimi',
+        delivery: { provider: 'kimi', status: 'installed', target },
+        launch: `env KIMI_CODE_HOME=${project}/.cleo-kimi kimi`,
+      },
+    });
+    expect(readFileSync(target, 'utf8')).toBe(
+      '[[hooks]]\nevent = "Stop"\ncommand = "cleo hook stop --provider kimi"\ntimeout = 120\n',
+    );
+    expect(await install()).toMatchObject({ data: { delivery: { status: 'unchanged' } } });
+    expect(readFileSync(join(project, '.cleo-kimi', '.gitignore'), 'utf8')).toBe('*\n');
+    writeFileSync(target, 'custom = true\n');
+    expect(await install()).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_INSTALL_FAILED' },
+    });
+    expect(readFileSync(target, 'utf8')).toBe('custom = true\n');
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('kimi refuses a redirected home without touching global config', async () => {
+    const home = join(dir, 'home');
+    mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    bin('cleo-goal', 'exit 0');
+    symlinkSync(home, join(dir, '.cleo-kimi'), 'dir');
+    expect(await installGoalForHarness(dir, 'kimi', { PATH: dir })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_INSTALL_FAILED' },
+    });
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('hermes names the pilot task', async () => {
+    const result = await installGoalForHarness(dir, 'hermes', { PATH: dir });
     expect(result.success ? null : result.error.code).toBe('E_NOT_IMPLEMENTED');
     expect(result.success ? null : result.error.message).toContain('T13822');
   });

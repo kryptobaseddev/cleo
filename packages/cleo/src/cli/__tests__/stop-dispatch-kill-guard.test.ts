@@ -12,9 +12,11 @@ describe.skipIf(process.platform === 'win32')('stop-dispatch tick kill guard (T1
   it('a timed-out tick is killed through killProcessGroup, and the sleep is gone', async () => {
     const run = await runTickKillable('sleep 30', '', 150);
     expect(run.status).toBeNull();
-    expect(killProcessGroup).toHaveBeenCalledTimes(1);
+    expect(run.started).toBe(true);
+    expect(killProcessGroup).toHaveBeenCalledTimes(2);
     const [pid, sig] = vi.mocked(killProcessGroup).mock.calls[0] ?? [];
-    expect(sig).toBe('SIGKILL');
+    expect(sig).toBe('SIGTERM');
+    expect(killProcessGroup).toHaveBeenNthCalledWith(2, pid, 'SIGKILL');
     expect(Number.isInteger(pid) && (pid as number) > 1).toBe(true);
     // The guard let a real detached child through: its group no longer exists.
     await new Promise((r) => setTimeout(r, 200));

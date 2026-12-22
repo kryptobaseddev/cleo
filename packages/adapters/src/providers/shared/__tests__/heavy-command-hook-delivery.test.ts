@@ -23,6 +23,7 @@
 
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -36,6 +37,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   detectHeavyHookProvider,
+  heavyHookDeliveryApi,
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
   syncProjectHeavyCommandHooks,
@@ -80,6 +82,23 @@ function useAll(): void {
   mkdirSync(join(project, '.opencode'));
   mkdirSync(join(home, '.kimi'));
 }
+
+it('checks private Kimi home permissions only on POSIX when reinstalling Stop', () => {
+  const install = () => heavyHookDeliveryApi.syncProjectKimiStop?.(project).status;
+  expect(install()).toBe('installed');
+  chmodSync(join(project, '.cleo-kimi'), 0o755);
+  const platform = process.platform;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    expect(install()).toBe('failed');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    expect(install()).toBe('unchanged');
+    writeFileSync(join(project, '.cleo-kimi', 'config.toml'), 'custom = true\n');
+    expect(install()).toBe('failed');
+  } finally {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  }
+});
 
 describe('syncProjectHeavyCommandHooks', () => {
   it('installs for every provider in use, each on its own, then is idempotent', async () => {

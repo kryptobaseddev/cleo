@@ -98,6 +98,60 @@ describe('goalStatus (T13821)', () => {
     expect(scoped.data.live).toBeNull();
   });
 
+  it('surfaces the Kimi continuation limit only for a relevant running goal without continuation', () => {
+    const harness = { name: 'kimi', version: null, capabilities: ['record'], continuationLimit: 1 };
+    const status = (taskId?: string) =>
+      goalStatus({ projectRoot: root, env: { PATH: bin }, taskId });
+    fakeBin({ ...LIVE, harness });
+    expect(status()).toMatchObject({
+      data: {
+        live: { harness },
+        continuationWarning: expect.stringMatching(/Kimi.*ship-a.*only once.*prompt/),
+      },
+    });
+    expect(status('T9')).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness, status: 'complete' });
+    expect(status()).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness: { ...harness, capabilities: ['continuation'] } });
+    expect(status()).not.toHaveProperty('data.continuationWarning');
+  });
+
+  it.each([
+    'paused',
+    'waiting',
+    'blocked',
+  ])('shows the recorded Kimi refusal while %s', (status) => {
+    const refusal = {
+      harness: 'kimi',
+      goal: LIVE.goal,
+      limit: 3,
+      remedy: 'Resume in another harness.',
+    };
+    fakeBin({ ...LIVE, status, refusal });
+    const env = { PATH: bin };
+    expect(goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: {
+        continuationWarning: expect.stringMatching(/Kimi.*ship-a.*3.*Resume in another harness/),
+      },
+    });
+    expect(goalStatus({ projectRoot: root, env, taskId: 'T9' })).not.toHaveProperty(
+      'data.continuationWarning',
+    );
+  });
+
+  it('uses the declared Kimi capability when status only includes the harness profile', () => {
+    const harness = {
+      name: 'kimi',
+      version: null,
+      capabilities: ['transcript'],
+      continuationLimit: 2,
+    };
+    fakeBin({ ...LIVE, status: 'paused', harness });
+    expect(goalStatus({ projectRoot: root, env: { PATH: bin } })).toMatchObject({
+      data: { continuationWarning: expect.stringMatching(/Kimi.*ship-a.*2.*prompt/) },
+    });
+  });
+
   it('refuses a status schema version it does not recognise', () => {
     fakeBin({ ...LIVE, schemaVersion: 2 });
     const r = goalStatus({ projectRoot: root, env: { PATH: bin } });

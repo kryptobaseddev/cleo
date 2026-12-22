@@ -16,39 +16,37 @@
  *    tick: the no-goal path costs nothing, and an unrelated binary never sees
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
- *    turn. CLEO re-serialises exactly `{decision, reason}` (reason capped at
- *    {@link MAX_REASON_CHARS}), so a tick can never inject other hook fields
- *    (`continue`, `stopReason`, `systemMessage`, `hookSpecificOutput`).
+ *    turn. CLEO renders the block in the provider's protocol using only
+ *    the reason (capped at {@link MAX_REASON_CHARS}). Other fields are dropped.
  * 3. `{"final":false}`: a live goal that is not finished but does not
- *    continue the turn (paused, waiting on the owner). Nothing is printed.
- * 4. Otherwise ask-enforce (T13420) judges the turn and its answer (a block
- *    or a `warn`) is forwarded. A tick that is missing (exit 127), fails,
- *    times out or prints non-JSON counts as no goal, and an ask-enforce step
- *    that throws counts as no answer: every step fails open, never trapping a
- *    turn.
+ *    continue the turn (paused, waiting on the owner). Only a bounded
+ *    `systemMessage`, when supplied, reaches the harness.
+ * 4. An interrupted tick blocks at most twice in a row per session (T15445).
+ *    The third interruption warns and falls through to ask-enforce (T13420),
+ *    as do absent, failed and malformed ticks. Ask-enforce errors fail open.
  *
  * `CLEO_GOAL_TICK=off` skips the tick. Claude Code and Codex answer a Stop
  * hook in the same `{"decision":"block","reason"}` shape. The tick runs in its
- * own process group and the whole group is SIGKILLed at its deadline
- * (`CLEO_GOAL_TICK_TIMEOUT_MS`, at most {@link MAX_TICK_TIMEOUT_MS}, under the
- * harness's hook timeout), so a tick that traps SIGTERM or leaves a
- * grandchild behind can never hold the stop past it.
+ * own process group. At the stated deadline (`CLEO_GOAL_TICK_DEADLINE_MS`),
+ * the group gets SIGTERM followed by SIGKILL after a short cleanup grace.
  *
  * @epic T13791
  * @task T13796
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
+import { atomicWrite } from '@cleocode/core/store/atomic.js';
+import { getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
-export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex'] as const;
+export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi'] as const;
 
 /** One of {@link STOP_DISPATCH_PROVIDERS}. */
 export type StopDispatchProvider = (typeof STOP_DISPATCH_PROVIDERS)[number];
@@ -65,6 +63,9 @@ const DEFAULT_TICK_TIMEOUT_MS = 30_000;
 
 /** Longest tick deadline, kept well under the Stop hook's harness timeout (120 s). */
 export const MAX_TICK_TIMEOUT_MS = 60_000;
+
+/** Let the tick stop its own checks before killing stragglers. */
+const TICK_KILL_GRACE_MS = 250;
 
 /**
  * Longest the ask-enforce step may take once the tick is done (T13890): it is
@@ -92,6 +93,8 @@ function isRecord(value: HookJsonValue): value is { readonly [key: string]: Hook
 
 /** What the tick command did. */
 export interface TickRun {
+  /** Whether the child was successfully spawned. */
+  readonly started: boolean;
   /** Exit status; null when it was killed or never started. */
   readonly status: number | null;
   /** Its stdout. */
@@ -100,6 +103,10 @@ export interface TickRun {
 
 /** Side effects of the dispatcher, injectable for tests. */
 export interface StopDispatchDeps {
+  /** Directory for per-session interruption counts (defaults to CLEO state). */
+  readonly stateDir?: string;
+  /** Kimi uses a different protocol for a Stop block. */
+  readonly provider?: StopDispatchProvider;
   /** The CLEO Goal tick command (`cleo-goal`, then `ocg`), or null when it is not installed. */
   readonly goalTick: () => Promise<string | null>;
   /** Whether a goal workspace exists for this Stop (no workspace, no tick). */
@@ -115,18 +122,20 @@ export interface StopDispatchDeps {
 /** The goal runtime's verdict on one stop. */
 export type TickDecision =
   | { readonly kind: 'block'; readonly answer: string }
-  | { readonly kind: 'hold' }
-  | { readonly kind: 'final' };
+  | { readonly kind: 'interrupted' }
+  | { readonly kind: 'hold'; readonly answer: string }
+  | { readonly kind: 'final'; readonly answer?: string };
 
 /**
- * Read a tick's result. Only a clean exit with a JSON object counts; every
- * other outcome is `final`, so a missing or broken goal runtime falls through
- * to ask-enforce.
+ * A child that started but died without an exit status may have left a
+ * verification in progress. Ignore any partial stdout in that case.
  *
  * @param run - What the tick command did.
+ * @param provider - Harness protocol for a block.
  * @returns The decision.
  */
-export function parseTick(run: TickRun): TickDecision {
+export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDecision {
+  if (run.started && run.status === null) return { kind: 'interrupted' };
   const text = run.stdout.trim();
   if (run.status !== 0 || text === '') return { kind: 'final' };
   let answer: HookJsonValue;
@@ -136,12 +145,61 @@ export function parseTick(run: TickRun): TickDecision {
     return { kind: 'final' };
   }
   if (!isRecord(answer)) return { kind: 'final' };
-  // Only {decision, reason} reaches the harness; every other field the tick wrote is dropped.
+  // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
     const reason = answer.reason.slice(0, MAX_REASON_CHARS);
-    return { kind: 'block', answer: `${JSON.stringify({ decision: 'block', reason })}\n` };
+    return { kind: 'block', answer: blockAnswer(reason, provider) };
   }
-  return answer.final === false ? { kind: 'hold' } : { kind: 'final' };
+  const systemMessage =
+    typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
+  const notice = systemMessage ? `${JSON.stringify({ systemMessage })}\n` : '';
+  if (answer.final === false) return { kind: 'hold', answer: notice };
+  return notice ? { kind: 'final', answer: notice } : { kind: 'final' };
+}
+
+function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
+  const answer =
+    provider === 'kimi'
+      ? { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: reason } }
+      : { decision: 'block', reason };
+  return `${JSON.stringify(answer)}\n`;
+}
+
+/** Only grant a retry if we can persist its count across separate Stop processes. */
+async function recordTick(
+  input: string,
+  interrupted: boolean,
+  stateDir?: string,
+): Promise<boolean> {
+  try {
+    const payload = JSON.parse(input) as HookJsonValue;
+    const id = isRecord(payload) && payload.session_id;
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) return false;
+    const dir = stateDir ?? join(getCleoStateDir(), 'stop-dispatch');
+    const file = join(dir, `${id}.count`);
+    const prior = lstatSync(file, { throwIfNoEntry: false });
+    if (!interrupted) {
+      if (prior) unlinkSync(file);
+      return false;
+    }
+    let count = '';
+    if (prior?.isFile() && prior.size === 1) {
+      try {
+        count = readFileSync(file, 'utf8');
+      } catch {
+        // An unreadable count starts a fresh retry sequence.
+      }
+    }
+    if (prior && count !== '1') {
+      unlinkSync(file);
+      if (count === '2') return false;
+    }
+    if (!prior) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    await atomicWrite(file, count === '1' ? '2' : '1', { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `work`, or `fallback` once `ms` pass (calling `onTimeout`) or `work` rejects; the timer never holds the process. */
@@ -184,24 +242,37 @@ export async function stopDispatch(
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string }> {
-  const timeout = Math.min(
-    Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || DEFAULT_TICK_TIMEOUT_MS,
-    MAX_TICK_TIMEOUT_MS,
-  );
+  const requested = Number(env.CLEO_GOAL_TICK_TIMEOUT_MS);
+  const timeout =
+    Number.isFinite(requested) && requested > 0
+      ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
+      : DEFAULT_TICK_TIMEOUT_MS;
   const command =
     env.CLEO_GOAL_TICK?.trim().toLowerCase() === 'off' || !deps.hasGoalWorkspace(stdin)
       ? null
       : env.CLEO_GOAL_TICK_COMMAND?.trim() || (await deps.goalTick());
-  const decision: TickDecision =
-    command === null ? { kind: 'final' } : parseTick(await deps.runTick(command, stdin, timeout));
-  if (decision.kind === 'block') return { stdout: decision.answer };
-  if (decision.kind === 'hold') return { stdout: '' };
+  let notice = '';
+  if (command !== null) {
+    const run = await deps.runTick(command, stdin, timeout);
+    const decision = parseTick(run, deps.provider);
+    const retry =
+      run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
+    if (decision.kind === 'interrupted') {
+      const reason = `Goal tick interrupted at the ${timeout / 1000}s deadline. Check cleo-goal status before continuing.`;
+      if (retry) return { stdout: blockAnswer(reason, deps.provider) };
+      deps.warn?.(
+        `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
+      );
+    }
+    if (decision.kind === 'block' || decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'final') notice = decision.answer ?? '';
+  }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
     deps.warn?.(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   );
-  return { stdout: asked };
+  return { stdout: asked || notice };
 }
 
 /**
@@ -276,12 +347,13 @@ export function processStopDispatchDeps(
   const outside = (input: string): boolean =>
     provider === 'codex' && !stopInsideCleoProject(input, env);
   return {
+    provider,
     askEnforce: async (input) => {
       if (outside(input) || (await askEnforceOptedOut(env, process.cwd()))) return '';
       const entry = await import('./ask-enforce-entry.js');
       const lookup = await entry.caampAskToolLookup();
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
-      return answer.stdout;
+      return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;
     },
     goalTick: async () => {
       const { goalTickCommand } = await import('@cleocode/core/goal/runtime.js');
@@ -420,9 +492,8 @@ export function stopInsideCleoProject(
 
 /**
  * Run a tick through the shell (the command is the project's own
- * configuration) in its own process group; at the deadline the whole group is
- * SIGKILLed and the run counts as killed, so neither a SIGTERM trap nor a
- * daemonised grandchild holding stdout can hold the stop.
+ * configuration) in its own process group. Allow cleanup on SIGTERM, then
+ * kill the group even if its shell exited before the checks it started.
  *
  * @param command - The tick command line.
  * @param input - The Stop JSON for its stdin.
@@ -437,41 +508,53 @@ export function runTickKillable(
   timeoutMs: number,
   provider?: StopDispatchProvider,
 ): Promise<TickRun> {
-  return new Promise((done) => {
+  return new Promise<TickRun>((done) => {
     let stdout = '';
-    let settled = false;
-    const finish = (run: TickRun): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      done(run);
-    };
+    let timedOut = false;
+    const deadline = Date.now() + timeoutMs;
     const child = spawn(command, {
       shell: true,
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
-      ...(provider === undefined
-        ? {}
-        : { env: { ...process.env, [GOAL_TICK_PROVIDER_ENV]: provider } }),
+      env: {
+        ...process.env,
+        ...(provider === undefined ? {} : { [GOAL_TICK_PROVIDER_ENV]: provider }),
+        CLEO_GOAL_TICK_DEADLINE_MS: String(deadline),
+      },
     });
-    const timer = setTimeout(() => {
+    const started = child.pid !== undefined;
+    const signal = (sig: NodeJS.Signals): void => {
       try {
-        if (child.pid !== undefined) killProcessGroup(child.pid, 'SIGKILL');
+        if (child.pid !== undefined) killProcessGroup(child.pid, sig);
       } catch {
-        // Already gone.
+        // Still bound the Stop even if the group cannot be signalled.
       }
-      // A grandchild that escaped the group may still hold stdout: stop waiting on it.
-      child.stdout.destroy();
-      child.unref();
-      finish({ status: null, stdout: '' });
-    }, timeoutMs);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      signal('SIGTERM');
+      setTimeout(() => {
+        signal('SIGKILL');
+        // A grandchild that escaped the group may still hold stdout.
+        child.stdout.destroy();
+        child.unref();
+        done({ started, status: null, stdout: '' });
+      }, TICK_KILL_GRACE_MS);
+    }, deadline - Date.now());
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length < MAX_TICK_OUTPUT_BYTES) stdout += chunk;
     });
-    child.on('error', () => finish({ status: null, stdout: '' }));
-    child.on('close', (code) => finish({ status: code, stdout }));
+    child.on('close', (code) => {
+      if (timedOut) return;
+      clearTimeout(timer);
+      done({ started, status: code, stdout });
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      done({ started, status: null, stdout: '' });
+    });
     child.stdin.on('error', () => {}); // a tick that never reads stdin
     child.stdin.end(input);
-  });
+  }).catch(() => ({ started: false, status: null, stdout: '' }));
 }

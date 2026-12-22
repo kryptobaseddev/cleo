@@ -189,12 +189,12 @@ const stopSubcommand = defineCommand({
   meta: {
     name: 'stop',
     description:
-      'Stop hook (T13796): ask the live goal runtime first (CLEO_GOAL_TICK_COMMAND, default `ocg tick`) and pass its block verbatim, else run ask-enforce. A turn end never ends the CLEO session (T13913). Fails open.',
+      'Run the goal tick before ask-enforce. An interrupted tick can block twice per session before falling through. A turn end never ends the CLEO session.',
   },
   args: {
     provider: {
       type: 'string',
-      description: 'Harness protocol to answer in: claude-code (default), codex',
+      description: 'Harness protocol to answer in: claude-code (default), codex, kimi',
     },
   },
   async run({ args }) {

@@ -302,8 +302,10 @@ export interface GoalInstallResult {
   readonly bin: string;
   /** `opencode`: the `cleo-goal install --project --json` reply. */
   readonly goal?: GoalRuntimeInstall;
-  /** `claude` / `codex`: the Stop dispatcher outcome. */
+  /** Stop dispatcher outcome for Claude Code, Codex or Kimi. */
   readonly delivery?: HeavyHookDeliveryOutcome;
+  /** Launch Kimi with the project's isolated config and session history. */
+  readonly launch?: string;
 }
 
 /**
@@ -317,7 +319,8 @@ export interface GoalInstallResult {
  * - `claude` / `codex`: installs only the Stop dispatcher (`cleo hook
  *   stop`, T13796), which runs the goal tick, whatever the heavy-command mode;
  *   no separate Stop hook and no `PreToolUse` hook.
- * - `hermes` / `kimi`: `E_NOT_IMPLEMENTED` until the pilot (T13822).
+ * - `kimi`: install Stop in an isolated project home and return the launch command.
+ * - `hermes`: `E_NOT_IMPLEMENTED` until the pilot (T13822).
  *
  * @param projectRoot - absolute project root
  * @param harness - harness to register with
@@ -339,7 +342,7 @@ export async function installGoalForHarness(
     });
   }
   const h = harness as GoalHarness;
-  if (h === 'hermes' || h === 'kimi') {
+  if (h === 'hermes') {
     // @sync-invariant none:input-shape harness not supported yet; nothing is written
     return engineError(
       'E_NOT_IMPLEMENTED',
@@ -372,8 +375,12 @@ export async function installGoalForHarness(
     });
   }
   const { loadHeavyHookDelivery } = await import('../resources/heavy-command-hook-delivery.js');
-  const sync = (await loadHeavyHookDelivery()).syncProjectStopDispatch;
-  if (sync === undefined) {
+  const api = await loadHeavyHookDelivery();
+  const delivery =
+    h === 'kimi'
+      ? api.syncProjectKimiStop?.(projectRoot)
+      : await api.syncProjectStopDispatch?.(projectRoot, h === 'claude' ? 'claude-code' : 'codex');
+  if (delivery === undefined) {
     // @sync-invariant none:local-only the installed adapters package predates Stop-only delivery; nothing is written
     return engineError(
       'E_GOAL_INSTALL_FAILED',
@@ -384,7 +391,6 @@ export async function installGoalForHarness(
       },
     );
   }
-  const delivery = await sync(projectRoot, h === 'claude' ? 'claude-code' : 'codex');
   if (
     delivery.status === 'failed' ||
     delivery.status === 'needs-consent' ||
@@ -401,5 +407,9 @@ export async function installGoalForHarness(
       },
     );
   }
-  return engineSuccess({ harness: h, bin, delivery });
+  const launch =
+    h === 'kimi'
+      ? { launch: joinCommandLine(['env', `KIMI_CODE_HOME=${dirname(delivery.target)}`, 'kimi']) }
+      : {};
+  return engineSuccess({ harness: h, bin, delivery, ...launch });
 }
