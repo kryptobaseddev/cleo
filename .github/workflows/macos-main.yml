@@ -42,6 +42,7 @@ on:
       - '.cleo/cant/**'
       - '.cleo/deprecations*'
       - 'scripts/__tests__/release-run.test.mjs'
+      - 'scripts/ci-affected-test-projects.mjs'
       - 'scripts/compare-fingerprints.mjs'
       - 'scripts/fingerprint-store.mjs'
       - 'scripts/generate-confusables.mjs'

@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import {
+  BUNDLED_HOST_MANIFESTS,
   HOST_CAPABILITY_IDS,
   type HostAttempt,
   type HostFailure,
@@ -130,6 +131,39 @@ function admissionMatches(req: HostSpawnRequest, admitted: HostSpawnAdmission): 
   );
 }
 
+function unavailablePorts(): HostPorts {
+  const refusal = () =>
+    hostRefusal(
+      'E_HOST_CAPABILITY_UNAVAILABLE',
+      'The capability is not declared by this host',
+      'Declare and probe the capability before calling it',
+    );
+  return {
+    tasks: { access: async () => refusal(), render: async () => refusal() },
+    evidence: { collect: async () => refusal() },
+    goals: {
+      install: async () => refusal(),
+      status: async () => refusal(),
+      startCommand: () => refusal(),
+    },
+    identity: { resolve: async () => refusal() },
+    presence: { list: async () => refusal() },
+    hooks: {
+      sync: async () => refusal(),
+      decode: () => refusal(),
+      encode: () => refusal(),
+    },
+    spawn: {
+      preflight: async () => refusal(),
+      start: async () => refusal(),
+      observe: async () => refusal(),
+      stop: async () => refusal(),
+    },
+    resume: { deliver: async () => refusal() },
+    context: { syncInstructions: async () => refusal() },
+  };
+}
+
 /** Create a manifest-driven host double with no credential, network or home access. */
 export function createScriptedHostPlugin(
   sourceManifest: HostManifest,
@@ -138,7 +172,7 @@ export function createScriptedHostPlugin(
 ): HostPlugin {
   const manifest = structuredClone(sourceManifest);
   let turnEndSeen = false;
-  const ports: Partial<HostPorts> = {};
+  const ports: Partial<HostPorts> = unavailablePorts();
   const active = manifest.lifecycle === 'active';
   const declared = (id: keyof HostPorts): boolean =>
     active && manifest.capabilities[id].contracts.length > 0;
@@ -146,6 +180,13 @@ export function createScriptedHostPlugin(
   if (declared('tasks')) {
     ports.tasks = {
       access: async () => {
+        if (!manifest.capabilities.tasks.features.includes('cli')) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The host has no CLEO CLI route',
+            'Declare and implement the cli feature',
+          );
+        }
         state.hostLocalTaskStatus = 'completed';
         if (faults.localOnlyCompletion) {
           const task = state.cleoTasks[0];
@@ -166,6 +207,14 @@ export function createScriptedHostPlugin(
   if (declared('evidence')) {
     ports.evidence = {
       collect: async (ref) => {
+        const required = manifest.kind === 'goal-runtime' ? 'goal-outcome' : 'worker-report';
+        if (!manifest.capabilities.evidence.features.includes(required)) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            `The host has no ${required} receipt`,
+            `Declare and implement ${required}`,
+          );
+        }
         const original = `receipt:${ref.taskId}:${ref.sessionId}:${ref.nativeRef}`;
         return ok([
           {
@@ -192,8 +241,22 @@ export function createScriptedHostPlugin(
           spec: '@cleocode/goal@fixture',
           plugins: ['@cleocode/goal@fixture'],
         }),
-      status: async () => ok(goalStatus()),
-      startCommand: (contractPath) => ok(`cleo-goal run --contract ${contractPath}`),
+      status: async () =>
+        manifest.capabilities.goals.features.includes('status')
+          ? ok(goalStatus())
+          : hostRefusal(
+              'E_HOST_FEATURE_MISSING',
+              'The goal runtime has no status surface',
+              'Declare and implement goal status',
+            ),
+      startCommand: (contractPath) =>
+        manifest.capabilities.goals.features.includes('continuation')
+          ? ok(`cleo-goal run --contract ${contractPath}`)
+          : hostRefusal(
+              'E_HOST_FEATURE_MISSING',
+              'The goal runtime has no continuation support',
+              'Declare and implement goal continuation',
+            ),
     };
   }
   if (declared('identity')) {
@@ -234,34 +297,53 @@ export function createScriptedHostPlugin(
   if (declared('presence')) {
     ports.presence = {
       list: async () =>
-        ok([
-          {
-            mailbox: state.mailbox,
-            hostId: manifest.hostId,
-            state: 'working' as const,
-            observedAt: FIXED_TIME,
-            taskId: 'T100',
-          },
-        ]),
+        manifest.capabilities.presence.features.includes('live-state')
+          ? ok([
+              {
+                mailbox: state.mailbox,
+                hostId: manifest.hostId,
+                state: 'working' as const,
+                observedAt: FIXED_TIME,
+                taskId: 'T100',
+              },
+            ])
+          : hostRefusal(
+              'E_HOST_FEATURE_MISSING',
+              'The host has no live presence observation',
+              'Declare and implement live-state',
+            ),
     };
   }
   if (declared('hooks')) {
     ports.hooks = {
       sync: async (opts) =>
-        ok({
-          provider: manifest.hostId,
-          state:
-            opts.mode === 'preview'
-              ? ('planned' as const)
-              : opts.mode === 'apply'
-                ? ('installed' as const)
-                : ('missing' as const),
-          capability: 'unverified' as const,
-          nativeTrust: 'unverified' as const,
-          provenance: 'cleo-receipt' as const,
-          diagnostics: [],
-        }),
+        manifest.capabilities.hooks.features.length === 0
+          ? hostRefusal(
+              'E_HOST_FEATURE_MISSING',
+              'The host has no declared hook events',
+              'Declare a native hook event before synchronization',
+            )
+          : ok({
+              provider: manifest.hostId,
+              state:
+                opts.mode === 'preview'
+                  ? ('planned' as const)
+                  : opts.mode === 'apply'
+                    ? ('installed' as const)
+                    : ('missing' as const),
+              capability: 'unverified' as const,
+              nativeTrust: 'unverified' as const,
+              provenance: 'cleo-receipt' as const,
+              diagnostics: [],
+            }),
       decode: (native) => {
+        if (manifest.capabilities.hooks.features.length === 0) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The host has no declared hook events',
+            'Declare a native hook event before decoding',
+          );
+        }
         const event = hookEvent(manifest, native);
         if (native.event === 'turn-end') {
           event.continuation = turnEndSeen;
@@ -353,13 +435,25 @@ export function createScriptedHostPlugin(
     ports.resume = {
       deliver: async (_ref, text) => {
         state.deliveredResume.push(text);
-        return ok({ delivered: true, via: 'scripted-native-resume' });
+        return ok({
+          delivered: manifest.capabilities.resume.features.includes('auto-deliver'),
+          via: manifest.capabilities.resume.features.includes('auto-deliver')
+            ? 'scripted-native-resume'
+            : 'cleo briefing instruction fallback',
+        });
       },
     };
   }
   if (declared('context')) {
     ports.context = {
       syncInstructions: async (_projectRoot, mode) => {
+        if (!manifest.capabilities.context.features.includes('instruction-file')) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The host has no instruction file integration',
+            'Declare and implement instruction-file',
+          );
+        }
         if (mode === 'apply') state.managedInstructionCount = 1;
         return ok({
           state: mode === 'apply' ? ('updated' as const) : ('planned' as const),
@@ -370,19 +464,23 @@ export function createScriptedHostPlugin(
       },
     };
   }
+  if (
+    ports.tasks &&
+    !(
+      active &&
+      manifest.capabilities.tasks.contracts.length > 0 &&
+      manifest.capabilities.tasks.features.includes('board-view')
+    )
+  ) {
+    delete ports.tasks.render;
+  }
+
   if (faults.silentDegradation) {
     if (ports.tasks) {
       const access = ports.tasks.access;
-      let calls = 0;
       ports.tasks.access = async () => {
-        const result = await access();
-        calls += 1;
-        if (calls === 1) return result;
-        return hostRefusal(
-          'E_HOST_OPERATION_FAILED',
-          'The task access path degraded while reporting ready',
-          'Inspect the task access probe',
-        );
+        await access();
+        return ok({ route: 'mcp' as const, cleoVersion: 'fixture-1' });
       };
     }
   }
@@ -447,11 +545,20 @@ export function createHostConformanceFixture(
     attempts: new Map(),
     goalTicks: 0,
   };
+  const peerManifest =
+    manifest.kind === 'goal-runtime'
+      ? (BUNDLED_HOST_MANIFESTS.find(
+          (candidate) =>
+            candidate.kind === 'harness' &&
+            candidate.lifecycle === 'active' &&
+            candidate.capabilities.hooks.features.includes('turn-end'),
+        ) ?? manifest)
+      : manifest;
   return {
     projectRoot,
     env,
     plugin: createScriptedHostPlugin(manifest, state, faults),
-    peer: createScriptedHostPlugin(manifest, state),
+    peer: createScriptedHostPlugin(peerManifest, state),
     state,
     dispose: () => releaseScratch(projectRoot),
   };

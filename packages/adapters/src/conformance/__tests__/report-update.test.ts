@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { assertExpectedReportUpdateAllowed } from '../define-host-test.js';
 
 describe('expected report updates', () => {
-  it('refuses UPDATE_HOST_CONFORMANCE in CI', () => {
+  it.each(['CI', 'GITHUB_ACTIONS'])('refuses UPDATE_HOST_CONFORMANCE in CI', (key) => {
     expect(() =>
-      assertExpectedReportUpdateAllowed({ CI: 'true', UPDATE_HOST_CONFORMANCE: '1' }),
+      assertExpectedReportUpdateAllowed({ [key]: 'true', UPDATE_HOST_CONFORMANCE: '1' }),
     ).toThrow(/forbidden in CI/);
   });
 

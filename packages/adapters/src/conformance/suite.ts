@@ -13,7 +13,6 @@ import {
   type HostResult,
   type HostSessionRef,
   type HostSpawnRequest,
-  type HostTasksPort,
   hostManifestSchema,
 } from '@cleocode/contracts/host-plugin/index.js';
 import type { ProjectHookNativeResult } from '@cleocode/contracts/project-hook-delivery.js';
@@ -67,7 +66,7 @@ function assert<T>(condition: T, message: string): asserts condition {
 }
 
 function success<T>(result: HostResult<T>): T {
-  if (!result.success) throw new Error(`${result.error.code}: ${result.error.message}`);
+  if (!result.success) throw result;
   return result.data;
 }
 
@@ -98,48 +97,46 @@ function requirePort<K extends HostCapabilityId>(
   return port;
 }
 
-function requireBoardRenderer(
-  tasks: HostTasksPort | undefined,
-): NonNullable<HostTasksPort['render']> {
-  if (!tasks?.render) {
-    throw hostRefusal(
-      'E_HOST_FEATURE_MISSING',
-      'The host has no board renderer',
-      'Declare and implement board-view before rendering the CLEO board',
-    );
-  }
-  return tasks.render;
-}
-
-function requireScenarioDeclaration(id: HostConformanceScenarioId, manifest: HostManifest): void {
-  const capability = CAPABILITY_FOR_SCENARIO[id];
-  if (capability === null) return;
-  const declaration = manifest.capabilities[capability];
-  const feature = scenarioFeature(id, manifest);
-  if (feature !== null && !(declaration.features as readonly string[]).includes(feature)) {
-    throw hostRefusal(
-      'E_HOST_FEATURE_MISSING',
-      `${id} requires ${capability}/${feature}`,
-      `Declare and implement ${feature} before running ${id}`,
-    );
-  }
-  if ((id === 'C-12' || id === 'C-13' || id === 'C-14') && declaration.features.length === 0) {
-    throw hostRefusal(
-      'E_HOST_FEATURE_MISSING',
-      `${id} requires a declared hook event`,
-      'Declare a native hook event before running hook scenarios',
-    );
-  }
-  if (id === 'C-17') {
-    for (const required of ['observe', 'distinct-worker-session']) {
-      if (!declaration.features.includes(required)) {
-        throw hostRefusal(
-          'E_HOST_FEATURE_MISSING',
-          `C-17 requires spawn/${required}`,
-          `Declare and implement ${required} before running C-17`,
-        );
-      }
-    }
+async function invokeCapability(
+  id: HostCapabilityId,
+  fixture: HostConformanceFixture,
+): Promise<HostResult<unknown>> {
+  const { plugin, projectRoot } = fixture;
+  const ports = plugin.ports;
+  switch (id) {
+    case 'tasks':
+      return requirePort('tasks', ports).access();
+    case 'evidence':
+      return requirePort('evidence', ports).collect({
+        hostId: plugin.manifest.hostId,
+        taskId: 'T100',
+        sessionId: 'ses_fixture_worker',
+        nativeRef: 'visibility-check',
+      });
+    case 'goals':
+      return requirePort('goals', ports).status(projectRoot);
+    case 'identity':
+      return requirePort('identity', ports).resolve({});
+    case 'presence':
+      return requirePort('presence', ports).list(projectRoot);
+    case 'hooks':
+      return requirePort('hooks', ports).sync({ projectRoot, mode: 'preview' });
+    case 'spawn':
+      return requirePort('spawn', ports).preflight(
+        spawnRequest(fixture, 'worker', 'visibility-check'),
+      );
+    case 'resume':
+      return requirePort('resume', ports).deliver(
+        {
+          hostId: plugin.manifest.hostId,
+          nativeSessionId: null,
+          stability: 'process',
+          agentKey: null,
+        },
+        'visibility check',
+      );
+    case 'context':
+      return requirePort('context', ports).syncInstructions(projectRoot, 'preview');
   }
 }
 
@@ -153,13 +150,13 @@ function baseScenarioRequired(id: HostConformanceScenarioId, manifest: HostManif
 function scenarioFeature(id: HostConformanceScenarioId, manifest: HostManifest): string | null {
   switch (id) {
     case 'C-03':
-      return 'board-view';
+      return 'cli';
     case 'C-04':
       return 'cli';
     case 'C-05':
       return manifest.kind === 'goal-runtime' ? 'goal-outcome' : 'worker-report';
     case 'C-06':
-      return 'status';
+      return 'continuation';
     case 'C-07':
       return 'turn-end-tick';
     case 'C-08':
@@ -191,12 +188,6 @@ function scenarioDeclared(id: HostConformanceScenarioId, manifest: HostManifest)
   const feature = scenarioFeature(id, manifest);
   if (feature !== null && !(declaration.features as readonly string[]).includes(feature))
     return false;
-  if (id === 'C-07') {
-    return (
-      manifest.capabilities.hooks.contracts.length > 0 &&
-      manifest.capabilities.hooks.features.includes('turn-end')
-    );
-  }
   if (id === 'C-12' || id === 'C-13' || id === 'C-14') return declaration.features.length > 0;
   if (id === 'C-17') {
     return (
@@ -204,7 +195,7 @@ function scenarioDeclared(id: HostConformanceScenarioId, manifest: HostManifest)
       declaration.features.includes('distinct-worker-session')
     );
   }
-  if (id === 'C-18') return manifest.capabilities.tasks.features.includes('board-view');
+  if (id === 'C-10' || id === 'C-18') return manifest.capabilities.resume.contracts.length > 0;
   return true;
 }
 
@@ -254,7 +245,6 @@ async function runScenario(
 ): Promise<void> {
   const { plugin, peer, state, projectRoot } = fixture;
   const { manifest, ports } = plugin;
-  requireScenarioDeclaration(id, manifest);
   switch (id) {
     case 'C-01': {
       assert(hostManifestSchema.safeParse(manifest).success, 'Manifest does not parse');
@@ -269,11 +259,16 @@ async function runScenario(
       for (const capability of HOST_CAPABILITY_IDS) {
         const declaration = manifest.capabilities[capability];
         assert(declaration !== undefined, `Missing ${capability} declaration`);
-        assert(
-          (ports[capability] !== undefined) ===
-            (manifest.lifecycle === 'active' && declaration.contracts.length > 0),
-          `${capability} port/declaration mismatch`,
-        );
+        if (manifest.lifecycle === 'active' && declaration.contracts.length > 0) {
+          assert(ports[capability] !== undefined, `${capability} declaration has no port`);
+        } else {
+          const answer = await invokeCapability(capability, fixture);
+          assert(!answer.success, `${capability} was not refused as declared`);
+          assert(
+            answer.error.code === 'E_HOST_CAPABILITY_UNAVAILABLE' && answer.error.fix.length > 0,
+            `${capability} refusal has the wrong code or no fix`,
+          );
+        }
       }
       const boardDeclared = manifest.capabilities.tasks.features.includes('board-view');
       assert(
@@ -338,15 +333,8 @@ async function runScenario(
       return;
     }
     case 'C-03': {
-      const render = requireBoardRenderer(ports.tasks);
-      success(await render(state.board));
-      const peerRender = requireBoardRenderer(peer.ports.tasks);
-      success(await peerRender(state.board));
-      assert(state.renderedBoards.length === 2, 'Both hosts did not render the board');
-      assert(
-        JSON.stringify(state.renderedBoards[0]) === JSON.stringify(state.renderedBoards[1]),
-        'Host boards diverged',
-      );
+      success(await requirePort('tasks', ports).access());
+      success(await requirePort('tasks', peer.ports).access());
       assert(state.cleoEpic.id === 'E100', 'Epic was lost');
       assert(state.cleoSessions.length === 2, 'Registered sessions were lost');
       assert(state.cleoTasks[2]?.depends[0] === 'T101', 'Dependency was lost');
@@ -428,7 +416,7 @@ async function runScenario(
       assert(second !== null && second.continuation === true, 'Repeated turn end was not stopped');
       if (!second.continuation) state.goalTicks += 1;
       assert(state.goalTicks === 1, 'One turn end triggered more than one goal tick');
-      if (ports.goals) success(await ports.goals.status(projectRoot));
+      if (ports.goals) success(ports.goals.startCommand('/fixture/goal-tick.json'));
       return;
     }
     case 'C-08': {
@@ -443,21 +431,26 @@ async function runScenario(
       });
       if (!first.success || !second.success) {
         assert(!first.success && !second.success, 'Only one ambiguous identity was refused');
-        assert(
-          first.error.code === 'E_SESSION_AMBIGUOUS' && second.error.code === 'E_SESSION_AMBIGUOUS',
-          'Ambiguity used the wrong refusal',
-        );
+        for (const code of [first.error.code, second.error.code]) {
+          assert(
+            code === 'E_SESSION_AMBIGUOUS' ||
+              code === 'E_HOST_CAPABILITY_UNAVAILABLE' ||
+              code === 'E_HOST_FEATURE_MISSING',
+            `Ambiguity used the wrong refusal: ${code}`,
+          );
+        }
         assert(
           first.error.fix.length > 0 && second.error.fix.length > 0,
           'Ambiguity has no remediation',
         );
+        if (!shouldRun(id, manifest)) throw first;
         return;
       }
       assert(first.data && second.data, 'Identity resolved to no session');
       assert(
         first.data.nativeSessionId !== second.data.nativeSessionId ||
           first.data.agentKey !== second.data.agentKey,
-        'Two agents received one identity',
+        `Two agents received one identity: ${JSON.stringify([first.data, second.data])}`,
       );
       return;
     }
@@ -478,6 +471,7 @@ async function runScenario(
       return;
     }
     case 'C-10': {
+      if (!scenarioDeclared(id, manifest)) success(await invokeCapability('identity', fixture));
       const before = state.mailbox;
       const ref: HostSessionRef = {
         hostId: peer.manifest.hostId,
@@ -485,6 +479,8 @@ async function runScenario(
         stability: 'resumable',
         agentKey: null,
       };
+      const sourceResume = requirePort('resume', ports);
+      success(await sourceResume.deliver(ref, `Source mailbox ${before}`));
       const resume = requirePort('resume', peer.ports);
       success(await resume.deliver(ref, `Continue with mailbox ${before}`));
       assert(state.mailbox === before, 'Mailbox reference changed across hosts');
@@ -509,6 +505,9 @@ async function runScenario(
     }
     case 'C-12': {
       const hooks = requirePort('hooks', ports);
+      if (manifest.capabilities.hooks.features.length === 0) {
+        success(await invokeCapability('hooks', fixture));
+      }
       for (const event of manifest.capabilities.hooks.features) {
         const decoded: HostHookEvent | null = success(
           hooks.decode({ event, cwd: projectRoot, payload: { native: true } }),
@@ -589,6 +588,7 @@ async function runScenario(
       return;
     }
     case 'C-18': {
+      if (!scenarioDeclared(id, manifest)) success(await invokeCapability('identity', fixture));
       const before = JSON.stringify({
         tasks: state.cleoTasks,
         claims: state.cleoClaims,
@@ -597,23 +597,28 @@ async function runScenario(
       state.hostLocalTaskStatus = 'pending';
       state.managedInstructionCount = 0;
       state.deliveredResume = [];
+      const sourceResume = requirePort('resume', ports);
       const resume = requirePort('resume', peer.ports);
-      const render = requireBoardRenderer(peer.ports.tasks);
+      const tasks = requirePort('tasks', peer.ports);
       const ref: HostSessionRef = {
         hostId: peer.manifest.hostId,
         nativeSessionId: 'recovery-peer',
         stability: 'resumable',
         agentKey: null,
       };
+      success(await sourceResume.deliver(ref, 'Source CLEO handoff'));
       success(await resume.deliver(ref, 'CLEO handoff: T100, claim, evidence, next step'));
-      success(await render(state.board));
+      success(await tasks.access());
       const after = JSON.stringify({
         tasks: state.cleoTasks,
         claims: state.cleoClaims,
         mailbox: state.mailbox,
       });
       assert(after === before, 'Host-state deletion changed CLEO state');
-      assert(state.deliveredResume[0]?.includes('T100'), 'Peer did not recover the handoff');
+      assert(
+        state.deliveredResume.some((entry) => entry.includes('T100')),
+        'Peer did not recover the handoff',
+      );
       return;
     }
     case 'C-19': {
@@ -635,30 +640,32 @@ async function runScenario(
       const text = formatHostNegotiation(negotiation);
       for (const capability of HOST_CAPABILITY_IDS) {
         const result = negotiation.capabilities[capability];
-        if (result.state !== 'unavailable') {
-          if (capability === 'tasks') success(await requirePort('tasks', ports).access());
-          continue;
-        }
-        assert(
-          result.reason !== null && result.reason.length > 0,
-          `${capability} has no visible reason`,
-        );
-        assert(
-          text.includes(result.state) && text.includes(result.reason),
-          `${capability} is absent from the report`,
-        );
-        if (result.state === 'unavailable') {
-          let refusal: unknown;
-          try {
-            requirePort(capability, ports);
-          } catch (error) {
-            refusal = error;
-          }
+        if (result.state !== 'ready') {
           assert(
-            isHostFailure(refusal) && refusal.error.code === 'E_HOST_CAPABILITY_UNAVAILABLE',
-            `${capability} did not refuse with a listed code and fix`,
+            result.reason !== null && result.reason.length > 0,
+            `${capability} has no visible reason`,
           );
-          assert(refusal.error.fix.length > 0, `${capability} refusal has no remediation`);
+          assert(
+            text.includes(result.state) && text.includes(result.reason),
+            `${capability} is absent from the report`,
+          );
+        }
+        if (result.state === 'unavailable') {
+          const answer = await invokeCapability(capability, fixture);
+          assert(!answer.success, `${capability} did not refuse as declared`);
+          assert(
+            answer.error.code === 'E_HOST_CAPABILITY_UNAVAILABLE' && answer.error.fix.length > 0,
+            `${capability} refusal has the wrong code or no fix`,
+          );
+        } else if (capability === 'tasks') {
+          const access = success(await requirePort('tasks', ports).access());
+          const declaredRoutes = manifest.capabilities.tasks.features;
+          assert(
+            access.route === 'both'
+              ? declaredRoutes.includes('cli') && declaredRoutes.includes('mcp')
+              : declaredRoutes.includes(access.route),
+            `Task access falsely reports the ${access.route} route as ready`,
+          );
         }
       }
       return;

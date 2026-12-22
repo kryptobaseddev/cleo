@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -7,6 +7,10 @@ import { describe, expect, it } from 'vitest';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
 const conformanceFile =
   'packages/adapters/src/conformance/__tests__/claude-code.conformance.test.ts';
+
+if (!existsSync(resolve(root, 'packages/core/dist/tasks/affected-tests.js'))) {
+  throw new Error('CI selection proof requires the built core; run pnpm run build first');
+}
 
 describe('host conformance CI selection', () => {
   it('runs from the existing adapters project in the root vitest config', () => {

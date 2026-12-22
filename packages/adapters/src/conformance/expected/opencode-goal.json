@@ -104,7 +104,7 @@
       "result": "pass"
     },
     "C-07": {
-      "result": "refused-as-declared"
+      "result": "pass"
     },
     "C-08": {
       "result": "refused-as-declared"

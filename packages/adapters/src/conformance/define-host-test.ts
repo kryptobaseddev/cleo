@@ -9,7 +9,7 @@ import type { HostConformanceFixture, HostConformanceReport } from './types.js';
 
 /** Refuse to overwrite a checked-in expected report in CI. */
 export function assertExpectedReportUpdateAllowed(env: NodeJS.ProcessEnv): void {
-  if (env.UPDATE_HOST_CONFORMANCE === '1' && env.CI) {
+  if (env.UPDATE_HOST_CONFORMANCE === '1' && (env.CI || env.GITHUB_ACTIONS)) {
     throw new Error(
       'UPDATE_HOST_CONFORMANCE is forbidden in CI; update expected reports in the authoring PR',
     );
