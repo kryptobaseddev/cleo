@@ -1,4 +1,8 @@
-import { BUNDLED_HOST_MANIFESTS } from '@cleocode/contracts/host-plugin/index.js';
+import {
+  BUNDLED_HOST_MANIFESTS,
+  HOST_CAPABILITY_IDS,
+  type HostCapabilityId,
+} from '@cleocode/contracts/host-plugin/index.js';
 import { negotiateHostCapabilities } from '@cleocode/core/adapters/host-negotiation';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHostConformanceFixture } from '../fixture.js';
@@ -11,6 +15,18 @@ import type {
 
 const manifest = BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === 'claude-code');
 if (!manifest) throw new Error('Claude Code manifest is missing');
+
+const supportedContracts = {
+  tasks: [1],
+  evidence: [1],
+  goals: [1],
+  identity: [1],
+  presence: [1],
+  hooks: [1],
+  spawn: [1],
+  resume: [1],
+  context: [1],
+} as const;
 
 const cases: Array<{
   name: string;
@@ -96,24 +112,23 @@ describe('deliberately broken host adapters', () => {
       fixtures.push(fixture);
       if (testCase.readyTasks || testCase.readyResume) {
         const negotiation = negotiateHostCapabilities(source, {
-          supportedContracts: {
-            tasks: [1],
-            evidence: [1],
-            goals: [1],
-            identity: [1],
-            presence: [1],
-            hooks: [1],
-            spawn: [1],
-            resume: [1],
-            context: [1],
-          },
+          supportedContracts,
           probe: await fixture.plugin.probe({
             projectRoot: fixture.projectRoot,
             env: fixture.env,
             timeoutMs: 1000,
           }),
         });
-        await expect(runHostConformanceScenario('C-20', fixture, negotiation)).rejects.toThrow();
+        await expect(runHostConformanceScenario('C-20', fixture, negotiation)).rejects.toThrow(
+          testCase.readyTasks
+            ? 'Task access reports cli; declared routes require both'
+            : 'Ready resume did not deliver its handoff',
+        );
+        const control = createHostConformanceFixture(source, {});
+        fixtures.push(control);
+        await expect(
+          runHostConformanceScenario('C-20', control, negotiation),
+        ).resolves.toBeUndefined();
         return;
       }
       const report = await runHostConformance(fixture);
@@ -131,10 +146,49 @@ describe('deliberately broken host adapters', () => {
     });
   }
 
-  it('accepts an adapter that omits undeclared ports', async () => {
-    const fixture = createHostConformanceFixture(manifest, { minimalPorts: true });
+  it('accepts an adapter that omits undeclared ports and refuses each one as declared', async () => {
+    const source = BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === 'opencode-goal');
+    if (!source) throw new Error('OpenCode-Goal manifest is missing');
+    const fixture = createHostConformanceFixture(source, { minimalPorts: true });
     fixtures.push(fixture);
+    const negotiation = negotiateHostCapabilities(source, {
+      supportedContracts,
+      probe: await fixture.plugin.probe({
+        projectRoot: fixture.projectRoot,
+        env: fixture.env,
+        timeoutMs: 1000,
+      }),
+    });
+    await expect(runHostConformanceScenario('C-20', fixture, negotiation)).resolves.toBeUndefined();
+
     const report = await runHostConformance(fixture);
+    const omitted = HOST_CAPABILITY_IDS.filter(
+      (id) => source.capabilities[id].contracts.length === 0,
+    );
+    expect(omitted).toEqual([
+      'tasks',
+      'identity',
+      'presence',
+      'hooks',
+      'spawn',
+      'resume',
+      'context',
+    ]);
+    const scenarios: Partial<Record<HostCapabilityId, readonly HostConformanceScenarioId[]>> = {
+      tasks: ['C-03', 'C-04'],
+      identity: ['C-08', 'C-10'],
+      presence: ['C-11'],
+      hooks: ['C-12', 'C-13', 'C-14'],
+      spawn: ['C-15', 'C-16', 'C-17'],
+      resume: ['C-18'],
+      context: ['C-19'],
+    };
+    for (const id of omitted) {
+      expect(report.capabilities[id].state).toBe('unavailable');
+      for (const scenario of scenarios[id] ?? []) {
+        expect(report.scenarios[scenario].result).toBe('refused-as-declared');
+      }
+    }
     const failures = Object.entries(report.scenarios).filter(
       ([, scenario]) => scenario.result === 'fail',
     );

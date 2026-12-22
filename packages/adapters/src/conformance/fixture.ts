@@ -187,11 +187,14 @@ export function createScriptedHostPlugin(
   if (declared('tasks')) {
     ports.tasks = {
       access: async () => {
-        if (!manifest.capabilities.tasks.features.includes('cli')) {
+        const features = manifest.capabilities.tasks.features;
+        const cli = features.includes('cli');
+        const mcp = features.includes('mcp');
+        if (!cli && !mcp) {
           return hostRefusal(
             'E_HOST_FEATURE_MISSING',
-            'The host has no CLEO CLI route',
-            'Declare and implement the cli feature',
+            'The host has no CLEO task route',
+            'Declare and implement cli or mcp',
           );
         }
         state.hostLocalTaskStatus = 'completed';
@@ -199,7 +202,10 @@ export function createScriptedHostPlugin(
           const task = state.cleoTasks[0];
           if (task) task.status = 'completed';
         }
-        return ok({ route: 'cli' as const, cleoVersion: 'fixture-1' });
+        return ok({
+          route: cli && mcp ? ('both' as const) : cli ? ('cli' as const) : ('mcp' as const),
+          cleoVersion: 'fixture-1',
+        });
       },
       ...(manifest.capabilities.tasks.features.includes('board-view')
         ? {
