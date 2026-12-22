@@ -21,7 +21,7 @@ export async function showSession(
   params: SessionShowParams,
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions();
+  const sessions = await accessor.loadSessions({ id: params.sessionId });
 
   const session = sessions.find((s) => s.id === params.sessionId);
   if (session) {
