@@ -709,6 +709,15 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
       shasum: packed.shasum ?? null,
       gitHead: typeof packed.gitHead === 'string' ? packed.gitHead : null,
     };
+    if (!registry.gitHead) {
+      const answer = await runProcess(
+        'npm',
+        ['view', `agentmbx@${fixtureVersion}`, 'gitHead', '--json'],
+        { env, timeoutMs: 30000 },
+      );
+      const gitHead = JSON.parse(answer.stdout);
+      if (typeof gitHead === 'string') registry.gitHead = gitHead;
+    }
     if (!registry.integrity && !registry.shasum) {
       throw new Error(`npm returned no package integrity for agentmbx@${fixtureVersion}`);
     }

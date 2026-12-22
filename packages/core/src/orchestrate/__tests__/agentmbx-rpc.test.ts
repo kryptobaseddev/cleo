@@ -358,6 +358,41 @@ describe('AgentMBX MBXRPC1 client', () => {
     }
   });
 
+  it('fails a blocked pool when socket drain never arrives', async () => {
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      socket.pause();
+      return undefined;
+    }, true);
+    try {
+      const results = await Promise.allSettled(
+        Array.from({ length: 17 }, (_, index) =>
+          server.client.call({
+            verb: 'send',
+            args: { body: 'x'.repeat(600_000), idempotency_key: `blocked-${index}` },
+            timeoutMs: 50,
+          }),
+        ),
+      );
+      const errors = results.map((result) => {
+        expect(result.status).toBe('rejected');
+        if (result.status !== 'rejected') throw new Error('expected a blocked-pool failure');
+        return result.reason as MbxRpcTransportError;
+      });
+      expect(errors.some((error) => error.message.includes('drain timed out'))).toBe(true);
+      expect(errors.some((error) => !error.requestSent)).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('preserves daemon error codes and write outcomes', async () => {
     const server = await fixture((request) => ({
       v: 1,

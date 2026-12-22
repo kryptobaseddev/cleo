@@ -278,7 +278,9 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
     input: Buffer;
     connected: boolean;
     connectTimer: NodeJS.Timeout | undefined;
+    connectTimeoutMs: number | undefined;
     blocked: boolean;
+    blockedTimer: NodeJS.Timeout | undefined;
     invalidating: boolean;
     closed: boolean;
   }
@@ -312,7 +314,13 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
       pool.pending.set(pending.id, pending);
       pending.requestSent = true;
       startTimer(pool, pending);
-      if (!pool.socket.write(pending.line)) pool.blocked = true;
+      if (!pool.socket.write(pending.line)) {
+        pool.blocked = true;
+        pool.blockedTimer ??= setTimeout(
+          () => failPool(pool, 'socket write drain timed out'),
+          pending.deadline + RPC_GRACE_MS,
+        );
+      }
     }
   };
   const finish = (pool: Pool, pending: Pending, error?: Error, result?: MbxRpcResult) => {
@@ -328,6 +336,7 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
     if (pool.closed) return;
     pool.closed = true;
     clearTimeout(pool.connectTimer);
+    clearTimeout(pool.blockedTimer);
     if (pooled === pool) pooled = null;
     for (const pending of [...pool.pending.values(), ...pool.queue]) {
       clearTimeout(pending.timer);
@@ -352,7 +361,9 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
       input: Buffer.alloc(0),
       connected: false,
       connectTimer: undefined,
+      connectTimeoutMs: defaultTimeout,
       blocked: false,
+      blockedTimer: undefined,
       invalidating: false,
       closed: false,
     };
@@ -366,9 +377,12 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
       clearTimeout(pool.connectTimer);
       pool.socket.unref();
       pool.connected = true;
+      pool.connectTimeoutMs = undefined;
       pump(pool);
     });
     pool.socket.on('drain', () => {
+      clearTimeout(pool.blockedTimer);
+      pool.blockedTimer = undefined;
       pool.blocked = false;
       pump(pool);
     });
@@ -399,7 +413,10 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
           }
           const pending = pool.pending.get(value['id']);
           if (!pending) {
-            if (pool.expired.delete(value['id'])) continue;
+            if (pool.expired.delete(value['id'])) {
+              parseResponse(encoded, value['id']);
+              continue;
+            }
             throw new Error('AgentMBX RPC returned an unknown correlation id'); // @sync-invariant none:input-shape unknown pooled correlation ids invalidate the connection without a CLEO mutation
           }
           const result = parseResponse(encoded, pending.id);
@@ -438,6 +455,14 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         resolve,
         reject,
       };
+      if (!pool.connected && deadline < (pool.connectTimeoutMs ?? defaultTimeout)) {
+        pool.connectTimeoutMs = deadline;
+        clearTimeout(pool.connectTimer);
+        pool.connectTimer = setTimeout(
+          () => failPool(pool, 'connection timed out'),
+          deadline + RPC_GRACE_MS,
+        );
+      }
       pool.queue.push(pending);
       pump(pool);
     });
