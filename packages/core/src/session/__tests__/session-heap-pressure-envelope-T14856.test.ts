@@ -142,7 +142,7 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
   });
 
   it.skipIf(!existsSync(BIN))(
-    'CLI: find and show succeed when unrelated history exceeds heap headroom (T14686)',
+    'CLI: find and show succeed while an unbounded gc dry run reports heap pressure (T14686)',
     async () => {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
       await closeAllDatabases();
@@ -155,6 +155,7 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
       const home = join(tempDir, 'home');
       mkdirSync(home, { recursive: true });
       for (const args of [
+        ['session', 'gc', '--dry-run'],
         ['session', 'find'],
         ['session', 'show', 'ses_t14856_cli_0003'],
       ]) {
@@ -166,6 +167,13 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
         });
         const out = (run.stdout ?? '') + (run.stderr ?? '');
         expect(run.signal, out).toBeNull();
+        if (args[1] === 'gc') {
+          expect(run.status, out).not.toBe(0);
+          expect(out).toContain('E_HEAP_PRESSURE');
+          expect(out).toContain('cleo session archive');
+          expect(out).not.toContain('E_NOT_INITIALIZED');
+          continue;
+        }
         expect(run.status, out).toBe(0);
         const result = JSON.parse(run.stdout);
         expect(result.success).toBe(true);
