@@ -141,3 +141,32 @@ export interface TaskV1BodyContent {
   /** Opaque Nexus-issued compact JWS authorizing this intent. */
   mutation_grant?: string;
 }
+
+/** Current provider-neutral task coordination conformance version. */
+export const TASK_V1_CONFORMANCE_VERSION = 1;
+
+/** Shared adversarial scenarios every harness must pass without live model access. */
+export const TASK_V1_CONFORMANCE_SCENARIOS = [
+  'identity-continuity',
+  'authorized-completion',
+  'replay-protection',
+  'stale-epoch',
+  'crash-recovery',
+  'handoff',
+  'unauthenticated-sender',
+] as const;
+
+/** One scenario in the shared task coordination suite. */
+export type TaskV1ConformanceScenario = (typeof TASK_V1_CONFORMANCE_SCENARIOS)[number];
+
+/** Deterministic report for one offline harness conformance run. */
+export interface TaskV1HarnessConformanceReport {
+  /** Report schema and version. */
+  schema: 'cleo.task-v1-harness-conformance/v1';
+  /** Harness adapter implementation under test. */
+  harness: 'claude-code' | 'opencode';
+  /** Outcome of each shared scenario. */
+  scenarios: Partial<Record<TaskV1ConformanceScenario, 'pass' | 'fail'>>;
+  /** Live CLI/model depth is separately authorized and never implied by this report. */
+  live: { status: 'not-run'; reason: string };
+}
