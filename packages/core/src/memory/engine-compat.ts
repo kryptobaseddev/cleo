@@ -679,7 +679,8 @@ export function memoryFindLimit(limit: number | undefined): number | undefined {
  *
  * The project brain, the docs store, the main brain and lessons each return up
  * to `limit` hits, so a broad term came back several limits long, in source
- * order. Titles with the complete phrase win, followed by word coverage (a stable
+ * order. Formal decisions take precedence over decision observations.
+ * Within a tier, whole title phrases win, followed by word coverage (a stable
  * sort, so each source's own relevance order breaks ties, and a main-brain hit
  * that names the query still outranks a project hit that does not), then cut
  * to `limit` with a notice saying how to see the rest.
@@ -704,11 +705,19 @@ export function rankAndCapFindHits(
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };
+  // T15449: evidence can corroborate a decision, never displace it. Apply
+  // this before the cross-store cap, including project vs owner ties. Leave
+  // the ranking of ordinary searches without decision observations intact.
+  const hasEvidence = hits.some((hit) => hit.observationType === 'decision');
+  const formal = (hit: BrainCompactHit) => Number(hasEvidence && hit.type === 'decision');
   const ranked = hits
     .map((hit, index) => ({ hit, index, score: score(hit) }))
     .sort(
       (a, b) =>
-        Number(!!a.hit.partial) - Number(!!b.hit.partial) || b.score - a.score || a.index - b.index,
+        formal(b.hit) - formal(a.hit) ||
+        Number(!!a.hit.partial) - Number(!!b.hit.partial) ||
+        b.score - a.score ||
+        a.index - b.index,
     )
     .map((r) => r.hit);
   // T15296: a long run of project documents can bury a current owner rule

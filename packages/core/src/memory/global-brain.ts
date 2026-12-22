@@ -156,7 +156,8 @@ export async function storeGlobalDecision(params: {
 
 /**
  * Search current owner observations and decisions for all literal query terms.
- * Terms may span the title and body. Prefer title phrases and then complete
+ * Terms may span the title and body. In decision searches, rank formal records
+ * before decision observations. Then prefer title phrases and complete
  * title matches before applying the source limit, so recent body-only noise
  * cannot displace a matching rule before the project and owner hits are merged.
  *
@@ -250,7 +251,8 @@ function matchEntries(
         SELECT 1 FROM terms WHERE coalesce(title, '') NOT LIKE pattern ESCAPE '\\'
           AND coalesce(body, '') NOT LIKE pattern ESCAPE '\\'
       )
-    ORDER BY (title LIKE $phrase ESCAPE '\\') DESC,
+    ORDER BY (kind = 'decision-observation') ASC,
+      (title LIKE $phrase ESCAPE '\\') DESC,
       (title LIKE $first ESCAPE '\\' AND NOT EXISTS (
         SELECT 1 FROM terms WHERE title NOT LIKE pattern ESCAPE '\\'
       )) DESC, created_at DESC, id DESC

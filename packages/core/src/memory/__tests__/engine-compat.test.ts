@@ -720,6 +720,45 @@ describe('capture bound context', () => {
       });
     });
 
+    it.each([
+      'project',
+      'global',
+    ] as const)('preserves a %s owner decision ahead of newer exact-title evidence at limit one', async (scope) => {
+      const decision = 'Keep the release gate';
+      const stored = await memoryDecisionStore(
+        { scope, decision, rationale: query, confirmationState: 'accepted', decidedBy: 'owner' },
+        project,
+      );
+      expect(stored.success).toBe(true);
+      // An exact title would otherwise beat the body-only match. Two owner
+      // observations also fill the entire global pool before the final cut.
+      for (const [i, source] of (['project', 'global', 'global'] as const).entries()) {
+        const id = await capture({
+          scope: source,
+          type: 'decision',
+          title: query,
+          text: `Pending handover note ${i} for T4247.`,
+        });
+        (await native(source))
+          .prepare('UPDATE brain_observations SET created_at = ? WHERE id = ?')
+          .run('2099-01-01 00:00:00', id);
+      }
+      if (scope === 'project') {
+        expect(await memoryDecisionFind({ query, limit: 1 }, project)).toMatchObject({
+          data: { decisions: [{ decision }], total: 1 },
+        });
+      }
+      for (const compact of [false, true]) {
+        expect(await memoryFind({ ...typed, limit: 1, compact }, project)).toMatchObject({
+          data: { results: [{ type: 'decision', ...(scope === 'global' ? { scope } : {}) }] },
+        });
+      }
+      const all = await memoryFind({ ...typed, limit: 4 }, project);
+      expect(all).toMatchObject({
+        data: { results: [{ type: 'decision' }, evidence, evidence, evidence] },
+      });
+    });
+
     it('includes owner evidence in both-brain search once, keeping project filters local', async () => {
       const id = await capture({
         text: 'T4247 handover owner rule.',
