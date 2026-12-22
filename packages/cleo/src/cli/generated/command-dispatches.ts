@@ -379,7 +379,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'tree',
     description: 'Task hierarchy tree visualization',
-    dispatches: [],
+    dispatches: ['tasks.tree'],
     load: async () => (await import('../commands/deps.js')).treeCommand as CommandDef,
   },
   {

@@ -50,9 +50,9 @@ import type {
   TaskMutationEnvelope,
   TaskMutationWarning,
   TaskPlanResult,
-  TaskTreeNode,
   TaskView,
 } from '../tasks/index.js';
+import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -392,22 +392,10 @@ export interface TaskShowAcRowEntry {
   text: string;
 }
 
-// tasks.tree dispatch params (with optional withBlockers flag — dispatch alias)
-export interface TasksTreeDispatchParams {
-  taskId?: string;
-  withBlockers?: boolean;
-}
-/**
- * Result of `tasks.tree` — the hierarchical task tree.
- *
- * @task T1703
- */
-export interface TasksTreeDispatchResult {
-  /** Hierarchical tree of task nodes. */
-  tree: TaskTreeNode[];
-  /** Total number of nodes (tasks) in the tree. */
-  totalNodes: number;
-}
+/** The dispatch operation takes a root. Use core taskTree for the legacy nested tree. */
+export type TasksTreeDispatchParams = TasksTreeParamsInput;
+/** A bounded page of descendants with containment edges and one-based depth. */
+export type TasksTreeDispatchResult = WorkGraphTreeResult;
 
 // tasks.blockers dispatch params (with optional analyze/limit)
 export interface TasksBlockersQueryParams {
