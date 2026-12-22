@@ -5493,6 +5493,7 @@ export type MutateTasksUpdateData = {
         phase?: string;
         notes?: string;
         checkpointPr?: number;
+        checkpointTask?: string;
         checkpointBlockers?: Array<string>;
         labels?: Array<string>;
         addLabels?: Array<string>;

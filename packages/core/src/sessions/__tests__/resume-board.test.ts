@@ -1497,6 +1497,181 @@ describe('project anchors beyond recent sessions', () => {
       }
     };
 
+    describe('T15506 task checkpoints', () => {
+      const save = async (checkpointTask = 'T9005') => {
+        const { updateTask } = await import('../../tasks/update.js');
+        return updateTask(
+          {
+            taskId: 'T9001',
+            checkpointTask,
+            notes: saved.savedNextAction,
+            checkpointBlockers: saved.blockers,
+          },
+          root,
+        );
+      };
+      beforeEach(() => {
+        note('T9001', 'Historical');
+        queue();
+      });
+
+      it('recovers an unclaimed sibling outside the roots, all holds and the exact revision', async () => {
+        const { task } = await save();
+        const board = await read();
+        expect(board.handoff).toEqual({
+          success: true,
+          data: {
+            kind: 'task',
+            sourceTaskIds: ['T9001', 'T9005'],
+            taskStatus: 'pending',
+            taskUpdatedAt: AT,
+            savedNextAction: saved.savedNextAction,
+            blockers: saved.blockers,
+          },
+        });
+        expect(board.authority).toBe('evidence-only');
+        expect(board.prCheck.state).toBe('unchecked');
+        expect(board.recheckCursor).toBeTruthy();
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        for (const latest of await previews()) {
+          expect(latest?.text).toContain('T9005');
+          expect(latest?.text).not.toContain('0 open');
+          expect(latest?.lead?.params).toEqual({ lead: true });
+          expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        }
+        const original = task.notes?.at(-1);
+        if (!original) throw Error('Missing saved action');
+        note('T9001', original.replace('Check receipt', 'Skip receipt'));
+        await refused();
+        note('T9001', original);
+        const db = getNativeTasksDb(root)!;
+        db.prepare("UPDATE tasks_tasks SET updated_at=? WHERE id='T9005'").run(FUTURE);
+        expect((await refused()).recheckCursor).not.toBe(board.recheckCursor);
+        await expectHistorical();
+      });
+
+      it('shares exact task evidence under the byte ceiling without losing other roots', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        const extra = 'q'.repeat(2700);
+        note('T9003', extra);
+        const action = 'Review the board.\n' + 'Δ'.repeat(1060);
+        const { task } = await updateTask(
+          {
+            taskId: 'T9001',
+            checkpointTask: 'T9005',
+            notes: action,
+            checkpointBlockers: saved.blockers,
+          },
+          root,
+        );
+        const board = await read();
+        const parts = board.roots[0]?.noteParts;
+        if (!parts || !board.handoff.success) throw Error('Expected lossless shared action');
+        expect(parts.prefix + JSON.stringify(board.handoff.data) + parts.suffix).toBe(
+          task.notes?.at(-1),
+        );
+        expect(board.handoff.data.savedNextAction).toBe(action);
+        expect(board.roots[2]?.note).toBe(extra);
+        expect(board.recheckCursor).toBeTruthy();
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      });
+
+      it('never downgrades mixed inputs or an out-of-date write to a plain note', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        const input = { taskId: 'T9001', checkpointTask: 'T9005', notes: 'Review' };
+        await expect(updateTask({ ...input, checkpointPr: 430 }, root)).rejects.toThrow(
+          /checkpoint/i,
+        );
+        await expect(updateTask({ ...input, status: 'active' }, root)).rejects.toThrow(
+          /checkpoint/i,
+        );
+        await expect(updateTask({ ...input, expectedUpdatedAt: PAST }, root)).rejects.toThrow();
+        expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
+      });
+
+      it('rejects missing, terminal, related and live claimed targets with no note write', async () => {
+        const db = getNativeTasksDb(root)!;
+        db.prepare(
+          "UPDATE tasks_tasks SET type='subtask', parent_id='T9001' WHERE id='T9005'",
+        ).run();
+        db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(FUTURE);
+        for (const id of ['T9001', 'T9000', 'T9005', 'T9006', 'T99999999', 'T9002']) {
+          await expect(save(id)).rejects.toThrow(/checkpoint/i);
+        }
+        expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
+      });
+
+      it('refuses a later claim, status change and replaced, ambiguous or nonempty queue', async () => {
+        await save();
+        const db = getNativeTasksDb(root)!;
+        db.prepare(
+          "UPDATE tasks_tasks SET claimed_by_session='ses_live',lease_expires_at=? WHERE id='T9005'",
+        ).run(FUTURE);
+        await refused();
+        db.prepare(
+          "UPDATE tasks_tasks SET claimed_by_session=NULL,lease_expires_at=NULL,status='blocked' WHERE id='T9005'",
+        ).run();
+        await refused();
+        db.prepare("UPDATE tasks_tasks SET status='pending' WHERE id='T9005'").run();
+        expect((await read()).handoff.success).toBe(true);
+        note('T9002', JSON.stringify({ openPRs: [], updated: true }));
+        await refused();
+        queue(pr);
+        await refused();
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        queue();
+        note('T9003', JSON.stringify({ openPRs: [] }));
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+      });
+
+      it('leaves an undeclared queue unchecked and requires a complete live empty list on request', async () => {
+        note('T9002', 'No queue declaration');
+        await save();
+        const train = await import('../../tasks/merge-train.js');
+        const gh = vi.spyOn(train, 'runMergeTrainGh');
+        const live = () => readResumeLead(root, false, true);
+        try {
+          expect((await read()).prCheck.state).toBe('unchecked');
+          for (const latest of await previews()) expect(latest?.text).not.toContain('0 open');
+          expect(gh).not.toHaveBeenCalled();
+          for (const nodes of [[], [{ number: 430, headRefOid: head }]]) {
+            gh.mockResolvedValueOnce(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    id: 'repo',
+                    pullRequests: {
+                      totalCount: nodes.length,
+                      pageInfo: { hasNextPage: false },
+                      nodes,
+                    },
+                  },
+                },
+              }),
+            );
+            const board = await live();
+            expect(board.handoff.success).toBe(nodes.length === 0);
+            if (nodes.length) expect(board.recheckCursor).toBeNull();
+          }
+          gh.mockResolvedValueOnce(
+            JSON.stringify({
+              data: {
+                repository: {
+                  id: 'repo',
+                  pullRequests: { totalCount: 1, pageInfo: { hasNextPage: true }, nodes: [] },
+                },
+              },
+            }),
+          );
+          expect((await live()).handoff.success).toBe(false);
+          gh.mockRejectedValueOnce(new Error('down'));
+          expect((await live()).handoff.success).toBe(false);
+        } finally {
+          gh.mockRestore();
+        }
+      });
+    });
+
     it('T15502 batches eight anchor verdict reads and skips them for the passive lead view', async () => {
       const ids = Array.from({ length: 8 }, (_, i) => 'T' + (9000 + i));
       writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ids }));

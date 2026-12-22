@@ -55,7 +55,7 @@ import type {
   UnownedClaimsReport,
 } from '@cleocode/contracts';
 import type {
-  ResumeLeadHandoff,
+  ResumeLeadCheckpoint,
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
@@ -685,10 +685,13 @@ function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, Lea
   return { notes, manifest: a.sha256 };
 }
 
-/** Capture a project checkpoint only for the declared continuation and a distinct open root. */
+/** Capture a checkpoint on the declared continuation, bound to separate project evidence. */
 export async function prepareLeadCheckpoint(
   projectRoot: string,
-  input: Pick<TasksUpdateQueryParams, 'taskId' | 'notes' | 'checkpointPr' | 'checkpointBlockers'>,
+  input: Pick<
+    TasksUpdateQueryParams,
+    'taskId' | 'notes' | 'checkpointPr' | 'checkpointTask' | 'checkpointBlockers'
+  >,
 ) {
   const pages = new Map<string, LeadPage | null>();
   const a = await readProjectAnchors(projectRoot, nativeDb(projectRoot), claimClockNow(), pages);
@@ -776,7 +779,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
-    handoff: engineError<ResumeLeadHandoff>('E_VALIDATION', 'Incomplete evidence.', {
+    handoff: engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Incomplete evidence.', {
       fix: 'Refresh and verify all lead sources.',
     }),
     guidance:
@@ -886,18 +889,26 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     return Buffer.byteLength(JSON.stringify(board)) <= 8192 ? board : null;
   };
   const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
-  if (
-    live &&
-    typed.success &&
-    !live.nodes.some(
-      (pr) => pr.number === typed.data.prNumber && pr.headRefOid === typed.data.revisionSha,
-    )
-  ) {
-    // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
-    result.handoff = engineError('E_VALIDATION', 'PR head not open.', {
-      fix: 'Refresh PR and lead notes.',
-    });
-    return result;
+  if (live && typed.success) {
+    const saved = typed.data;
+    const task = 'kind' in saved;
+    if (
+      task
+        ? live.nodes.length > 0
+        : !live.nodes.some(
+            (pr) => pr.number === saved.prNumber && pr.headRefOid === saved.revisionSha,
+          )
+    ) {
+      // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
+      result.handoff = engineError(
+        'E_VALIDATION',
+        task ? 'PR queue no longer empty.' : 'PR head not open.',
+        {
+          fix: 'Refresh PR and lead notes.',
+        },
+      );
+      return result;
+    }
   }
   const complete = fit(typed);
   if (complete) return complete;
