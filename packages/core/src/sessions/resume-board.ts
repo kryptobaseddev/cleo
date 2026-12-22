@@ -1303,6 +1303,7 @@ export async function readResumeEpicPage(
   const key = /^epics\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}$/.exec(cursor)?.[1];
   if (!key || state !== undefined || gitCursor !== undefined || gitPage || prs || mbx)
     return fail(
+      // @sync-invariant none:input-shape Reject malformed or mixed epic selectors before opening the store.
       'E_VALIDATION',
       'Pass an epic cursor without task filters, Git paging or live sources.',
     );
@@ -1316,6 +1317,7 @@ export async function readResumeEpicPage(
   );
   if (previous !== cursor)
     return fail(
+      // @sync-invariant none:local-only An epic page is read-only. A changed order requires a fresh board.
       'E_CURSOR_STALE',
       'The epic cursor does not match this project or the current epic order.',
     );
