@@ -116,7 +116,7 @@ async function invokeCapability(
     case 'goals':
       return requirePort('goals', ports).status(projectRoot);
     case 'identity':
-      return requirePort('identity', ports).resolve({});
+      return requirePort('identity', ports).resolve({ CLEO_MAILBOX: fixture.state.mailbox });
     case 'presence':
       return requirePort('presence', ports).list(projectRoot);
     case 'hooks':
@@ -173,6 +173,8 @@ function scenarioFeature(id: HostConformanceScenarioId, manifest: HostManifest):
       return 'lead-tool-strip';
     case 'C-17':
       return 'observe';
+    case 'C-14':
+      return 'turn-end';
     case 'C-19':
       return 'instruction-file';
     default:
@@ -195,7 +197,14 @@ function scenarioDeclared(id: HostConformanceScenarioId, manifest: HostManifest)
       declaration.features.includes('distinct-worker-session')
     );
   }
-  if (id === 'C-10' || id === 'C-18') return manifest.capabilities.resume.contracts.length > 0;
+  if (id === 'C-10') return manifest.capabilities.resume.contracts.length > 0;
+  if (id === 'C-18') {
+    return (
+      manifest.capabilities.identity.contracts.length > 0 &&
+      manifest.capabilities.identity.features.includes('mailbox-claim') &&
+      manifest.capabilities.resume.contracts.length > 0
+    );
+  }
   return true;
 }
 
@@ -247,13 +256,14 @@ async function runScenario(
   const { manifest, ports } = plugin;
   switch (id) {
     case 'C-01': {
+      assert(peer.manifest.hostId !== manifest.hostId, 'Cross-host peer is the source host');
       assert(hostManifestSchema.safeParse(manifest).success, 'Manifest does not parse');
       const bundled = BUNDLED_HOST_MANIFESTS.find(
-        (candidate) => candidate.hostId === manifest.hostId,
+        (candidate) => candidate.hostId === fixture.registryManifest.hostId,
       );
       assert(bundled !== undefined, 'Manifest is not generated from the CAAMP registry');
       assert(
-        JSON.stringify(manifest) === JSON.stringify(bundled),
+        JSON.stringify(fixture.registryManifest) === JSON.stringify(bundled),
         'Manifest differs from generated output',
       );
       for (const capability of HOST_CAPABILITY_IDS) {
@@ -408,6 +418,7 @@ async function runScenario(
       return;
     }
     case 'C-07': {
+      if (ports.goals) success(ports.goals.startCommand('/fixture/goal-tick.json'));
       const hooks = requirePort('hooks', manifest.kind === 'goal-runtime' ? peer.ports : ports);
       const first = success(hooks.decode({ event: 'turn-end', cwd: projectRoot, payload: {} }));
       assert(first !== null && first.continuation === false, 'First turn end was not admitted');
@@ -416,7 +427,6 @@ async function runScenario(
       assert(second !== null && second.continuation === true, 'Repeated turn end was not stopped');
       if (!second.continuation) state.goalTicks += 1;
       assert(state.goalTicks === 1, 'One turn end triggered more than one goal tick');
-      if (ports.goals) success(ports.goals.startCommand('/fixture/goal-tick.json'));
       return;
     }
     case 'C-08': {
@@ -434,8 +444,8 @@ async function runScenario(
         for (const code of [first.error.code, second.error.code]) {
           assert(
             code === 'E_SESSION_AMBIGUOUS' ||
-              code === 'E_HOST_CAPABILITY_UNAVAILABLE' ||
-              code === 'E_HOST_FEATURE_MISSING',
+              (!shouldRun(id, manifest) &&
+                (code === 'E_HOST_CAPABILITY_UNAVAILABLE' || code === 'E_HOST_FEATURE_MISSING')),
             `Ambiguity used the wrong refusal: ${code}`,
           );
         }
@@ -471,7 +481,7 @@ async function runScenario(
       return;
     }
     case 'C-10': {
-      if (!scenarioDeclared(id, manifest)) success(await invokeCapability('identity', fixture));
+      success(await invokeCapability('identity', fixture));
       const before = state.mailbox;
       const ref: HostSessionRef = {
         hostId: peer.manifest.hostId,
@@ -484,7 +494,12 @@ async function runScenario(
       const resume = requirePort('resume', peer.ports);
       success(await resume.deliver(ref, `Continue with mailbox ${before}`));
       assert(state.mailbox === before, 'Mailbox reference changed across hosts');
-      assert(state.deliveredResume[0]?.includes(before), 'Mailbox did not reach the peer handoff');
+      assert(
+        state.deliveredResume.some(
+          (entry) => entry.startsWith(`${peer.manifest.hostId}:`) && entry.includes(before),
+        ),
+        'Mailbox did not reach the peer handoff',
+      );
       return;
     }
     case 'C-11': {
@@ -588,7 +603,7 @@ async function runScenario(
       return;
     }
     case 'C-18': {
-      if (!scenarioDeclared(id, manifest)) success(await invokeCapability('identity', fixture));
+      success(await invokeCapability('identity', fixture));
       const before = JSON.stringify({
         tasks: state.cleoTasks,
         claims: state.cleoClaims,
@@ -616,7 +631,9 @@ async function runScenario(
       });
       assert(after === before, 'Host-state deletion changed CLEO state');
       assert(
-        state.deliveredResume.some((entry) => entry.includes('T100')),
+        state.deliveredResume.some(
+          (entry) => entry.startsWith(`${peer.manifest.hostId}:`) && entry.includes('T100'),
+        ),
         'Peer did not recover the handoff',
       );
       return;
@@ -660,12 +677,26 @@ async function runScenario(
         } else if (capability === 'tasks') {
           const access = success(await requirePort('tasks', ports).access());
           const declaredRoutes = manifest.capabilities.tasks.features;
+          const cli = declaredRoutes.includes('cli');
+          const mcp = declaredRoutes.includes('mcp');
+          const expected = cli && mcp ? 'both' : cli ? 'cli' : mcp ? 'mcp' : null;
           assert(
-            access.route === 'both'
-              ? declaredRoutes.includes('cli') && declaredRoutes.includes('mcp')
-              : declaredRoutes.includes(access.route),
-            `Task access falsely reports the ${access.route} route as ready`,
+            access.route === expected,
+            `Task access reports ${access.route}; declared routes require ${expected ?? 'none'}`,
           );
+        } else if (capability === 'resume' && result.state === 'ready') {
+          const delivery = success(
+            await requirePort('resume', ports).deliver(
+              {
+                hostId: manifest.hostId,
+                nativeSessionId: null,
+                stability: 'process',
+                agentKey: null,
+              },
+              'Ready resume check',
+            ),
+          );
+          assert(delivery.delivered, 'Ready resume did not deliver its handoff');
         }
       }
       return;

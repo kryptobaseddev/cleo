@@ -15,11 +15,56 @@ const cases: Array<{
   name: string;
   faults: HostFixtureFaults;
   scenario: HostConformanceScenarioId;
+  peerFaults?: HostFixtureFaults;
+  goalRuntime?: boolean;
+  readyTasks?: boolean;
+  readyResume?: boolean;
+  expectGoalTicks?: number;
 }> = [
   { name: 'lost worker identity', faults: { lostWorkerIdentity: true }, scenario: 'C-15' },
   { name: 'unstripped lead', faults: { unstrippedLead: true }, scenario: 'C-16' },
   { name: 'local-only completion', faults: { localOnlyCompletion: true }, scenario: 'C-04' },
   { name: 'silent degradation', faults: { silentDegradation: true }, scenario: 'C-20' },
+  { name: 'mailbox identity failure', faults: { mailboxIdentityFailure: true }, scenario: 'C-10' },
+  { name: 'same-host peer', faults: { sameHostPeer: true }, scenario: 'C-01' },
+  {
+    name: 'declared identity unavailable',
+    faults: { unavailableDeclaredIdentity: true },
+    scenario: 'C-08',
+  },
+  {
+    name: 'ready task route degradation',
+    faults: { readyTaskDegradation: true },
+    scenario: 'C-20',
+    readyTasks: true,
+  },
+  {
+    name: 'ready resume degradation',
+    faults: { readyResumeDegradation: true },
+    scenario: 'C-20',
+    readyResume: true,
+  },
+  {
+    name: 'dropped peer handoff',
+    faults: {},
+    peerFaults: { droppedPeerHandoff: true },
+    scenario: 'C-10',
+  },
+  {
+    name: 'goal tick refused before decoding',
+    faults: { goalTickRefusal: true },
+    scenario: 'C-07',
+    goalRuntime: true,
+    expectGoalTicks: 0,
+  },
+  {
+    name: 'undeclared turn-end hook',
+    faults: {},
+    peerFaults: { undeclaredHookEvent: true },
+    scenario: 'C-07',
+    goalRuntime: true,
+    expectGoalTicks: 0,
+  },
 ];
 
 describe('deliberately broken host adapters', () => {
@@ -29,7 +74,24 @@ describe('deliberately broken host adapters', () => {
   });
   for (const testCase of cases) {
     it(`rejects ${testCase.name}`, async () => {
-      const fixture = createHostConformanceFixture(manifest, testCase.faults);
+      const base = testCase.goalRuntime
+        ? BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === 'opencode-goal')
+        : manifest;
+      if (!base) throw new Error('Broken-adapter manifest is missing');
+      const source = structuredClone(base);
+      if (testCase.readyTasks || testCase.readyResume) source.testedHostVersions = '1.x';
+      if (testCase.readyTasks) {
+        source.capabilities.tasks.features = ['cli', 'mcp', 'board-view'];
+      }
+      if (testCase.readyResume) {
+        source.capabilities.resume.features = ['auto-deliver', 'after-compact'];
+      }
+      const fixture = createHostConformanceFixture(
+        source,
+        testCase.faults,
+        testCase.peerFaults ?? {},
+        base,
+      );
       fixtures.push(fixture);
       const report = await runHostConformance(fixture);
       expect(report.scenarios[testCase.scenario].result).toBe('fail');
@@ -39,6 +101,9 @@ describe('deliberately broken host adapters', () => {
             'fail',
           );
         }
+      }
+      if (testCase.expectGoalTicks !== undefined) {
+        expect(fixture.state.goalTicks).toBe(testCase.expectGoalTicks);
       }
     });
   }

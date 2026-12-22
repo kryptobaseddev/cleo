@@ -171,7 +171,13 @@ export function createScriptedHostPlugin(
   faults: HostFixtureFaults = {},
 ): HostPlugin {
   const manifest = structuredClone(sourceManifest);
+  if (faults.undeclaredHookEvent) {
+    manifest.capabilities.hooks.features = manifest.capabilities.hooks.features.filter(
+      (feature) => feature !== 'turn-end',
+    );
+  }
   let turnEndSeen = false;
+  let mailboxIdentityFailed = false;
   const ports: Partial<HostPorts> = unavailablePorts();
   const active = manifest.lifecycle === 'active';
   const declared = (id: keyof HostPorts): boolean =>
@@ -249,20 +255,68 @@ export function createScriptedHostPlugin(
               'The goal runtime has no status surface',
               'Declare and implement goal status',
             ),
-      startCommand: (contractPath) =>
-        manifest.capabilities.goals.features.includes('continuation')
-          ? ok(`cleo-goal run --contract ${contractPath}`)
-          : hostRefusal(
+      startCommand: (contractPath) => {
+        if (!manifest.capabilities.goals.features.includes('continuation')) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            'The goal runtime has no continuation support',
+            'Declare and implement goal continuation',
+          );
+        }
+        if (contractPath.endsWith('goal-tick.json')) {
+          if (faults.goalTickRefusal) {
+            return hostRefusal(
+              'E_HOST_OPERATION_FAILED',
+              'The goal tick was refused',
+              'Inspect the goal runtime before retrying',
+            );
+          }
+          if (!manifest.capabilities.goals.features.includes('turn-end-tick')) {
+            return hostRefusal(
               'E_HOST_FEATURE_MISSING',
-              'The goal runtime has no continuation support',
-              'Declare and implement goal continuation',
-            ),
+              'The goal runtime has no turn-end tick',
+              'Declare and implement turn-end-tick',
+            );
+          }
+        }
+        return ok(`cleo-goal run --contract ${contractPath}`);
+      },
     };
   }
   if (declared('identity')) {
     ports.identity = {
       resolve: async (env) => {
         const features = manifest.capabilities.identity.features;
+        if (faults.unavailableDeclaredIdentity && env.CLEO_AGENT_KEY) {
+          return hostRefusal(
+            'E_HOST_CAPABILITY_UNAVAILABLE',
+            'The declared identity capability is unavailable',
+            'Restore the declared identity capability',
+          );
+        }
+        if (env.CLEO_MAILBOX) {
+          if (faults.mailboxIdentityFailure && !mailboxIdentityFailed) {
+            mailboxIdentityFailed = true;
+            return hostRefusal(
+              'E_HOST_OPERATION_FAILED',
+              'Mailbox identity resolution failed',
+              'Retry mailbox identity resolution',
+            );
+          }
+          if (!features.includes('mailbox-claim')) {
+            return hostRefusal(
+              'E_HOST_FEATURE_MISSING',
+              'The host has no mailbox claim',
+              'Declare and implement mailbox-claim',
+            );
+          }
+          return ok({
+            hostId: manifest.hostId,
+            nativeSessionId: null,
+            stability: 'process' as const,
+            agentKey: null,
+          });
+        }
         if (!features.includes('native-session-id')) {
           return hostRefusal(
             'E_SESSION_AMBIGUOUS',
@@ -342,6 +396,13 @@ export function createScriptedHostPlugin(
             'E_HOST_FEATURE_MISSING',
             'The host has no declared hook events',
             'Declare a native hook event before decoding',
+          );
+        }
+        if (!(manifest.capabilities.hooks.features as readonly string[]).includes(native.event)) {
+          return hostRefusal(
+            'E_HOST_FEATURE_MISSING',
+            `The host has no ${native.event} hook`,
+            `Declare and implement ${native.event}`,
           );
         }
         const event = hookEvent(manifest, native);
@@ -434,9 +495,14 @@ export function createScriptedHostPlugin(
   if (declared('resume')) {
     ports.resume = {
       deliver: async (_ref, text) => {
-        state.deliveredResume.push(text);
+        if (faults.droppedPeerHandoff && text.startsWith('Continue with mailbox')) {
+          return ok({ delivered: true, via: 'scripted-native-resume' });
+        }
+        state.deliveredResume.push(`${manifest.hostId}:${text}`);
         return ok({
-          delivered: manifest.capabilities.resume.features.includes('auto-deliver'),
+          delivered: faults.readyResumeDegradation
+            ? false
+            : manifest.capabilities.resume.features.includes('auto-deliver'),
           via: manifest.capabilities.resume.features.includes('auto-deliver')
             ? 'scripted-native-resume'
             : 'cleo briefing instruction fallback',
@@ -484,6 +550,13 @@ export function createScriptedHostPlugin(
       };
     }
   }
+  if (faults.readyTaskDegradation && ports.tasks) {
+    const access = ports.tasks.access;
+    ports.tasks.access = async () => {
+      await access();
+      return ok({ route: 'cli' as const, cleoVersion: 'fixture-1' });
+    };
+  }
 
   return {
     manifest,
@@ -506,6 +579,8 @@ export function createScriptedHostPlugin(
 export function createHostConformanceFixture(
   manifest: HostManifest,
   faults: HostFixtureFaults = {},
+  peerFaults: HostFixtureFaults = {},
+  registryManifest = manifest,
 ): HostConformanceFixture {
   const projectRoot = allocateScratch({
     owner: 'adapters/conformance',
@@ -545,20 +620,25 @@ export function createHostConformanceFixture(
     attempts: new Map(),
     goalTicks: 0,
   };
-  const peerManifest =
-    manifest.kind === 'goal-runtime'
-      ? (BUNDLED_HOST_MANIFESTS.find(
-          (candidate) =>
-            candidate.kind === 'harness' &&
-            candidate.lifecycle === 'active' &&
-            candidate.capabilities.hooks.features.includes('turn-end'),
-        ) ?? manifest)
-      : manifest;
+  const peerManifest = faults.sameHostPeer
+    ? manifest
+    : (BUNDLED_HOST_MANIFESTS.find(
+        (candidate) =>
+          candidate.hostId !== manifest.hostId &&
+          candidate.kind === 'harness' &&
+          candidate.lifecycle === 'active' &&
+          candidate.capabilities.tasks.features.includes('cli') &&
+          candidate.capabilities.resume.contracts.length > 0 &&
+          candidate.capabilities.identity.features.includes('mailbox-claim') &&
+          (manifest.kind !== 'goal-runtime' ||
+            candidate.capabilities.hooks.features.includes('turn-end')),
+      ) ?? manifest);
   return {
     projectRoot,
     env,
     plugin: createScriptedHostPlugin(manifest, state, faults),
-    peer: createScriptedHostPlugin(peerManifest, state),
+    peer: createScriptedHostPlugin(peerManifest, state, peerFaults),
+    registryManifest,
     state,
     dispose: () => releaseScratch(projectRoot),
   };
