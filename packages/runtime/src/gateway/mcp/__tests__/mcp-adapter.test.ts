@@ -342,6 +342,7 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
       { ...params, compact: true },
       { cursor: 'task', gitPage: false },
       { jobs: true, limit: 5, cursor: 'jobs-page' },
+      { lead: true, mbx: false, cursor: 'lead.' + 'x'.repeat(43) },
     ];
     for (const args of queries) {
       const result = await callTool(handler, 'cleo_session_board', args);

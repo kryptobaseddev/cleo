@@ -101,6 +101,54 @@ describe('session.board is a read-only project query (T15277)', () => {
     }
   });
 
+  it('T15446 rechecks the same passive evidence over CLI and MCP without returning retained notes', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = 'lead.' + 'a'.repeat(43);
+    const incumbent = { state: 'skipped' };
+    const retained = {
+      authority: 'evidence-only',
+      projectId: 'p',
+      incumbent,
+      recheckCursor: cursor,
+      roots: [{ id: 'T1', note: 'PRIVATE' }],
+    };
+    leadRead.mockResolvedValue(retained);
+    try {
+      await runCommand(sessionCommand, {
+        rawArgs: ['board', '--lead', '--no-mbx', '--cursor', cursor],
+      });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, mbx: false, cursor });
+      const result = await handler.query('board', params);
+      expect(result).toMatchObject({
+        success: true,
+        data: { unchanged: true, authority: 'evidence-only', projectId: 'p', incumbent },
+      });
+      expect(JSON.stringify(result)).not.toContain('PRIVATE');
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
+      for (const recheckCursor of [null, 'lead.' + 'b'.repeat(43)]) {
+        leadRead.mockResolvedValueOnce({ ...retained, recheckCursor });
+        const stale = await handler.query('board', params);
+        expect(stale).toMatchObject({
+          success: false,
+          error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--lead --no-mbx') },
+        });
+        expect(JSON.stringify(stale)).not.toContain('PRIVATE');
+        expect(JSON.stringify(stale)).not.toContain(cursor);
+      }
+      for (const malformed of ['next', 'lead.', 'lead.' + '!'.repeat(43), cursor + 'x']) {
+        expect(await handler.query('board', { lead: true, cursor: malformed })).toMatchObject({
+          success: false,
+          error: { code: 'E_VALIDATION' },
+        });
+      }
+      expect(leadRead).toHaveBeenCalledTimes(3);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('T15419 routes passive CLI reads to the MCP query without invoking recovery', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {

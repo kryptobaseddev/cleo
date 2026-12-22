@@ -212,15 +212,41 @@ async function sessionBoardOp(
       params.jobs ||
       params.compact ||
       state !== undefined ||
-      cursor !== undefined ||
       gitCursor !== undefined ||
       limit !== undefined ||
       prs ||
       gitPage
     )
-      return invalid('Use lead alone or with mbx set to false');
+      return invalid('Use lead with only an optional recheck cursor and mbx setting');
+    if (cursor !== undefined && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
+      return invalid('Pass recheckCursor from the retained lead board or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
-    return { success: true as const, data: await readResumeLead(getProjectRoot(), mbx !== false) };
+    const board = await readResumeLead(getProjectRoot(), mbx !== false);
+    if (cursor === undefined) return { success: true as const, data: board };
+    if (board.recheckCursor !== cursor) {
+      return {
+        success: false as const,
+        error: {
+          // @sync-invariant none:local-only A passive check never changes sessions or claims.
+          code: 'E_CURSOR_STALE',
+          exitCode: 6,
+          message: 'Lead evidence changed or cannot be rechecked. Discard the retained board.',
+          fix:
+            mbx === false
+              ? 'Run cleo session board --lead --no-mbx or cleo_session_board with lead=true, mbx=false and no cursor.'
+              : 'Run cleo session board --lead or cleo_session_board with lead=true and no cursor.',
+        },
+      };
+    }
+    return {
+      success: true as const,
+      data: {
+        unchanged: true,
+        authority: board.authority,
+        projectId: board.projectId,
+        incumbent: board.incumbent,
+      },
+    };
   }
   if (params.jobs && params.compact) return invalid('compact cannot be used with jobs');
   if (params.jobs) {
