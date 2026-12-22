@@ -1027,7 +1027,11 @@ describe('B1: sender auth from real AgentMBX envelopes', () => {
       realRow(key.sigKey, {}, { meta: { sender_verification: 'unverified' } }),
       null,
     ],
-    ['leased sender', realRow(key.sigKey, {}, { meta: { sender_verification: 'leased' } }), null],
+    [
+      'leased sender with verified host and address binding',
+      realRow(key.sigKey, {}, { meta: { sender_verification: 'leased' } }),
+      key.sigKey,
+    ],
     [
       'sig.host is not the from host',
       realRow(key.sigKey, {}, { from: 'cleo-rpc@evil-host' }),

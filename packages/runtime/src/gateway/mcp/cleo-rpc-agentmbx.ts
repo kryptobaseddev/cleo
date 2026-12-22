@@ -19,9 +19,9 @@
  *     sha256, grouped `xxxx-xxxx-xxxx-xxxx`). This is the primary sender id,
  *     and `envelope.from` must be an address at `sig.host`;
  *   - `envelope.meta.sender_verification`, when present, must be
- *     `cloud-delegated` (`unverified` / `leased` senders are refused). AgentMBX
- *     main does not write `cloud-delegated` yet; absence is allowed because
- *     the signature check above is what proves the signer.
+ *     `cloud-delegated` or `leased` (`unverified` senders are refused). A
+ *     leased sender still needs the verified host signature and address binding
+ *     above; only `cloud-delegated` can use the unsigned delegation path below.
  *
  * Only when a verified envelope has NO `sig` (a future relay path that
  * verified a Nexus delegation itself) is `meta.signer_fp` used, and only with
@@ -188,7 +188,7 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
   const meta = isObj(env.meta) ? env.meta : {};
   const address = typeof env.from === 'string' ? env.from : null;
   const sv = meta.sender_verification;
-  if (sv !== undefined && sv !== 'cloud-delegated') return null;
+  if (sv !== undefined && sv !== 'cloud-delegated' && sv !== 'leased') return null;
   const sig = env.sig;
   if (sig !== undefined && sig !== null) {
     if (!isObj(sig)) return null;

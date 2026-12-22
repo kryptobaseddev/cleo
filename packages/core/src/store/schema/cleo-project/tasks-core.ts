@@ -436,6 +436,34 @@ export const tasksTaskRelations = sqliteTable(
   ],
 );
 
+/** Durable task/v1 operation results for replay after restart (T14981). */
+export const taskOperationResults = sqliteTable(
+  'tasks_task_operation_results',
+  {
+    /** Verified sender key, address, project, task and sequence joined with NUL. */
+    key: text('key').primaryKey(),
+    /** Operation fingerprint; a different operation with this key is a conflict. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Verified single-use grant id consumed by this operation. */
+    grantJti: text('grant_jti').notNull().default(''),
+    /** Signed result message JSON. */
+    responseJson: text('response_json').notNull(),
+    /** ISO-8601 replay expiry. */
+    expiresAt: text('expires_at').notNull(),
+    /** ISO-8601 first-write instant. */
+    createdAt: text('created_at').notNull(),
+    /** ISO-8601 last-write instant. */
+    updatedAt: text('updated_at').notNull(),
+    /** Natural row identity (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_task_operation_results_expires_at').on(table.expiresAt),
+    uniqueIndex('uq_tasks_task_operation_results_grant_jti').on(table.grantJti),
+    uniqueIndex('uq_tasks_task_operation_results_uid').on(table.uid),
+  ],
+);
+
 /**
  * `tasks_sessions` — work sessions.
  *

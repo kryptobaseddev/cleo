@@ -92,6 +92,40 @@ export interface TaskV1Actor {
   leased: boolean;
 }
 
+/** A task/v1 result ready for signed transport and durable replay. */
+export interface TaskV1ResultMessage {
+  /** Sealed response body. */
+  body: string;
+  /** Signed task metadata. */
+  metadata: { task: TaskV1Meta };
+  /** task/v1 result subject. */
+  subject: string;
+  /** AgentMBX envelope kind. */
+  kind: string;
+  /** Whether the response needs a reply. */
+  needsReply: boolean;
+  /** Stable response idempotency key. */
+  idempotencyKey: string;
+}
+
+/** A durable operation-result row for one verified sender and task sequence. */
+export interface TaskV1StoredResult {
+  /** Verified key, address, project, task and sequence joined with NUL. */
+  key: string;
+  /** Operation fingerprint; a different operation with this key is a conflict. */
+  fingerprint: string;
+  /** Verified single-use grant id consumed by this operation. */
+  grantJti: string;
+  /** Signed result message to replay. */
+  result: TaskV1ResultMessage;
+  /** ISO-8601 instant after which the result is no longer replayed. */
+  expiresAt: string;
+  /** ISO-8601 first-write instant. */
+  createdAt: string;
+  /** ISO-8601 last-write instant. */
+  updatedAt: string;
+}
+
 /** Sealed prose carried by a task/v1 body. */
 export interface TaskV1BodyContent {
   /** Progress note. */

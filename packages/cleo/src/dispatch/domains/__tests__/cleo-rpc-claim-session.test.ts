@@ -16,6 +16,11 @@ import {
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
 import { createSession, endSession } from '@cleocode/core/store/session-store';
+import {
+  CLAIM_AUTHOR_ACTIONS,
+  reviewAuthors,
+  reviewerIsAuthor,
+} from '@cleocode/core/tasks/review-verdict';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { type CleoRpcRequest, createCleoRpcHandler } from '@cleocode/runtime/gateway/mcp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -114,6 +119,21 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     expect(released.response.success).toBe(true);
     const after = await env.accessor.loadSingleTask('T001');
     expect(after?.claim?.sessionId ?? null).toBeNull();
+  });
+
+  it('counts the remote claimant as an author for the independent-verdict rule', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-author'), AUTH)).status).toBe('ok');
+    const task = await env.accessor.loadSingleTask('T001');
+    if (!task) throw new Error('claim fixture missing');
+    const claimRows = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: CLAIM_AUTHOR_ACTIONS,
+    });
+    const authors = reviewAuthors(task, claimRows, []);
+    expect(authors.sessionIds).toContain(SES_REMOTE);
+    expect(reviewerIsAuthor(authors, { sessionId: SES_REMOTE, agentId: 'kimi-dev' })).toBe(true);
+    expect(reviewerIsAuthor(authors, { sessionId: SES_HOST, agentId: 'host-daemon' })).toBe(false);
   });
 
   it('a retry of the same claim replays instead of re-claiming', async () => {

@@ -1513,9 +1513,18 @@ const CLAIM_COLUMNS = {
  */
 function claimPredicate(guard: TaskClaimGuard, allowedHolders: readonly string[]): SQL | undefined {
   const holder = schema.tasks.claimedBySession;
-  if (guard.mode === 'force') return undefined;
+  if (guard.mode === 'force') {
+    return guard.expectedEpoch === undefined
+      ? undefined
+      : eq(schema.tasks.claimEpoch, guard.expectedEpoch);
+  }
   const mine = guard.sessionId === null ? undefined : eq(holder, guard.sessionId);
-  if (guard.mode === 'renew' || guard.mode === 'release') return mine ?? sql`0`;
+  if (guard.mode === 'renew' || guard.mode === 'release') {
+    const base = mine ?? sql`0`;
+    return guard.expectedEpoch === undefined
+      ? base
+      : and(base, eq(schema.tasks.claimEpoch, guard.expectedEpoch));
+  }
   const related = allowedHolders.length > 0 ? inArray(holder, [...allowedHolders]) : undefined;
   const expired =
     guard.mode === 'take-over'
@@ -1742,9 +1751,21 @@ function assertClaimAllowed(
       guard.now,
       allowedHolders,
       guard.agentId ?? null,
+      guard.expectedEpoch,
     )
   ) {
     return;
+  }
+  if (!stored && guard.expectedEpoch !== undefined) {
+    if ((row.claimEpoch ?? 0) !== guard.expectedEpoch) {
+      // @sync-invariant task.claim.stale-epoch a released task retains its generation and rejects stale writers
+      throw new CleoError(
+        ExitCode.TASK_CLAIMED,
+        `Cannot ${guard.mode} ${taskId}: retained claim epoch ${row.claimEpoch ?? 0} does not match expected epoch ${guard.expectedEpoch}`,
+        { fix: `Read the current claim before retrying: cleo claim show ${taskId}` },
+      );
+    }
+    if (guard.mode === 'acquire' || guard.mode === 'take-over' || guard.mode === 'force') return;
   }
   if (!stored) {
     throw new CleoError(

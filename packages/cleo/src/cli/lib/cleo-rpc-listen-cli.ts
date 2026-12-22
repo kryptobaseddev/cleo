@@ -602,7 +602,10 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       sign: (m) => signer.sign(m),
     });
     const senderHost = cfg.expectedSender.slice(cfg.expectedSender.indexOf('@') + 1);
-    const senderPublicKeys = await nexus.getSenderPublicKeys({ orgId: cfg.orgId, host: senderHost });
+    const senderPublicKeys = await nexus.getSenderPublicKeys({
+      orgId: cfg.orgId,
+      host: senderHost,
+    });
     mailbox = createRelayDirectRpcMailbox({
       relay,
       relayUrl: rd.relayUrl,
@@ -682,12 +685,22 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
+  const taskReplayStore = taskModule
+    ? (await import('@cleocode/core/store/task-operation-results')).createTaskV1ReplayStore(
+        (await import('@cleocode/core/project-scope')).getProjectRoot(),
+      )
+    : undefined;
   const taskHandler = taskModule
     ? createTaskV1RpcAdapter({
         codec: taskV1CodecFrom(taskModule),
         handler,
         expectedOrgId: cfg.orgId,
         expectedProjectId: cfg.projectId,
+        expectedTaskProject: cfg.relayDirect
+          ? (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject
+          : cfg.projectId,
+        verifyMutationGrant: nexus.verifyMutationGrant,
+        ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
       })
     : undefined;
 

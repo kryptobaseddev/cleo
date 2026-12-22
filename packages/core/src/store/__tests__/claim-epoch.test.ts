@@ -90,7 +90,27 @@ describe('claim epochs (T14981)', () => {
         expectedEpoch: 99,
         now: T3,
       }),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: 35 });
+
+    await expect(
+      env.accessor.claimTask('T1', {
+        sessionId: 'ses_c',
+        agentId: null,
+        mode: 'renew',
+        expectedEpoch: 0,
+        now: T3,
+      }),
+    ).rejects.toMatchObject({ code: 35 });
+
+    await expect(
+      env.accessor.claimTask('T1', {
+        sessionId: 'ses_c',
+        agentId: null,
+        mode: 'force',
+        expectedEpoch: 1,
+        now: T3,
+      }),
+    ).rejects.toMatchObject({ code: 35 });
 
     const reclaimed = await env.accessor.claimTask('T1', {
       sessionId: 'ses_c',

@@ -255,6 +255,14 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     'claim lease timestamps are ISO-8601 (t12736)',
   ),
   rule(
+    'task.operation.idempotency-conflict',
+    'T14981',
+    'tasks_task_operation_results',
+    ['key', 'fingerprint'],
+    ['E_CONFLICT', 'E_TASK_IDEMPOTENCY_CONFLICT'],
+    'one verified sender, task and sequence names one operation result',
+  ),
+  rule(
     'task.claim.stale-epoch',
     'T14981',
     'tasks_tasks',

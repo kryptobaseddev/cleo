@@ -45,6 +45,7 @@
     "node-cron": "^4.2.1"
   },
   "devDependencies": {
+    "agentmbx": "^0.5.92",
     "tsup": "^8.0.0",
     "vitest": "^4.1.4"
   },
