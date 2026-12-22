@@ -913,6 +913,12 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           createdAt: now,
           params: mapped.params,
         });
+        if (!recovered && task.op === 'review_request') {
+          const response = await withTaskV1LedgerEffect(key, () =>
+            withoutTaskV1Projection(() => handler.handle(request, input.auth)),
+          );
+          return persistFinal(finalize(response));
+        }
         if (!recovered) {
           const heartbeatAt = cached.ownerHeartbeatAt ?? cached.createdAt;
           const heartbeatMs = Date.parse(heartbeatAt);

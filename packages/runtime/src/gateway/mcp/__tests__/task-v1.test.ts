@@ -382,6 +382,37 @@ describe('task/v1 claim mapping', () => {
     expect(restarted.calls).toHaveLength(0);
   });
 
+  it('answers a review query again after a crash with no audit result', async () => {
+    const { store } = memoryReplayStore(true);
+    const task = intent({
+      op: 'review_request',
+      pr: 7,
+      head: 'a'.repeat(40),
+      acs: ['AC2'],
+      reviewer: 'reviewer@host-b',
+    });
+    const input = {
+      envelope: envelope(task),
+      body: '',
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    const result = (request: DispatchRequest): DispatchResponse => ({
+      ...success(request),
+      data: { headSha: 'a'.repeat(40), packetSha256: 'a'.repeat(64) },
+    });
+    const first = adapterFor(result, store);
+    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+
+    const restarted = adapterFor(result, store);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      op: 'review_request',
+      stage: 'applied',
+      head: 'a'.repeat(40),
+    });
+    expect(first.calls).toHaveLength(1);
+    expect(restarted.calls).toHaveLength(1);
+  });
+
   it('reserves the grant atomically when two listeners race one intent', async () => {
     const { store } = memoryReplayStore();
     const first = adapterFor(success, store);
