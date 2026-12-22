@@ -74,7 +74,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
   });
 
   const rpcReq = (
-    operation: 'claim' | 'unclaim' | 'update',
+    operation: 'claim' | 'unclaim' | 'update' | 'add-batch',
     key: string,
     params: Record<string, unknown> = { taskId: 'T001' },
   ): CleoRpcRequest => ({
@@ -164,6 +164,67 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     expect(completed.task.status).toBe('done');
   });
 
+  it('fences add-batch to the current parent epoch', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-batch'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    const stale = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-stale', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Stale child', acceptance: [] }],
+        expectedEpoch: 1,
+      }),
+      AUTH,
+    );
+    expect(stale.status).toBe('ok');
+    if (stale.status !== 'ok') return;
+    expect(stale.response.success).toBe(false);
+    expect((await env.accessor.getChildren('T001')).length).toBe(0);
+
+    const nonHolder = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-current', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Non-holder child', acceptance: [] }],
+        expectedEpoch: 2,
+      }),
+      AUTH,
+    );
+    expect(nonHolder.status).toBe('ok');
+    if (nonHolder.status !== 'ok') return;
+    expect(nonHolder.response.success).toBe(false);
+    expect((await env.accessor.getChildren('T001')).length).toBe(0);
+
+    expect(
+      (
+        await rpc.handle(
+          rpcReq('claim', 'k-batch-reclaim', {
+            taskId: 'T001',
+            forceClaim: true,
+            expectedEpoch: 2,
+          }),
+          AUTH,
+        )
+      ).status,
+    ).toBe('ok');
+    const current = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-holder', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Current child', acceptance: [] }],
+        expectedEpoch: 3,
+      }),
+      AUTH,
+    );
+    expect(current.status).toBe('ok');
+    if (current.status !== 'ok') return;
+    expect(current.response.success).toBe(true);
+    expect((await env.accessor.getChildren('T001')).length).toBe(1);
+  });
+
   it('does not release a lease replaced since the expected generation', async () => {
     const rpc = handler();
     expect((await rpc.handle(rpcReq('claim', 'k-release-epoch'), AUTH)).status).toBe('ok');
@@ -179,7 +240,10 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     );
     expect(stale.status).toBe('ok');
     if (stale.status !== 'ok') return;
-    expect(stale.response).toMatchObject({ success: true, data: { released: false } });
+    expect(stale.response).toMatchObject({
+      success: false,
+      error: { code: 'E_TASK_CLAIMED' },
+    });
     expect((await env.accessor.loadSingleTask('T001'))?.claim?.epoch).toBe(2);
     const current = await rpc.handle(
       rpcReq('unclaim', 'k-current-release', {

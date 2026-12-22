@@ -7,11 +7,11 @@ summary: Add signed task/v1 ledger mapping, durable replay, claim epochs and rec
 
 ## Task coordination contract
 
-Every task/v1 operation maps to one canonical CLEO operation and one reverse projection. CLEO remains the ledger and AgentMBX remains the mailbox. Verified sender address and pinned host key establish attribution; signed grants bind the caller, organization, project, operation and argument digest. Claims carry the Nexus fence epoch when linked and the local claim epoch otherwise.
+Every task/v1 operation maps to one canonical CLEO operation and one reverse projection. CLEO remains the ledger and AgentMBX remains the mailbox. Verified sender address and pinned host key establish attribution; signed grants bind the caller, organization, project, operation and argument digest. Claims carry the local claim epoch; the linked Nexus fence remains T14935. Take-over and force require Nexus-signed owner delegation derived from the recorded grant or approval actor. Lead claim shapes are validated but refused until Nexus lead registration lands in T15508.
 
 Intent, applied and refused results use stable sender, task and sequence identities. Generic cleo-rpc single-use grants and confirm tickets are consumed in the project store before dispatch. Final responses replay after restart. A different operation with a consumed grant is refused without another dispatch, and an unresolved pending outcome fails closed. A keyless redelivery after restart is refused before dispatch, so an authorized mutation applies exactly once.
 
-The Nexus mutation grant rides only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field. It is never read from relay-readable envelope metadata and has no metadata fallback. AgentMBX PR #561 supplies the parser; all 39 task/v1 tests pass against its merged source as well as the default fixture.
+The Nexus mutation grant rides only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field. It is never read from relay-readable envelope metadata and has no metadata fallback. AgentMBX PR #561 supplies the parser; all 44 task/v1 tests pass against its merged source as well as the default fixture.
 
 ## Crash and queue recovery
 
@@ -23,6 +23,6 @@ A task-pending row remains unacknowledged while later mail continues through the
 
 ## Verification and open evidence
 
-The implementation is draft PR #3436 head 125ebaed50. There are 566 passing focused runtime and store tests, including original-timestamp recovery and keyless restart refusal, plus real CLEO and AgentMBX signed delivery, reverse projection, claim sessions and listener backoff. The full workspace build passes. Architecture is 44/45 with only the established Gate 39 startup-budget failures.
+The implementation is draft PR #3436. There are 686 passing focused contract, runtime, store and dispatch tests, including original-timestamp and expired-applied recovery, keyless restart refusal, owner-delegated take-over, T15508 lead refusal, typed stale releases, dependency-free unblock and active-holder decomposition. The full workspace build passes. Architecture is 44/45 with only the established Gate 39 startup-budget failures.
 
 Independent AgentMBX and CLEO security verdicts remain pending. Two-harness adversarial proof and a real two-host cloud/edge run remain open.

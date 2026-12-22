@@ -42,6 +42,7 @@ export function hasTaskV1LedgerEffect(): boolean {
 }
 
 /** Mark the current task/v1 operation applied in the mutation's own transaction. */
+// @sync-side-effect task.operation.idempotency-conflict a repeated applied marker is a read-only no-op
 export function markTaskV1LedgerApplied(native: DatabaseSync): void {
   const key = ledgerEffectScope.getStore();
   if (!key) return;
@@ -52,7 +53,11 @@ export function markTaskV1LedgerApplied(native: DatabaseSync): void {
          AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
     )
     .run(new Date().toISOString(), key);
-  if (Number(changed.changes) !== 1) {
+  if (Number(changed.changes) === 0) {
+    const applied = native
+      .prepare('SELECT ledger_applied_at FROM tasks_task_operation_results WHERE key = ?')
+      .get(key) as { ledger_applied_at: string | null } | undefined;
+    if (applied?.ledger_applied_at) return;
     // @sync-invariant task.operation.idempotency-conflict the operation must be reserved before its atomic ledger write
     throw new Error('Task/v1 durable operation result is missing before the ledger write');
   }

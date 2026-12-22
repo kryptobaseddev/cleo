@@ -336,6 +336,40 @@ export interface CleoRpcGrantClaims {
   jti?: string;
   /** True for approve-once grants: the `jti` is consumed on first use. */
   single_use?: boolean;
+  /** Authority class Nexus used to delegate a claim override. */
+  delegated_by?: 'owner' | 'lead';
+  /** Verified identity of the delegating owner or lead, signed by Nexus. */
+  delegator?: {
+    owner_id?: string;
+    session_id?: string;
+    host_key_id?: string;
+  };
+}
+
+/**
+ * Classify a grant's claim-override delegation failure. Ordinary mutations need
+ * no delegation; owner-delegated overrides pass, malformed claims are invalid,
+ * and well-formed lead claims stay unavailable until T15508 lands.
+ */
+export function cleoRpcDelegationFailure(
+  claims: CleoRpcGrantClaims,
+  request: Pick<CleoRpcRequest, 'domain' | 'operation' | 'params'>,
+): 'invalid' | 'lead-unavailable' | null {
+  const overrideRequested =
+    request.domain === 'tasks' &&
+    ['claim', 'start', 'unclaim'].includes(request.operation) &&
+    (request.params.takeOver === true || request.params.forceClaim === true);
+  if (!overrideRequested) return null;
+  const delegator = claims.delegator;
+  if (claims.delegated_by === 'owner') {
+    return isNonEmpty(delegator?.owner_id) ? null : 'invalid';
+  }
+  if (claims.delegated_by === 'lead') {
+    return isNonEmpty(delegator?.session_id) && isNonEmpty(delegator?.host_key_id)
+      ? 'lead-unavailable'
+      : 'invalid';
+  }
+  return 'invalid';
 }
 
 /** Claims a {@link ConfirmTicketVerifier} returns after checking the signature. */
@@ -401,6 +435,7 @@ export type CleoRpcRefusal =
   | 'org-mismatch'
   | 'project-mismatch'
   | 'scope-missing'
+  | 'lead-delegation-unavailable'
   | 'invalid-params'
   | 'confirm-ticket-required'
   | 'confirm-ticket-invalid'
@@ -890,14 +925,15 @@ export function createCleoRpcHandler(
 
   /**
    * Check a mutation grant WITHOUT consuming it. Returns the jti to consume for
-   * a single-use grant, `null` for a valid reusable one, or `false` when the
-   * grant is unusable (the caller then gets a non-waking ask).
+   * a single-use grant, `null` for a valid reusable one, `false` when the
+   * grant is unusable (the caller then gets a non-waking ask), or
+   * `lead-unavailable` while Nexus lead registration is pending in T15508.
    */
   const checkGrant = async (
     req: CleoRpcRequest,
     def: OperationDef,
     replayable: ReadonlySet<string>,
-  ): Promise<false | null | { jti: string; exp: number }> => {
+  ): Promise<false | 'lead-unavailable' | null | { jti: string; exp: number }> => {
     const grant = req.caller.mutation_grant;
     if (!grant || !opts.verifyMutationGrant) return false;
     const stated = Date.parse(grant.expires_at);
@@ -918,6 +954,9 @@ export function createCleoRpcHandler(
     if (claims.args_sha256 !== undefined && claims.args_sha256 !== cleoRpcArgsSha256(req.params)) {
       return false;
     }
+    const delegationFailure = cleoRpcDelegationFailure(claims, req);
+    if (delegationFailure === 'lead-unavailable') return 'lead-unavailable';
+    if (delegationFailure !== null) return false;
     if (claims.single_use === true) {
       if (!isNonEmpty(claims.jti)) return false;
       const key = 'grant:' + claims.jti;
@@ -1272,6 +1311,13 @@ export function createCleoRpcHandler(
       let grantUse: null | { jti: string; exp: number } = null;
       if (!c.owner_certified) {
         const g = await checkGrant(req, def, replayable);
+        if (g === 'lead-unavailable') {
+          return refuse(
+            'lead-delegation-unavailable',
+            req.rpc_id,
+            'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
+          );
+        }
         if (g === false) {
           // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
           return {
@@ -1410,6 +1456,14 @@ export function createCleoRpcHandler(
           operationKey: durableOperationKey,
           fingerprint,
           expiresAt: new Date(use.exp * 1000).toISOString(),
+        });
+      }
+      if (idemKey !== undefined && durableUses.length === 0) {
+        durableUses.push({
+          jti: `operation:${idemKey}`,
+          operationKey: idemKey,
+          fingerprint,
+          expiresAt: new Date(now() + ttl).toISOString(),
         });
       }
       if (opts.grantStore && (await opts.grantStore.consume(durableUses)) === 'exists') {

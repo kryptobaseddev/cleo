@@ -353,6 +353,8 @@ export interface TaskAuditLogRow {
 export interface TaskWriteGuard {
   /** Version the caller read; the write fails with `E_CONFLICT` if the row moved on. */
   expectedUpdatedAt?: string;
+  /** Retained claim generation the caller read; a mismatch fails with `E_TASK_CLAIMED`. */
+  expectedEpoch?: number;
   /**
    * The task as the caller read it. Used only to build the conflict summary:
    * on `E_CONFLICT`, the fields whose stored value differs from this snapshot

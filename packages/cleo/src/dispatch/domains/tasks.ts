@@ -480,6 +480,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       await tasksAddBatchOp(projectRoot, {
         tasks: (params.tasks ?? []) as Parameters<typeof tasksAddBatchOp>[1]['tasks'],
         defaultParent: typeof params.defaultParent === 'string' ? params.defaultParent : undefined,
+        expectedEpoch: typeof params.expectedEpoch === 'number' ? params.expectedEpoch : undefined,
         dryRun: typeof params.dryRun === 'boolean' ? params.dryRun : undefined,
       }),
       'add-batch',

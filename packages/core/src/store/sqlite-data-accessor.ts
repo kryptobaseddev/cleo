@@ -1750,6 +1750,30 @@ function assertNotRenamed(
   );
 }
 
+/** Reject a write whose retained claim generation differs from the caller's. */
+function assertClaimEpoch(
+  taskId: string,
+  row: TaskClaimColumns,
+  expectedEpoch: number,
+  operation: string,
+): void {
+  if ((row.claimEpoch ?? 0) === expectedEpoch) return;
+  // @sync-invariant task.claim.stale-epoch a retained generation rejects stale writers
+  throw new CleoError(
+    ExitCode.TASK_CLAIMED,
+    `Cannot ${operation} ${taskId}: retained claim epoch ${row.claimEpoch ?? 0} does not match expected epoch ${expectedEpoch}`,
+    {
+      fix: `Read the current claim before retrying: cleo claim show ${taskId}`,
+      details: {
+        field: 'claimEpoch',
+        taskId,
+        actual: row.claimEpoch ?? 0,
+        expected: expectedEpoch,
+      },
+    },
+  );
+}
+
 /** Throw `E_TASK_CLAIMED` when the stored holder refuses this claim write. */
 function assertClaimAllowed(
   taskId: string,
@@ -1758,6 +1782,9 @@ function assertClaimAllowed(
   allowedHolders: readonly string[],
 ): void {
   const stored = claimFromColumns(row);
+  if (guard.expectedEpoch !== undefined) {
+    assertClaimEpoch(taskId, row, guard.expectedEpoch, guard.mode);
+  }
   if (
     claimAllows(
       stored,
@@ -1771,16 +1798,12 @@ function assertClaimAllowed(
   ) {
     return;
   }
-  if (!stored && guard.expectedEpoch !== undefined) {
-    if ((row.claimEpoch ?? 0) !== guard.expectedEpoch) {
-      // @sync-invariant task.claim.stale-epoch a released task retains its generation and rejects stale writers
-      throw new CleoError(
-        ExitCode.TASK_CLAIMED,
-        `Cannot ${guard.mode} ${taskId}: retained claim epoch ${row.claimEpoch ?? 0} does not match expected epoch ${guard.expectedEpoch}`,
-        { fix: `Read the current claim before retrying: cleo claim show ${taskId}` },
-      );
-    }
-    if (guard.mode === 'acquire' || guard.mode === 'take-over' || guard.mode === 'force') return;
+  if (
+    !stored &&
+    guard.expectedEpoch !== undefined &&
+    (guard.mode === 'acquire' || guard.mode === 'take-over' || guard.mode === 'force')
+  ) {
+    return;
   }
   if (!stored) {
     throw new CleoError(
@@ -3015,10 +3038,17 @@ async function createOwnedSqliteDataAccessor(
           .all();
         // T12800: a guarded write aimed at a task that sync re-numbered must not
         // land on whatever row holds the old id now.
-        if (guard?.claim || guard?.expectedUpdatedAt !== undefined) {
+        if (
+          guard?.claim ||
+          guard?.expectedUpdatedAt !== undefined ||
+          guard?.expectedEpoch !== undefined
+        ) {
           assertNotRenamed(getNativeTasksDb(cwd), taskId, guard, current);
         }
         if (!current) throw new Error(`Task not found: ${taskId}`);
+        if (guard?.expectedEpoch !== undefined) {
+          assertClaimEpoch(taskId, current, guard.expectedEpoch, 'write');
+        }
         // T12502: refuse a claim write the stored holder does not allow before
         // touching anything, with the holder named. The WHERE clause below
         // repeats the predicate, so the write itself is the compare-and-set.
@@ -3054,6 +3084,9 @@ async function createOwnedSqliteDataAccessor(
         const where = and(
           eq(schema.tasks.id, taskId),
           versionMatch,
+          guard?.expectedEpoch === undefined
+            ? undefined
+            : eq(schema.tasks.claimEpoch, guard.expectedEpoch),
           claimGuard ? claimPredicate(claimGuard, allowedHolders, taskId) : undefined,
         );
 
@@ -3073,7 +3106,15 @@ async function createOwnedSqliteDataAccessor(
           const stored = await accessor.loadSingleTask(taskId);
           if (!stored) throw new Error(`Task not found: ${taskId}`);
           if (claimGuard) {
-            assertClaimAllowed(taskId, claimColumnsOf(stored.claim), claimGuard, allowedHolders);
+            const [currentClaim] = await db
+              .select(CLAIM_COLUMNS)
+              .from(schema.tasks)
+              .where(eq(schema.tasks.id, taskId))
+              .limit(1)
+              .all();
+            if (currentClaim) {
+              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders);
+            }
           }
           throw taskConflictError(
             taskId,
@@ -3777,13 +3818,22 @@ async function createOwnedSqliteDataAccessor(
           // T14996: a lease renewed or replaced since the caller read it is not
           // the one it judged; leave it alone.
           const expected = release.expect;
+          if (expected?.epoch !== undefined) {
+            assertClaimEpoch(taskId, claimColumnsOf(held), expected.epoch, 'release');
+          }
           if (
             expected &&
             (held.sessionId !== expected.sessionId ||
               held.leaseExpiresAt !== expected.leaseExpiresAt ||
               (expected.epoch !== undefined && (held.epoch ?? 0) !== expected.epoch))
           ) {
-            return false;
+            // @sync-invariant task.claim.stale-epoch a replaced lease rejects the stale release
+            throw taskClaimedError(
+              taskId,
+              held,
+              { sessionId: release.sessionId, agentId: null },
+              now,
+            );
           }
           await accessor.updateTaskFields(
             taskId,

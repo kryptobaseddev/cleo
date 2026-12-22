@@ -703,6 +703,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         expectedTaskProject: cfg.relayDirect
           ? (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject
           : cfg.projectId,
+        allowedSenderKeyIds: wiring.allowedSenderKeyIds,
         verifyMutationGrant: nexus.verifyMutationGrant,
         ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
       })

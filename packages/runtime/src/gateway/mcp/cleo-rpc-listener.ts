@@ -609,7 +609,11 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           ...('tool' in res! && typeof res!.tool === 'string' ? { tool: res!.tool } : {}),
           ...('reason' in res! && typeof res!.reason === 'string' ? { reason: res!.reason } : {}),
         };
-    if (taskHandler ? taskReply === null : res!.rpc_id === null) {
+    if (
+      taskHandler
+        ? taskReply === null
+        : res!.rpc_id === null || ('reason' in res! && res!.reason === 'unauthenticated-sender')
+    ) {
       // Unauthenticated sender or unparseable envelope: nothing to correlate a
       // reply with, and replying would reflect forged mail. Ack and drop.
       try {

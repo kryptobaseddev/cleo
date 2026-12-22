@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { updateTask } from '../../tasks/update.js';
 import { getNativeTasksDb } from '../sqlite.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -62,8 +63,8 @@ describe('claim epochs (T14981)', () => {
     });
     expect(replaced?.epoch).toBe(2);
 
-    expect(
-      await env.accessor.unclaimTask('T1', {
+    await expect(
+      env.accessor.unclaimTask('T1', {
         sessionId: 'ses_b',
         expect: {
           sessionId: 'ses_b',
@@ -71,7 +72,10 @@ describe('claim epochs (T14981)', () => {
           epoch: 1,
         },
       }),
-    ).toBe(false);
+    ).rejects.toMatchObject({
+      code: 35,
+      details: { field: 'claimEpoch', actual: 2, expected: 1 },
+    });
 
     expect(
       await env.accessor.unclaimTask('T1', {
@@ -122,6 +126,38 @@ describe('claim epochs (T14981)', () => {
       now: T4,
     });
     expect(reclaimed?.epoch).toBe(3);
+  });
+
+  it('clears dependencies on unblock without taking a claim', async () => {
+    await env.accessor.upsertSingleTask({
+      id: 'T2',
+      title: 'Dependency',
+      status: 'pending',
+      priority: 'medium',
+      createdAt: T0,
+    });
+    await env.accessor.upsertSingleTask({
+      id: 'T1',
+      title: 'Epoch fixture',
+      status: 'blocked',
+      priority: 'medium',
+      createdAt: T0,
+      depends: ['T2'],
+    });
+    const result = await updateTask(
+      {
+        taskId: 'T1',
+        status: 'pending',
+        depends: [],
+        clearBlockedBy: true,
+        expectedEpoch: 0,
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(result.task.status).toBe('pending');
+    expect(result.task.depends).toEqual([]);
+    expect(result.task.claim).toBeUndefined();
   });
 
   it('admits only the reserved handoff target and clears the reservation on acquire', async () => {

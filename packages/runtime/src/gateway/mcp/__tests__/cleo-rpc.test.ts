@@ -702,6 +702,36 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     expect(rpc.consumedJtiEntries()).toBe(0);
   });
 
+  it.each([
+    false,
+    true,
+  ])('replays a restart-safe idempotent result when owner certified is %s', async (owner) => {
+    const env = await createTestDb();
+    try {
+      const durable = {
+        grantStore: createCleoRpcGrantStore(env.tempDir),
+        ledgerStore: createTaskV1ReplayStore(env.tempDir),
+      };
+      const claims = grantClaims({ jti: `reusable-${owner}` });
+      const first = withClaims(claims, durable);
+      const request = addReq({
+        idempotency_key: `restart-${owner}`,
+        ...(owner ? { caller: caller({ owner_certified: true, mutation_grant: undefined }) } : {}),
+      });
+      expect((await first.rpc.handle(request, AUTH)).status).toBe('ok');
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = withClaims(claims, durable);
+      expect(await restarted.rpc.handle(request, AUTH)).toMatchObject({
+        status: 'ok',
+        replayed: true,
+      });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   it('single-use idempotency retry replays the cached result without re-spending the grant', async () => {
     const { rpc, calls } = withClaims(grantClaims({ single_use: true, jti: 'gj-4' }));
     const first = await rpc.handle(addReq({ idempotency_key: 'k1' }), AUTH);
@@ -1628,6 +1658,82 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         withSession({ verifyMutationGrant: () => grantClaims({ op: 'tasks.add' }) }),
       ).handle(lifecycleReq(op, { caller: grantCaller() }), AUTH);
       expect(res).toMatchObject({ status: 'ask' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([
+      { name: 'absent', delegation: null },
+      { name: 'owner id missing', delegation: { delegated_by: 'owner' as const, delegator: {} } },
+      {
+        name: 'lead host missing',
+        delegation: { delegated_by: 'lead' as const, delegator: { session_id: 'ses-lead' } },
+      },
+      {
+        name: 'lead session missing',
+        delegation: { delegated_by: 'lead' as const, delegator: { host_key_id: 'lead-key' } },
+      },
+    ])('take-over fails closed with delegation $name', async ({ delegation }) => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', agentId: 'grok-bot', takeOver: true };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          verifyMutationGrant: () =>
+            grantClaims({
+              op: 'tasks.claim',
+              args_sha256: cleoRpcArgsSha256(params),
+              ...(delegation ?? {}),
+            }),
+        }),
+      );
+      expect(
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+      ).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('take-over runs with owner delegation', async () => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', agentId: 'grok-bot', takeOver: true };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          verifyMutationGrant: () =>
+            grantClaims({
+              op: 'tasks.claim',
+              args_sha256: cleoRpcArgsSha256(params),
+              delegated_by: 'owner',
+              delegator: { owner_id: 'owner-1' },
+            }),
+        }),
+      );
+      expect(
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+      ).toMatchObject({ status: 'ok' });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('well-formed lead delegation is refused until T15508 lands', async () => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', agentId: 'grok-bot', takeOver: true };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          verifyMutationGrant: () =>
+            grantClaims({
+              op: 'tasks.claim',
+              args_sha256: cleoRpcArgsSha256(params),
+              delegated_by: 'lead',
+              delegator: { session_id: 'ses-lead', host_key_id: 'lead-key' },
+            }),
+        }),
+      );
+      const response = await rpc.handle(
+        lifecycleReq('tasks.claim', { params, caller: grantCaller() }),
+        AUTH,
+      );
+      expect(response).toMatchObject({ status: 'refused', reason: 'lead-delegation-unavailable' });
+      expect(response.status === 'refused' && response.message).toContain('T15508');
       expect(calls).toHaveLength(0);
     });
 

@@ -30,7 +30,6 @@ import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveBoundSessionId } from '../store/session-store.js';
 import { assertTaskVersion, nextTaskVersion } from '../store/task-version.js';
 import { enforceAcceptanceImmutability } from './ac-immutability.js';
 import { applyAcPlan, planAcUpdate, rebuildChildProjectionAc } from './ac-table.js';
@@ -393,8 +392,12 @@ export async function updateTask(
       // @sync-invariant none:input-shape another holder's live lease is refused before anything is written
       throw taskClaimedError(options.taskId, held, claimant, now, 'start');
     }
-    const written = others ? await updateTask(rest, cwd, acc) : null;
-    await startTask(options.taskId, cwd, acc);
+    const written = await acc.transaction(async () => {
+      const result = others ? await updateTask(rest, cwd, acc) : null;
+      await assertTaskStartable(acc, options.taskId);
+      await startTask(options.taskId, cwd, acc);
+      return result;
+    });
     const task = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
     if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
@@ -874,12 +877,7 @@ export async function updateTask(
         options.taskId,
         {},
         {
-          claim: {
-            sessionId: await resolveBoundSessionId(cwd),
-            mode: 'release',
-            now: new Date().toISOString(),
-            expectedEpoch: options.expectedEpoch,
-          },
+          expectedEpoch: options.expectedEpoch,
           keepVersion: true,
         },
       );

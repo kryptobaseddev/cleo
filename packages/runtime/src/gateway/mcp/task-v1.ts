@@ -22,7 +22,9 @@ import {
   type CleoRpcMutationGrant,
   type CleoRpcRequest,
   type CleoRpcResponse,
+  type CleoRpcSenderKeyIdsSource,
   cleoRpcArgsSha256,
+  cleoRpcDelegationFailure,
   type MutationGrantVerifier,
 } from './cleo-rpc.js';
 
@@ -191,6 +193,8 @@ export interface TaskV1RpcAdapterOptions {
   expectedProjectId: string;
   /** AgentMBX relay project slug accepted for this host. */
   expectedTaskProject: string;
+  /** Nexus host keys allowed to deliver task intents; an unavailable key source aborts delivery. */
+  allowedSenderKeyIds: readonly string[] | CleoRpcSenderKeyIdsSource;
   /** Existing authority verifier; required before a durable replay is returned. */
   verifyMutationGrant?: MutationGrantVerifier;
   /** Durable result store; without it only the handler's process-local replay applies. */
@@ -292,6 +296,7 @@ function operationFor(
   task: TaskV1Meta,
   body: string,
   actorAddress: string,
+  envelopeTs: string,
 ): TaskV1Operation | { code: string } {
   const epoch = task.epoch;
   if (
@@ -357,7 +362,7 @@ function operationFor(
         gateway: 'mutate',
         params: {
           taskId: task.task,
-          status: 'active',
+          status: 'pending',
           ...(task.blocked_by ? { removeDepends: task.blocked_by } : { depends: [] }),
           clearBlockedBy: true,
           expectedEpoch: epoch,
@@ -421,7 +426,7 @@ function operationFor(
         return { code: 'E_TASK_OP_UNSUPPORTED' };
       }
       const reservationUntil = new Date(
-        Math.min(Date.now() + 15 * 60 * 1000, Date.parse(task.expires_at ?? '')),
+        Math.min(Date.parse(envelopeTs) + 15 * 60 * 1000, Date.parse(task.expires_at ?? '')),
       ).toISOString();
       return {
         domain: 'tasks',
@@ -585,7 +590,7 @@ export function projectTaskV1Result(
 
   if (request.domain === 'tasks' && request.operation === 'update') {
     const op =
-      params.status === 'blocked' ? 'block' : params.status === 'active' ? 'unblock' : null;
+      params.status === 'blocked' ? 'block' : params.status === 'pending' ? 'unblock' : null;
     if (
       op === null ||
       (op === 'unblock' &&
@@ -720,13 +725,17 @@ function taskGrantValid(
   envelopeTs: string,
 ): claims is TaskV1GrantClaims {
   const statedExpiry = Date.parse(grant.expires_at);
-  const horizon = Date.parse(envelopeTs) + 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const envelopeMs = Date.parse(envelopeTs);
+  const horizon = nowMs + 24 * 60 * 60 * 1000;
   if (
     !claims ||
+    !Number.isFinite(envelopeMs) ||
+    envelopeMs > nowMs + 60_000 ||
     !Number.isFinite(statedExpiry) ||
-    statedExpiry <= Date.now() ||
+    statedExpiry <= nowMs ||
     !Number.isFinite(claims.exp) ||
-    claims.exp * 1000 <= Date.now()
+    claims.exp * 1000 <= nowMs
   ) {
     return false;
   }
@@ -740,7 +749,8 @@ function taskGrantValid(
     claims.project_id === request.caller.project_id &&
     claims.agent_label === request.caller.agent_label &&
     claims.op === `${request.domain}.${request.operation}` &&
-    claims.args_sha256 === cleoRpcArgsSha256(request.params)
+    claims.args_sha256 === cleoRpcArgsSha256(request.params) &&
+    cleoRpcDelegationFailure(claims, request) === null
   );
 }
 
@@ -751,6 +761,11 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
   const ownerStaleAfterMs = Math.max(1_000, options.ownerStaleAfterMs ?? 30_000);
   return {
     async handle(input): Promise<TaskV1RpcReply | null> {
+      const allowed =
+        typeof options.allowedSenderKeyIds === 'function'
+          ? await options.allowedSenderKeyIds()
+          : options.allowedSenderKeyIds;
+      if (!input.auth.senderKeyId || !allowed.includes(input.auth.senderKeyId)) return null;
       const id = codec.envelopeId(input.envelope);
       const read = codec.readMeta(input.envelope);
       if (id === null || read === null || !read.ok) return null;
@@ -766,11 +781,15 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       ) {
         return null;
       }
-      const respond = (stage: 'applied' | 'refused', code?: string): TaskV1RpcReply => {
+      const respond = (
+        stage: 'applied' | 'refused',
+        code?: string,
+        message?: string,
+      ): TaskV1RpcReply => {
         const result = { ...commonResult(task, stage, code) };
         const metadata = codec.buildMetadata(result);
         return {
-          body: code === undefined ? 'CLEO claim applied' : code,
+          body: message ?? (code === undefined ? 'CLEO claim applied' : code),
           metadata,
           subject: codec.subject(result),
           kind: codec.envelopeKind(result).kind,
@@ -782,7 +801,11 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (task.project !== undefined && task.project !== expectedTaskProject) {
         return respond('refused', 'E_PROJECT_MISMATCH');
       }
-      const mapped = operationFor(codec, task, input.body, actor.address);
+      const envelopeTs =
+        isRecord(input.envelope) && typeof input.envelope.ts === 'string'
+          ? input.envelope.ts
+          : null;
+      const mapped = operationFor(codec, task, input.body, actor.address, envelopeTs ?? '');
       if ('code' in mapped) {
         const result = refusedResult(task, mapped.code);
         const metadata = codec.buildMetadata(result);
@@ -801,20 +824,6 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       const expiresAt = task.expires_at ?? '';
       const expiryMs = Date.parse(expiresAt);
       if (!Number.isFinite(expiryMs)) return respond('refused', 'E_TASK_INTENT_INVALID');
-      if (expiryMs <= Date.now()) {
-        const cached = replayStore ? await replayStore.get(key) : null;
-        if (cached?.ledgerApplied) {
-          if (cached.fingerprint !== fingerprint) {
-            return respond('refused', 'E_TASK_IDEMPOTENCY_CONFLICT');
-          }
-          return cached.result;
-        }
-        return respond('refused', 'E_TASK_INTENT_EXPIRED');
-      }
-      const envelopeTs =
-        isRecord(input.envelope) && typeof input.envelope.ts === 'string'
-          ? input.envelope.ts
-          : null;
       if (envelopeTs === null || codec.checkIntentHorizon(task, envelopeTs) !== null) {
         return respond('refused', 'E_TASK_INTENT_INVALID');
       }
@@ -837,17 +846,11 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           mutation_grant: grant,
         },
       };
-      const verify = options.verifyMutationGrant;
-      if (!verify) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
-      const claims = await verify(grant, request);
-      if (!taskGrantValid(claims, grant, request, envelopeTs)) {
-        return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
-      }
       const now = new Date().toISOString();
       const pending: TaskV1StoredResult = {
         key,
         fingerprint,
-        grantJti: claims.jti,
+        grantJti: '',
         result: respond('refused', 'E_TASK_IN_PROGRESS'),
         expiresAt,
         createdAt: now,
@@ -979,6 +982,25 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         if (reply.metadata.task.code === 'E_TASK_RESULT_INVALID') throw new TaskV1PendingError();
         return persistFinal(reply);
       };
+      if (expiryMs <= Date.now()) {
+        const cached = replayStore ? await replayStore.get(key) : null;
+        if (cached?.ledgerApplied) return reconcile(cached);
+        return respond('refused', 'E_TASK_INTENT_EXPIRED');
+      }
+      const verify = options.verifyMutationGrant;
+      if (!verify) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
+      const claims = await verify(grant, request);
+      if (claims && cleoRpcDelegationFailure(claims, request) === 'lead-unavailable') {
+        return respond(
+          'refused',
+          'E_TASK_LEAD_DELEGATION_UNAVAILABLE',
+          'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
+        );
+      }
+      if (!taskGrantValid(claims, grant, request, envelopeTs)) {
+        return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
+      }
+      pending.grantJti = claims.jti;
       if (replayStore) {
         const cached = await replayStore.get(key);
         if (cached) return reconcile(cached);

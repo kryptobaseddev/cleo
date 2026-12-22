@@ -5,6 +5,9 @@ import type {
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
+import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
+import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
+import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { describe, expect, it } from 'vitest';
 import {
   type CleoRpcMutationGrant,
@@ -71,7 +74,7 @@ function intent(over: Partial<TaskV1Meta> = {}) {
     stage: 'intent',
     task: 'T100',
     seq: 1,
-    expires_at: '2099-01-01T01:00:00.000Z',
+    expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     ...over,
   }).task;
 }
@@ -80,7 +83,7 @@ function envelope(task: TaskV1Meta, hostKey = 'key-a', address = 'worker@host-a'
   const host = address.slice(address.indexOf('@') + 1);
   return {
     id: `msg-${hostKey}-${task.seq}`,
-    ts: '2099-01-01T00:00:00.000Z',
+    ts: new Date().toISOString(),
     from: address,
     sig: { host, key: hostKey, value: 'signed' },
     meta: {
@@ -219,6 +222,18 @@ function adapterFor(
       ),
       single_use: signature !== 'reusable-grant',
       jti: grant.grant_id,
+      ...(signature === 'owner-grant'
+        ? { delegated_by: 'owner' as const, delegator: { owner_id: 'owner-1' } }
+        : {}),
+      ...(signature === 'lead-grant'
+        ? {
+            delegated_by: 'lead' as const,
+            delegator: { session_id: 'ses-lead', host_key_id: 'lead-host-key' },
+          }
+        : {}),
+      ...(signature === 'owner-without-id'
+        ? { delegated_by: 'owner' as const, delegator: {} }
+        : {}),
     };
   };
   const handler = createCleoRpcHandler(gateway.handler, {
@@ -237,6 +252,7 @@ function adapterFor(
       expectedOrgId: 'org-a',
       expectedProjectId: 'proj-a',
       expectedTaskProject,
+      allowedSenderKeyIds: ['key-a', 'key-b'],
       verifyMutationGrant,
       ...(replayStore ? { replayStore } : {}),
     }),
@@ -475,6 +491,74 @@ describe('task/v1 claim mapping', () => {
     expect(restarted.calls).toHaveLength(0);
   });
 
+  it('recovers an expired applied intent through the real store and audit', async () => {
+    const env = await createTestDb();
+    try {
+      const store = createTaskV1ReplayStore(env.tempDir);
+      const originalPut = store.put;
+      let fail = true;
+      store.put = async (result) => {
+        if (fail) {
+          fail = false;
+          throw new Error('simulated crash before final put');
+        }
+        return originalPut(result);
+      };
+      const first = adapterFor(success, store);
+      const input = {
+        envelope: envelope(intent()),
+        body: grantBody(intent()),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      };
+      await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+      vi.spyOn(Date, 'now').mockReturnValue(
+        Date.parse(input.envelope.meta.task.expires_at ?? '') + 1000,
+      );
+      const native = getNativeTasksDb(env.tempDir);
+      if (!native) throw new Error('test database is not open');
+      native
+        .prepare(
+          "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z'",
+        )
+        .run();
+      native
+        .prepare(
+          `INSERT INTO tasks_audit_log
+             (id, timestamp, action, task_id, actor, request_id, after_json, success)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'audit-expired-applied',
+          '2026-12-22T00:00:00.000Z',
+          'claim',
+          'T100',
+          'worker@host-a',
+          input.envelope.id,
+          JSON.stringify(
+            success({
+              gateway: 'mutate',
+              domain: 'tasks',
+              operation: 'claim',
+              params: { taskId: 'T100' },
+              source: 'mcp',
+              requestId: input.envelope.id,
+            }),
+          ),
+          1,
+        );
+
+      const restarted = adapterFor(success, store);
+      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+        op: 'claim',
+        stage: 'applied',
+      });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      await env.cleanup();
+    }
+  });
+
   it('finalizes a stale unapplied owner without dispatching or blocking a later retry', async () => {
     const { rows, store } = memoryReplayStore(true);
     const first = adapterFor(success, store);
@@ -682,6 +766,56 @@ describe('task/v1 claim mapping', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each([
+    'worker-grant',
+    'owner-without-id',
+  ])('refuses take-over without valid delegation: %s', async (signature) => {
+    const { adapter, calls } = adapterFor(success);
+    const task = intent({ mode: 'take-over', epoch: 1 });
+    expect(
+      (
+        await adapter.handle({
+          envelope: envelope(task),
+          body: grantBody(task, 'key-a', signature),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+      )?.metadata.task,
+    ).toMatchObject({ stage: 'refused', code: 'E_TASK_AUTHORIZATION_REQUIRED' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('admits take-over with owner delegation', async () => {
+    const { adapter, calls } = adapterFor(success);
+    const task = intent({ mode: 'take-over', epoch: 1 });
+    expect(
+      (
+        await adapter.handle({
+          envelope: envelope(task),
+          body: grantBody(task),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+      )?.metadata.task,
+    ).toMatchObject({ stage: 'applied', mode: 'take-over' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params).toMatchObject({ takeOver: true, expectedEpoch: 1 });
+  });
+
+  it('refuses well-formed lead delegation until T15508 lands', async () => {
+    const { adapter, calls } = adapterFor(success);
+    const task = intent({ mode: 'take-over', epoch: 1 });
+    const reply = await adapter.handle({
+      envelope: envelope(task),
+      body: grantBody(task, 'key-a', 'lead-grant'),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    expect(reply?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_LEAD_DELEGATION_UNAVAILABLE',
+    });
+    expect(reply?.body).toContain('T15508');
+    expect(calls).toHaveLength(0);
+  });
+
   it('refuses to mint authority from the intent envelope', async () => {
     const { adapter, calls } = adapterFor(success);
     const stored = envelope(intent());
@@ -767,11 +901,11 @@ describe('task/v1 claim mapping', () => {
       name: 'unblock',
       task: intent({ op: 'unblock', epoch: 1 }),
       body: '',
-      data: { task: { status: 'active' } },
+      data: { task: { status: 'pending' } },
       operation: 'update',
       params: {
         taskId: 'T100',
-        status: 'active',
+        status: 'pending',
         depends: [],
         clearBlockedBy: true,
         expectedEpoch: 1,
@@ -1184,12 +1318,12 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
       expected: { op: 'unblock', epoch: 2 },
       req: request('tasks', 'update', {
         taskId: 'T100',
-        status: 'active',
+        status: 'pending',
         removeDepends: ['T99'],
         clearBlockedBy: true,
         expectedEpoch: 2,
       }),
-      data: { task: { id: 'T100', status: 'active' } },
+      data: { task: { id: 'T100', status: 'pending' } },
     },
     {
       expected: { op: 'decompose', epoch: 2, children: 1, child_ids: ['T101'] },
