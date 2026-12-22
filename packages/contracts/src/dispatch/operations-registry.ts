@@ -2310,6 +2310,13 @@ export const OPERATIONS: OperationDef[] = [
         description:
           "The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle",
       },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the verdict when its retained claim generation differs (task/v1 fencing)',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
@@ -3658,6 +3665,13 @@ export const OPERATIONS: OperationDef[] = [
         description:
           'Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value',
         cli: { flag: 'if-match' },
+      },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject completion when its retained claim generation differs (task/v1 fencing)',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,

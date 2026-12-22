@@ -143,6 +143,8 @@ export const SANCTIONED = new Set([
   'packages/core/src/store/safety-data-accessor.ts',
   'packages/core/src/store/service-connections-accessor.ts',
   'packages/core/src/store/sqlite-data-accessor.ts',
+  // T14981: the durable task/v1 replay accessor, bound through bindTasksDomain.
+  'packages/core/src/store/task-operation-results.ts',
   'packages/core/src/store/umbrella-data-accessor.ts',
   // T12535: the atomic twin collapses. They run on the chokepoint handle
   // inside the tasks/brain domain bind (before any accessor exists for that

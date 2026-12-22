@@ -58,9 +58,11 @@ function parseResult(value: string): TaskV1ResultMessage {
     !isRecord(parsed.metadata) ||
     !isRecord(parsed.metadata.task)
   ) {
+    // @sync-invariant none:input-shape malformed stored JSON is rejected before replay
     throw new TypeError('stored task/v1 result is malformed');
   }
   const task = parsed.metadata.task;
+  // @sync-invariant none:input-shape malformed stored metadata is rejected before replay
   if (!isTaskV1Meta(task)) throw new TypeError('stored task/v1 metadata is malformed');
   return {
     body: parsed.body,

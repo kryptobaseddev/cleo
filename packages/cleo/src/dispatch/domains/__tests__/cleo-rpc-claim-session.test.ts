@@ -16,6 +16,7 @@ import {
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
 import { createSession, endSession } from '@cleocode/core/store/session-store';
+import { completeTask } from '@cleocode/core/tasks/complete';
 import {
   CLAIM_AUTHOR_ACTIONS,
   reviewAuthors,
@@ -134,6 +135,27 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     expect(authors.sessionIds).toContain(SES_REMOTE);
     expect(reviewerIsAuthor(authors, { sessionId: SES_REMOTE, agentId: 'kimi-dev' })).toBe(true);
     expect(reviewerIsAuthor(authors, { sessionId: SES_HOST, agentId: 'host-daemon' })).toBe(false);
+  });
+
+  it('fences local completion to the remote claim generation', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-completion'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(
+      completeTask({ taskId: 'T001', expectedEpoch: 1 }, env.tempDir, env.accessor),
+    ).rejects.toMatchObject({ code: 35 });
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
+    const completed = await completeTask(
+      { taskId: 'T001', expectedEpoch: 2 },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(completed.task.status).toBe('done');
   });
 
   it('a retry of the same claim replays instead of re-claiming', async () => {

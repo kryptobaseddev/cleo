@@ -300,6 +300,26 @@ describe('recording a verdict (T14122)', () => {
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
   });
 
+  it('fences new and repeated verdicts to the remote claim generation', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_remote',
+      agentId: 'agent-remote',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const first = await record({ expectedEpoch: 1 });
+    expect(first.verdict).toBe('unmet');
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_other',
+      agentId: 'agent-other',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(record({ expectedEpoch: 1 })).rejects.toMatchObject({ code: 35 });
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([first]);
+    expect(await record({ expectedEpoch: 2 })).toEqual(first);
+  });
+
   it('T14865: recording the same verdict twice returns the first verdict and adds no row', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_author',

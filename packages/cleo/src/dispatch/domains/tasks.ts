@@ -532,6 +532,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       ...(params.abandonReason !== undefined ? { abandonReason: params.abandonReason } : {}),
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
+      expectedEpoch: params.expectedEpoch,
       // T13637 — the PR `cleo done --pr` named
       prNumber: params.prNumber,
       // T14053 — `--no-integrate`
