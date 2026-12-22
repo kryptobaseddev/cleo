@@ -952,6 +952,25 @@ export interface ResumeBoard {
   generatedAt: string;
   /** Whole-board counts. */
   summary: ResumeSummary;
+  /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
+  mail?: {
+    /** Project member work, separate from private office unread mail and stranded mail. */
+    backlog:
+      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'available';
+          deliveries: number;
+          messages: number;
+          urgent: number;
+          unknownScope: number;
+          /** Pending digest watermark coverage, visible only to a held lead. */
+          digestCovered: number | null;
+        };
+    /** Read-only next steps for the current identity. */
+    cli: string;
+    mcp: string;
+    order: readonly string[];
+  };
   /** Open tasks, grouped by state class in this order, paged. */
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
   /** Epic rollups, most open work first. Follow coverage.nextCursor independently of tasks. */

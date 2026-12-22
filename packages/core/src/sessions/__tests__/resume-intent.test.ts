@@ -7,7 +7,7 @@
  * @task T14997
  */
 
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LinkedPr, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
@@ -201,6 +201,103 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+describe('project mail on first resume (T14983)', () => {
+  const counts = { deliveries: 4, messages: 3, urgent: 1, unknownScope: 2, digestCovered: null };
+  const options = { prs: false, gitPage: false, limit: 1 };
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns only project counts and the same catch-up order in a new reader', async () => {
+    const project = await realpath(root);
+    const run = vi.fn<mbx.MbxRunner>().mockResolvedValue({
+      exitCode: 0,
+      missing: false,
+      stdout: JSON.stringify({ project, ...counts, body: 'private' }),
+      stderr: '',
+    });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const accessor = await getTaskAccessor(root);
+    for (const id of ['T100', 'T101']) {
+      await accessor.upsertSingleTask({
+        id,
+        title: id,
+        description: id,
+        status: 'pending',
+        priority: 'medium',
+        createdAt: AT,
+      });
+    }
+    const board = await computeResumeBoard(root, options);
+    expect(board.mail?.backlog).toEqual({ state: 'available', ...counts });
+    expect(board.mail?.order).toEqual([
+      'identity and lead',
+      'focus, claims and PRs',
+      'decisions and docs',
+      'digest',
+      'open threads',
+      'receipts',
+      'handoff',
+    ]);
+    expect(board.mail?.cli).toContain('lead context --no-cleo');
+    expect(board.mail?.mcp).toContain('mbx_project');
+    expect(JSON.stringify(board.mail)).not.toContain('private');
+    expect(run).toHaveBeenCalledWith(['inbox', '--backlog', '--json', '--project', project], {
+      timeoutMs: 1500,
+    });
+    const cursor = board.tasks.coverage.nextCursor;
+    expect(cursor).toBeTruthy();
+    expect((await computeResumeBoard(root, { ...options, cursor: cursor! })).mail).toBeUndefined();
+    expect((await computeResumeBoard(root, { ...options, mbx: false })).mail).toBeUndefined();
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(1);
+    vi.stubEnv('CLEO_AGENT_ID', 'new-reader');
+    expect((await computeResumeBoard(root, options)).mail).toEqual(board.mail);
+  });
+
+  it('keeps unknown, unsupported and foreign counts distinct from an empty project', async () => {
+    const project = await realpath(root);
+    const run = vi.fn<mbx.MbxRunner>();
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const reply = { exitCode: 0, missing: false, stdout: '', stderr: 'private' };
+    for (const result of [
+      { ...reply, missing: true },
+      { ...reply, exitCode: null },
+      { ...reply, exitCode: 1 },
+      { ...reply, stdout: '[]' },
+      { ...reply, stdout: 'bad JSON' },
+      ...[
+        { project: project + '-foreign' },
+        { messages: 5 },
+        { urgent: -1 },
+        { digestCovered: 7 },
+        { unknownScope: 0.5 },
+      ].map((change) => ({ ...reply, stdout: JSON.stringify({ project, ...counts, ...change }) })),
+    ]) {
+      run.mockResolvedValue(result);
+      const board = await computeResumeBoard(root, options);
+      expect(board.mail?.backlog.state).toBe('unknown');
+      expect(board.mail?.backlog).not.toHaveProperty('deliveries');
+      expect(JSON.stringify(board.mail)).not.toContain('private');
+    }
+    run.mockResolvedValue({
+      ...reply,
+      stdout: JSON.stringify({
+        project,
+        deliveries: 0,
+        messages: 0,
+        urgent: 0,
+        unknownScope: 0,
+        digestCovered: 0,
+      }),
+    });
+    expect((await computeResumeBoard(root, options)).mail?.backlog).toMatchObject({
+      state: 'available',
+      deliveries: 0,
+      digestCovered: 0,
+    });
+  });
 });
 
 describe('project task search on resume (T15267)', () => {

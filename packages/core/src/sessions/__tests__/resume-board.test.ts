@@ -3702,6 +3702,9 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
 
   const searched: string[] = [];
   const legacyRun: MbxRunner = async (args) => {
+    if (args[0] === 'inbox' && args[1] === '--backlog') {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--backlog'" };
+    }
     if (args.includes('--tasks')) {
       return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
     }
@@ -3739,6 +3742,7 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
   vi.spyOn(mbx, 'runnerOf').mockReturnValue(legacyRun);
 
   const board = await computeResumeBoard(root, { prs: false });
+  expect(board.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
   expect(searched).toContain('T9001');
   expect(searched).toContain('T9005');
   expect(searched).toContain('T20000');
@@ -3760,7 +3764,7 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
     if (args.includes('--tasks')) {
       return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
     }
-    searched.push(args[1] ?? '');
+    if (args[0] === 'search') searched.push(args[1] ?? '');
     return {
       missing: false,
       exitCode: 1,
@@ -3769,6 +3773,7 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
     };
   });
   const outage = await computeResumeBoard(root, { prs: false });
+  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
   expect(searched).toEqual(['T9001']);
   expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
 });
