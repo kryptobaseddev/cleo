@@ -1100,9 +1100,16 @@ export async function computeBriefing(
  * budget) without swallowing unexpected git errors.
  */
 async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
-  if (existsSync(join(projectRoot, '.cleo', 'owner-settings.json'))) return true;
   const { getCleoHome } = await import('../paths.js');
-  if (existsSync(join(getCleoHome(), 'owner-enrollments.json'))) return true;
+  const home = getCleoHome();
+  const local = existsSync(join(projectRoot, '.cleo', 'owner-settings.json'));
+  if (local) {
+    const { rememberOwnerHistory } = await import('./owner-history.js');
+    await rememberOwnerHistory(projectRoot, home);
+    return true;
+  }
+  // A global enrollment may belong to another project. Never pin it to this checkout.
+  if (existsSync(join(home, 'owner-enrollments.json'))) return true;
   const { boundedExecOptions } = await import('@cleocode/paths');
   const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
   let insideWorkTree = false;
@@ -1122,27 +1129,8 @@ async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean> {
     return false;
   }
   if (!insideWorkTree) return false;
-  const rev = execFileSync(
-    'git',
-    [
-      '--no-replace-objects',
-      'log',
-      '--all',
-      '--reflog',
-      '-n',
-      '1',
-      '--format=%H',
-      '--',
-      '.cleo/owner-settings.json',
-    ],
-    boundedExecOptions({
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: gitEnv,
-    }),
-  );
-  return rev.trim().length > 0;
+  const { hasOwnerHistory } = await import('./owner-history.js');
+  return hasOwnerHistory(projectRoot, home);
 }
 
 /**
