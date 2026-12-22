@@ -304,6 +304,21 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('T15480 refuses a valid local host probe over remote RPC before dispatch', async () => {
+    const { handler, calls } = fakeGateway();
+    const result = await createCleoRpcHandler(handler, opts()).handle(
+      req({
+        domain: 'tools',
+        operation: 'adapter.capabilities',
+        gateway: 'query',
+        params: { id: 'orca', compact: true },
+      }),
+      AUTH,
+    );
+    expect(result).toMatchObject({ status: 'refused', reason: 'not-exposed' });
+    expect(calls).toHaveLength(0);
+  });
+
   it('keeps sentient.* off cleo-rpc even though stdio MCP exposes it', () => {
     const stdio = exposedOperations().map((o) => o.domain + '.' + o.operation);
     expect(stdio).toContain('sentient.propose.enable');

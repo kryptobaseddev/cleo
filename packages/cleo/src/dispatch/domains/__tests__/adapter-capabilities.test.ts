@@ -1,4 +1,6 @@
 /** @task T15480 */
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { adapterCommand } from '../../../cli/commands/adapter.js';
@@ -27,6 +29,34 @@ describe('T15480 host capability reports', () => {
       ['query', 'tools', 'adapter.capabilities', { id: 'orca', compact: true }],
       ['query', 'tools', 'adapter.capabilities', { id: 'orca' }],
     ]);
+  });
+
+  it('dispatches local MCP through the real gateway and tools handler', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const gateway = createGatewayHandler({ handlers: new Map([['tools', new ToolsHandler()]]) });
+    const read = async (params: Record<string, unknown>) => {
+      const reply = await callTool(gateway, 'cleo_tools_adapter_capabilities', params);
+      const envelope = JSON.parse(reply.content[0]!.text);
+      expect(Boolean(reply.isError)).toBe(!envelope.success);
+      return envelope;
+    };
+
+    const full = await read({ id: 'orca' });
+    expect(full).toMatchObject({
+      success: true,
+      data: { report: { hostId: 'orca' }, text: expect.any(String) },
+    });
+    const compact = await read({ id: 'orca', compact: true });
+    expect(compact.success).toBe(true);
+    expect(compact.data).toEqual({ report: full.data.report });
+    expect(await read({ id: 'unknown-host', compact: true })).toMatchObject({
+      success: false,
+      error: { code: 'E_NOT_FOUND' },
+    });
+    expect(await read({ id: 'orca', compact: 'false' })).toMatchObject({
+      success: false,
+      error: { code: 'E_INVALID_INPUT' },
+    });
   });
 
   it('omits only duplicate display text and retains the entire negotiation report', async () => {

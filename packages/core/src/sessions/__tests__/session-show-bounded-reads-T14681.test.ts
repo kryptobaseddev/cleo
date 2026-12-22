@@ -143,6 +143,25 @@ describe('session show commands read sessions by id (T14681)', () => {
     expectOnlyIdReads();
   });
 
+  it('T15478 clears stored PR verdicts on debrief and labels legacy handoffs unknown', async () => {
+    const accessor = await getTaskAccessor(tempDir);
+    const action = { nextAction: 'Merge #3277' };
+    const rich = { handoff: { ...action, actionPrStatus: 'verified-open' }, note: 'preserved' };
+    await accessor.upsertSingleSession({ ...seededSession(42), debriefJson: JSON.stringify(rich) });
+    await accessor.upsertSingleSession({
+      ...seededSession(43),
+      debriefJson: undefined,
+      handoffJson: JSON.stringify(action),
+    });
+    const handoff = { ...action, actionPrStatus: 'unknown' };
+    expect((await sessionDebriefShow(tempDir, seedId(42))).data).toEqual({ ...rich, handoff });
+    expect((await sessionDebriefShow(tempDir, seedId(43))).data).toEqual({
+      handoff,
+      fallback: true,
+    });
+    expectOnlyIdReads();
+  });
+
   it('sessionDebriefShow returns the stored debrief from a one-row read', async () => {
     const shown = await sessionDebriefShow(tempDir, seedId(42));
     expect(shown.error?.message).toBeUndefined();

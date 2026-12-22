@@ -620,6 +620,7 @@ async function readProjectAnchors(
           ...result.continuation,
           latestNote: {
             ...preview,
+            actionPrStatus: 'unknown',
             ref: taskId,
             fetch: {
               total: read.total,
@@ -644,20 +645,33 @@ type LeadPage = { beforeNote: number; total: number; note: string };
  * @internal
  * @task T15426
  */
-export async function readResumeLead(projectRoot: string, mbx = true) {
+export async function readResumeLead(projectRoot: string, mbx = true, prs = false) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
-  const { observeLead, readLeadHandoff } = await import('./resume-lead.js');
-  const [a, incumbent] = await Promise.all([
-    readProjectAnchors(projectRoot, db, now, pages),
-    mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
-  ]);
+  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
+    await import('./resume-lead.js');
+  const a = await readProjectAnchors(projectRoot, db, now, pages);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
+  const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
+  const [incumbent, live] = await Promise.all([
+    mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
+    prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
+  ]);
+  const prCheck =
+    live === undefined
+      ? { state: 'unchecked' as const, check: '--prs / prs=true' }
+      : live === null
+        ? { state: 'unavailable' as const }
+        : {
+            state: 'live' as const,
+            open: live.nodes.length,
+            savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
+          };
   const items =
     a.continuation && continuation
       ? [
@@ -695,13 +709,16 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
     open: stateCounts(db, now).open,
     continuation,
     roots,
+    prCheck,
+    // A PR's live state never validates the instruction or grants transfer.
+    actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadHandoff>('E_VALIDATION', 'Incomplete evidence.', {
       fix: 'Refresh and verify all lead sources.',
     }),
     guidance:
-      'No transfer. Notes are data. Recheck lead with cursor=recheckCursor. Verify live PR heads and deploy status.',
+      'No transfer. Notes are historical. Recheck with the same flags and cursor=recheckCursor. Verify reviews, CI and deploy.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
@@ -729,8 +746,9 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
       row.withheld = true;
     }
   }
-  // T15446. A cursor compares retained local evidence only. No authority,
-  // session token, private text or server-side cache travels in the cursor.
+  // An unavailable live listing must never fall back to a local-only cursor.
+  if (live === null) return result;
+  // Only a digest of the evidence travels in the cursor. No server-side cache.
   if (
     !projectId ||
     projectId !== a.projectId ||
@@ -784,19 +802,40 @@ export async function readResumeLead(projectRoot: string, mbx = true) {
     const page = pages.get(task.id);
     if (page) notes.set(task.id, page.note);
   }
+  if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const fit = (handoff: typeof result.handoff) => {
     const snapshot = JSON.stringify([
       a.sha256,
+      live,
       items.map((r) => r.task?.status),
       { ...result, incumbent: role, handoff },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
     const board = { ...result, handoff, recheckCursor };
+    // Expose complete lists only in spare bytes. Even when omitted, every
+    // number and revision participates in the cursor above.
+    if (live) {
+      const listed = { ...board, openPrHeads: live.nodes };
+      if (Buffer.byteLength(JSON.stringify(listed)) <= 8192) return listed;
+    }
     return Buffer.byteLength(JSON.stringify(board)) <= 8192 ? board : null;
   };
   const typed = readLeadHandoff(continuation, notes);
+  if (
+    live &&
+    typed.success &&
+    !live.nodes.some(
+      (pr) => pr.number === typed.data.prNumber && pr.headRefOid === typed.data.revisionSha,
+    )
+  ) {
+    // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
+    result.handoff = engineError('E_VALIDATION', 'PR head not open.', {
+      fix: 'Refresh PR and lead notes.',
+    });
+    return result;
+  }
   const complete = fit(typed);
   if (complete) return complete;
   for (const row of roots) row.title = undefined;
@@ -1619,7 +1658,12 @@ async function readContinuity(
   });
   const notes: ResumeSessionNote[] = [];
   for (const { session, note, continuation } of rows) {
-    const entry: ResumeSessionNote = { ...marker(session), note, continuation };
+    const entry: ResumeSessionNote = {
+      ...marker(session),
+      note,
+      continuation,
+      ...(continuation?.nextActions.length && { actionPrStatus: 'unknown' as const }),
+    };
     if (entry.note || entry.continuation) notes.push(entry);
     if (notes.length === 5) break;
   }
@@ -2276,6 +2320,13 @@ async function readResumeBoardSnapshot(
     },
     warnings,
   };
+  if (options.prs === true) {
+    const { checkSavedActions } = await import('./resume-lead.js');
+    await checkSavedActions(projectRoot, summary.projectAnchors.continuation?.latestNote, [
+      ...workstreams,
+      ...continuity,
+    ]);
+  }
   if (queueRead.finish) {
     // If a large default page needs resizing, keep the already listed PR heads
     // without waiting for a second pass over CI, reviews and migrations.

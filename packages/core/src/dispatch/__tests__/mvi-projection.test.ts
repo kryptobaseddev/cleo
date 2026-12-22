@@ -266,7 +266,12 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
 
 it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
   const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
-  const handoff = { note: 'Lead checkpoint', nextAction: 'Check queue', continuation };
+  const handoff = {
+    note: 'Lead checkpoint',
+    nextAction: 'Check queue',
+    actionPrStatus: 'unknown',
+    continuation,
+  };
   const stored = { knowledgeCoverage: { reasons: ['x'.repeat(3_600_000)] }, ...handoff };
   const roots = Array.from({ length: 8 }, (_, i) => ({ reference: { id: 'T' + i } }));
   const resume = {
