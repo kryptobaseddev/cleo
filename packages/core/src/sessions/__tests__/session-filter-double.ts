@@ -18,16 +18,17 @@ export function applySessionFilter(
   if (!filter) return out;
   if (filter.id !== undefined) out = out.filter((s) => s.id === filter.id);
   if (filter.status !== undefined) out = out.filter((s) => s.status === filter.status);
+  if (filter.scopeType !== undefined) out = out.filter((s) => s.scope.type === filter.scopeType);
   if (filter.excludeStatus !== undefined)
     out = out.filter((s) => s.status !== filter.excludeStatus);
   if (filter.newestStarted) {
-    const { limit, offset } = filter.newestStarted;
+    const { limit = out.length, offset = 0 } = filter.newestStarted;
     out.sort(
       (a, b) =>
         Date.parse(b.startedAt) - Date.parse(a.startedAt) ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
-    out = out.slice(offset ?? 0, (offset ?? 0) + limit);
+    out = out.slice(offset, offset + limit);
   }
   return out;
 }
