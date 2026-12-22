@@ -14,6 +14,7 @@ import {
   type CleoRpcRequest,
   cleoRpcArgsSha256,
   createCleoRpcHandler,
+  type MutationGrantVerifier,
 } from '../cleo-rpc.js';
 import { type AgentMbxRpcCoreMailbox, createAgentMbxCoreRpcMailbox } from '../cleo-rpc-agentmbx.js';
 import {
@@ -200,47 +201,54 @@ function adapterFor(
   replayStore?: TaskV1ReplayStore,
   authorized: () => boolean = () => true,
   expectedTaskProject = 'proj-a',
+  verifyOverride?: MutationGrantVerifier,
 ) {
   const gateway = gatewayWith(result);
-  const verifyMutationGrant = async (grant: CleoRpcMutationGrant, req: CleoRpcRequest) => {
-    const signature = grant.signature.split('.')[2];
-    if (!authorized() || signature === 'bad-grant') return null;
-    const expiresAt =
-      signature === 'expired-grant'
-        ? '2000-01-01T00:00:00.000Z'
-        : signature === 'over-horizon-grant'
-          ? '2099-01-03T00:00:00.000Z'
-          : grant.expires_at;
-    return {
-      exp: Math.floor(Date.parse(expiresAt) / 1000),
-      org_id: 'org-a',
-      project_id: 'proj-a',
-      agent_label: req.caller.agent_label,
-      op: `${req.domain}.${req.operation}`,
-      args_sha256: cleoRpcArgsSha256(
-        signature === 'wrong-task-grant' ? { taskId: 'T999' } : req.params,
-      ),
-      single_use: signature !== 'reusable-grant',
-      jti: grant.grant_id,
-      ...(signature === 'owner-grant'
-        ? {
-            delegated_by: 'owner' as const,
-            delegator: { owner_id: 'owner-1' },
-            rule_id: 'owner-standing-rule',
-            rule_operations: ['tasks.claim', 'tasks.update', 'tasks.unclaim'],
-          }
-        : {}),
-      ...(signature === 'lead-grant'
-        ? {
-            delegated_by: 'lead' as const,
-            delegator: { session_id: 'ses-lead', host_key_id: 'lead-host-key' },
-          }
-        : {}),
-      ...(signature === 'owner-without-id'
-        ? { delegated_by: 'owner' as const, delegator: {} }
-        : {}),
-    };
-  };
+  const verifyMutationGrant =
+    verifyOverride ??
+    (async (grant: CleoRpcMutationGrant, req: CleoRpcRequest) => {
+      const signature = grant.signature.split('.')[2];
+      if (!authorized() || signature === 'bad-grant') return null;
+      const expiresAt =
+        signature === 'expired-grant'
+          ? '2000-01-01T00:00:00.000Z'
+          : signature === 'over-horizon-grant'
+            ? '2099-01-03T00:00:00.000Z'
+            : grant.expires_at;
+      return {
+        exp: Math.floor(Date.parse(expiresAt) / 1000),
+        org_id: 'org-a',
+        project_id: 'proj-a',
+        agent_label: req.caller.agent_label,
+        op: `${req.domain}.${req.operation}`,
+        args_sha256: cleoRpcArgsSha256(
+          signature === 'wrong-task-grant' ? { taskId: 'T999' } : req.params,
+        ),
+        single_use: signature !== 'reusable-grant',
+        jti: grant.grant_id,
+        ...(signature === 'owner-grant'
+          ? {
+              delegated_by: 'owner' as const,
+              delegator: { owner_id: 'owner-1' },
+              rule_id: 'owner-standing-rule',
+              rule_operations: [
+                'tasks.claim:takeover',
+                'tasks.update:force',
+                'tasks.unclaim:force',
+              ],
+            }
+          : {}),
+        ...(signature === 'lead-grant'
+          ? {
+              delegated_by: 'lead' as const,
+              delegator: { session_id: 'ses-lead', host_key_id: 'lead-host-key' },
+            }
+          : {}),
+        ...(signature === 'owner-without-id'
+          ? { delegated_by: 'owner' as const, delegator: {} }
+          : {}),
+      };
+    });
   const handler = createCleoRpcHandler(gateway.handler, {
     expectedOrgId: 'org-a',
     expectedProjectId: 'proj-a',
@@ -554,7 +562,9 @@ describe('task/v1 claim mapping', () => {
           1,
         );
 
-      const restarted = adapterFor(success, store);
+      const restarted = adapterFor(success, store, undefined, 'proj-a', () => {
+        throw new Error('expired applied replay must not reverify the grant');
+      });
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         op: 'claim',
         stage: 'applied',

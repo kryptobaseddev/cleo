@@ -805,7 +805,7 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
           delegated_by: 'owner',
           delegator: { owner_id: 'owner-1' },
           rule_id: 'rule-claim-override',
-          rule_operations: ['tasks.claim'],
+          rule_operations: ['tasks.claim:takeover'],
         }),
       ),
     );

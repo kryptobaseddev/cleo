@@ -992,6 +992,10 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         if (reply.metadata.task.code === 'E_TASK_RESULT_INVALID') throw new TaskV1PendingError();
         return persistFinal(reply);
       };
+      if (replayStore) {
+        const cached = await replayStore.get(key);
+        if (cached?.ledgerApplied) return reconcile(cached);
+      }
       const verify = options.verifyMutationGrant;
       if (!verify) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
       const claims = await verify(grant, request);

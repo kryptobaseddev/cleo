@@ -360,22 +360,25 @@ export function cleoRpcDelegationFailure(
   request: Pick<CleoRpcRequest, 'domain' | 'operation' | 'params'>,
   registeredOwnerId?: string,
 ): 'invalid' | 'lead-unavailable' | null {
-  const overrideRequested =
-    (request.domain === 'tasks' &&
-      ['claim', 'start', 'unclaim', 'update'].includes(request.operation) &&
-      (request.params.takeOver === true || request.params.forceClaim === true)) ||
-    (request.domain === 'tasks' &&
-      request.operation === 'update' &&
-      claims.delegated_by !== undefined);
-  if (!overrideRequested) return null;
+  const operation = `${request.domain}.${request.operation}`;
+  const overrideCapability =
+    request.domain === 'tasks' &&
+    ['claim', 'start', 'unclaim'].includes(request.operation) &&
+    request.params.takeOver === true
+      ? `${operation}:takeover`
+      : request.domain === 'tasks' &&
+          ['claim', 'start', 'unclaim', 'update'].includes(request.operation) &&
+          request.params.forceClaim === true
+        ? `${operation}:force`
+        : null;
+  if (overrideCapability === null) return null;
   const delegator = claims.delegator;
   if (claims.delegated_by === 'owner') {
-    const operation = `${request.domain}.${request.operation}`;
     return isNonEmpty(delegator?.owner_id) &&
       delegator.owner_id === registeredOwnerId &&
       isNonEmpty(claims.rule_id) &&
       Array.isArray(claims.rule_operations) &&
-      claims.rule_operations.includes(operation)
+      claims.rule_operations.includes(overrideCapability)
       ? null
       : 'invalid';
   }
@@ -982,7 +985,16 @@ export function createCleoRpcHandler(
     if (claims.args_sha256 !== undefined && claims.args_sha256 !== cleoRpcArgsSha256(req.params)) {
       return false;
     }
-    const delegationFailure = cleoRpcDelegationFailure(claims, req, opts.expectedOwnerId);
+    const forceUpdate =
+      req.domain === 'tasks' &&
+      req.operation === 'update' &&
+      (req.params.status === 'blocked' || req.params.status === 'pending') &&
+      claims.rule_operations?.includes('tasks.update:force') === true;
+    const delegationFailure = cleoRpcDelegationFailure(
+      claims,
+      forceUpdate ? { ...req, params: { ...req.params, forceClaim: true } } : req,
+      opts.expectedOwnerId,
+    );
     if (delegationFailure === 'lead-unavailable') return 'lead-unavailable';
     if (delegationFailure !== null) return false;
     if (claims.single_use === true) {
@@ -996,9 +1008,7 @@ export function createCleoRpcHandler(
         ...(isNonEmpty(claims.rule_id) && isNonEmpty(claims.delegator?.owner_id)
           ? { delegationRuleId: claims.rule_id, delegatorOwnerId: claims.delegator.owner_id }
           : {}),
-        ...(req.domain === 'tasks' && req.operation === 'update' && claims.delegated_by === 'owner'
-          ? { forceClaim: true }
-          : {}),
+        ...(forceUpdate ? { forceClaim: true } : {}),
       };
     }
     return null;

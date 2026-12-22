@@ -1688,6 +1688,15 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         },
       },
       {
+        name: 'plain operation without the takeover capability',
+        delegation: {
+          delegated_by: 'owner' as const,
+          delegator: { owner_id: 'owner-1' },
+          rule_id: 'owner-standing-rule',
+          rule_operations: ['tasks.claim'],
+        },
+      },
+      {
         name: 'rule for another operation',
         delegation: {
           delegated_by: 'owner' as const,
@@ -1739,7 +1748,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
               delegated_by: 'owner',
               delegator: { owner_id: 'owner-1' },
               rule_id: 'owner-standing-rule',
-              rule_operations: ['tasks.claim'],
+              rule_operations: ['tasks.claim:takeover'],
             }),
         }),
       );
@@ -1747,6 +1756,29 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
       ).toMatchObject({ status: 'ok' });
       expect(calls).toHaveLength(1);
+    });
+
+    it('ordinary delegated updates stay in release mode without requiring force claims', async () => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', notes: 'ordinary progress', expectedEpoch: 1 };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          expectedOwnerId: 'owner-1',
+          verifyMutationGrant: () =>
+            grantClaims({
+              op: 'tasks.update',
+              args_sha256: cleoRpcArgsSha256(params),
+              delegated_by: 'owner',
+              delegator: { owner_id: 'owner-1' },
+            }),
+        }),
+      );
+      expect(
+        await rpc.handle(lifecycleReq('tasks.update', { params, caller: grantCaller() }), AUTH),
+      ).toMatchObject({ status: 'ok' });
+      expect(calls[0]?.params).toMatchObject({ expectedEpoch: 1 });
+      expect(calls[0]?.params.forceClaim).toBeUndefined();
     });
 
     it('well-formed lead delegation is refused until T15508 lands', async () => {
