@@ -26,6 +26,7 @@ import type {
   Task,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
 import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
@@ -83,6 +84,8 @@ export interface HandoffData {
    * knowingly under-covers the object it names.
    */
   nextAction: string | null;
+  /** On read, saved actions carry no verified PR state. */
+  actionPrStatus?: ActionPrStatus;
   /**
    * Length of {@link nextAction} in characters, `0` when none was set.
    *
@@ -229,7 +232,7 @@ export async function computeHandoff(
     continuation: normalizeContinuation(options.continuation),
   };
 
-  return handoff;
+  return historicalAction(handoff);
 }
 
 /**
@@ -325,7 +328,7 @@ export async function getHandoff(
   // Try to get handoff from handoffJson property
   if (typeof session.handoffJson === 'string') {
     try {
-      return JSON.parse(session.handoffJson) as HandoffData;
+      return historicalAction(JSON.parse(session.handoffJson) as HandoffData);
     } catch {
       // Fall through to null
     }
@@ -334,11 +337,26 @@ export async function getHandoff(
   return null;
 }
 
+/** Status is read-time evidence. Never replay a prior or user-supplied verdict. */
+export function historicalAction(handoff: HandoffData): HandoffData {
+  delete handoff.actionPrStatus;
+  if (handoff.nextAction || handoff.continuation?.nextActions?.length)
+    handoff.actionPrStatus = 'unknown';
+  return handoff;
+}
+
+/** Parse a fresh copy, keeping historical debrief fields and clearing stale PR evidence. */
+export function parseHistoricalDebrief(json: string): DebriefData {
+  const debrief = JSON.parse(json) as DebriefData;
+  if (debrief?.handoff) historicalAction(debrief.handoff);
+  return debrief;
+}
+
 /** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
 function readSessionHandoff(session: Session): HandoffData | null {
   if (typeof session.handoffJson === 'string') {
     try {
-      return JSON.parse(session.handoffJson) as HandoffData;
+      return historicalAction(JSON.parse(session.handoffJson) as HandoffData);
     } catch {
       // Skip invalid handoff data
     }
@@ -367,8 +385,7 @@ function readWindowHandoff(session: Session): HandoffData | null {
 export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
     try {
-      const debrief = JSON.parse(session.debriefJson);
-      if (debrief?.handoff) return debrief.handoff as HandoffData;
+      return parseHistoricalDebrief(session.debriefJson)?.handoff ?? null;
     } catch {
       // Skip invalid debrief data
     }
@@ -618,6 +635,7 @@ export async function aggregateProjectHandoff(
       lastTask: handoff.lastTask ?? null,
       note,
       nextAction,
+      ...(nextAction && { actionPrStatus: 'unknown' as const }),
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],

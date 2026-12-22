@@ -664,19 +664,29 @@ export class ToolsHandler implements DomainHandler {
         return wrapResult(result, 'query', 'tools', 'adapter.show', startTime);
       }
       case 'capabilities': {
-        const id = params?.id as string | undefined;
-        if (!id) {
+        const { id, compact } = params ?? {};
+        if (
+          typeof id !== 'string' ||
+          !id.trim() ||
+          (compact !== undefined && typeof compact !== 'boolean')
+        ) {
           return errorResult(
             'query',
             'tools',
             'adapter.capabilities',
-            'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing host id is rejected before any store access
-            'Missing required parameter: id',
+            'E_INVALID_INPUT', // @sync-invariant none:input-shape Reject malformed inputs before inspecting a host.
+            'Expected a nonempty host id and an optional boolean compact flag',
             startTime,
           );
         }
         const result = toolsAdapterCapabilities(this.projectRoot, id);
-        return wrapResult(result, 'query', 'tools', 'adapter.capabilities', startTime);
+        return wrapResult(
+          compact && result.success ? { ...result, data: { report: result.data.report } } : result,
+          'query',
+          'tools',
+          'adapter.capabilities',
+          startTime,
+        );
       }
       case 'detect': {
         const result = toolsAdapterDetect(this.projectRoot);

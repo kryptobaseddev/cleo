@@ -157,6 +157,8 @@ export interface SessionFindResult {
     name: string;
     status: string;
     startedAt: string;
+    /** When the session ended; present once it has (T15479). */
+    endedAt?: string;
     scope: unknown;
   }>;
 }
@@ -309,6 +311,8 @@ export interface ContractViolation {
 // session.briefing.show
 /** Parameters for `session.briefing.show`. */
 export interface SessionBriefingShowParams {
+  /** Check saved actions against current repository PR states. */
+  prs?: boolean;
   maxNextTasks?: number;
   maxBugs?: number;
   maxBlocked?: number;

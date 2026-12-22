@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resumeCommand } from '../../../cli/commands/resume.js';
 import { sessionCommand } from '../../../cli/commands/session.js';
 import { resolveFieldContext, setFieldContext } from '../../../cli/field-context.js';
+import { assertKnownFlags } from '../../../cli/lib/strict-args.js';
 import { setProjectionOptOut } from '../../../cli/projection-context.js';
 import * as cli from '../../adapters/cli.js';
 
@@ -96,6 +97,48 @@ describe('session.board is a read-only project query (T15277)', () => {
       await handler.query('board', {});
       expect(leadRead).toHaveBeenCalledTimes(1);
       expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it('T15477 shares explicit live and offline PR checks across CLI and MCP, including stale recovery', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = 'lead.' + 'a'.repeat(43);
+    try {
+      for (const active of [true, false]) {
+        const flag = active ? '--prs' : '--no-prs';
+        const commands = sessionCommand.subCommands;
+        if (
+          !commands ||
+          typeof commands !== 'object' ||
+          !('board' in commands) ||
+          typeof commands.board !== 'function'
+        )
+          throw new Error('Missing board command');
+        const board = await commands.board();
+        assertKnownFlags(['--lead', flag], board.args, 'session board');
+        await runCommand(sessionCommand, {
+          rawArgs: ['board', '--lead', '--no-mbx', flag, '--cursor', cursor],
+        });
+        const params = dispatch.mock.calls.at(-1)![3];
+        expect(params).toEqual({ lead: true, mbx: false, prs: active, cursor });
+        const prCheck = active ? { state: 'live', open: 0 } : { state: 'unchecked' };
+        leadRead.mockResolvedValueOnce({
+          recheckCursor: cursor,
+          prCheck,
+          roots: [{ note: 'PRIVATE' }],
+        });
+        const checked = await handler.query('board', params);
+        expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck } });
+        expect(JSON.stringify(checked)).not.toContain('PRIVATE');
+        if (active) expect(leadRead).toHaveBeenCalledWith('/local-project', false, true);
+        leadRead.mockResolvedValueOnce({ recheckCursor: null });
+        const stale = await handler.query('board', params);
+        expect(stale).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+        if (active)
+          expect(stale).toMatchObject({ error: { fix: expect.stringContaining('--prs') } });
+      }
     } finally {
       dispatch.mockRestore();
     }

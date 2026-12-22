@@ -1869,7 +1869,7 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * Read incumbent evidence and latest root notes. No transfer. Set mbx=false offline. Retain the result and pass its recheckCursor as cursor to check for changes. Omit paging, jobs and compact.
+         * Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.
          */
         lead?: boolean;
         /**
@@ -1889,7 +1889,7 @@ export type QuerySessionBoardData = {
          */
         gitPage?: boolean;
         /**
-         * Read the live GitHub merge queue by default. Set false to skip.
+         * With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.
          */
         prs?: boolean;
         /**
@@ -1925,6 +1925,10 @@ export type QuerySessionBoardResponse = QuerySessionBoardResponses[keyof QuerySe
 
 export type QuerySessionBriefingShowData = {
     body?: {
+        /**
+         * Check PR states for saved actions
+         */
+        prs?: boolean;
         /**
          * Cap on next tasks
          */
@@ -5488,6 +5492,8 @@ export type MutateTasksUpdateData = {
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
         notes?: string;
+        checkpointPr?: number;
+        checkpointBlockers?: Array<string>;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;
@@ -10310,6 +10316,10 @@ export type QueryToolsAdapterCapabilitiesData = {
          * Host ID from the host-plugin specification
          */
         id: string;
+        /**
+         * Return the full structured report without duplicate display text
+         */
+        compact?: boolean;
     };
     path?: never;
     query?: never;

@@ -511,6 +511,9 @@ export interface SessionContinuation {
   refs: string[];
 }
 
+/** Only a fresh repository read can establish PR state. This never grants authority. */
+export type ActionPrStatus = 'unknown' | 'verified-open' | 'merged' | 'closed';
+
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
   /** Session id. */
@@ -523,6 +526,8 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** State of the PR named by the saved continuation, if checked. */
+  actionPrStatus?: ActionPrStatus;
   /** Its structured continuation (T14959), when one was recorded. */
   continuation: SessionContinuation | null;
 }
@@ -652,6 +657,8 @@ export interface ProjectHandoffWorkstream {
   note: string | null;
   /** Next action, when written. */
   nextAction: string | null;
+  /** A historical action or continuation never establishes current PR state. */
+  actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
   /** Suggested next tasks at the time. */
@@ -683,8 +690,14 @@ export interface ProjectHandoff {
  * Exact evidence for a host to retain with the lead board and its recheck cursor.
  * The latest continuation note stores `{leadHandoff: <this value>}`. The other
  * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
- * matching PR. These are local observations only. Recheck before use and
- * verify live authority, holds and PR status separately.
+ * matching PR. With checkpointPr, the other root instead supplies its current
+ * pr.link audit receipt. A later receipt or a changed queue invalidates the
+ * checkpoint. These are local observations only. Recheck before use and
+ * verify live authority, holds and PR status separately. When a linked
+ * checkpoint would exceed the lead board budget, the continuation root
+ * can carry noteParts instead of a duplicate note. Its jsonPointer is
+ * /handoff/data within the board. The exact note is the prefix followed
+ * by JSON.stringify(board.handoff.data) and the suffix.
  * @task T15464
  */
 export interface ResumeLeadHandoff {
@@ -796,6 +809,16 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
+      /** A truncated or ambiguous action stays unknown. */
+      actionPrStatus?: ActionPrStatus;
+      /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
+      reportedBlockers?: readonly string[];
+      /** Passive verification of a structured checkpoint. A preview never grants authority. */
+      lead?: {
+        cli: 'cleo session board --lead';
+        mcp: 'cleo_session_board';
+        params: { lead: true };
+      };
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */

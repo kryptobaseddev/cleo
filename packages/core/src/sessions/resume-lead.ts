@@ -2,12 +2,18 @@
  * Opt-in passive lead evidence. A lead record never licenses a transfer.
  * @task T15426
  */
+import { hash } from 'node:crypto';
+import type { TasksUpdateQueryParams } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
-import type { ResumeLeadHandoff } from '@cleocode/contracts/resume.js';
+import type {
+  ActionPrStatus,
+  ResumeLeadHandoff,
+  ResumeProjectAnchors,
+} from '@cleocode/contracts/resume.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
@@ -17,12 +23,16 @@ const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const number = z.number().int().positive().safe();
 const nonblank = z.string().regex(/\S/);
 const continuationNote = z.object({
+  queueDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   leadHandoff: z
     .object({
       sourceTaskIds: z.tuple([nonblank, nonblank]),
       prNumber: number,
-      receiptId: receipt,
       revisionSha: revision,
+      receiptId: receipt,
       blockers: z.array(nonblank),
       savedNextAction: nonblank,
     })
@@ -43,19 +53,130 @@ function noteValue(note?: string): unknown {
   }
 }
 
-/** Join only the complete lead snapshot's declared task notes, without another store read. */
-export function readLeadHandoff(
+// A normal review link already contains the full revision, observation time and a
+// durable receipt. Never guess the queue from its title or synthesize an ID from prose.
+async function linkedSource(
+  projectRoot: string,
   continuation: string,
   notes: ReadonlyMap<string, string>,
-): EngineResult<ResumeLeadHandoff> {
+  pr: number,
+  manifest: string,
+) {
+  const ids = [...notes.keys()].filter((id) => id !== continuation);
+  if (!ids.length) return;
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
+  const [link] = links;
+  if (
+    links.length !== 1 ||
+    !link ||
+    link.state !== 'OPEN' ||
+    !link.headSha ||
+    !revision.safeParse(link.headSha).success ||
+    !z.string().uuid().safeParse(link.id).success ||
+    !['success', 'failure', 'pending', 'none'].includes(link.ciState)
+  )
+    return;
+
+  // A declared queue, including an empty one, has veto power. A stale or
+  // ambiguous snapshot cannot be replaced with the first matching PR.
+  for (const id of ids) {
+    const value = noteValue(notes.get(id));
+    if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    if (id !== link.taskId) return;
+    const queue = queueNote.safeParse(value);
+    const rows = queue.success ? queue.data.openPRs.filter((row) => row.number === pr) : [];
+    const [row] = rows;
+    if (
+      !row ||
+      rows.length !== 1 ||
+      row.head !== link.headSha ||
+      (row.receiptId !== undefined && row.receiptId !== link.id)
+    )
+      return;
+  }
+  const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
+  return {
+    identity: { sourceTaskIds, prNumber: pr, revisionSha: link.headSha, receiptId: link.id },
+    digest: (action: ResumeLeadHandoff) =>
+      hash(
+        'sha256',
+        JSON.stringify([
+          manifest,
+          sourceTaskIds,
+          notes.get(link.taskId),
+          link.id,
+          link.headSha,
+          link.ciState,
+          action.savedNextAction,
+          action.blockers,
+        ]),
+        'hex',
+      ),
+    ciState: link.ciState,
+  };
+}
+
+/** Prepare the ordinary task note from independently recorded PR evidence. No write or network. */
+export async function linkedCheckpointNote(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  manifest: string,
+  input: Pick<TasksUpdateQueryParams, 'checkpointPr' | 'notes' | 'checkpointBlockers'>,
+) {
+  const parsed = z
+    .object({
+      checkpointPr: number,
+      notes: nonblank,
+      checkpointBlockers: z.array(nonblank).default([]),
+    })
+    .safeParse(input);
+  if (!parsed.success) return;
+  const { checkpointPr, notes: savedNextAction, checkpointBlockers: blockers } = parsed.data;
+  const source = await linkedSource(projectRoot, continuation, notes, checkpointPr, manifest);
+  if (!source) return;
+  if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
+  const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
+  const note = JSON.stringify({ leadHandoff, queueDigest: source.digest(leadHandoff) });
+  // Bound writes independently of the reader's optional lossless projection.
+  return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
+}
+
+/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+export async function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  projectRoot: string,
+  manifest: string,
+): Promise<EngineResult<ResumeLeadHandoff>> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
     return engineError('E_VALIDATION', 'No typed handoff.', {
-      fix: 'Verify the latest leadHandoff note.',
+      fix:
+        'Verify the queue. Link the PR with `cleo review link <pr> --task <root>`. Save the action with `cleo update ' +
+        continuation +
+        ' --checkpoint-pr <pr> --note <action> [--blocker <hold>]`.',
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
+  if (parsed.data.queueDigest) {
+    const source = await linkedSource(projectRoot, continuation, notes, saved.prNumber, manifest);
+    if (
+      lead === continuation &&
+      source &&
+      source.identity.sourceTaskIds[1] === queue &&
+      source.digest(saved) === parsed.data.queueDigest &&
+      saved.receiptId === source.identity.receiptId &&
+      saved.revisionSha === source.identity.revisionSha
+    )
+      return engineSuccess(saved);
+    // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
+    return engineError('E_VALIDATION', 'Checkpoint source changed.', {
+      fix: 'Recheck the queue and PR link before saving a new action.',
+    });
+  }
   const other = queueNote.safeParse(noteValue(notes.get(queue)));
   const matches = other.success
     ? other.data.openPRs.filter((pr) => pr.number === saved.prNumber)
@@ -72,6 +193,231 @@ export function readLeadHandoff(
       fix: 'Reconcile sources, PR head and receipt.',
     });
   return engineSuccess(saved);
+}
+
+// A successful empty connection and an incomplete response must never be
+// confused. Query the count and the heads together, without bodies or cache.
+const liveRepository = z.object({
+  errors: z
+    .array(
+      z.object({
+        type: z.literal('NOT_FOUND'),
+        path: z.tuple([z.literal('repository'), z.string()]),
+      }),
+    )
+    .nonempty()
+    .optional(),
+  data: z.object({
+    repository: z.object({
+      id: nonblank,
+      pullRequests: z
+        .object({
+          totalCount: z.number().int().nonnegative(),
+          pageInfo: z.object({ hasNextPage: z.literal(false) }),
+          nodes: z.array(z.object({ number, headRefOid: revision })),
+        })
+        .optional(),
+    }),
+  }),
+});
+
+// Only repository-local, unambiguous references. Never interpolate saved prose
+// in GraphQL. A state describes a PR, not the validity of the instruction.
+function actionNumber(text?: string | null): number | undefined {
+  if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
+    return;
+  const refs = new Set(
+    Array.from(text.matchAll(/(?:^|[\s(])(?:#|PR\s+#?)([1-9]\d{0,9})\b/gi), (m) => Number(m[1])),
+  );
+  const [id] = refs;
+  return refs.size === 1 && id && id <= 2147483647 ? id : undefined;
+}
+
+const unavailableCheckpoint = 'Saved checkpoint unavailable. Check the latest sources.';
+
+/** Show a saved checkpoint only after checking its local sources. No remote or role checks here. */
+export async function leadCheckpointPreview(
+  projectRoot: string,
+  taskId: string,
+  note: string | undefined,
+  sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
+  budget: number,
+) {
+  const historical = { text: unavailableCheckpoint };
+  if (!note) return { text: 'Large note. Read the pinned source.' };
+  const value = noteValue(note);
+  if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
+  if (!sources) return historical;
+  const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
+  if (!checked.success) return historical;
+  const { prNumber, blockers, savedNextAction } = checked.data;
+  const count = blockers.length;
+  const preview = {
+    text: `Unverified PR #${prNumber}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    lead: {
+      cli: 'cleo session board --lead',
+      mcp: 'cleo_session_board',
+      params: { lead: true },
+    },
+  } as const;
+  // Include all holds or just the count. Never clip a hold mid-instruction.
+  const withHolds = { ...preview, reportedBlockers: blockers };
+  if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
+  const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
+  return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
+    actionNumber(withAction.text) === prNumber
+    ? withAction
+    : withHolds;
+}
+
+/** Recover a typed target or one local PR from a complete recommendation. */
+export function leadActionNumber(note?: string) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  if (parsed.success) return parsed.data.leadHandoff.prNumber;
+  return actionNumber(note);
+}
+
+type SavedAction = {
+  actionPrStatus?: ActionPrStatus;
+  nextAction?: string | null;
+  continuation?: { nextActions?: string[] } | null;
+};
+
+type ActionPreview = Pick<
+  NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers'
+>;
+
+/** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
+export async function checkSavedActions(
+  root: string,
+  preview: ActionPreview | undefined,
+  rows: SavedAction[],
+) {
+  const targets = new Map<SavedAction, number>();
+  const add = (row: SavedAction, id?: number) => {
+    row.actionPrStatus = 'unknown';
+    if (id) targets.set(row, id);
+  };
+  if (preview) add(preview, leadActionNumber(preview.text));
+  for (const row of rows) {
+    const actions = row.continuation?.nextActions;
+    if (row.nextAction || actions?.length)
+      add(
+        row,
+        actionNumber(row.nextAction || (Array.isArray(actions) ? actions.join(' ') : undefined)),
+      );
+  }
+  const ids = [...new Set(targets.values())].slice(0, 32);
+  if (!ids.length) return;
+  const live = await readLeadPrHeads(root, ids, false);
+  for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
+  if (
+    preview?.lead &&
+    (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed')
+  ) {
+    delete preview.lead;
+    delete preview.reportedBlockers;
+    preview.text = unavailableCheckpoint;
+  }
+}
+
+const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();
+const statuses = { OPEN: 'verified-open', MERGED: 'merged', CLOSED: 'closed' } as const;
+
+// Only an explicitly null, requested action alias may be absent. An issue has
+// a repository number but no pullRequest node. Never ignore a connection error.
+function missingActionsOnly(out: string, ids: number[]): boolean {
+  try {
+    const response = JSON.parse(out);
+    const { errors } = liveRepository.parse(response);
+    const requested = new Set(ids.map((id) => `p${id}`));
+    return !!errors?.every(
+      ({ path: [, alias] }) => requested.has(alias) && response.data.repository[alias] === null,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Read the requested action states alongside the optional complete open-head set. */
+export async function readLeadPrHeads(
+  projectRoot: string,
+  ids: number[] = [],
+  includeHeads = true,
+) {
+  try {
+    const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
+    const { MERGE_TRAIN_PR_LIMIT, runMergeTrainGh } = await import('../tasks/merge-train.js');
+    if (ids.length > 32 || ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647))
+      return null;
+    const actions = ids.map((id) => `p${id}:pullRequest(number:${id}){number state}`).join(' ');
+    const heads = includeHeads
+      ? 'pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}'
+      : '';
+    const out = await runMergeTrainGh(
+      [
+        'api',
+        'graphql',
+        '-F',
+        'owner={owner}',
+        '-F',
+        'name={repo}',
+        ...(includeHeads ? ['-F', `limit=${MERGE_TRAIN_PR_LIMIT}`] : []),
+        '-f',
+        `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${actions}}}`,
+      ],
+      resolveEvidenceExecutionRoot(projectRoot),
+      { timeoutMs: 5000, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
+    );
+    const response = JSON.parse(out);
+    if (response.errors !== undefined && !missingActionsOnly(out, ids)) return null;
+    const repo = response.data.repository;
+    const { id, pullRequests } = liveRepository.parse(response).data.repository;
+    if (includeHeads && !pullRequests) return null;
+    const nodes = pullRequests?.nodes ?? [];
+    if (
+      pullRequests &&
+      (nodes.length !== pullRequests.totalCount || nodes.length > MERGE_TRAIN_PR_LIMIT)
+    )
+      return null;
+    nodes.sort((a, b) => a.number - b.number);
+    if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
+    const states: Record<number, ActionPrStatus> = {};
+    for (const number of ids) {
+      const pr = actionState.parse(repo[`p${number}`]);
+      if (pr && pr.number !== number) return null;
+      if (includeHeads && nodes.some((node) => node.number === number) !== (pr?.state === 'OPEN'))
+        return null;
+      states[number] = pr ? statuses[pr.state] : 'unknown';
+    }
+    return { id, nodes, states };
+  } catch {
+    // API diagnostics may contain private repository or account details.
+    return null;
+  }
+}
+
+/** Compare one unambiguous structured queue among the visible roots. Never parse PRs from prose. */
+export function compareLeadQueue(
+  notes: ReadonlyMap<string, string>,
+  live: NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>,
+): 'unknown' | 'differs' | 'matches' {
+  let saved: z.infer<typeof queueNote> | undefined;
+  for (const note of notes.values()) {
+    const value = noteValue(note);
+    if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    const parsed = queueNote.safeParse(value);
+    if (saved || !parsed.success) return 'unknown';
+    saved = parsed.data;
+  }
+  if (!saved) return 'unknown';
+  const heads = new Map(saved.openPRs.map((pr) => [pr.number, pr.head]));
+  if (heads.size !== saved.openPRs.length) return 'unknown';
+  return heads.size === live.nodes.length &&
+    live.nodes.every((pr) => heads.get(pr.number) === pr.headRefOid)
+    ? 'matches'
+    : 'differs';
 }
 
 const name = z

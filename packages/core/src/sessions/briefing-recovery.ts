@@ -169,7 +169,11 @@ function fitHandoff(
   };
   const kept: ProjectHandoffWorkstream[] = [];
   for (const row of rows) {
-    offer(kept.length, { key: row.key, sessionId: row.sessionId });
+    offer(kept.length, {
+      key: row.key,
+      sessionId: row.sessionId,
+      actionPrStatus: row.actionPrStatus,
+    });
     if (workstreams.length > kept.length) kept.push(row);
   }
   // Never split an instruction, even when a single value exceeds the entire cap.

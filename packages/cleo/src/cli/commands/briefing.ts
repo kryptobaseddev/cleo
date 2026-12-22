@@ -202,6 +202,10 @@ export const briefingCommand = defineCommand({
       description: 'Maximum active epics to show',
       default: '5',
     },
+    prs: {
+      type: 'boolean',
+      description: 'Check PR states for saved actions in one bounded GitHub read',
+    },
     /**
      * T1905 / BBTT-W1-3: strict contract mode.
      *
@@ -258,6 +262,7 @@ export const briefingCommand = defineCommand({
       'briefing.show',
       {
         scope: args.scope as string | undefined,
+        ...(args.prs === true && { prs: true }),
         maxNextTasks: parseInt(args['max-next'], 10),
         maxBugs: parseInt(args['max-bugs'], 10),
         maxBlocked: parseInt(args['max-blocked'], 10),

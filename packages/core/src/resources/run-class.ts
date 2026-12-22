@@ -19,7 +19,9 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hostname } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parseArgs } from 'node:util';
 import type { ResourceClass } from '@cleocode/contracts';
 import type { CanonicalTool } from '../tasks/tool-resolver.js';
 
@@ -623,10 +625,53 @@ function isWorkspaceRoot(cwd: string): boolean {
   );
 }
 
+/** Only the configured absolute runner path may claim a local wait for its named host. */
+export function isRemoteWaitClient(
+  argv: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const runner = env.CLEO_REMOTE_RUNNER;
+  const program = argv[0];
+  if (
+    !runner ||
+    !isAbsolute(runner) ||
+    !program?.includes(sep) ||
+    program.split(sep).includes('..') ||
+    resolve(cwd, program) !== runner
+  )
+    return false;
+  const host = basename(dirname(runner));
+  if (
+    !/^[a-z][\w-]*$/i.test(host) ||
+    /^(local|localhost)$/i.test(host) ||
+    host.toLowerCase() === hostname().split('.')[0]?.toLowerCase()
+  )
+    return false;
+  try {
+    const { values } = parseArgs({
+      args: argv.slice(1),
+      options: {
+        host: { type: 'string', multiple: true },
+        wait: { type: 'boolean' },
+        cmd: { type: 'string' },
+        id: { type: 'string' },
+        sha: { type: 'string' },
+        mem: { type: 'string' },
+        overlay: { type: 'string', multiple: true },
+      },
+    });
+    return values.wait === true && values.host?.length === 1 && values.host[0] === host;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The governor class for a command.
  *
- * An explicit `--class` wins (aliases above). Otherwise: a test runner, a
+ * An explicit `--class` wins (aliases above). Otherwise a registered remote
+ * wait client uses the bounded light class locally. A test runner, a
  * `test` script, `npm t`, `bun test`, `cargo|go test`, or turbo/nx running
  * only test tasks is `test-run`; a build that spans the workspace (`-r`,
  * `--workspaces`, `yarn workspaces foreach`, an unscoped build at a workspace
@@ -653,6 +698,7 @@ export function resolveRunClass(
     }
     return cls;
   }
+  if (isRemoteWaitClient(argv, cwd, process.env)) return 'light';
   const t = commandTarget(argv);
   if (TEST_RUNNERS.test(t.tool)) return 'test-run';
   if (t.pm !== null && t.script !== null && (/^test(:|$)/.test(t.script) || t.script === 't')) {

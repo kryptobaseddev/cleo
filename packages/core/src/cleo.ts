@@ -324,6 +324,12 @@ export class Cleo {
           limit: p.limit,
           tables: p.tables,
           includePartial: p.includePartial,
+          includeHistory: p.includeHistory,
+          dateStart: p.dateStart,
+          dateEnd: p.dateEnd,
+          since: p.since,
+          peerId: p.peerId,
+          includeGlobal: p.includeGlobal,
         }),
       fetch: (p) => fetchBrainEntries(root, { ids: p.ids }),
       timeline: (p) =>

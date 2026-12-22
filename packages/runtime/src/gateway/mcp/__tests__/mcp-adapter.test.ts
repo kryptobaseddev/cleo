@@ -140,6 +140,36 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
+  it('T15488 preserves every stdio array, including object batches and checkpoint holds', () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t.inputSchema.properties]));
+    const objects = [
+      'tasks.add-batch.tasks',
+      'tasks.update.relates',
+      'tasks.update.addRelates',
+      'tasks.relates.add-batch.relations',
+      'tasks.relates.add-batch.edges',
+    ];
+    const seen = new Set<string>();
+    for (const op of stdioOperations()) {
+      for (const p of op.params ?? []) {
+        if (p.hidden || p.type !== 'array') continue;
+        const key = op.domain + '.' + op.operation + '.' + p.name;
+        seen.add(key);
+        expect(tools.get(operationToToolName(op))?.[p.name], key).toMatchObject({
+          type: 'array',
+          items: { type: objects.includes(key) ? 'object' : 'string' },
+        });
+      }
+    }
+    for (const key of [...objects, 'memory.find.tables', 'tasks.update.checkpointBlockers'])
+      expect(seen.has(key), key).toBe(true);
+    expect(tools.get('cleo_tasks_update')?.checkpointBlockers?.items).toEqual({
+      type: 'string',
+      minLength: 1,
+    });
+    expect(tools.get('cleo_tasks_add_batch')?.tasks?.items).toMatchObject({ required: ['title'] });
+  });
+
   it('advertises the local project board without requiring a prior identity (T15277)', async () => {
     const tool = buildToolsList().find((t) => t.name === 'cleo_session_board');
     expect(tool).toBeDefined();
@@ -190,12 +220,13 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
         'cleo_session_board',
+        'cleo_tools_adapter_capabilities',
         'cleo_session_job_list',
         'cleo_session_job_hold',
         'cleo_session_job_release',
       ].sort(),
     );
-    expect(names).toHaveLength(80);
+    expect(names).toHaveLength(81);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -314,6 +345,30 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('T15480 exposes host capability reads only on local MCP and forwards compact mode', async () => {
+    const name = 'cleo_tools_adapter_capabilities';
+    const schema = buildToolsList().find((tool) => tool.name === name)?.inputSchema;
+    expect(schema?.required).toEqual(['id']);
+    expect(schema?.properties).toMatchObject({
+      id: { type: 'string' },
+      compact: { type: 'boolean' },
+    });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('tools.adapter.capabilities');
+    const { handler, calls } = fakeHandler();
+    const params = { id: 'orca', compact: true };
+    expect((await callTool(handler, name, params)).isError).toBeFalsy();
+    expect(calls).toEqual([
+      expect.objectContaining({
+        source: 'mcp',
+        gateway: 'query',
+        domain: 'tools',
+        operation: 'adapter.capabilities',
+        params,
+      }),
+    ]);
+  });
 
   it('advertises and forwards task note selection through the same query', async () => {
     const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_show');

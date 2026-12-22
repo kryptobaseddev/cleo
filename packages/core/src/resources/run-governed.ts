@@ -55,6 +55,7 @@ import type {
 import { detectTestRunner, GovernedRunInTestRunnerError } from '../tasks/tool-runner-guard.js';
 import {
   ADMISSION_ENV,
+  type AdmissionGrant,
   type AdmissionOutcome,
   type AdmissionRequest,
   type AdmissionScope,
@@ -180,7 +181,7 @@ export interface RunGovernedDeps {
    * Linux) of the child's process tree, or `null` when unknown (T15243).
    * @defaultValue {@link processTreeFootprint}
    */
-  readonly treeFootprint?: (pid: number) => number | null;
+  readonly treeFootprint?: typeof processTreeFootprint;
   /** Whether the runner's stdin is a terminal (T14169). @defaultValue isatty(0) */
   readonly stdinIsTty?: () => boolean;
   /** Where measured charges are kept (T13921, T14281). @defaultValue `<cleoHome>/run` */
@@ -382,8 +383,8 @@ interface RunAdmission {
   readonly holdsShare: boolean;
   /** Record the spawned child on the ledger entry (T13046); absent for governor slots. */
   readonly recordChild?: (child: LedgerChild) => void;
-  /** Report the child tree's RSS, so the ledger charge follows it (T14116); ledger shares only. */
-  readonly observeRss?: (rssBytes: number) => void;
+  /** Report child tree memory to the ledger (T14116). */
+  readonly observeRss?: AdmissionGrant['observeRss'];
 }
 
 // The classifier moved to the governor, which every admission shares (R8-1).
@@ -486,6 +487,9 @@ function defaultDeps(): RunGovernedDeps {
     groupOf: processGroupOf,
     ancestorsOf: processAncestors,
     treeUsage: processTreeUsage,
+    ...(process.platform === 'darwin' || process.platform === 'linux'
+      ? { treeFootprint: processTreeFootprint }
+      : {}),
     chargesDir: chargesDir(),
   };
 }
@@ -851,7 +855,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         token: grant.token,
         holdsShare: grant.id !== null,
         recordChild: (child) => grant.recordChild?.(child),
-        observeRss: (rssBytes) => grant.observeRss?.(rssBytes),
+        observeRss: grant.observeRss,
       };
     } else {
       // Classes outside the ledger (db-heavy) keep their governor slots. A run
@@ -1109,6 +1113,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   let treeSampledAtMs = Number.NEGATIVE_INFINITY;
   let peakRssBytes = 0;
   let treeSamples = 0;
+  let completeFootprints = true;
   // T13972: a sample counts toward the hook's measurement only while the hook
   // itself runs in the tree (a no-op push or a disabled hook never does).
   // T14281: a plain command's key names no process; its whole tree counts.
@@ -1124,15 +1129,24 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   const watchdog = (now: number): void => {
     if (childPid === undefined || now - treeSampledAtMs < treeSampleMs) return;
     treeSampledAtMs = now;
-    const usage = d.treeUsage(childPid, hookName !== undefined);
-    if (usage && hookInTree(usage.commands)) {
-      treeSamples++;
-      peakRssBytes = Math.max(peakRssBytes, usage.rssBytes);
-    }
-    // T14116, T14281: a tree climbing past its measured charge restores the plan.
-    if (usage) admission.observeRss?.(usage.rssBytes);
     // A pause still in progress is not run time either (T13570).
     const pausedMs = pausedTotalMs + (pausedAtMs !== null ? now - pausedAtMs : 0);
+    let usage: ProcessTreeUsage | null = null;
+    if (pausedAtMs === null) {
+      usage = d.treeUsage(childPid, hookName !== undefined);
+      // A ceiling can use a partial sum, but only a complete footprint can lower a charge.
+      const footprint = d.treeFootprint?.(childPid, process.platform, 'admission') ?? 0;
+      const complete = footprint > 0 && Number.isFinite(footprint);
+      const measuredBytes = Math.max(usage?.rssBytes ?? 0, complete ? footprint : 0);
+      if (measuredBytes > 0 && hookInTree(usage?.commands)) {
+        treeSamples++;
+        completeFootprints &&= complete;
+        peakRssBytes = Math.max(peakRssBytes, measuredBytes);
+      }
+      if (measuredBytes > 0) {
+        grant.observeRss?.(measuredBytes, complete ? now - startedAtMs - pausedMs : undefined);
+      }
+    }
     const step = watchRun(
       watch,
       { nowMs: now, startedAtMs, pausedTotalMs: pausedMs, paused: pausedAtMs !== null, usage },
@@ -1215,9 +1229,9 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       }
       return;
     }
-    if (now - footprintSampledAtMs < footprintSampleMs) return;
+    if (pausedAtMs !== null || now - footprintSampledAtMs < footprintSampleMs) return;
     footprintSampledAtMs = now;
-    const footprint = readTreeFootprint(childPid);
+    const footprint = readTreeFootprint(childPid, process.platform, 'ceiling');
     if (footprint === null || !Number.isFinite(footprint)) return;
     peakRssBytes = Math.max(peakRssBytes, footprint);
     if (footprint > treeCeilingBytes) {
@@ -1314,17 +1328,10 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
       'warn',
     );
   }
-  // A failed run's excess is kept apart: it raises the next charge, never
-  // counts toward the runs a lowering needs.
-  if (opts.hookKey !== undefined && (result.code === 0 || exceeded)) {
-    await recordRunPeak(
-      opts.hookKey,
-      peakRssBytes,
-      treeSamples,
-      d.chargesDir,
-      d.now(),
-      result.code === 0,
-    );
+  // Failed or RSS-only runs can raise the next charge, never lower it.
+  const counted = result.code === 0 && completeFootprints;
+  if (opts.hookKey !== undefined && (counted || exceeded)) {
+    await recordRunPeak(opts.hookKey, peakRssBytes, treeSamples, d.chargesDir, d.now(), counted);
   }
   return exitedResult(result.error ? result.error.message : null, result.code, result.signal);
 

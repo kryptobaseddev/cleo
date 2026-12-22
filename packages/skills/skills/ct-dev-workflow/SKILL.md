@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.25.0
+version: 3.25.1
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.25.0
+  version: 3.25.1
   tier: core
   install: harness
   covers:
@@ -441,6 +441,12 @@ probe gets its own deadline, and failed Git probes collapse into one summary
 warning. Check `warnings` and use `cleo merge train` for a fresh check before
 relying on the reviewed head. Local commits may still be unpushed. The Git
 inventory flags mismatched Closes lines separately from Refs.
+
+Use `cleo session board --lead --prs` to recheck saved PR instructions.
+A saved action starts as `unknown`. An issue number stays unknown while
+other PRs in the same query can still be verified. If the head list is
+incomplete or unavailable, fetch it again before acting. A live PR status
+does not authorize a merge. The merge train still stops on GitHub API errors.
 
 `cleo merge train` previews up to three PRs concurrently and returns decisions
 in PR number order. Detailed resume uses the same preview. It can read migration

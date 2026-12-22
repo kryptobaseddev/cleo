@@ -1271,7 +1271,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Read incumbent evidence and latest root notes. No transfer. Set mbx=false offline. Retain the result and pass its recheckCursor as cursor to check for changes. Omit paging, jobs and compact.',
+          'Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.',
       },
       {
         name: 'jobs',
@@ -1304,7 +1304,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'prs',
         type: 'boolean',
         required: false,
-        description: 'Read the live GitHub merge queue by default. Set false to skip.',
+        description:
+          'With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.',
       },
       {
         name: 'mbx',
@@ -1325,6 +1326,12 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Check PR states for saved actions',
+      },
       { name: 'maxNextTasks', type: 'number', required: false, description: 'Cap on next tasks' },
       { name: 'maxBugs', type: 'number', required: false, description: 'Cap on bugs' },
       { name: 'maxBlocked', type: 'number', required: false, description: 'Cap on blocked tasks' },
@@ -3421,6 +3428,19 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'priority', short: '-p' },
       },
       { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
+      {
+        name: 'checkpointPr',
+        type: 'number',
+        required: false,
+        description: 'Save notes as the exact next action on the continuation task for a linked PR',
+      },
+      {
+        name: 'checkpointBlockers',
+        type: 'array',
+        required: false,
+        description: 'Holds to retain with checkpointPr',
+        cli: { flag: 'blocker' },
+      },
       {
         name: 'labels',
         type: 'array',
@@ -6518,7 +6538,14 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Host ID from the host-plugin specification',
         cli: { positional: true },
       },
-    ],
+      {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description: 'Return the full structured report without duplicate display text',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // Local host observation only. Never include in the remote RPC allowlist.
   },
   {
     gateway: 'query',

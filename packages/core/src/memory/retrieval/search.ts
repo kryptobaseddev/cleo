@@ -47,6 +47,8 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
  * @param projectRoot - Project root directory
  * @param params - Search parameters
  * @param telemetry - Defer logging when a caller will rank these hits with other sources.
+ * @param decisionEvidence - Fill remaining slots with decision observations, pool
+ * them for a caller's cross-source ranking, or omit them for formal-only lists.
  * @returns Compact search results with token estimate
  * @remarks Explicit project ownership and the inherited operation lifetime are
  * captured before asynchronous reads. The optional retrieval-log write is
@@ -75,11 +77,35 @@ export async function searchBrainCompact(
   projectRoot: string,
   params: SearchBrainCompactParams,
   telemetry: 'immediate' | 'defer' = 'immediate',
+  decisionEvidence: 'fill' | 'pool' | 'omit' = 'fill',
 ): Promise<SearchBrainCompactResult> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const result = await searchBrainCompactScoped(scope.worktreeRoot, params);
     applyPartialMatchPolicy(result, params.includePartial);
+    // T15461: never turn observations into formal decisions. A mixed search
+    // already reads observations. Recency is a chronological table scan.
+    const remaining =
+      (params.limit ?? 10) - (decisionEvidence === 'pool' ? 0 : result.results.length);
+    if (
+      decisionEvidence !== 'omit' &&
+      remaining > 0 &&
+      params.tables?.includes('decisions') &&
+      !params.tables.includes('observations') &&
+      params.agent === undefined &&
+      params.mode !== 'recency' &&
+      params.query.trim()
+    ) {
+      const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const db = getBrainNativeDb(scope.worktreeRoot);
+      if (db) {
+        const { findDecisionObservations } = await import('../global-brain.js');
+        const observations = findDecisionObservations(db, { ...params, limit: remaining });
+        result.results.push(...observations);
+        result.total += observations.length;
+        result.tokensEstimated += observations.length * 50;
+      }
+    }
     if (telemetry === 'immediate' && params.mode !== 'recency' && result.results.length) {
       await scheduleRetrievalTelemetry(
         scope.worktreeRoot,
@@ -247,6 +273,12 @@ async function searchBrainCompactCurrent(
       const dateColumn = table === 'patterns' ? 'extracted_at' : 'created_at';
       const filters: string[] = [];
       const values: string[] = [];
+      if (peerId) {
+        filters.push(
+          includeGlobal === false ? 'peer_id = ?' : "(peer_id = ? OR peer_id = 'global')",
+        );
+        values.push(peerId);
+      }
       // A column holds SQLite-form (local) and ISO (synced) rows; compare them in one form.
       const isoColumn = `COALESCE(strftime('${ISO_UTC_SQL_FORMAT}', ${dateColumn}), ${dateColumn})`;
       for (const lower of [since, dateStart]) {
@@ -259,10 +291,10 @@ async function searchBrainCompactCurrent(
         filters.push(`${isoColumn} <= ?`);
         values.push(dateEnd);
       }
-      const dates = filters.length ? ` AND ${filters.join(' AND ')}` : '';
+      const constraints = filters.length ? ` AND ${filters.join(' AND ')}` : '';
       const rows = nativeDb
         .prepare(
-          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${autoRowExclusionClause(table)}${dates} ORDER BY ${dateColumn} DESC LIMIT ?`,
+          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${autoRowExclusionClause(table)}${constraints} ORDER BY ${dateColumn} DESC LIMIT ?`,
         )
         .all(...values, effectiveLimit * 2);
       for (const row of rows) {

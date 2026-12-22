@@ -1663,6 +1663,10 @@ export interface TasksUpdateQueryParams {
   /** Project-defined task phase, persisted independently of pipelineStage. */
   phase?: string;
   notes?: string;
+  /** Bind the exact note as the next action to a PR linked to a project root. */
+  checkpointPr?: number;
+  /** Explicit holds for this checkpoint, independent of task status. */
+  checkpointBlockers?: string[];
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -2822,6 +2826,8 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
     phase: { type: 'string' },
     notes: { type: 'string' },
+    checkpointPr: { type: 'integer', minimum: 1 },
+    checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },

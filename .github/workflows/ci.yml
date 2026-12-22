@@ -295,6 +295,7 @@ jobs:
               # Tests. scripts/__tests__/ci-code-filter-script-deps.test.mjs fails
               # when a package test starts depending on a script not listed here.
               - 'scripts/__tests__/release-run.test.mjs'
+              - 'scripts/ci-affected-test-projects.mjs'
               - 'scripts/compare-fingerprints.mjs'
               - 'scripts/fingerprint-store.mjs'
               - 'scripts/generate-confusables.mjs'

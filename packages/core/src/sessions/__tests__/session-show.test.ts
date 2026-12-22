@@ -31,6 +31,7 @@ describe('snapshot recovery reads (T14686)', () => {
     name: 'Older match',
     status: 'ended',
     startedAt: '2026-01-01T00:00:00.000Z',
+    endedAt: '2026-01-01T01:00:00.000Z',
     scope: { type: 'epic', epicId: 'T1' },
     taskWork: { taskId: null, setAt: null },
     notes: [],
@@ -47,6 +48,7 @@ describe('snapshot recovery reads (T14686)', () => {
       id: 'ses_recent',
       name: 'Recent',
       startedAt: '2026-01-02T00:00:00.000Z',
+      endedAt: '2026-01-02T01:00:00.000Z',
       scope: { type: 'epic', rootTaskId: 'T2' },
     });
     await db.upsertSingleSession({
@@ -72,7 +74,7 @@ describe('snapshot recovery reads (T14686)', () => {
     const rows = await findSessions(root, { status: 'ended', limit: 1 });
     expect(rows.map((r) => r.id)).toEqual(['ses_recent']);
     expect(db.loadSessions).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 'ended', lean: true, newestStarted: { limit: 1 } }),
+      expect.objectContaining({ status: 'ended', lean: true, newestEnded: { limit: 1 } }),
     );
     expect(rows[0]?._next).toMatchObject({
       status: 'cleo session status --session ses_recent',

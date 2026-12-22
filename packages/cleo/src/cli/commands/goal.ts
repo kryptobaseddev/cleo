@@ -8,6 +8,8 @@
  *
  *   - `cleo goal draft <taskId> [--tasks …] [--out <path>]` — write a goal/v1
  *     draft from task acceptance criteria (T13793).
+ *   - `cleo goal start <slug>` — review and start a goal
+ *     as the owner, an orchestrator or a lead; a worker may only request one (T15448).
  *   - `cleo goal close <slug> --outcome <file>` — record a run's per-AC
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — register the CLEO Goal runtime with a
@@ -24,7 +26,7 @@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot } from '@cleocode/core';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
-import { cliError, cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
 /**
  * `cleo goal draft <taskId> [--tasks T2,T3] [--out <path>]` — write a goal/v1
@@ -67,6 +69,37 @@ const draftCommand = defineCommand({
       return;
     }
     cliOutput(result.data, { command: 'goal draft', operation: 'goal.draft' });
+  },
+});
+
+const startCommand = defineCommand({
+  meta: {
+    name: 'start',
+    description:
+      'Validate, review and start a goal through CLEO Goal, as the owner, an orchestrator or a lead (a worker requests one).',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal slug to start' },
+    session: {
+      type: 'string',
+      description:
+        "Harness session id to tie the goal to, not a CLEO session id (default: this harness's own; OpenCode exports none, so pass it there)",
+    },
+  },
+  async run({ args }) {
+    const { startGoal } = await import('@cleocode/core/goal/start.js');
+    const result = await startGoal(String(args.slug ?? ''), getProjectRoot(), args.session);
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      // Human output has no details field, so show the runtime's own words.
+      if (details && typeof details === 'object' && 'runtimeStderr' in details) {
+        if (details.runtimeStderr) humanWarn(`open-goal stderr:\n${details.runtimeStderr}`);
+      }
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal start', operation: 'goal.start' });
   },
 });
 
@@ -210,7 +243,7 @@ const statusCommand = defineCommand({
 });
 
 /**
- * Parent `cleo goal` command — routes to the protocol verbs `draft`, `close`,
+ * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
  * `install` and `status`; prints usage when invoked bare.
  *
  * @task T13797
@@ -219,10 +252,11 @@ export const goalCommand = defineCommand({
   meta: {
     name: 'goal',
     description:
-      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
   },
   subCommands: {
     draft: draftCommand,
+    start: startCommand,
     close: closeCommand,
     install: installCommand,
     status: statusCommand,

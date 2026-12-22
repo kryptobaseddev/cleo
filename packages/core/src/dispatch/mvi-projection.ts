@@ -943,6 +943,7 @@ function handoffPreview(handoff: Record<string, unknown>) {
     note: clip(note),
     noteChars,
     nextAction: clip(nextAction),
+    actionPrStatus: handoff['actionPrStatus'],
     nextActionChars,
     continuation: isRecord(continuation)
       ? {
@@ -952,6 +953,46 @@ function handoffPreview(handoff: Record<string, unknown>) {
       : continuation,
     openBlockers: first(openBlockers),
   };
+}
+
+// The chronological predecessor may be an empty worker. Point at the newest
+// actionable project record independently of agent names and the session chain.
+// Use the original workstreams because the inner cap may drop the whole row.
+function projectHandoffRead(root: Record<string, unknown>) {
+  const previous = root['previousSessionId'];
+  const scope = root['scope'];
+  if (!isRecord(root['briefing']) || !isRecord(scope)) return;
+  const project = root['briefing']['projectHandoff'];
+  const epic = scope['rootTaskId'] ?? scope['epicId'];
+  if (scope['type'] !== 'global' && (scope['type'] !== 'epic' || typeof epic !== 'string' || !epic))
+    return;
+  if (typeof previous !== 'string' || !isRecord(project) || !Array.isArray(project['workstreams']))
+    return;
+  const written = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+  const anyWritten = (value: unknown) => Array.isArray(value) && value.some(written);
+  for (const row of project['workstreams']) {
+    if (!isRecord(row)) continue;
+    if (scope['type'] === 'epic' && row['key'] !== `epic:${epic}`) continue;
+    const sessionId = row['sessionId'];
+    const saved = row['continuation'];
+    if (
+      !written(row['nextAction']) &&
+      !(isRecord(saved) && (anyWritten(saved['nextActions']) || anyWritten(saved['blockers'])))
+    )
+      continue;
+    // Never interpolate arbitrary stored text or silently pick an older substitute.
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId === previous ||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(sessionId)
+    )
+      return;
+    return {
+      cli: `cleo session show ${sessionId} --include debrief`,
+      mcp: { name: 'cleo_session_show', arguments: { sessionId, include: 'debrief' } },
+    };
+  }
+  return undefined;
 }
 
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
@@ -1030,6 +1071,8 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
  */
 export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): EnvelopeCapResult {
   const capBytes = options.capBytes ?? ENVELOPE_DATA_BYTE_CAP;
+  const read = isRecord(data) ? projectHandoffRead(data) : undefined;
+  if (read && isRecord(data)) data = { ...data, projectHandoffRead: read };
   const originalBytes = jsonBytes(data);
   if (originalBytes <= capBytes) {
     return { data, capped: false, originalBytes, bytes: originalBytes };
@@ -1039,6 +1082,20 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     : { value: structuredClone(data) };
   const reserve = reserveResume(root, capBytes);
   const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  const debrief = root['handoff'];
+  if (isRecord(debrief)) {
+    // A long note must shrink before a short continuation, regardless of key order.
+    reserve.paths.push('/sessionId', '/handoff/actionPrStatus');
+    const preview = handoffPreview(debrief);
+    for (const key of ['continuation', 'nextAction'] as const) {
+      if (debrief[key] == null) continue;
+      if (jsonBytes(debrief[key]) > capBytes / 2) {
+        debrief[key] = preview[key];
+        trimmed.push('/handoff/' + key);
+      }
+      reserve.paths.push('/handoff/' + key);
+    }
+  }
   const session = root['session'];
   if (typeof root['hasActiveSession'] === 'boolean' && isRecord(session)) {
     // Drop serialized history atomically. A shortened JSON string cannot be replayed.
@@ -1081,6 +1138,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       trimmed.push('/' + key);
       reserve.paths.push('/' + key);
     }
+    if (read) reserve.paths.push('/projectHandoffRead');
     // Only the essential receipt competes with the briefing. The outer pass trims the rest.
     reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
     const receipt = Object.fromEntries(reserve.paths.map((path) => [path, root[path.slice(1)]]));
@@ -1232,5 +1290,11 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   );
   if (!prior) return;
   const { sessionId, note, nextAction, continuation } = prior;
-  return { sessionId, note, nextAction, blockers: [...continuation.blockers] };
+  return {
+    sessionId,
+    note,
+    nextAction,
+    actionPrStatus: prior['actionPrStatus'],
+    blockers: [...continuation.blockers],
+  };
 }

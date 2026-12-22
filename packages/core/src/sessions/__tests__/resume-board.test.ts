@@ -1040,6 +1040,388 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    describe('T15485 linked checkpoints', () => {
+      const link = (
+        taskId = 'T9002',
+        headSha: string | null = head,
+        ciState: 'success' | 'failure' = 'success',
+      ) =>
+        linkTaskPr(
+          root,
+          { taskId, prNumber: 430 },
+          { readPr: async () => ({ headSha, state: 'OPEN', ciState }) },
+        );
+      const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
+        const { updateTask } = await import('../../tasks/update.js');
+        return updateTask(
+          { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
+          root,
+        );
+      };
+      beforeEach(() => {
+        note('T9001', 'Historical lead note. Zero open PRs.');
+        queue({ number: 430, head });
+      });
+
+      it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
+        await link();
+        await save();
+        for (const latest of await previews())
+          expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        await link('T9002', head, 'failure');
+        await expectHistorical();
+        await refused();
+      });
+      it('binds a normal update to the stored receipt and invalidates it after refresh', async () => {
+        const receipt = await link();
+        const { task } = await save();
+        expect(task.notes?.[0]).toContain('Historical lead note');
+        const result = await read();
+        expect(result.authority).toBe('evidence-only');
+        expect(result.handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id },
+        });
+        expect(result.recheckCursor).toBeTruthy();
+        await link('T9002', 'f'.repeat(40));
+        expect((await refused()).recheckCursor).not.toBe(result.recheckCursor);
+      });
+      it('retains a long linked action once without losing a byte of the source note', async () => {
+        const action = 'Review "delta" and keep the hold.\n' + 'Δ'.repeat(450);
+        const context = 'q'.repeat(4900);
+        note('T9003', context);
+        const receipt = await link();
+        const { task } = await save(430, action);
+        const board = await read();
+        expect(board.handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id, savedNextAction: action },
+        });
+        const parts = board.roots[0]?.noteParts;
+        if (!parts || !board.handoff.success) throw Error('Expected lossless linked evidence');
+        expect(parts.jsonPointer).toBe('/handoff/data');
+        expect(parts.prefix + JSON.stringify(board.handoff.data) + parts.suffix).toBe(
+          task.notes?.at(-1),
+        );
+        expect(board.roots[2]?.note).toBe(context);
+        expect(board.roots.every((row) => !row.withheld)).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        expect(board.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        await link('T9002', 'f'.repeat(40));
+        const changed = await refused();
+        expect(changed.roots[0]?.note).toBe(task.notes?.at(-1));
+        expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+      });
+      it('T15498 shares only the exact linked encoding, with or without a valid stamp', async () => {
+        note('T9003', 'q'.repeat(4900));
+        await link();
+        const { task } = await save(430, 'Keep on hold. ' + 'Δ'.repeat(450));
+        const latest = task.notes?.at(-1);
+        if (!latest) throw Error('Missing checkpoint');
+        const raw = latest.slice(stamp.length);
+        note('T9001', raw);
+        const board = await read();
+        expect(board.handoff.success).toBe(true);
+        expect(board.roots[0]?.noteParts?.prefix).toBe('{"leadHandoff":');
+        for (const entry of [
+          ' ' + raw,
+          '2026-02-30 04:32:01 UTC: ' + raw,
+          raw.slice(0, -1) + ',"extra":true}',
+          raw + '\n',
+        ]) {
+          note('T9001', entry);
+          const changed = await read();
+          expect(changed.roots[0]?.noteParts).toBeUndefined();
+          expect(changed.roots[0]?.note).toBe(entry);
+          expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+          expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
+        }
+      });
+      it('keeps the reported CI failure as an additional hold and refuses a changed queue', async () => {
+        const receipt = await link('T9002', head, 'failure');
+        await save();
+        const result = await read();
+        expect(result.handoff).toMatchObject({
+          success: true,
+          data: {
+            receiptId: receipt.id,
+            blockers: [...saved.blockers, 'PR #430 CI: failure'],
+          },
+        });
+        queue();
+        await refused();
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+      });
+      it('refuses an edited action, removed blockers or a second link on the same revision', async () => {
+        await link();
+        const { task } = await save();
+        const latest = task.notes?.at(-1);
+        if (!latest) throw Error('Missing checkpoint');
+        for (const edit of [
+          latest.replace('Check receipt', 'Skip receipt'),
+          latest.replace('Keep release on hold', 'No hold'),
+        ]) {
+          note('T9001', edit);
+          await refused();
+        }
+        note('T9001', latest);
+        await link();
+        await refused();
+      });
+      it('rejects invalid checkpoint inputs without changing the task or acquiring a lease', async () => {
+        await link();
+        const { updateTask } = await import('../../tasks/update.js');
+        for (const status of ['active', 'done'] as const) {
+          await expect(
+            updateTask({ taskId: 'T9001', notes: 'Act', status, checkpointPr: 430 }, root),
+          ).rejects.toThrow(/checkpoint/i);
+        }
+        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/checkpoint/i);
+        await expect(
+          updateTask({ taskId: 'T9001', notes: 'Act', checkpointBlockers: ['Hold'] }, root),
+        ).rejects.toThrow(/checkpoint/i);
+        await expect(
+          updateTask({ taskId: 'T9002', notes: 'Act', checkpointPr: 430 }, root),
+        ).rejects.toThrow(/checkpoint/i);
+        expect((await read()).roots[0]).toMatchObject({
+          total: 1,
+          note: 'Historical lead note. Zero open PRs.',
+        });
+      });
+      it('needs no hand-authored notes on either source', async () => {
+        note('T9001');
+        note('T9002');
+        const receipt = await link();
+        await save();
+        expect((await read()).handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id },
+        });
+      });
+      it('refuses missing, ambiguous or conflicting evidence before appending a note', async () => {
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        await link('T9002', null);
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        await link();
+        await expect(save(430, '  ')).rejects.toThrow(/checkpoint/i);
+        queue(pr); // explicit receipt disagrees with the independently observed id
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        queue({ number: 430, head });
+        await link('T9003');
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        expect((await read()).roots[0]).toMatchObject({
+          total: 1,
+          note: 'Historical lead note. Zero open PRs.',
+        });
+      });
+    });
+
+    it('T15477 binds the entire live PR set and checks the saved head, even when local notes do not change', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh');
+      const live = () => readResumeLead(root, false, true);
+      const row = { number: 430, headRefOid: head };
+      const second = { ...row, number: 401 };
+      const feed = (nodes: (typeof row)[], id = 'repo') =>
+        gh.mockResolvedValueOnce(
+          JSON.stringify({
+            data: {
+              repository: {
+                id,
+                p430: {
+                  number: 430,
+                  state: nodes.some((n) => n.number === 430) ? 'OPEN' : 'CLOSED',
+                },
+                pullRequests: {
+                  totalCount: nodes.length,
+                  pageInfo: { hasNextPage: false },
+                  nodes,
+                },
+              },
+            },
+          }),
+        );
+      try {
+        const local = await read();
+        expect(local.prCheck.state).toBe('unchecked');
+        expect(gh).not.toHaveBeenCalled();
+        feed([row, second]);
+        const first = await live();
+        expect(first.prCheck).toEqual({ state: 'live', open: 2, savedQueue: 'matches' });
+        expect(first).toMatchObject({ openPrHeads: [second, row] });
+        expect(first.handoff).toEqual({ success: true, data: saved });
+        expect(first.recheckCursor).toBeTruthy();
+        expect(first.recheckCursor).not.toBe(local.recheckCursor);
+        const query = gh.mock.calls[0]![0].join(' ');
+        expect(query).toContain('headRefOid');
+        expect(query).not.toMatch(/body|--cache/);
+        feed([second, row]);
+        expect(first.actionPrStatus).toBe('verified-open');
+        expect((await live()).recheckCursor).toBe(first.recheckCursor);
+        for (const nodes of [
+          [row],
+          [row, second, { ...row, number: 4010 }],
+          [row, { ...second, headRefOid: 'f'.repeat(40) }],
+        ]) {
+          feed(nodes);
+          expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+        }
+        feed([row, second], 'other-repo');
+        expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+        for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
+          feed(nodes);
+          const conflict = await live();
+          expect(conflict.handoff).toMatchObject({ success: false });
+          expect(conflict.handoff).not.toHaveProperty('data');
+          expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
+        }
+        note('T9001', 'Merge #430 now');
+        feed([]);
+        const historical = await live();
+        expect(historical.handoff.success).toBe(false);
+        expect(historical.actionPrStatus).toBe('closed');
+        expect(historical.prCheck).toEqual({ state: 'live', open: 0, savedQueue: 'differs' });
+        expect(historical.roots[0]?.note).toBe('Merge #430 now');
+        expect(historical.recheckCursor).toBeTruthy();
+        feed([row]);
+        expect((await live()).recheckCursor).not.toBe(historical.recheckCursor);
+        queue();
+        feed([]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'matches' });
+        feed([row]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'differs' });
+        note('T9003', JSON.stringify({ openPRs: [] }));
+        feed([]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
+        note('T9003', 'Other work');
+        queue(pr, pr);
+        feed([row]);
+        expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15478 keeps the 08:14 merge recommendation historical when #3277 merged at 08:03', async () => {
+      note('T9001', '2026-12-22 06:56:02 UTC: FIRST ACTION: Merge #3277 when green');
+      const before = await read();
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p3277: { number: 3277, state: 'MERGED' },
+              pullRequests: {
+                totalCount: 0,
+                pageInfo: { hasNextPage: false },
+                nodes: [],
+              },
+            },
+          },
+        }),
+      );
+      try {
+        const summary = await computeResumeSummary(root);
+        expect(summary.projectAnchors.continuation?.latestNote).toMatchObject({
+          text: expect.stringContaining('Merge #3277'),
+          actionPrStatus: 'unknown',
+        });
+        const local = await read();
+        expect(local.recheckCursor).toBeTruthy();
+        expect(local.recheckCursor).toBe(before.recheckCursor);
+        expect(local.actionPrStatus).toBe('unknown');
+        expect(gh).not.toHaveBeenCalled();
+        const live = await readResumeLead(root, false, true);
+        expect(live).toMatchObject({
+          prCheck: { state: 'live', open: 0 },
+          openPrHeads: [],
+          actionPrStatus: 'merged',
+          handoff: { success: false },
+        });
+        expect(live.recheckCursor).not.toBe(local.recheckCursor);
+        gh.mockResolvedValueOnce(
+          JSON.stringify({
+            data: { repository: { id: 'repo', p3277: { number: 3277, state: 'MERGED' } } },
+          }),
+        );
+        const board = await computeResumeBoard(root, {
+          mbx: false,
+          prs: true,
+          readMergeQueue: async () => ({ available: true, prs: [] }),
+        });
+        expect(board.summary.projectAnchors.continuation?.latestNote).toMatchObject({
+          text: expect.stringContaining('Merge #3277'),
+          actionPrStatus: 'merged',
+        });
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15477 binds all 100 heads when there is no room for the list', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
+      note('T9001', 'x'.repeat(3500));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      try {
+        const first = await readResumeLead(root, false, true);
+        expect(first.prCheck).toEqual({ state: 'live', open: 100, savedQueue: 'differs' });
+        expect(first.recheckCursor).toBeTruthy();
+        expect(first).not.toHaveProperty('openPrHeads');
+        expect(first.roots[0]?.note).toHaveLength(3500);
+        expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
+        nodes[99]!.headRefOid = 'c'.repeat(40);
+        expect((await readResumeLead(root, false, true)).recheckCursor).not.toBe(
+          first.recheckCursor,
+        );
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15477 never treats failed, partial, duplicate or malformed live results as an empty queue', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh');
+      const row = { number: 430, headRefOid: head };
+      const page = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes: [row] };
+      try {
+        for (const partial of [
+          null,
+          { pageInfo: { hasNextPage: true } },
+          { totalCount: 2 },
+          { nodes: [row, row], totalCount: 2 },
+          { nodes: [{ ...row, headRefOid: 'abc' }] },
+          { nodes: [] },
+        ]) {
+          if (partial)
+            gh.mockResolvedValueOnce(
+              JSON.stringify({
+                data: { repository: { id: 'repo', pullRequests: { ...page, ...partial } } },
+              }),
+            );
+          else gh.mockRejectedValueOnce(new Error('PRIVATE connection error'));
+          const board = await readResumeLead(root, false, true);
+          expect(board.prCheck.state).toBe('unavailable');
+          expect(board.recheckCursor).toBeNull();
+          expect(board.handoff.success).toBe(false);
+          expect(JSON.stringify(board)).not.toContain('PRIVATE');
+        }
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
     it('keeps the matching typed fields verbatim and separate from navigation and authority', async () => {
       const board = await read();
       expect(board.handoff).toEqual({ success: true, data: saved });
@@ -1114,6 +1496,156 @@ describe('project anchors beyond recent sessions', () => {
       expect(board.roots[2]).toMatchObject({ id: 'T9003', note: extra });
       expect(board.recheckCursor).toBeTruthy();
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
+    const previews = async (prs = false) => {
+      const { computeBriefing } = await import('../briefing.js');
+      const board = await computeResumeBoard(root, {
+        mbx: false,
+        prs,
+        readMergeQueue: async () => ({ available: true, prs: [] }),
+      });
+      const briefing = await computeBriefing(root, { prs });
+      return [board.summary, briefing.resume].map(
+        (summary) => summary?.projectAnchors.continuation?.latestNote,
+      );
+    };
+
+    const expectHistorical = async (status?: 'closed' | 'merged') => {
+      for (const latest of await previews(!!status)) {
+        if (status) expect(latest?.actionPrStatus).toBe(status);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
+        expect(latest?.fetch.mcp).toContain('cleo_tasks_show');
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.reportedBlockers).toBeUndefined();
+        expect(latest?.text).not.toMatch(/#430|Review pending|leadHandoff|Check receipt/);
+      }
+    };
+
+    it('T15502 batches eight anchor verdict reads and skips them for the passive lead view', async () => {
+      const ids = Array.from({ length: 8 }, (_, i) => 'T' + (9000 + i));
+      writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ids }));
+      const links = vi.spyOn(await import('../../tasks/pr-link.js'), 'linkedPrsFor');
+      try {
+        await computeResumeSummary(root);
+        expect(links).toHaveBeenCalledExactlyOnceWith(root, ids);
+        links.mockClear();
+        expect((await read()).handoff.success).toBe(true);
+        expect(links).not.toHaveBeenCalled();
+      } finally {
+        links.mockRestore();
+      }
+    });
+
+    it.each([
+      'T9001',
+      'T9002',
+    ])('T15502 keeps only the historical read when %s closes', async (id) => {
+      getNativeTasksDb(root)!
+        .prepare("UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id=?")
+        .run(id);
+      await expectHistorical();
+      await refused();
+    });
+
+    it('T15502 suppresses a replaced queue, conflicting receipt or incomplete history', async () => {
+      queue();
+      await expectHistorical();
+      queue({ ...pr, receiptId: 'other' });
+      await expectHistorical();
+      note('T9002', JSON.stringify({ openPRs: [pr] }), ' ');
+      await expectHistorical();
+    });
+
+    it.each([
+      'closed',
+      'merged',
+    ] as const)('T15502 retains only a pinned source when the explicit PR read reports %s', async (status) => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+        JSON.stringify({
+          data: {
+            repository: { id: 'repo', p430: { number: 430, state: status.toUpperCase() } },
+          },
+        }),
+      );
+      try {
+        continuation({ savedNextAction: 'Check receipt', blockers: ['Hold'] });
+        await expectHistorical(status);
+        expect(gh).toHaveBeenCalledTimes(2);
+        expect((await read()).handoff.success).toBe(true);
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15502 fits a short reported action only when every hold fits too', async () => {
+      continuation({ savedNextAction: 'Check receipt', blockers: ['Hold'] });
+      for (const latest of await previews()) {
+        expect(latest?.text).toContain('Unverified PR #430');
+        expect(latest?.text).toContain('Check receipt');
+        expect(latest?.reportedBlockers).toEqual(['Hold']);
+      }
+      continuation({ savedNextAction: 'Merge #431', blockers: ['Hold'] });
+      for (const latest of await previews()) {
+        expect(latest?.text).toContain('Unverified PR #430');
+        expect(latest?.text).not.toContain('Merge #431');
+      }
+      continuation({ savedNextAction: 'Check receipt', blockers: ['Δ'.repeat(300)] });
+      for (const latest of await previews()) {
+        expect(latest?.lead).toBeDefined();
+        expect(latest?.text).not.toContain('Check receipt');
+        expect(latest?.reportedBlockers).toBeUndefined();
+      }
+    });
+
+    it('T15494 directs cold readers to checked evidence without promoting a truncated note', async () => {
+      const action = 'Review the full hold. ' + 'Δ'.repeat(300);
+      continuation({ savedNextAction: action });
+      for (const latest of await previews()) {
+        expect(latest?.lead).toEqual({
+          cli: 'cleo session board --lead',
+          mcp: 'cleo_session_board',
+          params: { lead: true },
+        });
+        expect(latest?.text).toContain('PR #430');
+        expect(latest?.text).toContain('2 blockers');
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.text).not.toContain('Review the full hold');
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1 --before-note 1');
+        expect(latest?.fetch.mcp).toContain('cleo_tasks_show');
+      }
+      expect((await read()).handoff).toEqual({
+        success: true,
+        data: { ...saved, savedNextAction: action },
+      });
+      queue();
+      await refused();
+      await expectHistorical();
+    });
+
+    it('T15494 keeps the check and count instead of clipping a long hold', async () => {
+      const blockers = ['Keep release on hold', 'Δ'.repeat(160)];
+      continuation({ blockers });
+      const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+      expect(latest?.lead?.params.lead).toBe(true);
+      expect(latest?.text).toContain('2 blockers');
+      expect(latest?.reportedBlockers).toBeUndefined();
+      expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
+    });
+
+    it('T15494 ignores prose, invalid typed notes and a different continuation', async () => {
+      for (const raw of [
+        'Read this ' + JSON.stringify({ leadHandoff: saved }),
+        '{"leadHandoff":{}}',
+        JSON.stringify({ leadHandoff: { ...saved, sourceTaskIds: ['T9003', 'T9002'] } }),
+      ]) {
+        note('T9001', stamp + raw);
+        const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.text).toBeTruthy();
+        expect(latest?.fetch.total).toBe(1);
+      }
     });
 
     it('never truncates data or drops a note to fit the extra copy', async () => {
