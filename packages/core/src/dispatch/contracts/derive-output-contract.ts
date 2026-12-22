@@ -54,6 +54,7 @@
 import type { OperationDef, OperationOutputContract } from '@cleocode/contracts';
 import { OPERATIONS } from '@cleocode/contracts/dispatch/operations-registry.js';
 import { OPERATION_RESULT_SCHEMAS } from '@cleocode/contracts/operation-envelope-validation.js';
+import { z } from 'zod';
 import { MUTATE_PROJECTION_PLANS } from '../mutate-projection.js';
 import { PROJECTION_PLANS, type ProjectionKind, type ProjectionPlan } from '../mvi-projection.js';
 
@@ -90,22 +91,6 @@ function resolveOperationDef(operation: string): OperationDef | null {
 // ---------------------------------------------------------------------------
 
 /**
- * A Zod object schema exposes its top-level field map under `.shape`. The
- * {@link OPERATION_RESULT_SCHEMAS} values are typed loosely (`safeParse` only),
- * so this guard recovers the introspectable shape at runtime without coupling
- * the derive module to a specific Zod typings import.
- *
- * @internal
- */
-function readZodTopLevelKeys(schema: unknown): string[] | null {
-  if (schema === null || typeof schema !== 'object') return null;
-  const shape = (schema as { shape?: unknown }).shape;
-  if (shape === null || typeof shape !== 'object') return null;
-  const keys = Object.keys(shape as Record<string, unknown>);
-  return keys.length > 0 ? keys : null;
-}
-
-/**
  * Derive a contract for a workgraph read whose result shape is contracted in
  * {@link OPERATION_RESULT_SCHEMAS}. The top-level data keys become both the
  * `dataSchema` properties and the `/data/<key>` field pointers.
@@ -115,24 +100,18 @@ function readZodTopLevelKeys(schema: unknown): string[] | null {
 function deriveFromResultSchema(operation: string): OperationOutputContract | null {
   const schema = OPERATION_RESULT_SCHEMAS.get(operation as `${string}.${string}`);
   if (schema === undefined) return null;
-  const keys = readZodTopLevelKeys(schema);
-  if (keys === null) {
+  if (!(schema instanceof z.ZodObject)) {
     // Schema present but not introspectable — fall back to a generic object
     // contract rather than dropping coverage for a known workgraph op.
     return genericObjectContract(operation, 'workgraph result');
   }
-  const properties: Record<string, { type: 'object' | 'array' | 'string' | 'number' | 'boolean' }> =
-    {};
-  for (const key of keys) properties[key] = { type: 'object' };
+  const keys = Object.keys(schema.shape);
+  // Embed the same wire types that validate the response at the gateway.
+  const { $schema: _dialect, ...dataSchema } = z.toJSONSchema(schema);
   return {
     operation,
     shapeNote: `Workgraph result — top-level keys: ${keys.join(', ')}. Pointers are rooted at /data/<key>.`,
-    dataSchema: {
-      type: 'object',
-      required: keys,
-      additionalProperties: true,
-      properties,
-    },
+    dataSchema,
     fieldPointers: keys.map((k) => `/data/${k}`),
   };
 }

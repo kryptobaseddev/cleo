@@ -416,22 +416,25 @@ export type QueryTasksTraverseResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            direction: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
+            nodes: Array<{
+                id: string;
+                type: 'saga' | 'epic' | 'task' | 'subtask';
+                title: string;
+                status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                priority: 'critical' | 'high' | 'medium' | 'low';
+                parentId?: string;
+            }>;
+            edges: Array<{
+                fromId: string;
+                toId: string;
+                kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+            }>;
             pageInfo: {
-                [key: string]: unknown;
+                nextCursor?: string;
+                hasMore: boolean;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -466,7 +469,7 @@ export type QueryTasksTreeData = {
     };
     path?: never;
     query?: never;
-    url: '/v1/tasks/tree/query';
+    url: '/v1/tasks/tree';
 };
 
 export type QueryTasksTreeResponses = {
@@ -476,19 +479,25 @@ export type QueryTasksTreeResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            nodes: Array<{
+                id: string;
+                type: 'saga' | 'epic' | 'task' | 'subtask';
+                title: string;
+                status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                priority: 'critical' | 'high' | 'medium' | 'low';
+                parentId?: string;
+                depth: number;
+            }>;
+            edges: Array<{
+                fromId: string;
+                toId: string;
+                kind: 'contains';
+            }>;
             pageInfo: {
-                [key: string]: unknown;
+                nextCursor?: string;
+                hasMore: boolean;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -525,28 +534,43 @@ export type QueryTasksRollupResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
+            rootId: string;
             direct: {
-                [key: string]: unknown;
+                total: number;
+                byStatus: {
+                    [key: string]: number;
+                };
+                byType: {
+                    [key: string]: number;
+                };
             };
             subtree: {
-                [key: string]: unknown;
+                total: number;
+                byStatus: {
+                    [key: string]: number;
+                };
+                byType: {
+                    [key: string]: number;
+                };
             };
             percentDenominator: {
-                [key: string]: unknown;
+                basis: 'subtree-total';
+                total: number;
+                description: string;
             };
             percentages: {
-                [key: string]: unknown;
+                done: number;
+                active: number;
+                blocked: number;
+                pending: number;
+                cancelled: number;
             };
-            staleProjection: {
-                [key: string]: unknown;
-            };
-            projectionMismatches: {
-                [key: string]: unknown;
-            };
-            [key: string]: unknown;
+            staleProjection: boolean;
+            projectionMismatches: Array<{
+                field: string;
+                expected: number;
+                actual: number;
+            }>;
         };
         /**
          * LAFS response metadata.
@@ -583,16 +607,51 @@ export type QueryTasksFrontierResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            role: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            role?: string;
             groups: {
-                [key: string]: unknown;
+                ready: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                    role?: string;
+                    dependencyBlockers: Array<{
+                        taskId: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    }>;
+                    gateBlockers: Array<{
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    }>;
+                }>;
+                blocked: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                    role?: string;
+                    dependencyBlockers: Array<{
+                        taskId: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    }>;
+                    gateBlockers: Array<{
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    }>;
+                }>;
+                blockedBy: Array<{
+                    kind: 'dependency';
+                    blockerId: string;
+                    blocks: Array<string>;
+                } | {
+                    kind: 'gate';
+                    gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    blocks: Array<string>;
+                }>;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -641,25 +700,142 @@ export type QueryTasksWorkgraphAuditResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
+            rootId: string;
             hierarchy: {
-                [key: string]: unknown;
+                valid: boolean;
+                violations: Array<{
+                    code: 'E_WORKGRAPH_PARENT_TYPE_MATRIX';
+                    taskId: string;
+                    taskType: 'saga' | 'epic' | 'task' | 'subtask';
+                    parentId: string | null;
+                    parentType?: 'saga' | 'epic' | 'task' | 'subtask';
+                    message: string;
+                }>;
             };
             traversal: {
-                [key: string]: unknown;
+                rootId: string;
+                direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
+                nodes: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                }>;
+                edges: Array<{
+                    fromId: string;
+                    toId: string;
+                    kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+                }>;
+                pageInfo: {
+                    nextCursor?: string;
+                    hasMore: boolean;
+                };
             };
             frontier: {
-                [key: string]: unknown;
+                rootId: string;
+                role?: string;
+                groups: {
+                    ready: Array<{
+                        id: string;
+                        type: 'saga' | 'epic' | 'task' | 'subtask';
+                        title: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        priority: 'critical' | 'high' | 'medium' | 'low';
+                        parentId?: string;
+                        role?: string;
+                        dependencyBlockers: Array<{
+                            taskId: string;
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        }>;
+                        gateBlockers: Array<{
+                            gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        }>;
+                    }>;
+                    blocked: Array<{
+                        id: string;
+                        type: 'saga' | 'epic' | 'task' | 'subtask';
+                        title: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        priority: 'critical' | 'high' | 'medium' | 'low';
+                        parentId?: string;
+                        role?: string;
+                        dependencyBlockers: Array<{
+                            taskId: string;
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        }>;
+                        gateBlockers: Array<{
+                            gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        }>;
+                    }>;
+                    blockedBy: Array<{
+                        kind: 'dependency';
+                        blockerId: string;
+                        blocks: Array<string>;
+                    } | {
+                        kind: 'gate';
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        blocks: Array<string>;
+                    }>;
+                };
             };
             rollup: {
-                [key: string]: unknown;
+                rootId: string;
+                direct: {
+                    total: number;
+                    byStatus: {
+                        [key: string]: number;
+                    };
+                    byType: {
+                        [key: string]: number;
+                    };
+                };
+                subtree: {
+                    total: number;
+                    byStatus: {
+                        [key: string]: number;
+                    };
+                    byType: {
+                        [key: string]: number;
+                    };
+                };
+                percentDenominator: {
+                    basis: 'subtree-total';
+                    total: number;
+                    description: string;
+                };
+                percentages: {
+                    done: number;
+                    active: number;
+                    blocked: number;
+                    pending: number;
+                    cancelled: number;
+                };
+                staleProjection: boolean;
+                projectionMismatches: Array<{
+                    field: string;
+                    expected: number;
+                    actual: number;
+                }>;
             };
-            relationEdges: {
-                [key: string]: unknown;
+            relationEdges?: {
+                rootId: string;
+                direction: 'out' | 'in' | 'both';
+                edges: Array<{
+                    fromId: string;
+                    toId: string;
+                    kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+                    source: 'relation';
+                    relationType: 'related' | 'blocks' | 'duplicates' | 'absorbs' | 'fixes' | 'extends' | 'supersedes' | 'groups';
+                    reason?: string;
+                } | {
+                    fromId: string;
+                    toId: string;
+                    kind: 'depends_on';
+                    source: 'dependency';
+                }>;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -953,46 +1129,6 @@ export type QueryTasksFindResponses = {
 };
 
 export type QueryTasksFindResponse = QueryTasksFindResponses[keyof QueryTasksFindResponses];
-
-export type QueryTasksTree2Data = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/v1/tasks/tree/query/2';
-};
-
-export type QueryTasksTree2Responses = {
-    /**
-     * Workgraph result — top-level keys: rootId, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
-     */
-    200: {
-        success: true;
-        data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
-            pageInfo: {
-                [key: string]: unknown;
-            };
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryTasksTree2Response = QueryTasksTree2Responses[keyof QueryTasksTree2Responses];
 
 export type QueryTasksBlockersData = {
     body?: never;

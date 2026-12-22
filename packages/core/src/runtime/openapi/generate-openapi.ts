@@ -357,36 +357,6 @@ function buildSuccessResponse(operationId: string): OpenApiResponse {
 }
 
 /**
- * Allocate a document-unique key from a desired base, appending `/2`, `/3`, …
- * (or `.2`, `.3`, … for dotted ids) only when the base is already taken.
- *
- * Used for BOTH path routes and operationIds. The CLEO operations registry is
- * NOT collision-free on `<domain>/<operation>`: 8 ops appear under both the
- * `query` AND `mutate` gateways (e.g. `admin/map`, `release/gate`), and one op
- * (`tasks/tree`) is a genuine same-gateway duplicate. OpenAPI mandates unique
- * path keys and unique operationIds, so each registry entry MUST still map to a
- * distinct slot to keep the path count equal to `OPERATIONS.length` (AC5). The
- * cross-gateway collisions are disambiguated by the caller (gateway suffix); a
- * residual exact duplicate falls back to the numeric suffix here.
- *
- * @internal
- */
-function uniqueKey(base: string, taken: Set<string>, sep: string): string {
-  if (!taken.has(base)) {
-    taken.add(base);
-    return base;
-  }
-  let n = 2;
-  let candidate = `${base}${sep}${n}`;
-  while (taken.has(candidate)) {
-    n++;
-    candidate = `${base}${sep}${n}`;
-  }
-  taken.add(candidate);
-  return candidate;
-}
-
-/**
  * Project the {@link OPERATIONS} registry into a complete OpenAPI 3.1 document.
  *
  * Walks every registry entry, mapping each to a `POST` path whose `requestBody`
@@ -431,24 +401,16 @@ export function generateOpenApi(options: GenerateOpenApiOptions = {}): OpenApiDo
   }
 
   const paths: Record<string, OpenApiPathItem> = {};
-  const takenRoutes = new Set<string>();
-  const takenOperationIds = new Set<string>();
 
   for (const def of OPERATIONS) {
     const pair = `${def.domain}/${def.operation}`;
     const collides = (pairCounts.get(pair) ?? 0) > 1;
-    const baseRoute = collides
+    const route = collides
       ? `${pathPrefix}/${def.domain}/${def.operation}/${def.gateway}`
       : `${pathPrefix}/${def.domain}/${def.operation}`;
-    const route = uniqueKey(baseRoute, takenRoutes, '/');
-
-    // operationId is always gateway-qualified so it is unique even for the
-    // cross-gateway pairs; a residual same-gateway dup gets a numeric suffix.
-    const operationId = uniqueKey(
-      `${def.gateway}.${def.domain}.${def.operation}`,
-      takenOperationIds,
-      '.',
-    );
+    const operationId = `${def.gateway}.${def.domain}.${def.operation}`;
+    if (Object.hasOwn(paths, route))
+      throw new Error(`Duplicate registry operation: ${operationId}`);
 
     paths[route] = { post: buildOperation(def, operationId) };
   }

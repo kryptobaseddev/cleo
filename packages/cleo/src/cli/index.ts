@@ -879,12 +879,13 @@ async function maybeSpawnCensus(command: string | undefined): Promise<void> {
   // startup probes run with CI set, gate 39).
   if (process.env['CI'] === 'true' || process.env['VITEST'] !== undefined) return;
   try {
+    // T15525: the non-release sweep guard only checks build provenance.
+    // Do it before loading the census and merge modules on every agent read.
+    const { devBuildWorktree } = await import('@cleocode/core/store/worktree-build-guard');
+    if (devBuildWorktree() !== null) return;
     const { censusSpawnAllowed, startLazyCensus } = await import('@cleocode/core/hygiene/census');
     if (!censusSpawnAllowed(process.env)) return;
-    const { lazySweepBlockedReason, mergeSweepChildEnv } = await import(
-      '@cleocode/core/tasks/merge-close.js'
-    );
-    if ((await lazySweepBlockedReason('', process.cwd())) !== null) return;
+    const { mergeSweepChildEnv } = await import('@cleocode/core/tasks/merge-close.js');
     // Skips while a census holds its lock or today's run is claimed; the child
     // is bounded (niced, a wall-clock budget, a partial record) and exits.
     const { getProjectRoot } = await import('@cleocode/core/project-scope');

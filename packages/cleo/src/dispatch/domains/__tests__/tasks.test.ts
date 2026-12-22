@@ -1,9 +1,14 @@
 import { OPERATIONS } from '@cleocode/contracts';
+import { tasksTreeResultSchema } from '@cleocode/contracts/workgraph.js';
 import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
+import { getProjectRoot } from '@cleocode/core/project-scope';
 import { reconcileSaga } from '@cleocode/core/sagas';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { parseGateJson, reqAdd, reqList, reqMigrate } from '@cleocode/core/tasks/req';
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { withContainmentFixture } from './helpers/containment-fixture.js';
 
 vi.mock('@cleocode/core/memory/quality-feedback', () => ({
   trackTaskMemoryOutcome: vi.fn().mockResolvedValue(undefined),
@@ -79,7 +84,6 @@ vi.mock('@cleocode/core/tasks/engine-wrap', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/tasks/engine-wrap')>()),
   taskNext: vi.fn(),
   taskBlockers: vi.fn(),
-  taskTree: vi.fn(),
   taskRelates: vi.fn(),
   taskRelatesAdd: vi.fn(),
   taskRelatesRemove: vi.fn(),
@@ -437,13 +441,65 @@ describe('TasksHandler', () => {
       });
     });
 
-    it('tree - delegates to taskTree', async () => {
-      vi.mocked(taskTree).mockResolvedValue({ success: true, data: { tree: [], totalNodes: 0 } });
-
-      const result = await handler.query('tree', { taskId: 'T001' });
-
-      expect(result.success).toBe(true);
-      expect(taskTree).toHaveBeenCalledWith('/mock/project', 'T001', undefined);
+    it('tasks.tree WorkGraph contract scopes real dispatch and MCP pages to one root', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const query = (params: Record<string, unknown>) =>
+            gateway.handle({
+              gateway: 'query',
+              domain: 'tasks',
+              operation: 'tree',
+              params,
+              source: 'http',
+              requestId: 'T15134',
+            });
+          const page = async (params: Record<string, unknown>) => {
+            const response = await query(params);
+            expect(response.success).toBe(true);
+            return tasksTreeResultSchema.parse(response.data);
+          };
+          const params = { rootId: 'T100', maxDepth: 1, limit: 1 };
+          const first = await page(params);
+          expect(first).toMatchObject({
+            rootId: 'T100',
+            nodes: [{ id: 'T101', depth: 1 }],
+            edges: [{ fromId: 'T100', toId: 'T101', kind: 'contains' }],
+            pageInfo: { hasMore: true, nextCursor: expect.any(String) },
+          });
+          expect(await page({ ...params, cursor: first.pageInfo.nextCursor })).toMatchObject({
+            nodes: [{ id: 'T102', depth: 1 }],
+            pageInfo: { hasMore: false },
+          });
+          expect((await page({ rootId: 'T100' })).nodes.map((n) => n.id)).toEqual([
+            'T101',
+            'T102',
+            'T103',
+          ]);
+          expect((await page({ rootId: 'T100', maxDepth: 0 })).nodes).toEqual([]);
+          const tool = await callTool(gateway, 'cleo_tasks_tree', params);
+          expect(JSON.parse(tool.content[0].text).data).toEqual(first);
+          for (const bad of [
+            {},
+            { taskId: 'T100' },
+            { rootId: ' ' },
+            { rootId: 'T999' },
+            { ...params, maxDepth: -1 },
+            { ...params, limit: 0 },
+            { ...params, limit: 501 },
+            { ...params, cursor: '' },
+          ]) {
+            expect(await query(bad)).toMatchObject({ success: false });
+          }
+          expect(await taskTree(root, 'T100')).toMatchObject({
+            success: true,
+            data: { tree: expect.any(Array) },
+          });
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
     });
 
     it('blockers - delegates to taskBlockers', async () => {
