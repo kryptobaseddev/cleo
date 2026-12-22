@@ -27,7 +27,6 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
-import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -207,6 +206,7 @@ export async function computeHandoff(
 
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
+  const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
   const handoff: HandoffData = {
     // Compact, as every other caller stores it: the full report put 2.5 MB in
     // each handoff of a project with a large index (T15476).

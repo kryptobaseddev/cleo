@@ -44,7 +44,7 @@ import {
   describeGraphOwnershipMismatch,
   graphOwnershipRemedy,
 } from './stored-roots.js';
-import { openVerifiedContent, type VerifiedContent } from './verified-content.js';
+import type { VerifiedContent } from './verified-content.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1063,6 +1063,7 @@ async function assessCoverage(
       );
       // An early deadline return leaves it unread; otherwise it is judged below.
       listed.catch(() => undefined);
+      const { openVerifiedContent } = await import('./verified-content.js');
       verified = openVerifiedContent(sourceRoot);
       const ownedPrefix = sourceRoot.endsWith(sep) ? sourceRoot : sourceRoot + sep;
       for (const file of sourceFiles) {

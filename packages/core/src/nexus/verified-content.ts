@@ -18,7 +18,6 @@ import { readFileSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { getCleoHome } from '../paths.js';
-import { atomicWrite } from '../store/atomic.js';
 
 /** A write in the same clock tick as the read could leave ctime unchanged. */
 const SETTLED_MS = 2000;
@@ -82,6 +81,8 @@ export function openVerifiedContent(sourceRoot: string): VerifiedContent {
       if (!dirty) return;
       const files = Object.fromEntries(complete ? visited : [...known, ...visited]);
       try {
+        // Loaded on use: most readers of this module never write.
+        const { atomicWrite } = await import('../store/atomic.js');
         await atomicWrite(file, JSON.stringify({ version: 1, files }), { mode: 0o600 });
       } catch {
         // The next assessment reads the files again.
