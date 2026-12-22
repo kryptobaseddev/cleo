@@ -204,7 +204,7 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
     return { keyId: sig.key, host: sig.host, source: 'sig.key', address };
   }
   if (sv === 'cloud-delegated' && cleanId(meta.signer_fp)) {
-    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp', address };
+    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp', address: null };
   }
   return null;
 }

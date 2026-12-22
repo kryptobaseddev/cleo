@@ -32,6 +32,7 @@ import {
   type CleoRpcListenerLogRecord,
   type CleoRpcListenerMailbox,
   type CleoRpcReplyInput,
+  cleoRpcCallerKey,
   cleoRpcNexusSenderFor,
   cleoRpcSessionId,
   createCleoRpcSessionResolver,
@@ -163,7 +164,12 @@ function memMailbox() {
       }
       const r = rows.find((x) => x.header.id === id);
       if (!r) throw new Error('no such message');
-      return { body: r.body, thread: 'th-' + id, senderKeyId: r.senderKeyId };
+      return {
+        body: r.body,
+        thread: 'th-' + id,
+        senderKeyId: r.senderKeyId,
+        senderAddress: r.header.from,
+      };
     },
     async reply(input) {
       log.push('reply:' + input.inReplyTo);
@@ -623,6 +629,30 @@ describe('startCleoRpcHostListener', () => {
   });
 });
 
+describe('verified sender addresses', () => {
+  it('refuses a missing adapter address instead of trusting the header from', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const id = m.add(request());
+    const mailbox: CleoRpcListenerMailbox = {
+      ...m.mailbox,
+      open: async (mailId) => {
+        const opened = await m.mailbox.open(mailId);
+        delete opened.senderAddress;
+        return opened;
+      },
+    };
+    const stats = await startCleoRpcHostListener({
+      mailbox,
+      handler: rpcHandler(handler),
+      maxPolls: 1,
+    }).done;
+    expect(stats.dropped).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(id).toBe('m1');
+  });
+});
+
 describe('createCleoRpcSessionResolver', () => {
   it('creates one session per caller (shared by concurrent first calls) and reuses it', async () => {
     let n = 0;
@@ -748,6 +778,14 @@ describe('createCleoRpcSessionResolver', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('does not collide verified identities whose fields contain slashes', () => {
+    const first = caller({ agent_label: 'v/w' });
+    const second = caller({ agent_label: 'w' });
+    expect(cleoRpcCallerKey(first, { senderKeyId: 'key', senderAddress: 'u@h' })).not.toBe(
+      cleoRpcCallerKey(second, { senderKeyId: 'key', senderAddress: 'u@h/v' }),
+    );
+  });
+
   it('a failing createSession throws, so the handler fails closed (session-unbound)', async () => {
     const r = createCleoRpcSessionResolver({
       createSession: async () => {
@@ -826,7 +864,7 @@ describe('agentmbx/core adapter', () => {
       body: '{}',
       thread: 't1',
       senderKeyId: KID,
-      senderAddress: NEXUS,
+      senderAddress: null,
     });
     await box.reply({
       to: NEXUS,

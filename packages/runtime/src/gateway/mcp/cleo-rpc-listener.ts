@@ -537,8 +537,14 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         envelope = null;
       }
     }
+    const senderAddress =
+      typeof opened.senderAddress === 'string' && opened.senderAddress.length > 0
+        ? opened.senderAddress
+        : null;
     const senderKeyId =
-      typeof opened.senderKeyId === 'string' && opened.senderKeyId.length > 0
+      senderAddress !== null &&
+      typeof opened.senderKeyId === 'string' &&
+      opened.senderKeyId.length > 0
         ? opened.senderKeyId
         : '';
     const taskHandler =
@@ -552,13 +558,13 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           body,
           auth: {
             senderKeyId,
-            ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
+            ...(senderAddress !== null ? { senderAddress } : {}),
           },
         });
       } else {
         res = await handler.handle(envelope, {
           senderKeyId,
-          ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
+          ...(senderAddress !== null ? { senderAddress } : {}),
         });
       }
     } catch (err) {
@@ -840,7 +846,7 @@ export function cleoRpcCallerKey(caller: CleoRpcCaller, auth?: CleoRpcAuth): str
     auth?.senderKeyId ?? '',
     auth?.senderAddress ?? '',
     caller.agent_label,
-  ].join('/');
+  ].join('\u0000');
 }
 
 /** A restart-stable, remote-only session id derived from the verified caller identity. */

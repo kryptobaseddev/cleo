@@ -49,6 +49,7 @@ function fakeRelay(
       targets: { host_pubkey: string; host?: string }[];
     }[],
     encAds: 0,
+    openSenderKeys: [] as { senderKeys?: (host: string) => readonly string[] | undefined }[],
   };
   let epoch = opts.epoch ?? 'e1';
   const client: RelayDirectClient = {
@@ -74,7 +75,8 @@ function fakeRelay(
         more: false,
       };
     },
-    async openItem(item): Promise<RelayDirectOpenedItem> {
+    async openItem(item, options): Promise<RelayDirectOpenedItem> {
+      calls.openSenderKeys.push(options ?? {});
       const f = items.find((i) => i.id === item.item_id) as FakeItem;
       if (f.ok === false)
         return { ok: false, seq: f.seq, item_id: f.id, kind: 'envelope', reason: 'bad signature' };
@@ -143,7 +145,10 @@ function fakeRelay(
 function mailbox(
   relay: AgentMbxRelayModule,
   grant = { grant: 'g1' },
-  extra: { onAckError?: (err: unknown) => void } = {},
+  extra: {
+    onAckError?: (err: unknown) => void;
+    senderKeys?: ((host: string) => readonly string[] | undefined) | null;
+  } = {},
 ) {
   return createRelayDirectRpcMailbox({
     ...extra,
@@ -154,6 +159,8 @@ function mailbox(
     as: 'cleo-rpc',
     hostKey: { privateKey: 'k' },
     encKey: { privateKey: 'e' },
+    senderKeys:
+      extra.senderKeys === null ? undefined : (extra.senderKeys ?? (() => ['pinned-test-key'])),
     grant: async () => grant,
   });
 }
@@ -179,6 +186,18 @@ describe('createRelayDirectRpcMailbox', () => {
     // A second poll pulls after the cursor and returns the still-held mail once.
     expect((await mb.list({ limit: 10 })).map((h) => h.id)).toEqual(['A', 'B']);
     expect(calls.pulls.at(-1)?.after).toBe(2);
+  });
+
+  it('passes host pins to openItem and withholds the address without pins', async () => {
+    const { relay, calls } = fakeRelay([{ seq: 1, id: 'A' }]);
+    const mb = mailbox(relay);
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys[0]?.senderKeys?.('nexus-acme')).toEqual(['pinned-test-key']);
+    expect((await mb.open('A')).senderAddress).toBe('cleo-rpc@nexus-acme');
+
+    const unpinned = mailbox(relay, undefined, { senderKeys: null });
+    await unpinned.list({ limit: 1 });
+    expect((await unpinned.open('A')).senderAddress).toBeNull();
   });
 
   it('reports the sender key only when sig.key is the relay-authenticated key', async () => {

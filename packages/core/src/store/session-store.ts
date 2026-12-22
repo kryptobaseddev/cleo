@@ -203,7 +203,10 @@ export async function setSessionOwnerAuthToken(
 /** Update a session. */
 export async function updateSession(
   sessionId: string,
-  updates: Omit<Partial<Session>, 'endedAt'> & { endedAt?: string | null },
+  updates: Omit<Partial<Session>, 'endedAt'> & {
+    endedAt?: string | null;
+    ownerAuthToken?: string | null;
+  },
   cwd?: string,
 ): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
@@ -218,6 +221,7 @@ export async function updateSession(
     if (updates.status !== undefined) updateRow.status = updates.status;
     if (updates.scope !== undefined) updateRow.scopeJson = JSON.stringify(updates.scope);
     if (updates.endedAt !== undefined) updateRow.endedAt = updates.endedAt;
+    if (updates.ownerAuthToken !== undefined) updateRow.ownerAuthToken = updates.ownerAuthToken;
     if (updates.agent !== undefined) updateRow.agent = updates.agent;
     if (updates.notes !== undefined) updateRow.notesJson = JSON.stringify(updates.notes);
     if (updates.tasksCompleted !== undefined)

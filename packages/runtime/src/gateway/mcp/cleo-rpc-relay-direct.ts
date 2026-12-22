@@ -94,7 +94,10 @@ export type RelayDirectOpenedItem =
 /** The part of an agentmbx/relay StatelessRelayClient this adapter uses. */
 export interface RelayDirectClient {
   pull(o: { after?: number; limit?: number; epoch?: string }): Promise<RelayDirectPullPage>;
-  openItem(item: RelayDirectPulledItem): Promise<RelayDirectOpenedItem>;
+  openItem(
+    item: RelayDirectPulledItem,
+    options?: { senderKeys?: (host: string) => readonly string[] | undefined },
+  ): Promise<RelayDirectOpenedItem>;
   ackThrough(o: { epoch: string; through: number }): Promise<unknown>;
   sendEnvelope(
     input: {
@@ -309,6 +312,8 @@ export interface RelayDirectRpcMailboxOptions {
   grant: (force?: boolean) => Promise<{ grant: string }>;
   /** relay-cf's per-project accept key; when set, reply accepts must verify against it. */
   relayPubkey?: string;
+  /** Raw public keys pinned for each sending host; required for an authenticated address. */
+  senderKeys?: (host: string) => readonly string[] | undefined;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -416,7 +421,7 @@ export function createRelayDirectRpcMailbox(
       for (const item of page.items) {
         if (item.seq <= cursor) continue;
         cursor = item.seq;
-        const r = await c.openItem(item);
+        const r = await c.openItem(item, { senderKeys: o.senderKeys });
         if (!r.ok) {
           // Quarantine: never handed to the listener; acked past once everything before it is done.
           quarantined += 1;
@@ -442,6 +447,7 @@ export function createRelayDirectRpcMailbox(
             thread: typeof env.thread === 'string' ? env.thread : null,
             // Only the key relay-cf authenticated (and the envelope signature verified against) counts.
             senderKeyId: sigKey !== null && sigKey === r.sender_fp ? r.sender_fp : null,
+            senderAddress: o.senderKeys ? env.from : null,
           },
         });
       }

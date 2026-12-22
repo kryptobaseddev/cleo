@@ -264,6 +264,8 @@ export interface NexusCleoRpcVerifiers {
    * that loaded with no usable keys yields `[]` (nobody is trusted).
    */
   getSenderKeyIds(forOrg?: { orgId: string }): Promise<string[]>;
+  /** Raw base64 public keys authorized for an org and optional `nexus-<slug>` host. */
+  getSenderPublicKeys(forOrg?: { orgId: string; host?: string }): Promise<string[]>;
   /**
    * G11: the org binding of the published key an envelope's `sig.key` names (its kid, Nexus fp or AgentMBX fp), or
    * `null` when no published key has that id. Throws {@link CleoRpcKeySourceUnavailableError} like
@@ -694,6 +696,18 @@ export function createNexusCleoRpcVerifiers(
         // G11: a key bound to another org is not a sender for this host's org.
         if (forOrg && !nexusKeyBoundToOrg(bindings.get(kid), forOrg.orgId)) continue;
         for (const id of nexusRelaySenderKeyIds(kid, key)) out.add(id);
+      }
+      return [...out];
+    },
+    async getSenderPublicKeys(forOrg?: { orgId: string; host?: string }): Promise<string[]> {
+      const out = new Set<string>();
+      for (const [kid, key] of await loadedKeys()) {
+        const binding = bindings.get(kid);
+        if (forOrg && !nexusKeyBoundToOrg(binding, forOrg.orgId)) continue;
+        if (forOrg?.host && binding?.orgSlug && forOrg.host !== `nexus-${binding.orgSlug}`)
+          continue;
+        const x = key.export({ format: 'jwk' }).x;
+        if (typeof x === 'string') out.add(Buffer.from(x, 'base64url').toString('base64'));
       }
       return [...out];
     },

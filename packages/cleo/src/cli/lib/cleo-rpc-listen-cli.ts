@@ -43,10 +43,10 @@ import {
   type AgentMbxRelayModule,
   type AgentMbxRpcCoreMailbox,
   type AgentMbxTaskModule,
+  allocateCleoRpcSession,
   CLEO_RPC_ORG_SLUG,
   type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
-  cleoRpcSessionId,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
@@ -601,6 +601,8 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       enrolmentId: rd.enrolmentId,
       sign: (m) => signer.sign(m),
     });
+    const senderHost = cfg.expectedSender.slice(cfg.expectedSender.indexOf('@') + 1);
+    const senderPublicKeys = await nexus.getSenderPublicKeys({ orgId: cfg.orgId, host: senderHost });
     mailbox = createRelayDirectRpcMailbox({
       relay,
       relayUrl: rd.relayUrl,
@@ -610,6 +612,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       hostKey,
       encKey,
       grant: (force) => grants.get(force),
+      senderKeys: (host) => (host === senderHost ? senderPublicKeys : undefined),
       ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
       onAckError: (err) =>
         writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),
@@ -649,30 +652,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     mutateOps,
     isSessionLive: isLive,
     createSession: async (caller, auth) => {
-      if (!auth?.senderAddress)
-        throw new Error('cleo-rpc session requires a verified sender address');
-      const id = cleoRpcSessionId(caller, auth);
-      const name = 'cleo-rpc ' + caller.org_id + '/' + caller.project_id + '/' + caller.agent_label;
-      const existing = await store.getSession(id);
-      if (existing) {
-        if (existing.name !== name || existing.agent !== caller.agent_label) {
-          throw new Error('cleo-rpc remote session identity collision');
-        }
-        if (existing.status !== 'active') {
-          await store.updateSession(id, { status: 'active', endedAt: null });
-        }
-      } else {
-        await store.createSession({
-          id,
-          name,
-          status: 'active',
-          scope: { type: 'global' },
-          taskWork: { taskId: null, setAt: null },
-          startedAt: new Date().toISOString(),
-          agent: caller.agent_label,
-          agentHandle: caller.agent_label,
-        });
-      }
+      const id = await allocateCleoRpcSession(caller, auth, store);
       writeLog({ level: 'info', event: 'session.created' });
       return id;
     },

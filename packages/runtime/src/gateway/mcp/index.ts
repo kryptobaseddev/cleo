@@ -117,6 +117,10 @@ export {
   type RelayDirectRpcMailboxOptions,
 } from './cleo-rpc-relay-direct.js';
 export {
+  allocateCleoRpcSession,
+  type CleoRpcSessionAllocationStore,
+} from './cleo-rpc-session-allocation.js';
+export {
   agentMbxKeyFingerprint,
   CLEO_RPC_CONFIRM_TYP,
   CLEO_RPC_GRANT_TYP,
