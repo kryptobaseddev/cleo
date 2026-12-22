@@ -26,6 +26,7 @@ import type {
   Task,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -204,7 +205,9 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const handoff: HandoffData = {
-    knowledgeCoverage: await assessKnowledgeCoverage(projectRoot),
+    // Compact, as every other caller stores it: the full report put 2.5 MB in
+    // each handoff of a project with a large index (T15476).
+    knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(projectRoot)),
     lastTask: lastTaskId,
     tasksCompleted: session.tasksCompleted ?? [],
     tasksCreated: session.tasksCreated ?? [],
@@ -343,6 +346,23 @@ function readSessionHandoff(session: Session): HandoffData | null {
   return readDebriefHandoff(session);
 }
 
+/**
+ * {@link readSessionHandoff} without the coverage report, which no window reader
+ * uses. Handoffs written before T15476 hold the full report as their first key,
+ * megabytes each. An unescaped `"key":` never occurs inside a JSON string, so the
+ * last `,"lastTask":` is the top-level key that follows it.
+ */
+function readWindowHandoff(session: Session): HandoffData | null {
+  const json = session.handoffJson;
+  if (typeof json === 'string' && json.startsWith('{"knowledgeCoverage":{')) {
+    const next = json.lastIndexOf(',"lastTask":');
+    if (next !== -1) {
+      return readSessionHandoff({ ...session, handoffJson: `{${json.slice(next + 1)}` });
+    }
+  }
+  return readSessionHandoff(session);
+}
+
 /** The nested handoff in a legacy debrief (T4959), if readable. @internal */
 export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
@@ -364,23 +384,26 @@ export function readDebriefHandoff(session: Session): HandoffData | null {
 export async function getLastHandoff(
   projectRoot: string,
   scope?: { type: string; epicId?: string; rootTaskId?: string },
+  window?: HandoffWindow,
 ): Promise<{ sessionId: string; handoff: HandoffData } | null> {
-  const accessor = await getTaskAccessor(projectRoot);
   const scopeRootId = scope?.epicId ?? scope?.rootTaskId;
+  const inScope = (s: Session): boolean => {
+    if (!scope) return true;
+    if (scope.type === 'global') return s.scope.type === 'global';
+    // Match against both epicId and rootTaskId for cross-layer compatibility
+    return s.scope.type === scope.type && (s.scope.rootTaskId ?? s.scope.epicId) === scopeRootId;
+  };
+  // The window is the newest ended sessions in this same order, so its first
+  // match is the answer; a window that is not full holds every candidate.
+  const recent = window?.rows.find((row) => row.handoff && inScope(row.session));
+  const handoff = recent && readSessionHandoff(recent.session);
+  if (recent && handoff) return { sessionId: recent.session.id, handoff };
+  if (window && !window.full) return null;
   return findNewestEndedSession(
-    accessor,
+    await getTaskAccessor(projectRoot),
     { withHandoff: true, ...(scope ? { scopeType: scope.type } : {}) },
     (s) => {
-      if (scope) {
-        if (scope.type === 'global') {
-          if (s.scope.type !== 'global') return null;
-        } else {
-          // Match against both epicId and rootTaskId for cross-layer compatibility
-          const sessionRootId = s.scope.rootTaskId ?? s.scope.epicId;
-          if (s.scope.type !== scope.type || sessionRootId !== scopeRootId) return null;
-        }
-      }
-      const handoff = readSessionHandoff(s);
+      const handoff = inScope(s) ? readSessionHandoff(s) : null;
       return handoff ? { sessionId: s.id, handoff } : null;
     },
   );
@@ -477,16 +500,26 @@ export function selectHandoffWorkstreams(
  * No session id, agent name or scope is needed to read it.
  *
  * @param projectRoot - Project root.
+ * @param window - An already-read {@link readHandoffWindow}, so one briefing reads it once.
  * @returns Workstreams newest first, with merged next tasks and blockers.
  * @example
  * ```ts
  * const { workstreams } = await getProjectHandoff(root);
  * ```
  */
-export async function getProjectHandoff(projectRoot: string): Promise<ProjectHandoff> {
+export async function getProjectHandoff(
+  projectRoot: string,
+  window?: HandoffWindow,
+): Promise<ProjectHandoff> {
   const accessor = await getTaskAccessor(projectRoot);
-  return aggregateProjectHandoff(accessor, await readHandoffWindow(accessor));
+  return aggregateProjectHandoff(accessor, window ?? (await readHandoffWindow(accessor)));
 }
+
+/**
+ * The newest ended sessions with a handoff, parsed once ({@link readHandoffWindow}).
+ * @internal
+ */
+export type HandoffWindow = Awaited<ReturnType<typeof readHandoffWindow>>;
 
 /**
  * Read the recent handoffs once for the project map and the resume note preview.
@@ -508,7 +541,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
   return {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
     rows: sessions.map((session) => {
-      const handoff = readSessionHandoff(session);
+      const handoff = readWindowHandoff(session);
       const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
       const continuation = normalizeContinuation(handoff?.continuation);
       // A partial primary handoff can coexist with richer debrief fields.
@@ -533,7 +566,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
  */
 export async function aggregateProjectHandoff(
   accessor: DataAccessor,
-  { full, rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+  { full, rows }: HandoffWindow,
 ): Promise<ProjectHandoff> {
   // A full window probes one row past it (keyset), so no read exceeds the
   // window (T14453 bounded slices) and truncation is still exact.

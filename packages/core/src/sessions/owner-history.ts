@@ -4,7 +4,7 @@
  * @task T15469
  * @task T15470
  */
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -25,7 +25,12 @@ import { withLock } from '../store/lock.js';
 
 const settings = '.cleo/owner-settings.json';
 const git = ['--no-replace-objects'];
-const maxBytes = 16 * 1024 * 1024;
+const maxBytes = 64 * 1024 * 1024;
+/**
+ * Foreground bound for the exact walk (T15476). Listing reflog tips alone takes Git
+ * 24 s with 156 worktrees and 15k refs, so past this the answer is `unknown`.
+ */
+const walkBudgetMs = 2000;
 
 function options(cwd: string) {
   return boundedExecOptions({
@@ -115,7 +120,7 @@ function probe(root: string, args: string[], input?: string): string | undefined
  * reflog can only select from that superset. Invalidate on loose or packed
  * object changes, including repacks. Unsupported storage uses native Git.
  */
-function inventory(common: string, objects: string): string | undefined {
+function inventory(common: string, objects: string): Inventory | undefined {
   if (
     process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES ||
     process.env.GIT_GRAFT_FILE ||
@@ -126,13 +131,17 @@ function inventory(common: string, objects: string): string | undefined {
   )
     return;
   const hash = createHash('sha256');
+  const files = new Set<string>();
   const record = (path: string) => {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile()) return false;
-    hash.update(JSON.stringify([path, String(stat.ino), String(stat.ctimeNs), String(stat.size)]));
+    const entry = JSON.stringify([path, String(stat.ino), String(stat.ctimeNs), String(stat.size)]);
+    hash.update(entry);
+    files.add(entry);
     return true;
   };
-  let remaining = 4096;
+  // Above Git's own gc.auto threshold of 6700 loose objects.
+  let remaining = 8192;
   for (const dir of readdirSync(objects).sort()) {
     if (dir !== 'pack' && !/^[a-f0-9]{2}$/.test(dir)) continue;
     const path = join(objects, dir);
@@ -141,19 +150,36 @@ function inventory(common: string, objects: string): string | undefined {
       if (--remaining < 0 || name.endsWith('.promisor') || !record(join(path, name))) return;
     }
   }
-  return hash.digest('hex');
+  return { stamp: hash.digest('hex'), files };
+}
+
+/** The object files present at one instant, and their combined stamp. */
+interface Inventory {
+  stamp: string;
+  files: Set<string>;
+}
+
+/**
+ * Whether a proof that began at `before` covered every object present then
+ * (T15476). Objects another agent added meanwhile belong to the next check. A
+ * removed or rewritten file (a repack) may have hidden an object from Git.
+ */
+function covered(before: Inventory, after: Inventory | undefined): boolean {
+  if (!after) return false;
+  for (const file of before.files) if (!after.files.has(file)) return false;
+  return true;
 }
 
 /** An empty result is useful only when every commit was supplied to Git. */
-function proveAbsent(root: string): boolean {
-  const objects = probe(root, [
+async function proveAbsent(root: string): Promise<boolean> {
+  const objects = await tipQuery(root, [
     'cat-file',
     '--batch-all-objects',
     '--unordered',
     '--buffer',
     '--batch-check=%(objecttype) %(objectname)',
   ]);
-  if (!objects?.endsWith('\n')) return false;
+  if (!objects.endsWith('\n')) return false;
   const commits: string[] = [];
   for (const line of objects.trimEnd().split('\n')) {
     if (!/^(commit|tag|tree|blob) (?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(line)) return false;
@@ -161,7 +187,7 @@ function proveAbsent(root: string): boolean {
   }
   return (
     commits.length > 0 &&
-    probe(
+    (await tipQuery(
       root,
       [
         'log',
@@ -176,7 +202,7 @@ function proveAbsent(root: string): boolean {
         settings,
       ],
       commits.join('\n') + '\n',
-    ) === ''
+    )) === ''
   );
 }
 
@@ -237,8 +263,13 @@ async function tipsClear(root: string, linked: boolean): Promise<boolean> {
   return (await Promise.all(checks)).every(Boolean);
 }
 
-/** A hit only requests full verification. Never cache the outcome of that verification. */
-export async function hasOwnerHistory(root: string, home: string): Promise<boolean> {
+/**
+ * Whether history may hold an owner enrollment. A hit only requests full
+ * verification. Never cache the outcome of that verification. `unknown` means
+ * neither presence nor absence was established within the foreground bound; it
+ * is never to be read as absence (T15476).
+ */
+export async function hasOwnerHistory(root: string, home: string): Promise<boolean | 'unknown'> {
   try {
     const location = probe(root, [
       'rev-parse',
@@ -255,17 +286,20 @@ export async function hasOwnerHistory(root: string, home: string): Promise<boole
       const prior = readRecord(dir);
       if (prior === 'seen') return true;
       if (shallow === 'false' && objects && isAbsolute(objects) && prefix === '') {
-        const stamp = inventory(common, objects);
-        if (stamp && prior === stamp) {
+        const before = inventory(common, objects);
+        if (before && prior === before.stamp) {
           const checks = await Promise.all([tipsClear(root, false), tipsClear(root, true)]);
-          if (
-            checks.every(Boolean) &&
-            inventory(common, objects) === stamp &&
-            readRecord(dir) === stamp
-          )
-            return false;
-        } else if (stamp && proveAbsent(root) && inventory(common, objects) === stamp) {
-          return await recordHistory(dir, stamp);
+          if (checks.every(Boolean) && covered(before, inventory(common, objects))) {
+            // Another process may have published a newer proof, or a hit, meanwhile.
+            const latest = readRecord(dir);
+            if (latest) return latest === 'seen';
+          }
+        } else if (
+          before &&
+          (await proveAbsent(root)) &&
+          covered(before, inventory(common, objects))
+        ) {
+          return await recordHistory(dir, before.stamp);
         }
       }
     }
@@ -275,13 +309,26 @@ export async function hasOwnerHistory(root: string, home: string): Promise<boole
   return walkHistory(root, home);
 }
 
-async function walkHistory(root: string, home: string): Promise<boolean> {
-  const found =
-    execFileSync(
-      'git',
-      [...git, 'log', '--all', '--reflog', '-n', '1', '--format=%H', '--', settings],
-      { ...options(root), stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim() !== '';
-  if (found) await rememberOwnerHistory(root, home);
+async function walkHistory(root: string, home: string): Promise<boolean | 'unknown'> {
+  // Refs and linked HEADs first: only an enrollment surviving in a reflog alone
+  // needs the slow reflog listing.
+  const onRefs = await walk(root, ['--all', '--full-history']);
+  const found = onRefs === true ? true : await walk(root, ['--all', '--reflog']);
+  if (found === true) await rememberOwnerHistory(root, home);
   return found;
+}
+
+function walk(root: string, tips: string[]): Promise<boolean | 'unknown'> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      [...git, 'log', ...tips, '-n', '1', '--format=%H', '--', settings],
+      { ...options(root), timeout: walkBudgetMs },
+      (err, out) => {
+        if (!err) resolve(out.trim() !== '');
+        else if (err.killed) resolve('unknown');
+        else reject(err);
+      },
+    );
+  });
 }

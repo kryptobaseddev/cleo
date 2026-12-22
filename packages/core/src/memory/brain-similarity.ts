@@ -109,12 +109,7 @@ export async function searchSimilarWithStatus(
 
   const maxResults = limit ?? 10;
 
-  // Embed the query text; only vectors of the same model are comparable (T13740).
   const model = getEmbeddingProvider()?.model;
-  const queryVector = await embedText(query);
-  if (!queryVector || !model) {
-    return { results: [], unavailable: 'the embedding provider returned no vector' };
-  }
 
   // Ensure brain.db is initialized
   const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
@@ -132,6 +127,24 @@ export async function searchSimilarWithStatus(
         ? SQLITE_WITHOUT_EXTENSIONS_REASON
         : 'sqlite-vec extension not loaded',
     };
+  }
+
+  // An empty table cannot match, so do not load the embedding model for it (T15476).
+  try {
+    if (!nativeDb.prepare('SELECT 1 FROM brain_embeddings LIMIT 1').get()) {
+      return { results: [], unavailable: `no embeddings stored for model ${model}` };
+    }
+  } catch (err) {
+    return {
+      results: [],
+      unavailable: `vector query failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  // Embed the query text; only vectors of the same model are comparable (T13740).
+  const queryVector = await embedText(query);
+  if (!queryVector || !model) {
+    return { results: [], unavailable: 'the embedding provider returned no vector' };
   }
 
   // Run KNN query against vec0 table

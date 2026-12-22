@@ -1,5 +1,5 @@
 /** Owner module-load hints on repositories with linked worktrees. T15469 / T15470. */
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { type ExecFileOptions, execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
@@ -46,6 +46,23 @@ function writeEnrollment(cwd: string): string {
   return git(cwd, 'rev-parse', 'HEAD');
 }
 
+/** The Git operations issued asynchronously: the proof, the tip checks and the walk. */
+function asyncGit(): string[][] {
+  return vi.mocked(execFile).mock.calls.map(([, args]) => (Array.isArray(args) ? args : []));
+}
+const walked = (): boolean => asyncGit().some((args) => args.includes('--reflog'));
+
+/** Answer a matching asynchronous Git call with `error`; run every other one for real. */
+async function failGit(match: (args: string[]) => boolean, error: Error): Promise<void> {
+  const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  const impl = (file: string, args: string[], options: ExecFileOptions, done: GitDone) => {
+    if (!match(args)) return native.execFile(file, args, options, done);
+    return native.execFile('git', ['--version'], options, () => done(error, '', ''));
+  };
+  vi.mocked(execFile).mockImplementation(impl as typeof execFile);
+}
+type GitDone = (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void;
+
 function record(): string {
   const dir = join(home, 'owner-history-v2');
   const entries = readdirSync(dir);
@@ -77,13 +94,12 @@ describe('owner history probe', () => {
     expect(await hasOwnerHistory(root, home)).toBe(false);
     const cache = join(home, 'owner-history-v2');
     expect(readdirSync(cache)).toHaveLength(1);
-    expect(vi.mocked(spawnSync).mock.calls.some(([, args]) => args?.includes('cat-file'))).toBe(
-      true,
-    );
+    expect(asyncGit().some((args) => args.includes('--batch-all-objects'))).toBe(true);
+    expect(walked()).toBe(false);
     vi.clearAllMocks();
     expect(await hasOwnerHistory(root, home)).toBe(false);
     expect(vi.mocked(spawnSync).mock.calls.map(([, args]) => args?.[2])).toEqual(['rev-parse']);
-    expect(execFileSync).not.toHaveBeenCalled();
+    expect(walked()).toBe(false);
     const linked = join(dir, 'w2');
     const hit = writeEnrollment(linked);
     git(linked, 'switch', '--detach', base);
@@ -105,7 +121,7 @@ describe('owner history probe', () => {
     const file = record();
     vi.clearAllMocks();
     expect(await hasOwnerHistory(other, home)).toBe(false);
-    expect(execFileSync).not.toHaveBeenCalled();
+    expect(walked()).toBe(false);
     expect(vi.mocked(spawnSync).mock.calls.map(([, args]) => args?.[2])).toEqual(['rev-parse']);
     await rememberOwnerHistory(other, home);
     expect(await hasOwnerHistory(root, home)).toBe(true);
@@ -125,7 +141,7 @@ describe('owner history probe', () => {
       expect(await hasOwnerHistory(only, home)).toBe(false);
       times.push(performance.now() - start);
     }
-    expect(execFileSync).not.toHaveBeenCalled();
+    expect(walked()).toBe(false);
     expect(vi.mocked(spawnSync).mock.calls.every(([, args]) => args?.[2] === 'rev-parse')).toBe(
       true,
     );
@@ -134,6 +150,7 @@ describe('owner history probe', () => {
 
   it('independently checks branch tips and linked HEADs before reusing a matching stamp', async () => {
     expect(await hasOwnerHistory(root, home)).toBe(false);
+    vi.clearAllMocks();
     expect(await hasOwnerHistory(root, home)).toBe(false);
     const calls = vi
       .mocked(execFile)
@@ -154,20 +171,24 @@ describe('owner history probe', () => {
     // Simulate an incorrect earlier proof in this disposable repository.
     // Only its final log result is stubbed. The entire repeat runs real Git.
     const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
-    vi.mocked(spawnSync)
-      .mockImplementationOnce(native.spawnSync)
-      .mockImplementationOnce(native.spawnSync)
-      .mockReturnValueOnce(
-        native.spawnSync('git', ['log', '--', 'unused'], { cwd: root, encoding: 'utf8' }),
-      );
+    vi.mocked(execFile).mockImplementation(((
+      file: string,
+      args: string[],
+      options: ExecFileOptions,
+      done: GitDone,
+    ) =>
+      native.execFile(
+        file,
+        args.includes('--stdin') ? ['log', '--', 'unused'] : args,
+        options,
+        done,
+      )) as typeof execFile);
     await hasOwnerHistory(root, home);
+    vi.mocked(execFile).mockImplementation(native.execFile);
     expect(readFileSync(record(), 'utf8')).toMatch(/^[a-f0-9]{64}$/);
     vi.clearAllMocks();
     const found = await hasOwnerHistory(root, home);
-    const walked = vi
-      .mocked(execFileSync)
-      .mock.calls.some(([, args]) => args?.includes('--reflog'));
-    expect(found || walked).toBe(true);
+    expect(found).toBe(true);
   });
 
   it('refuses a symlink, oversized state or directory in place of a record', async () => {
@@ -239,18 +260,44 @@ describe('owner history probe', () => {
 
   it('falls back to the full walk on an oversized inventory and surfaces a failed walk', async () => {
     writeEnrollment(root);
-    // The fixture uses real Git for both reads. Simulate a failed optimization only.
-    const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
-    vi.mocked(spawnSync)
-      .mockImplementationOnce(native.spawnSync)
-      .mockImplementationOnce(() => {
-        throw new Error('ENOBUFS');
-      });
+    // Only a reflog still holds the enrollment, so the refs-only walk misses it.
+    git(root, 'reset', '-q', '--hard', 'HEAD~1');
+    await failGit((args) => args.includes('--batch-all-objects'), new Error('ENOBUFS'));
     expect(await hasOwnerHistory(root, home)).toBe(true);
-    expect(vi.mocked(spawnSync).mock.calls[1]?.[1]).toContain('cat-file');
-    expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => args?.includes('--reflog'))).toBe(
-      true,
-    );
+    expect(asyncGit().some((args) => args.includes('--batch-all-objects'))).toBe(true);
+    expect(walked()).toBe(true);
     await expect(hasOwnerHistory(join(dir, 'missing'), home)).rejects.toThrow();
+  });
+
+  it('answers unknown, never absent, and records nothing when the walk hits its bound (T15476)', async () => {
+    const killed = Object.assign(new Error('timed out'), { killed: true });
+    await failGit(
+      (args) => args.includes('--batch-all-objects') || args.includes('--reflog'),
+      killed,
+    );
+    expect(await hasOwnerHistory(root, home)).toBe('unknown');
+    expect(readdirSync(dir)).not.toContain('home');
+  });
+
+  it('keeps its proof when another agent adds objects meanwhile, and rechecks them next (T15476)', async () => {
+    const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    let added = false;
+    vi.mocked(execFile).mockImplementation(((
+      file: string,
+      args: string[],
+      options: ExecFileOptions,
+      done: GitDone,
+    ) => {
+      if (args.includes('--stdin') && !added) {
+        added = true;
+        writeEnrollment(join(dir, 'w4'));
+      }
+      return native.execFile(file, args, options, done);
+    }) as typeof execFile);
+    // The commit list was read before the enrollment; `--all` covers linked HEADs only
+    // through refs, so either answer is allowed now, but absence must not persist.
+    await hasOwnerHistory(root, home);
+    expect(added).toBe(true);
+    expect(await hasOwnerHistory(root, home)).toBe(true);
   });
 });
