@@ -1077,6 +1077,33 @@ describe('project anchors beyond recent sessions', () => {
         await link('T9002', 'f'.repeat(40));
         expect((await refused()).recheckCursor).not.toBe(result.recheckCursor);
       });
+      it('retains a long linked action once without losing a byte of the source note', async () => {
+        const action = 'Review "delta" and keep the hold.\n' + 'Δ'.repeat(450);
+        const context = 'q'.repeat(4900);
+        note('T9003', context);
+        const receipt = await link();
+        const { task } = await save(430, action);
+        const board = await read();
+        expect(board.handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id, savedNextAction: action },
+        });
+        const parts = board.roots[0]?.noteParts;
+        if (!parts || !board.handoff.success) throw Error('Expected lossless linked evidence');
+        expect(parts.jsonPointer).toBe('/handoff/data');
+        expect(parts.prefix + JSON.stringify(board.handoff.data) + parts.suffix).toBe(
+          task.notes?.at(-1),
+        );
+        expect(board.roots[2]?.note).toBe(context);
+        expect(board.roots.every((row) => !row.withheld)).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        expect(board.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        await link('T9002', 'f'.repeat(40));
+        const changed = await refused();
+        expect(changed.roots[0]?.note).toBe(task.notes?.at(-1));
+        expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+      });
       it('keeps the reported CI failure as an additional hold and refuses a changed queue', async () => {
         const receipt = await link('T9002', head, 'failure');
         await save();

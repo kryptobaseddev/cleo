@@ -726,6 +726,9 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
               total: page.total,
               withheld: true as true | undefined,
               note: undefined as string | undefined,
+              noteParts: undefined as
+                | { prefix: string; jsonPointer: '/handoff/data'; suffix: string }
+                | undefined,
             }
           : {}),
       },
@@ -837,15 +840,16 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
-  const fit = (handoff: typeof result.handoff) => {
+  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
+    const projected = { ...result, roots: visibleRoots, handoff };
     const snapshot = JSON.stringify([
       a.sha256,
       live,
       items.map((r) => r.task?.status),
-      { ...result, incumbent: role, handoff },
+      { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
-    const board = { ...result, handoff, recheckCursor };
+    const board = { ...projected, recheckCursor };
     // Expose complete lists only in spare bytes. Even when omitted, every
     // number and revision participates in the cursor above.
     if (live) {
@@ -870,6 +874,34 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   }
   const complete = fit(typed);
   if (complete) return complete;
+  // A linked update stores the exact serialized handoff inside its note.
+  // Share that value only if it round-trips byte for byte. The cursor binds
+  // both literal pieces and the value they reference. Keep all other notes.
+  const first = roots[0];
+  if (typed.success && first?.id === continuation && first.note) {
+    const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
+    if (
+      prefix?.endsWith('{"leadHandoff":') &&
+      suffix?.startsWith(',"queueDigest":') &&
+      !more.length
+    ) {
+      const shared = [
+        {
+          ...first,
+          note: undefined,
+          noteParts: { prefix, jsonPointer: '/handoff/data' as const, suffix },
+        },
+        ...roots.slice(1),
+      ];
+      const compact =
+        fit(typed, shared) ??
+        fit(
+          typed,
+          shared.map((row) => ({ ...row, title: undefined })),
+        );
+      if (compact) return compact;
+    }
+  }
   for (const row of roots) row.title = undefined;
   return (
     fit(typed) ??

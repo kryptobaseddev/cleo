@@ -27,8 +27,8 @@ const continuationNote = z.object({
     .object({
       sourceTaskIds: z.tuple([nonblank, nonblank]),
       prNumber: number,
-      receiptId: receipt,
       revisionSha: revision,
+      receiptId: receipt,
       blockers: z.array(nonblank),
       savedNextAction: nonblank,
     })
@@ -135,8 +135,7 @@ export async function linkedCheckpointNote(
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
   const note = JSON.stringify({ leadHandoff, queueDigest: source.digest(leadHandoff) });
-  // The board retains both the exact note and the parsed evidence. Never
-  // replace a good checkpoint with one that cannot fit even on its own.
+  // Bound writes independently of the reader's optional lossless projection.
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
 
