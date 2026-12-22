@@ -20,8 +20,6 @@ import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-regist
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
-import { getNativeTasksDb } from '../store/sqlite.js';
-import { claimClockNow, DERIVED_STATUS_SQL, LIVE_CLAIM_SQL } from '../store/task-claim.js';
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -85,9 +83,7 @@ function checkpointDigest(
   );
 }
 
-// Read just the two parent chains. UNION stops on cycles and requiring two
-// complete chains refuses dangling parents as well as either ancestry direction.
-function taskSource(
+async function taskSource(
   projectRoot: string,
   continuation: string,
   notes: ReadonlyMap<string, string>,
@@ -104,20 +100,8 @@ function taskSource(
     if (queueId || !queue.success || queue.data.openPRs.length) return;
     queueId = id;
   }
-  const now = claimClockNow();
-  const row = getNativeTasksDb(projectRoot)
-    ?.prepare(
-      `WITH RECURSIVE lineage(origin,id,parent_id) AS (
-      SELECT id,id,parent_id FROM tasks_tasks WHERE id IN (?,?)
-      UNION
-      SELECT l.origin,p.id,p.parent_id FROM lineage l JOIN tasks_tasks p ON p.id=l.parent_id
-    )
-    SELECT ${DERIVED_STATUS_SQL} AS status,updated_at FROM tasks_tasks
-    WHERE id=? AND NOT ${LIVE_CLAIM_SQL}
-      AND (SELECT COUNT(*) FROM lineage WHERE parent_id IS NULL)=2
-      AND NOT EXISTS (SELECT 1 FROM lineage WHERE parent_id IN (?,?))`,
-    )
-    .get(continuation, target, now, target, now, continuation, target);
+  const { getIndependentUnclaimedTask } = await import('../store/tasks-sqlite.js');
+  const row = getIndependentUnclaimedTask(projectRoot, continuation, target);
   const status = z.enum(TASK_STATUSES).safeParse(row?.status);
   if (
     !status.success ||
@@ -237,7 +221,7 @@ export async function linkedCheckpointNote(
   } = parsed.data;
   if (checkpointTask) {
     if (checkpointPr !== undefined) return;
-    const source = taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
+    const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
     return encodeCheckpoint(action, source.digest(action));
@@ -275,7 +259,7 @@ export async function readLeadHandoff(
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
   if ('kind' in saved) {
-    const source = taskSource(projectRoot, continuation, notes, queue, manifest);
+    const source = await taskSource(projectRoot, continuation, notes, queue, manifest);
     if (
       lead === continuation &&
       source &&
