@@ -105,7 +105,9 @@ async function disconnectingSocket() {
         else outgoing.end(line);
       }
     });
-    outgoing.on('data', (chunk) => incoming.write(chunk));
+    outgoing.on('data', (chunk) => {
+      if (requests === 1) incoming.write(chunk);
+    });
     incoming.on('error', () => {});
     outgoing.on('error', () => {});
     incoming.once('close', () => sockets.delete(incoming));

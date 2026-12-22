@@ -393,6 +393,66 @@ describe('AgentMBX MBXRPC1 client', () => {
     }
   });
 
+  it('rejects an 81st request when the pooled queue reaches 64 waiting calls', async () => {
+    const server = await fixture(
+      (request) =>
+        request['verb'] === 'version'
+          ? {
+              v: 1,
+              id: request['id'],
+              ok: true,
+              data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+            }
+          : undefined,
+      true,
+    );
+    try {
+      const results = await Promise.allSettled(
+        Array.from({ length: 81 }, () => server.client.call({ verb: 'status', args: {} })),
+      );
+      expect(
+        results.some(
+          (result) => result.status === 'rejected' && /queue is full/.test(result.reason.message),
+        ),
+      ).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('validates a malformed expired frame and reconnects instead of silently dropping it', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      if (statusCalls === 1) {
+        const response = Buffer.from(
+          JSON.stringify({ v: 1, id: request['id'], ok: true }),
+        ).toString('base64');
+        setTimeout(() => socket.write(`${response}\n`), 350);
+        return undefined;
+      }
+      return { v: 1, id: request['id'], ok: true, data: { state: 'bound' } };
+    }, true);
+    try {
+      await expect(server.client.call({ verb: 'status', args: {}, timeoutMs: 20 })).rejects.toThrow(
+        'timed out',
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({ ok: true });
+      expect(server.connections()).toBe(3);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('preserves daemon error codes and write outcomes', async () => {
     const server = await fixture((request) => ({
       v: 1,
