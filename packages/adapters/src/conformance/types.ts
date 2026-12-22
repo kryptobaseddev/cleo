@@ -1,8 +1,4 @@
-import type {
-  HostManifest,
-  HostNegotiationState,
-  HostPlugin,
-} from '@cleocode/contracts/host-plugin/index.js';
+import type { HostNegotiationState, HostPlugin } from '@cleocode/contracts/host-plugin/index.js';
 import type { ResumeSummary } from '@cleocode/contracts/resume.js';
 
 /** Every scenario in the host-plugin contract. */
@@ -97,6 +93,8 @@ export interface HostFixtureFaults {
   droppedPeerHandoff?: boolean;
   goalTickRefusal?: boolean;
   undeclaredHookEvent?: boolean;
+  driftedManifest?: boolean;
+  minimalPorts?: boolean;
 }
 
 /** One isolated project, a host plugin and an independent peer boundary. */
@@ -105,7 +103,6 @@ export interface HostConformanceFixture {
   env: Readonly<Record<string, string | undefined>>;
   plugin: HostPlugin;
   peer: HostPlugin;
-  registryManifest: HostManifest;
   state: HostFixtureState;
   dispose: () => void;
 }

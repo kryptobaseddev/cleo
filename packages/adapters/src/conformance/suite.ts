@@ -103,40 +103,45 @@ async function invokeCapability(
 ): Promise<HostResult<unknown>> {
   const { plugin, projectRoot } = fixture;
   const ports = plugin.ports;
-  switch (id) {
-    case 'tasks':
-      return requirePort('tasks', ports).access();
-    case 'evidence':
-      return requirePort('evidence', ports).collect({
-        hostId: plugin.manifest.hostId,
-        taskId: 'T100',
-        sessionId: 'ses_fixture_worker',
-        nativeRef: 'visibility-check',
-      });
-    case 'goals':
-      return requirePort('goals', ports).status(projectRoot);
-    case 'identity':
-      return requirePort('identity', ports).resolve({ CLEO_MAILBOX: fixture.state.mailbox });
-    case 'presence':
-      return requirePort('presence', ports).list(projectRoot);
-    case 'hooks':
-      return requirePort('hooks', ports).sync({ projectRoot, mode: 'preview' });
-    case 'spawn':
-      return requirePort('spawn', ports).preflight(
-        spawnRequest(fixture, 'worker', 'visibility-check'),
-      );
-    case 'resume':
-      return requirePort('resume', ports).deliver(
-        {
+  try {
+    switch (id) {
+      case 'tasks':
+        return requirePort('tasks', ports).access();
+      case 'evidence':
+        return requirePort('evidence', ports).collect({
           hostId: plugin.manifest.hostId,
-          nativeSessionId: null,
-          stability: 'process',
-          agentKey: null,
-        },
-        'visibility check',
-      );
-    case 'context':
-      return requirePort('context', ports).syncInstructions(projectRoot, 'preview');
+          taskId: 'T100',
+          sessionId: 'ses_fixture_worker',
+          nativeRef: 'visibility-check',
+        });
+      case 'goals':
+        return requirePort('goals', ports).status(projectRoot);
+      case 'identity':
+        return requirePort('identity', ports).resolve({ CLEO_MAILBOX: fixture.state.mailbox });
+      case 'presence':
+        return requirePort('presence', ports).list(projectRoot);
+      case 'hooks':
+        return requirePort('hooks', ports).sync({ projectRoot, mode: 'preview' });
+      case 'spawn':
+        return requirePort('spawn', ports).preflight(
+          spawnRequest(fixture, 'worker', 'visibility-check'),
+        );
+      case 'resume':
+        return requirePort('resume', ports).deliver(
+          {
+            hostId: plugin.manifest.hostId,
+            nativeSessionId: null,
+            stability: 'process',
+            agentKey: null,
+          },
+          'visibility check',
+        );
+      case 'context':
+        return requirePort('context', ports).syncInstructions(projectRoot, 'preview');
+    }
+  } catch (error) {
+    if (isHostFailure(error)) return error;
+    throw error;
   }
 }
 
@@ -247,7 +252,8 @@ function validateReceipt(
   assert(receipt.sha256 === expected, 'Receipt digest does not match its content');
 }
 
-async function runScenario(
+/** Run one scenario against a fixture, including a computed capability negotiation. */
+export async function runHostConformanceScenario(
   id: HostConformanceScenarioId,
   fixture: HostConformanceFixture,
   negotiation: HostNegotiation,
@@ -259,11 +265,11 @@ async function runScenario(
       assert(peer.manifest.hostId !== manifest.hostId, 'Cross-host peer is the source host');
       assert(hostManifestSchema.safeParse(manifest).success, 'Manifest does not parse');
       const bundled = BUNDLED_HOST_MANIFESTS.find(
-        (candidate) => candidate.hostId === fixture.registryManifest.hostId,
+        (candidate) => candidate.hostId === manifest.hostId,
       );
       assert(bundled !== undefined, 'Manifest is not generated from the CAAMP registry');
       assert(
-        JSON.stringify(fixture.registryManifest) === JSON.stringify(bundled),
+        JSON.stringify(manifest) === JSON.stringify(bundled),
         'Manifest differs from generated output',
       );
       for (const capability of HOST_CAPABILITY_IDS) {
@@ -288,6 +294,16 @@ async function runScenario(
             manifest.capabilities.tasks.contracts.length > 0),
         'board-view/render mismatch',
       );
+      for (const feature of ['usage', 'transcript'] as const) {
+        const declared =
+          manifest.lifecycle === 'active' &&
+          manifest.capabilities.context.contracts.length > 0 &&
+          manifest.capabilities.context.features.includes(feature);
+        assert(
+          (ports.context?.[feature] !== undefined) === declared,
+          `${feature} port/declaration mismatch`,
+        );
+      }
       return;
     }
     case 'C-02': {
@@ -418,7 +434,7 @@ async function runScenario(
       return;
     }
     case 'C-07': {
-      if (ports.goals) success(ports.goals.startCommand('/fixture/goal-tick.json'));
+      success(requirePort('goals', ports).startCommand('/fixture/goal-tick.json'));
       const hooks = requirePort('hooks', manifest.kind === 'goal-runtime' ? peer.ports : ports);
       const first = success(hooks.decode({ event: 'turn-end', cwd: projectRoot, payload: {} }));
       assert(first !== null && first.continuation === false, 'First turn end was not admitted');
@@ -718,7 +734,7 @@ export async function runHostConformance(
   for (const id of HOST_CONFORMANCE_SCENARIO_IDS) {
     const declared = shouldRun(id, plugin.manifest);
     try {
-      await runScenario(id, fixture, negotiation);
+      await runHostConformanceScenario(id, fixture, negotiation);
       scenarios[id] = declared
         ? { result: 'pass' }
         : {

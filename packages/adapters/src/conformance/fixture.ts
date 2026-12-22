@@ -171,6 +171,7 @@ export function createScriptedHostPlugin(
   faults: HostFixtureFaults = {},
 ): HostPlugin {
   const manifest = structuredClone(sourceManifest);
+  if (faults.driftedManifest) manifest.adapterVersion = '0.0.0-broken';
   if (faults.undeclaredHookEvent) {
     manifest.capabilities.hooks.features = manifest.capabilities.hooks.features.filter(
       (feature) => feature !== 'turn-end',
@@ -178,7 +179,7 @@ export function createScriptedHostPlugin(
   }
   let turnEndSeen = false;
   let mailboxIdentityFailed = false;
-  const ports: Partial<HostPorts> = unavailablePorts();
+  const ports: Partial<HostPorts> = faults.minimalPorts ? {} : unavailablePorts();
   const active = manifest.lifecycle === 'active';
   const declared = (id: keyof HostPorts): boolean =>
     active && manifest.capabilities[id].contracts.length > 0;
@@ -528,6 +529,12 @@ export function createScriptedHostPlugin(
           nativeTrust: 'unverified' as const,
         });
       },
+      ...(manifest.capabilities.context.features.includes('usage')
+        ? { usage: async () => ok({ usedTokens: 10, limitTokens: 100 }) }
+        : {}),
+      ...(manifest.capabilities.context.features.includes('transcript')
+        ? { transcript: async () => ok('fixture transcript') }
+        : {}),
     };
   }
   if (
@@ -580,7 +587,6 @@ export function createHostConformanceFixture(
   manifest: HostManifest,
   faults: HostFixtureFaults = {},
   peerFaults: HostFixtureFaults = {},
-  registryManifest = manifest,
 ): HostConformanceFixture {
   const projectRoot = allocateScratch({
     owner: 'adapters/conformance',
@@ -638,7 +644,6 @@ export function createHostConformanceFixture(
     env,
     plugin: createScriptedHostPlugin(manifest, state, faults),
     peer: createScriptedHostPlugin(peerManifest, state, peerFaults),
-    registryManifest,
     state,
     dispose: () => releaseScratch(projectRoot),
   };

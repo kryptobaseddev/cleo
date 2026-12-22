@@ -1,7 +1,8 @@
 import { BUNDLED_HOST_MANIFESTS } from '@cleocode/contracts/host-plugin/index.js';
+import { negotiateHostCapabilities } from '@cleocode/core/adapters/host-negotiation';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHostConformanceFixture } from '../fixture.js';
-import { runHostConformance } from '../suite.js';
+import { runHostConformance, runHostConformanceScenario } from '../suite.js';
 import type {
   HostConformanceFixture,
   HostConformanceScenarioId,
@@ -27,6 +28,7 @@ const cases: Array<{
   { name: 'silent degradation', faults: { silentDegradation: true }, scenario: 'C-20' },
   { name: 'mailbox identity failure', faults: { mailboxIdentityFailure: true }, scenario: 'C-10' },
   { name: 'same-host peer', faults: { sameHostPeer: true }, scenario: 'C-01' },
+  { name: 'drifted adapter manifest', faults: { driftedManifest: true }, scenario: 'C-01' },
   {
     name: 'declared identity unavailable',
     faults: { unavailableDeclaredIdentity: true },
@@ -90,9 +92,30 @@ describe('deliberately broken host adapters', () => {
         source,
         testCase.faults,
         testCase.peerFaults ?? {},
-        base,
       );
       fixtures.push(fixture);
+      if (testCase.readyTasks || testCase.readyResume) {
+        const negotiation = negotiateHostCapabilities(source, {
+          supportedContracts: {
+            tasks: [1],
+            evidence: [1],
+            goals: [1],
+            identity: [1],
+            presence: [1],
+            hooks: [1],
+            spawn: [1],
+            resume: [1],
+            context: [1],
+          },
+          probe: await fixture.plugin.probe({
+            projectRoot: fixture.projectRoot,
+            env: fixture.env,
+            timeoutMs: 1000,
+          }),
+        });
+        await expect(runHostConformanceScenario('C-20', fixture, negotiation)).rejects.toThrow();
+        return;
+      }
       const report = await runHostConformance(fixture);
       expect(report.scenarios[testCase.scenario].result).toBe('fail');
       for (const [id, scenario] of Object.entries(report.scenarios)) {
@@ -107,4 +130,14 @@ describe('deliberately broken host adapters', () => {
       }
     });
   }
+
+  it('accepts an adapter that omits undeclared ports', async () => {
+    const fixture = createHostConformanceFixture(manifest, { minimalPorts: true });
+    fixtures.push(fixture);
+    const report = await runHostConformance(fixture);
+    const failures = Object.entries(report.scenarios).filter(
+      ([, scenario]) => scenario.result === 'fail',
+    );
+    expect(failures).toEqual([]);
+  });
 });
