@@ -665,6 +665,21 @@ export function createNexusCleoRpcVerifiers(
     if (c.jti !== undefined && !isNonEmpty(c.jti)) return null;
     if (c.single_use !== undefined && typeof c.single_use !== 'boolean') return null;
     if (c.single_use === true && c.jti === undefined) return null;
+    if (c.delegated_by !== undefined && c.delegated_by !== 'owner' && c.delegated_by !== 'lead') {
+      return null;
+    }
+    if (c.delegator !== undefined && !isRecord(c.delegator)) return null;
+    const delegator = isRecord(c.delegator) ? c.delegator : undefined;
+    for (const field of ['owner_id', 'session_id', 'host_key_id'] as const) {
+      if (delegator?.[field] !== undefined && !isNonEmpty(delegator[field])) return null;
+    }
+    if (c.rule_id !== undefined && !isNonEmpty(c.rule_id)) return null;
+    if (
+      c.rule_operations !== undefined &&
+      (!Array.isArray(c.rule_operations) || !c.rule_operations.every(isNonEmpty))
+    ) {
+      return null;
+    }
     // Nexus always signs grant_id; it must be present and name this envelope's grant.
     if (!isNonEmpty(c.grant_id) || c.grant_id !== grant.grant_id) return null;
     const claims: CleoRpcGrantClaims = {
@@ -676,6 +691,26 @@ export function createNexusCleoRpcVerifiers(
       ...(c.args_sha256 !== undefined ? { args_sha256: c.args_sha256 as string } : {}),
       ...(c.jti !== undefined ? { jti: c.jti as string } : {}),
       ...(c.single_use !== undefined ? { single_use: c.single_use as boolean } : {}),
+      ...(c.delegated_by !== undefined ? { delegated_by: c.delegated_by as 'owner' | 'lead' } : {}),
+      ...(delegator
+        ? {
+            delegator: {
+              ...(delegator.owner_id !== undefined
+                ? { owner_id: delegator.owner_id as string }
+                : {}),
+              ...(delegator.session_id !== undefined
+                ? { session_id: delegator.session_id as string }
+                : {}),
+              ...(delegator.host_key_id !== undefined
+                ? { host_key_id: delegator.host_key_id as string }
+                : {}),
+            },
+          }
+        : {}),
+      ...(c.rule_id !== undefined ? { rule_id: c.rule_id as string } : {}),
+      ...(c.rule_operations !== undefined
+        ? { rule_operations: c.rule_operations as string[] }
+        : {}),
     };
     return claims;
   };

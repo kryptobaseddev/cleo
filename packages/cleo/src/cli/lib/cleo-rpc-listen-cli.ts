@@ -17,7 +17,7 @@
  *   - opens only mail from `cleo-rpc@nexus-<org slug>` for THIS org
  *     (`--org-slug`, default `--org` when it is already a slug);
  *   - delivers at least once: a crash between dispatch and ack redelivers the
- *     request; idempotency and single-use jti caches are per process (see
+ *     request; project-scoped durable grant and result stores recover it (see
  *     `startCleoRpcHostListener`);
  *   - runs each call through the daemon gateway (`createCliGatewayHandler`) in
  *     a host session created per remote caller (`org/project/agent_label`),
@@ -117,6 +117,8 @@ export const CLEO_RPC_HOST_MAILBOX = 'cleo-rpc';
 export const CLEO_RPC_ORG_ENV = 'CLEO_RPC_ORG_ID';
 /** Env fallback for `--project`. */
 export const CLEO_RPC_PROJECT_ENV = 'CLEO_RPC_PROJECT_ID';
+/** Env fallback for `--owner`. */
+export const CLEO_RPC_OWNER_ENV = 'CLEO_RPC_OWNER_ID';
 /** Env override: a module specifier or file path for `agentmbx/core`. */
 export const CLEO_AGENTMBX_CORE_ENV = 'CLEO_AGENTMBX_CORE';
 /** Env fallback for `--org-slug`. */
@@ -128,6 +130,8 @@ export const CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST_ENV = 'CLEO_CLOUD_ALLOW_INSECUR
 export interface CloudListenConfig {
   orgId: string;
   projectId: string;
+  /** Registered owner allowed to delegate takeOver/force; overrides fail closed when absent. */
+  ownerId?: string;
   /** Lowercase Nexus org slug; requests are accepted only from `expectedSender`. */
   orgSlug: string;
   /** `cleo-rpc@nexus-<orgSlug>`. */
@@ -225,6 +229,7 @@ export function parseCloudListenArgs(
 ): CloudListenConfig {
   const orgId = str(args, 'org') ?? env[CLEO_RPC_ORG_ENV]?.trim();
   const projectId = str(args, 'project') ?? env[CLEO_RPC_PROJECT_ENV]?.trim();
+  const ownerId = str(args, 'owner') ?? env[CLEO_RPC_OWNER_ENV]?.trim();
   if (!orgId || !projectId) {
     throw new CloudListenError(
       'E_VALIDATION',
@@ -280,6 +285,7 @@ export function parseCloudListenArgs(
   return {
     orgId,
     projectId,
+    ...(ownerId ? { ownerId } : {}),
     orgSlug,
     expectedSender: cleoRpcNexusSenderFor(orgSlug),
     apiUrl: resolveApiUrl(str(args, 'api-url')),
@@ -673,6 +679,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const handler = createCleoRpcHandler(createCliGatewayHandler(), {
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
+    ...(cfg.ownerId ? { expectedOwnerId: cfg.ownerId } : {}),
     // Pins replace the key-set-derived ids; otherwise every published relay key
     // (kid, Nexus fp, AgentMBX fp) not bound to another org (G11). getSenderKeyIds throws on a key-set outage,
     // which the listener turns into "leave unacked and back off".
@@ -700,6 +707,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         handler,
         expectedOrgId: cfg.orgId,
         expectedProjectId: cfg.projectId,
+        ...(cfg.ownerId ? { expectedOwnerId: cfg.ownerId } : {}),
         expectedTaskProject: cfg.relayDirect
           ? (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject
           : cfg.projectId,

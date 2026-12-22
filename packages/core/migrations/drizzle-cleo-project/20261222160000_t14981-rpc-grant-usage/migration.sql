@@ -6,6 +6,8 @@ CREATE TABLE tasks_rpc_grant_usage (
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  delegation_rule_id TEXT,
+  delegator_owner_id TEXT,
   uid TEXT
 );
 --> statement-breakpoint

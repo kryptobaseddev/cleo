@@ -344,6 +344,10 @@ export interface CleoRpcGrantClaims {
     session_id?: string;
     host_key_id?: string;
   };
+  /** Standing rule that explicitly delegates the requested override operation. */
+  rule_id?: string;
+  /** Exact `domain.operation` values the standing rule delegates; a generic allow-all is insufficient. */
+  rule_operations?: string[];
 }
 
 /**
@@ -354,15 +358,26 @@ export interface CleoRpcGrantClaims {
 export function cleoRpcDelegationFailure(
   claims: CleoRpcGrantClaims,
   request: Pick<CleoRpcRequest, 'domain' | 'operation' | 'params'>,
+  registeredOwnerId?: string,
 ): 'invalid' | 'lead-unavailable' | null {
   const overrideRequested =
-    request.domain === 'tasks' &&
-    ['claim', 'start', 'unclaim'].includes(request.operation) &&
-    (request.params.takeOver === true || request.params.forceClaim === true);
+    (request.domain === 'tasks' &&
+      ['claim', 'start', 'unclaim', 'update'].includes(request.operation) &&
+      (request.params.takeOver === true || request.params.forceClaim === true)) ||
+    (request.domain === 'tasks' &&
+      request.operation === 'update' &&
+      claims.delegated_by !== undefined);
   if (!overrideRequested) return null;
   const delegator = claims.delegator;
   if (claims.delegated_by === 'owner') {
-    return isNonEmpty(delegator?.owner_id) ? null : 'invalid';
+    const operation = `${request.domain}.${request.operation}`;
+    return isNonEmpty(delegator?.owner_id) &&
+      delegator.owner_id === registeredOwnerId &&
+      isNonEmpty(claims.rule_id) &&
+      Array.isArray(claims.rule_operations) &&
+      claims.rule_operations.includes(operation)
+      ? null
+      : 'invalid';
   }
   if (claims.delegated_by === 'lead') {
     return isNonEmpty(delegator?.session_id) && isNonEmpty(delegator?.host_key_id)
@@ -612,6 +627,8 @@ export interface CleoRpcHandlerOptions {
   expectedOrgId: string;
   /** Project this host serves. Required; every caller must match. */
   expectedProjectId: string;
+  /** Registered owner allowed to delegate claim overrides; absence refuses every owner override. */
+  expectedOwnerId?: string;
   /**
    * Key ids the host daemon may authenticate as the sender (the Nexus virtual
    * host key). Required: a non-empty array, or a getter re-read on every
@@ -933,7 +950,18 @@ export function createCleoRpcHandler(
     req: CleoRpcRequest,
     def: OperationDef,
     replayable: ReadonlySet<string>,
-  ): Promise<false | 'lead-unavailable' | null | { jti: string; exp: number }> => {
+  ): Promise<
+    | false
+    | 'lead-unavailable'
+    | null
+    | {
+        jti: string;
+        exp: number;
+        delegationRuleId?: string;
+        delegatorOwnerId?: string;
+        forceClaim?: boolean;
+      }
+  > => {
     const grant = req.caller.mutation_grant;
     if (!grant || !opts.verifyMutationGrant) return false;
     const stated = Date.parse(grant.expires_at);
@@ -954,7 +982,7 @@ export function createCleoRpcHandler(
     if (claims.args_sha256 !== undefined && claims.args_sha256 !== cleoRpcArgsSha256(req.params)) {
       return false;
     }
-    const delegationFailure = cleoRpcDelegationFailure(claims, req);
+    const delegationFailure = cleoRpcDelegationFailure(claims, req, opts.expectedOwnerId);
     if (delegationFailure === 'lead-unavailable') return 'lead-unavailable';
     if (delegationFailure !== null) return false;
     if (claims.single_use === true) {
@@ -962,7 +990,16 @@ export function createCleoRpcHandler(
       const key = 'grant:' + claims.jti;
       // Already spent, unless by the very call this idempotent retry replays.
       if (consumed.has(key) && !replayable.has(key)) return false;
-      return { jti: key, exp: claims.exp };
+      return {
+        jti: key,
+        exp: claims.exp,
+        ...(isNonEmpty(claims.rule_id) && isNonEmpty(claims.delegator?.owner_id)
+          ? { delegationRuleId: claims.rule_id, delegatorOwnerId: claims.delegator.owner_id }
+          : {}),
+        ...(req.domain === 'tasks' && req.operation === 'update' && claims.delegated_by === 'owner'
+          ? { forceClaim: true }
+          : {}),
+      };
     }
     return null;
   };
@@ -1041,15 +1078,20 @@ export function createCleoRpcHandler(
     req: CleoRpcRequest,
     def: OperationDef,
     sessionId: string | null,
+    ownerForceClaim = false,
   ): Promise<DispatchResponse> => {
     // An omitted agent identity defaults to the authenticated caller, never to
     // the host's CLEO_AGENT_ID or 'unknown'. Applied here, after the grant and
     // idempotency checks, so signed args hashes still cover what the caller sent.
+    const authorizedParams =
+      ownerForceClaim && def.domain === 'tasks' && def.operation === 'update'
+        ? { ...req.params, forceClaim: true }
+        : req.params;
     const agentParam = CLEO_RPC_CALLER_BOUND_PARAMS[def.domain + '.' + def.operation];
     const params =
-      agentParam !== undefined && req.params[agentParam] === undefined
-        ? { ...req.params, [agentParam]: req.caller.agent_label }
-        : req.params;
+      agentParam !== undefined && authorizedParams[agentParam] === undefined
+        ? { ...authorizedParams, [agentParam]: req.caller.agent_label }
+        : authorizedParams;
     const dreq: DispatchRequest = {
       gateway: def.gateway,
       domain: def.domain,
@@ -1308,7 +1350,13 @@ export function createCleoRpcHandler(
         firstHit && firstHit.fingerprint === fingerprint ? firstHit.jtis : [],
       );
 
-      let grantUse: null | { jti: string; exp: number } = null;
+      let grantUse: null | {
+        jti: string;
+        exp: number;
+        delegationRuleId?: string;
+        delegatorOwnerId?: string;
+        forceClaim?: boolean;
+      } = null;
       if (!c.owner_certified) {
         const g = await checkGrant(req, def, replayable);
         if (g === 'lead-unavailable') {
@@ -1403,7 +1451,7 @@ export function createCleoRpcHandler(
       // Consume synchronously with the check below so two racing requests with
       // the same single-use grant or ticket cannot both pass.
       for (const use of [grantUse, confirmUse]) {
-        if (use && consumed.has(use.jti)) {
+        if (use && !replayable.has(use.jti) && consumed.has(use.jti)) {
           return use === grantUse
             ? {
                 version: CLEO_RPC_VERSION,
@@ -1418,7 +1466,7 @@ export function createCleoRpcHandler(
       }
       if (opts.grantStore) {
         for (const use of [grantUse, confirmUse]) {
-          if (use && (await opts.grantStore.getByJti(use.jti))) {
+          if (use && !replayable.has(use.jti) && (await opts.grantStore.getByJti(use.jti))) {
             return use === grantUse
               ? {
                   version: CLEO_RPC_VERSION,
@@ -1456,6 +1504,12 @@ export function createCleoRpcHandler(
           operationKey: durableOperationKey,
           fingerprint,
           expiresAt: new Date(use.exp * 1000).toISOString(),
+          ...(use === grantUse && grantUse !== null && grantUse.delegationRuleId
+            ? { delegationRuleId: grantUse.delegationRuleId }
+            : {}),
+          ...(use === grantUse && grantUse !== null && grantUse.delegatorOwnerId
+            ? { delegatorOwnerId: grantUse.delegatorOwnerId }
+            : {}),
         });
       }
       if (idemKey !== undefined && durableUses.length === 0) {
@@ -1466,7 +1520,8 @@ export function createCleoRpcHandler(
           expiresAt: new Date(now() + ttl).toISOString(),
         });
       }
-      if (opts.grantStore && (await opts.grantStore.consume(durableUses)) === 'exists') {
+      const freshDurableUses = durableUses.filter((use) => !replayable.has(use.jti));
+      if (opts.grantStore && (await opts.grantStore.consume(freshDurableUses)) === 'exists') {
         return grantUse
           ? {
               version: CLEO_RPC_VERSION,
@@ -1480,7 +1535,7 @@ export function createCleoRpcHandler(
       }
 
       if (idemKey !== undefined) {
-        const result = dispatch(req, def, sessionId);
+        const result = dispatch(req, def, sessionId, grantUse?.forceClaim === true);
         const entry: IdempotencyEntry = {
           fingerprint,
           expiresAt: now() + ttl,
@@ -1501,7 +1556,7 @@ export function createCleoRpcHandler(
       }
 
       try {
-        const response = await dispatch(req, def, sessionId);
+        const response = await dispatch(req, def, sessionId, grantUse?.forceClaim === true);
         await opts.grantStore?.put(durableUses, JSON.stringify(response));
         return ok(response, false);
       } catch (err) {

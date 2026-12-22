@@ -223,7 +223,12 @@ function adapterFor(
       single_use: signature !== 'reusable-grant',
       jti: grant.grant_id,
       ...(signature === 'owner-grant'
-        ? { delegated_by: 'owner' as const, delegator: { owner_id: 'owner-1' } }
+        ? {
+            delegated_by: 'owner' as const,
+            delegator: { owner_id: 'owner-1' },
+            rule_id: 'owner-standing-rule',
+            rule_operations: ['tasks.claim', 'tasks.update', 'tasks.unclaim'],
+          }
         : {}),
       ...(signature === 'lead-grant'
         ? {
@@ -239,6 +244,7 @@ function adapterFor(
   const handler = createCleoRpcHandler(gateway.handler, {
     expectedOrgId: 'org-a',
     expectedProjectId: 'proj-a',
+    expectedOwnerId: 'owner-1',
     allowedSenderKeyIds: ['key-a', 'key-b'],
     verifyMutationGrant,
     resolveSession: () => 'ses_remote',
@@ -252,6 +258,7 @@ function adapterFor(
       expectedOrgId: 'org-a',
       expectedProjectId: 'proj-a',
       expectedTaskProject,
+      expectedOwnerId: 'owner-1',
       allowedSenderKeyIds: ['key-a', 'key-b'],
       verifyMutationGrant,
       ...(replayStore ? { replayStore } : {}),
@@ -800,6 +807,21 @@ describe('task/v1 claim mapping', () => {
     expect(calls[0]?.params).toMatchObject({ takeOver: true, expectedEpoch: 1 });
   });
 
+  it('maps an owner-delegated unblock override through the holder force guard', async () => {
+    const { adapter, calls } = adapterFor(success);
+    const task = intent({ op: 'unblock', epoch: 1 });
+    expect(
+      (
+        await adapter.handle({
+          envelope: envelope(task),
+          body: grantBody(task),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+      )?.metadata.task,
+    ).toMatchObject({ op: 'unblock', stage: 'applied' });
+    expect(calls[0]?.params).toMatchObject({ forceClaim: true, expectedEpoch: 1 });
+  });
+
   it('refuses well-formed lead delegation until T15508 lands', async () => {
     const { adapter, calls } = adapterFor(success);
     const task = intent({ mode: 'take-over', epoch: 1 });
@@ -1050,6 +1072,22 @@ describe('task/v1 claim mapping', () => {
         })
       )?.metadata.task,
     ).toMatchObject({ stage: 'refused', code: 'E_TASK_OP_UNSUPPORTED' });
+    const malformed = intent({
+      op: 'handoff',
+      epoch: 1,
+      to: 'worker@host-b',
+    });
+    const stored = envelope(malformed);
+    stored.ts = 'not-a-timestamp';
+    expect(
+      (
+        await adapter.handle({
+          envelope: stored,
+          body: grantBody(malformed),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+      )?.metadata.task,
+    ).toMatchObject({ stage: 'refused', code: 'E_TASK_INTENT_INVALID' });
     expect(calls).toHaveLength(0);
   });
 

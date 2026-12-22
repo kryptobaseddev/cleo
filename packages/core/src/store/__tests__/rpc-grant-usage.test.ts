@@ -16,12 +16,24 @@ describe('cleo-rpc durable grant usage', () => {
   it('consumes grant and confirm jtis atomically and replays the stored result', async () => {
     const store = createCleoRpcGrantStore(env.tempDir);
     const uses = [
-      { jti: 'grant-1', operationKey: 'op-1', fingerprint: 'fp-1', expiresAt: '2099-01-01' },
+      {
+        jti: 'grant-1',
+        operationKey: 'op-1',
+        fingerprint: 'fp-1',
+        expiresAt: '2099-01-01',
+        delegationRuleId: 'rule-claim-override',
+        delegatorOwnerId: 'owner-1',
+      },
       { jti: 'confirm-1', operationKey: 'op-1', fingerprint: 'fp-1', expiresAt: '2099-01-01' },
     ];
     expect(await store.consume(uses)).toBe('started');
     expect(await store.consume(uses)).toBe('exists');
-    expect(await store.getByJti('grant-1')).toEqual({ operationKey: 'op-1', fingerprint: 'fp-1' });
+    expect(await store.getByJti('grant-1')).toEqual({
+      operationKey: 'op-1',
+      fingerprint: 'fp-1',
+      delegationRuleId: 'rule-claim-override',
+      delegatorOwnerId: 'owner-1',
+    });
     expect(await store.getByOperationKey('op-1')).toEqual({
       fingerprint: 'fp-1',
       responseJson: null,

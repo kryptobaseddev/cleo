@@ -760,6 +760,16 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
       ).toMatchObject({ status: 'ok', replayed: true });
       expect(
         await restarted.rpc.handle(
+          addReq({
+            rpc_id: 'rpc-owner-certified-retry',
+            idempotency_key: 'restart-key',
+            caller: caller({ owner_certified: true }),
+          }),
+          AUTH,
+        ),
+      ).toMatchObject({ status: 'ok', replayed: true });
+      expect(
+        await restarted.rpc.handle(
           addReq({ rpc_id: 'rpc-2', idempotency_key: 'new-operation' }),
           AUTH,
         ),
@@ -1665,6 +1675,28 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       { name: 'absent', delegation: null },
       { name: 'owner id missing', delegation: { delegated_by: 'owner' as const, delegator: {} } },
       {
+        name: 'generic approval without an operation-scoped rule',
+        delegation: { delegated_by: 'owner' as const, delegator: { owner_id: 'owner-1' } },
+      },
+      {
+        name: 'unregistered owner',
+        delegation: {
+          delegated_by: 'owner' as const,
+          delegator: { owner_id: 'owner-2' },
+          rule_id: 'owner-standing-rule',
+          rule_operations: ['tasks.claim'],
+        },
+      },
+      {
+        name: 'rule for another operation',
+        delegation: {
+          delegated_by: 'owner' as const,
+          delegator: { owner_id: 'owner-1' },
+          rule_id: 'owner-standing-rule',
+          rule_operations: ['tasks.add'],
+        },
+      },
+      {
         name: 'lead host missing',
         delegation: { delegated_by: 'lead' as const, delegator: { session_id: 'ses-lead' } },
       },
@@ -1678,6 +1710,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const rpc = createCleoRpcHandler(
         handler,
         withSession({
+          expectedOwnerId: 'owner-1',
           verifyMutationGrant: () =>
             grantClaims({
               op: 'tasks.claim',
@@ -1698,12 +1731,15 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const rpc = createCleoRpcHandler(
         handler,
         withSession({
+          expectedOwnerId: 'owner-1',
           verifyMutationGrant: () =>
             grantClaims({
               op: 'tasks.claim',
               args_sha256: cleoRpcArgsSha256(params),
               delegated_by: 'owner',
               delegator: { owner_id: 'owner-1' },
+              rule_id: 'owner-standing-rule',
+              rule_operations: ['tasks.claim'],
             }),
         }),
       );

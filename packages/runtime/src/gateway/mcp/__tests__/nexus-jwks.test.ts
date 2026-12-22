@@ -276,6 +276,31 @@ describe('verifyConfirmTicket / verifyMutationGrant', () => {
     });
   });
 
+  it('preserves Nexus-signed owner delegation and its explicit operation scope', async () => {
+    const { v } = setup(keys);
+    const claims = await v.verifyMutationGrant(
+      grantOf(
+        signJws(
+          active,
+          CLEO_RPC_GRANT_TYP,
+          grantClaims({
+            delegated_by: 'owner',
+            delegator: { owner_id: 'owner-1' },
+            rule_id: 'rule-claim-override',
+            rule_operations: ['tasks.claim'],
+          }),
+        ),
+      ),
+      DUMMY_REQ,
+    );
+    expect(claims).toMatchObject({
+      delegated_by: 'owner',
+      delegator: { owner_id: 'owner-1' },
+      rule_id: 'rule-claim-override',
+      rule_operations: ['tasks.claim'],
+    });
+  });
+
   it('accepts tokens signed by the retired key during a rotation overlap', async () => {
     const { v } = setup(keys);
     expect(
@@ -704,10 +729,13 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
     const rpc = createCleoRpcHandler(gw.handler, {
       expectedOrgId: ORG,
       expectedProjectId: PROJ,
+      expectedOwnerId: 'owner-1',
       allowedSenderKeyIds: await v.getAllowedSenderKeyIds(),
       now: () => NOW_MS,
       verifyConfirmTicket: v.verifyConfirmTicket,
       verifyMutationGrant: v.verifyMutationGrant,
+      resolveSession: () => 'ses-nexus-fixture',
+      isSessionLive: () => true,
     });
     return { rpc, ...gw, server };
   }
@@ -761,6 +789,36 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
       status: 'ask',
       wake: false,
     });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a real Nexus-signed, owner-scoped rule authorizes take-over', async () => {
+    const { rpc, calls } = await wired();
+    const params = { taskId: 'T1', agentId: AGENT, takeOver: true };
+    const grant = grantOf(
+      signJws(
+        nexusKey,
+        CLEO_RPC_GRANT_TYP,
+        grantClaims({
+          op: 'tasks.claim',
+          args_sha256: cleoRpcArgsSha256(params),
+          delegated_by: 'owner',
+          delegator: { owner_id: 'owner-1' },
+          rule_id: 'rule-claim-override',
+          rule_operations: ['tasks.claim'],
+        }),
+      ),
+    );
+    const request = {
+      rpc_id: 'rpc-owner-take-over',
+      idempotency_key: 'idem-owner-take-over',
+      gateway: 'mutate' as const,
+      domain: 'tasks',
+      operation: 'claim',
+      params,
+      caller: caller({ mutation_grant: grant }),
+    };
+    expect(await rpc.handle(request, AUTH)).toMatchObject({ status: 'ok' });
     expect(calls).toHaveLength(1);
   });
 

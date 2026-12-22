@@ -1724,6 +1724,8 @@ export interface TasksUpdateQueryParams {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 /**
  * Result of `tasks.update` — the updated task record with change list.

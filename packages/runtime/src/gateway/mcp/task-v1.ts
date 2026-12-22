@@ -193,6 +193,8 @@ export interface TaskV1RpcAdapterOptions {
   expectedProjectId: string;
   /** AgentMBX relay project slug accepted for this host. */
   expectedTaskProject: string;
+  /** Registered owner allowed to delegate claim overrides; absence refuses every owner override. */
+  expectedOwnerId?: string;
   /** Nexus host keys allowed to deliver task intents; an unavailable key source aborts delivery. */
   allowedSenderKeyIds: readonly string[] | CleoRpcSenderKeyIdsSource;
   /** Existing authority verifier; required before a durable replay is returned. */
@@ -425,9 +427,14 @@ function operationFor(
       ) {
         return { code: 'E_TASK_OP_UNSUPPORTED' };
       }
-      const reservationUntil = new Date(
-        Math.min(Date.parse(envelopeTs) + 15 * 60 * 1000, Date.parse(task.expires_at ?? '')),
-      ).toISOString();
+      const envelopeMs = Date.parse(envelopeTs);
+      const expiresMs = Date.parse(task.expires_at ?? '');
+      if (!Number.isFinite(envelopeMs) || !Number.isFinite(expiresMs)) {
+        return { code: 'E_TASK_INTENT_INVALID' };
+      }
+      const reservationMs = Math.min(envelopeMs + 15 * 60 * 1000, expiresMs);
+      if (reservationMs <= envelopeMs) return { code: 'E_TASK_INTENT_INVALID' };
+      const reservationUntil = new Date(reservationMs).toISOString();
       return {
         domain: 'tasks',
         operation: 'unclaim',
@@ -723,19 +730,22 @@ function taskGrantValid(
   grant: CleoRpcMutationGrant,
   request: CleoRpcRequest,
   envelopeTs: string,
+  expiryMs: number,
+  expectedOwnerId?: string,
 ): claims is TaskV1GrantClaims {
   const statedExpiry = Date.parse(grant.expires_at);
   const nowMs = Date.now();
   const envelopeMs = Date.parse(envelopeTs);
   const horizon = nowMs + 24 * 60 * 60 * 1000;
+  const grantExpiryFloor = expiryMs <= nowMs ? envelopeMs : nowMs;
   if (
     !claims ||
     !Number.isFinite(envelopeMs) ||
     envelopeMs > nowMs + 60_000 ||
     !Number.isFinite(statedExpiry) ||
-    statedExpiry <= nowMs ||
+    statedExpiry <= grantExpiryFloor ||
     !Number.isFinite(claims.exp) ||
-    claims.exp * 1000 <= nowMs
+    claims.exp * 1000 <= grantExpiryFloor
   ) {
     return false;
   }
@@ -750,7 +760,7 @@ function taskGrantValid(
     claims.agent_label === request.caller.agent_label &&
     claims.op === `${request.domain}.${request.operation}` &&
     claims.args_sha256 === cleoRpcArgsSha256(request.params) &&
-    cleoRpcDelegationFailure(claims, request) === null
+    cleoRpcDelegationFailure(claims, request, expectedOwnerId) === null
   );
 }
 
@@ -982,11 +992,6 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         if (reply.metadata.task.code === 'E_TASK_RESULT_INVALID') throw new TaskV1PendingError();
         return persistFinal(reply);
       };
-      if (expiryMs <= Date.now()) {
-        const cached = replayStore ? await replayStore.get(key) : null;
-        if (cached?.ledgerApplied) return reconcile(cached);
-        return respond('refused', 'E_TASK_INTENT_EXPIRED');
-      }
       const verify = options.verifyMutationGrant;
       if (!verify) return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
       const claims = await verify(grant, request);
@@ -997,8 +1002,13 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
         );
       }
-      if (!taskGrantValid(claims, grant, request, envelopeTs)) {
+      if (!taskGrantValid(claims, grant, request, envelopeTs, expiryMs, options.expectedOwnerId)) {
         return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
+      }
+      if (expiryMs <= Date.now()) {
+        const cached = replayStore ? await replayStore.get(key) : null;
+        if (cached?.ledgerApplied) return reconcile(cached);
+        return respond('refused', 'E_TASK_INTENT_EXPIRED');
       }
       pending.grantJti = claims.jti;
       if (replayStore) {

@@ -261,22 +261,96 @@ describe('task/v1 durable operation results', () => {
     expect(
       await store.getLedgerResult('missing', effect('done', { taskId: 'T100' })),
     ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'done' } } });
+    await env.accessor.claimTask('T100', {
+      sessionId: 'ses-a',
+      agentId: 'worker@host-a',
+      mode: 'acquire',
+      expectedEpoch: 2,
+    });
 
     await store.begin(pendingResult({ key: 'effect-block', grantJti: 'effect-block' }));
-    const native = getNativeTasksDb(env.tempDir);
-    if (!native) throw new Error('test database is not open');
-    native
-      .prepare(
-        "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z' WHERE key = 'effect-block'",
-      )
-      .run();
-    native.prepare("UPDATE tasks_tasks SET status = 'active' WHERE id = 'T100'").run();
+    await withTaskV1LedgerEffect('effect-block', () =>
+      env.accessor.updateTaskFields(
+        'T100',
+        { status: 'blocked' },
+        {
+          claim: {
+            sessionId: 'ses-a',
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: 3,
+          },
+        },
+      ),
+    );
     expect(
       await store.getLedgerResult(
         'missing',
         effect('block', { taskId: 'T100', status: 'blocked' }),
       ),
     ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'blocked' } } });
+
+    await store.begin(pendingResult({ key: 'effect-unblock', grantJti: 'effect-unblock' }));
+    await withTaskV1LedgerEffect('effect-unblock', () =>
+      env.accessor.updateTaskFields(
+        'T100',
+        { status: 'pending' },
+        {
+          claim: {
+            sessionId: 'ses-a',
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: 3,
+          },
+        },
+      ),
+    );
+    expect(
+      await store.getLedgerResult('missing', effect('unblock', { taskId: 'T100' })),
+    ).toMatchObject({ success: true, data: { task: { id: 'T100', status: 'active' } } });
+
+    await store.begin(pendingResult({ key: 'effect-handoff', grantJti: 'effect-handoff' }));
+    await withTaskV1LedgerEffect('effect-handoff', () =>
+      env.accessor.unclaimTask('T100', {
+        sessionId: 'ses-a',
+        reserveFor: 'reviewer@host-b',
+        reserveUntil: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    );
+    expect(await store.getLedgerResult('missing', effect('handoff', { taskId: 'T100' }))).toEqual({
+      success: true,
+      data: { taskId: 'T100', released: true },
+    });
+
+    await seedTasks(env.accessor, [
+      { id: 'T200', title: 'Unclaimed parent', status: 'pending', priority: 'medium' },
+    ]);
+    const unclaimed = {
+      ...effect('decompose', {
+        defaultParent: 'T200',
+        tasks: [{ title: 'Unclaimed child', acceptance: [] }],
+        expectedEpoch: 0,
+      }),
+      key: 'effect-decompose-unclaimed',
+      task: { ...effect('decompose', {}).task, task: 'T200' },
+    };
+    await store.begin(pendingResult({ key: unclaimed.key, grantJti: unclaimed.key }));
+    await withTaskV1LedgerEffect(unclaimed.key, () =>
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Unclaimed child', acceptance: [] }],
+          defaultParent: 'T200',
+          expectedEpoch: 0,
+        },
+        env.accessor,
+        env.tempDir,
+      ),
+    );
+    expect(await store.get(unclaimed.key)).toMatchObject({ ledgerApplied: true });
+    expect(await store.getLedgerResult('missing', unclaimed)).toMatchObject({
+      success: true,
+      data: { tasks: [{ task: { id: 'T201' } }] },
+    });
   });
 
   it('does not mark a dry-run batch as ledger-applied', async () => {

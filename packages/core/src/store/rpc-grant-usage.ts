@@ -22,6 +22,10 @@ export interface CleoRpcGrantUse {
   fingerprint: string;
   /** ISO-8601 authorization expiry. */
   expiresAt: string;
+  /** Standing rule that authorized a claim override. */
+  delegationRuleId?: string;
+  /** Registered owner who created that rule. */
+  delegatorOwnerId?: string;
 }
 
 /** Durable single-use authorization storage for one project. */
@@ -29,7 +33,12 @@ export interface CleoRpcGrantStore {
   /** Consume every ticket atomically; an existing ticket returns exists. */
   consume(uses: readonly CleoRpcGrantUse[]): Promise<'started' | 'exists'>;
   /** Read one consumed ticket. */
-  getByJti(jti: string): Promise<{ operationKey: string; fingerprint: string } | null>;
+  getByJti(jti: string): Promise<{
+    operationKey: string;
+    fingerprint: string;
+    delegationRuleId?: string;
+    delegatorOwnerId?: string;
+  } | null>;
   /** Read the latest operation result, including a pending null response. */
   getByOperationKey(
     operationKey: string,
@@ -63,11 +72,21 @@ export function createCleoRpcGrantStore(projectRoot: string): CleoRpcGrantStore 
               native
                 .prepare(
                   `INSERT INTO tasks_rpc_grant_usage
-                     (jti, operation_key, fingerprint, response_json, expires_at, created_at, updated_at)
-                   VALUES (?, ?, ?, NULL, ?, ?, ?)
+                     (jti, operation_key, fingerprint, response_json, expires_at, created_at, updated_at,
+                      delegation_rule_id, delegator_owner_id)
+                   VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
                    ON CONFLICT(jti) DO NOTHING`,
                 )
-                .run(use.jti, use.operationKey, use.fingerprint, use.expiresAt, now, now);
+                .run(
+                  use.jti,
+                  use.operationKey,
+                  use.fingerprint,
+                  use.expiresAt,
+                  now,
+                  now,
+                  use.delegationRuleId ?? null,
+                  use.delegatorOwnerId ?? null,
+                );
             }
             native.exec('COMMIT');
             return 'started' as const;
@@ -85,9 +104,26 @@ export function createCleoRpcGrantStore(projectRoot: string): CleoRpcGrantStore 
     async getByJti(jti) {
       const { native } = await bindTasksDomain(projectRoot);
       const row = native
-        .prepare('SELECT operation_key, fingerprint FROM tasks_rpc_grant_usage WHERE jti = ?')
-        .get(jti) as { operation_key: string; fingerprint: string } | undefined;
-      return row ? { operationKey: row.operation_key, fingerprint: row.fingerprint } : null;
+        .prepare(
+          `SELECT operation_key, fingerprint, delegation_rule_id, delegator_owner_id
+           FROM tasks_rpc_grant_usage WHERE jti = ?`,
+        )
+        .get(jti) as
+        | {
+            operation_key: string;
+            fingerprint: string;
+            delegation_rule_id: string | null;
+            delegator_owner_id: string | null;
+          }
+        | undefined;
+      return row
+        ? {
+            operationKey: row.operation_key,
+            fingerprint: row.fingerprint,
+            ...(row.delegation_rule_id ? { delegationRuleId: row.delegation_rule_id } : {}),
+            ...(row.delegator_owner_id ? { delegatorOwnerId: row.delegator_owner_id } : {}),
+          }
+        : null;
     },
     async getByOperationKey(operationKey) {
       const { native } = await bindTasksDomain(projectRoot);

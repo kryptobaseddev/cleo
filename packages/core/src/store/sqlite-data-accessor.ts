@@ -3105,14 +3105,17 @@ async function createOwnedSqliteDataAccessor(
         if (Number(result.changes) !== 1) {
           const stored = await accessor.loadSingleTask(taskId);
           if (!stored) throw new Error(`Task not found: ${taskId}`);
-          if (claimGuard) {
+          if (claimGuard || guard?.expectedEpoch !== undefined) {
             const [currentClaim] = await db
               .select(CLAIM_COLUMNS)
               .from(schema.tasks)
               .where(eq(schema.tasks.id, taskId))
               .limit(1)
               .all();
-            if (currentClaim) {
+            if (currentClaim && guard?.expectedEpoch !== undefined) {
+              assertClaimEpoch(taskId, currentClaim, guard.expectedEpoch, 'write');
+            }
+            if (currentClaim && claimGuard) {
               assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders);
             }
           }
@@ -3123,13 +3126,11 @@ async function createOwnedSqliteDataAccessor(
             guard?.baseline,
           );
         }
-        if (claimGuard) {
-          // @sync-side-effect task.operation.idempotency-conflict the operation's applied marker commits with its guarded write
-          const nativeDb = getNativeTasksDb(cwd);
-          if (nativeDb) {
-            const { markTaskV1LedgerApplied } = await import('./task-operation-results.js');
-            markTaskV1LedgerApplied(nativeDb);
-          }
+        // @sync-side-effect task.operation.idempotency-conflict the operation's applied marker commits with its guarded write
+        const nativeDb = getNativeTasksDb(cwd);
+        if (nativeDb) {
+          const { markTaskV1LedgerApplied } = await import('./task-operation-results.js');
+          markTaskV1LedgerApplied(nativeDb);
         }
         if (fields.labelsJson !== undefined) {
           await updateTaskLabels(db, taskId, parseLabels(fields.labelsJson));
@@ -3827,6 +3828,7 @@ async function createOwnedSqliteDataAccessor(
               held.leaseExpiresAt !== expected.leaseExpiresAt ||
               (expected.epoch !== undefined && (held.epoch ?? 0) !== expected.epoch))
           ) {
+            if (expected.epoch === undefined) return false;
             // @sync-invariant task.claim.stale-epoch a replaced lease rejects the stale release
             throw taskClaimedError(
               taskId,

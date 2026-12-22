@@ -384,7 +384,7 @@ const listenSubCommand = defineCommand({
   meta: {
     name: 'listen',
     description:
-      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered (at-least-once: a crash before the ack redelivers the request; idempotency and single-use grant caches live in this process only). Accepts only verified mail from cleo-rpc@nexus-<org slug> signed by a published Nexus relay key (or a --signer-key pin); a key-set outage leaves mail unacked and backs off. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
+      'Serve remote cleo_* tool calls from Cleo Nexus on this host: poll the cleo-rpc AgentMBX mailbox, verify Nexus grants and confirm tickets against the relay key set, run each call in a per-caller host session, reply over AgentMBX and ack only after the reply is delivered (at-least-once: a crash before the ack redelivers the request; durable project grant and result stores recover it). Accepts only verified mail from cleo-rpc@nexus-<org slug> signed by a published Nexus relay key (or a --signer-key pin); a key-set outage leaves mail unacked and backs off. Runs until SIGINT/SIGTERM (--once: one poll). Needs agentmbx >= 0.5.64.',
   },
   args: {
     org: {
@@ -394,6 +394,11 @@ const listenSubCommand = defineCommand({
     project: {
       type: 'string',
       description: 'Nexus project id this host serves (default: $CLEO_RPC_PROJECT_ID).',
+    },
+    owner: {
+      type: 'string',
+      description:
+        'Registered Nexus owner id allowed to delegate takeOver/force through an operation-scoped signed rule; overrides fail closed when omitted (default: $CLEO_RPC_OWNER_ID).',
     },
     'org-slug': {
       type: 'string',

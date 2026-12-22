@@ -610,11 +610,11 @@ export async function taskUnclaim(
       ...(params.reserveFor !== undefined ? { reserveFor: params.reserveFor } : {}),
       ...(params.reserveUntil !== undefined ? { reserveUntil: params.reserveUntil } : {}),
       ...(params.note !== undefined ? { note: params.note } : {}),
-      ...(params.expectedEpoch !== undefined && currentClaim
+      ...(params.expectedEpoch !== undefined
         ? {
             expect: {
-              sessionId: currentClaim.sessionId,
-              leaseExpiresAt: currentClaim.leaseExpiresAt,
+              sessionId: currentClaim?.sessionId ?? '',
+              leaseExpiresAt: currentClaim?.leaseExpiresAt ?? '',
               epoch: params.expectedEpoch,
             },
           }

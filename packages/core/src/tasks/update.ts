@@ -217,6 +217,8 @@ export interface UpdateTaskOptions {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 
 /**
@@ -381,7 +383,6 @@ export async function updateTask(
     const current = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape an unknown task id is refused before anything is written
     if (!current) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    await assertTaskStartable(acc, options.taskId);
     const claimant = await resolveClaimant(cwd);
     const { claimAllows, claimClockNow, taskClaimedError } = await import('../store/task-claim.js');
     const now = claimClockNow();
@@ -872,12 +873,21 @@ export async function updateTask(
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
+      const claim = current.claim
+        ? {
+            sessionId: await (await import('../store/session-store.js')).resolveBoundSessionId(cwd),
+            mode: options.forceClaim === true ? ('force' as const) : ('release' as const),
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          }
+        : undefined;
       // @sync-side-effect task.claim.stale-epoch the update is refused when the retained generation differs
       await tx.updateTaskFields(
         options.taskId,
         {},
         {
           expectedEpoch: options.expectedEpoch,
+          ...(claim ? { claim } : {}),
           keepVersion: true,
         },
       );

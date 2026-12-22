@@ -492,6 +492,10 @@ export const rpcGrantUsage = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO-8601 last-write instant. */
     updatedAt: text('updated_at').notNull(),
+    /** Standing rule that authorized a claim override. */
+    delegationRuleId: text('delegation_rule_id'),
+    /** Registered owner who created that rule. */
+    delegatorOwnerId: text('delegator_owner_id'),
     /** Natural row identity over jti (T14981). */
     uid: text('uid'),
   },

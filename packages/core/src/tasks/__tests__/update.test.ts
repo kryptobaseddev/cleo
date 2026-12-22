@@ -1293,6 +1293,15 @@ describe('updateTask', () => {
       expect(otherHolder.success).toBe(false);
       if (otherHolder.success) throw new Error('another holder unexpectedly succeeded');
       expect(otherHolder.error.code).toBe('E_TASK_CLAIMED');
+      for (const status of ['blocked', 'pending'] as const) {
+        const refused = await taskUpdate(env.tempDir, 'T001', {
+          status,
+          expectedEpoch: 2,
+        });
+        expect(refused.success).toBe(false);
+        if (refused.success) throw new Error(`another holder ${status} unexpectedly succeeded`);
+        expect(refused.error.code).toBe('E_TASK_CLAIMED');
+      }
       process.env['CLEO_SESSION_ID'] = 'ses_b';
       const current = await taskUpdate(env.tempDir, 'T001', {
         notes: 'current progress',
