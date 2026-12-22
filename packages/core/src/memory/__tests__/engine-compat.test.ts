@@ -24,7 +24,14 @@ import {
 import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
 import { createSession, updateSession } from '../../store/session-store.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
-import { memoryFetch, memoryFind, memoryObserve, memoryShow } from '../engine-compat.js';
+import {
+  memoryDecisionFind,
+  memoryDecisionStore,
+  memoryFetch,
+  memoryFind,
+  memoryObserve,
+  memoryShow,
+} from '../engine-compat.js';
 import { mentalModelQueue } from '../mental-model-queue.js';
 import {
   pipelineManifestAppend,
@@ -631,6 +638,116 @@ describe('capture bound context', () => {
     _resetDualScopeDbCache();
     return (await native(scope)).prepare('SELECT * FROM brain_observations WHERE id = ?').get(id);
   }
+
+  describe('decision observation recall (T15449)', () => {
+    const query = 'T4247 handover';
+    const typed = { query, tables: ['decisions'] };
+    const evidence = {
+      type: 'observation',
+      observationType: 'decision',
+      verified: false,
+    };
+
+    it('recovers a saved decision after reopen without turning it into an accepted decision', async () => {
+      const id = await capture({
+        title: 'T4247',
+        text: 'Preserve the handover hold until review.',
+        type: 'decision',
+      });
+      await capture({ text: 'T4247 handover unrelated discovery.', type: 'discovery' });
+      expect(await reopen(id, 'project')).toMatchObject({ type: 'decision', verified: 0 });
+      const hit = { id, ...evidence, _next: { fetch: `cleo memory fetch ${id}` } };
+      for (const compact of [false, true]) {
+        expect(await memoryFind({ ...typed, compact }, project)).toMatchObject({
+          success: true,
+          data: { results: [hit], total: 1 },
+        });
+      }
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        success: true,
+        data: { decisions: [], decisionObservations: [hit], total: 1 },
+      });
+      expect(await memoryDecisionFind({ limit: 0 }, project)).toMatchObject({
+        data: { decisions: [], decisionObservations: [hit], total: 1 },
+      });
+      expect(await memoryFind({ ...typed, query: 'T42%7' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(await memoryDecisionFind({ taskId: 'T4247' }, project)).toMatchObject({
+        data: { decisions: [], total: 0 },
+      });
+      expect(await memoryFind({ ...typed, dateEnd: '2001-01-01' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(await reopen(id, 'project')).toMatchObject({ type: 'decision', verified: 0 });
+    });
+
+    it('filters existing records before limiting, preserves authority and respects retirement', async () => {
+      const accessor = await getBrainAccessor(project);
+      const id = 'O-legacy';
+      await accessor.addObservation({
+        id,
+        type: 'decision',
+        title: query,
+        narrative: 'Historical context',
+        sourceType: 'manual',
+        verified: true,
+      });
+      const decision = 'T4247 handover formal decision';
+      expect(
+        (await memoryDecisionStore({ decision, rationale: 'Recorded separately' }, project))
+          .success,
+      ).toBe(true);
+      expect(await memoryDecisionFind({ query, limit: 1 }, project)).toMatchObject({
+        data: { decisions: [{ decision }], total: 1 },
+      });
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        data: {
+          decisions: [{ decision }],
+          decisionObservations: [{ ...evidence, id, verified: true }],
+          total: 2,
+        },
+      });
+      await accessor.updateObservation(id, { invalidAt: new Date().toISOString() });
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({ data: { total: 1 } });
+      expect(await memoryFind(typed, project)).toMatchObject({
+        data: { results: [{ type: 'decision' }] },
+      });
+      expect((await memoryFind({ ...typed, includeHistory: true }, project)).data).toMatchObject({
+        results: expect.arrayContaining([
+          expect.objectContaining({ id, ...evidence, verified: true }),
+        ]),
+      });
+    });
+
+    it('includes owner evidence in both-brain search once, keeping project filters local', async () => {
+      const id = await capture({
+        text: 'T4247 handover owner rule.',
+        type: 'decision',
+        scope: 'global',
+      });
+      await capture({
+        text: 'T4247 handover owner discovery.',
+        type: 'discovery',
+        scope: 'global',
+      });
+      await reopen(id, 'global');
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        data: { decisions: [], total: 0 },
+      });
+      expect(await memoryFind({ ...typed, compact: true, limit: 1 }, project)).toMatchObject({
+        data: { results: [{ id, ...evidence, scope: 'global' }], total: 1 },
+      });
+      expect(await memoryFind({ ...typed, dateStart: '2001-01-01' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(
+        await memoryFind({ query, tables: ['decisions', 'observations'] }, project),
+      ).toMatchObject({
+        data: { total: 2 },
+      });
+    });
+  });
 
   it.each([
     'project',

@@ -43,6 +43,7 @@ import {
 import { storeDecision } from './decisions.js';
 import {
   fetchGlobalBrain,
+  findDecisionObservations,
   findGlobalBrain,
   globalEntryType,
   observeGlobalBrain,
@@ -311,7 +312,7 @@ export async function memoryBrainStats(projectRoot?: string): Promise<EngineResu
  *
  * @param params - Search parameters (query, limit, includeAgentDispatch, etc.)
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with matching decision entries
+ * @returns Formal decisions and, separately, matching decision observations.
  *
  * @remarks
  * Queries the brain.db decisions table with optional text filtering and pagination.
@@ -397,17 +398,34 @@ export async function memoryDecisionFind(
     // decisions themselves live in brain.db.
     const { attachLinkedAdrs } = await import('../store/decision-adr-links.js');
 
-    if (params.query) {
-      const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
-      await getBrainDb(root);
-      const nativeDb = getBrainNativeDb(root);
+    // Observations have no formal decision links or confirmation state. Keep
+    // them separate, respect the combined cap and never infer links from text.
+    const limit = memoryFindLimit(params.limit) ?? 20;
+    const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+    const nativeDb = getBrainNativeDb(root);
+    const finish = async (rows: readonly object[]): Promise<EngineResult> => {
+      const decisions = await attachLinkedAdrs(root, rows);
+      const remaining = limit - decisions.length;
+      const decisionObservations =
+        nativeDb && !withinEpic && !params.taskId && remaining > 0
+          ? findDecisionObservations(nativeDb, { query: params.query ?? '', limit: remaining })
+          : [];
+      return {
+        success: true,
+        data: {
+          decisions,
+          ...(decisionObservations.length ? { decisionObservations } : {}),
+          total: decisions.length + decisionObservations.length,
+        },
+      };
+    };
 
+    if (params.query) {
       if (!nativeDb) {
         return { success: true, data: { decisions: [], total: 0 } };
       }
 
       const likePattern = `%${params.query}%`;
-      const limit = params.limit ?? 20;
       // T1830: exclude agent_dispatch rows unless explicitly opted-in
       const categoryClause = includeAgentDispatch
         ? ''
@@ -464,23 +482,17 @@ export async function memoryDecisionFind(
       const shaped = rows.filter(
         (row): row is Record<string, unknown> => typeof row === 'object' && row !== null,
       );
-      return {
-        success: true,
-        data: { decisions: await attachLinkedAdrs(root, shaped), total: shaped.length },
-      };
+      return await finish(shaped);
     }
 
     const decisions = await accessor.findDecisions({
       contextTaskId: params.taskId,
-      limit: params.limit ?? 20,
+      limit,
       includeAgentDispatch,
       withinEpic,
     });
 
-    return {
-      success: true,
-      data: { decisions: await attachLinkedAdrs(root, decisions), total: decisions.length },
-    };
+    return await finish(decisions);
   } catch (error) {
     return {
       success: false,
@@ -729,22 +741,25 @@ export function rankAndCapFindHits(
 }
 
 /**
- * `memory find --compact` hits (T15046): id, type, title, date and the
- * `_next` fetch command, nothing else (scores and attached docs dropped).
+ * Compact hits keep the fetch command and evidence qualifiers, including
+ * observation verification, while dropping scores and attached documents.
  *
  * @param hits - Ranked find hits.
  * @returns The same hits, compacted.
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
-  return hits.map(({ id, type, title, date, _next, scope, partial }) => ({
-    ...(scope === 'global' ? { scope } : {}),
-    ...(partial ? { partial } : {}),
-    id,
-    type,
-    title,
-    date,
-    ...(_next ? { _next } : {}),
-  }));
+  return hits.map(
+    ({ id, type, title, date, _next, scope, partial, observationType, verified }) => ({
+      ...(observationType ? { observationType, verified } : {}),
+      ...(scope === 'global' ? { scope } : {}),
+      ...(partial ? { partial } : {}),
+      id,
+      type,
+      title,
+      date,
+      ...(_next ? { _next } : {}),
+    }),
+  );
 }
 
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
@@ -895,6 +910,16 @@ export async function memoryFind(
           },
           'defer',
         );
+    const decisionSearch =
+      brainTables?.includes('decisions') && !brainTables.includes('observations');
+    if (decisionSearch && params.agent === undefined && params.query.trim()) {
+      const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
+      await getBrainDb(root);
+      const db = getBrainNativeDb(root);
+      const observations = db ? findDecisionObservations(db, { ...params, limit: pool }) : [];
+      result.results.push(...observations);
+      result.total += observations.length;
+    }
     if (withDocs) {
       // T14197: docs are best-effort on a read; a docs store that cannot be
       // read or indexed leaves the BRAIN hits standing alone.
@@ -925,8 +950,8 @@ export async function memoryFind(
         unavailable.add('global');
       }
     }
-    // T14321: a query naming the lesson type lists the lessons it matches.
-    if (!docsOnly && params.agent === undefined) {
+    // A query mentioning lessons can surface them, except in a decision-only search.
+    if (!docsOnly && !decisionSearch && params.agent === undefined) {
       const seen = new Set(result.results.map((h) => h.id));
       const lessons = (await lessonHits(root, params.query, false, pool, unavailable)).filter(
         (h) => !seen.has(h.id),
