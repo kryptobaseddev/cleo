@@ -212,12 +212,30 @@ export function findDecisionObservations(
   db: DatabaseSync,
   params: Pick<
     SearchBrainCompactParams,
-    'query' | 'limit' | 'includeHistory' | 'dateStart' | 'dateEnd'
+    | 'query'
+    | 'limit'
+    | 'includeHistory'
+    | 'dateStart'
+    | 'dateEnd'
+    | 'since'
+    | 'peerId'
+    | 'includeGlobal'
   >,
 ): BrainCompactHit[] {
   let source = decisionObservationSource(params.includeHistory);
   const date = `strftime('${ISO_UTC_SQL_FORMAT}', created_at)`;
   const bounds: Record<string, string> = {};
+  if (params.peerId) {
+    source +=
+      params.includeGlobal === false
+        ? ' AND peer_id = $peer'
+        : " AND (peer_id = $peer OR peer_id = 'global')";
+    bounds.$peer = params.peerId;
+  }
+  if (params.since) {
+    source += ` AND ${date} >= $since`;
+    bounds.$since = toIsoUtc(params.since);
+  }
   if (params.dateStart) {
     source += ` AND ${date} >= $start`;
     bounds.$start = toIsoUtc(params.dateStart);

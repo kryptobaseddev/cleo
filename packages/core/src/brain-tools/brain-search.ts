@@ -31,8 +31,22 @@ const INPUT_SCHEMA: JsonSchema = {
         tables: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Restrict to specific BRAIN tables.',
+          description:
+            'A decisions search includes labeled observation evidence after formal records.',
         },
+        includeHistory: {
+          type: 'boolean',
+          description: 'Include superseded and invalidated records.',
+        },
+        peerId: { type: 'string', description: 'Select a peer within this project.' },
+        includeGlobal: {
+          type: 'boolean',
+          description:
+            'Include the shared project peer when filtering by peerId. Does not search owner memory.',
+        },
+        since: { type: 'string', description: 'Inclusive lower time bound (ISO 8601).' },
+        dateStart: { type: 'string', description: 'Inclusive start date (ISO 8601).' },
+        dateEnd: { type: 'string', description: 'Inclusive end date (ISO 8601).' },
         mode: { type: 'string', description: 'Ranking mode: hybrid | lexical | recency.' },
       },
       required: ['query'],
