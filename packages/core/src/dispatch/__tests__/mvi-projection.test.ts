@@ -18,6 +18,61 @@ import {
   WITHHELD_KEY,
 } from '../mvi-projection.js';
 
+describe('T15483 project workstream reads on capped session start', () => {
+  const previousSessionId = 'ses_worker';
+  const empty = { sessionId: previousSessionId, agent: 'shared', note: 'Stopped' };
+  const writer = {
+    sessionId: 'ses_writer',
+    agent: 'shared',
+    continuation: { nextActions: ['Verify PRs'] },
+  };
+  const start = (workstreams: unknown[]) => ({
+    id: 'ses_new',
+    previousSessionId,
+    previousHandoff: { note: 'Worker stopped' },
+    briefing: { projectHandoff: { workstreams }, padding: '界'.repeat(12000) },
+  });
+  const options = { fullView: 'cleo briefing --full' };
+
+  it('keeps the chain and both exact reads without selecting by agent or repeating instructions', () => {
+    const source = start([empty, writer, { sessionId: 'ses_older', nextAction: 'Older action' }]);
+    const cut = capEnvelopeData(source, options);
+    expect(cut.bytes).toBeLessThanOrEqual(8192);
+    expect(cut.data).toMatchObject({
+      previousSessionId,
+      previousHandoff: { note: 'Worker stopped' },
+      projectHandoffRead: {
+        cli: 'cleo session show ses_writer --include debrief',
+        mcp: {
+          name: 'cleo_session_show',
+          arguments: { sessionId: 'ses_writer', include: 'debrief' },
+        },
+      },
+    });
+    expect(source).not.toHaveProperty('projectHandoffRead');
+    expect(source.briefing.projectHandoff.workstreams).toHaveLength(3);
+  });
+
+  it('points to blockers even when the projected workstream cannot retain the original instructions', () => {
+    const row = { sessionId: 'ses_hold', continuation: { blockers: ['界'.repeat(12000)] } };
+    const cut = capEnvelopeData(start([row]), options);
+    expect(cut.bytes).toBeLessThanOrEqual(8192);
+    expect(cut.data).toHaveProperty('projectHandoffRead.mcp.arguments.sessionId', 'ses_hold');
+  });
+
+  it('omits redundant, absent and unsafe reads without substituting an older writer', () => {
+    for (const rows of [
+      [],
+      [empty],
+      [{ ...writer, sessionId: previousSessionId }],
+      [{ ...writer, sessionId: 'bad; command' }, writer],
+      [{ ...writer, sessionId: 'x'.repeat(500) }],
+    ]) {
+      expect(capEnvelopeData(start(rows), options).data).not.toHaveProperty('projectHandoffRead');
+    }
+  });
+});
+
 it('keeps session identity and live focus intact under a large history (T15400)', () => {
   const options = { fullView: 'cleo session status --full' };
   const identity = {

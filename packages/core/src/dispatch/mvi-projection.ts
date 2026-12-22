@@ -954,6 +954,39 @@ function handoffPreview(handoff: Record<string, unknown>) {
   };
 }
 
+// The chronological predecessor may be an empty worker. Point at the newest
+// actionable project record independently of agent names and the session chain.
+// Use the original workstreams because the inner cap may drop the whole row.
+function projectHandoffRead(briefing: Record<string, unknown>, previous: unknown) {
+  const project = briefing['projectHandoff'];
+  if (typeof previous !== 'string' || !isRecord(project) || !Array.isArray(project['workstreams']))
+    return;
+  const written = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+  const anyWritten = (value: unknown) => Array.isArray(value) && value.some(written);
+  for (const row of project['workstreams']) {
+    if (!isRecord(row)) continue;
+    const sessionId = row['sessionId'];
+    const saved = row['continuation'];
+    if (
+      !written(row['nextAction']) &&
+      !(isRecord(saved) && (anyWritten(saved['nextActions']) || anyWritten(saved['blockers'])))
+    )
+      continue;
+    // Never interpolate arbitrary stored text or silently pick an older substitute.
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId === previous ||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(sessionId)
+    )
+      return;
+    return {
+      cli: `cleo session show ${sessionId} --include debrief`,
+      mcp: { name: 'cleo_session_show', arguments: { sessionId, include: 'debrief' } },
+    };
+  }
+  return undefined;
+}
+
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
 function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
   const resume = root['resume'];
@@ -1080,6 +1113,11 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       root[key] = isRecord(prior) ? { handoff: preview } : preview;
       trimmed.push('/' + key);
       reserve.paths.push('/' + key);
+    }
+    const read = projectHandoffRead(root['briefing'], root['previousSessionId']);
+    if (read) {
+      root['projectHandoffRead'] = read;
+      reserve.paths.push('/projectHandoffRead');
     }
     // Only the essential receipt competes with the briefing. The outer pass trims the rest.
     reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
