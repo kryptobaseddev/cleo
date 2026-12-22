@@ -19,6 +19,85 @@ export const GOAL_TICK_PROVIDER_ENV = 'CLEO_HOOK_PROVIDER';
 /** The only `schemaVersion` this CLEO understands for every shape below. */
 export const GOAL_RUNTIME_SCHEMA_VERSION = 1;
 
+/** Receipt from `cleo-goal start <slug> --session <id> --json` (unversioned). */
+export interface GoalRuntimeStart {
+  readonly ok: true;
+  readonly runId: string;
+  readonly slug: string;
+  readonly harness: string;
+  readonly lock: string;
+  /** The provenance flags as the runtime recorded them; absent when it does not know them. */
+  readonly provenance?: {
+    readonly actor?: string;
+    readonly onBehalfOf?: string;
+    readonly delegation?: string;
+    readonly source?: string;
+  };
+}
+
+/** Who may start a goal (global decision D001): the owner, an orchestrator or a lead. */
+export type GoalStartRole = 'owner' | 'orchestrator' | 'lead';
+
+/**
+ * The CLEO record that lets a session start a goal.
+ *
+ * - `owner-session`: the owner marked the session (`cleo session start --owner`)
+ * - `lead-record`: `cleo orchestrate lead` recorded the session for an epic
+ * - `epic-spawn`: an orchestrator or lead spawned the session for an epic or saga
+ * - `spawned-sessions`: a root session that spawned other sessions
+ * - `agent-role`: a root session that declares its role in `CLEO_AGENT_ROLE`
+ */
+export type GoalStartDelegationKind =
+  | 'owner-session'
+  | 'lead-record'
+  | 'epic-spawn'
+  | 'spawned-sessions'
+  | 'agent-role';
+
+/** Who started a goal, for whom, and under which delegation. */
+export interface GoalStartProvenance {
+  readonly actor: { readonly sessionId: string; readonly role: GoalStartRole };
+  /** The owner, or the session that delegated to the actor. */
+  readonly onBehalfOf: { readonly sessionId: string | null; readonly role: GoalStartRole };
+  /** `epicId` names the epic or saga a lead was given; `null` for the other kinds. */
+  readonly delegation: { readonly kind: GoalStartDelegationKind; readonly epicId: string | null };
+  readonly source: 'command';
+  readonly command: string;
+  readonly authority: 'guardrail';
+}
+
+/** A start in `.cleo/audit/goal-start.jsonl`. */
+export interface GoalStartRecord extends GoalStartProvenance {
+  readonly timestamp: string;
+  /** `unconfirmed` when the runtime gave no matching receipt, so the goal may have started. */
+  readonly type: 'started' | 'unconfirmed';
+  readonly slug: string;
+  readonly lock: string;
+  readonly runId: string | null;
+  readonly harness: string | null;
+  /** The harness session the goal is bound to (`--session`), not the CLEO session. */
+  readonly harnessSessionId: string;
+  /** Set when the installed runtime did not record who started the goal. */
+  readonly note?: 'provenance not forwarded';
+}
+
+/** A refused start in `.cleo/audit/goal-start.jsonl`. */
+export interface GoalStartRefusalRecord {
+  readonly timestamp: string;
+  readonly type: 'refused';
+  readonly slug: string;
+  /** `role` is `null` when nothing recorded gives the session one. */
+  readonly actor: {
+    readonly sessionId: string | null;
+    readonly role: GoalStartRole | 'worker' | null;
+  };
+  /** The harness session the goal would have been bound to; `null` when none is known. */
+  readonly harnessSessionId: string | null;
+  /** Refusal code: CLEO's own (`E_GOAL_NOT_DELEGATED`, `E_GOAL_SESSION_REQUIRED`, `E_LOCK`) or the runtime's. */
+  readonly code: string;
+  readonly reason: string;
+}
+
 /** Run state reported by `cleo-goal status --json`; `none` when no goal is live. */
 export type GoalRuntimeRunStatus =
   | 'running'

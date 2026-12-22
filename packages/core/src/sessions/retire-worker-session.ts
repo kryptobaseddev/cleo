@@ -37,13 +37,22 @@ export function isSpawnedWorkerSession(session: Pick<Session, 'spawnedBySessionI
   return typeof session.spawnedBySessionId === 'string' && session.spawnedBySessionId !== '';
 }
 
-/** The task a spawned session was allocated for, from its `agent-<task>` handle. */
-function spawnedTaskId(session: Session): string | null {
+/**
+ * The task named by a spawned session's `agent-<task>` handle.
+ *
+ * @param session - The session row.
+ * @returns The task id, or `null` when the handle names none.
+ */
+export function spawnHandleTaskId(session: Pick<Session, 'agentHandle'>): string | null {
   const handle = session.agentHandle ?? '';
-  if (handle.startsWith(SPAWN_HANDLE_PREFIX)) {
-    return handle.slice(SPAWN_HANDLE_PREFIX.length).toUpperCase();
-  }
-  return session.taskWork?.taskId ?? null;
+  return handle.startsWith(SPAWN_HANDLE_PREFIX)
+    ? handle.slice(SPAWN_HANDLE_PREFIX.length).toUpperCase()
+    : null;
+}
+
+/** The task a spawned session was allocated for: its handle's, else its current one. */
+function spawnedTaskId(session: Session): string | null {
+  return spawnHandleTaskId(session) ?? session.taskWork?.taskId ?? null;
 }
 
 /**

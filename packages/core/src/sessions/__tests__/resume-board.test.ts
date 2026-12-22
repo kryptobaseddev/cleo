@@ -1113,6 +1113,31 @@ describe('project anchors beyond recent sessions', () => {
         expect(changed.roots[0]?.note).toBe(task.notes?.at(-1));
         expect(changed.recheckCursor).not.toBe(board.recheckCursor);
       });
+      it('T15498 shares only the exact linked encoding, with or without a valid stamp', async () => {
+        note('T9003', 'q'.repeat(4900));
+        await link();
+        const { task } = await save(430, 'Keep on hold. ' + 'Δ'.repeat(450));
+        const latest = task.notes?.at(-1);
+        if (!latest) throw Error('Missing checkpoint');
+        const raw = latest.slice(stamp.length);
+        note('T9001', raw);
+        const board = await read();
+        expect(board.handoff.success).toBe(true);
+        expect(board.roots[0]?.noteParts?.prefix).toBe('{"leadHandoff":');
+        for (const entry of [
+          ' ' + raw,
+          '2026-02-30 04:32:01 UTC: ' + raw,
+          raw.slice(0, -1) + ',"extra":true}',
+          raw + '\n',
+        ]) {
+          note('T9001', entry);
+          const changed = await read();
+          expect(changed.roots[0]?.noteParts).toBeUndefined();
+          expect(changed.roots[0]?.note).toBe(entry);
+          expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+          expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
+        }
+      });
       it('keeps the reported CI failure as an additional hold and refuses a changed queue', async () => {
         const receipt = await link('T9002', head, 'failure');
         await save();
