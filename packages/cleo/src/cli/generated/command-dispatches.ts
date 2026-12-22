@@ -868,7 +868,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'goal',
     description:
-      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it from an owner terminal, close a run, install CLEO Goal or show status.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },

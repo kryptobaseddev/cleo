@@ -19,6 +19,15 @@ export const GOAL_TICK_PROVIDER_ENV = 'CLEO_HOOK_PROVIDER';
 /** The only `schemaVersion` this CLEO understands for every shape below. */
 export const GOAL_RUNTIME_SCHEMA_VERSION = 1;
 
+/** Receipt from `cleo-goal start <slug> --session <id> --json` (unversioned). */
+export interface GoalRuntimeStart {
+  readonly ok: true;
+  readonly runId: string;
+  readonly slug: string;
+  readonly harness: string;
+  readonly lock: string;
+}
+
 /** Run state reported by `cleo-goal status --json`; `none` when no goal is live. */
 export type GoalRuntimeRunStatus =
   | 'running'

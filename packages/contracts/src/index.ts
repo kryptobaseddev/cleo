@@ -893,6 +893,7 @@ export type {
   GoalRuntimeInstall,
   GoalRuntimePluginEntry,
   GoalRuntimeRunStatus,
+  GoalRuntimeStart,
   GoalRuntimeStatus,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';

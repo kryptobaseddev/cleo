@@ -30,6 +30,8 @@ import {
   type GoalRuntimeStatus,
 } from '@cleocode/contracts/goal-runtime.js';
 import { findOnPath } from '@cleocode/paths';
+import type { JsonLike } from '@cleocode/utils';
+import { safeParseJson } from '../store/parsers.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 
 // shortcut: @cleocode/cleo does not list this as an optionalDependency yet, since an unpublished one 404s on every install; add it as ">=0.8.0 <1.0.0" once the package is on npm (T13819 note).
@@ -271,6 +273,37 @@ function goalRuntimeMissing<T>(): EngineResult<T> {
     `CLEO Goal is not installed: neither ${GOAL_BINS.join(' nor ')} is on PATH`,
     { exitCode: ExitCode.DEPENDENCY_ERROR, fix: GOAL_INSTALL_COMMAND },
   );
+}
+
+/**
+ * Resolve a runtime with the JSON start protocol. The read-only per-slug
+ * status schema shipped with it. Older bins ignore extra arguments, so
+ * probing a real start with --json could launch an unreviewable run.
+ */
+export function resolveGoalStartBin(projectRoot: string, slug: string): EngineResult<string> {
+  const bin = resolveGoalBin();
+  if (bin === null) return goalRuntimeMissing();
+  const probe = spawnSync(bin, ['status', '--json', slug], {
+    cwd: projectRoot,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  const state = safeParseJson<JsonLike>(probe.stdout);
+  if (
+    probe.status === 0 &&
+    state &&
+    typeof state === 'object' &&
+    !Array.isArray(state) &&
+    state.schema === 'open-goal.status/v1' &&
+    state.slug === slug
+  ) {
+    return engineSuccess(bin);
+  }
+  // @sync-invariant none:local-only a read-only probe could not establish JSON start support
+  return engineError('E_GOAL_RUNTIME_SCHEMA', 'Could not verify open-goal JSON start support.', {
+    exitCode: ExitCode.DEPENDENCY_ERROR,
+    fix: `Upgrade open-goal to 0.13.3 or later with ${GOAL_INSTALL_COMMAND} and check ocg status --json ${slug}`,
+  });
 }
 
 /**

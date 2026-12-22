@@ -8,6 +8,7 @@
  *
  *   - `cleo goal draft <taskId> [--tasks …] [--out <path>]` — write a goal/v1
  *     draft from task acceptance criteria (T13793).
+ *   - `cleo goal start <slug>` — review and start a goal from an owner terminal.
  *   - `cleo goal close <slug> --outcome <file>` — record a run's per-AC
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — register the CLEO Goal runtime with a
@@ -67,6 +68,26 @@ const draftCommand = defineCommand({
       return;
     }
     cliOutput(result.data, { command: 'goal draft', operation: 'goal.draft' });
+  },
+});
+
+const startCommand = defineCommand({
+  meta: {
+    name: 'start',
+    description: 'Validate, review and start a goal through CLEO Goal from an owner terminal.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal slug to start' },
+  },
+  async run({ args }) {
+    const { startGoal } = await import('@cleocode/core/goal/start.js');
+    const result = await startGoal(String(args.slug ?? ''), getProjectRoot());
+    if (!result.success) {
+      cliError(result.error.message, result.error.code, { fix: result.error.fix });
+      process.exitCode = result.error.exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal start', operation: 'goal.start' });
   },
 });
 
@@ -210,7 +231,7 @@ const statusCommand = defineCommand({
 });
 
 /**
- * Parent `cleo goal` command — routes to the protocol verbs `draft`, `close`,
+ * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
  * `install` and `status`; prints usage when invoked bare.
  *
  * @task T13797
@@ -219,10 +240,11 @@ export const goalCommand = defineCommand({
   meta: {
     name: 'goal',
     description:
-      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it from an owner terminal, close a run, install CLEO Goal or show status.',
   },
   subCommands: {
     draft: draftCommand,
+    start: startCommand,
     close: closeCommand,
     install: installCommand,
     status: statusCommand,
