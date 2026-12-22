@@ -655,6 +655,10 @@ export function isRemoteWaitClient(
         host: { type: 'string', multiple: true },
         wait: { type: 'boolean' },
         cmd: { type: 'string' },
+        id: { type: 'string' },
+        sha: { type: 'string' },
+        mem: { type: 'string' },
+        overlay: { type: 'string', multiple: true },
       },
     });
     return values.wait === true && values.host?.length === 1 && values.host[0] === host;
