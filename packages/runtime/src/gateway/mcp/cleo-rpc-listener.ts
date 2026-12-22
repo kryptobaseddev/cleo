@@ -45,10 +45,12 @@
  * @epic T11666
  */
 
+import { createHash } from 'node:crypto';
 import type { CleoRpcHandler, CleoRpcResponse, CleoRpcResponseTooLarge } from './cleo-rpc.js';
 import {
   CLEO_RPC_SESSION_BOUND_OPERATIONS,
   CLEO_RPC_VERSION,
+  type CleoRpcAuth,
   type CleoRpcCaller,
   isCleoRpcKeySourceUnavailable,
 } from './cleo-rpc.js';
@@ -128,6 +130,8 @@ export interface CleoRpcOpenedMail {
    * An adapter must never copy an unverified, sender-asserted value here.
    */
   senderKeyId: string | null;
+  /** The verified envelope sender, or null when the transport cannot attest it. */
+  senderAddress?: string | null;
 }
 
 /** A reply to send. */
@@ -523,7 +527,10 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         : '';
     let res: CleoRpcResponse;
     try {
-      res = await handler.handle(envelope, { senderKeyId });
+      res = await handler.handle(envelope, {
+        senderKeyId,
+        ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
+      });
     } catch (err) {
       if (isCleoRpcKeySourceUnavailable(err)) {
         // Not an untrusted sender: the keys that decide it are unavailable.
@@ -751,8 +758,8 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
 
 /** Options for {@link createCleoRpcSessionResolver}. */
 export interface CleoRpcSessionResolverOptions {
-  /** Creates a live host session for a remote caller and returns its id. */
-  createSession: (caller: CleoRpcCaller) => Promise<string>;
+  /** Creates a live host session for a verified remote caller and returns its id. */
+  createSession: (caller: CleoRpcCaller, auth?: CleoRpcAuth) => Promise<string>;
   /** Ends a session created here (on {@link CleoRpcSessionResolver.endAll}). */
   endSession?: (sessionId: string) => Promise<void>;
   /** Liveness check for a cached id; an ended session is recreated. */
@@ -770,20 +777,38 @@ export interface CleoRpcSessionResolverOptions {
 /** A per-caller session resolver for `CleoRpcHandlerOptions.resolveSession`. */
 export interface CleoRpcSessionResolver {
   /** Plug into `CleoRpcHandlerOptions.resolveSession`. Throws when creation fails (the handler fails closed). */
-  resolveSession(caller: CleoRpcCaller, op: string): Promise<string | null>;
+  resolveSession(caller: CleoRpcCaller, op: string, auth?: CleoRpcAuth): Promise<string | null>;
   /** Live caller key → session id entries. */
   sessions(): ReadonlyMap<string, string>;
   /** End every session this resolver created (graceful shutdown). */
   endAll(): Promise<void>;
 }
 
-/** The stable key of one remote caller: `org/project/agent_label`. */
-export function cleoRpcCallerKey(caller: CleoRpcCaller): string {
-  return [caller.org_id, caller.project_id, caller.agent_label].join('/');
+/** The stable key of one remote caller, including its verified transport identity when present. */
+export function cleoRpcCallerKey(caller: CleoRpcCaller, auth?: CleoRpcAuth): string {
+  return [
+    caller.org_id,
+    caller.project_id,
+    auth?.senderKeyId ?? '',
+    auth?.senderAddress ?? '',
+    caller.agent_label,
+  ].join('/');
+}
+
+/** A restart-stable, remote-only session id derived from the verified caller identity. */
+export function cleoRpcSessionId(caller: CleoRpcCaller, auth: CleoRpcAuth): string {
+  if (!auth.senderKeyId || !auth.senderAddress) {
+    throw new TypeError('cleoRpcSessionId requires a verified sender key and address');
+  }
+  const digest = createHash('sha256')
+    .update(cleoRpcCallerKey(caller, auth))
+    .digest('hex')
+    .slice(0, 24);
+  return `ses_cleo_rpc_${digest}`;
 }
 
 /**
- * One host CLEO session per remote caller (`org/project/agent_label`),
+ * One host CLEO session per remote caller and verified transport identity,
  * created on the first op that needs one and reused after. Concurrent first
  * calls share one creation. Nothing here reads `CLEO_SESSION_ID` or the
  * terminal binding: a remote caller never acts as the host's own session.
@@ -804,11 +829,11 @@ export function createCleoRpcSessionResolver(
   const pending = new Map<string, Promise<string>>();
   const created = new Set<string>();
 
-  const create = (key: string, caller: CleoRpcCaller): Promise<string> => {
+  const create = (key: string, caller: CleoRpcCaller, auth?: CleoRpcAuth): Promise<string> => {
     const running = pending.get(key);
     if (running) return running;
     const p = (async () => {
-      const id = await opts.createSession(caller);
+      const id = await opts.createSession(caller, auth);
       if (typeof id !== 'string' || id.trim().length === 0) {
         throw new Error('createSession returned no session id');
       }
@@ -821,15 +846,19 @@ export function createCleoRpcSessionResolver(
   };
 
   return {
-    async resolveSession(caller: CleoRpcCaller, op: string): Promise<string | null> {
-      const key = cleoRpcCallerKey(caller);
+    async resolveSession(
+      caller: CleoRpcCaller,
+      op: string,
+      auth?: CleoRpcAuth,
+    ): Promise<string | null> {
+      const key = cleoRpcCallerKey(caller, auth);
       const cached = live.get(key);
       if (cached !== undefined) {
         if (!opts.isSessionLive || (await opts.isSessionLive(cached))) return cached;
         live.delete(key);
       }
       if (!creates(op)) return pending.has(key) ? (pending.get(key) ?? null) : null;
-      return create(key, caller);
+      return create(key, caller, auth);
     },
     sessions: () => new Map(live),
     async endAll(): Promise<void> {

@@ -300,6 +300,8 @@ const MAX_TICKET_LEN = 8192;
 export interface CleoRpcAuth {
   /** Key id the host daemon verified the envelope signature against. */
   senderKeyId: string;
+  /** Transport-authenticated sender address, when the mailbox exposes it. */
+  senderAddress?: string;
 }
 
 /** An owner-signed grant that lets a non-certified caller run a mutate op. */
@@ -601,7 +603,7 @@ export interface CleoRpcHandlerOptions {
   verifyConfirmTicket?: ConfirmTicketVerifier;
   /**
    * Resolves the host CLEO session a remote caller acts in (for example one
-   * session per `org/project/agent_label`, created on first use). The id is
+   * session per org, project and verified sender, created on first use). The id is
    * set as the dispatch `sessionId` and installed as the connection session
    * for the dispatch, so core resolves claims and focus to it. Required for
    * {@link CLEO_RPC_SESSION_BOUND_OPERATIONS}; when absent or empty, those ops
@@ -614,6 +616,7 @@ export interface CleoRpcHandlerOptions {
   resolveSession?: (
     caller: CleoRpcCaller,
     op: string,
+    auth: CleoRpcAuth,
   ) => string | null | undefined | Promise<string | null | undefined>;
   /**
    * Confirms a session id from {@link CleoRpcHandlerOptions.resolveSession} names
@@ -969,11 +972,12 @@ export function createCleoRpcHandler(
   const sessionFor = async (
     req: CleoRpcRequest,
     opKey: string,
+    auth: CleoRpcAuth,
   ): Promise<{ id: string | null; stale: boolean }> => {
     if (!opts.resolveSession) return { id: null, stale: false };
     let id: string | null | undefined;
     try {
-      id = await opts.resolveSession(req.caller, opKey);
+      id = await opts.resolveSession(req.caller, opKey, auth);
     } catch {
       // Fail closed for every op (PR #3105 review nit): a resolver failure is
       // not "no session", so never fall through to the host's ambient session.
@@ -1205,7 +1209,7 @@ export function createCleoRpcHandler(
         );
 
       if (def.gateway === 'query') {
-        const session = await sessionFor(req, opKey);
+        const session = await sessionFor(req, opKey, auth);
         const sessionId = session.id;
         if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
         try {
@@ -1219,7 +1223,14 @@ export function createCleoRpcHandler(
       const c = req.caller;
       const idemKey =
         req.idempotency_key !== undefined
-          ? [c.org_id, c.project_id, c.agent_label, req.idempotency_key].join('\u0000')
+          ? [
+              c.org_id,
+              c.project_id,
+              auth.senderKeyId,
+              auth.senderAddress ?? '',
+              c.agent_label,
+              req.idempotency_key,
+            ].join('\u0000')
           : undefined;
       const fingerprint = createHash('sha256')
         .update(tool + '\u0000' + stableJson(req.params))
@@ -1283,7 +1294,7 @@ export function createCleoRpcHandler(
 
       // Resolved after authorization (an unauthorized caller never makes the
       // host create a session) and before any jti is consumed.
-      const session = await sessionFor(req, opKey);
+      const session = await sessionFor(req, opKey, auth);
       const sessionId = session.id;
       if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
 

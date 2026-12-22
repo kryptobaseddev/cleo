@@ -97,6 +97,7 @@ export {
   type CleoRpcSessionResolverOptions,
   cleoRpcCallerKey,
   cleoRpcNexusSenderFor,
+  cleoRpcSessionId,
   createCleoRpcSessionResolver,
   describeListenerError,
   isCleoRpcRequestHeader,

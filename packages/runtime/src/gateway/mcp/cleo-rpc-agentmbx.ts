@@ -106,6 +106,8 @@ export interface AgentMbxVerifiedSigner {
   host: string | null;
   /** Which field the key id came from. */
   source: 'sig.key' | 'meta.signer_fp';
+  /** The verified envelope sender, when present. */
+  address: string | null;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -159,6 +161,7 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
   }
   if (!isObj(env)) return null;
   const meta = isObj(env.meta) ? env.meta : {};
+  const address = typeof env.from === 'string' ? env.from : null;
   const sv = meta.sender_verification;
   if (sv !== undefined && sv !== 'cloud-delegated') return null;
   const sig = env.sig;
@@ -173,10 +176,10 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
     ) {
       return null;
     }
-    return { keyId: sig.key, host: sig.host, source: 'sig.key' };
+    return { keyId: sig.key, host: sig.host, source: 'sig.key', address };
   }
   if (sv === 'cloud-delegated' && cleanId(meta.signer_fp)) {
-    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp' };
+    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp', address };
   }
   return null;
 }
@@ -220,6 +223,7 @@ export function createAgentMbxCoreRpcMailbox(
         body: typeof message.body === 'string' ? message.body : '',
         thread: message.thread ?? null,
         senderKeyId: await keyOf(message),
+        senderAddress: verifiedCloudSigner(message)?.address ?? null,
       };
     },
     async reply(input: CleoRpcReplyInput): Promise<{ id: string }> {

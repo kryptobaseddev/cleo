@@ -38,13 +38,14 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
-import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
+import type { CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
   type AgentMbxRpcCoreMailbox,
   CLEO_RPC_ORG_SLUG,
   type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
+  cleoRpcSessionId,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
@@ -557,7 +558,6 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const core = cfg.relayDirect ? null : await loadAgentMbxCore();
   const { createCliGatewayHandler } = await import('../../dispatch/adapters/cli.js');
   const store = await import('@cleocode/core/store/session-store');
-  const { generateSessionId } = await import('@cleocode/core/sessions/session-id');
 
   // A remote caller never acts as this process's own session.
   if (process.env['CLEO_SESSION_ID']) {
@@ -643,18 +643,31 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const sessions = createCleoRpcSessionResolver({
     mutateOps,
     isSessionLive: isLive,
-    createSession: async (caller: CleoRpcCaller) => {
-      const id = generateSessionId();
-      await store.createSession({
-        id,
-        name: 'cleo-rpc ' + caller.org_id + '/' + caller.project_id + '/' + caller.agent_label,
-        status: 'active',
-        scope: { type: 'global' },
-        taskWork: { taskId: null, setAt: null },
-        startedAt: new Date().toISOString(),
-        agent: caller.agent_label,
-        agentHandle: caller.agent_label,
-      });
+    createSession: async (caller, auth) => {
+      if (!auth?.senderAddress)
+        throw new Error('cleo-rpc session requires a verified sender address');
+      const id = cleoRpcSessionId(caller, auth);
+      const name = 'cleo-rpc ' + caller.org_id + '/' + caller.project_id + '/' + caller.agent_label;
+      const existing = await store.getSession(id);
+      if (existing) {
+        if (existing.name !== name || existing.agent !== caller.agent_label) {
+          throw new Error('cleo-rpc remote session identity collision');
+        }
+        if (existing.status !== 'active') {
+          await store.updateSession(id, { status: 'active', endedAt: null });
+        }
+      } else {
+        await store.createSession({
+          id,
+          name,
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: new Date().toISOString(),
+          agent: caller.agent_label,
+          agentHandle: caller.agent_label,
+        });
+      }
       writeLog({ level: 'info', event: 'session.created' });
       return id;
     },
@@ -671,7 +684,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     allowedSenderKeyIds: wiring.allowedSenderKeyIds,
     verifyMutationGrant: nexus.verifyMutationGrant,
     verifyConfirmTicket: nexus.verifyConfirmTicket,
-    resolveSession: (caller, op) => sessions.resolveSession(caller, op),
+    resolveSession: (caller, op, auth) => sessions.resolveSession(caller, op, auth),
     isSessionLive: isLive,
     onError: (r) =>
       writeLog({

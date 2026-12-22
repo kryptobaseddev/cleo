@@ -203,7 +203,7 @@ export async function setSessionOwnerAuthToken(
 /** Update a session. */
 export async function updateSession(
   sessionId: string,
-  updates: Partial<Session>,
+  updates: Omit<Partial<Session>, 'endedAt'> & { endedAt?: string | null },
   cwd?: string,
 ): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
