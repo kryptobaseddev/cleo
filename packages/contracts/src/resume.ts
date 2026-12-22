@@ -629,8 +629,9 @@ export interface ImplicitSessionStart {
  * One workstream's newest handoff inside the {@link ProjectHandoff} (T14958).
  *
  * A scoped session groups by epic. Otherwise the newest handoff for each
- * task keeps its task key. Other writers on that task and instructions of
- * uncertain authorship can appear under session keys with the same lastTask.
+ * task keeps its task key. Other attributed sessions on that task and explicit
+ * instructions of uncertain authorship can appear under session keys with the
+ * same lastTask. Matching agent names do not establish supersession.
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {

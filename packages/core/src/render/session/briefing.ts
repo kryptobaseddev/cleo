@@ -127,7 +127,7 @@ export function renderBriefing(data: Record<string, unknown>, quiet: boolean): s
       lines.push(`  ${YELLOW}History truncated by the session window or workstream limit.${NC}`);
     }
     if (fetch?.['projectHandoff']) {
-      lines.push('  More handoffs available through cleo briefing inject --section projectHandoff');
+      lines.push(`  More handoffs available through ${fetch['projectHandoff']}`);
     }
     lines.push('');
   }

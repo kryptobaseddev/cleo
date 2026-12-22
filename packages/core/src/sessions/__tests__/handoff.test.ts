@@ -363,7 +363,7 @@ describe('shared task handoff (T14961)', () => {
     false,
   ])('retains independent writers with worker last = %s', async (workerLast) => {
     setupMockAccessor([
-      writer('old', 1, 'blue', 'retired revision'),
+      { ...writer('old', 1, 'blue', 'retired revision'), id: 'hold' },
       writer('hold', workerLast ? 2 : 3, 'blue', 'current revision'),
       writer('other', workerLast ? 3 : 2, 'red', 'formatting done'),
     ]);
@@ -373,6 +373,7 @@ describe('shared task handoff (T14961)', () => {
     expect(handoff.workstreams.map((w) => w.key)).toEqual(['task:T100', `session:${ids[1]}`]);
     expect(handoff.workstreams.find((w) => w.sessionId === 'hold')).toMatchObject({
       lastTask: 'T100',
+      agent: 'same-provider',
       note: 'current revision',
       nextAction: 'Check the queue',
       continuation: { blockers: ['Await consent'] },
@@ -394,11 +395,34 @@ describe('shared task handoff (T14961)', () => {
     expect(handoff.workstreams[1]?.agent).toBeNull();
   });
 
-  it('uses legacy identifiers when handles are unavailable and retires older instructions', async () => {
+  it('keeps the older hold after skipping a note under an anonymous head', async () => {
+    setupMockAccessor([
+      writer('hold', 1, 'blue', 'pending review'),
+      writer('third', 2, 'red', 'plain snapshot'),
+      writer('prior', 3, 'blue', 'plain snapshot'),
+      writer('anonymous', 4, null, 'newest'),
+    ]);
+    const { workstreams } = await getProjectHandoff('/fake/project');
+    expect(workstreams.map((w) => w.sessionId)).toEqual(['anonymous', 'hold']);
+    expect(workstreams[1]?.continuation?.blockers).toEqual(['Await consent']);
+  });
+
+  it('treats matching handles and scope chronology as provenance only', async () => {
+    setupMockAccessor([
+      writer('hold', 1, 'blue', 'pending review'),
+      { ...writer('worker', 2, 'blue', 'formatting done'), previousSessionId: 'hold' },
+    ]);
+    const { workstreams } = await getProjectHandoff('/fake/project');
+    expect(workstreams.map((w) => w.sessionId)).toEqual(['worker', 'hold']);
+    expect(workstreams.map((w) => w.agent)).toEqual(['same-provider', 'same-provider']);
+    expect(workstreams[1]?.continuation?.blockers).toEqual(['Await consent']);
+  });
+
+  it('ignores a stale revision of the same session when handles are unavailable', async () => {
     setupMockAccessor([
       { ...writer('hold', 1, null, 'old'), agentIdentifier: 'blue' },
       { ...writer('other', 2, null, 'worker'), agentIdentifier: 'red' },
-      { ...writer('latest', 3, null, 'hold cleared'), agentIdentifier: 'blue' },
+      { ...writer('latest', 3, null, 'hold cleared'), id: 'hold', agentIdentifier: 'blue' },
     ]);
     const handoff = await getProjectHandoff('/fake/project');
     expect(handoff.workstreams.map((w) => w.agent)).toEqual(['blue', 'red']);
@@ -415,7 +439,9 @@ describe('shared task handoff (T14961)', () => {
 
   it('points to omitted handoffs in a budgeted briefing', () => {
     const data = {
-      _withheldFetch: { projectHandoff: 'cleo briefing inject --section projectHandoff' },
+      _withheldFetch: {
+        projectHandoff: 'cleo briefing inject --section projectHandoff --scope=global --full',
+      },
     };
     expect(renderBriefing(data, false)).toContain(data._withheldFetch.projectHandoff);
     expect(renderBriefing(data, true)).toBe('');

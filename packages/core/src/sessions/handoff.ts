@@ -549,37 +549,38 @@ export async function aggregateProjectHandoff(
         ).length > 0
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
-  const taskWriters = new Map<string, Set<string>>();
+  const taskHeads = new Map<string, Session>();
   let sessionsRead = 0;
   for (const { session, handoff, note, continuation } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     let key = workstreamKey(session, handoff);
-    const agent = session.agentHandle?.trim() || session.agentIdentifier?.trim() || null;
     const nextAction =
       typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
         ? handoff.nextAction
         : (continuation?.nextActions[0] ?? null);
     if (key.startsWith('task:')) {
-      // Two global sessions can finish on the same task (T14961). Only the
-      // newest keeps the task key. A writer's older revisions stay retired.
-      const writers = taskWriters.get(key);
-      if (writers) {
-        if (agent && writers.has(agent)) continue;
-        const independent = agent && writers.size > 0;
-        if (agent) writers.add(agent);
-        // With incomplete attribution keep explicit instructions, but let
-        // ordinary snapshots retain their existing replacement semantics.
-        if (!independent && !continuation && !nextAction) continue;
-        key = `session:${session.id}`;
+      // Keep the newest task key. Labels and the scope's chronological chain
+      // cannot establish that a different session superseded this one (T14961).
+      const head = taskHeads.get(key);
+      if (!head) {
+        taskHeads.set(key, session);
       } else {
-        taskWriters.set(key, new Set(agent ? [agent] : []));
+        if (head.id === session.id) continue;
+        // If attribution is incomplete, preserve explicit instructions but
+        // retain legacy replacement for plain snapshots. Only the head counts.
+        const attributed =
+          (head.agentIdentifier || head.agentHandle) &&
+          (session.agentIdentifier || session.agentHandle);
+        if (!attributed && !continuation && !nextAction) continue;
+        key = `session:${session.id}`;
       }
-    } else if (byKey.has(key)) continue;
+    }
+    if (byKey.has(key)) continue;
     byKey.set(key, {
       key,
       sessionId: session.id,
-      agent,
+      agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
       note,
