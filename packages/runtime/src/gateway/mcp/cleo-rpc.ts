@@ -632,6 +632,12 @@ export interface CleoRpcHandlerOptions {
   exposed?: () => OperationDef[];
 }
 
+/** Per-request authorization overrides that preserve the handler's replay caches. */
+export interface CleoRpcHandleOverrides {
+  /** Validate a task/v1 or Nexus mutation grant for this request. */
+  verifyMutationGrant?: MutationGrantVerifier;
+}
+
 /** A host-side `cleo-rpc` handler. */
 export interface CleoRpcHandler {
   /**
@@ -641,7 +647,11 @@ export interface CleoRpcHandler {
    * grant / ticket verifier reports its key set as temporarily unavailable:
    * the caller must retry later rather than refuse or drop the request.
    */
-  handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse>;
+  handle(
+    envelope: unknown,
+    auth: CleoRpcAuth,
+    overrides?: CleoRpcHandleOverrides,
+  ): Promise<CleoRpcResponse>;
   /** Live (unexpired) idempotency entries; for diagnostics and tests. */
   idempotencyEntries(): number;
   /** Live consumed-jti entries (grants + confirm tickets); for diagnostics and tests. */
@@ -891,14 +901,15 @@ export function createCleoRpcHandler(
     req: CleoRpcRequest,
     def: OperationDef,
     replayable: ReadonlySet<string>,
+    verifyMutationGrant: MutationGrantVerifier | undefined,
   ): Promise<false | null | { jti: string; exp: number }> => {
     const grant = req.caller.mutation_grant;
-    if (!grant || !opts.verifyMutationGrant) return false;
+    if (!grant || !verifyMutationGrant) return false;
     const stated = Date.parse(grant.expires_at);
     if (Number.isNaN(stated) || stated <= now()) return false;
     let claims: CleoRpcGrantClaims | null;
     try {
-      claims = await opts.verifyMutationGrant(grant, req);
+      claims = await verifyMutationGrant(grant, req);
     } catch (err) {
       if (isCleoRpcKeySourceUnavailable(err)) throw err;
       return false;
@@ -1033,7 +1044,11 @@ export function createCleoRpcHandler(
       return consumed.size;
     },
 
-    async handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse> {
+    async handle(
+      envelope: unknown,
+      auth: CleoRpcAuth,
+      overrides?: CleoRpcHandleOverrides,
+    ): Promise<CleoRpcResponse> {
       purge();
       // Nothing from an unauthenticated sender is read, echoed or acted on.
       if (
@@ -1264,7 +1279,12 @@ export function createCleoRpcHandler(
 
       let grantUse: null | { jti: string; exp: number } = null;
       if (!c.owner_certified) {
-        const g = await checkGrant(req, def, replayable);
+        const g = await checkGrant(
+          req,
+          def,
+          replayable,
+          overrides?.verifyMutationGrant ?? opts.verifyMutationGrant,
+        );
         if (g === false) {
           // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
           return {

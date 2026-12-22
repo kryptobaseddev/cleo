@@ -44,6 +44,7 @@ export {
   type CleoRpcError,
   type CleoRpcErrorRecord,
   type CleoRpcGrantClaims,
+  type CleoRpcHandleOverrides,
   type CleoRpcHandler,
   type CleoRpcHandlerOptions,
   CleoRpcKeySourceUnavailableError,
@@ -101,6 +102,7 @@ export {
   createCleoRpcSessionResolver,
   describeListenerError,
   isCleoRpcRequestHeader,
+  isTaskV1RequestHeader,
   startCleoRpcHostListener,
 } from './cleo-rpc-listener.js';
 export {
@@ -154,6 +156,16 @@ export {
   type McpServerOptions,
   startMcpServer,
 } from './server.js';
+export {
+  type AgentMbxTaskModule,
+  createTaskV1RpcAdapter,
+  type TaskV1Codec,
+  type TaskV1RpcAdapter,
+  type TaskV1RpcAdapterOptions,
+  type TaskV1RpcInput,
+  type TaskV1RpcReply,
+  taskV1CodecFrom,
+} from './task-v1.js';
 export {
   type GatewayOperationKey,
   MCP_TOOL_PREFIX,

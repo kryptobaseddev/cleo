@@ -42,6 +42,7 @@ import type { CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
   type AgentMbxRpcCoreMailbox,
+  type AgentMbxTaskModule,
   CLEO_RPC_ORG_SLUG,
   type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
@@ -53,12 +54,14 @@ import {
   createNexusHostGrantSource,
   createNexusOrgSenderPolicy,
   createRelayDirectRpcMailbox,
+  createTaskV1RpcAdapter,
   describeListenerError,
   exposedOperations,
   type NexusOrgKeySource,
   type NexusOrgSenderPolicy,
   type RelayDirectKeyPair,
   startCleoRpcHostListener,
+  taskV1CodecFrom,
 } from '@cleocode/runtime/gateway/mcp';
 
 /** G11: the sender wiring of one `cleo cloud listen` host (see {@link createNexusOrgSenderPolicy}). */
@@ -482,7 +485,7 @@ async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
 }
 
 /** The part of the `agentmbx/core` module the listener uses. */
-interface AgentMbxCoreModule {
+interface AgentMbxCoreModule extends AgentMbxTaskModule {
   openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox & {
     close(): void;
   };
@@ -556,6 +559,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const { resolveNexusApiUrl } = await import('@cleocode/core/cloud/nexus-auth.js');
   const cfg = parseCloudListenArgs(args, process.env, resolveNexusApiUrl);
   const core = cfg.relayDirect ? null : await loadAgentMbxCore();
+  let taskModule: AgentMbxTaskModule | null = core;
   const { createCliGatewayHandler } = await import('../../dispatch/adapters/cli.js');
   const store = await import('@cleocode/core/store/session-store');
 
@@ -587,6 +591,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   } else {
     const rd = cfg.relayDirect as CloudListenRelayDirectConfig;
     const relay = await loadAgentMbxRelay();
+    taskModule = relay;
     const hostKey = readKeyPairFile(rd.hostKeyFile);
     const encKey = readKeyPairFile(rd.encKeyFile);
     const signer = relay.hostSigner(hostKey);
@@ -697,6 +702,15 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
+  const taskHandler = taskModule
+    ? createTaskV1RpcAdapter({
+        codec: taskV1CodecFrom(taskModule),
+        handler,
+        expectedOrgId: cfg.orgId,
+        expectedProjectId: cfg.projectId,
+      })
+    : undefined;
+
   const stop = (): void => ac.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
@@ -725,6 +739,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     const listener = startCleoRpcHostListener({
       mailbox,
       handler,
+      taskHandler,
       signal: ac.signal,
       expectedSender: cfg.expectedSender,
       log: writeLog,

@@ -43,6 +43,7 @@ import type {
   CleoRpcOpenedMail,
   CleoRpcReplyInput,
 } from './cleo-rpc-listener.js';
+import type { AgentMbxTaskModule } from './task-v1.js';
 
 /** A pulled relay item (agentmbx/relay PulledItem). */
 export interface RelayDirectPulledItem {
@@ -102,6 +103,8 @@ export interface RelayDirectClient {
       subject: string;
       body: string;
       kind?: string;
+      needs_reply?: boolean;
+      metadata?: Record<string, unknown>;
       in_reply_to?: string | null;
       thread_id?: string;
       project?: string;
@@ -126,7 +129,7 @@ export interface RelayDirectKeyPair {
 }
 
 /** The part of the agentmbx/relay module this adapter uses. */
-export interface AgentMbxRelayModule {
+export interface AgentMbxRelayModule extends AgentMbxTaskModule {
   createStatelessRelayClient(opts: {
     relayUrl: string;
     project: string;
@@ -435,6 +438,7 @@ export function createRelayDirectRpcMailbox(
           },
           opened: {
             body: typeof env.body === 'string' ? env.body : '',
+            envelope: env,
             thread: typeof env.thread === 'string' ? env.thread : null,
             // Only the key relay-cf authenticated (and the envelope signature verified against) counts.
             senderKeyId: sigKey !== null && sigKey === r.sender_fp ? r.sender_fp : null,
@@ -483,7 +487,9 @@ export function createRelayDirectRpcMailbox(
           to: [input.to],
           subject: input.subject ?? '',
           body: input.body,
-          kind: 'reply',
+          kind: input.kind ?? 'reply',
+          needs_reply: input.needsReply ?? false,
+          ...(input.metadata ? { metadata: input.metadata } : {}),
           in_reply_to: input.inReplyTo,
           ...((input.thread ?? req?.opened.thread)
             ? { thread_id: (input.thread ?? req?.opened.thread) as string }

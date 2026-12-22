@@ -64,8 +64,33 @@ export interface AgentMbxRpcMessageRow {
   thread?: string;
 }
 
+interface AgentMbxTaskDraft {
+  from: string;
+  to: string[];
+  subject: string;
+  body: string;
+  kind: string;
+  reply_to: string;
+  thread?: string | null;
+  needs_reply: boolean;
+  metadata: Record<string, unknown>;
+}
+
 /** Structural subset of agentmbx/core `Mailbox` (methods may be sync or async). */
 export interface AgentMbxRpcCoreMailbox {
+  /** Optional signed node path required for task/v1 metadata. */
+  node?: {
+    send(
+      draft: AgentMbxTaskDraft,
+      session?: undefined,
+      owner?: undefined,
+      prebuilt?: undefined,
+      scope?: undefined,
+      once?: { key: string },
+    ): { id: string };
+  };
+  /** Mailbox identity used for a signed task result. */
+  selection?: { as?: string };
   inbox(opts?: {
     all?: boolean;
     limit?: number;
@@ -219,14 +244,44 @@ export function createAgentMbxCoreRpcMailbox(
     },
     async open(id: string): Promise<CleoRpcOpenedMail> {
       const { message } = await mailbox.read(id, { mode: 'full' });
+      let envelope: unknown;
+      try {
+        envelope = JSON.parse(message.envelope);
+      } catch {
+        envelope = undefined;
+      }
       return {
         body: typeof message.body === 'string' ? message.body : '',
         thread: message.thread ?? null,
         senderKeyId: await keyOf(message),
         senderAddress: verifiedCloudSigner(message)?.address ?? null,
+        ...(envelope === undefined ? {} : { envelope }),
       };
     },
     async reply(input: CleoRpcReplyInput): Promise<{ id: string }> {
+      if (input.metadata) {
+        if (!mailbox.node || !mailbox.selection?.as) {
+          throw new Error('task/v1 replies require the signed AgentMBX node');
+        }
+        return mailbox.node.send(
+          {
+            from: mailbox.selection.as,
+            to: [input.to],
+            subject: input.subject ?? '',
+            body: input.body,
+            kind: input.kind ?? 'reply',
+            reply_to: input.inReplyTo,
+            thread: input.thread ?? null,
+            needs_reply: input.needsReply ?? false,
+            metadata: input.metadata,
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { key: input.idempotencyKey.slice(0, MAX_IDEMPOTENCY_KEY) },
+        );
+      }
       const sent = await mailbox.send({
         to: input.to,
         subject: input.subject,

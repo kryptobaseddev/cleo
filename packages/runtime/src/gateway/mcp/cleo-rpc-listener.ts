@@ -54,6 +54,7 @@ import {
   type CleoRpcCaller,
   isCleoRpcKeySourceUnavailable,
 } from './cleo-rpc.js';
+import type { TaskV1RpcAdapter, TaskV1RpcReply } from './task-v1.js';
 
 /** Subject prefix every cleo-rpc request carries (`cleo-rpc/v1 tasks.show`). */
 export const CLEO_RPC_SUBJECT_PREFIX = CLEO_RPC_VERSION + ' ';
@@ -121,6 +122,8 @@ export interface CleoRpcInboxHeader {
 export interface CleoRpcOpenedMail {
   /** The decrypted body (the JSON {@link CleoRpcRequest}). */
   body: string;
+  /** The stored signed envelope for task/v1 validation. */
+  envelope?: unknown;
   /** Thread id to reply on, when the transport has one. */
   thread?: string | null;
   /**
@@ -148,6 +151,12 @@ export interface CleoRpcReplyInput {
   body: string;
   /** Stable per request, so a retried reply is delivered once. */
   idempotencyKey: string;
+  /** Signed task/v1 metadata; ordinary RPC replies omit it. */
+  metadata?: Record<string, unknown>;
+  /** Envelope kind override for task/v1. */
+  kind?: string;
+  /** Whether the task result needs a reply. */
+  needsReply?: boolean;
 }
 
 /**
@@ -238,6 +247,8 @@ export interface CleoRpcHostListenerOptions {
   mailbox: CleoRpcListenerMailbox;
   /** The host handler (`createCleoRpcHandler(gateway, …)`). */
   handler: Pick<CleoRpcHandler, 'handle'>;
+  /** Optional task/v1 handler; without it task/v1 mail remains untouched. */
+  taskHandler?: TaskV1RpcAdapter;
   /** Stops the loop; in-flight requests finish first. */
   signal?: AbortSignal;
   /** Idle poll gap; defaults to {@link CLEO_RPC_LISTENER_DEFAULT_POLL_MS} (min 50 ms). */
@@ -286,6 +297,11 @@ export function isCleoRpcRequestHeader(
     typeof row.from === 'string' &&
     acceptSender(row.from)
   );
+}
+
+/** True when an inbox row uses the AgentMBX task/v1 intent shape. */
+export function isTaskV1RequestHeader(row: CleoRpcInboxHeader): boolean {
+  return row.kind === 'request' && row.subject.startsWith('task/v1 ');
 }
 
 /** A short, single-line, length-capped description of an error (no stack). */
@@ -525,12 +541,26 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       typeof opened.senderKeyId === 'string' && opened.senderKeyId.length > 0
         ? opened.senderKeyId
         : '';
-    let res: CleoRpcResponse;
+    const taskHandler =
+      opts.taskHandler && isTaskV1RequestHeader(row) ? opts.taskHandler : undefined;
+    let taskReply: TaskV1RpcReply | null = null;
+    let res: CleoRpcResponse | null = null;
     try {
-      res = await handler.handle(envelope, {
-        senderKeyId,
-        ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
-      });
+      if (taskHandler) {
+        taskReply = await taskHandler.handle({
+          envelope: opened.envelope,
+          body,
+          auth: {
+            senderKeyId,
+            ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
+          },
+        });
+      } else {
+        res = await handler.handle(envelope, {
+          senderKeyId,
+          ...(senderKeyId ? { senderAddress: opened.senderAddress ?? row.from } : {}),
+        });
+      }
     } catch (err) {
       if (isCleoRpcKeySourceUnavailable(err)) {
         // Not an untrusted sender: the keys that decide it are unavailable.
@@ -555,14 +585,22 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       });
       return 'open-failed';
     }
-    const base = {
-      mailId: row.id,
-      rpcId: res.rpc_id,
-      status: res.status,
-      ...('tool' in res && typeof res.tool === 'string' ? { tool: res.tool } : {}),
-      ...('reason' in res && typeof res.reason === 'string' ? { reason: res.reason } : {}),
-    };
-    if (res.rpc_id === null) {
+    const base = taskHandler
+      ? {
+          mailId: row.id,
+          rpcId: row.id,
+          status: taskReply?.metadata.task.stage ?? 'refused',
+          tool: taskReply ? `task.${taskReply.metadata.task.op}` : 'task',
+          ...(taskReply?.metadata.task.code ? { reason: taskReply.metadata.task.code } : {}),
+        }
+      : {
+          mailId: row.id,
+          rpcId: res!.rpc_id,
+          status: res!.status,
+          ...('tool' in res! && typeof res!.tool === 'string' ? { tool: res!.tool } : {}),
+          ...('reason' in res! && typeof res!.reason === 'string' ? { reason: res!.reason } : {}),
+        };
+    if (taskHandler ? taskReply === null : res!.rpc_id === null) {
       // Unauthenticated sender or unparseable envelope: nothing to correlate a
       // reply with, and replying would reflect forged mail. Ack and drop.
       try {
@@ -577,12 +615,12 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       log({ level: 'warn', event: 'rpc.dropped', ...base, durationMs: now() - started });
       return 'dropped';
     }
-    let out: CleoRpcResponse = res;
-    let replyBody = JSON.stringify(res);
+    let out = res;
+    let replyBody = taskHandler ? taskReply!.body : JSON.stringify(res);
     const bytes = Buffer.byteLength(replyBody, 'utf8');
-    if (bytes > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
+    if (!taskHandler && bytes > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
       // The relay refuses it for good; retrying would block the batch forever (T14886).
-      out = cleoRpcResponseTooLarge({ ...res, rpc_id: res.rpc_id }, bytes);
+      out = cleoRpcResponseTooLarge({ ...res!, rpc_id: res!.rpc_id! }, bytes);
       replyBody = JSON.stringify(out);
       stats.oversizedReplies += 1;
       log({ level: 'warn', event: 'rpc.reply-oversized', ...base, responseBytes: bytes });
@@ -592,9 +630,16 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         to: row.from,
         inReplyTo: row.id,
         thread: opened.thread ?? null,
-        subject: replySubject(out),
+        subject: taskHandler ? taskReply!.subject : replySubject(out!),
         body: replyBody,
-        idempotencyKey: 'cleo-rpc-reply:' + row.id,
+        idempotencyKey: taskHandler ? taskReply!.idempotencyKey : 'cleo-rpc-reply:' + row.id,
+        ...(taskHandler
+          ? {
+              metadata: taskReply!.metadata,
+              kind: taskReply!.kind,
+              needsReply: taskReply!.needsReply,
+            }
+          : {}),
       });
     } catch (err) {
       if (isNonRetryableReplyError(err)) {
@@ -695,7 +740,10 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           for (const row of list) {
             if (!row || typeof row.id !== 'string' || inFlight.has(row.id)) continue;
             if (work.some((w) => w.id === row.id)) continue;
-            if (!isCleoRpcRequestHeader(row, accept)) {
+            if (
+              !(opts.taskHandler && isTaskV1RequestHeader(row)) &&
+              !isCleoRpcRequestHeader(row, accept)
+            ) {
               if (!skippedIds.has(row.id)) {
                 if (skippedIds.size >= 450) skippedIds.clear();
                 skippedIds.add(row.id);

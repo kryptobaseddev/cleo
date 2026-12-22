@@ -1993,6 +1993,8 @@ export interface TasksClaimParams {
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the claim when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
 }
 /**
  * Result of `tasks.claim` — the lease now held.

@@ -822,7 +822,7 @@ describe('agentmbx/core adapter', () => {
     expect(await box.list({ limit: 5 })).toEqual([
       { id: 'm1', from: NEXUS, subject: 'cleo-rpc/v1 tasks.show', kind: 'request' },
     ]);
-    expect(await box.open('m1')).toEqual({
+    expect(await box.open('m1')).toMatchObject({
       body: '{}',
       thread: 't1',
       senderKeyId: KID,

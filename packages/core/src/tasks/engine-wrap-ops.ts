@@ -507,7 +507,11 @@ export async function taskClaim(
     }
     const acc = await getTaskAccessor(projectRoot);
     const mode = params.renew ? 'renew' : claimModeFor(params);
-    const claim = await acc.claimTask(taskId, { ...claimant, mode });
+    const claim = await acc.claimTask(taskId, {
+      ...claimant,
+      mode,
+      ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
+    });
     if (!claim) return engineError('E_INTERNAL', `Claim on ${taskId} returned no lease`);
     return engineSuccess({ taskId, agentId: claim.agentId, claim });
   } catch (err: unknown) {

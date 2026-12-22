@@ -186,6 +186,14 @@
       "types": "./dist/memory/index.d.ts",
       "import": "./dist/memory/index.js"
     },
+    "./task-v1": {
+      "types": "./dist/task-v1.d.ts",
+      "import": "./dist/task-v1.js"
+    },
+    "./task-v1.js": {
+      "types": "./dist/task-v1.d.ts",
+      "import": "./dist/task-v1.js"
+    },
     "./tasks": {
       "types": "./dist/tasks/index.d.ts",
       "import": "./dist/tasks/index.js"

@@ -4546,6 +4546,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: "Take over another session's LIVE lease (audited)",
       },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description: 'Reject the claim when its retained generation differs (task/v1 fencing)',
+      },
     ],
     mcpExposed: true,
   },
