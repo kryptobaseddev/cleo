@@ -10,6 +10,12 @@ import type {
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
 import {
+  type TaskV1LedgerEffect,
+  type TaskV1LedgerResult,
+  withTaskV1LedgerEffect,
+} from '@cleocode/core/store/task-operation-results.js';
+import {
+  CLEO_RPC_VERSION,
   type CleoRpcAuth,
   type CleoRpcGrantClaims,
   type CleoRpcHandler,
@@ -127,6 +133,14 @@ export interface TaskV1RpcInput {
 /** A task/v1 result ready to seal and send by the mailbox adapter. */
 export type TaskV1RpcReply = TaskV1ResultMessage;
 
+/** Non-final outcome: the ledger has no recoverable result yet, so redelivery must retry later. */
+export class TaskV1PendingError extends Error {
+  constructor() {
+    super('task/v1 operation result is still pending');
+    this.name = 'TaskV1PendingError';
+  }
+}
+
 /** A task/v1 message handler backed by CLEO's canonical RPC handler. */
 export interface TaskV1RpcAdapter {
   /** Map one intent to CLEO and return its result; null means do not answer forged input. */
@@ -139,6 +153,11 @@ export interface TaskV1ReplayStore {
   get(key: string): Promise<{ fingerprint: string; result: TaskV1RpcReply } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Recover the canonical dispatch result for an envelope id, if its audit receipt exists. */
+  getLedgerResult(
+    requestId: string,
+    effect?: TaskV1LedgerEffect,
+  ): Promise<TaskV1LedgerResult | null>;
   /** Atomically reserve a single-use grant before dispatch. */
   begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
@@ -245,6 +264,7 @@ function operationFor(
   codec: TaskV1Codec,
   task: TaskV1Meta,
   body: string,
+  actorAddress: string,
 ): TaskV1Operation | { code: string } {
   const epoch = task.epoch;
   if (
@@ -367,7 +387,10 @@ function operationFor(
         },
       };
     case 'handoff': {
-      if (!/^[a-z0-9][a-z0-9-]{1,39}@[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(task.to ?? '')) {
+      if (
+        task.to === actorAddress ||
+        !/^[a-z0-9][a-z0-9-]{1,39}@[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(task.to ?? '')
+      ) {
         return { code: 'E_TASK_OP_UNSUPPORTED' };
       }
       const reservationUntil = new Date(
@@ -729,7 +752,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (task.project !== undefined && task.project !== expectedTaskProject) {
         return respond('refused', 'E_PROJECT_MISMATCH');
       }
-      const mapped = operationFor(codec, task, input.body);
+      const mapped = operationFor(codec, task, input.body, actor.address);
       if ('code' in mapped) {
         const result = refusedResult(task, mapped.code);
         const metadata = codec.buildMetadata(result);
@@ -799,51 +822,26 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
             : 'E_TASK_IDEMPOTENCY_CONFLICT',
         );
       };
-      if (replayStore) {
-        const cached = await replayStore.get(key);
-        if (cached) {
-          if (cached.fingerprint !== fingerprint) {
-            return respond('refused', 'E_TASK_IDEMPOTENCY_CONFLICT');
-          }
-          return cached.result;
+      const finalize = (response: CleoRpcResponse): TaskV1RpcReply => {
+        const applied = appliedResult(task, response, actor);
+        if (applied) {
+          const metadata = codec.buildMetadata(applied);
+          return {
+            body:
+              task.op === 'handoff' && typeof mapped.params.reserveUntil === 'string'
+                ? `CLEO handoff applied: released; reserved for ${task.to} until ${mapped.params.reserveUntil}`
+                : `CLEO ${task.op} applied`,
+            metadata,
+            subject: codec.subject(applied),
+            kind: codec.envelopeKind(applied).kind,
+            needsReply: codec.envelopeKind(applied).needs_reply,
+            idempotencyKey: codec.idempotencyKey(applied),
+          };
         }
-        if (await replayStore.getByGrantJti(claims.jti)) {
-          return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
-        }
-        try {
-          const started = await replayStore.begin(pending);
-          if (started === 'exists') {
-            const current = await replayStore.get(key);
-            return current?.result ?? respond('refused', 'E_TASK_IN_PROGRESS');
-          }
-        } catch (error) {
-          const refusal = replayRefusal(error);
-          if (refusal) return refusal;
-          throw error;
-        }
-      }
-      const response = await withoutTaskV1Projection(() => handler.handle(request, input.auth));
-      let reply: TaskV1RpcReply | null = null;
-      const applied = appliedResult(task, response, actor);
-      if (applied) {
-        const metadata = codec.buildMetadata(applied);
-        reply = {
-          body:
-            task.op === 'handoff' && typeof mapped.params.reserveUntil === 'string'
-              ? `CLEO handoff applied: released; reserved for ${task.to} until ${mapped.params.reserveUntil}`
-              : `CLEO ${task.op} applied`,
-          metadata,
-          subject: codec.subject(applied),
-          kind: codec.envelopeKind(applied).kind,
-          needsReply: codec.envelopeKind(applied).needs_reply,
-          idempotencyKey: codec.idempotencyKey(applied),
-        };
-      }
-      if (reply === null) {
         const code = resultCode(response);
         const result = { ...commonResult(task, 'refused', code) };
         const metadata = codec.buildMetadata(result);
-        reply = {
+        return {
           body: resultMessage(response),
           metadata,
           subject: codec.subject(result),
@@ -851,22 +849,92 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           needsReply: codec.envelopeKind(result).needs_reply,
           idempotencyKey: codec.idempotencyKey(result),
         };
-      }
-      if (replayStore) {
-        const stored: TaskV1StoredResult = {
-          ...pending,
-          result: reply,
-          updatedAt: new Date().toISOString(),
-        };
+      };
+      const persistFinal = async (reply: TaskV1RpcReply): Promise<TaskV1RpcReply> => {
+        if (!replayStore) return reply;
         try {
-          await replayStore.put(stored);
+          await replayStore.put({
+            ...pending,
+            result: reply,
+            updatedAt: new Date().toISOString(),
+          });
+          return reply;
+        } catch (error) {
+          const refusal = replayRefusal(error);
+          if (refusal) return refusal;
+          throw error;
+        }
+      };
+      const reconcile = async (cached: {
+        fingerprint: string;
+        result: TaskV1RpcReply;
+      }): Promise<TaskV1RpcReply> => {
+        if (cached.fingerprint !== fingerprint) {
+          return respond('refused', 'E_TASK_IDEMPOTENCY_CONFLICT');
+        }
+        if (
+          cached.result.metadata.task.stage !== 'refused' ||
+          cached.result.metadata.task.code !== 'E_TASK_IN_PROGRESS'
+        ) {
+          return cached.result;
+        }
+        if (!replayStore) throw new TaskV1PendingError();
+        const recovered = await replayStore.getLedgerResult(id, {
+          key,
+          task,
+          actorAddress: actor.address,
+          createdAt: now,
+          params: mapped.params,
+        });
+        if (!recovered) throw new TaskV1PendingError();
+        const response: CleoRpcResponse = {
+          version: CLEO_RPC_VERSION,
+          status: 'ok',
+          rpc_id: id,
+          tool: `cleo_${mapped.domain}_${mapped.operation.replaceAll('.', '_')}`,
+          replayed: true,
+          response: {
+            meta: {
+              gateway: mapped.gateway,
+              domain: mapped.domain,
+              operation: mapped.operation,
+              timestamp: new Date().toISOString(),
+              duration_ms: 0,
+              source: 'mcp',
+              requestId: id,
+            },
+            success: recovered.success,
+            ...(recovered.data !== undefined ? { data: recovered.data } : {}),
+            ...(recovered.error ? { error: recovered.error } : {}),
+          },
+        };
+        const reply = finalize(response);
+        if (reply.metadata.task.code === 'E_TASK_RESULT_INVALID') throw new TaskV1PendingError();
+        return persistFinal(reply);
+      };
+      if (replayStore) {
+        const cached = await replayStore.get(key);
+        if (cached) return reconcile(cached);
+        if (await replayStore.getByGrantJti(claims.jti)) {
+          return respond('refused', 'E_TASK_AUTHORIZATION_REQUIRED');
+        }
+        try {
+          const started = await replayStore.begin(pending);
+          if (started === 'exists') {
+            const current = await replayStore.get(key);
+            if (current) return reconcile(current);
+            throw new TaskV1PendingError();
+          }
         } catch (error) {
           const refusal = replayRefusal(error);
           if (refusal) return refusal;
           throw error;
         }
       }
-      return reply;
+      const response = await withTaskV1LedgerEffect(key, () =>
+        withoutTaskV1Projection(() => handler.handle(request, input.auth)),
+      );
+      return persistFinal(finalize(response));
     },
   };
 }

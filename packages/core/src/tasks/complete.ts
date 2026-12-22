@@ -569,8 +569,8 @@ export async function completeTask(
         {},
         {
           claim: {
-            sessionId: null,
-            mode: 'force',
+            sessionId: await resolveBoundSessionId(completionRoot),
+            mode: 'release',
             now: new Date().toISOString(),
             expectedEpoch: options.expectedEpoch,
           },
@@ -1156,8 +1156,8 @@ export async function completeTask(
             {},
             {
               claim: {
-                sessionId: null,
-                mode: 'force',
+                sessionId: await resolveBoundSessionId(completionRoot),
+                mode: 'release',
                 now: new Date().toISOString(),
                 expectedEpoch: options.expectedEpoch,
               },

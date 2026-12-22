@@ -134,18 +134,17 @@ async function writeToSqlite(
       source: entry.metadata.source,
       gateway: entry.metadata.gateway ?? null,
       errorMessage: entry.error ? redactJsonText(entry.error) : null,
-      afterJson:
-        typeof entry.params['idempotencyKey'] === 'string' && response
-          ? redactJsonText(
-              JSON.stringify({
-                success: response.success,
-                ...(response.data !== undefined ? { data: response.data } : {}),
-                ...(response.page !== undefined ? { page: response.page } : {}),
-                ...(response.partial !== undefined ? { partial: response.partial } : {}),
-                ...(response.error !== undefined ? { error: response.error } : {}),
-              }),
-            )
-          : null,
+      afterJson: response
+        ? redactJsonText(
+            JSON.stringify({
+              success: response.success,
+              ...(response.data !== undefined ? { data: response.data } : {}),
+              ...(response.page !== undefined ? { page: response.page } : {}),
+              ...(response.partial !== undefined ? { partial: response.partial } : {}),
+              ...(response.error !== undefined ? { error: response.error } : {}),
+            }),
+          )
+        : null,
       // Project correlation (T5337)
       projectHash: resolveProjectHash(),
     };

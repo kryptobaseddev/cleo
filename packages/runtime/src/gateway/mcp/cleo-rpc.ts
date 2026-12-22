@@ -1296,7 +1296,10 @@ export function createCleoRpcHandler(
       // host create a session) and before any jti is consumed.
       const session = await sessionFor(req, opKey, auth);
       const sessionId = session.id;
-      if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
+      const epochBound =
+        req.params.expectedEpoch !== undefined &&
+        (opKey === 'tasks.complete' || opKey === 'tasks.add-batch');
+      if ((sessionBound.has(opKey) || epochBound || session.stale) && !sessionId) return unbound();
 
       // Authorized: replay a cached result (re-read, since the checks above
       // awaited and a concurrent twin may have run meanwhile). Nothing new is

@@ -27,6 +27,7 @@
 
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import type { DataAccessor } from '../store/data-accessor.js';
+import { resolveBoundSessionId } from '../store/session-store.js';
 import { parseAcceptanceCriteria } from './acceptance-input.js';
 import { type AddTaskOptions, type AddTaskResult, addTask } from './add.js';
 
@@ -205,8 +206,8 @@ export async function addBatchTasks(
         {},
         {
           claim: {
-            sessionId: null,
-            mode: 'force',
+            sessionId: await resolveBoundSessionId(cwd),
+            mode: 'release',
             now: new Date().toISOString(),
             expectedEpoch: opts.expectedEpoch,
           },

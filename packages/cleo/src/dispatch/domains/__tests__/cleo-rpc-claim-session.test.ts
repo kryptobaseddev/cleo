@@ -150,6 +150,12 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       completeTask({ taskId: 'T001', expectedEpoch: 1 }, env.tempDir, env.accessor),
     ).rejects.toMatchObject({ code: 35 });
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
+    vi.stubEnv('CLEO_SESSION_ID', SES_REMOTE);
+    await expect(
+      completeTask({ taskId: 'T001', expectedEpoch: 2 }, env.tempDir, env.accessor),
+    ).rejects.toMatchObject({ code: 35 });
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
+    vi.stubEnv('CLEO_SESSION_ID', SES_HOST);
     const completed = await completeTask(
       { taskId: 'T001', expectedEpoch: 2 },
       env.tempDir,

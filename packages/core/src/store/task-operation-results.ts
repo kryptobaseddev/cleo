@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DispatchResponse } from '@cleocode/contracts/gateway';
 import type {
   TaskV1Meta,
   TaskV1ResultMessage,
@@ -10,12 +12,62 @@ import { bindTasksDomain } from './sqlite.js';
 import { runWithWriteActorOp } from './sync/write-actor.js';
 import { withWriteRetry } from './with-retry.js';
 
+/** Canonical result recovered from CLEO's dispatch audit for one envelope id. */
+export type TaskV1LedgerResult = Pick<DispatchResponse, 'success' | 'data' | 'error'>;
+
+/** Verified operation identity used to recover a crash before dispatch-audit persistence. */
+export interface TaskV1LedgerEffect {
+  /** Durable operation key reserved before dispatch. */
+  key: string;
+  /** Signed task/v1 intent whose effect may have committed. */
+  task: TaskV1Meta;
+  /** Verified full sender address. */
+  actorAddress: string;
+  /** Instant before canonical dispatch began. */
+  createdAt: string;
+  /** Canonical CLEO parameters mapped from the sealed intent. */
+  params: Record<string, unknown>;
+}
+
+const ledgerEffectScope = new AsyncLocalStorage<string>();
+
+/** Run a canonical dispatch with its authenticated task/v1 operation key. */
+export function withTaskV1LedgerEffect<T>(key: string, work: () => T): T {
+  return ledgerEffectScope.run(key, work);
+}
+
+/** Whether this dispatch carries an authenticated task/v1 operation key. */
+export function hasTaskV1LedgerEffect(): boolean {
+  return ledgerEffectScope.getStore() !== undefined;
+}
+
+/** Mark the current task/v1 operation applied in the mutation's own transaction. */
+export function markTaskV1LedgerApplied(native: DatabaseSync): void {
+  const key = ledgerEffectScope.getStore();
+  if (!key) return;
+  const changed = native
+    .prepare(
+      `UPDATE tasks_task_operation_results SET ledger_applied_at = ?
+       WHERE key = ? AND ledger_applied_at IS NULL`,
+    )
+    .run(new Date().toISOString(), key);
+  if (Number(changed.changes) !== 1) {
+    // @sync-invariant task.operation.idempotency-conflict the operation must be reserved before its atomic ledger write
+    throw new Error('Task/v1 durable operation result is missing before the ledger write');
+  }
+}
+
 /** Durable replay operations for one project store. */
 export interface TaskV1ReplayStore {
   /** Read one unexpired result, or null when absent or expired. */
   get(key: string): Promise<{ fingerprint: string; result: TaskV1ResultMessage } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Recover the canonical dispatch result for an envelope id, if its audit receipt exists. */
+  getLedgerResult(
+    requestId: string,
+    effect?: TaskV1LedgerEffect,
+  ): Promise<TaskV1LedgerResult | null>;
   /** Atomically reserve a single-use grant before dispatch. */
   begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
@@ -133,6 +185,223 @@ async function writeResult(
   }
 }
 
+interface TaskStateRow {
+  id: string;
+  title: string;
+  status: string;
+  parent_id: string | null;
+  created_at: string | null;
+  claimed_by_agent: string | null;
+  claimed_by_session: string | null;
+  lease_expires_at: string | null;
+  claim_epoch: number;
+}
+
+interface AuditEffectRow {
+  after_json: string | null;
+  details_json: string | null;
+}
+
+function jsonObject(value: string | null): Record<string, unknown> | null {
+  if (value === null) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function claimResult(taskId: string, value: Record<string, unknown>): TaskV1LedgerResult | null {
+  const agentId = value.agentId;
+  const sessionId = value.sessionId;
+  const leaseExpiresAt = value.leaseExpiresAt;
+  const epoch = value.epoch;
+  if (
+    typeof agentId !== 'string' ||
+    typeof sessionId !== 'string' ||
+    typeof leaseExpiresAt !== 'string' ||
+    typeof epoch !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    success: true,
+    data: {
+      taskId,
+      agentId,
+      claim: { agentId, sessionId, leaseExpiresAt, epoch },
+    },
+  };
+}
+
+function taskState(native: DatabaseSync, taskId: string): TaskStateRow | null {
+  const row = native
+    .prepare(
+      `SELECT id, title, status, parent_id, created_at, claimed_by_agent, claimed_by_session,
+              lease_expires_at, claim_epoch
+       FROM tasks_tasks WHERE id = ?`,
+    )
+    .get(taskId) as TaskStateRow | undefined;
+  return row ?? null;
+}
+
+function auditEffect(
+  native: DatabaseSync,
+  taskId: string,
+  actions: readonly string[],
+  createdAt: string,
+  actorAddress?: string,
+): Record<string, unknown> | null {
+  const placeholders = actions.map(() => '?').join(', ');
+  const row = native
+    .prepare(
+      `SELECT after_json, details_json FROM tasks_audit_log
+       WHERE task_id = ? AND action IN (${placeholders}) AND timestamp >= ?
+         ${actorAddress === undefined ? '' : 'AND actor = ?'}
+       ORDER BY timestamp ASC, id ASC LIMIT 1`,
+    )
+    .get(
+      ...(actorAddress === undefined
+        ? [taskId, ...actions, createdAt]
+        : [taskId, ...actions, createdAt, actorAddress]),
+    ) as AuditEffectRow | undefined;
+  return jsonObject(row?.after_json ?? null) ?? jsonObject(row?.details_json ?? null);
+}
+
+function recoverTaskEffect(
+  native: DatabaseSync,
+  effect: TaskV1LedgerEffect,
+): TaskV1LedgerResult | null {
+  const applied = native
+    .prepare(
+      'SELECT 1 AS applied FROM tasks_task_operation_results WHERE key = ? AND ledger_applied_at IS NOT NULL',
+    )
+    .get(effect.key);
+  if (!applied) return null;
+  const { task, actorAddress, createdAt, params } = effect;
+  const current = taskState(native, task.task);
+  if (task.op === 'claim' || task.op === 'progress') {
+    if (
+      current?.claimed_by_agent === actorAddress &&
+      current.claimed_by_session !== null &&
+      current.lease_expires_at !== null &&
+      current.claim_epoch >= (task.epoch ?? 0)
+    ) {
+      return claimResult(task.task, {
+        agentId: current.claimed_by_agent,
+        sessionId: current.claimed_by_session,
+        leaseExpiresAt: current.lease_expires_at,
+        epoch: current.claim_epoch,
+      });
+    }
+    const audit = auditEffect(
+      native,
+      task.task,
+      ['task_claimed', 'task_claim_handoff', 'task_claim_takeover'],
+      createdAt,
+      actorAddress,
+    );
+    if (
+      audit &&
+      audit.agentId === actorAddress &&
+      typeof audit.epoch === 'number' &&
+      audit.epoch >= (task.epoch ?? 0)
+    ) {
+      return claimResult(task.task, audit);
+    }
+    return null;
+  }
+
+  if (task.op === 'release' || task.op === 'handoff') {
+    if (
+      current &&
+      current.claimed_by_session === null &&
+      current.claim_epoch === (task.epoch ?? current.claim_epoch)
+    ) {
+      return { success: true, data: { taskId: task.task, released: true } };
+    }
+    const audit = auditEffect(
+      native,
+      task.task,
+      ['task_claim_released', 'task_claim_handoff', 'task_claim_force_release'],
+      createdAt,
+      actorAddress,
+    );
+    return audit ? { success: true, data: { taskId: task.task, released: true } } : null;
+  }
+
+  if (task.op === 'block' || task.op === 'unblock') {
+    if (
+      current &&
+      (task.op === 'block' ? current.status === 'blocked' : current.status !== 'blocked')
+    ) {
+      return { success: true, data: { task: { id: current.id, status: current.status } } };
+    }
+    return null;
+  }
+
+  if (task.op === 'done') {
+    if (current?.status === 'done') {
+      return { success: true, data: { task: { id: current.id, status: 'done' } } };
+    }
+    const audit = auditEffect(native, task.task, ['task_completed'], createdAt);
+    return audit ? { success: true, data: { task: { id: task.task, status: 'done' } } } : null;
+  }
+
+  if (task.op === 'decompose') {
+    const specs = Array.isArray(params.tasks) ? params.tasks : [];
+    const titles = specs.map((spec) =>
+      isRecord(spec) && typeof spec.title === 'string' ? spec.title : null,
+    );
+    if (titles.length === 0 || titles.some((title) => title === null)) return null;
+    const expectedTitles = new Set(titles as string[]);
+    const children = native
+      .prepare(
+        `SELECT id, title, status, parent_id, created_at, claimed_by_agent, claimed_by_session,
+                lease_expires_at, claim_epoch
+         FROM tasks_tasks WHERE parent_id = ? AND created_at >= ? ORDER BY created_at, id`,
+      )
+      .all(task.task, createdAt)
+      .map((row) => ({
+        id: String(row.id),
+        title: String(row.title),
+        status: String(row.status),
+        parent_id: row.parent_id === null ? null : String(row.parent_id),
+        created_at: row.created_at === null ? null : String(row.created_at),
+        claimed_by_agent: row.claimed_by_agent === null ? null : String(row.claimed_by_agent),
+        claimed_by_session: row.claimed_by_session === null ? null : String(row.claimed_by_session),
+        lease_expires_at: row.lease_expires_at === null ? null : String(row.lease_expires_at),
+        claim_epoch: Number(row.claim_epoch),
+      }));
+    const created = children.filter((child) => expectedTitles.has(child.title));
+    if (created.length !== titles.length) return null;
+    return {
+      success: true,
+      data: {
+        tasks: created.map((child) => ({
+          task: { id: child.id, title: child.title, status: child.status, parentId: task.task },
+        })),
+      },
+    };
+  }
+
+  if (task.op === 'verdict') {
+    const audit = auditEffect(native, task.task, ['review.verdict'], createdAt, actorAddress);
+    if (
+      audit &&
+      audit.prNumber === params.prNumber &&
+      audit.ac === params.ac &&
+      audit.verdict === params.verdict &&
+      audit.packetSha256 === params.packetSha256 &&
+      typeof audit.headSha === 'string'
+    ) {
+      return { success: true, data: audit };
+    }
+  }
+  return null;
+}
+
 /** Create the canonical durable replay store for task/v1 operation results. */
 export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore {
   return {
@@ -152,6 +421,34 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         .prepare('SELECT key, fingerprint FROM tasks_task_operation_results WHERE grant_jti = ?')
         .get(jti) as { key: string; fingerprint: string } | undefined;
       return row ?? null;
+    },
+    async getLedgerResult(requestId, effect) {
+      const { native } = await bindTasksDomain(projectRoot);
+      const row = native
+        .prepare(
+          `SELECT after_json FROM tasks_audit_log
+           WHERE request_id = ? AND after_json IS NOT NULL
+           ORDER BY timestamp DESC LIMIT 1`,
+        )
+        .get(requestId) as { after_json: string } | undefined;
+      if (!row) return effect ? recoverTaskEffect(native, effect) : null;
+      const parsed = JSON.parse(row.after_json) as unknown;
+      if (!isRecord(parsed) || typeof parsed.success !== 'boolean') {
+        // @sync-invariant none:input-shape malformed audit JSON cannot be replayed as a ledger result
+        throw new TypeError('stored dispatch audit result is malformed');
+      }
+      return {
+        success: parsed.success,
+        ...(parsed.data !== undefined ? { data: parsed.data } : {}),
+        ...(isRecord(parsed.error) && typeof parsed.error.code === 'string'
+          ? {
+              error: {
+                code: parsed.error.code,
+                message: typeof parsed.error.message === 'string' ? parsed.error.message : '',
+              },
+            }
+          : {}),
+      };
     },
     async begin(result) {
       const { native } = await bindTasksDomain(projectRoot);

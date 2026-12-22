@@ -54,7 +54,7 @@ import {
   type CleoRpcCaller,
   isCleoRpcKeySourceUnavailable,
 } from './cleo-rpc.js';
-import type { TaskV1RpcAdapter, TaskV1RpcReply } from './task-v1.js';
+import { TaskV1PendingError, type TaskV1RpcAdapter, type TaskV1RpcReply } from './task-v1.js';
 
 /** Subject prefix every cleo-rpc request carries (`cleo-rpc/v1 tasks.show`). */
 export const CLEO_RPC_SUBJECT_PREFIX = CLEO_RPC_VERSION + ' ';
@@ -568,6 +568,11 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         });
       }
     } catch (err) {
+      if (err instanceof TaskV1PendingError) {
+        stats.deferred += 1;
+        log({ level: 'info', event: 'rpc.task-pending', mailId: row.id });
+        return 'deferred';
+      }
       if (isCleoRpcKeySourceUnavailable(err)) {
         // Not an untrusted sender: the keys that decide it are unavailable.
         // Leave the mail unacked, send nothing, and let the loop back off.

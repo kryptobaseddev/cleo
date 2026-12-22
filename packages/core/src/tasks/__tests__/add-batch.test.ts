@@ -15,7 +15,11 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sagaCreate } from '../../sagas/create.js';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
@@ -72,6 +76,7 @@ describe('addBatchTasks', () => {
 
   afterEach(async () => {
     delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_SESSION_ID'];
     resetDbState();
     await env.cleanup();
   });
@@ -515,6 +520,8 @@ describe('addBatchTasks', () => {
   });
 
   it('fences child creation to the parent claim generation', async () => {
+    await bindTestSession(env, 'ses_a');
+    await bindTestSession(env, 'ses_b');
     const parent = await addBatchTasks(
       { tasks: [{ title: 'Epoch parent', type: 'epic', skipContainmentInvariant: true }] },
       accessor,
@@ -540,6 +547,20 @@ describe('addBatchTasks', () => {
       ),
     ).rejects.toMatchObject({ code: 35 });
     expect(await accessor.getChildren(parentId)).toEqual([]);
+    process.env['CLEO_SESSION_ID'] = 'ses_a';
+    await expect(
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Another holder must not create a child' }],
+          defaultParent: parentId,
+          expectedEpoch: 2,
+        },
+        accessor,
+        env.tempDir,
+      ),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(await accessor.getChildren(parentId)).toEqual([]);
+    process.env['CLEO_SESSION_ID'] = 'ses_b';
     const current = await addBatchTasks(
       {
         tasks: [{ title: 'Current child' }],

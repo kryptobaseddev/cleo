@@ -3082,6 +3082,14 @@ async function createOwnedSqliteDataAccessor(
             guard?.baseline,
           );
         }
+        if (claimGuard) {
+          // @sync-side-effect task.operation.idempotency-conflict the operation's applied marker commits with its guarded write
+          const nativeDb = getNativeTasksDb(cwd);
+          if (nativeDb) {
+            const { markTaskV1LedgerApplied } = await import('./task-operation-results.js');
+            markTaskV1LedgerApplied(nativeDb);
+          }
+        }
         if (fields.labelsJson !== undefined) {
           await updateTaskLabels(db, taskId, parseLabels(fields.labelsJson));
         }

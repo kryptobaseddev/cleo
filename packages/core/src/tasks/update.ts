@@ -30,6 +30,7 @@ import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { resolveBoundSessionId } from '../store/session-store.js';
 import { assertTaskVersion, nextTaskVersion } from '../store/task-version.js';
 import { enforceAcceptanceImmutability } from './ac-immutability.js';
 import { applyAcPlan, planAcUpdate, rebuildChildProjectionAc } from './ac-table.js';
@@ -874,8 +875,8 @@ export async function updateTask(
         {},
         {
           claim: {
-            sessionId: null,
-            mode: 'force',
+            sessionId: await resolveBoundSessionId(cwd),
+            mode: 'release',
             now: new Date().toISOString(),
             expectedEpoch: options.expectedEpoch,
           },

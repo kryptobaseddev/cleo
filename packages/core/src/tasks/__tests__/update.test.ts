@@ -51,6 +51,7 @@ describe('updateTask', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_SESSION_ID'];
     resetDbState();
     await env.cleanup();
   });
@@ -1259,6 +1260,8 @@ describe('updateTask', () => {
 
   describe('claim epoch fencing', () => {
     it('rejects a stale update and applies the current generation', async () => {
+      await bindTestSession(env, 'ses_a');
+      await bindTestSession(env, 'ses_b');
       await seedTasks(accessor, [
         {
           id: 'T001',
@@ -1282,6 +1285,15 @@ describe('updateTask', () => {
       expect(stale.success).toBe(false);
       if (stale.success) throw new Error('stale update unexpectedly succeeded');
       expect(stale.error.code).toBe('E_TASK_CLAIMED');
+      process.env['CLEO_SESSION_ID'] = 'ses_a';
+      const otherHolder = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'another holder must not update',
+        expectedEpoch: 2,
+      });
+      expect(otherHolder.success).toBe(false);
+      if (otherHolder.success) throw new Error('another holder unexpectedly succeeded');
+      expect(otherHolder.error.code).toBe('E_TASK_CLAIMED');
+      process.env['CLEO_SESSION_ID'] = 'ses_b';
       const current = await taskUpdate(env.tempDir, 'T001', {
         notes: 'current progress',
         expectedEpoch: 2,

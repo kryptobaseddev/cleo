@@ -165,6 +165,7 @@ export {
   isTaskV1ProjectionSuppressed,
   projectTaskV1Result,
   type TaskV1Codec,
+  TaskV1PendingError,
   type TaskV1ReplayStore,
   type TaskV1RpcAdapter,
   type TaskV1RpcAdapterOptions,

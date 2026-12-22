@@ -1877,6 +1877,28 @@ describe('B1: check.gate.set refuses host-executing evidence over cleo-rpc', () 
   });
 });
 
+describe('task/v1 epoch-fenced operations require the caller session', () => {
+  it.each([
+    ['tasks.complete', { taskId: 'T1', expectedEpoch: 1 }],
+    [
+      'tasks.add-batch',
+      {
+        defaultParent: 'T1',
+        tasks: [{ title: 'child' }],
+        expectedEpoch: 1,
+      },
+    ],
+  ])('%s with expectedEpoch and no resolvable session is refused', async (op, params) => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      req({ gateway: 'mutate', domain: 'tasks', operation: op.slice(op.indexOf('.') + 1), params }),
+      AUTH,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'session-unbound' });
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('B2a: tasks.update binds the caller session, including status:active', () => {
   it.each([
     ['status active', { taskId: 'T1', status: 'active' }],

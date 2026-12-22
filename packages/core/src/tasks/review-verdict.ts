@@ -1195,7 +1195,8 @@ export async function recordReviewVerdict(
     details: verdict,
   };
   const expectedEpoch = input.expectedEpoch;
-  if (expectedEpoch === undefined) {
+  const { hasTaskV1LedgerEffect } = await import('../store/task-operation-results.js');
+  if (expectedEpoch === undefined && !hasTaskV1LedgerEffect()) {
     await accessor.appendLog(entry);
   } else {
     await accessor.transaction(async (tx) => {
