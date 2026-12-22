@@ -104,10 +104,17 @@ function applyByteCap(
   capBytes = ENVELOPE_DATA_BYTE_CAP,
 ): void {
   if (!isByteCapped(req)) return;
-  const fullView =
-    fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
-  const { data, capped } = capEnvelopeData(response.data, { fullView, capBytes });
-  if (capped) response.data = data;
+  const sessionId = req.params?.['sessionId'];
+  const fullView = isDebriefShow(req)
+    ? `cleo session show ${typeof sessionId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(sessionId) ? sessionId : '<id>'} --include debrief --full`
+    : (fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '');
+  response.data = capEnvelopeData(response.data, { fullView, capBytes }).data;
+}
+
+function isDebriefShow(req: DispatchRequest): boolean {
+  return (
+    req.domain === 'session' && req.operation === 'show' && req.params?.['include'] === 'debrief'
+  );
 }
 
 /**
@@ -119,7 +126,8 @@ function applyByteCap(
  */
 function isByteCapped(req: DispatchRequest): boolean {
   return (
-    ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
+    (isDebriefShow(req) ||
+      ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined) &&
     !getProjectionOptOut() &&
     !getFieldContext().field
   );
