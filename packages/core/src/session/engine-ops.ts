@@ -41,6 +41,7 @@ import {
   staleFocusWarning,
   writeFocusState,
 } from '../sessions/focus-state-store.js';
+import { historicalAction, parseHistoricalDebrief } from '../sessions/handoff.js';
 import {
   archiveSessions,
   cleanupSessions,
@@ -850,9 +851,9 @@ export async function sessionStart(
         const pred = sessions2.find((s: Session) => s.id === previousSessionId);
         if (pred) {
           if (pred.debriefJson) {
-            previousDebrief = JSON.parse(pred.debriefJson as string) as DebriefData;
+            previousDebrief = parseHistoricalDebrief(pred.debriefJson as string);
           } else if (pred.handoffJson) {
-            previousHandoff = JSON.parse(pred.handoffJson) as HandoffData;
+            previousHandoff = historicalAction(JSON.parse(pred.handoffJson));
           }
           pred.handoffConsumedAt = new Date().toISOString();
           pred.handoffConsumedBy = sessionId;
@@ -1048,7 +1049,7 @@ export async function sessionEnd(
         const endedSession = sessions.find((s: Session) => s.id === sessionId);
         if (endedSession?.debriefJson) {
           try {
-            const debrief = JSON.parse(endedSession.debriefJson as string);
+            const debrief = parseHistoricalDebrief(endedSession.debriefJson as string);
             const { buildSummarizationPrompt } = await import('../memory/session-memory.js');
             const prompt = buildSummarizationPrompt(sessionId, debrief);
             if (prompt) memoryPrompt = prompt;
@@ -1891,8 +1892,7 @@ export async function sessionDebriefShow(
     // Try debriefJson first
     if (session.debriefJson) {
       try {
-        const debrief = JSON.parse(session.debriefJson as string) as DebriefData;
-        return engineSuccess(debrief);
+        return engineSuccess(parseHistoricalDebrief(session.debriefJson as string));
       } catch {
         // Fall through to handoff
       }
@@ -1901,7 +1901,7 @@ export async function sessionDebriefShow(
     // Fall back to handoffJson
     if (typeof session.handoffJson === 'string') {
       try {
-        const handoff = JSON.parse(session.handoffJson);
+        const handoff = historicalAction(JSON.parse(session.handoffJson));
         return engineSuccess({ handoff, fallback: true });
       } catch {
         // No data available

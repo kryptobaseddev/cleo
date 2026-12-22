@@ -77,7 +77,15 @@ export function readLeadHandoff(
 // A successful empty connection and an incomplete response must never be
 // confused. Query the count and the heads together, without bodies or cache.
 const liveRepository = z.object({
-  errors: z.never().optional(),
+  errors: z
+    .array(
+      z.object({
+        type: z.literal('NOT_FOUND'),
+        path: z.tuple([z.literal('repository'), z.string()]),
+      }),
+    )
+    .nonempty()
+    .optional(),
   data: z.object({
     repository: z.object({
       id: nonblank,
@@ -146,6 +154,21 @@ export async function checkSavedActions(
 const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();
 const statuses = { OPEN: 'verified-open', MERGED: 'merged', CLOSED: 'closed' } as const;
 
+// Only an explicitly null, requested action alias may be absent. An issue has
+// a repository number but no pullRequest node. Never ignore a connection error.
+function missingActionsOnly(out: string, ids: number[]): boolean {
+  try {
+    const response = JSON.parse(out);
+    const { errors } = liveRepository.parse(response);
+    const requested = new Set(ids.map((id) => `p${id}`));
+    return !!errors?.every(
+      ({ path: [, alias] }) => requested.has(alias) && response.data.repository[alias] === null,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Read the requested action states alongside the optional complete open-head set. */
 export async function readLeadPrHeads(
   projectRoot: string,
@@ -174,9 +197,10 @@ export async function readLeadPrHeads(
         `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${actions}}}`,
       ],
       resolveEvidenceExecutionRoot(projectRoot),
-      { timeoutMs: 5000 },
+      { timeoutMs: 5000, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
     );
     const response = JSON.parse(out);
+    if (response.errors !== undefined && !missingActionsOnly(out, ids)) return null;
     const repo = response.data.repository;
     const { id, pullRequests } = liveRepository.parse(response).data.repository;
     if (includeHeads && !pullRequests) return null;

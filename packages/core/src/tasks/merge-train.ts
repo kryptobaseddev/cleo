@@ -917,7 +917,10 @@ export interface MergeTrainGhOptions {
 export async function runMergeTrainGh(
   args: string[],
   cwd: string,
-  options: MergeTrainGhOptions = {},
+  options: MergeTrainGhOptions & {
+    /** Accept partial GraphQL results only after the query owner verifies every error. */
+    acceptPartialGraphql?: (output: string) => boolean;
+  } = {},
 ): Promise<string> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
@@ -933,6 +936,20 @@ export async function runMergeTrainGh(
     );
     return stdout;
   } catch (err) {
+    // gh exits 1 on GraphQL field errors even when sibling fields succeeded.
+    const failure = err as { code?: number; stdout?: string; killed?: boolean; signal?: string };
+    if (
+      options.acceptPartialGraphql &&
+      args[0] === 'api' &&
+      args[1] === 'graphql' &&
+      failure.code === 1 &&
+      !failure.killed &&
+      !failure.signal &&
+      !options.signal?.aborted &&
+      typeof failure.stdout === 'string' &&
+      options.acceptPartialGraphql(failure.stdout)
+    )
+      return failure.stdout;
     const stderr = (err as { stderr?: unknown }).stderr;
     const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
     // @sync-invariant none:input-shape a failed gh call is retried by the next train run; nothing is written

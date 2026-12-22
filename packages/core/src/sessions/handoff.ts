@@ -335,11 +335,18 @@ export async function getHandoff(
 }
 
 /** Status is read-time evidence. Never replay a prior or user-supplied verdict. */
-function historicalAction(handoff: HandoffData): HandoffData {
+export function historicalAction(handoff: HandoffData): HandoffData {
   delete handoff.actionPrStatus;
   if (handoff.nextAction || handoff.continuation?.nextActions?.length)
     handoff.actionPrStatus = 'unknown';
   return handoff;
+}
+
+/** Parse a fresh copy, keeping historical debrief fields and clearing stale PR evidence. */
+export function parseHistoricalDebrief(json: string): DebriefData {
+  const debrief = JSON.parse(json) as DebriefData;
+  if (debrief?.handoff) historicalAction(debrief.handoff);
+  return debrief;
 }
 
 /** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
@@ -358,8 +365,7 @@ function readSessionHandoff(session: Session): HandoffData | null {
 export function readDebriefHandoff(session: Session): HandoffData | null {
   if (typeof session.debriefJson === 'string') {
     try {
-      const debrief = JSON.parse(session.debriefJson);
-      if (debrief?.handoff) return historicalAction(debrief.handoff as HandoffData);
+      return parseHistoricalDebrief(session.debriefJson)?.handoff ?? null;
     } catch {
       // Skip invalid debrief data
     }

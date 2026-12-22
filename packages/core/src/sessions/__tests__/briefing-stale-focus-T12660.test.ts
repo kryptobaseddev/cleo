@@ -148,6 +148,51 @@ describe('T12660 — briefing stale focus and handoff suggestions', () => {
     }
   });
 
+  it('T15478 isolates an issue number from verified PRs and rejects unrelated GraphQL errors', async () => {
+    const { readLeadPrHeads } = await import('../resume-lead.js');
+    const train = await import('../../tasks/merge-train.js');
+    const gh = vi.spyOn(train, 'runMergeTrainGh');
+    const miss = { type: 'NOT_FOUND', path: ['repository', 'p3431'] };
+    const pr = { number: 3433, state: 'OPEN' };
+    const nodes = [{ number: pr.number, headRefOid: 'a'.repeat(40) }];
+    const repository = {
+      id: 'repo',
+      p3431: null,
+      p3433: pr,
+      pullRequests: {
+        nodes,
+        totalCount: 1,
+        pageInfo: { hasNextPage: false },
+      },
+    };
+    const reply = (...errors: unknown[]) => JSON.stringify({ data: { repository }, errors });
+    const read = () => readLeadPrHeads('/fake/project', [3431, 3433]);
+    try {
+      gh.mockImplementationOnce(async (_args, _cwd, opts) => {
+        const partial = reply(miss);
+        expect(opts?.acceptPartialGraphql?.(partial)).toBe(true);
+        expect(opts?.acceptPartialGraphql?.('not json')).toBe(false);
+        return partial;
+      });
+      expect(await read()).toEqual({
+        id: 'repo',
+        nodes,
+        states: { 3431: 'unknown', 3433: 'verified-open' },
+      });
+      for (const error of [
+        { ...miss, type: 'FORBIDDEN' },
+        { ...miss, path: ['repository', 'pullRequests'] },
+        { ...miss, path: ['repository', 'p3433'] },
+        { ...miss, path: ['repository', 'p77'] },
+      ]) {
+        gh.mockResolvedValueOnce(reply(miss, error));
+        expect(await read()).toBeNull();
+      }
+    } finally {
+      gh.mockRestore();
+    }
+  });
+
   it('T15478 batches distinct local targets and declines ambiguous or unverifiable actions', async () => {
     const { checkSavedActions } = await import('../resume-lead.js');
     const train = await import('../../tasks/merge-train.js');
