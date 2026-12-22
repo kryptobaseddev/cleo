@@ -25,7 +25,7 @@ import type { ClosureWaiver, ClosureWaiverGate, Task, TaskVerification } from '@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CLOSURE_WAIVER_GATES, CLOSURE_WAIVER_MIN_REASON } from '@cleocode/contracts/task.js';
 import { CleoError } from '../errors.js';
-import { getProjectRoot } from '../paths.js';
+import { assertLiveProjectRoot, getProjectRoot } from '../paths.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { taskVersion } from '../store/task-version.js';
@@ -250,7 +250,7 @@ export async function recordClosureWaiver(
     }
 
     // The audit rows follow the write that succeeded, so a failed update leaves none behind.
-    const auditDir = join(root, '.cleo', 'audit');
+    const auditDir = join(assertLiveProjectRoot(root), '.cleo', 'audit');
     await mkdir(auditDir, { recursive: true });
     await appendFile(
       join(auditDir, 'closure-waiver.jsonl'),

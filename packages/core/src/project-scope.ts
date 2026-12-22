@@ -16,10 +16,11 @@ import {
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import {
+  getCleoWorktreesRoots,
   isAbsolutePath,
   isValidProjectDisplayName,
   readDeclaredProjectIdentity,
@@ -334,6 +335,144 @@ export function isGitLinkedCheckout(dir: string): boolean {
   return basename(dirname(gitdir)) === 'worktrees';
 }
 
+/** Error code: a project root is a disposed worktree (T15505). */
+export const E_WT_STORE_ROOT_GONE = 'E_WT_STORE_ROOT_GONE';
+
+/** The worker-shell variables that bind a process to one worktree (T15505). */
+const WORKTREE_SCOPE_VARS = ['CLEO_WORKTREE_ROOT', 'CLEO_PROJECT_HASH', 'CLEO_WORKTREE_BRANCH'];
+
+/**
+ * Copy `env` without the worktree scope, for a detached child that may outlive
+ * the worktree it was started from (T15505). The child resolves its project from
+ * its own cwd or arguments, which the caller sets to the store owner.
+ *
+ * @param env - Environment to copy.
+ * @returns The copy, without the worktree-scope variables.
+ * @example
+ * ```ts
+ * spawn(process.execPath, args, { cwd: owner, env: withoutWorktreeScope(process.env) });
+ * ```
+ * @task T15505
+ */
+export function withoutWorktreeScope(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const child: NodeJS.ProcessEnv = { ...env };
+  for (const key of WORKTREE_SCOPE_VARS) delete child[key];
+  return child;
+}
+
+/** Real path of `path`, resolving symlinks in the part of it that still exists. */
+function realpathOfExisting(path: string): string {
+  let existing = resolve(path);
+  const gone: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(existing), ...gone);
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return resolve(path);
+      gone.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+/** Path segments of `target` below `base`, or null when it is not inside (or equal to) it. */
+function segmentsBelow(base: string, target: string): string[] | null {
+  const rel = relative(base, target);
+  if (rel === '') return [];
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null;
+  return rel.split(sep);
+}
+
+/** Whether `dir` or an ancestor up to and including `top` holds a `.git` entry. */
+function hasGitEntryUpTo(dir: string, top: string): boolean {
+  for (let current = dir; ; current = dirname(current)) {
+    if (existsSync(join(current, '.git'))) return true;
+    if (current === top || dirname(current) === current) return false;
+  }
+}
+
+/**
+ * Name the disposed worktree that `path` is, or lies in (T15505).
+ *
+ * Disposing a worktree removes its `.git` gitlink, so nothing on disk maps the
+ * path to its main checkout any more. A path is retired when no `.git` is left
+ * between it and the worktree root, and that root is either
+ *
+ * - a task directory of a canonical worktree base (`<base>/<project>/<task>`); or
+ * - this process's `CLEO_WORKTREE_ROOT`, unless it is a CLEO project that already
+ *   has a store. A seeded `project-info.json` alone does not make it one.
+ *
+ * @param path - Project root, or any directory inside one.
+ * @returns The retired worktree root, or null when `path` is in none.
+ * @remarks Never throws and creates nothing.
+ * @example
+ * ```ts
+ * retiredWorktreeRoot('/home/u/Worktrees.noindex/app/T1'); // null while it is provisioned
+ * ```
+ * @task T15505
+ */
+export function retiredWorktreeRoot(path: string): string | null {
+  if (existsSync(join(path, '.git'))) return null;
+  const target = realpathOfExisting(path);
+  for (const base of getCleoWorktreesRoots()) {
+    const real = realpathOfExisting(base);
+    const [project, task] = segmentsBelow(real, target) ?? [];
+    if (project === undefined || task === undefined) continue;
+    const root = join(real, project, task);
+    return hasGitEntryUpTo(target, root) ? null : root;
+  }
+  const scoped = process.env['CLEO_WORKTREE_ROOT'];
+  if (!scoped) return null;
+  const root = realpathOfExisting(scoped);
+  if (segmentsBelow(root, target) === null || hasGitEntryUpTo(target, root)) return null;
+  return existsSync(join(root, '.cleo', 'cleo.db')) && validateProjectRoot(root) ? null : root;
+}
+
+/**
+ * Build the refusal for a project root that is gone (T15505).
+ *
+ * @param root - The root that is gone.
+ * @param action - What was refused, e.g. `resolve a project at /wt/T1`.
+ * @returns The error to throw.
+ * @task T15505
+ */
+export function projectRootGoneError(root: string, action: string): CleoError {
+  // @sync-invariant none:local-only a refusal to touch a removed directory; no row is written
+  return new CleoError(
+    ExitCode.CONFIG_ERROR,
+    `${E_WT_STORE_ROOT_GONE}: refusing to ${action}: ${root} is not a live git worktree or a CLEO project (a disposed worktree?). Nothing was created.`,
+    {
+      codeName: E_WT_STORE_ROOT_GONE,
+      fix: 'Run from the main checkout of the project with CLEO_WORKTREE_ROOT unset (`unset CLEO_WORKTREE_ROOT CLEO_PROJECT_HASH`), or provision the worktree again.',
+    },
+  );
+}
+
+/**
+ * Refuse a project root that is a disposed worktree (T15505).
+ *
+ * Every `.cleo/` resolver calls this, and so does code that joins `.cleo` onto a
+ * root it was handed: a process that outlives its worktree must not recreate it.
+ * There is no fallback to the main checkout, because without the gitlink nothing
+ * proves which one owned the path.
+ *
+ * @param root - Project root about to be read or written under.
+ * @returns `root`, unchanged.
+ * @throws `CleoError` {@link E_WT_STORE_ROOT_GONE} when `root` is retired.
+ * @example
+ * ```ts
+ * const dir = join(assertLiveProjectRoot(projectRoot), '.cleo', 'audit');
+ * ```
+ * @task T15505
+ */
+export function assertLiveProjectRoot(root: string): string {
+  const retired = retiredWorktreeRoot(root);
+  // @sync-invariant none:local-only the project root is gone, so no store is opened and no row is written
+  if (retired !== null) throw projectRootGoneError(retired, `resolve a project at ${root}`);
+  return root;
+}
+
 /**
  * Map a candidate project root to the root that OWNS the project store.
  *
@@ -350,6 +489,7 @@ export function isGitLinkedCheckout(dir: string): boolean {
  * fixture `.cleo/` inside a checkout keeps resolving to itself. A worktree
  * whose parent is not a CLEO project is returned unchanged; the store-open
  * guard then refuses it instead of creating a local store.
+ * @throws `CleoError` {@link E_WT_STORE_ROOT_GONE} when `root` is a disposed worktree (T15505).
  * @example
  * ```ts
  * resolveStoreOwnerRoot('/data/cleo/worktrees/abc/T1'); // '/home/u/project'
@@ -358,7 +498,7 @@ export function isGitLinkedCheckout(dir: string): boolean {
  * @task T12460
  */
 export function resolveStoreOwnerRoot(root: string): string {
-  if (!isGitLinkedCheckout(root)) return root;
+  if (!isGitLinkedCheckout(root)) return assertLiveProjectRoot(root);
   return _resolveMainRepoFromGitlink(root) ?? root;
 }
 
@@ -581,6 +721,8 @@ export function validateProjectRoot(candidate: string): boolean {
  *   the wrong project when a stray parent `.cleo/` exists higher in the filesystem.
  * @throws {CleoError} `ExitCode.NOT_FOUND` (`E_NO_PROJECT`) when neither
  *   sentinel is found in any ancestor.
+ * @throws {CleoError} `ExitCode.CONFIG_ERROR` (`E_WT_STORE_ROOT_GONE`) when the
+ *   root is a disposed worktree (T15505), whichever step names it.
  *
  * @remarks
  * `CLEO_ROOT` is an absolute-path escape hatch for environments where the
@@ -607,14 +749,15 @@ export function getProjectRoot(cwd?: string): string {
   //    scoped root wins over all env-var and walk-based resolution.
   const scope = worktreeScope.getStore();
   if (scope !== undefined) {
-    return scope.worktreeRoot;
+    // T15505: the worktree may have been disposed since this process was scoped to it.
+    return assertLiveProjectRoot(scope.worktreeRoot);
   }
 
   // 1. Honour CLEO_ROOT / CLEO_PROJECT_ROOT env var — bypass walk entirely.
   //    CLEO_PROJECT_ROOT is the agent-friendly alias (T090).
   const envRoot = process.env['CLEO_ROOT'] ?? process.env['CLEO_PROJECT_ROOT'];
   if (envRoot) {
-    return envRoot;
+    return assertLiveProjectRoot(envRoot);
   }
 
   // 2. If CLEO_DIR is an absolute path, derive the project root from it.
@@ -623,15 +766,16 @@ export function getProjectRoot(cwd?: string): string {
   const cleoDirEnv = process.env['CLEO_DIR'];
   if (cleoDirEnv && isAbsolutePath(cleoDirEnv)) {
     if (cleoDirEnv.endsWith('/.cleo') || cleoDirEnv.endsWith('\\.cleo')) {
-      return dirname(cleoDirEnv);
+      return assertLiveProjectRoot(dirname(cleoDirEnv));
     }
-    return cleoDirEnv;
+    return assertLiveProjectRoot(cleoDirEnv);
   }
 
   // This is the bottom of the resolution chain: the line lives INSIDE
   // getProjectRoot, and resolveOrCwd() delegates to getProjectRoot(), so using
   // the sanctioned helper here would recurse forever.
   const start = resolve(cwd ?? process.cwd()); // CWD-OK: base case of getProjectRoot itself
+  assertLiveProjectRoot(start);
   let current = start;
 
   // 2.5. T9092 + T11034: if `start` is inside a git worktree (i.e. has `.git` as a
@@ -783,6 +927,8 @@ export function getProjectRoot(cwd?: string): string {
  */
 export function isMissingProjectError(err: unknown): boolean {
   if (err instanceof CleoError && err.code === ExitCode.NEXUS_PROJECT_NOT_FOUND) return true;
+  // T15505: a disposed worktree is no project either.
+  if (err instanceof CleoError && err.codeName === E_WT_STORE_ROOT_GONE) return true;
   const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   return (
     message.includes('E_NO_PROJECT') ||
@@ -839,7 +985,9 @@ export function computeStableProjectHash(projectRoot: string): string {
       return resolve(path);
     }
   };
-  return generateProjectHash(real(resolveStoreOwnerRoot(real(projectRoot))));
+  // Hash only, nothing is written: a disposed worktree hashes as its own path (T15505).
+  const root = real(projectRoot);
+  return generateProjectHash(real(_resolveMainRepoFromGitlink(root) ?? root));
 }
 
 /**

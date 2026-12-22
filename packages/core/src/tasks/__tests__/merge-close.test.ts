@@ -3649,7 +3649,11 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
                 'export const createTaskCommandContext = () => { throw new Error("unused"); };' +
                 'export const discoveryEnv = () => ({});' +
                 'export const captureProjectScope = () => ({});' +
-                'export const worktreeScope = () => ({});',
+                'export const worktreeScope = () => ({});' +
+                'export const _resolveMainRepoFromGitlink = () => null;' +
+                'export const isGitLinkedCheckout = () => false;' +
+                'export const retiredWorktreeRoot = () => null;' +
+                'export const withoutWorktreeScope = (env) => env;',
               loader: 'js',
             }));
           },
