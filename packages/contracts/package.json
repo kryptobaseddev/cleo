@@ -10,6 +10,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./host-plugin": {
+      "types": "./dist/host-plugin/index.d.ts",
+      "import": "./dist/host-plugin/index.js"
+    },
+    "./host-plugin.js": {
+      "types": "./dist/host-plugin/index.d.ts",
+      "import": "./dist/host-plugin/index.js"
+    },
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",
       "import": "./dist/gateway/index.js"

@@ -247,11 +247,11 @@
           "hookFormat": "json"
         },
         "spawn": {
-          "supportsSubagents": true,
-          "supportsProgrammaticSpawn": true,
+          "supportsSubagents": false,
+          "supportsProgrammaticSpawn": false,
           "supportsInterAgentComms": false,
-          "supportsParallelSpawn": true,
-          "spawnMechanism": "cli"
+          "supportsParallelSpawn": false,
+          "spawnMechanism": null
         },
         "mcp": {
           "configKey": "mcp_servers",

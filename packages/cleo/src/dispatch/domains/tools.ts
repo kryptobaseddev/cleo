@@ -22,6 +22,7 @@ import {
   codeSearch,
   codeUnfold,
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,
@@ -173,6 +174,7 @@ export class ToolsHandler implements DomainHandler {
         // adapter
         'adapter.list',
         'adapter.show',
+        'adapter.capabilities',
         'adapter.detect',
         'adapter.health',
       ],
@@ -660,6 +662,21 @@ export class ToolsHandler implements DomainHandler {
         }
         const result = toolsAdapterShow(this.projectRoot, id);
         return wrapResult(result, 'query', 'tools', 'adapter.show', startTime);
+      }
+      case 'capabilities': {
+        const id = params?.id as string | undefined;
+        if (!id) {
+          return errorResult(
+            'query',
+            'tools',
+            'adapter.capabilities',
+            'E_INVALID_INPUT', // @sync-invariant none:input-shape a missing host id is rejected before any store access
+            'Missing required parameter: id',
+            startTime,
+          );
+        }
+        const result = toolsAdapterCapabilities(this.projectRoot, id);
+        return wrapResult(result, 'query', 'tools', 'adapter.capabilities', startTime);
       }
       case 'detect': {
         const result = toolsAdapterDetect(this.projectRoot);

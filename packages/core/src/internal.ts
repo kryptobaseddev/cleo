@@ -2424,6 +2424,7 @@ export {
 // Tools engine ops — ENG-MIG-8 / T1575
 export {
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,

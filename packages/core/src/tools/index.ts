@@ -41,6 +41,7 @@ export { doctorProject } from '../doctor/doctor-project.js';
 // Engine operations — tools domain (ENG-MIG-8 / T1575)
 export {
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,

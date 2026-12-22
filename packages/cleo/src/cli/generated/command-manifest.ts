@@ -32,7 +32,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'adapterCommand',
     name: 'adapter',
-    description: 'Provider adapter management: list, show, detect, health, activate, dispose',
+    description: 'Provider adapter management and host capability reports',
     load: async () => (await import('../commands/adapter.js')).adapterCommand as CommandDef,
   },
   {
