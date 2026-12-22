@@ -165,6 +165,8 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     priority: 'critical',
     phase: 'verification',
     notes: 'Evidence note',
+    checkpointPr: 501,
+    checkpointBlockers: ['Await review', 'Keep release on hold'],
     labels: ['first'],
     addLabels: ['second'],
     removeLabels: ['third'],

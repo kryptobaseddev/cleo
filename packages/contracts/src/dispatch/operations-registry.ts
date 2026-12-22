@@ -3429,6 +3429,19 @@ export const OPERATIONS: OperationDef[] = [
       },
       { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
       {
+        name: 'checkpointPr',
+        type: 'number',
+        required: false,
+        description: 'Save notes as the exact next action on the continuation task for a linked PR',
+      },
+      {
+        name: 'checkpointBlockers',
+        type: 'array',
+        required: false,
+        description: 'Holds to retain with checkpointPr',
+        cli: { flag: 'blocker' },
+      },
+      {
         name: 'labels',
         type: 'array',
         required: false,

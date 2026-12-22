@@ -48,6 +48,7 @@ import type {
   Session,
   TaskPriority,
   TaskStatus,
+  TasksUpdateQueryParams,
   TaskType,
   TaskVerification,
   TaskWaitingOn,
@@ -639,6 +640,37 @@ async function readProjectAnchors(
 
 type LeadPage = { beforeNote: number; total: number; note: string };
 
+/** Capture a project checkpoint only for the declared continuation and a distinct open root. */
+export async function prepareLeadCheckpoint(
+  projectRoot: string,
+  input: Pick<TasksUpdateQueryParams, 'taskId' | 'notes' | 'checkpointPr' | 'checkpointBlockers'>,
+) {
+  const pages = new Map<string, LeadPage | null>();
+  const a = await readProjectAnchors(projectRoot, nativeDb(projectRoot), claimClockNow(), pages);
+  const lead = a.continuation;
+  if (
+    a.status !== 'valid' ||
+    !a.sha256 ||
+    !a.projectId ||
+    a.expectedProjectId !== a.projectId ||
+    a.source?.status !== 'resolved' ||
+    (a.index && a.index.status !== 'resolved') ||
+    lead?.task?.id !== input.taskId ||
+    !lead.task.stateClass
+  )
+    return;
+  const notes = new Map<string, string>();
+  for (const root of a.roots) {
+    const task = root.task;
+    if (root.status !== 'resolved' || !task) return;
+    const page = pages.get(task.id);
+    if (page === null || page?.beforeNote !== page?.total) return;
+    if (task.stateClass) notes.set(task.id, page?.note ?? '');
+  }
+  const { linkedCheckpointNote } = await import('./resume-lead.js');
+  return linkedCheckpointNote(projectRoot, input.taskId, notes, a.sha256, input);
+}
+
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
@@ -694,6 +726,9 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
               total: page.total,
               withheld: true as true | undefined,
               note: undefined as string | undefined,
+              noteParts: undefined as
+                | { prefix: string; jsonPointer: '/handoff/data'; suffix: string }
+                | undefined,
             }
           : {}),
       },
@@ -800,20 +835,21 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   for (const { task } of items) {
     if (!task?.stateClass) continue;
     const page = pages.get(task.id);
-    if (page) notes.set(task.id, page.note);
+    notes.set(task.id, page?.note ?? '');
   }
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
-  const fit = (handoff: typeof result.handoff) => {
+  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
+    const projected = { ...result, roots: visibleRoots, handoff };
     const snapshot = JSON.stringify([
       a.sha256,
       live,
       items.map((r) => r.task?.status),
-      { ...result, incumbent: role, handoff },
+      { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
-    const board = { ...result, handoff, recheckCursor };
+    const board = { ...projected, recheckCursor };
     // Expose complete lists only in spare bytes. Even when omitted, every
     // number and revision participates in the cursor above.
     if (live) {
@@ -822,7 +858,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     }
     return Buffer.byteLength(JSON.stringify(board)) <= 8192 ? board : null;
   };
-  const typed = readLeadHandoff(continuation, notes);
+  const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
   if (
     live &&
     typed.success &&
@@ -838,6 +874,34 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   }
   const complete = fit(typed);
   if (complete) return complete;
+  // A linked update stores the exact serialized handoff inside its note.
+  // Share that value only if it round-trips byte for byte. The cursor binds
+  // both literal pieces and the value they reference. Keep all other notes.
+  const first = roots[0];
+  if (typed.success && first?.id === continuation && first.note) {
+    const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
+    if (
+      prefix?.endsWith('{"leadHandoff":') &&
+      suffix?.startsWith(',"queueDigest":') &&
+      !more.length
+    ) {
+      const shared = [
+        {
+          ...first,
+          note: undefined,
+          noteParts: { prefix, jsonPointer: '/handoff/data' as const, suffix },
+        },
+        ...roots.slice(1),
+      ];
+      const compact =
+        fit(typed, shared) ??
+        fit(
+          typed,
+          shared.map((row) => ({ ...row, title: undefined })),
+        );
+      if (compact) return compact;
+    }
+  }
   for (const row of roots) row.title = undefined;
   return (
     fit(typed) ??

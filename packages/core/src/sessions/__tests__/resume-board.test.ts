@@ -1040,6 +1040,149 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    describe('T15485 linked checkpoints', () => {
+      const link = (
+        taskId = 'T9002',
+        headSha: string | null = head,
+        ciState: 'success' | 'failure' = 'success',
+      ) =>
+        linkTaskPr(
+          root,
+          { taskId, prNumber: 430 },
+          { readPr: async () => ({ headSha, state: 'OPEN', ciState }) },
+        );
+      const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
+        const { updateTask } = await import('../../tasks/update.js');
+        return updateTask(
+          { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
+          root,
+        );
+      };
+      beforeEach(() => {
+        note('T9001', 'Historical lead note. Zero open PRs.');
+        queue({ number: 430, head });
+      });
+
+      it('binds a normal update to the stored receipt and invalidates it after refresh', async () => {
+        const receipt = await link();
+        const { task } = await save();
+        expect(task.notes?.[0]).toContain('Historical lead note');
+        const result = await read();
+        expect(result.authority).toBe('evidence-only');
+        expect(result.handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id },
+        });
+        expect(result.recheckCursor).toBeTruthy();
+        await link('T9002', 'f'.repeat(40));
+        expect((await refused()).recheckCursor).not.toBe(result.recheckCursor);
+      });
+      it('retains a long linked action once without losing a byte of the source note', async () => {
+        const action = 'Review "delta" and keep the hold.\n' + 'Δ'.repeat(450);
+        const context = 'q'.repeat(4900);
+        note('T9003', context);
+        const receipt = await link();
+        const { task } = await save(430, action);
+        const board = await read();
+        expect(board.handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id, savedNextAction: action },
+        });
+        const parts = board.roots[0]?.noteParts;
+        if (!parts || !board.handoff.success) throw Error('Expected lossless linked evidence');
+        expect(parts.jsonPointer).toBe('/handoff/data');
+        expect(parts.prefix + JSON.stringify(board.handoff.data) + parts.suffix).toBe(
+          task.notes?.at(-1),
+        );
+        expect(board.roots[2]?.note).toBe(context);
+        expect(board.roots.every((row) => !row.withheld)).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        expect(board.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        await link('T9002', 'f'.repeat(40));
+        const changed = await refused();
+        expect(changed.roots[0]?.note).toBe(task.notes?.at(-1));
+        expect(changed.recheckCursor).not.toBe(board.recheckCursor);
+      });
+      it('keeps the reported CI failure as an additional hold and refuses a changed queue', async () => {
+        const receipt = await link('T9002', head, 'failure');
+        await save();
+        const result = await read();
+        expect(result.handoff).toMatchObject({
+          success: true,
+          data: {
+            receiptId: receipt.id,
+            blockers: [...saved.blockers, 'PR #430 CI: failure'],
+          },
+        });
+        queue();
+        await refused();
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+      });
+      it('refuses an edited action, removed blockers or a second link on the same revision', async () => {
+        await link();
+        const { task } = await save();
+        const latest = task.notes?.at(-1);
+        if (!latest) throw Error('Missing checkpoint');
+        for (const edit of [
+          latest.replace('Check receipt', 'Skip receipt'),
+          latest.replace('Keep release on hold', 'No hold'),
+        ]) {
+          note('T9001', edit);
+          await refused();
+        }
+        note('T9001', latest);
+        await link();
+        await refused();
+      });
+      it('rejects invalid checkpoint inputs without changing the task or acquiring a lease', async () => {
+        await link();
+        const { updateTask } = await import('../../tasks/update.js');
+        for (const status of ['active', 'done'] as const) {
+          await expect(
+            updateTask({ taskId: 'T9001', notes: 'Act', status, checkpointPr: 430 }, root),
+          ).rejects.toThrow(/checkpoint/i);
+        }
+        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/checkpoint/i);
+        await expect(
+          updateTask({ taskId: 'T9001', notes: 'Act', checkpointBlockers: ['Hold'] }, root),
+        ).rejects.toThrow(/checkpoint/i);
+        await expect(
+          updateTask({ taskId: 'T9002', notes: 'Act', checkpointPr: 430 }, root),
+        ).rejects.toThrow(/checkpoint/i);
+        expect((await read()).roots[0]).toMatchObject({
+          total: 1,
+          note: 'Historical lead note. Zero open PRs.',
+        });
+      });
+      it('needs no hand-authored notes on either source', async () => {
+        note('T9001');
+        note('T9002');
+        const receipt = await link();
+        await save();
+        expect((await read()).handoff).toEqual({
+          success: true,
+          data: { ...saved, receiptId: receipt.id },
+        });
+      });
+      it('refuses missing, ambiguous or conflicting evidence before appending a note', async () => {
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        await link('T9002', null);
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        await link();
+        await expect(save(430, '  ')).rejects.toThrow(/checkpoint/i);
+        queue(pr); // explicit receipt disagrees with the independently observed id
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        queue({ number: 430, head });
+        await link('T9003');
+        await expect(save()).rejects.toThrow(/checkpoint/i);
+        expect((await read()).roots[0]).toMatchObject({
+          total: 1,
+          note: 'Historical lead note. Zero open PRs.',
+        });
+      });
+    });
+
     it('T15477 binds the entire live PR set and checks the saved head, even when local notes do not change', async () => {
       const train = await import('../../tasks/merge-train.js');
       const gh = vi.spyOn(train, 'runMergeTrainGh');

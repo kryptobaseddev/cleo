@@ -5492,6 +5492,8 @@ export type MutateTasksUpdateData = {
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
         notes?: string;
+        checkpointPr?: number;
+        checkpointBlockers?: Array<string>;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;

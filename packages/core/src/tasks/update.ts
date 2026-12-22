@@ -88,6 +88,8 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'addDepends',
   'removeDepends',
   'notes',
+  'checkpointPr',
+  'checkpointBlockers',
   'acceptance',
   'files',
   'addFiles',
@@ -129,6 +131,10 @@ export interface UpdateTaskOptions {
   addDepends?: string[];
   removeDepends?: string[];
   notes?: string;
+  /** Save the note as a lead action, bound to a current linked PR receipt. */
+  checkpointPr?: number;
+  /** Holds to retain without changing the task's blocked status. */
+  checkpointBlockers?: string[];
   acceptance?: string[];
   files?: string[];
   /** Add files incrementally without replacing the full array. @task T9242 */
@@ -343,6 +349,11 @@ export async function updateTask(
   if (options.acceptance !== undefined) {
     options = { ...options, acceptance: normalizeAcceptance(options.acceptance) };
   }
+  const checkpoint = options.checkpointPr !== undefined || options.checkpointBlockers !== undefined;
+  if (checkpoint && options.status !== undefined) {
+    // @sync-invariant none:input-shape A checkpoint is independent of task and claim transitions.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'Save a checkpoint separately from --status.');
+  }
   // T14268 (owner decision D11230): `active` is a live claim lease, never a
   // stored status, so `--status active` means `cleo start`. Every refusal
   // the start can raise comes first (an unbound caller, unresolved
@@ -389,6 +400,26 @@ export async function updateTask(
   }
 
   await requireActiveSession('tasks.update', cwd);
+
+  if (checkpoint) {
+    const { prepareLeadCheckpoint } = await import('../sessions/resume-board.js');
+    const notes = await prepareLeadCheckpoint(resolveOrCwd(cwd), options);
+    if (!notes) {
+      // @sync-invariant none:input-shape Missing checkpoint evidence must not fall back to a plain note.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'Cannot bind the checkpoint to one current open PR link.',
+        {
+          fix: 'Use the declared continuation with a short --note <action> and --checkpoint-pr <number> without --status. Check the queue and run cleo review link <number> --task <queue-root>.',
+        },
+      );
+    }
+    options = {
+      ...options,
+      notes,
+      expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
+    };
+  }
 
   // The row this command read, before staging mutates `task` — the baseline
   // for the changed-field summary on E_CONFLICT. @task T12503
