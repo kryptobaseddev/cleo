@@ -6525,7 +6525,14 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Host ID from the host-plugin specification',
         cli: { positional: true },
       },
-    ],
+      {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description: 'Return the full structured report without duplicate display text',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // Local host observation only. Never include in the remote RPC allowlist.
   },
   {
     gateway: 'query',
