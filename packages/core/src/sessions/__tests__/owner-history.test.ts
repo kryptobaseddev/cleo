@@ -279,6 +279,33 @@ describe('owner history probe', () => {
     expect(readdirSync(dir)).not.toContain('home');
   });
 
+  it('answers unknown without a reflog walk when the refs walk hits its bound (T15476)', async () => {
+    const killed = Object.assign(new Error('timed out'), { killed: true });
+    // The reflog walk stays real: it would finish in time and answer "none".
+    await failGit(
+      (args) =>
+        args.includes('--batch-all-objects') ||
+        (args.includes('--full-history') && !args.includes('--reflog')),
+      killed,
+    );
+    expect(await hasOwnerHistory(root, home)).toBe('unknown');
+    expect(walked()).toBe(false);
+    expect(readdirSync(dir)).not.toContain('home');
+  });
+
+  it('finds an enrollment that a merge held only by a reflog had dropped (T15476)', async () => {
+    const base = git(root, 'rev-parse', 'HEAD');
+    const side = writeEnrollment(join(dir, 'w5'));
+    // Expire the side commit's own entry, so only the merge's second parent leads to it.
+    git(join(dir, 'w5'), 'reset', '-q', '--hard', base);
+    git(root, 'reflog', 'expire', '--expire=now', '--all');
+    const merge = git(root, 'commit-tree', base + '^{tree}', '-p', base, '-p', side, '-m', 'm');
+    git(root, 'reset', '-q', '--hard', merge);
+    git(root, 'reset', '-q', '--hard', base);
+    await failGit((args) => args.includes('--batch-all-objects'), new Error('ENOBUFS'));
+    expect(await hasOwnerHistory(root, home)).toBe(true);
+  });
+
   it('keeps its proof when another agent adds objects meanwhile, and rechecks them next (T15476)', async () => {
     const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
     let added = false;

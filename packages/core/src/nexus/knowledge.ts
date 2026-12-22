@@ -888,6 +888,7 @@ async function assessCoverage(
     return coverage;
   }
   let verified: VerifiedContent | undefined;
+  const listing = new AbortController();
   try {
     const db = await getNexusDb(projectRoot);
     if (Date.now() >= deadline) {
@@ -1051,17 +1052,19 @@ async function assessCoverage(
         }
         assessFileCapabilities(file, coverage);
       }
-      // Started before the inventory loop so the two overlap (T15476).
+      // Started before the inventory loop so the two overlap (T15476). It has no
+      // timeout of its own yet: the loop can block the event loop for longer than
+      // one, which would fail a child that had already answered.
       const listed = execFileAsync(
         'git',
         ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
         {
           cwd: sourceRoot,
-          timeout: Math.max(1, Math.min(500, deadline - Date.now())),
+          signal: listing.signal,
           maxBuffer: 1024 * 1024,
         },
       );
-      // An early deadline return leaves it unread; otherwise it is judged below.
+      // An early return leaves it unread and stops it in `finally`.
       listed.catch(() => undefined);
       const { openVerifiedContent } = await import('./verified-content.js');
       verified = openVerifiedContent(sourceRoot);
@@ -1185,6 +1188,13 @@ async function assessCoverage(
         markCoveragePending(coverage);
         return coverage;
       }
+      // One turn of the event loop reads what the child wrote meanwhile and refreshes
+      // the loop's clock, which a timer set right after blocking work would count from.
+      await new Promise((done) => setImmediate(done));
+      const timer = setTimeout(
+        () => listing.abort(),
+        Math.max(1, Math.min(500, deadline - Date.now())),
+      );
       try {
         const { stdout } = await listed;
         const recorded = new Set(assessment.files.map((file) => file.path));
@@ -1198,6 +1208,8 @@ async function assessCoverage(
       } catch {
         if (Date.now() >= deadline) markCoveragePending(coverage);
         else recordKnowledgeGap(coverage, 'partial', 'Unindexed-file detection was unavailable.');
+      } finally {
+        clearTimeout(timer);
       }
       if (Date.now() >= deadline) markCoveragePending(coverage);
       coverage.evidence.push({
@@ -1311,6 +1323,7 @@ async function assessCoverage(
       `Graph assessment failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   } finally {
+    listing.abort();
     // Kept after a deadline too, so a cold assessment converges over a few runs.
     await verified?.save(inventory.unassessed === 0);
   }

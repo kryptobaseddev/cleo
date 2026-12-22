@@ -26,11 +26,13 @@ vi.hoisted(() => {
   delete process.env['CLEO_AGENT_ROLE'];
 });
 
+import { drainWarnings } from '../../output.js';
 import {
   grantReleaseAuthorization,
   listReleaseAuthorizations,
 } from '../../release/authorization.js';
 import { computeBriefing } from '../../sessions/briefing.js';
+import { hasOwnerHistory } from '../../sessions/owner-history.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createSession, setSessionOwnerAuthToken } from '../../store/session-store.js';
 import { resetDbState } from '../../store/sqlite.js';
@@ -55,6 +57,8 @@ import {
   resolveReviewWorkersCounted,
   setOwnerReviewWorkersCounted,
 } from '../review-workers-setting.js';
+
+vi.mock('../../sessions/owner-history.js', { spy: true });
 
 let env: TestDbEnv;
 let home: string;
@@ -156,6 +160,23 @@ afterEach(async () => {
 });
 
 describe('T15381 AC1: default-branch pubkey pin + doctor/briefing FAIL on owner key change', () => {
+  it('reports undetermined owner history as unknown, never as no owner (T15476)', async () => {
+    const root = env.tempDir;
+    git(root, 'init', '-q', '-b', 'main');
+    vi.mocked(hasOwnerHistory).mockResolvedValueOnce('unknown');
+    drainWarnings();
+    const briefing = await computeBriefing(root, { scope: 'global' });
+    expect(briefing.ownerAuthority).toMatchObject({
+      status: 'unknown',
+      reason: 'history-unproven',
+    });
+    const line = briefing.warnings?.find((w) => w.startsWith('W_OWNER_HISTORY_UNKNOWN:'));
+    expect(line).toContain('cleo doctor');
+    expect(drainWarnings()).toContainEqual(
+      expect.objectContaining({ code: 'W_OWNER_HISTORY_UNKNOWN', severity: 'warn' }),
+    );
+  });
+
   it('refuses any key differing from tracked .cleo/owner-settings.json on the default branch across every owner-authority check and fails doctor + briefing until confirmed', async () => {
     const root = env.tempDir;
     // Set up a bare origin remote and push main with the enrolled owner key K1.

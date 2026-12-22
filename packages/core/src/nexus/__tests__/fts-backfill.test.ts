@@ -2,6 +2,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getNexusDb, getNexusNativeDb, resetNexusDbState } from '../../store/nexus-sqlite.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
@@ -15,6 +16,7 @@ beforeEach(() => {
   vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   resetNexusDbState();
   await closeAllDatabases().catch(() => undefined);
   vi.unstubAllEnvs();
@@ -41,6 +43,17 @@ const found = (native: Native, name: string) =>
   native.prepare('SELECT node_id FROM nexus_symbols_fts WHERE nexus_symbols_fts MATCH ?').all(name)
     .length;
 
+/** Reopen the store and count the backfill statements it ran. */
+async function reopenCountingBackfills() {
+  const exec = vi.spyOn(DatabaseSync.prototype, 'exec');
+  const native = await reopen();
+  const backfills = exec.mock.calls.filter(([sql]) =>
+    /INSERT INTO nexus_symbols_fts[\s\S]*NOT IN/.test(sql),
+  ).length;
+  exec.mockRestore();
+  return { native, backfills };
+}
+
 it('indexes a node written while the triggers were gone, even when the counts agree', async () => {
   const native = await open();
   add(native, 'alpha');
@@ -50,10 +63,14 @@ it('indexes a node written while the triggers were gone, even when the counts ag
     "INSERT INTO nexus_nodes (rowid, id, kind, name, label) VALUES (900, 'beta', 'function', 'beta', 'beta')",
   );
   expect(found(native, 'beta')).toBe(0);
-  expect(found(await reopen(), 'beta')).toBe(1);
+  const { native: reopened, backfills } = await reopenCountingBackfills();
+  expect(backfills).toBe(1);
+  expect(found(reopened, 'beta')).toBe(1);
 });
 
-it('keeps one entry per node across an in-sync reopen', async () => {
+it('skips the backfill on an in-sync reopen and keeps one entry per node', async () => {
   add(await open(), 'gamma');
-  expect(found(await reopen(), 'gamma')).toBe(1);
+  const { native, backfills } = await reopenCountingBackfills();
+  expect(backfills).toBe(0);
+  expect(found(native, 'gamma')).toBe(1);
 });

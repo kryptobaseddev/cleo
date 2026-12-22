@@ -313,7 +313,10 @@ async function walkHistory(root: string, home: string): Promise<boolean | 'unkno
   // Refs and linked HEADs first: only an enrollment surviving in a reflog alone
   // needs the slow reflog listing.
   const onRefs = await walk(root, ['--all', '--full-history']);
-  const found = onRefs === true ? true : await walk(root, ['--all', '--reflog']);
+  // Only a proven absence there makes the reflog walk decisive: after a timeout its
+  // "none" would drop what the first walk could not rule out.
+  const found =
+    onRefs === false ? await walk(root, ['--all', '--reflog', '--full-history']) : onRefs;
   if (found === true) await rememberOwnerHistory(root, home);
   return found;
 }
