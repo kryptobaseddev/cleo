@@ -805,6 +805,40 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     }
   });
 
+  it('authenticates before revealing an idempotency conflict for a spent grant', async () => {
+    const env = await createTestDb();
+    try {
+      const durable = {
+        grantStore: createCleoRpcGrantStore(env.tempDir),
+        ledgerStore: createTaskV1ReplayStore(env.tempDir),
+      };
+      const claims = grantClaims({ single_use: true, jti: 'fingerprint-restart' });
+      const first = withClaims(claims, durable);
+      expect(
+        await first.rpc.handle(
+          addReq({ idempotency_key: 'fingerprint-key', params: { title: 'original' } }),
+          AUTH,
+        ),
+      ).toMatchObject({ status: 'ok' });
+      expect(first.calls).toHaveLength(1);
+
+      const restarted = withClaims(claims, durable);
+      const conflicting = await restarted.rpc.handle(
+        addReq({
+          rpc_id: 'fingerprint-conflict',
+          idempotency_key: 'fingerprint-key',
+          params: { title: 'different' },
+        }),
+        AUTH,
+      );
+      expect(conflicting).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
+      expect(conflicting).not.toMatchObject({ reason: 'idempotency-key-conflict' });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   it('fails closed for a pending durable operation after restart instead of dispatching again', async () => {
     const env = await createTestDb();
     try {
@@ -1808,6 +1842,27 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
               rule_id: 'owner-takeover-only',
               rule_operations: ['tasks.claim:takeover'],
             }),
+        }),
+      );
+      expect(
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+      ).toMatchObject({ status: 'refused', reason: 'invalid-params' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([
+      ['forceClaim', 1],
+      ['takeOver', 'true'],
+      ['renew', 'yes'],
+    ] as const)('rejects non-boolean %s before a plain grant can authorize an override', async (flag, value) => {
+      const { handler, calls } = fakeGateway();
+      const params = { taskId: 'T1', agentId: 'grok-bot', [flag]: value };
+      const rpc = createCleoRpcHandler(
+        handler,
+        withSession({
+          expectedOwnerId: 'owner-1',
+          verifyMutationGrant: () =>
+            grantClaims({ op: 'tasks.claim', args_sha256: cleoRpcArgsSha256(params) }),
         }),
       );
       expect(

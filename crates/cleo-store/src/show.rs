@@ -107,6 +107,7 @@ struct TaskRow {
     claimed_by_agent: Option<String>,
     claimed_at: Option<String>,
     lease_expires_at: Option<String>,
+    claim_epoch: i64,
 }
 
 struct RelationRow {
@@ -542,7 +543,7 @@ fn load_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, St
                 cancellation_reason, cancellation_kind, replaced_by,
                 waiting_on, waiting_for, waiting_until,
                 verification_json, pipeline_stage,
-                claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at
+                claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at, claim_epoch
              FROM main.tasks_tasks
              WHERE id = ?1
              LIMIT 1",
@@ -587,6 +588,7 @@ fn load_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, St
                     claimed_by_agent: r.get(35)?,
                     claimed_at: r.get(36)?,
                     lease_expires_at: r.get(37)?,
+                    claim_epoch: r.get(38)?,
                 })
             },
         )
@@ -1093,6 +1095,7 @@ fn build_task_record(
         ]);
         push_val(&mut own, "claim", claim_obj);
     }
+    push_val(&mut own, "claimEpoch", OrderedJson::int(row.claim_epoch));
 
     // Assigned after `taskToRecord` by `taskToShowRecord`, so it is last.
     let rel_counts = OrderedJson::Object(vec![

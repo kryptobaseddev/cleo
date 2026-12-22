@@ -51,6 +51,24 @@ export const DISPATCH_TAKEOVER_WINDOW_MS = 10 * 60 * 1000;
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
 
+/** Boolean inputs that select one claim lifecycle mode. */
+export interface ClaimModeFlags {
+  /** Renew only the caller's own lease. */
+  renew?: boolean;
+  /** Take over a lease that has expired. */
+  takeOver?: boolean;
+  /** Take over even a live lease. */
+  forceClaim?: boolean;
+}
+
+/** Resolve the exact claim mode used by both authorization and dispatch. */
+export function resolveClaimMode(flags: ClaimModeFlags): Exclude<TaskClaimMode, 'release'> {
+  if (flags.renew === true) return 'renew';
+  if (flags.forceClaim === true) return 'force';
+  if (flags.takeOver === true) return 'take-over';
+  return 'acquire';
+}
+
 /**
  * Environment override for the lease length, in whole minutes. Values that
  * are not positive integers are ignored.

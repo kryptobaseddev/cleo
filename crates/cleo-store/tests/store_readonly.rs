@@ -76,7 +76,8 @@ fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::erro
             claimed_by_session TEXT,
             claimed_by_agent TEXT,
             claimed_at TEXT,
-            lease_expires_at TEXT
+            lease_expires_at TEXT,
+            claim_epoch INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE main.tasks_task_dependencies (
             task_id TEXT NOT NULL,
@@ -1160,6 +1161,10 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
     assert_eq!(
         extract_by_json_pointer(&parsed_arch, "/data/view/nextAction"),
         Some(&OrderedJson::string("already-complete"))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_arch, "/data/task/claimEpoch"),
+        Some(&OrderedJson::uint(0))
     );
 
     let missing = execute_show_with_env(

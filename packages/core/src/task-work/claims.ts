@@ -33,6 +33,7 @@ import {
   claimClockNow,
   DISPATCH_TAKEOVER_WINDOW_MS,
   leaseExpiresAtFrom,
+  resolveClaimMode,
   sameClaimAgent,
   TASK_CLAIM_DISPATCH_ACTION,
   taskClaimLeaseMs,
@@ -100,9 +101,7 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
  * ```
  */
 export function claimModeFor(flags: ClaimOverrideFlags): Exclude<TaskClaimMode, 'release'> {
-  if (flags.forceClaim) return 'force';
-  if (flags.takeOver) return 'take-over';
-  return 'acquire';
+  return resolveClaimMode(flags);
 }
 
 /**

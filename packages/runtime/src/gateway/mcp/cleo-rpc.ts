@@ -56,6 +56,7 @@ import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import type { CleoRpcGrantStore, CleoRpcGrantUse } from '@cleocode/core/store/rpc-grant-usage.js';
+import { resolveClaimMode } from '@cleocode/core/store/task-claim.js';
 import type { TaskV1ReplayStore as CleoRpcLedgerStore } from '@cleocode/core/store/task-operation-results.js';
 import type { GatewayHandler } from '../gateway-handler.js';
 import { operationToToolName } from './tool-naming.js';
@@ -361,14 +362,15 @@ export function cleoRpcDelegationFailure(
   registeredOwnerId?: string,
 ): 'invalid' | 'lead-unavailable' | null {
   const operation = `${request.domain}.${request.operation}`;
+  const claimMode = resolveClaimMode(request.params);
   const overrideCapability =
     request.domain === 'tasks' &&
     ['claim', 'start', 'unclaim'].includes(request.operation) &&
-    request.params.takeOver === true
+    claimMode === 'take-over'
       ? `${operation}:takeover`
       : request.domain === 'tasks' &&
           ['claim', 'start', 'unclaim', 'update'].includes(request.operation) &&
-          request.params.forceClaim === true
+          claimMode === 'force'
         ? `${operation}:force`
         : null;
   if (overrideCapability === null) return null;
@@ -1002,6 +1004,9 @@ export function createCleoRpcHandler(
       const key = 'grant:' + claims.jti;
       // Already spent, unless by the very call this idempotent retry replays.
       if (consumed.has(key) && !replayable.has(key)) return false;
+      if (opts.grantStore && !replayable.has(key) && (await opts.grantStore.getByJti(key))) {
+        return false;
+      }
       return {
         jti: key,
         exp: claims.exp,
@@ -1044,6 +1049,9 @@ export function createCleoRpcHandler(
     if (claims.project_id !== c.project_id || claims.project_id !== expectedProjectId) return bad;
     const key = 'confirm:' + claims.jti;
     if (consumed.has(key) && !replayable.has(key)) return bad;
+    if (opts.grantStore && !replayable.has(key) && (await opts.grantStore.getByJti(key))) {
+      return bad;
+    }
     return { ok: true, jti: key, exp: claims.exp };
   };
 
@@ -1148,6 +1156,11 @@ export function createCleoRpcHandler(
         return refuse('invalid-envelope', id, parsed.message);
       }
       const req = parsed.request;
+      for (const flag of ['takeOver', 'forceClaim', 'renew'] as const) {
+        if (req.params[flag] !== undefined && typeof req.params[flag] !== 'boolean') {
+          return refuse('invalid-params', req.rpc_id, `${flag} must be a boolean`);
+        }
+      }
       if (
         req.domain === 'tasks' &&
         ['claim', 'start', 'unclaim'].includes(req.operation) &&
@@ -1372,8 +1385,11 @@ export function createCleoRpcHandler(
         firstHit && firstHit.fingerprint === fingerprint ? firstHit.jtis : [],
       );
       if (idemKey !== undefined && opts.grantStore) {
-        for (const jti of await opts.grantStore.getOperationJtis(idemKey)) {
-          replayable.add(jti);
+        const persisted = await opts.grantStore.getByOperationKey(idemKey);
+        if (persisted?.fingerprint === fingerprint) {
+          for (const jti of await opts.grantStore.getOperationJtis(idemKey)) {
+            replayable.add(jti);
+          }
         }
       }
 

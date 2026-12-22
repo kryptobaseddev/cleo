@@ -21,8 +21,8 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
-import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
-import { claimModeFor, resolveClaimant } from '../task-work/claims.js';
+import { claimClockNow, isLiveClaim, resolveClaimMode } from '../store/task-claim.js';
+import { resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
 import type { RankingChange } from './ranking-audit.js';
@@ -506,7 +506,7 @@ export async function taskClaim(
       );
     }
     const acc = await getTaskAccessor(projectRoot);
-    const mode = params.renew ? 'renew' : claimModeFor(params);
+    const mode = resolveClaimMode(params);
     const claim = await acc.claimTask(taskId, {
       ...claimant,
       mode,
