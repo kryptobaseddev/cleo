@@ -14,10 +14,12 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  agentMbxFixtureVersion,
   auditReplay,
   compareScenarios,
   computeArtifactSha256,
   countCl100kTokens,
+  measuredTreeHash,
   percentile,
   prepareAgentMbx,
   summarize,
@@ -428,6 +430,145 @@ function scaleScenario(value, name, factor) {
 }
 
 describe('AgentMBX sandbox isolation', () => {
+  it('keeps fixture defaults and accepts an explicit fixture version', () => {
+    const prior = process.env.AGENTMBX_FIXTURE_VERSION;
+    try {
+      delete process.env.AGENTMBX_FIXTURE_VERSION;
+      expect(agentMbxFixtureVersion(false)).toBe('0.5.92');
+      expect(agentMbxFixtureVersion(true)).toBe('0.5.99');
+      process.env.AGENTMBX_FIXTURE_VERSION = '0.5.100';
+      expect(agentMbxFixtureVersion(false)).toBe('0.5.100');
+      expect(agentMbxFixtureVersion(true)).toBe('0.5.100');
+      process.env.AGENTMBX_FIXTURE_VERSION = '';
+      expect(agentMbxFixtureVersion(false)).toBe('0.5.92');
+      expect(agentMbxFixtureVersion(true)).toBe('0.5.99');
+    } finally {
+      if (prior === undefined) delete process.env.AGENTMBX_FIXTURE_VERSION;
+      else process.env.AGENTMBX_FIXTURE_VERSION = prior;
+    }
+  });
+
+  it('installs locked checkout dependencies and ignores divergent node_modules', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentmbx-checkout-dependencies-'));
+    const checkout = join(root, 'checkout');
+    const dependency = join(root, 'dependency');
+    createFakeAgentMbxCheckout(checkout);
+    mkdirSync(dependency, { recursive: true });
+    writeFileSync(
+      join(dependency, 'package.json'),
+      JSON.stringify({ name: 'fixture-dependency', version: '1.0.0', type: 'module' }),
+    );
+    const [packed] = JSON.parse(
+      execFileSync('npm', ['pack', dependency, '--pack-destination', root, '--json'], {
+        encoding: 'utf8',
+      }),
+    );
+    const packageJsonPath = join(checkout, 'package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+    packageJson.devDependencies = {
+      'fixture-dependency': `file:${join(root, packed.filename)}`,
+    };
+    writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2));
+    execFileSync(
+      'npm',
+      ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true'],
+      { cwd: checkout, stdio: 'ignore' },
+    );
+    const prior = {
+      checkout: process.env.AGENTMBX_CHECKOUT,
+      packageLock: process.env.npm_config_package_lock,
+    };
+    try {
+      process.env.AGENTMBX_CHECKOUT = checkout;
+      process.env.npm_config_package_lock = 'false';
+      const first = await prepareAgentMbx(join(root, 'sandbox'));
+      expect(
+        existsSync(join(first.root, 'node_modules', 'fixture-dependency', 'package.json')),
+      ).toBe(true);
+      const second = await prepareAgentMbx(join(root, 'other-sandbox'));
+      writeFileSync(
+        join(first.root, 'node_modules', 'fixture-dependency', 'divergent.txt'),
+        'not part of the measured source',
+      );
+      expect(measuredTreeHash(first.root)).toBe(first.measuredTreeSha256);
+      expect(measuredTreeHash(second.root)).toBe(second.measuredTreeSha256);
+      expect(second.measuredTreeSha256).toBe(first.measuredTreeSha256);
+      expect(
+        existsSync(join(second.root, 'node_modules', 'fixture-dependency', 'divergent.txt')),
+      ).toBe(false);
+    } finally {
+      if (prior.checkout === undefined) delete process.env.AGENTMBX_CHECKOUT;
+      else process.env.AGENTMBX_CHECKOUT = prior.checkout;
+      if (prior.packageLock === undefined) delete process.env.npm_config_package_lock;
+      else process.env.npm_config_package_lock = prior.packageLock;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a checkout dependency without lockfile integrity', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentmbx-unlocked-dependency-'));
+    const checkout = join(root, 'checkout');
+    const dependency = join(root, 'dependency');
+    createFakeAgentMbxCheckout(checkout);
+    mkdirSync(dependency, { recursive: true });
+    writeFileSync(
+      join(dependency, 'package.json'),
+      JSON.stringify({ name: 'fixture-dependency', version: '1.0.0', type: 'module' }),
+    );
+    const packageJsonPath = join(checkout, 'package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+    packageJson.devDependencies = { 'fixture-dependency': `file:${dependency}` };
+    writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2));
+    execFileSync(
+      'npm',
+      ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true'],
+      { cwd: checkout, stdio: 'ignore' },
+    );
+    const prior = process.env.AGENTMBX_CHECKOUT;
+    try {
+      process.env.AGENTMBX_CHECKOUT = checkout;
+      await expect(prepareAgentMbx(join(root, 'sandbox'))).rejects.toThrow(
+        'checkout dependencies without lockfile integrity: ../dependency, node_modules/fixture-dependency',
+      );
+    } finally {
+      if (prior === undefined) delete process.env.AGENTMBX_CHECKOUT;
+      else process.env.AGENTMBX_CHECKOUT = prior;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a lockfileVersion 1 checkout dependency', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentmbx-lockfile-v1-'));
+    const checkout = join(root, 'checkout');
+    createFakeAgentMbxCheckout(checkout);
+    const packageJsonPath = join(checkout, 'package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+    packageJson.devDependencies = { 'fixture-dependency': 'file:../dependency' };
+    writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2));
+    writeFileSync(
+      join(checkout, 'package-lock.json'),
+      JSON.stringify({
+        name: 'agentmbx',
+        version: '0.5.92',
+        lockfileVersion: 1,
+        dependencies: {
+          'fixture-dependency': { version: 'file:../dependency' },
+        },
+      }),
+    );
+    const prior = process.env.AGENTMBX_CHECKOUT;
+    try {
+      process.env.AGENTMBX_CHECKOUT = checkout;
+      await expect(prepareAgentMbx(join(root, 'sandbox'))).rejects.toThrow(
+        'checkout dependencies require package-lock.json lockfileVersion >= 2',
+      );
+    } finally {
+      if (prior === undefined) delete process.env.AGENTMBX_CHECKOUT;
+      else process.env.AGENTMBX_CHECKOUT = prior;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('copies the pinned checkout without invoking the CLI or changing the real HOME', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agentmbx-baseline-isolation-'));
     const checkout = join(root, 'checkout');

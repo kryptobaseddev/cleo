@@ -13,6 +13,7 @@ import { once } from 'node:events';
 import {
   copyFileSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -32,6 +33,14 @@ const SCHEMA = 'cleo.agentmbx-baseline/v1';
 const FIXTURE_AGENTMBX_VERSION = '0.5.92';
 const RPC_FIXTURE_AGENTMBX_VERSION = '0.5.99';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
+
+/** Resolve the fixture version without changing the checked-in defaults. */
+export function agentMbxFixtureVersion(useRpc) {
+  return (
+    process.env.AGENTMBX_FIXTURE_VERSION ||
+    (useRpc ? RPC_FIXTURE_AGENTMBX_VERSION : FIXTURE_AGENTMBX_VERSION)
+  );
+}
 const ROUND = (n) => Math.round(n * 1000) / 1000;
 const trace = (message) => {
   if (process.env.AGENTMBX_BENCH_TRACE === '1')
@@ -661,11 +670,13 @@ function runProcess(command, args, options = {}) {
   });
 }
 
-function measuredTreeHash(root) {
+/** Hash only declared source files, excluding incidental installed dependency trees. */
+export function measuredTreeHash(root) {
   const hash = createHash('sha256');
   const visit = (relative) => {
     for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
       const name = relative ? `${relative}/${entry.name}` : entry.name;
+      if (name === 'node_modules') continue;
       if (entry.isDirectory()) visit(name);
       else if (entry.isFile()) {
         hash.update(name);
@@ -740,8 +751,41 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
   if (checkout) {
     mkdirSync(root, { recursive: true });
     copyFileSync(join(sourceRoot, 'package.json'), join(root, 'package.json'));
+    if (existsSync(join(sourceRoot, 'package-lock.json'))) {
+      copyFileSync(join(sourceRoot, 'package-lock.json'), join(root, 'package-lock.json'));
+    }
     for (const directory of ['bin', 'src']) {
       cpSync(join(sourceRoot, directory), join(root, directory), { recursive: true });
+    }
+    const dependencyCount =
+      Object.keys(pkg.dependencies ?? {}).length + Object.keys(pkg.devDependencies ?? {}).length;
+    if (dependencyCount > 0) {
+      const lockPath = join(root, 'package-lock.json');
+      if (!existsSync(lockPath)) {
+        throw new Error('checkout dependencies require a package-lock.json with integrity');
+      }
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (!Number.isInteger(lock.lockfileVersion) || lock.lockfileVersion < 2) {
+        throw new Error('checkout dependencies require package-lock.json lockfileVersion >= 2');
+      }
+      const unlocked = Object.entries(lock.packages ?? {})
+        .filter(
+          ([name, entry]) =>
+            name && (typeof entry?.integrity !== 'string' || entry.integrity.length === 0),
+        )
+        .map(([name]) => name);
+      if (unlocked.length > 0) {
+        throw new Error(`checkout dependencies without lockfile integrity: ${unlocked.join(', ')}`);
+      }
+      await runProcess(
+        'npm',
+        ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true'],
+        {
+          cwd: root,
+          env: { ...env, NPM_CONFIG_PACKAGE_LOCK: 'true' },
+          timeoutMs: 120000,
+        },
+      );
     }
   }
   return {
@@ -1155,10 +1199,7 @@ function formatRecordedCommand(rawArgv) {
 
 async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
   const useRpc = options.transport === 'mbxrpc1-pooled';
-  const agentmbx = await prepareAgentMbx(
-    sandbox,
-    useRpc ? RPC_FIXTURE_AGENTMBX_VERSION : FIXTURE_AGENTMBX_VERSION,
-  );
+  const agentmbx = await prepareAgentMbx(sandbox, agentMbxFixtureVersion(useRpc));
   const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir, useRpc);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
