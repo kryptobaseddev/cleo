@@ -157,6 +157,8 @@ export interface SessionFindResult {
     name: string;
     status: string;
     startedAt: string;
+    /** When the session ended; present once it has (T15479). */
+    endedAt?: string;
     scope: unknown;
   }>;
 }

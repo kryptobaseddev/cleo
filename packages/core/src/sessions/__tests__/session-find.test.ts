@@ -178,6 +178,46 @@ describe('findSessions (T5119)', () => {
 
     expect(result).toEqual([]);
   });
+
+  it('ranks ended sessions by endedAt, newest first, and returns endedAt (T15479)', async () => {
+    // Start order A < B < C; end order B < C < A: A ran longest and ended last.
+    const ended = [
+      makeSession({
+        id: 'ses-a',
+        status: 'ended',
+        startedAt: '2026-01-01T00:00:00Z',
+        endedAt: '2026-01-05T00:00:00Z',
+      }),
+      makeSession({
+        id: 'ses-b',
+        status: 'ended',
+        startedAt: '2026-01-02T00:00:00Z',
+        endedAt: '2026-01-03T00:00:00Z',
+      }),
+      makeSession({
+        id: 'ses-c',
+        status: 'ended',
+        startedAt: '2026-01-03T00:00:00Z',
+        endedAt: '2026-01-04T00:00:00Z',
+      }),
+    ];
+    const accessor = mockAccessor(ended);
+    vi.mocked(getTaskAccessor).mockResolvedValue(accessor);
+
+    const result = await findSessions(MOCK_ROOT, { status: 'ended', limit: 5 });
+
+    expect(result.map((r) => r.id)).toEqual(['ses-a', 'ses-c', 'ses-b']);
+    expect(result.map((r) => r.endedAt)).toEqual([
+      '2026-01-05T00:00:00Z',
+      '2026-01-04T00:00:00Z',
+      '2026-01-03T00:00:00Z',
+    ]);
+    // The SQL window is the newest-ended one, not the newest-started one.
+    expect(accessor.loadSessions).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'ended', newestEnded: { limit: 5 } }),
+    );
+    expect(vi.mocked(accessor.loadSessions).mock.calls[0]![0]).not.toHaveProperty('newestStarted');
+  });
 });
 
 // ---------------------------------------------------------------------------

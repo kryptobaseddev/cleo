@@ -2060,12 +2060,21 @@ async function createOwnedSqliteDataAccessor(
         .all();
       if (page.length === 0) return [];
       const ids = page.map((row) => row.id);
-      const byId = new Map(
-        (await db.select().from(t).where(inArray(t.id, ids)).all()).map((row) => [row.id, row]),
-      );
+      const byId = new Map<string, Session>();
+      // T15479: honour `lean` and chunk the id list, like newestStarted above,
+      // so a large page neither reads every blob nor overflows the bind limit.
+      for (let at = 0; at < ids.length; at += SESSION_ID_CHUNK) {
+        const chunk = ids.slice(at, at + SESSION_ID_CHUNK);
+        const rows = filter.lean
+          ? (await db.select(LEAN_SESSION_COLUMNS).from(t).where(inArray(t.id, chunk)).all()).map(
+              (row) => ({ ...row, ...LEAN_SESSION_TEXT }),
+            )
+          : await db.select().from(t).where(inArray(t.id, chunk)).all();
+        for (const row of rows) byId.set(row.id, rowToSession(row));
+      }
       return ids.flatMap((id) => {
-        const row = byId.get(id);
-        return row ? [rowToSession(row)] : [];
+        const session = byId.get(id);
+        return session ? [session] : [];
       });
     },
 
