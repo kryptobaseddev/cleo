@@ -224,6 +224,9 @@ describe('physical footprint (T15059)', () => {
     expect(parseProcStatusBytes('Name:\tnode\nVmRSS:\t  1000 kB\nVmSwap:\t60000000 kB\n')).toBe(
       (1000 + 60_000_000) * 1024,
     );
+    expect(parseProcStatusBytes('VmRSS: 1000 kB\nVmSwap: 0 kB')).toBe(1000 * 1024);
+    expect(parseProcStatusBytes('VmRSS: 1000 kB')).toBeNull();
+    expect(parseProcStatusBytes('VmRSS: 1000 kB', false)).toBe(1000 * 1024);
     expect(parseProcStatusBytes('Name:\tzombie\n')).toBeNull();
   });
 

@@ -74,7 +74,11 @@ import {
   RUN_INTERRUPTED_CODE,
 } from '@cleocode/contracts/resource-governor.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
-import { describeCharge, planRunFootprint } from '@cleocode/core/resources/admission-ledger.js';
+import {
+  describeCharge,
+  planRunFootprint,
+  runStatus,
+} from '@cleocode/core/resources/admission-ledger.js';
 import { prepareGitPushHook } from '@cleocode/core/resources/hook-footprint.js';
 import {
   isWatchCommand,
@@ -87,7 +91,7 @@ import {
   runGoverned,
 } from '@cleocode/core/resources/run-governed.js';
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
-import { defineCommand } from '../lib/define-cli-command.js';
+import { defineCommand, runCommand as runCitty } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
 
@@ -200,12 +204,19 @@ function exitFailed(
   });
 }
 
+const statusCommand = defineCommand({
+  meta: { name: 'status', description: 'Show reservations, measured memory and queue positions' },
+  run() {
+    cliOutput(runStatus(), { command: 'run', operation: 'resources.run.status' });
+  },
+});
+
 /** cleo run — admit a heavy command through the machine-wide governor. */
 export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a command under the machine-wide resource budget: cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
   },
   args: {
     class: {
@@ -234,7 +245,7 @@ export const runCommand = defineCommand({
     wait: {
       type: 'boolean',
       description:
-        'Join the machine-wide FIFO admission queue instead of returning E_RESOURCE_DEFERRED',
+        'Join the machine-wide admission queue instead of returning E_RESOURCE_DEFERRED. Inspect reservations and queue positions with cleo run status.',
       default: false,
     },
     timeout: {
@@ -275,6 +286,11 @@ export const runCommand = defineCommand({
   },
   async run({ args, rawArgs }) {
     const passthrough = args.passthrough === true;
+    // Citty's automatic subcommand lookup also scans flag values and children after --.
+    if (!rawArgs.includes('--') && !passthrough && args._.length === 1 && args._[0] === 'status') {
+      await runCitty({ subCommands: { status: statusCommand } }, { rawArgs: args._ });
+      return;
+    }
     const argv = commandAfterDashes(rawArgs ?? []);
     if (argv.length === 0) {
       return invalid(
