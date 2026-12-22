@@ -1,8 +1,6 @@
 /**
- * T14856 AC3 (review follow-up): the heap-pressure refusal must reach the
- * command output. sessionList / sessionFind relabelled every non-migration
- * error as E_NOT_INITIALIZED, and sessionShow kept the message but replaced
- * the code, so agents never saw E_HEAP_PRESSURE or the archive fix.
+ * Unbounded reads must report heap pressure and the archive fix. Bounded
+ * discovery and single-session reads must still work under the same pressure.
  *
  * @task T14856
  */
@@ -106,20 +104,22 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
     expect(r.success).toBe(true);
   });
 
-  it('session find returns E_HEAP_PRESSURE with the archive fix', async () => {
+  it('session find reads metadata under pressure and keeps newest-first order (T14686)', async () => {
     pressure();
-    const r = (await sessionFind(tempDir)) as unknown as Failed;
-    expect(r.success).toBe(false);
-    expect(r.error.code).toBe('E_HEAP_PRESSURE');
-    expect(r.error.fix).toContain('cleo session archive');
+    const r = await sessionFind(tempDir);
+    if (!r.success) throw new Error(r.error.message);
+    expect(r.data).toHaveLength(20);
+    expect(r.data[0]?.id).toBe('ses_t14856_cli_0019');
+    expect(r.data[0]).not.toHaveProperty('debriefJson');
   });
 
-  it('session show returns E_HEAP_PRESSURE, not E_NOT_INITIALIZED', async () => {
+  it('session show can still read the selected debrief under pressure (T14686)', async () => {
     pressure();
-    const r = (await sessionShow(tempDir, 'ses_t14856_cli_0003')) as unknown as Failed;
-    expect(r.success).toBe(false);
-    expect(r.error.code).toBe('E_HEAP_PRESSURE');
-    expect(r.error.fix).toContain('cleo session archive');
+    const requested = endedSession(3, 256 * 1024);
+    const r = await sessionShow(tempDir, requested.id);
+    if (!r.success) throw new Error(r.error.message);
+    expect(r.data.id).toBe(requested.id);
+    expect(r.data.debriefJson).toBe(requested.debriefJson);
   });
 
   it.each([
@@ -142,7 +142,7 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
   });
 
   it.skipIf(!existsSync(BIN))(
-    'CLI: cleo session find and session show print E_HEAP_PRESSURE and the archive fix',
+    'CLI: find and show succeed when unrelated history exceeds heap headroom (T14686)',
     async () => {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
       await closeAllDatabases();
@@ -166,9 +166,16 @@ describe('session commands keep E_HEAP_PRESSURE (T14856)', () => {
         });
         const out = (run.stdout ?? '') + (run.stderr ?? '');
         expect(run.signal, out).toBeNull();
-        expect(out).toContain('E_HEAP_PRESSURE');
-        expect(out).toContain('cleo session archive');
-        expect(out).not.toContain('E_NOT_INITIALIZED');
+        expect(run.status, out).toBe(0);
+        const result = JSON.parse(run.stdout);
+        expect(result.success).toBe(true);
+        if (args[1] === 'find') {
+          expect(result.data.sessions[0].id).toBe('ses_t14856_cli_0059');
+          expect(result.data.sessions[0]).not.toHaveProperty('debriefJson');
+        } else {
+          expect(result.data.id).toBe(args[2]);
+          expect(result.data.debriefJson).toBe(endedSession(3, 256 * 1024).debriefJson);
+        }
       }
     },
     180_000,
