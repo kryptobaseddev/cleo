@@ -715,7 +715,14 @@ export async function superviseServer(
     // Also on a throw: never leave the server running without its watchdog.
     if (serverPid !== null && !exited) {
       killed = await stopServerGroup(serverPid, server.graceMs, deps);
+      const deadline = deps.now() + server.graceMs;
       await Promise.race([gone, wait(server.graceMs, undefined)]);
+      // SIGKILL can reap the guard before its descendants. Share the same cleanup deadline.
+      while (killed && deps.groupAlive(serverPid)) {
+        const remaining = deadline - deps.now();
+        if (remaining <= 0) break;
+        await wait(Math.min(25, remaining), undefined);
+      }
     }
     guard.stdin?.destroy();
   }

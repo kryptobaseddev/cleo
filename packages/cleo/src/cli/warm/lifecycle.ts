@@ -39,11 +39,12 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCleoHome } from '@cleocode/paths';
-import { warmGuard } from '../../../bin/warm-lock.js';
+import { socketIsLive, warmGuard } from '../../../bin/warm-lock.js';
+
+export { socketIsLive };
 
 // Kept here, not in protocol.ts: the CLI entry imports protocol.ts, and a
 // module this one shares with it would change the entry's chunks (gate 39).
@@ -174,26 +175,6 @@ export function pidAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
-}
-
-/**
- * Whether a live daemon answers on the socket path. Only a missing or refused
- * socket is safe to replace. Other probe failures propagate.
- *
- * @param socketPath - Socket to probe.
- */
-export function socketIsLive(socketPath: string): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const probe = createConnection(socketPath);
-    probe.once('connect', () => {
-      probe.destroy();
-      resolve(true);
-    });
-    probe.once('error', (error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') resolve(false);
-      else reject(error);
-    });
-  });
 }
 
 /** Contents of the start lock. */

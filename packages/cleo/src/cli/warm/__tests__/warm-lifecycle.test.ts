@@ -231,6 +231,9 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
     // The daemon released the start lock once it listened.
     expect(await until(() => !existsSync(paths.lock))).toBe(true);
+    // A contender that missed before the winner listened can reach the guard after unlock.
+    expect(await autostartWarmDaemon(home, { env, entry })).toBe(false);
+    expect(existsSync(paths.lock)).toBe(false);
 
     const status = await warmDaemonStatus(paths);
     expect(status).toMatchObject({ running: true, starting: false, version: 'fake', served: 0 });
@@ -253,6 +256,8 @@ describe('warm daemon lifecycle (T15091)', () => {
   it('falls back and starts a fresh daemon when the last one crashed', async () => {
     const first = await spawnWarmDaemon({ paths, entry, waitMs: 5000 });
     if (!first.started) throw new Error('fake daemon did not start');
+    // A crash before unlock exercises boot backoff, not restart after a successful start.
+    expect(await until(() => !existsSync(paths.lock))).toBe(true);
     writeFileSync(paths.token, 'old-token');
     // A crash leaves its token and a socket file that nothing listens on.
     process.kill(first.pid, 'SIGKILL');
@@ -289,6 +294,8 @@ describe('warm daemon lifecycle (T15091)', () => {
       deps: { sampleMs: 50, sample: () => (over ? 64 * 1024 ** 3 : 1) },
     });
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    // The listen callback publishes the PID after the socket becomes connectable.
+    expect(await until(() => readWarmState(paths.state) !== null)).toBe(true);
     const first = readWarmState(paths.state)?.pid ?? 0;
     expect(first).toBeGreaterThan(0);
 

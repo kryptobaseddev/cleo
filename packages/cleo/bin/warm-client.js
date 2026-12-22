@@ -91,7 +91,7 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
   const env = opts.env ?? process.env;
   if (!warmEnabled(env) || env.CLEO_WARM_AUTOSTART === '0') return false;
   try {
-    const [{ spawn }, { randomBytes }, fs, { warmGuard }] = await Promise.all([
+    const [{ spawn }, { randomBytes }, fs, { socketIsLive, warmGuard }] = await Promise.all([
       import('node:child_process'),
       import('node:crypto'),
       import('node:fs'),
@@ -109,6 +109,8 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
       // one stale window of backoff, including crashes before the CLI loads.
       const held = fs.statSync(lock, { throwIfNoEntry: false });
       if (held && Date.now() - held.mtimeMs <= WARM_LOCK_STALE_MS) return false;
+      // The daemon may have started and released its lock since the client's miss.
+      if (await socketIsLive(warmPaths(cleoHome).socket)) return false;
       if (held) fs.unlinkSync(lock);
       fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce }), {
         flag: 'wx',
