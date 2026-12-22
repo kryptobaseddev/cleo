@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { normalizeGlobalValueFlags } from '../../lib/strict-args.js';
 
 const startMergeSweep = vi.fn(
   async (): Promise<{ started: true } | { started: false; reason: string }> => ({ started: true }),
@@ -15,6 +16,8 @@ const startMergeSweep = vi.fn(
 const reportMergeCloseNotRefreshed = vi.fn(async () => undefined);
 const recordReviewVerdict = vi.fn(async () => ({ id: 'v1' }));
 const recordReviewRequest = vi.fn(async () => undefined);
+const approvePr = vi.fn(async () => ({ recorded: [], checks: [] }));
+vi.mock('@cleocode/core/tasks/review-approve.js', () => ({ approvePr }));
 const cliOutput = vi.fn();
 const cliError = vi.fn();
 const refreshPrLinks = vi.fn(async () => []);
@@ -50,10 +53,13 @@ vi.mock('@cleocode/core/tasks/pr-link.js', () => ({
   linkPrToTasks: vi.fn(),
 }));
 
-describe.each(['refresh', 'links'])('review %s scope (T15471)', (verb) => {
+describe.each(['refresh', 'links', 'approve'])('review %s scope (T15471)', (verb) => {
   const call = async (...args: string[]) => {
     const { reviewCommand } = await import('../review.js');
-    await runCommand(reviewCommand, { rawArgs: [verb, ...args] });
+    const prefix = verb === 'approve' ? ['3425', '--reason', 'verified'] : [];
+    await runCommand(reviewCommand, {
+      rawArgs: normalizeGlobalValueFlags([verb, ...prefix, ...args]),
+    });
   };
   const previousExit = process.exitCode;
   beforeEach(() => {
@@ -71,6 +77,14 @@ describe.each(['refresh', 'links'])('review %s scope (T15471)', (verb) => {
     ['--pr=3425'],
     ['--task'],
     ['--task='],
+    ['--task', '--json'],
+    ['--task', '--taks'],
+    ['--task', '--'],
+    ['--task=--output'],
+    ['--task', 'T1, --quiet'],
+    ['--task', 'T1, T1'],
+    ['--task', 'T1,,T2'],
+    ['--field', '--task=T1'],
     ['--task', ' , '],
     ['--task', 'T1', 'T2'],
     ['--task=T1', '--task=T2'],
@@ -80,20 +94,34 @@ describe.each(['refresh', 'links'])('review %s scope (T15471)', (verb) => {
     expect(process.exitCode).toBe(6);
     expect(cliError).toHaveBeenCalledWith(expect.stringContaining('--task'), 6, {
       name: 'E_VALIDATION',
+      fix: expect.stringContaining('cleo review ' + verb),
     });
+    expect(approvePr).not.toHaveBeenCalled();
     expect(state.rootCalls).toBe(0);
     expect(refreshPrLinks).not.toHaveBeenCalled();
     expect(linkedPrsFor).not.toHaveBeenCalled();
   });
   it('preserves an explicit task list, the equals form and an intentional all-task read', async () => {
     const fn = verb === 'refresh' ? refreshPrLinks : linkedPrsFor;
-    await call('--task', 'T1, T2');
+    await call('--task', 'T1, T2', '--field', '/data/links', '--quiet');
     await call('--task=T1', '--json');
-    await call();
+    await call('--human');
+    await call('--output', 'json', '--task=T2');
+    if (verb === 'approve') {
+      const base = { prNumber: 3425, reason: 'verified' };
+      expect(approvePr.mock.calls).toEqual([
+        ['/proj', { ...base, taskIds: ['T1', 'T2'] }],
+        ['/proj', { ...base, taskIds: ['T1'] }],
+        ['/proj', base],
+        ['/proj', { ...base, taskIds: ['T2'] }],
+      ]);
+      return;
+    }
     expect(fn.mock.calls).toEqual([
       ['/proj', ['T1', 'T2']],
       ['/proj', ['T1']],
       ['/proj', undefined],
+      ['/proj', ['T2']],
     ]);
   });
 });
