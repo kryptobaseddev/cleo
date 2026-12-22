@@ -37,7 +37,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 /** Resolve the fixture version without changing the checked-in defaults. */
 export function agentMbxFixtureVersion(useRpc) {
   return (
-    process.env.AGENTMBX_FIXTURE_VERSION ??
+    process.env.AGENTMBX_FIXTURE_VERSION ||
     (useRpc ? RPC_FIXTURE_AGENTMBX_VERSION : FIXTURE_AGENTMBX_VERSION)
   );
 }
@@ -759,12 +759,29 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
     const dependencyCount =
       Object.keys(pkg.dependencies ?? {}).length + Object.keys(pkg.devDependencies ?? {}).length;
     if (dependencyCount > 0) {
-      const action = existsSync(join(root, 'package-lock.json')) ? 'ci' : 'install';
-      await runProcess('npm', [action, '--ignore-scripts', '--no-audit', '--no-fund'], {
-        cwd: root,
-        env,
-        timeoutMs: 120000,
-      });
+      const lockPath = join(root, 'package-lock.json');
+      if (!existsSync(lockPath)) {
+        throw new Error('checkout dependencies require a package-lock.json with integrity');
+      }
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      const unlocked = Object.entries(lock.packages ?? {})
+        .filter(
+          ([name, entry]) =>
+            name && (typeof entry?.integrity !== 'string' || entry.integrity.length === 0),
+        )
+        .map(([name]) => name);
+      if (unlocked.length > 0) {
+        throw new Error(`checkout dependencies without lockfile integrity: ${unlocked.join(', ')}`);
+      }
+      await runProcess(
+        'npm',
+        ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true'],
+        {
+          cwd: root,
+          env: { ...env, NPM_CONFIG_PACKAGE_LOCK: 'true' },
+          timeoutMs: 120000,
+        },
+      );
     }
   }
   return {
