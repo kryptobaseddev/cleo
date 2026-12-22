@@ -2,6 +2,7 @@
  * The detached merge sweep start (T14817): a recorded verdict or request starts it at once;
  * the lazy start on read commands still obeys the 5-minute claim.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -143,6 +144,47 @@ describe('startMergeSweep (T14817)', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('T15505: a start from a worktree claims and spawns in the main checkout, never the worktree', async () => {
+    withCiSatisfies(true);
+    writeFileSync(join(root, '.cleo', 'project-info.json'), JSON.stringify({ projectId: 'p' }));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+        cwd: root,
+        stdio: 'ignore',
+      });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'init');
+    const worktree = join(root, 'wt');
+    git('worktree', 'add', '-q', '-b', 'task/T1', worktree);
+    mkdirSync(join(worktree, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(worktree, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: true } }),
+    );
+    const env = { GH_TOKEN: 'x', CLEO_WORKTREE_ROOT: worktree, CLEO_PROJECT_HASH: 'h' };
+    const res = await startMergeSweep(worktree, {
+      throttled: true,
+      command: 'show',
+      deps: deps(env),
+    });
+    expect(res).toEqual({ started: true });
+    expect(calls[0]?.cwd).toBe(root);
+    expect(calls[0]?.env).not.toHaveProperty('CLEO_WORKTREE_ROOT');
+    expect(existsSync(join(root, '.cleo', 'merge-sweep.claim'))).toBe(true);
+    expect(existsSync(join(worktree, '.cleo', 'merge-sweep.claim'))).toBe(false);
+    // Once the worktree is gone, a late start writes nothing there.
+    rmSync(worktree, { recursive: true, force: true });
+    expect(
+      await startMergeSweep(worktree, {
+        throttled: false,
+        command: 'review',
+        prNumber: 1,
+        deps: deps(env),
+      }),
+    ).toMatchObject({ started: false });
+    expect(existsSync(worktree)).toBe(false);
+  });
+
   it('starts nothing in a project that does not take merged CI as evidence', async () => {
     withCiSatisfies(false);
     const res = await startMergeSweep(root, {
@@ -191,6 +233,8 @@ describe("a verdict's refresh that did not start says so (T14878)", () => {
   let root: string;
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'merge-close-refresh-'));
+    // A project root (T15505: the log is never written where no `.cleo/` exists).
+    mkdirSync(join(root, '.cleo'));
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 

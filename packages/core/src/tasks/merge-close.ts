@@ -66,7 +66,12 @@ import type {
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
-import { captureProjectScope, worktreeScope } from '../project-scope.js';
+import {
+  _resolveMainRepoFromGitlink,
+  captureProjectScope,
+  isGitLinkedCheckout,
+  worktreeScope,
+} from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
 import { withLockSync } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
@@ -1377,7 +1382,37 @@ export function mergeSweepSpawnAllowed(env: NodeJS.ProcessEnv, home = homedir())
  * @task T14189
  */
 export function mergeSweepChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...discoveryEnv(env), CLEO_MERGE_SWEEP: 'off', CLEO_MERGE_SWEEP_CHILD: '1' };
+  const child = { ...discoveryEnv(env), CLEO_MERGE_SWEEP: 'off', CLEO_MERGE_SWEEP_CHILD: '1' };
+  // T15505: a worker shell's worktree scope would make the child's project root the worktree,
+  // which the sweep may outlive; the child resolves the project from its own cwd instead.
+  for (const key of WORKTREE_SCOPE_VARS) delete child[key];
+  return child;
+}
+
+/** The worker-shell variables that bind a process to one worktree (T15505). */
+const WORKTREE_SCOPE_VARS = ['CLEO_WORKTREE_ROOT', 'CLEO_PROJECT_HASH', 'CLEO_WORKTREE_BRANCH'];
+
+/**
+ * The root a merge sweep writes under (T15505): the main checkout for a linked worktree, the
+ * root itself when it holds a `.cleo/` directory, else null. A worktree is disposed when its
+ * task merges, often while a detached sweep started from it is still running; a sweep that
+ * kept the worktree path recreated it (`.cleo/cleo.db`, `merge-sweep.json`) as an unregistered
+ * folder that blocked reprovisioning. Nothing here creates a directory.
+ *
+ * @param root - The root the caller resolved (a worker shell resolves its worktree).
+ * @returns The store owner to sweep, or null when no CLEO project is there.
+ * @example
+ * ```ts
+ * mergeSweepStoreRoot('/wt/T1'); // '/home/u/project' while the worktree is live, null once removed
+ * ```
+ * @task T15505
+ */
+export function mergeSweepStoreRoot(root: string): string | null {
+  const main = _resolveMainRepoFromGitlink(root);
+  if (main !== null) return main;
+  // A linked checkout whose main repository is not a CLEO project owns no store.
+  if (isGitLinkedCheckout(root)) return null;
+  return existsSync(join(root, '.cleo')) ? root : null;
 }
 
 /**
@@ -2424,7 +2459,15 @@ export async function sweepMergedClosures(
   opts: MergeSweepOptions = {},
   deps: MergeCloseDeps = defaultMergeCloseDeps,
 ): Promise<MergeSweepResult> {
-  const result = await sweepUnderLock(storeRoot, opts, deps);
+  // T15505: sweep the store owner, never a worktree path that may be removed mid-sweep.
+  const owner = mergeSweepStoreRoot(storeRoot);
+  const result =
+    owner === null
+      ? {
+          ...emptySweepResult(opts.dryRun === true),
+          skippedReason: `no CLEO project at ${storeRoot} (a removed worktree?); nothing written`,
+        }
+      : await sweepUnderLock(owner, opts, deps);
   // T14878: a targeted refresh that did not happen says why, in the result and the refresh log.
   const targets = opts.prNumbers ?? [];
   if (result.skippedReason !== undefined && targets.length > 0)
@@ -2432,22 +2475,17 @@ export async function sweepMergedClosures(
       prNumber,
       reason: result.skippedReason ?? '',
     }));
-  if (!result.dryRun) {
+  if (!result.dryRun && owner !== null) {
     const command = opts.forceStatus === true ? 'cleo merge-close' : 'cleo done --from-merge';
     for (const s of result.refreshSkips ?? [])
-      logMergeCloseRefreshSkip(storeRoot, { pr: s.prNumber, command, reason: s.reason });
+      logMergeCloseRefreshSkip(owner, { pr: s.prNumber, command, reason: s.reason });
   }
   return result;
 }
 
-/** {@link sweepMergedClosures} up to its refresh report: throttle, gh, lock, then the sweep. */
-async function sweepUnderLock(
-  storeRoot: string,
-  opts: MergeSweepOptions,
-  deps: MergeCloseDeps,
-): Promise<MergeSweepResult> {
-  const dryRun = opts.dryRun === true;
-  const empty: MergeSweepResult = {
+/** A sweep result that swept nothing. */
+function emptySweepResult(dryRun: boolean): MergeSweepResult {
+  return {
     swept: false,
     dryRun,
     prs: [],
@@ -2457,6 +2495,16 @@ async function sweepUnderLock(
     waiting: 0,
     reran: 0,
   };
+}
+
+/** {@link sweepMergedClosures} up to its refresh report: throttle, gh, lock, then the sweep. */
+async function sweepUnderLock(
+  storeRoot: string,
+  opts: MergeSweepOptions,
+  deps: MergeCloseDeps,
+): Promise<MergeSweepResult> {
+  const dryRun = opts.dryRun === true;
+  const empty = emptySweepResult(dryRun);
   const targeted = (opts.prNumbers?.length ?? 0) > 0;
   if (!opts.force && !targeted && !claimMergeSweep(storeRoot))
     return { ...empty, skippedReason: 'throttled: the last sweep was under 5 minutes ago' };
@@ -2508,7 +2556,10 @@ export function logMergeCloseRefreshSkip(
   now: () => number = Date.now,
 ): void {
   try {
-    const dir = join(storeRoot, '.cleo', 'logs');
+    // T15505: never create a `.cleo/` under a removed worktree; log to the store owner.
+    const owner = mergeSweepStoreRoot(storeRoot);
+    if (owner === null) return;
+    const dir = join(owner, '.cleo', 'logs');
     mkdirSync(dir, { recursive: true });
     const line = { at: new Date(now()).toISOString(), ...entry };
     appendFileSync(join(dir, MERGE_CLOSE_REFRESH_LOG), `${JSON.stringify(line)}\n`);
