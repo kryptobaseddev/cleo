@@ -805,6 +805,14 @@ export interface ResumeProjectAnchors {
     latestNote?: ResumeIntentEntry & {
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
+      /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
+      reportedBlockers?: readonly string[];
+      /** Passive verification of a structured checkpoint. A preview never grants authority. */
+      lead?: {
+        cli: 'cleo session board --lead';
+        mcp: 'cleo_session_board';
+        params: { lead: true };
+      };
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */

@@ -112,6 +112,35 @@ function actionNumber(text?: string | null): number | undefined {
   return refs.size === 1 && id && id <= 2147483647 ? id : undefined;
 }
 
+/** Identify a saved checkpoint for navigation only. Its sources still need a fresh lead read. */
+export function leadCheckpointPreview(
+  note: string,
+  taskId: string,
+  roots: readonly string[],
+  budget: number,
+) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  if (!parsed.success) return;
+  const {
+    sourceTaskIds: [lead, queue],
+    prNumber,
+    blockers,
+  } = parsed.data.leadHandoff;
+  if (lead !== taskId || queue === lead || !roots.includes(queue)) return;
+  const count = blockers.length;
+  const preview = {
+    text: `Unverified PR #${prNumber}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    lead: {
+      cli: 'cleo session board --lead',
+      mcp: 'cleo_session_board',
+      params: { lead: true },
+    },
+  } as const;
+  // Include all holds or just the count. Never clip a hold mid-instruction.
+  const withHolds = { ...preview, reportedBlockers: blockers };
+  return Buffer.byteLength(JSON.stringify(withHolds)) <= budget ? withHolds : preview;
+}
+
 /** Recover a typed target or one local PR from a complete recommendation. */
 export function leadActionNumber(note?: string) {
   const parsed = continuationNote.safeParse(noteValue(note));
