@@ -880,9 +880,15 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const first = roots[0];
   if (typed.success && first?.id === continuation && first.note) {
     const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
+    // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
+    const { isoOf } = await import('./resume-intent.js');
+    const stamp = prefix?.match(/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: \{"leadHandoff":$/)?.[1];
     if (
-      prefix?.endsWith('{"leadHandoff":') &&
-      suffix?.startsWith(',"queueDigest":') &&
+      prefix &&
+      (prefix === '{"leadHandoff":' ||
+        (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
+      suffix &&
+      /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix) &&
       !more.length
     ) {
       const shared = [
