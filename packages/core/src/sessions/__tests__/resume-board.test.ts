@@ -1063,6 +1063,15 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
+      it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
+        await link();
+        await save();
+        for (const latest of await previews())
+          expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        await link('T9002', head, 'failure');
+        await expectHistorical();
+        await refused();
+      });
       it('binds a normal update to the stored receipt and invalidates it after refresh', async () => {
         const receipt = await link();
         const { task } = await save();
@@ -1489,14 +1498,111 @@ describe('project anchors beyond recent sessions', () => {
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     });
 
-    it('T15494 directs cold readers to checked evidence without promoting a truncated note', async () => {
+    const previews = async (prs = false) => {
       const { computeBriefing } = await import('../briefing.js');
+      const board = await computeResumeBoard(root, {
+        mbx: false,
+        prs,
+        readMergeQueue: async () => ({ available: true, prs: [] }),
+      });
+      const briefing = await computeBriefing(root, { prs });
+      return [board.summary, briefing.resume].map(
+        (summary) => summary?.projectAnchors.continuation?.latestNote,
+      );
+    };
+
+    const expectHistorical = async (status?: 'closed' | 'merged') => {
+      for (const latest of await previews(!!status)) {
+        if (status) expect(latest?.actionPrStatus).toBe(status);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
+        expect(latest?.fetch.mcp).toContain('cleo_tasks_show');
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.reportedBlockers).toBeUndefined();
+        expect(latest?.text).not.toMatch(/#430|Review pending|leadHandoff|Check receipt/);
+      }
+    };
+
+    it('T15502 batches eight anchor verdict reads and skips them for the passive lead view', async () => {
+      const ids = Array.from({ length: 8 }, (_, i) => 'T' + (9000 + i));
+      writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ids }));
+      const links = vi.spyOn(await import('../../tasks/pr-link.js'), 'linkedPrsFor');
+      try {
+        await computeResumeSummary(root);
+        expect(links).toHaveBeenCalledExactlyOnceWith(root, ids);
+        links.mockClear();
+        expect((await read()).handoff.success).toBe(true);
+        expect(links).not.toHaveBeenCalled();
+      } finally {
+        links.mockRestore();
+      }
+    });
+
+    it.each([
+      'T9001',
+      'T9002',
+    ])('T15502 keeps only the historical read when %s closes', async (id) => {
+      getNativeTasksDb(root)!
+        .prepare("UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id=?")
+        .run(id);
+      await expectHistorical();
+      await refused();
+    });
+
+    it('T15502 suppresses a replaced queue, conflicting receipt or incomplete history', async () => {
+      queue();
+      await expectHistorical();
+      queue({ ...pr, receiptId: 'other' });
+      await expectHistorical();
+      note('T9002', JSON.stringify({ openPRs: [pr] }), ' ');
+      await expectHistorical();
+    });
+
+    it.each([
+      'closed',
+      'merged',
+    ] as const)('T15502 retains only a pinned source when the explicit PR read reports %s', async (status) => {
+      const train = await import('../../tasks/merge-train.js');
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+        JSON.stringify({
+          data: {
+            repository: { id: 'repo', p430: { number: 430, state: status.toUpperCase() } },
+          },
+        }),
+      );
+      try {
+        continuation({ savedNextAction: 'Check receipt', blockers: ['Hold'] });
+        await expectHistorical(status);
+        expect(gh).toHaveBeenCalledTimes(2);
+        expect((await read()).handoff.success).toBe(true);
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it('T15502 fits a short reported action only when every hold fits too', async () => {
+      continuation({ savedNextAction: 'Check receipt', blockers: ['Hold'] });
+      for (const latest of await previews()) {
+        expect(latest?.text).toContain('Unverified PR #430');
+        expect(latest?.text).toContain('Check receipt');
+        expect(latest?.reportedBlockers).toEqual(['Hold']);
+      }
+      continuation({ savedNextAction: 'Merge #431', blockers: ['Hold'] });
+      for (const latest of await previews()) {
+        expect(latest?.text).toContain('Unverified PR #430');
+        expect(latest?.text).not.toContain('Merge #431');
+      }
+      continuation({ savedNextAction: 'Check receipt', blockers: ['Δ'.repeat(300)] });
+      for (const latest of await previews()) {
+        expect(latest?.lead).toBeDefined();
+        expect(latest?.text).not.toContain('Check receipt');
+        expect(latest?.reportedBlockers).toBeUndefined();
+      }
+    });
+
+    it('T15494 directs cold readers to checked evidence without promoting a truncated note', async () => {
       const action = 'Review the full hold. ' + 'Δ'.repeat(300);
       continuation({ savedNextAction: action });
-      const board = await computeResumeBoard(root, { mbx: false, prs: false });
-      const briefing = await computeBriefing(root, {});
-      for (const summary of [board.summary, briefing.resume]) {
-        const latest = summary?.projectAnchors.continuation?.latestNote;
+      for (const latest of await previews()) {
         expect(latest?.lead).toEqual({
           cli: 'cleo session board --lead',
           mcp: 'cleo_session_board',
@@ -1515,6 +1621,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       queue();
       await refused();
+      await expectHistorical();
     });
 
     it('T15494 keeps the check and count instead of clipping a long hold', async () => {
