@@ -75,7 +75,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 | 11 | Session end and subagent start | N | n/a | n/a | N | N | Y | N | N | N |
 | 12 | Project hooks v1 | Y | n/a | n/a | N | N | Y | Y | N | N |
 | 13 | Canonical event map (events) | Y (10) | n/a | n/a | N | D (10) | Y (14) | Y (4) | N (0) | N (0) |
-| 14 | Native spawn adapter | P | n/a | n/a | N | Y | Y | P | P | N |
+| 14 | Native spawn adapter | P | n/a | n/a | N | P | Y | P | P | N |
 | 15 | Lead tool strip | N | N | n/a | N | N | Y | N | N | N |
 | 16 | Orca execution backend | Y | Y | n/a | N | N | Y | Y | N | N |
 | 17 | Orca cockpit and Nexus plugins | n/a | Y | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -96,6 +96,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 | 32 | Process census | Y | N | n/a | N | N | Y | Y | Y | N |
 | 33 | Provider smoke check | Y | N | n/a | N | Y | Y | Y | Y | N |
 | 34 | Credential seeding for CLEO's own model calls | N | n/a | n/a | N | N | Y | Y | N | N |
+| 35 | Pre-compact hook templates | Y | n/a | n/a | N | N | Y | N | N | N |
 
 ### Sources and gaps
 
@@ -106,15 +107,15 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 5. `caamp/src/core/instructions/injector.ts:1114`, `caamp/src/core/registry/types.ts:165`. Only Claude Code and OpenCode have a project-level definition format. P hosts have a folder path only.
 6. `caamp/src/core/skills/installer.ts:543`, with `pathSkills` and `pathProjectSkills` in the registry.
 7. `caamp/src/core/mcp/installer.ts:108`. Orca gets servers from its plugin manifest instead (`adapters/orca-plugin/orca-plugin.json`). Pi declares none.
-8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config.
+8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config. The separate pre-compact installer is row 35.
 9. `cleo/src/cli/stop-dispatch-entry.ts:51`. T15415 adds Kimi. The OCG cell is the goal tick the dispatcher runs.
 10. `cleo/src/cli/ask-enforce-entry.ts:44`. OpenCode and Kimi have an answer format but no installed hook. The generated OpenCode plugin (`heavy-command-hook-install.ts:1414` onward) handles tool events only, not `session.idle`.
 11. `cleo/src/cli/stop-dispatch-entry.ts:61`, `cleo/src/cli/subagent-start-entry.ts:21`.
-12. `adapters/src/project-hook-delivery.ts`, `adapters/src/project-hook-native.ts`, `contracts/src/project-hook-delivery.ts`.
+12. Install: `adapters/src/project-hook-delivery.ts`. Run: `cleo/src/cli/project-hook-entry.ts`, the `cleo hook run` entry an installed hook calls, and the `cleo hook check` entry (`cleo/src/cli/commands/hook.ts:136` and `:157`). Translation: `adapters/src/project-hook-native.ts:41`. Types: `contracts/src/project-hook-delivery.ts`.
 13. `caamp/providers/hook-mappings.json`: Claude Code :219, Codex :320, OpenCode :347, Kimi :382, Pi :409, Antigravity :450.
-14. `core/src/spawn/adapter-registry.ts:321`; `adapters/src/providers/claude-code/spawn.ts:184`, `opencode/spawn.ts:161`, `codex/spawn.ts:214`, `kimi/spawn.ts:142`, `pi/spawn.ts:83`. OpenCode ignores `options.env`, so its worker can act in the coordinator's session (T14306). Codex has spawn code, but its manifest says `supportsSpawn: false`, so it is never registered. Kimi's is a text-only REST call, not the CLI.
-15. `leadToolStrip` is `enforced` at `claude-code/spawn.ts:161` and `unsupported` at `opencode/spawn.ts:137`, `codex/spawn.ts:185`, `kimi/spawn.ts:107`, `pi/spawn.ts:55`. The refusal is at `core/src/spawn/adapter-registry.ts:236`.
-16. `adapters/src/orca-execution.ts:41`, `core/src/orchestrate/orca-execution.ts`, `core/src/orchestrate/orca-routing.ts`, `contracts/src/orca-execution.ts:323`. Kimi is refused at `adapters/src/orca-execution.ts:803` and `:1192`.
+14. `core/src/spawn/adapter-registry.ts:321`; `adapters/src/providers/claude-code/spawn.ts:184`, `opencode/spawn.ts:161`, `codex/spawn.ts:214`, `kimi/spawn.ts:142`, `pi/spawn.ts:83`. OpenCode and Pi ignore `options.env`, so their workers can act in the coordinator's session (T14306). Pi also cannot strip a lead's tools (row 15). Prompt enrichment is shared: `adapters/src/cant-context.ts:866` adds the CANT bundle, memory bridge and code context, and is called at `claude-code/spawn.ts:209`, `opencode/spawn.ts:171`, `codex/spawn.ts:225` and `kimi/spawn.ts:167`. Pi's adapter does not call it. Codex has spawn code, but its manifest says `supportsSpawn: false`, so it is never registered. Kimi's is a text-only REST call, not the CLI.
+15. `leadToolStrip` is `enforced` at `claude-code/spawn.ts:161` and `unsupported` at `opencode/spawn.ts:137`, `codex/spawn.ts:185`, `kimi/spawn.ts:107`, `pi/spawn.ts:55`. The refusal is at `core/src/spawn/adapter-registry.ts:236`. The strip needs MCP isolation too: `adapters/src/providers/claude-code/lead-mcp.ts:803` (`prepareLeadMcp`) starts a Claude Code lead with a strict config that names only the lead runner and AgentMBX.
+16. `adapters/src/orca-execution.ts:41`, `core/src/orchestrate/orca-execution.ts`, `core/src/orchestrate/orca-routing.ts`, `contracts/src/orca-execution.ts:323`. Kimi is refused at `adapters/src/orca-execution.ts:803` and `:1192`. A worker's MCP profile is written into its worktree for Claude Code (`claude-code/lead-mcp.ts:934`) and Codex (`writeCodexWorktreeMcp` in `codex/spawn.ts`), chosen at `adapters/src/orca-execution.ts:290`. An OpenCode worker loads every configured server (T15099). Orca itself cannot strip a lead's tools (`orca-execution.ts:252`).
 17. `adapters/orca-plugin/orca-plugin.json`, `adapters/orca-nexus/orca-plugin.json`.
 18. `core/src/sessions/terminal-identity.ts:125` (environment keys) and `:242` (process names). OpenCode is left out on purpose: one server process hosts many sessions. Kimi binds by process only. An Orca worker binds through its worktree.
 19. `core/src/orchestration/harness-hint.ts:46`, `core/src/status/index.ts:99`, `core/src/setup/sections/harness.ts:56`. Status and setup know only Pi and Claude Code.
@@ -133,6 +134,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 32. `core/src/doctor/system-health.ts:388`.
 33. `cleo/src/dispatch/domains/admin/smoke-provider.ts:42`.
 34. `core/src/llm/credential-seeders/claude-code-seeder.ts`, `codex-cli-seeder.ts`. This serves CLEO's own model calls and is not a host capability.
+35. `adapters/src/providers/shared/hook-template-installer.ts:215`, called at `claude-code/install.ts:347` and `opencode/install.ts:177`. It copies a shell shim and the shared core script; each installer then registers the shim, in `.claude/settings.local.json` or in a generated `.opencode/plugins/cleo-precompact.js`. It also serves Cursor and Gemini CLI. Pi has a README and no shim.
 
 T3 Code has no integration in this repository. The only mention is a source citation at `caamp/src/core/registry/providers.ts:936`.
 
@@ -147,7 +149,13 @@ T3 Code has no integration in this repository. The only mention is a source cita
 
 ### Capability manifest
 
-**REQ-001.** Every host MUST have exactly one manifest, and it MUST be the only declared source of that host's capabilities. The adapter manifest, the CAAMP registry capability fields and the hardcoded lists MUST be generated from it or read it. T14306 AC3 owns the generator; this contract adds the shape and no further table.
+**REQ-001.** The CAAMP registry, `packages/caamp/providers/registry.json`, is the single authored source of host capabilities. Every host MUST have exactly one manifest, and every manifest MUST be generated from that file. No capability table is written by hand anywhere else.
+
+- The registry gains one top-level `hosts` section, keyed by host id. It holds only what `providers` does not: kind, lifecycle, tested versions, and what CLEO has wired for each capability, plus detection for a host with no `providers` entry. It covers hosts that are not providers (Orca, OpenCode-Goal, T3 Code), which MUST NOT be added to `providers`, because CAAMP installs into those.
+- `providers` says what the host can do. `hosts` says what CLEO has wired. The generator MUST fail when `hosts` declares spawn, parallel spawn, hooks, skills or an instruction file that the same id's `providers` entry does not support. The reverse, a host feature CLEO has not wired, is a valid gap and needs a `reason`.
+- `packages/contracts/src/host-plugin/bundled.ts` is the generated output, so readers need neither CAAMP nor adapter code. It MUST carry a generated-file header and MUST NOT be edited by hand. CI MUST fail when regenerating it changes the file. The pattern is `caamp/scripts/generate-hook-types.ts`.
+- T15452 delivers the `hosts` section, the generator and the drift check. T14306 AC3 extends the same generator to each adapter's `manifest.json`. The hardcoded provider lists then read the generated manifests.
+- A test that compares a hand-written `bundled.ts` with the registry does not meet this requirement: it leaves two authored copies.
 
 **REQ-002.** The manifest is data and MUST parse without loading adapter code.
 
@@ -188,7 +196,9 @@ interface HostCapabilityDeclaration {
 - Each capability has its own integer contract version. An additive optional feature does not raise it. A changed meaning or a new required behaviour does.
 - CLEO MUST support the current and the previous contract version of a capability for at least one stable release after a raise.
 
-**REQ-006.** Pi's manifest MUST be `lifecycle: 'frozen'` with ADR-098 as the reason. A frozen or discovery host is listed and detected, and is never selected or installed into by this contract.
+**REQ-006.** A host is `active`, `frozen` or `discovery`. A frozen or discovery host is listed and detected, and is never selected or installed into by this contract.
+- Pi MUST be `frozen`, with ADR-098 as the reason. Its spawn declaration records the code as it is and MUST NOT list `lead-tool-strip` or `distinct-worker-session` (rows 14 and 15).
+- Antigravity and T3 Code start as `discovery`. T15457 makes one `active` when it has a working adapter.
 
 This manifest describes hosts. The product capability inventory in T15399 describes CLEO's own surface. They are different documents and MUST keep different names.
 
@@ -202,10 +212,10 @@ This manifest describes hosts. The product capability inventory in T15399 descri
 |---|---|---|
 | `ready` | A common contract version exists, the probe passed on a tested host version, and no feature is missing | Use it |
 | `degraded` | A common version exists and the probe passed, but a feature is missing | Use the rest, apply the declared fallback, report the gap |
-| `unavailable` | `contracts` is empty, no common version exists, the host is absent or frozen, or the probe failed | Do not call the port. Refuse a request that needs it, with a fix |
+| `unavailable` | `lifecycle` is `frozen` or `discovery`, `contracts` is empty, no common version exists, the host is absent, or the capability's probe failed | Do not call the port. Refuse a request that needs it with `E_HOST_CAPABILITY_UNAVAILABLE` |
 | `unverified` | Declared, but the probe did not run, or the host version is outside the tested range | Treat as `degraded` for ordinary use and as `unavailable` for a safety feature |
 
-When several rows match, the first match in this order wins: unavailable, unverified, degraded, ready.
+When several rows match, the first match in this order wins: unavailable, unverified, degraded, ready. So all nine capabilities of a frozen or discovery host are `unavailable`, whatever its manifest declares.
 
 **REQ-009.** Safety features fail closed. They are `lead-tool-strip`, `distinct-worker-session` and `exact-stop`. An operation that needs one MUST be refused unless the state is `ready` or the feature is present in a `degraded` result.
 
@@ -243,34 +253,127 @@ interface HostNegotiation {
 | spawn, stop | The workbench when its spawn state is `ready` or `degraded`, else the harness |
 | goals | The goal runtime, delivered through the harness's hook |
 | presence | AgentMBX first, then the workbench as extra detail |
-| tasks, evidence, resume | CLEO, reached by whichever layer has a shell |
+| evidence | Each layer, for the receipts it produces: worker reports from the layer that spawned, hook runs from the harness, goal outcomes from the goal runtime. CLEO validates them all |
+| tasks, resume | CLEO, reached by whichever layer has a shell |
 
 An explicit workbench choice MUST NOT fall back to a native launch after an unknown start (T14460).
 
 ### Capability contracts
 
-Every port method returns CLEO's existing result envelope. A refusal carries a code, a message and a fix. All types live in `packages/contracts/src/host-plugin/`. Existing contracts are reused by name, not redefined.
+All types live in `packages/contracts/src/host-plugin/`. Existing contracts are reused by name, not redefined.
 
 **REQ-015.** The adapter object is:
 
 ```ts
 interface HostPlugin {
   readonly manifest: HostManifest;
-  probe(ctx: HostProbeContext): Promise<HostProbeResult>;   // read-only and bounded
-  readonly ports: Partial<HostPorts>;                       // one key per declared capability
+  probe(ctx: HostProbeContext): Promise<HostProbeResult>;
+  readonly ports: Partial<HostPorts>;   // one key per declared capability
+}
+
+interface HostPorts {
+  tasks: HostTasksPort;
+  evidence: HostEvidencePort;
+  goals: HostGoalsPort;
+  identity: HostIdentityPort;
+  presence: HostPresencePort;
+  hooks: HostHooksPort;
+  spawn: HostSpawnPort;
+  resume: HostResumePort;
+  context: HostContextPort;
 }
 ```
 
-A capability with a non-empty `contracts` list MUST have a port, and a port MUST have a declaration. This wraps `CLEOProviderAdapter` (`contracts/src/adapter.ts:53`) during migration and replaces it once every adapter has moved.
+A capability with a non-empty `contracts` list MUST have a port, and a port MUST have a declaration. The optional methods `render`, `usage` and `transcript` MUST be present exactly when `board-view`, `usage` and `transcript` are declared. This object wraps `CLEOProviderAdapter` (`contracts/src/adapter.ts:53`) during migration and replaces it once every adapter has moved.
+
+#### Probe
+
+```ts
+interface HostProbeContext {
+  projectRoot: string;
+  env: Readonly<Record<string, string | undefined>>;  // passed in, never read from the process
+  timeoutMs: number;                                  // limit for the whole probe
+}
+
+interface HostProbeResult {
+  hostPresent: boolean;
+  hostVersion: string | null;           // null when the host does not report one
+  versionTested: boolean;               // hostVersion is inside manifest.testedHostVersions
+  probedAt: string;                     // ISO 8601
+  capabilities: Partial<Record<HostCapabilityId, HostCapabilityProbe>>;  // a missing key means not run
+}
+
+interface HostCapabilityProbe {
+  status: 'passed' | 'failed';
+  reason?: string;                      // required when failed
+}
+```
+
+- `probe` is read-only and is not a port method. It has no refusal: a failure is a result, so it is recorded in the capability's entry.
+- A probe that runs out of time returns what it has. Capabilities it did not reach have no key and negotiate as `unverified`.
+- `versionTested` MUST be `false` when `hostVersion` or `testedHostVersions` is null.
+
+#### Results and refusals
+
+**REQ-031.** Every port method MUST return `HostResult<T>`, directly or in a promise. It is `EngineResult<T>` (`contracts/src/engine-result.ts:96`) with a closed set of refusal codes and a required fix, and is assignable to it.
+
+```ts
+type HostResult<T> = EngineSuccess<T> | HostFailure;
+
+interface HostFailure {
+  readonly success: false;
+  readonly error: HostRefusal;
+}
+
+interface HostRefusal extends EngineErrorPayload {
+  code: HostRefusalCode;
+  fix: string;                          // a runnable command where one exists
+  nativeCode?: string;                  // the host's or wrapped client's own code, such as E_ORCA_CONTEXT
+}
+
+type HostRefusalCode =
+  | 'E_HOST_CAPABILITY_UNAVAILABLE'
+  | 'E_HOST_FEATURE_MISSING'
+  | 'E_HOST_INPUT_INVALID'
+  | 'E_HOST_UNREACHABLE'
+  | 'E_HOST_TIMEOUT'
+  | 'E_HOST_PROTOCOL'
+  | 'E_HOST_OPERATION_FAILED'
+  | 'E_HOST_ADMISSION_MISMATCH'
+  | 'E_HOST_ADAPTER_FAULT'
+  | 'E_SESSION_AMBIGUOUS'
+  | 'E_LEAD_TOOLS_UNSTRIPPED';
+```
+
+| Code | Raised when | Raised by |
+|---|---|---|
+| `E_HOST_CAPABILITY_UNAVAILABLE` | The negotiated state is `unavailable`, or `unverified` for a safety feature | Core, before it calls the port |
+| `E_HOST_FEATURE_MISSING` | The call needs a feature the manifest does not declare | Core or any method |
+| `E_HOST_INPUT_INVALID` | An argument or native payload fails its schema | Any method |
+| `E_HOST_UNREACHABLE` | The host, its binary or its server is not there | Any method |
+| `E_HOST_TIMEOUT` | The host did not answer in time, and nothing was changed | Any method |
+| `E_HOST_PROTOCOL` | The host answered with an unknown schema version or an unreadable reply | Any method |
+| `E_HOST_OPERATION_FAILED` | The host understood the call and reported failure | Any method |
+| `E_HOST_ADMISSION_MISMATCH` | The admission does not match the request | `spawn.start` |
+| `E_HOST_ADAPTER_FAULT` | The method threw | Core, which wraps the call |
+| `E_SESSION_AMBIGUOUS` (existing) | Two agents cannot be told apart | `identity.resolve` |
+| `E_LEAD_TOOLS_UNSTRIPPED` (existing) | A lead would keep a denied tool. It is used instead of the two codes at the top of this table | Core or `spawn.preflight` |
+
+**REQ-032.** These rules decide between a result and a refusal:
+
+- A method MUST NOT throw. New codes are added to `contracts/src/exit-codes.ts` next to the existing ones.
+- `null` in a success means "there is none". It never means "could not find out"; that is a refusal.
+- A state the success type already names, such as `conflict` in `ProjectHookDeliveryResult`, is a success with that state.
+- An unknown spawn outcome is never a refusal. A refusal from `spawn.start` proves that no process started. When that is not proven, `start` MUST succeed with `state: 'uncertain'`, and core MUST treat a throw from `start` or `stop` the same way.
 
 #### 1. Tasks
 
 ```ts
 interface HostTasksPort {
   /** How this host reaches CLEO: the shell CLI, MCP, or both. */
-  access(): Promise<{ route: 'cli' | 'mcp' | 'both'; cleoVersion: string }>;
+  access(): Promise<HostResult<{ route: 'cli' | 'mcp' | 'both'; cleoVersion: string }>>;
   /** Show the board in the host. Display only. */
-  render?(view: ResumeSummary): Promise<void>;
+  render?(view: ResumeSummary): Promise<HostResult<null>>;
 }
 ```
 
@@ -283,32 +386,38 @@ interface HostTasksPort {
 ```ts
 interface HostEvidencePort {
   /** Receipts the host can prove. Claims, never verdicts. */
-  collect(ref: HostRunRef): Promise<HostReceipt[]>;
+  collect(ref: HostRunRef): Promise<HostResult<HostReceipt[]>>;
 }
 
-interface HostReceipt {
-  kind: 'worker-report' | 'hook-run' | 'goal-outcome';
+/** One host run, bound to the CLEO task and session it worked for. */
+interface HostRunRef {
   hostId: string;
   taskId: string;
   sessionId: string;                    // the CLEO session
   nativeRef: string;                    // dispatch id, hook receipt id or run id
-  sha256: string;                       // digest of the retained original
-  observedAt: string;
+}
+
+interface HostReceipt extends HostRunRef {
+  kind: 'worker-report' | 'hook-run' | 'goal-outcome';
+  original: string;                     // the exact text CLEO hashes and keeps; at most 65,536 bytes
+  sha256: string;                       // digest of the UTF-8 bytes of original
+  observedAt: string;                   // ISO 8601
 }
 ```
 
 - Features: `worker-report`, `hook-receipt`, `goal-outcome`.
-- A receipt MUST bind host, task, CLEO session and native reference. CLEO MUST reject a receipt whose digest or identity does not match, and MUST accept a repeat of the same receipt once.
+- An empty list means the run produced no receipt.
+- A receipt MUST carry the host, task, CLEO session and native reference of the `HostRunRef` it was collected for. CLEO MUST reject a receipt whose digest or identity does not match, and MUST accept a repeat of the same receipt once.
 - A receipt never satisfies a gate by itself. CLEO's evidence validators decide.
 
 #### 3. Goals
 
 ```ts
 interface HostGoalsPort {
-  install(projectRoot: string, opts: { dryRun: boolean }): Promise<GoalRuntimeInstall>;
-  status(projectRoot: string): Promise<GoalRuntimeStatus>;
-  /** The command the user or agent runs in this host to start a drafted goal. */
-  startCommand(contractPath: string): string | null;
+  install(projectRoot: string, opts: { dryRun: boolean }): Promise<HostResult<GoalRuntimeInstall>>;
+  status(projectRoot: string): Promise<HostResult<GoalRuntimeStatus>>;
+  /** The command the user or agent runs in this host to start a drafted goal. Null when it has none. */
+  startCommand(contractPath: string): HostResult<string | null>;
 }
 ```
 
@@ -321,8 +430,8 @@ interface HostGoalsPort {
 
 ```ts
 interface HostIdentityPort {
-  /** The native conversation this process belongs to. */
-  resolve(env: Readonly<Record<string, string | undefined>>): Promise<HostSessionRef | null>;
+  /** The native conversation this process belongs to. Null when it is not inside this host. */
+  resolve(env: Readonly<Record<string, string | undefined>>): Promise<HostResult<HostSessionRef | null>>;
 }
 
 interface HostSessionRef {
@@ -335,14 +444,14 @@ interface HostSessionRef {
 
 - Features: `native-session-id`, `resumable-id`, `subagent-key`, `mailbox-claim`.
 - CLEO binds one CLEO session to one `HostSessionRef`. AgentMBX binds a persona to a holder. CLEO stores the mailbox name as a reference only.
-- When the host cannot tell two agents apart, `resolve` MUST return `null`. CLEO then asks for an explicit session id. It MUST NOT guess the newest session.
+- When the host cannot tell two agents apart, `resolve` MUST refuse with `E_SESSION_AMBIGUOUS`, and the fix names an explicit session id. It MUST NOT guess the newest session.
 - A process id alone is `process` stability and MUST NOT revive a session after that process ends.
 
 #### 5. Presence
 
 ```ts
 interface HostPresencePort {
-  list(projectRoot: string): Promise<HostPresence[]>;
+  list(projectRoot: string): Promise<HostResult<HostPresence[]>>;
 }
 
 interface HostPresence {
@@ -363,11 +472,24 @@ interface HostPresence {
 ```ts
 interface HostHooksPort {
   sync(opts: { projectRoot: string; mode: 'preview' | 'apply' | 'remove' }):
-    Promise<ProjectHookDeliveryResult>;
+    Promise<HostResult<ProjectHookDeliveryResult>>;
   /** Translate one native event. Null means CLEO does not handle it. */
-  decode(native: HookJsonValue): HostHookEvent | null;
-  /** Translate CLEO's answer into the host's protocol. */
-  encode(answer: HostHookAnswer): { stdout: string; stderr: string; exitCode: number };
+  decode(native: HostNativeHookInput): HostResult<HostHookEvent | null>;
+  /** Translate CLEO's answer to that event into the host's protocol. */
+  encode(event: HostHookEvent, answer: HostHookAnswer): HostResult<ProjectHookNativeResult>;
+}
+
+interface HostNativeHookInput {
+  event: string;                        // the canonical event the installed entry was registered for
+  cwd: string;                          // used when the payload names no directory
+  payload: HookJsonValue;               // the host's parsed input
+}
+
+interface HostHookEvent {
+  request: ProjectHookNativeRequest;    // existing: host, directory, events, tool input, native session
+  agentKey: string | null;              // as in HostSessionRef
+  continuation: boolean;                // this turn was already continued by a block
+  lastMessage: string | null;           // turn end only; private, never stored
 }
 
 type HostHookAnswer =
@@ -378,19 +500,21 @@ type HostHookAnswer =
 ```
 
 - Features: `session-start`, `prompt-submit`, `pre-tool`, `pre-tool-rewrite`, `post-tool`, `turn-end`, `turn-end-block`, `session-end`, `subagent-start`, `pre-compact`.
-- Event names map to the CAAMP canonical events. The adapter translates; CLEO's handlers hold the meaning.
+- Event names map to the CAAMP canonical events. The adapter translates; CLEO's handlers hold the meaning. Core, not the adapter, resolves the checkout and its git directory from `request.cwd`.
+- `encode` takes the event because hosts format the same answer differently per event. An answer the host cannot express for that event is `E_HOST_FEATURE_MISSING`.
 - There MUST be one CLEO turn-end entry per host, in this order: goal tick, then ask-enforce. Turn end MUST NOT end the CLEO session.
-- Hooks fail open for a CLEO error and MUST answer within the host's timeout. A block MUST carry loop protection.
+- Hooks fail open for a CLEO error, including a refusal from `decode` or `encode`, and MUST answer within the host's timeout. CLEO MUST NOT block a turn end when `continuation` is true.
 - `sync` MUST keep foreign entries byte-identical, MUST NOT write user-global config unless the user ran an explicit command, and MUST report native trust as unverified.
 
 #### 7. Spawn
 
 ```ts
 interface HostSpawnPort {
-  preflight(req: HostSpawnRequest): Promise<HostSpawnAdmission>;
-  start(req: HostSpawnRequest, admission: HostSpawnAdmission): Promise<HostAttempt>;
-  observe(attempt: HostAttempt): Promise<HostAttempt>;
-  stop(attempt: HostAttempt): Promise<HostAttempt>;
+  /** Check everything that can refuse, without starting a process. */
+  preflight(req: HostSpawnRequest): Promise<HostResult<HostSpawnAdmission>>;
+  start(req: HostSpawnRequest, admission: HostSpawnAdmission): Promise<HostResult<HostAttempt>>;
+  observe(attempt: HostAttempt): Promise<HostResult<HostAttempt>>;
+  stop(attempt: HostAttempt): Promise<HostResult<HostAttempt>>;
 }
 
 interface HostSpawnRequest {
@@ -399,6 +523,18 @@ interface HostSpawnRequest {
   worktreePath: string;                 // the CLEO worktree; the host never makes its own
   workerSessionId: string;
   attemptId: string;                    // idempotency key, stored before start
+}
+
+/** Proof that preflight passed for exactly this request. A refusal is a HostRefusal, not a field here. */
+interface HostSpawnAdmission {
+  hostId: string;
+  attemptId: string;
+  taskId: string;
+  role: 'worker' | 'lead';
+  worktreePath: string;
+  workerSessionId: string;
+  promptSha256: string;                 // digest of context.prompt
+  warnings: string[];                   // gaps that do not refuse, such as an MCP profile not applied
 }
 
 interface HostAttempt {
@@ -410,6 +546,8 @@ interface HostAttempt {
 ```
 
 - Features: `distinct-worker-session`, `lead-tool-strip`, `exact-stop`, `observe`, `mcp-profile`, `model-choice`, `parallel`.
+- `start` MUST compare every shared field and the prompt digest with the request, and refuse a difference with `E_HOST_ADMISSION_MISMATCH`.
+- A refusal from `observe` leaves the stored attempt unchanged. A stop that is not proven succeeds with `uncertain`.
 - CLEO MUST store the attempt before `start`. A timeout or lost reply is `uncertain`, keeps the claim, and MUST NOT permit a second editor on the task.
 - The worker MUST run as `workerSessionId`, never as its coordinator.
 - A text-only model call is not a spawn.
@@ -420,12 +558,13 @@ interface HostAttempt {
 ```ts
 interface HostResumePort {
   /** Put CLEO's resume text in front of a new or resumed conversation. */
-  deliver(ref: HostSessionRef, text: string): Promise<{ delivered: boolean; via: string }>;
+  deliver(ref: HostSessionRef, text: string): Promise<HostResult<{ delivered: boolean; via: string }>>;
 }
 ```
 
 - Features: `auto-deliver`, `after-compact`.
 - CLEO builds the text from its own store plus AgentMBX receipts, in the order ADR-100 section 2.7 sets. The host adds nothing to it.
+- `delivered` is false when the host accepted the text and did not confirm it reached the conversation. A host that did not accept it refuses.
 - With no automatic delivery, the fallback is the instruction file telling the agent to run `cleo briefing`. That is `degraded`, not `ready`.
 - A handoff MUST work between two different hosts.
 
@@ -433,9 +572,17 @@ interface HostResumePort {
 
 ```ts
 interface HostContextPort {
-  syncInstructions(projectRoot: string, mode: 'preview' | 'apply'): Promise<HostContextSync>;
-  usage?(ref: HostSessionRef): Promise<{ usedTokens: number; limitTokens: number } | null>;
-  transcript?(ref: HostSessionRef): Promise<string | null>;
+  syncInstructions(projectRoot: string, mode: 'preview' | 'apply'): Promise<HostResult<HostContextSync>>;
+  usage?(ref: HostSessionRef):
+    Promise<HostResult<{ usedTokens: number; limitTokens: number } | null>>;
+  transcript?(ref: HostSessionRef): Promise<HostResult<string | null>>;
+}
+
+interface HostContextSync {
+  state: 'planned' | 'current' | 'updated' | 'conflict';  // conflict: a managed block was changed by hand
+  files: string[];                      // paths under the project root that differ or were written
+  diagnostics: string[];                // no file contents
+  nativeTrust: 'unverified';            // CLEO never reports host trust as granted
 }
 ```
 
@@ -486,7 +633,7 @@ Fixtures MUST NOT use a real home directory, credential or network. Temporary di
 
 | Id | Capability | Must hold |
 |---|---|---|
-| C-01 | manifest | The manifest parses, lists all nine capabilities, matches the CAAMP registry, and each declaration has its port |
+| C-01 | manifest | The manifest parses, lists all nine capabilities, equals the output generated from the CAAMP registry, and each declaration has its port |
 | C-02 | negotiation | Every state in REQ-008 is reached with the right reason, and an unknown contract major gives `unavailable` |
 | C-03 | tasks | Work started on host A shows the same board, claim and dependencies on host B |
 | C-04 | tasks | A host-side "done" leaves the CLEO task open |
@@ -505,16 +652,16 @@ Fixtures MUST NOT use a real home directory, credential or network. Temporary di
 | C-17 | spawn | A lost start reply gives `uncertain`, keeps the claim and blocks a second launch |
 | C-18 | resume | After host state is deleted, another host recovers task, claim, evidence, next step and handoff |
 | C-19 | context | Instructions arrive once, user text is unchanged, and missing expansion is reported |
-| C-20 | visibility | Every state other than `ready` appears in the report with a reason |
+| C-20 | visibility | Every state other than `ready` appears in the report with a reason, and every refusal carries a listed code and a fix |
 
 **REQ-023.** Required scenarios depend on the host's kind and lifecycle:
 
-- Every host, including a frozen one: C-01, C-02 and C-20.
+- Every host, including a frozen or discovery one: C-01, C-02 and C-20. For a frozen or discovery host, every other scenario checks the refusal.
 - An active harness: also C-03, C-04, C-05, C-08, C-10 and C-18.
 - An active workbench: the same set, run with a fake harness inside it.
-- An active goal runtime: also C-05, C-06 and C-07.
+- An active goal runtime: also C-05 (its `goal-outcome` receipt), C-06 and C-07.
 
-Any other scenario runs when its capability is declared. When it is not declared, the suite MUST instead check that the call is refused with a reason. No scenario is silently skipped.
+Any other scenario runs when its capability is declared. When it is not declared, or the host is not active, the suite MUST instead check that the call is refused with a reason. No scenario is silently skipped.
 
 **REQ-024.** Each host has a checked-in expected report at `packages/adapters/src/conformance/expected/<host>.json`. It holds each capability's state and missing features, and each scenario's result: `pass` or `refused-as-declared`. A run that differs in either direction fails. A capability can therefore get worse only in a pull request that shows it.
 
@@ -544,36 +691,36 @@ Only an installed or live run may widen `testedHostVersions`. Results use the ex
 
 This table is the plan's starting point, not a test result. T15453 replaces it with the expected reports.
 
-| Host | Kind | Starting position |
+| Host | Kind and lifecycle | Starting position |
 |---|---|---|
 | Claude Code | harness | Most capabilities present. `auto-deliver` is missing from resume |
 | OpenCode | harness | Hooks and spawn degraded. Identity unavailable until two sessions in one server can be told apart |
 | Orca | workbench | Spawn present for Claude Code, Codex and OpenCode. Hooks, context and identity come from the harness inside it |
-| OpenCode-Goal | goal runtime | Goals only |
+| OpenCode-Goal | goal runtime | Goals, and evidence for `goal-outcome` only. The other seven capabilities are unavailable |
 | Codex | harness | Four hook events. Native spawn unavailable until its manifest and code agree |
 | Kimi | harness | Identity by process only. Hooks need manual setup. Spawn unavailable |
-| Antigravity | harness | Registry data only. Everything unverified or unavailable |
-| T3 Code | to be classified | No integration. Everything unavailable |
-| Pi | harness | Frozen under ADR-098 |
+| Antigravity | harness, discovery | Registry data only. Everything unavailable |
+| T3 Code | to be classified, discovery | No integration. Everything unavailable |
+| Pi | harness, frozen | Frozen under ADR-098. Everything unavailable, including its partial spawn |
 
 ## Implementation tasks
 
 | Task | Delivers | Waits for |
 |---|---|---|
-| T15452 | Contracts, manifests, negotiation function and report | |
+| T15452 | Contracts, the registry `hosts` section, its generator and drift check, negotiation function and report | |
 | T15453 | Conformance suite, fixtures and expected reports | T15452 |
 | T15454 | OpenCode adapter, with OpenCode-Goal as its goal runtime | T15453 |
 | T15455 | Claude Code adapter | T15453 |
 | T15456 | Orca adapter | T15453 |
 | T15457 | Codex, Kimi, Antigravity and T3 Code | T15454, T15455, T15456 |
 
-Existing work this builds on, and does not repeat: T14306 (one manifest source, worker environment), T15436 (CLI and MCP parity), T13875 (goal harness field), T13822 (live goal pilots), T15415 (Kimi turn end), T14459 (owner questions through Orca), T14460 (Orca harness and account policy), T14461 (CLEO onboarding in Orca).
+Existing work this builds on, and does not repeat: T14306 (adapter manifests from the same generator, worker environment), T15436 (CLI and MCP parity), T13875 (goal harness field), T13822 (live goal pilots), T15415 (Kimi turn end), T14459 (owner questions through Orca), T14460 (Orca harness and account policy), T14461 (CLEO onboarding in Orca).
 
 ## Compliance
 
 A host adapter conforms when all of these hold:
 
-1. Its manifest parses and matches every generated copy.
+1. Its manifest parses and equals the output generated from the CAAMP registry.
 2. Every scenario passes or is refused as declared, and the run equals its expected report.
 3. Every capability that is not `ready` shows a reason in the CLI report.
 4. The boundary recovery test (C-18) passes against at least one other host.
