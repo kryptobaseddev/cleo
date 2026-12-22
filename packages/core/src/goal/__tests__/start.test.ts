@@ -1,4 +1,5 @@
 /** Who may start a goal, what is recorded, and the open-goal JSON boundary (T15448). */
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -20,6 +21,9 @@ import { bindTerminalToSession, setSessionSpawnedBy } from '../../store/session-
 import { getDb } from '../../store/sqlite.js';
 import { sessions } from '../../store/tasks-schema.js';
 import { startGoal } from '../start.js';
+
+// The real spawnSync, observable: only its stdio shows that stderr is not inherited.
+vi.mock('node:child_process', { spy: true });
 
 const draft = readFileSync(
   new URL(
@@ -49,6 +53,7 @@ const ORCHESTRATOR = 'ses_20261222000000_0c0001';
 const LEAD = 'ses_20261222000000_1ead01';
 const WORKER = 'ses_20261222000000_30cc01';
 const ROOT = 'ses_20261222000000_c00701';
+const HARNESS = 'harness-1';
 const owner = { sessionId: null, role: 'owner' };
 
 let env: TestDbEnv;
@@ -98,7 +103,7 @@ function startAs(session: string, goal = slug, harnessSession?: string) {
 
 /** The `--session` value of each start the runtime was asked for. */
 const harnessSessions = () =>
-  [...readFileSync(trace, 'utf8').matchAll(/^start \S+ --session (\S+)/gm)].map((m) => m[1]);
+  [...readFileSync(trace, 'utf8').matchAll(/^start --json \S+ --session (\S+)/gm)].map((m) => m[1]);
 
 const records = () =>
   existsSync(journal)
@@ -123,6 +128,8 @@ beforeEach(async () => {
   for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION'])
     vi.stubEnv(key, undefined);
   for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+  // The lowest-precedence provider key, so a test can put another harness over it.
+  vi.stubEnv('GEMINI_SESSION_ID', HARNESS);
   vi.stubEnv('PATH', root);
   vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
     appendFileSync(trace, text);
@@ -163,7 +170,7 @@ describe('who may start a goal (D001)', () => {
         lock,
         runId: 'r1',
         harness: 'codex',
-        harnessSessionId: LEAD,
+        harnessSessionId: HARNESS,
         ...provenance,
         note: 'provenance not forwarded',
       },
@@ -174,7 +181,7 @@ describe('who may start a goal (D001)', () => {
     expect(log).toMatch(/npm run test:checkout/);
     expect(
       log.endsWith(
-        `\nstart ${slug} --session ${LEAD} --actor ${LEAD} --on-behalf-of ${ORCHESTRATOR} --delegation epic-spawn:T900 --source command --json\n`,
+        `\nstart --json ${slug} --session ${HARNESS} --actor ${LEAD} --on-behalf-of ${ORCHESTRATOR} --delegation epic-spawn:T900 --source command\n`,
       ),
     ).toBe(true);
   });
@@ -228,6 +235,31 @@ describe('who may start a goal (D001)', () => {
     expect(records()).toMatchObject([{ actor: { sessionId: LEAD }, harnessSessionId: id }]);
   });
 
+  it('refuses when no harness session is known, never passing the CLEO id for one', async () => {
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
+    expect(await startAs(LEAD)).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_SESSION_REQUIRED',
+        fix: `cleo goal start ${slug} --session <harness session id>`,
+      },
+    });
+    expect(existsSync(trace)).toBe(false);
+    expect(records()).toEqual([
+      {
+        timestamp: expect.stringMatching(/^\d{4}-/),
+        type: 'refused',
+        slug,
+        actor: { sessionId: LEAD, role: 'lead' },
+        harnessSessionId: null,
+        code: 'E_GOAL_SESSION_REQUIRED',
+        reason: expect.stringContaining('no session id'),
+      },
+    ]);
+    expect((await startAs(LEAD, slug, 'explicit-1')).success).toBe(true);
+    expect(harnessSessions()).toEqual(['explicit-1']);
+  });
+
   it('the owner starts from an owner-marked session', async () => {
     const db = await getDb(root);
     await seed('ses_owner');
@@ -267,6 +299,7 @@ describe('who may start a goal (D001)', () => {
         type: 'refused',
         slug,
         actor: { sessionId: session, role: reason === 'worker' ? 'worker' : null },
+        harnessSessionId: HARNESS,
         code: 'E_GOAL_NOT_DELEGATED',
         reason,
       },
@@ -386,8 +419,65 @@ describe('the goal and the open-goal boundary', () => {
 echo '${JSON.stringify(receipt)}'`,
     );
     expect((await startAs(LEAD)).success).toBe(true);
-    expect(readFileSync(trace, 'utf8')).toMatch(/start \S+ --session \S+ --json\n$/);
+    expect(readFileSync(trace, 'utf8')).toMatch(/start --json \S+ --session \S+\n$/);
     expect(records()).toMatchObject([{ type: 'started', note: 'provenance not forwarded' }]);
+  });
+
+  it('retries a stderr-only usage error and keeps the prose of both attempts from the user', async () => {
+    runtime(
+      `echo "older ocg prose" >&2
+case "$*" in *--delegation*) exit 2;; esac
+echo '${JSON.stringify(receipt)}'`,
+    );
+    // An inherited stderr bypasses process.stderr.write, so the spawn itself is checked too.
+    const spawn = vi.mocked(spawnSync);
+    spawn.mockClear();
+    expect((await startAs(LEAD)).success).toBe(true);
+    const starts = spawn.mock.calls.filter(([, args]) => args?.[0] === 'start');
+    expect(starts.map(([, , options]) => options?.stdio)).toEqual([
+      ['ignore', 'pipe', 'pipe'],
+      ['ignore', 'pipe', 'pipe'],
+    ]);
+    expect(readFileSync(trace, 'utf8')).not.toContain('older ocg prose');
+    expect(readFileSync(trace, 'utf8')).toMatch(/start --json \S+ --session \S+\n$/);
+    expect(records()).toMatchObject([{ type: 'started', note: 'provenance not forwarded' }]);
+  });
+
+  it('refuses when the runtime rejects the plain start too', async () => {
+    runtime('echo "usage: older ocg" >&2; exit 2');
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'E_USAGE', fix: expect.stringContaining('Upgrade open-goal') },
+    });
+    expect(JSON.stringify(result)).not.toContain('older ocg');
+    expect(harnessSessions()).toHaveLength(2);
+    expect(records()).toMatchObject([{ type: 'refused', code: 'E_USAGE' }]);
+  });
+
+  it('records a goal that changed during the launch review', async () => {
+    vi.mocked(process.stderr.write).mockImplementation(() => {
+      appendFileSync(path, '\n# edited\n');
+      return true;
+    });
+    expect(await startAs(LEAD)).toMatchObject({ success: false, error: { code: 'E_LOCK' } });
+    expect(readFileSync(trace, 'utf8')).not.toContain('--session');
+    expect(records()).toMatchObject([
+      { type: 'refused', code: 'E_LOCK', harnessSessionId: HARNESS, actor: { sessionId: LEAD } },
+    ]);
+  });
+
+  it('records a runtime refusal through the journal it already holds', async () => {
+    runtime(
+      `/bin/mv .cleo/audit/goal-start.jsonl moved
+echo '{"ok":false,"code":"E_GOAL_LIVE","reason":"Already running"}'; exit 1`,
+    );
+    expect(await startAs(LEAD)).toMatchObject({ error: { code: 'E_GOAL_LIVE' } });
+    expect(existsSync(journal)).toBe(false);
+    expect(JSON.parse(readFileSync(join(root, 'moved'), 'utf8'))).toMatchObject({
+      type: 'refused',
+      code: 'E_GOAL_LIVE',
+    });
   });
 
   it('refuses a mismatched contract before probing', async () => {
@@ -433,6 +523,7 @@ echo '${JSON.stringify(receipt)}'`,
         type: 'refused',
         slug,
         actor: { sessionId: LEAD, role: 'lead' },
+        harnessSessionId: HARNESS,
         code: 'E_GOAL_LIVE',
         reason: 'Already running',
       },

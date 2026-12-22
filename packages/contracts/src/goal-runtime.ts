@@ -91,7 +91,9 @@ export interface GoalStartRefusalRecord {
     readonly sessionId: string | null;
     readonly role: GoalStartRole | 'worker' | null;
   };
-  /** Refusal code: CLEO's `E_GOAL_NOT_DELEGATED` or the runtime's own. */
+  /** The harness session the goal would have been bound to; `null` when none is known. */
+  readonly harnessSessionId: string | null;
+  /** Refusal code: CLEO's own (`E_GOAL_NOT_DELEGATED`, `E_GOAL_SESSION_REQUIRED`, `E_LOCK`) or the runtime's. */
   readonly code: string;
   readonly reason: string;
 }

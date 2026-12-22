@@ -11,4 +11,5 @@ session can start one with no human step, on every OS. A worker is refused and
 told how to request one. Each start is recorded in `.cleo/audit/goal-start.jsonl`
 with its session, on whose behalf it ran, the delegation used and the run id;
 refusals are recorded there too. The goal is tied to the harness session
-(`--session <id>` names another), and who started it is passed on to CLEO Goal.
+(`--session <id>` names another, and is required where the harness exports no
+session id), and who started it is passed on to CLEO Goal.

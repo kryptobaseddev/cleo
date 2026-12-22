@@ -84,8 +84,13 @@ function openJournal(root: string): number {
 /**
  * Append a refusal to the goal-start journal. The start is refused either way,
  * so a journal that cannot be written is reported without hiding the refusal.
+ * `open` is the journal the caller already holds, which stays open.
  */
-function recordRefusal(root: string, refusal: Omit<GoalStartRefusalRecord, 'timestamp' | 'type'>) {
+function recordRefusal(
+  root: string,
+  refusal: Omit<GoalStartRefusalRecord, 'timestamp' | 'type'>,
+  open?: number,
+) {
   const entry: GoalStartRefusalRecord = {
     timestamp: new Date().toISOString(),
     type: 'refused',
@@ -93,8 +98,8 @@ function recordRefusal(root: string, refusal: Omit<GoalStartRefusalRecord, 'time
   };
   let journal: number | undefined;
   try {
-    journal = openJournal(root);
-    appendFileSync(journal, `${JSON.stringify(entry)}\n`);
+    if (open === undefined) journal = openJournal(root);
+    appendFileSync(open ?? journal!, `${JSON.stringify(entry)}\n`);
   } catch (error) {
     process.stderr.write(
       `Refusal not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
@@ -147,7 +152,7 @@ const refusalFixes: Readonly<Record<string, string>> = {
     'Check the live run with ocg status --json <slug>; once it ends, record it with cleo goal close <slug> --outcome <file>',
   E_CONTRACT: 'Correct goal.yaml and review it again with cleo goal start.',
   E_LOCK: 'The goal changed after review; run cleo goal start again.',
-  E_TRIAGE: 'Resolve the triage findings open-goal printed, then retry.',
+  E_TRIAGE: 'Finish or close the same work already in flight, then retry.',
   E_SUPERSEDES: 'Fix the supersedes field so it names a finished goal.',
   E_WORKSPACE: 'Point workspace at a git work-tree root inside this project, or omit it.',
   E_REHEARSAL: 'Make the goal checks pass a rehearsal before starting.',
@@ -207,6 +212,7 @@ export async function startGoal(
           sessionId: decision.sessionId,
           role: decision.reason === 'worker' ? 'worker' : null,
         },
+        harnessSessionId: harnessSession ?? decision.harnessSessionId,
         code: 'E_GOAL_NOT_DELEGATED',
         reason: decision.reason,
       });
@@ -219,6 +225,21 @@ export async function startGoal(
       authority: 'guardrail',
     };
     const session = harnessSession ?? decision.harnessSessionId;
+    const refuse = (code: string, reason: string) =>
+      recordRefusal(
+        projectRoot,
+        { slug, actor: provenance.actor, harnessSessionId: session, code, reason },
+        journal,
+      );
+    if (session === null) {
+      const reason = 'This harness exports no session id, so the goal has no session to run in.';
+      refuse('E_GOAL_SESSION_REQUIRED', reason);
+      // @sync-invariant none:local-only nothing is started without a harness session
+      return engineError('E_GOAL_SESSION_REQUIRED', reason, {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `cleo goal start ${slug} --session <harness session id>`,
+      });
+    }
     const {
       contract: { parseContract, formatIssues },
     } = await import('./api.js');
@@ -234,8 +255,7 @@ export async function startGoal(
 
     const bin = resolveGoalStartBin(projectRoot, slug);
     if (!bin.success) {
-      const { code, message } = bin.error;
-      recordRefusal(projectRoot, { slug, actor: provenance.actor, code, reason: message });
+      refuse(bin.error.code, bin.error.message);
       return bin;
     }
     const review = [
@@ -254,8 +274,10 @@ export async function startGoal(
     ];
     process.stderr.write(`${review.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n')}\n`);
     if (readDraft(projectRoot, slug) !== text) {
+      const reason = 'Goal changed during launch review.';
+      refuse('E_LOCK', reason);
       // @sync-invariant none:local-only draft changed since validation
-      return engineError('E_LOCK', 'Goal changed during launch review.', {
+      return engineError('E_LOCK', reason, {
         exitCode: ExitCode.CONCURRENT_MODIFICATION,
         fix: `Review the new draft with cleo goal start ${slug}.`,
       });
@@ -265,14 +287,21 @@ export async function startGoal(
     journal = openJournal(projectRoot);
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
     const launch = (flags: readonly string[]) => {
-      const { status, stdout } = spawnSync(
+      // stderr is captured, not inherited: an older runtime prints prose there.
+      const { status, stdout, stderr } = spawnSync(
         bin.data,
-        ['start', slug, '--session', session, ...flags, '--json'],
-        { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+        ['start', '--json', slug, '--session', session, ...flags],
+        { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
       );
       // open-goal prints exactly one JSON line on stdout; anything else is unproven.
       const lines = (stdout ?? '').trim().split('\n');
-      const body = lines.length === 1 ? safeParseJson(lines[0]!) : null;
+      // Exit 2 with stderr only is the usage error of a runtime that has no JSON for it.
+      const usage = status === 2 && lines[0] === '' && stderr.trim() !== '';
+      const body = usage
+        ? { ok: false, code: 'E_USAGE', reason: 'open-goal rejected the start arguments.' }
+        : lines.length === 1
+          ? safeParseJson(lines[0]!)
+          : null;
       return { status, body, refused: status === 0 ? null : refusal.safeParse(body) };
     };
     const { actor, onBehalfOf, delegation } = provenance;
@@ -293,15 +322,11 @@ export async function startGoal(
       sent.source,
     ]);
     // A usage refusal starts nothing, so a runtime that rejects the flags is safe to ask again.
-    if (result.refused?.data?.code === 'E_USAGE') result = launch([]);
+    const flagsRejected = result.refused?.data?.code === 'E_USAGE';
+    if (flagsRejected) result = launch([]);
     const { body, refused } = result;
     if (refused?.success) {
-      recordRefusal(projectRoot, {
-        slug,
-        actor,
-        code: refused.data.code,
-        reason: refused.data.reason,
-      });
+      refuse(refused.data.code, refused.data.reason);
       // @sync-invariant none:local-only admission refusal from the external runtime
       return engineError(refused.data.code, refused.data.reason, {
         exitCode: ExitCode.GENERAL_ERROR,
@@ -324,7 +349,7 @@ export async function startGoal(
       harnessSessionId: session,
       ...provenance,
       // Older runtimes ignore the flags instead of rejecting them, so only the echo proves it.
-      ...(run && !isDeepStrictEqual(run.provenance, sent)
+      ...(flagsRejected || (run && !isDeepStrictEqual(run.provenance, sent))
         ? { note: 'provenance not forwarded' as const }
         : {}),
     };

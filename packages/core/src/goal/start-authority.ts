@@ -26,14 +26,15 @@ export type GoalStartDecision =
   | {
       readonly allowed: true;
       readonly authority: GoalStartAuthority;
-      /** The caller's harness session, which the runtime ties the goal to. */
-      readonly harnessSessionId: string;
+      /** The caller's harness session, which the runtime ties the goal to; `null` when unknown. */
+      readonly harnessSessionId: string | null;
     }
   | {
       readonly allowed: false;
       readonly reason: 'worker' | 'unbound' | 'adopted' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
+      readonly harnessSessionId: string | null;
     };
 
 const OWNER = { sessionId: null, role: 'owner' } as const;
@@ -99,14 +100,14 @@ async function recordedAuthority(
 
 /**
  * The harness session id behind a CLEO session: its lead record's, else the one
- * the harness exports. The CLEO id is the last resort, for a harness that
- * exports none (OpenCode); such a caller passes `--session`.
+ * the harness exports. `null` for a harness that exports none (OpenCode, Kimi, a
+ * plain terminal): a CLEO id names no harness session, so it never stands in.
  */
-function harnessSessionOf(root: string, sessionId: string): string {
+function harnessSessionOf(root: string, sessionId: string | null): string | null {
   const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
   if (record) return record.providerSessionId;
   const provider = resolveTerminalKeys().find((k) => k.kind === 'provider');
-  return provider ? provider.key.slice(`env:${provider.source}=`.length) : sessionId;
+  return provider ? provider.key.slice(`env:${provider.source}=`.length) : null;
 }
 
 /**
@@ -117,15 +118,25 @@ function harnessSessionOf(root: string, sessionId: string): string {
  */
 export async function resolveGoalStartAuthority(projectRoot: string): Promise<GoalStartDecision> {
   const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true });
+  // An adopted session's lead record names someone else's harness session.
+  const harnessSessionId = harnessSessionOf(
+    projectRoot,
+    bound && !bound.adopted ? bound.session.id : null,
+  );
   if (!bound || bound.session.status !== 'active')
     return {
       allowed: false,
       reason: 'unbound',
       sessionId: bound?.session.id ?? null,
       taskId: null,
+      harnessSessionId,
     };
   const { session } = bound;
-  const refused = { sessionId: session.id, taskId: session.taskWork?.taskId ?? null };
+  const refused = {
+    sessionId: session.id,
+    taskId: session.taskWork?.taskId ?? null,
+    harnessSessionId,
+  };
   const role = process.env['CLEO_AGENT_ROLE']?.trim();
   // A process inside a lead's session that says it is a worker is one.
   if (role === 'worker' || role === 'subagent')
@@ -134,7 +145,6 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
 
-  const harnessSessionId = harnessSessionOf(projectRoot, session.id);
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId };
   if (isSpawnedWorkerSession(session) || session.parentSessionId)
