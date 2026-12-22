@@ -14,9 +14,8 @@
  *     one operation through `/v1/tasks/show` returning a valid LAFS envelope, and
  *     `GET /v1/health` returns a `200` health envelope (AC4).
  *
- * All round-trips are in-process (NO subprocess — tsx is unresolvable in CI) over
- * a fake {@link GatewayHandler}, so the test exercises the wire edge + routing
- * without standing up the full CLI dispatcher.
+ * General routing checks echo requests. The tasks.tree regression also exercises
+ * the generated client, dispatcher and a real project store in-process.
  *
  * @task T11919
  * @epic T11769
@@ -25,8 +24,11 @@
 
 import { request } from 'node:http';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import { tasksTreeResultSchema } from '@cleocode/contracts/workgraph.js';
+import { generateOpenApi } from '@cleocode/core';
+import { createCleoClient } from '@cleocode/core/gateway-client';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { GatewayHandler } from '../../index.js';
+import { createGatewayHandler, type GatewayHandler } from '../../index.js';
 import { parseHttpRoute, startHttpServer } from '../listen.js';
 
 /** A fake gateway handler that records each request and echoes a success envelope. */
@@ -143,6 +145,57 @@ describe('T11919 parseHttpRoute — /v1 facade (AC1)', () => {
     const route = parseHttpRoute('POST', '/totally/unknown');
     expect(route.ok).toBe(false);
     if (!route.ok) expect(route.status).toBe(404);
+  });
+});
+
+it('resolves every generated POST path to its registered operation and gateway', () => {
+  for (const [path, { post }] of Object.entries(generateOpenApi().paths)) {
+    const [gateway, domain, ...op] = post.operationId.split('.');
+    expect(parseHttpRoute('POST', path), path).toEqual({
+      ok: true,
+      kind: 'unary',
+      gateway,
+      domain,
+      operation: op.join('.'),
+    });
+  }
+  for (const path of ['/v1/tasks/tree/query/2', '/v1/tasks/tree/mutate', '/v1/tasks/tree/query']) {
+    expect(parseHttpRoute('POST', path)).toMatchObject({ ok: false, status: 404 });
+  }
+});
+
+it('tasks.tree production HTTP roundtrip reads a scoped page through both client names', async () => {
+  const { TasksHandler } = await import('../../../../../cleo/src/dispatch/domains/tasks.js');
+  const { withContainmentFixture } = await import(
+    '../../../../../cleo/src/dispatch/domains/__tests__/helpers/containment-fixture.js'
+  );
+  await withContainmentFixture(async () => {
+    const gateway = createGatewayHandler({ handlers: new Map([['tasks', new TasksHandler()]]) });
+    const server = await startHttpServer(gateway, { port: 0 });
+    try {
+      const client = createCleoClient({ baseUrl: 'http://127.0.0.1:' + server.port });
+      const body = { rootId: 'T100', maxDepth: 1, limit: 1 };
+      const first = await client.tasks.tree({ body });
+      expect(first.response.status).toBe(200);
+      expect(new URL(first.request.url).pathname).toBe('/v1/tasks/tree');
+      const page = tasksTreeResultSchema.parse(first.data?.data);
+      expect(page).toMatchObject({
+        rootId: 'T100',
+        nodes: [{ id: 'T101', depth: 1 }],
+        pageInfo: { hasMore: true },
+      });
+      const next = await client.tasks.tree2({
+        body: { ...body, cursor: page.pageInfo.nextCursor },
+      });
+      expect(new URL(next.request.url).pathname).toBe('/v1/tasks/tree');
+      expect(tasksTreeResultSchema.parse(next.data?.data)).toMatchObject({
+        rootId: 'T100',
+        nodes: [{ id: 'T102', depth: 1 }],
+        pageInfo: { hasMore: false },
+      });
+    } finally {
+      await server.close();
+    }
   });
 });
 

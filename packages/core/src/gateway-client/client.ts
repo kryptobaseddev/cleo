@@ -101,6 +101,11 @@ export type BoundNamespace<N> = {
  */
 export type CleoClient = {
   readonly [D in keyof GeneratedNamespaces]: BoundNamespace<GeneratedNamespaces[D]>;
+} & {
+  readonly tasks: {
+    /** @deprecated Use tasks.tree with a required rootId. */
+    readonly tree2: BoundNamespace<GeneratedNamespaces['tasks']>['tree'];
+  };
 };
 
 /**
@@ -141,6 +146,7 @@ export function createCleoClient(options: CleoClientOptions): CleoClient {
       const sdkFn = fn as (opts: Record<string, unknown>) => unknown;
       ns[methodName] = (opts?: Record<string, unknown>) => sdkFn({ ...opts, client });
     }
+    if (domain === 'tasks') ns.tree2 = ns.tree;
     surface[domain] = ns;
   }
 

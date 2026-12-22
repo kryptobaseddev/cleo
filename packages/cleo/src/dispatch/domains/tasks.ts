@@ -147,8 +147,8 @@ const taskReparent = lazyOperation(
 const taskRestore = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskRestore,
 );
-const taskTree = lazyOperation(
-  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskTree,
+const taskContainmentTree = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskContainmentTree,
 );
 const taskUnarchive = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskUnarchive,
@@ -318,7 +318,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
 
   tree: async (params) => {
     const projectRoot = getProjectRoot();
-    return wrapCoreResult(await taskTree(projectRoot, params.taskId, params.withBlockers), 'tree');
+    return wrapCoreResult(await taskContainmentTree(projectRoot, params), 'tree');
   },
 
   blockers: async (params) => {

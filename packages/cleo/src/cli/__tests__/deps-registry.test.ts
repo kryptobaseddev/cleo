@@ -12,8 +12,59 @@
  * @epic T1855
  */
 
-import { describe, expect, it } from 'vitest';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { renderTree } from '@cleocode/core/render/index';
+import { runCommand } from 'citty';
+import { describe, expect, it, vi } from 'vitest';
 import { resolve, validateRequiredParams } from '../../dispatch/registry.js';
+import { treeCommand } from '../commands/deps.js';
+import { COMMAND_TOOL_INDEX } from '../generated/command-dispatches.js';
+import * as renderers from '../renderers/index.js';
+
+it.each([
+  '--blockers',
+  '--with-deps',
+  '--withDeps',
+])('rejects %s on a containment page', async (flag) => {
+  const before = process.exitCode;
+  const error = vi.spyOn(renderers, 'cliError').mockImplementation(() => {});
+  try {
+    process.exitCode = 0;
+    await runCommand(treeCommand, { rawArgs: ['T100', '--containment', flag] });
+    expect(process.exitCode).toBe(ExitCode.INVALID_INPUT);
+    expect(error).toHaveBeenCalledWith(
+      expect.any(String),
+      ExitCode.INVALID_INPUT,
+      { name: 'E_INVALID_INPUT' },
+      { operation: 'tasks.tree' },
+    );
+  } finally {
+    process.exitCode = before;
+    error.mockRestore();
+  }
+});
+
+it('renders a containment page even if its parent is on a previous page', () => {
+  const data = {
+    rootId: 'T100',
+    nodes: [{ id: 'T103', parentId: 'T101', depth: 2, title: 'Fix' }],
+    pageInfo: { hasMore: true, nextCursor: 'page-two' },
+  };
+  const text = renderTree(data, false);
+  expect(text).toContain('T103  Fix  (depth 2, parent T101)');
+  expect(text).toContain('--cursor page-two');
+  expect(renderTree(data, true)).toBe('T103');
+  expect(renderTree({ ...data, nodes: [], pageInfo: { hasMore: false } }, false)).toContain(
+    'No descendants',
+  );
+});
+
+it('discovers the optional containment reader on tree and requires a root', () => {
+  expect(COMMAND_TOOL_INDEX.find((entry) => entry.name === 'tree')?.dispatches).toEqual([
+    'tasks.tree',
+  ]);
+  expect(resolve('query', 'tasks', 'tree')?.def.requiredParams).toEqual(['rootId']);
+});
 
 describe('T1923 regression: tasks.deps.validate and tasks.deps.tree in registry', () => {
   describe('tasks.deps.validate', () => {

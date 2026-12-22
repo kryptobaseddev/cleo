@@ -686,17 +686,6 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
-    operation: 'tree',
-    description: 'tasks.tree (query)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [],
-  },
-  {
-    gateway: 'query',
-    domain: 'tasks',
     operation: 'blockers',
     description: 'tasks.blockers (query)',
     tier: 1,
