@@ -617,6 +617,28 @@ describe('AgentMBX baseline comparison', () => {
     expect(comparison.p95Speedup).toBeLessThan(100.1);
   });
 
+  it('permits an explicit transport-only comparison with per-scenario transport receipts', () => {
+    const baseline = report();
+    const candidate = report();
+    candidate.transport = 'mbxrpc1-pooled';
+    candidate.configuration.transport = 'mbxrpc1-pooled';
+    candidate.scenarios['local-direct-cli'].transport = 'mbxrpc1-pooled';
+    scaleScenario(candidate, 'local-direct-cli', 0.1);
+    const comparison = compareScenarios(baseline, candidate, {
+      allowTransportChange: true,
+    })['local-direct-cli'];
+    expect(comparison).toMatchObject({
+      baselineTransport: 'cli',
+      candidateTransport: 'mbxrpc1-pooled',
+      p95Speedup: 10,
+    });
+    candidate.configuration.runs += 1;
+    rehash(candidate);
+    expect(() => compareScenarios(baseline, candidate, { allowTransportChange: true })).toThrow(
+      'workloads differ',
+    );
+  });
+
   it('refuses comparisons across transports or differing measured paths', () => {
     const baseline = report();
     const socketCandidate = report();

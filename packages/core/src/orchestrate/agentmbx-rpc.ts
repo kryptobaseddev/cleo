@@ -245,7 +245,9 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
           finish(transportError(error instanceof Error ? error.message : String(error))); // @sync-invariant none:input-shape parser failures are converted before any CLEO mutation
         }
       });
-      socket.once('error', (error) => finish(transportError('transport failed', error)));
+      socket.once('error', (error) =>
+        finish(transportError(`transport failed: ${error.message}`, error)),
+      );
       socket.once('end', () => {
         if (!settled) finish(transportError('returned no response')); // @sync-invariant none:local-only socket EOF handling does not mutate CLEO state
       });
@@ -361,7 +363,9 @@ export function createMbxRpcClient(options: MbxRpcClientOptions = {}): MbxRpcCli
         }
       }
     });
-    pool.socket.once('error', (error) => failPool(pool, 'transport failed', error));
+    pool.socket.once('error', (error) =>
+      failPool(pool, `transport failed: ${error.message}`, error),
+    );
     pool.socket.once('end', () => failPool(pool, 'returned no response'));
     pool.socket.once('close', () => failPool(pool, 'closed before outstanding responses'));
     return pool;
