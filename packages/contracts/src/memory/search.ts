@@ -48,6 +48,10 @@ export interface BrainCompactHit {
   id: string;
   /** Source that produced the hit: a BRAIN table, or `doc` for the docs store (T14152). */
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
+  /** A decision search matched an observation by category, not a formal decision. */
+  observationType?: 'decision';
+  /** Stored observation verification flag. Does not imply a decision was accepted. */
+  verified?: boolean;
   /** Display title for the entry. */
   title: string;
   /** ISO 8601 creation date. */

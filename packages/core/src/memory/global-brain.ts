@@ -21,8 +21,12 @@ import type {
   FetchedBrainEntry,
   ObserveBrainParams,
   ObserveBrainResult,
+  SearchBrainCompactParams,
 } from '@cleocode/contracts';
+import { memoryFindHitNext } from '../mvi-helpers.js';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
+import { ISO_UTC_SQL_FORMAT, toIsoUtc } from './brain-dates.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { classifyObservationTypeByKeywords } from './observation-type-decision.js';
 import { computeObservationQuality } from './quality-scoring.js';
 
@@ -152,7 +156,8 @@ export async function storeGlobalDecision(params: {
 
 /**
  * Search current owner observations and decisions for all literal query terms.
- * Terms may span the title and body. Prefer title phrases and then complete
+ * Terms may span the title and body. In decision searches, rank formal records
+ * before decision observations. Then prefer title phrases and complete
  * title matches before applying the source limit, so recent body-only noise
  * cannot displace a matching rule before the project and owner hits are merged.
  *
@@ -168,11 +173,13 @@ export async function findGlobalBrain(
   const want = (table: string) => !opts.tables || opts.tables.includes(table);
   const sources: string[] = [];
   if (want('observations')) {
-    sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at
+    sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at, NULL AS verified
       FROM main.brain_observations ${opts.includeHistory ? '' : 'WHERE invalid_at IS NULL'}`);
+  } else if (want('decisions')) {
+    sources.push(decisionObservationSource(opts.includeHistory));
   }
   if (want('decisions')) {
-    sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at
+    sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at, NULL AS verified
       FROM main.brain_decisions ${
         opts.includeHistory
           ? ''
@@ -180,24 +187,72 @@ export async function findGlobalBrain(
       }`);
   }
   if (!sources.length) return [];
+  return matchEntries(await globalNativeDb(), sources, query, opts.limit).map((entry) => ({
+    ...entry,
+    scope: 'global',
+  }));
+}
 
+function decisionObservationSource(includeHistory = false): string {
+  return `SELECT 'decision-observation' AS kind, id, title, narrative AS body, created_at, verified
+    FROM main.brain_observations WHERE type = 'decision'
+    ${memoryEligibilityClause('observations', undefined, includeHistory)}
+    ${autoRowExclusionClause('observations')}`;
+}
+
+/**
+ * Find evidence saved by observe --type decision. Apply category and
+ * dates before the limit so unrelated observations cannot displace matches.
+ * @param db - Project connection bound by the reader.
+ * @param params - Query and project filters shared by both decision readers.
+ * @returns Observation hits retaining the stored verification flag.
+ * @internal
+ */
+export function findDecisionObservations(
+  db: DatabaseSync,
+  params: Pick<
+    SearchBrainCompactParams,
+    'query' | 'limit' | 'includeHistory' | 'dateStart' | 'dateEnd'
+  >,
+): BrainCompactHit[] {
+  let source = decisionObservationSource(params.includeHistory);
+  const date = `strftime('${ISO_UTC_SQL_FORMAT}', created_at)`;
+  const bounds: Record<string, string> = {};
+  if (params.dateStart) {
+    source += ` AND ${date} >= $start`;
+    bounds.$start = toIsoUtc(params.dateStart);
+  }
+  if (params.dateEnd) {
+    source += ` AND ${date} <= $end`;
+    bounds.$end = toIsoUtc(params.dateEnd);
+  }
+  return matchEntries(db, [source], params.query, params.limit, bounds);
+}
+
+function matchEntries(
+  db: DatabaseSync,
+  sources: string[],
+  query: string,
+  limit = 10,
+  bounds: Record<string, string> = {},
+): BrainCompactHit[] {
   const literal = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   // Screen on the longest term first. Bind the rest as one array rather than
   // growing SQL expression depth and the parameter count with the prompt.
   const words = query.trim().split(/\s+/);
   const [first, ...rest] = [...new Set(words)].sort((a, b) => b.length - a.length);
-  const db = await globalNativeDb();
   const rows = db
     .prepare(`
     WITH entries AS (${sources.join(' UNION ALL ')}),
          terms AS (SELECT value AS pattern FROM json_each($rest))
-    SELECT kind, id, title, created_at FROM entries
+    SELECT kind, id, title, created_at, verified FROM entries
     WHERE (title LIKE $first ESCAPE '\\' OR body LIKE $first ESCAPE '\\')
       AND NOT EXISTS (
         SELECT 1 FROM terms WHERE coalesce(title, '') NOT LIKE pattern ESCAPE '\\'
           AND coalesce(body, '') NOT LIKE pattern ESCAPE '\\'
       )
-    ORDER BY (title LIKE $phrase ESCAPE '\\') DESC,
+    ORDER BY (kind = 'decision-observation') ASC,
+      (title LIKE $phrase ESCAPE '\\') DESC,
       (title LIKE $first ESCAPE '\\' AND NOT EXISTS (
         SELECT 1 FROM terms WHERE title NOT LIKE pattern ESCAPE '\\'
       )) DESC, created_at DESC, id DESC
@@ -206,16 +261,22 @@ export async function findGlobalBrain(
       $first: literal(first ?? ''),
       $rest: JSON.stringify(rest.map(literal)),
       $phrase: literal(words.join(' ')),
-      $limit: opts.limit ?? 10,
+      $limit: limit,
+      ...bounds,
     });
-  return rows.map((row) =>
-    hit(
-      String(row.id),
-      row.kind === 'decision' ? 'decision' : 'observation',
-      String(row.title ?? ''),
-      String(row.created_at),
-    ),
-  );
+  return rows.map((row) => ({
+    id: String(row.id),
+    type: row.kind === 'decision' ? 'decision' : 'observation',
+    title: String(row.title ?? ''),
+    date:
+      row.kind === 'decision-observation'
+        ? toIsoUtc(String(row.created_at))
+        : String(row.created_at),
+    _next: memoryFindHitNext(String(row.id)),
+    ...(row.kind === 'decision-observation'
+      ? { observationType: 'decision', verified: row.verified === 1 }
+      : {}),
+  }));
 }
 
 /**

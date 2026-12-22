@@ -63,6 +63,8 @@ type _BrainCompactHitShape = {
   matchedHistoricalIds?: string[];
   id: string;
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
+  observationType?: 'decision';
+  verified?: boolean;
   title: string;
   date: string;
   relevance?: number;
