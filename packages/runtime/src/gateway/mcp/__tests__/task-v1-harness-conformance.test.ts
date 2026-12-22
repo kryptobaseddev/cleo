@@ -622,6 +622,7 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       firstTask,
       grantFor(firstTask, taskParams(firstTask), 'owner'),
     );
+    expect(duplicate.ok, duplicate.warning ?? undefined).toBe(true);
     expect(duplicate.value?.duplicate).toBe(true);
     expect((await env.accessor.loadSingleTask('T100'))?.claim?.epoch).toBe(1);
     const replayed = await harness.send(
