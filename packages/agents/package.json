@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/agents",
-  "version": "2026.12.14",
+  "version": "2026.12.15",
   "description": "CLEO agent protocols and templates",
   "type": "module",
   "license": "MIT",
