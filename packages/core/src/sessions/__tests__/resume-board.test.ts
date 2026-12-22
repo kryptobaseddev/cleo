@@ -1464,6 +1464,58 @@ describe('project anchors beyond recent sessions', () => {
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     });
 
+    it('T15494 directs cold readers to checked evidence without promoting a truncated note', async () => {
+      const { computeBriefing } = await import('../briefing.js');
+      const action = 'Review the full hold. ' + 'Δ'.repeat(300);
+      continuation({ savedNextAction: action });
+      const board = await computeResumeBoard(root, { mbx: false, prs: false });
+      const briefing = await computeBriefing(root, {});
+      for (const summary of [board.summary, briefing.resume]) {
+        const latest = summary?.projectAnchors.continuation?.latestNote;
+        expect(latest?.lead).toEqual({
+          cli: 'cleo session board --lead',
+          mcp: 'cleo_session_board',
+          params: { lead: true },
+        });
+        expect(latest?.text).toContain('PR #430');
+        expect(latest?.text).toContain('2 blockers');
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.text).not.toContain('Review the full hold');
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1 --before-note 1');
+        expect(latest?.fetch.mcp).toContain('cleo_tasks_show');
+      }
+      expect((await read()).handoff).toEqual({
+        success: true,
+        data: { ...saved, savedNextAction: action },
+      });
+      queue();
+      await refused();
+    });
+
+    it('T15494 keeps the check and count instead of clipping a long hold', async () => {
+      const blockers = ['Keep release on hold', 'Δ'.repeat(160)];
+      continuation({ blockers });
+      const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+      expect(latest?.lead?.params.lead).toBe(true);
+      expect(latest?.text).toContain('2 blockers');
+      expect(latest?.reportedBlockers).toBeUndefined();
+      expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
+    });
+
+    it('T15494 ignores prose, invalid typed notes and a different continuation', async () => {
+      for (const raw of [
+        'Read this ' + JSON.stringify({ leadHandoff: saved }),
+        '{"leadHandoff":{}}',
+        JSON.stringify({ leadHandoff: { ...saved, sourceTaskIds: ['T9003', 'T9002'] } }),
+      ]) {
+        note('T9001', stamp + raw);
+        const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.text).toBeTruthy();
+        expect(latest?.fetch.total).toBe(1);
+      }
+    });
+
     it('never truncates data or drops a note to fit the extra copy', async () => {
       continuation({ savedNextAction: '💡'.repeat(1000) });
       const full = await refused();

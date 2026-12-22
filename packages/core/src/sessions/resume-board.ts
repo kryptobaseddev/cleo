@@ -459,7 +459,7 @@ async function readProjectAnchors(
     type NoteRead = NonNullable<ResumeProjectAnchors['rootNotes']>['items'][number];
     const reads = new Map<string, NoteRead>();
     let preview: ResumeIntentEntry | undefined;
-    const { latestTaskNote } = await import('./resume-intent.js');
+    const { latestTaskNote, INTENT_TEXT_MAX } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
       reference: ResumeProjectAnchorReference,
@@ -511,7 +511,21 @@ async function readProjectAnchors(
                 params: { taskId, recentNotes: 1, beforeNote },
                 cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
               });
-              if (taskId === continuationId) preview = note.entry;
+              if (taskId === continuationId) {
+                preview = note.entry;
+                // A clipped JSON object is neither an instruction nor usable evidence.
+                // Keep the pinned raw read alongside the check, even on a small briefing.
+                if (!leadPages && beforeNote === total && preview.text.startsWith('{')) {
+                  const { leadCheckpointPreview } = await import('./resume-lead.js');
+                  const checkpoint = leadCheckpointPreview(
+                    note.last,
+                    taskId,
+                    anchors.rootTaskIds,
+                    INTENT_TEXT_MAX,
+                  );
+                  if (checkpoint) preview = { ...preview, ...checkpoint };
+                }
+              }
             }
             const { linkedPrsFor } = await import('../tasks/pr-link.js');
             const sessionId = textOrNull(row, 'claimed_by_session');
