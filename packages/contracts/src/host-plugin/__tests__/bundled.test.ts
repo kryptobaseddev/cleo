@@ -36,6 +36,7 @@ describe('bundled host manifests', () => {
     expect(codex?.capabilities.spawn).toMatchObject({ contracts: [], features: [] });
 
     const opencode = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'opencode');
+    expect(opencode?.capabilities.hooks.features).not.toContain('prompt-submit');
     expect(opencode?.capabilities.spawn.features).not.toContain('mcp-profile');
     expect(opencode?.capabilities.spawn.features).not.toContain('model-choice');
 
@@ -45,5 +46,12 @@ describe('bundled host manifests', () => {
 
     const orca = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'orca');
     expect(orca?.capabilities.presence).toMatchObject({ contracts: [], features: [] });
+    expect(orca?.capabilities.identity.features).not.toContain('native-session-id');
+    expect(orca?.capabilities.identity.features).not.toContain('resumable-id');
+    expect(orca?.capabilities.identity.features).toContain('mailbox-claim');
+
+    const kimi = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'kimi');
+    expect(kimi?.capabilities.identity.features).not.toContain('native-session-id');
+    expect(kimi?.capabilities.identity.features).toContain('mailbox-claim');
   });
 });

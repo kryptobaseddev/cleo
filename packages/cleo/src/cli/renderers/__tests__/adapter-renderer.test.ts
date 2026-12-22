@@ -34,4 +34,16 @@ describe('adapter capability human output', () => {
     expect(stdout).toContain(text);
     expect(stdout).not.toContain('[object Object]');
   });
+
+  it('keeps existing adapter subcommands readable when no formatted text is present', () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    const stdout = capture(process.stdout, () => {
+      cliOutput(
+        { adapters: [{ id: 'opencode', name: 'OpenCode' }] },
+        { command: 'adapter', operation: 'tools.adapter.list' },
+      );
+    });
+    expect(stdout).not.toBe('');
+    expect(stdout).toContain('opencode');
+  });
 });

@@ -52,8 +52,8 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
       },
       hooks: {
         contracts: [1],
-        features: ['prompt-submit', 'pre-tool', 'post-tool', 'pre-compact'],
-        reason: 'Session lifecycle and blocking turn-end hooks are not installed',
+        features: ['pre-tool', 'post-tool', 'pre-compact'],
+        reason: 'Prompt-submit, session lifecycle and blocking turn-end hooks are not installed',
         fallback: 'Use the CLEO CLI for lifecycle operations',
       },
       spawn: {
@@ -288,7 +288,7 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
       },
       identity: {
         contracts: [1],
-        features: ['native-session-id', 'mailbox-claim'],
+        features: ['mailbox-claim'],
         reason: 'Process identity cannot resume a session or distinguish subagents',
         fallback: 'Set CLEO_SESSION_ID explicitly for recovery',
       },
@@ -510,8 +510,8 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
       },
       identity: {
         contracts: [1],
-        features: ['native-session-id', 'resumable-id', 'mailbox-claim'],
-        reason: 'The nested harness owns subagent identity',
+        features: ['mailbox-claim'],
+        reason: 'The nested harness owns native and resumable session identity',
         fallback: 'Use the CLEO CLI directly',
       },
       presence: {
