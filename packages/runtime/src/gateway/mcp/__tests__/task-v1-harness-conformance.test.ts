@@ -1,5 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -33,6 +33,13 @@ const TSX_LOADER = pathToFileURL(createRequire(import.meta.resolve('vitest')).re
 const ORG = 'org-a';
 const PROJECT = 'proj-a';
 const HOST = 'test-host';
+const hostKeyFingerprint = (publicKey: string): string => {
+  const hex = createHash('sha256')
+    .update(Buffer.from(publicKey, 'base64'))
+    .digest('hex')
+    .slice(0, 16);
+  return [0, 4, 8, 12].map((offset) => hex.slice(offset, offset + 4)).join('-');
+};
 const MAILBOX = 'worker';
 const SES_HOST = 'ses_20261222000001_hostaa';
 const SES_REMOTE = 'ses_20261222000002_remote';
@@ -370,7 +377,7 @@ async function openSignedMailbox() {
   const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxTaskModule & {
-    openNode(): SignedNode & { registerAgent(name: string): unknown };
+    openNode(): SignedNode & { host: string; registerAgent(name: string): unknown };
   };
   const node = module.openNode();
   node.registerAgent('cleo-rpc');
@@ -481,7 +488,9 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     if (!existsSync(join(mbxHome, 'mcp.sock'))) throw new Error('daemon socket did not appear');
     signed = await openSignedMailbox();
     if (!signed.node) throw new Error('signed node is unavailable');
-    const trustedKeys = new Set<string>();
+    const trustedKeys = new Set<string>(
+      signed.node.hostKeys(signed.node.host).map(hostKeyFingerprint),
+    );
     const listenerMailbox: CleoRpcListenerMailbox = {
       list: async ({ limit }) =>
         signed.node.inbox('cleo-rpc', { limit }).map((message) => ({
@@ -500,7 +509,6 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
           host && key && from
             ? signed.node.hostKeys(host).some((publicKey) => verifyEnvelope(envelope, publicKey))
             : false;
-        if (verified && key) trustedKeys.add(key);
         return {
           body: typeof message.body === 'string' ? message.body : '',
           envelope,

@@ -1,4 +1,4 @@
-import { verify } from 'node:crypto';
+import { createHash, verify } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { verifyEnvelope } from 'agentmbx/relay';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
@@ -61,6 +61,10 @@ const required = (name: string): string => {
   return value;
 };
 const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const hostKeyFingerprint = (publicKey: string): string => {
+  const hex = createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex').slice(0, 16);
+  return [0, 4, 8, 12].map((offset) => hex.slice(offset, offset + 4)).join('-');
+};
 const grantPublicKey = required('CLEO_TEST_GRANT_PUBLIC_KEY');
 const remoteSession = required('CLEO_TEST_REMOTE_SESSION');
 const verifyGrant = (token: CleoRpcMutationGrant): CleoRpcGrantClaims | null => {
@@ -83,11 +87,11 @@ const verifyGrant = (token: CleoRpcMutationGrant): CleoRpcGrantClaims | null => 
 const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
 if (!choice.ok) throw new Error(choice.reason);
 const module = (await import(choice.specifier)) as AgentMbxTaskModule & {
-  openNode(): SignedNode & { registerAgent(name: string): unknown };
+  openNode(): SignedNode & { host: string; registerAgent(name: string): unknown };
 };
 const node = module.openNode();
 node.registerAgent('cleo-rpc');
-const trustedKeys = new Set<string>();
+const trustedKeys = new Set<string>(node.hostKeys(node.host).map(hostKeyFingerprint));
 const mailbox: CleoRpcListenerMailbox = {
   list: async ({ limit }) =>
     node.inbox('cleo-rpc', { limit }).map((message) => ({
@@ -106,7 +110,6 @@ const mailbox: CleoRpcListenerMailbox = {
       host && key && from
         ? node.hostKeys(host).some((publicKey) => verifyEnvelope(envelope, publicKey))
         : false;
-    if (verified && key) trustedKeys.add(key);
     return {
       body: typeof message.body === 'string' ? message.body : '',
       envelope,
