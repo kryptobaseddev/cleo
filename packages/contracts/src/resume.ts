@@ -679,6 +679,26 @@ export interface ProjectHandoff {
   truncated: boolean;
 }
 
+/**
+ * Exact evidence for a host to retain with the lead board and its recheck cursor.
+ * The latest continuation note stores `{leadHandoff: <this value>}`. The other
+ * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
+ * matching PR. These are local observations only. Recheck before use and
+ * verify live authority, holds and PR status separately.
+ * @task T15464
+ */
+export interface ResumeLeadHandoff {
+  /** Declared continuation task, then the distinct queue root. */
+  readonly sourceTaskIds: readonly [string, string];
+  readonly prNumber: number;
+  readonly receiptId: string;
+  /** Full Git object ID recorded by both sources. */
+  readonly revisionSha: string;
+  readonly blockers: readonly string[];
+  /** Project instruction verbatim, separate from the board navigation command. */
+  readonly savedNextAction: string;
+}
+
 /** A portable project-local reference, without a dependency on the paths package. */
 export type ResumeProjectAnchorReference =
   | { readonly kind: 'task' | 'decision'; readonly id: string }
