@@ -393,7 +393,7 @@ export const PROJECT_HANDOFF_SESSION_WINDOW = 50;
 const PROJECT_HANDOFF_MAX_WORKSTREAMS = 20;
 
 /**
- * The workstream a session's handoff belongs to (T14958): the epic or root
+ * The primary key for a handoff (T14958): the epic or root
  * task a scoped session worked under, else the task its handoff last focused,
  * else the session alone. Never the agent: actor names are provenance.
  */
@@ -549,11 +549,33 @@ export async function aggregateProjectHandoff(
         ).length > 0
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
+  const taskHeads = new Map<string, Session>();
   let sessionsRead = 0;
   for (const { session, handoff, note, continuation } of rows) {
     if (!handoff) continue;
     sessionsRead++;
-    const key = workstreamKey(session, handoff);
+    let key = workstreamKey(session, handoff);
+    const nextAction =
+      typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
+        ? handoff.nextAction
+        : (continuation?.nextActions[0] ?? null);
+    if (key.startsWith('task:')) {
+      // Keep the newest task key. Labels and the scope's chronological chain
+      // cannot establish that a different session superseded this one (T14961).
+      const head = taskHeads.get(key);
+      if (!head) {
+        taskHeads.set(key, session);
+      } else {
+        if (head.id === session.id) continue;
+        // If attribution is incomplete, preserve explicit instructions but
+        // retain legacy replacement for plain snapshots. Only the head counts.
+        const attributed =
+          (head.agentIdentifier || head.agentHandle) &&
+          (session.agentIdentifier || session.agentHandle);
+        if (!attributed && !continuation && !nextAction) continue;
+        key = `session:${session.id}`;
+      }
+    }
     if (byKey.has(key)) continue;
     byKey.set(key, {
       key,
@@ -562,10 +584,7 @@ export async function aggregateProjectHandoff(
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
       note,
-      nextAction:
-        typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
-          ? handoff.nextAction
-          : (continuation?.nextActions[0] ?? null),
+      nextAction,
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
