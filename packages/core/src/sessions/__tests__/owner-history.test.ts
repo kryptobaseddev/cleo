@@ -1,6 +1,14 @@
 /** Owner module-load hints on repositories with linked worktrees. T15469 / T15470. */
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -38,6 +46,13 @@ function writeEnrollment(cwd: string): string {
   return git(cwd, 'rev-parse', 'HEAD');
 }
 
+function record(): string {
+  const dir = join(home, 'owner-history-v2');
+  const entries = readdirSync(dir);
+  expect(entries).toHaveLength(1);
+  return join(dir, entries[0] as string, 'state');
+}
+
 describe('owner history probe', () => {
   beforeEach(() => {
     for (const key of Object.keys(process.env))
@@ -60,7 +75,7 @@ describe('owner history probe', () => {
   it('proves an empty history once, then sees a commit surviving only in another HEAD reflog', async () => {
     const base = git(root, 'rev-parse', 'HEAD');
     expect(await hasOwnerHistory(root, home)).toBe(false);
-    const cache = join(home, 'cache', 'owner-history-v1');
+    const cache = join(home, 'owner-history-v2');
     expect(readdirSync(cache)).toHaveLength(1);
     expect(vi.mocked(spawnSync).mock.calls.some(([, args]) => args?.includes('cat-file'))).toBe(
       true,
@@ -81,6 +96,66 @@ describe('owner history probe', () => {
     expect(
       git(root, 'log', '--all', '--reflog', '--format=%H', '--', '.cleo/owner-settings.json'),
     ).toBe('');
+    expect(await hasOwnerHistory(root, home)).toBe(true);
+  });
+
+  it('shares one proof and a monotonic owner hint across linked worktrees', async () => {
+    const other = join(dir, 'w2');
+    expect(await hasOwnerHistory(root, home)).toBe(false);
+    const file = record();
+    vi.clearAllMocks();
+    expect(await hasOwnerHistory(other, home)).toBe(false);
+    expect(execFileSync).not.toHaveBeenCalled();
+    expect(vi.mocked(spawnSync).mock.calls.map(([, args]) => args?.[2])).toEqual(['rev-parse']);
+    await rememberOwnerHistory(other, home);
+    expect(await hasOwnerHistory(root, home)).toBe(true);
+    expect(readFileSync(file, 'utf8')).toBe('seen');
+    rmSync(file);
+    expect(await hasOwnerHistory(other, home)).toBe(true);
+  });
+
+  it('skips the history walk and stays under 100 ms on a warm single checkout', async () => {
+    const only = join(dir, 'only');
+    git(root, 'clone', '-q', root, only);
+    expect(await hasOwnerHistory(only, home)).toBe(false);
+    vi.clearAllMocks();
+    const times: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const start = performance.now();
+      expect(await hasOwnerHistory(only, home)).toBe(false);
+      times.push(performance.now() - start);
+    }
+    expect(execFileSync).not.toHaveBeenCalled();
+    expect(vi.mocked(spawnSync).mock.calls.every(([, args]) => args?.[2] === 'rev-parse')).toBe(
+      true,
+    );
+    expect(times.sort((a, b) => a - b)[2]).toBeLessThan(100);
+  });
+
+  it('independently checks branch tips and linked HEADs before reusing a matching stamp', async () => {
+    expect(await hasOwnerHistory(root, home)).toBe(false);
+    expect(await hasOwnerHistory(root, home)).toBe(false);
+    const calls = vi
+      .mocked(execFile)
+      .mock.calls.map(([, args]) => (Array.isArray(args) ? args[2] : null));
+    expect(calls).toContain('for-each-ref');
+    expect(calls).toContain('worktree');
+    expect(calls.filter((op) => op === 'cat-file')).toHaveLength(2);
+  });
+
+  it('refuses a symlink, oversized state or directory in place of a record', async () => {
+    expect(await hasOwnerHistory(root, home)).toBe(false);
+    const file = record();
+    const target = join(dir, 'target');
+    writeFileSync(target, readFileSync(file));
+    rmSync(file);
+    symlinkSync(target, file);
+    expect(await hasOwnerHistory(root, home)).toBe(true);
+    rmSync(file);
+    writeFileSync(file, '0'.repeat(4096));
+    expect(await hasOwnerHistory(root, home)).toBe(true);
+    rmSync(file);
+    mkdirSync(file);
     expect(await hasOwnerHistory(root, home)).toBe(true);
   });
 

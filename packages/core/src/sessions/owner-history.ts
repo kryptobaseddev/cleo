@@ -4,12 +4,24 @@
  * @task T15469
  * @task T15470
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
-import { atomicWrite, safeReadFile } from '../store/atomic.js';
+import { atomicWrite } from '../store/atomic.js';
+import { withLock } from '../store/lock.js';
 
 const settings = '.cleo/owner-settings.json';
 const git = ['--no-replace-objects'];
@@ -23,14 +35,62 @@ function options(cwd: string) {
   });
 }
 
-function cachePath(root: string, home: string): string {
-  return join(home, 'cache', 'owner-history-v1', createHash('sha256').update(root).digest('hex'));
+function cachePath(common: string, home: string): string {
+  return join(
+    home,
+    'owner-history-v2',
+    createHash('sha256').update(realpathSync(common)).digest('hex'),
+  );
 }
 
-/** Preserve a positive signal independently of any concurrent proof of absence. */
+// One record per repository beside the owner's global store. A missing or damaged
+// record inside an initialized directory requires full owner verification.
+function readRecord(dir: string): string | undefined {
+  const parent = lstatSync(dirname(dir), { throwIfNoEntry: false });
+  if (!parent) return;
+  if (!parent.isDirectory()) return 'seen';
+  const state = lstatSync(dir, { throwIfNoEntry: false });
+  if (!state) return;
+  if (!state.isDirectory()) return 'seen';
+  const path = join(dir, 'state');
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.size !== 64) return 'seen';
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== 64 || stat.ino !== info.ino || stat.dev !== info.dev)
+      return 'seen';
+    const data = Buffer.alloc(65);
+    if (readSync(fd, data, 0, data.length, 0) !== 64) return 'seen';
+    const value = data.toString('utf8', 0, 64);
+    return /^[0-9a-f]{64}$/.test(value) ? value : 'seen';
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Serialize the short publication only. A late absence proof can never replace a hit.
+async function recordHistory(dir: string, value: string): Promise<boolean> {
+  mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+  if (!lstatSync(dirname(dir)).isDirectory()) return true;
+  return withLock(dir, async () => {
+    if (readRecord(dir) === 'seen') return true;
+    await atomicWrite(join(dir, 'state'), value, { mode: 0o600 });
+    return value === 'seen';
+  });
+}
+
 export async function rememberOwnerHistory(root: string, home: string): Promise<void> {
-  const seen = cachePath(root, home) + '.seen';
-  if (!existsSync(seen)) await atomicWrite(seen, '1', { mode: 0o600 }).catch(() => {});
+  try {
+    const common = probe(root, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    ])?.trimEnd();
+    if (common && isAbsolute(common)) await recordHistory(cachePath(common, home), 'seen');
+  } catch {
+    // A local anchor always triggers verification, even if the hint cannot be persisted.
+  }
 }
 
 /** Any diagnostic, including an incomplete object inventory, invalidates the fast path. */
@@ -119,11 +179,60 @@ function proveAbsent(root: string): boolean {
   );
 }
 
+// The inventory stamp is a local performance hint (T15383). Independently
+// check every ref (including tags and refs/stash) and linked HEAD on reuse.
+// Batch the path checks so thousands of refs do not mean thousands of forks.
+function tipQuery(root: string, args: string[], input?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'git',
+      [...git, '--no-lazy-fetch', ...args],
+      {
+        ...options(root),
+        maxBuffer: maxBytes,
+        timeout: 2000,
+      },
+      (err, out, diagnostic) => {
+        if (err || diagnostic) reject(err ?? new Error('Incomplete Git tip read'));
+        else resolve(out);
+      },
+    );
+    child.stdin?.on('error', reject);
+    child.stdin?.end(input);
+  });
+}
+
+async function tipsClear(root: string, linked: boolean): Promise<boolean> {
+  const raw = await tipQuery(
+    root,
+    linked ? ['worktree', 'list', '--porcelain', '-z'] : ['for-each-ref', '--format=%(objectname)'],
+  );
+  if (!raw.endsWith(linked ? '\0' : '\n')) return false;
+  const ids = linked
+    ? raw
+        .split('\0')
+        .filter((s) => s.startsWith('HEAD '))
+        .map((s) => s.slice(5))
+    : raw.trimEnd().split('\n');
+  if (!ids.length || ids.some((id) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) return false;
+  const unique = [...new Set(ids)];
+  const size = Math.max(2048, Math.ceil(unique.length / 4));
+  const checks: Promise<boolean>[] = [];
+  for (let i = 0; i < unique.length; i += size) {
+    const paths = unique.slice(i, i + size).map((id) => id + ':' + settings);
+    checks.push(
+      tipQuery(
+        root,
+        ['cat-file', '--buffer', '--batch-check=%(objecttype)'],
+        paths.join('\n') + '\n',
+      ).then((out) => out === paths.map((path) => path + ' missing\n').join('')),
+    );
+  }
+  return (await Promise.all(checks)).every(Boolean);
+}
+
 /** A hit only requests full verification. Never cache the outcome of that verification. */
 export async function hasOwnerHistory(root: string, home: string): Promise<boolean> {
-  const base = cachePath(root, home);
-  const seen = base + '.seen';
-  if (existsSync(seen)) return true;
   try {
     const location = probe(root, [
       'rev-parse',
@@ -135,28 +244,32 @@ export async function hasOwnerHistory(root: string, home: string): Promise<boole
       '--show-prefix',
     ]);
     const [shallow, common, objects, prefix, end, extra] = location?.split('\n') ?? [];
-    // Native Git is cheaper in small projects. Only optimize whole repositories.
-    if (
-      shallow === 'false' &&
-      common &&
-      objects &&
-      isAbsolute(common) &&
-      isAbsolute(objects) &&
-      prefix === '' &&
-      end === '' &&
-      extra === undefined &&
-      readdirSync(join(common, 'worktrees')).length >= 8
-    ) {
-      const stamp = inventory(common, objects);
-      if (stamp && (await safeReadFile(base)) === stamp) return existsSync(seen);
-      if (stamp && proveAbsent(root) && inventory(common, objects) === stamp) {
-        await atomicWrite(base, stamp, { mode: 0o600 });
-        return existsSync(seen);
+    if (common && isAbsolute(common) && end === '' && extra === undefined) {
+      const dir = cachePath(common, home);
+      const prior = readRecord(dir);
+      if (prior === 'seen') return true;
+      if (shallow === 'false' && objects && isAbsolute(objects) && prefix === '') {
+        const stamp = inventory(common, objects);
+        if (stamp && prior === stamp) {
+          const checks = await Promise.all([tipsClear(root, false), tipsClear(root, true)]);
+          if (
+            checks.every(Boolean) &&
+            inventory(common, objects) === stamp &&
+            readRecord(dir) === stamp
+          )
+            return false;
+        } else if (stamp && proveAbsent(root) && inventory(common, objects) === stamp) {
+          return await recordHistory(dir, stamp);
+        }
       }
     }
   } catch {
     // A missing directory, concurrent repack or unavailable cache requires the exact walk.
   }
+  return walkHistory(root, home);
+}
+
+async function walkHistory(root: string, home: string): Promise<boolean> {
   const found =
     execFileSync(
       'git',
