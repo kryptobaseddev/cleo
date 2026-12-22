@@ -7,6 +7,15 @@ import { createHostConformanceFixture } from './fixture.js';
 import { assertHostConformancePassed, runHostConformance } from './suite.js';
 import type { HostConformanceFixture, HostConformanceReport } from './types.js';
 
+/** Refuse to overwrite a checked-in expected report in CI. */
+export function assertExpectedReportUpdateAllowed(env: NodeJS.ProcessEnv): void {
+  if (env.UPDATE_HOST_CONFORMANCE === '1' && env.CI) {
+    throw new Error(
+      'UPDATE_HOST_CONFORMANCE is forbidden in CI; update expected reports in the authoring PR',
+    );
+  }
+}
+
 /** Register the pinned contract-tier report test for one bundled host. */
 export function defineBundledHostConformance(hostId: string): void {
   const manifest = BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === hostId);
@@ -27,6 +36,7 @@ export function defineBundledHostConformance(hostId: string): void {
         `${hostId}.json`,
       );
       if (process.env.UPDATE_HOST_CONFORMANCE === '1') {
+        assertExpectedReportUpdateAllowed(process.env);
         writeFileSync(expectedPath, `${JSON.stringify(actual, null, 2)}\n`);
       }
       const expected = JSON.parse(readFileSync(expectedPath, 'utf8')) as HostConformanceReport;

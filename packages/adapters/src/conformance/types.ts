@@ -77,7 +77,6 @@ export interface HostFixtureState {
   spawnedDeniedTools: readonly string[];
   attempts: Map<string, { workerSessionId: string; state: string }>;
   goalTicks: number;
-  completeLocally: () => void;
 }
 
 /** Deliberate adapter faults used by the suite's self-tests. */

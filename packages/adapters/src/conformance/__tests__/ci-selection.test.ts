@@ -1,7 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { selectAffectedTestFiles } from '@cleocode/core/tasks/affected-tests.js';
 import { describe, expect, it } from 'vitest';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
@@ -17,9 +17,16 @@ describe('host conformance CI selection', () => {
   it.each([
     'packages/contracts/src/host-plugin/manifest.ts',
     'packages/core/src/adapters/host-negotiation.ts',
+    'packages/caamp/src/core/registry/providers.ts',
   ])('selects the host suite when %s changes', (changed) => {
-    const selection = selectAffectedTestFiles(root, [changed]);
-    expect(selection.mode).toBe('affected');
-    if (selection.mode === 'affected') expect(selection.testFiles).toContain(conformanceFile);
+    const output = execFileSync(
+      process.execPath,
+      ['scripts/ci-affected-test-projects.mjs', '--changed', changed],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    expect(
+      output.includes(conformanceFile) || output.includes('--project @cleocode/adapters'),
+      output,
+    ).toBe(true);
   });
 });

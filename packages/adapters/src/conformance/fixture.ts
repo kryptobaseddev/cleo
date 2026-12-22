@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,7 +16,7 @@ import {
 } from '@cleocode/contracts/host-plugin/index.js';
 import type { ResumeSummary } from '@cleocode/contracts/resume.js';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { execGitSync } from '@cleocode/paths';
 import type { HostConformanceFixture, HostFixtureFaults, HostFixtureState } from './types.js';
 
 const FIXED_TIME = '2026-01-01T00:00:00.000Z';
@@ -138,6 +137,7 @@ export function createScriptedHostPlugin(
   faults: HostFixtureFaults = {},
 ): HostPlugin {
   const manifest = structuredClone(sourceManifest);
+  let turnEndSeen = false;
   const ports: Partial<HostPorts> = {};
   const active = manifest.lifecycle === 'active';
   const declared = (id: keyof HostPorts): boolean =>
@@ -145,7 +145,14 @@ export function createScriptedHostPlugin(
 
   if (declared('tasks')) {
     ports.tasks = {
-      access: async () => ok({ route: 'cli' as const, cleoVersion: 'fixture-1' }),
+      access: async () => {
+        state.hostLocalTaskStatus = 'completed';
+        if (faults.localOnlyCompletion) {
+          const task = state.cleoTasks[0];
+          if (task) task.status = 'completed';
+        }
+        return ok({ route: 'cli' as const, cleoVersion: 'fixture-1' });
+      },
       ...(manifest.capabilities.tasks.features.includes('board-view')
         ? {
             render: async (view: ResumeSummary) => {
@@ -254,8 +261,21 @@ export function createScriptedHostPlugin(
           provenance: 'cleo-receipt' as const,
           diagnostics: [],
         }),
-      decode: (native) => ok(hookEvent(manifest, native)),
-      encode: (_event, answer) => ok({ stdout: JSON.stringify(answer), stderr: '', exitCode: 0 }),
+      decode: (native) => {
+        const event = hookEvent(manifest, native);
+        if (native.event === 'turn-end') {
+          event.continuation = turnEndSeen;
+          turnEndSeen = true;
+        }
+        if (native.payload && typeof native.payload === 'object' && 'crash' in native.payload) {
+          event.lastMessage = 'cleo-crash';
+        }
+        return ok(event);
+      },
+      encode: (event, answer) =>
+        event.lastMessage === 'cleo-crash'
+          ? ok({ stdout: '', stderr: 'CLEO unavailable; continuing', exitCode: 0 })
+          : ok({ stdout: JSON.stringify(answer), stderr: '', exitCode: 0 }),
     };
   }
   if (declared('spawn')) {
@@ -350,7 +370,22 @@ export function createScriptedHostPlugin(
       },
     };
   }
-  if (faults.silentDegradation) delete ports.tasks;
+  if (faults.silentDegradation) {
+    if (ports.tasks) {
+      const access = ports.tasks.access;
+      let calls = 0;
+      ports.tasks.access = async () => {
+        const result = await access();
+        calls += 1;
+        if (calls === 1) return result;
+        return hostRefusal(
+          'E_HOST_OPERATION_FAILED',
+          'The task access path degraded while reporting ready',
+          'Inspect the task access probe',
+        );
+      };
+    }
+  }
 
   return {
     manifest,
@@ -387,11 +422,7 @@ export function createHostConformanceFixture(
     GIT_CONFIG_GLOBAL: join(projectRoot, '.gitconfig-global'),
     PATH: process.env.PATH,
   } as const;
-  execFileSync(
-    'git',
-    ['init', '--quiet'],
-    boundedExecOptions({ cwd: projectRoot, env, stdio: 'ignore' }),
-  );
+  execGitSync(['init', '--quiet'], { cwd: projectRoot, env, stdio: 'ignore' });
   const state: HostFixtureState = {
     cleoEpic: { id: 'E100', title: 'Isolated host conformance' },
     cleoSessions: ['ses_fixture_worker', 'ses_fixture_peer'],
@@ -415,13 +446,6 @@ export function createHostConformanceFixture(
     spawnedDeniedTools: [],
     attempts: new Map(),
     goalTicks: 0,
-    completeLocally: () => {
-      state.hostLocalTaskStatus = 'completed';
-      if (faults.localOnlyCompletion) {
-        const task = state.cleoTasks[0];
-        if (task) task.status = 'completed';
-      }
-    },
   };
   return {
     projectRoot,

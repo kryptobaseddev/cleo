@@ -19,7 +19,7 @@ const cases: Array<{
   { name: 'lost worker identity', faults: { lostWorkerIdentity: true }, scenario: 'C-15' },
   { name: 'unstripped lead', faults: { unstrippedLead: true }, scenario: 'C-16' },
   { name: 'local-only completion', faults: { localOnlyCompletion: true }, scenario: 'C-04' },
-  { name: 'silent degradation', faults: { silentDegradation: true }, scenario: 'C-01' },
+  { name: 'silent degradation', faults: { silentDegradation: true }, scenario: 'C-20' },
 ];
 
 describe('deliberately broken host adapters', () => {
@@ -33,6 +33,13 @@ describe('deliberately broken host adapters', () => {
       fixtures.push(fixture);
       const report = await runHostConformance(fixture);
       expect(report.scenarios[testCase.scenario].result).toBe('fail');
+      for (const [id, scenario] of Object.entries(report.scenarios)) {
+        if (id !== testCase.scenario) {
+          expect(scenario.result, `${id}: ${scenario.detail ?? 'unexpected failure'}`).not.toBe(
+            'fail',
+          );
+        }
+      }
     });
   }
 });
