@@ -140,6 +140,36 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
+  it('T15488 preserves every stdio array, including object batches and checkpoint holds', () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t.inputSchema.properties]));
+    const objects = [
+      'tasks.add-batch.tasks',
+      'tasks.update.relates',
+      'tasks.update.addRelates',
+      'tasks.relates.add-batch.relations',
+      'tasks.relates.add-batch.edges',
+    ];
+    const seen = new Set<string>();
+    for (const op of stdioOperations()) {
+      for (const p of op.params ?? []) {
+        if (p.hidden || p.type !== 'array') continue;
+        const key = op.domain + '.' + op.operation + '.' + p.name;
+        seen.add(key);
+        expect(tools.get(operationToToolName(op))?.[p.name], key).toMatchObject({
+          type: 'array',
+          items: { type: objects.includes(key) ? 'object' : 'string' },
+        });
+      }
+    }
+    for (const key of [...objects, 'memory.find.tables', 'tasks.update.checkpointBlockers'])
+      expect(seen.has(key), key).toBe(true);
+    expect(tools.get('cleo_tasks_update')?.checkpointBlockers?.items).toEqual({
+      type: 'string',
+      minLength: 1,
+    });
+    expect(tools.get('cleo_tasks_add_batch')?.tasks?.items).toMatchObject({ required: ['title'] });
+  });
+
   it('advertises the local project board without requiring a prior identity (T15277)', async () => {
     const tool = buildToolsList().find((t) => t.name === 'cleo_session_board');
     expect(tool).toBeDefined();

@@ -690,7 +690,9 @@ export interface ProjectHandoff {
  * Exact evidence for a host to retain with the lead board and its recheck cursor.
  * The latest continuation note stores `{leadHandoff: <this value>}`. The other
  * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
- * matching PR. These are local observations only. Recheck before use and
+ * matching PR. With checkpointPr, the other root instead supplies its current
+ * pr.link audit receipt. A later receipt or a changed queue invalidates the
+ * checkpoint. These are local observations only. Recheck before use and
  * verify live authority, holds and PR status separately.
  * @task T15464
  */

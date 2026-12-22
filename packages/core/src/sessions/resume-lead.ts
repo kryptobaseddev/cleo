@@ -2,6 +2,8 @@
  * Opt-in passive lead evidence. A lead record never licenses a transfer.
  * @task T15426
  */
+import { hash } from 'node:crypto';
+import type { TasksUpdateQueryParams } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -17,6 +19,10 @@ const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const number = z.number().int().positive().safe();
 const nonblank = z.string().regex(/\S/);
 const continuationNote = z.object({
+  queueDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   leadHandoff: z
     .object({
       sourceTaskIds: z.tuple([nonblank, nonblank]),
@@ -43,19 +49,131 @@ function noteValue(note?: string): unknown {
   }
 }
 
-/** Join only the complete lead snapshot's declared task notes, without another store read. */
-export function readLeadHandoff(
+// A normal review link already contains the full revision, observation time and a
+// durable receipt. Never guess the queue from its title or synthesize an ID from prose.
+async function linkedSource(
+  projectRoot: string,
   continuation: string,
   notes: ReadonlyMap<string, string>,
-): EngineResult<ResumeLeadHandoff> {
+  pr: number,
+  manifest: string,
+) {
+  const ids = [...notes.keys()].filter((id) => id !== continuation);
+  if (!ids.length) return;
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
+  const [link] = links;
+  if (
+    links.length !== 1 ||
+    !link ||
+    link.state !== 'OPEN' ||
+    !link.headSha ||
+    !revision.safeParse(link.headSha).success ||
+    !z.string().uuid().safeParse(link.id).success ||
+    !['success', 'failure', 'pending', 'none'].includes(link.ciState)
+  )
+    return;
+
+  // A declared queue, including an empty one, has veto power. A stale or
+  // ambiguous snapshot cannot be replaced with the first matching PR.
+  for (const id of ids) {
+    const value = noteValue(notes.get(id));
+    if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    if (id !== link.taskId) return;
+    const queue = queueNote.safeParse(value);
+    const rows = queue.success ? queue.data.openPRs.filter((row) => row.number === pr) : [];
+    const [row] = rows;
+    if (
+      !row ||
+      rows.length !== 1 ||
+      row.head !== link.headSha ||
+      (row.receiptId !== undefined && row.receiptId !== link.id)
+    )
+      return;
+  }
+  const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
+  return {
+    identity: { sourceTaskIds, prNumber: pr, revisionSha: link.headSha, receiptId: link.id },
+    digest: (action: ResumeLeadHandoff) =>
+      hash(
+        'sha256',
+        JSON.stringify([
+          manifest,
+          sourceTaskIds,
+          notes.get(link.taskId),
+          link.id,
+          link.headSha,
+          link.ciState,
+          action.savedNextAction,
+          action.blockers,
+        ]),
+        'hex',
+      ),
+    ciState: link.ciState,
+  };
+}
+
+/** Prepare the ordinary task note from independently recorded PR evidence. No write or network. */
+export async function linkedCheckpointNote(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  manifest: string,
+  input: Pick<TasksUpdateQueryParams, 'checkpointPr' | 'notes' | 'checkpointBlockers'>,
+) {
+  const parsed = z
+    .object({
+      checkpointPr: number,
+      notes: nonblank,
+      checkpointBlockers: z.array(nonblank).default([]),
+    })
+    .safeParse(input);
+  if (!parsed.success) return;
+  const { checkpointPr, notes: savedNextAction, checkpointBlockers: blockers } = parsed.data;
+  const source = await linkedSource(projectRoot, continuation, notes, checkpointPr, manifest);
+  if (!source) return;
+  if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
+  const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
+  const note = JSON.stringify({ leadHandoff, queueDigest: source.digest(leadHandoff) });
+  // The board retains both the exact note and the parsed evidence. Never
+  // replace a good checkpoint with one that cannot fit even on its own.
+  return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
+}
+
+/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+export async function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  projectRoot: string,
+  manifest: string,
+): Promise<EngineResult<ResumeLeadHandoff>> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
     return engineError('E_VALIDATION', 'No typed handoff.', {
-      fix: 'Verify the latest leadHandoff note.',
+      fix:
+        'Verify the queue. Link the PR with `cleo review link <pr> --task <root>`. Save the action with `cleo update ' +
+        continuation +
+        ' --checkpoint-pr <pr> --note <action> [--blocker <hold>]`.',
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
+  if (parsed.data.queueDigest) {
+    const source = await linkedSource(projectRoot, continuation, notes, saved.prNumber, manifest);
+    if (
+      lead === continuation &&
+      source &&
+      source.identity.sourceTaskIds[1] === queue &&
+      source.digest(saved) === parsed.data.queueDigest &&
+      saved.receiptId === source.identity.receiptId &&
+      saved.revisionSha === source.identity.revisionSha
+    )
+      return engineSuccess(saved);
+    // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
+    return engineError('E_VALIDATION', 'Checkpoint source changed.', {
+      fix: 'Recheck the queue and PR link before saving a new action.',
+    });
+  }
   const other = queueNote.safeParse(noteValue(notes.get(queue)));
   const matches = other.success
     ? other.data.openPRs.filter((pr) => pr.number === saved.prNumber)
