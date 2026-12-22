@@ -135,6 +135,12 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 33. `cleo/src/dispatch/domains/admin/smoke-provider.ts:42`.
 34. `core/src/llm/credential-seeders/claude-code-seeder.ts`, `codex-cli-seeder.ts`. This serves CLEO's own model calls and is not a host capability.
 35. `adapters/src/providers/shared/hook-template-installer.ts:215`, called at `claude-code/install.ts:347` and `opencode/install.ts:177`. It copies a shell shim and the shared core script; each installer then registers the shim, in `.claude/settings.local.json` or in a generated `.opencode/plugins/cleo-precompact.js`. It also serves Cursor and Gemini CLI. Pi has a README and no shim.
+36. `adapters/src/providers/shared/signing-env.ts:36`, `:73` and `:138`. CC, Cx and Orca use it directly; OC, Cx, frozen Pi and the out-of-scope Gemini adapter reach it through `adapters/src/providers/shared/cli-spawn.ts:16`. It strips signing secrets and holds a POSIX child before exec until broker registration. This supports the spawn security boundary, not a claim of native host trust.
+37. `adapters/src/providers/claude-code/lead-session.ts:111`, `:156` and `:214`. CC only. It builds the lead's session-cleanup hooks and tool-restricted argv and runs the interactive lead lifecycle, supporting rows 14, 15 and 18.
+38. `adapters/src/providers/claude-code/suite-reaper.ts:52`. CC only. It reaps the recorded process suite through systemd or a guarded process group. This is containment cleanup, not proof of portable `exact-stop`.
+39. `caamp/src/core/agents/agent-definitions.ts:147`, `:243` and `:294`. CC and OC. It parses the canonical `.cant` definition, refuses a lead definition the target format cannot constrain, and renders the provider file; this is the implementation behind row 5.
+40. `caamp/src/core/harness/index.ts:65`, `:175`, `:334` and `:437`. Frozen Pi has the only concrete `Harness`; the generic skill install/remove paths dispatch across registry providers. Generic delivery is not a native-harness conformance result.
+41. `core/src/system/global-delivery.ts:222`, `:342` and `:438`. All CAAMP registry providers, plus the legacy OC and Kimi skill directories. It audits and repairs the global hub, instruction blocks and skill links. This proves installation health only, not runtime hook or mailbox behavior.
 
 T3 Code has no integration in this repository. The only mention is a source citation at `caamp/src/core/registry/providers.ts:936`.
 
