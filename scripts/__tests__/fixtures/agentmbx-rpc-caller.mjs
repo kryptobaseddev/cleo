@@ -137,6 +137,8 @@ try {
   }, rpc);
   const selector = { cli: 'claude', session: identity.session };
   assert.equal(await client.available(), true);
+  const capabilities = await rpc.capabilities();
+  assert.ok((capabilities?.rpcRevision ?? 0) >= 1);
   const status = await client.status(selector);
   assert.equal(status.ok, true, status.ok ? undefined : status.warning);
   assert.equal(status.value.name, 'direct');

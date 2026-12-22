@@ -224,6 +224,140 @@ describe('AgentMBX MBXRPC1 client', () => {
     }
   });
 
+  it('drops a late response for an expired pooled request without failing concurrent calls', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      const response = Buffer.from(
+        JSON.stringify({ v: 1, id: request['id'], ok: true, data: { state: 'bound' } }),
+      ).toString('base64');
+      if (statusCalls === 1) {
+        setTimeout(() => socket.write(`${response}\n`), 350);
+        return undefined;
+      }
+      return response;
+    }, true);
+    try {
+      const expired = await server.client
+        .call({ verb: 'status', args: {}, timeoutMs: 20 })
+        .catch((error: unknown) => error);
+      expect(expired).toMatchObject({ requestSent: true });
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({ ok: true });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({ ok: true });
+      expect(server.connections()).toBe(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('invalidates a malformed pooled response and reconnects the next call', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      return statusCalls === 1
+        ? 'not-base64!'
+        : { v: 1, id: request['id'], ok: true, data: { state: 'bound' } };
+    }, true);
+    try {
+      await expect(server.client.call({ verb: 'status', args: {} })).rejects.toThrow(
+        /base64|valid JSON/,
+      );
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({ ok: true });
+      expect(server.connections()).toBe(3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('fails an E_RPC_PEER pool before writing its queued request', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      return statusCalls === 1
+        ? {
+            v: 1,
+            id: request['id'],
+            ok: false,
+            error: { code: 'E_RPC_PEER', message: 'peer changed', outcome: 'none' },
+          }
+        : { v: 1, id: request['id'], ok: true, data: { state: 'bound' } };
+    }, true);
+    try {
+      const results = await Promise.allSettled(
+        Array.from({ length: 17 }, () => server.client.call({ verb: 'status', args: {} })),
+      );
+      const unsent = results.find(
+        (result) =>
+          result.status === 'rejected' &&
+          result.reason instanceof MbxRpcTransportError &&
+          result.reason.requestSent === false,
+      );
+      expect(unsent).toBeDefined();
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(16);
+      expect(server.requests.filter((request) => request['verb'] === 'status')).toHaveLength(16);
+      expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({ ok: true });
+      expect(server.connections()).toBe(3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('distinguishes sent and queued requests when a pooled socket disconnects', async () => {
+    let statusCalls = 0;
+    const server = await fixture((request, socket) => {
+      if (request['verb'] === 'version') {
+        return {
+          v: 1,
+          id: request['id'],
+          ok: true,
+          data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
+        };
+      }
+      statusCalls += 1;
+      if (statusCalls === 16) socket.destroy();
+      return undefined;
+    }, true);
+    try {
+      const results = await Promise.allSettled(
+        Array.from({ length: 17 }, () => server.client.call({ verb: 'status', args: {} })),
+      );
+      const errors = results.map((result) => {
+        expect(result.status).toBe('rejected');
+        if (result.status !== 'rejected') throw new Error('expected a disconnect');
+        return result.reason as MbxRpcTransportError;
+      });
+      expect(errors.filter((error) => error.requestSent)).toHaveLength(16);
+      expect(errors.filter((error) => !error.requestSent)).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('preserves daemon error codes and write outcomes', async () => {
     const server = await fixture((request) => ({
       v: 1,

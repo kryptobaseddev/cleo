@@ -26,12 +26,17 @@ import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
 const SCHEMA = 'cleo.agentmbx-baseline/v1';
 const FIXTURE_AGENTMBX_VERSION = '0.5.92';
 const RPC_FIXTURE_AGENTMBX_VERSION = '0.5.99';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROUND = (n) => Math.round(n * 1000) / 1000;
+const trace = (message) => {
+  if (process.env.AGENTMBX_BENCH_TRACE === '1')
+    process.stderr.write(`[agentmbx-bench] ${message}\n`);
+};
 
 /** Build an isolated subprocess environment that never inherits live HOME/XDG/MBX paths. */
 function isolatedEnv(baseHome, mbxHome, extra = {}) {
@@ -94,6 +99,32 @@ export function summarize(samples, itemCount = samples.length) {
     messagesPerSecond: ROUND((itemCount * 1000) / totalMs),
     samplesMs: samples.map(ROUND),
   };
+}
+
+/** Count exact cl100k tokens per page, parallelizing large replays without joining page boundaries. */
+export async function countCl100kTokens(texts) {
+  const encoding = await import('js-tiktoken').then((module) => module.getEncoding('cl100k_base'));
+  if (texts.length < 4) return texts.map((text) => encoding.encode(text).length);
+  const size = Math.ceil(texts.length / 4);
+  const chunks = Array.from({ length: 4 }, (_, index) =>
+    texts.slice(index * size, (index + 1) * size),
+  ).filter((chunk) => chunk.length > 0);
+  const counts = await Promise.all(
+    chunks.map(
+      (chunk) =>
+        new Promise((resolveCounts, reject) => {
+          const worker = new Worker(SCRIPT_PATH, {
+            workerData: { tokenCounter: true, texts: chunk },
+          });
+          worker.once('message', resolveCounts);
+          worker.once('error', reject);
+          worker.once('exit', (code) => {
+            if (code !== 0) reject(new Error(`token counter worker exited ${code}`));
+          });
+        }),
+    ),
+  );
+  return counts.flat();
 }
 
 /** Compare identical workloads without hiding an empty or invalid candidate. */
@@ -711,15 +742,15 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
   };
 }
 
-async function loadFixtureModules(root, moduleDir) {
+async function loadFixtureModules(root, moduleDir, includeRelay = false) {
   const extension = moduleDir === 'dist' ? '.js' : '.ts';
   const load = (file) => import(pathToFileURL(join(root, moduleDir, file + extension)).href);
-  const [{ MbxNode }, { buildEnvelope }, { startMcpRelay }] = await Promise.all([
+  const [{ MbxNode }, { buildEnvelope }, relay] = await Promise.all([
     load('node'),
     load('envelope'),
-    load('mcp-relay'),
+    includeRelay ? load('mcp-relay') : Promise.resolve(null),
   ]);
-  return { MbxNode, buildEnvelope, startMcpRelay };
+  return { MbxNode, buildEnvelope, startMcpRelay: relay?.startMcpRelay };
 }
 
 async function startMcpIdentity(home, bin, name, providerHome = join(home, '..', 'home')) {
@@ -885,17 +916,26 @@ async function providerFixture(home, bin, name) {
         return;
       }
       const env = isolatedEnv(providerHome, home);
-      const result = await runProcess(process.execPath, [bin, ...request.args], {
-        env,
-        input: request.input,
-      });
-      emit({
-        type: 'hook-result',
-        id: request.id,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        ms: result.ms,
-      });
+      try {
+        const result = await runProcess(process.execPath, [bin, ...request.args], {
+          env,
+          input: request.input,
+        });
+        emit({
+          type: 'hook-result',
+          id: request.id,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          ms: result.ms,
+        });
+      } catch (error) {
+        emit({
+          type: 'hook-result',
+          id: request.id,
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+        });
+      }
     });
   });
   process.stdin.on('end', async () => {
@@ -942,7 +982,12 @@ async function startProviderIdentity(home, bin, name) {
         });
       });
       child.stdin.write(JSON.stringify({ type: 'cli', id, session, args, input }) + '\n');
-      return answer;
+      return answer.then((result) => {
+        if (!result.stdout && result.stderr) {
+          throw new Error(`provider CLI failed for ${name}: ${result.stderr}`);
+        }
+        return result;
+      });
     },
     rpc: (session, verb, args) => {
       const id = ++nextId;
@@ -1089,7 +1134,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
     sandbox,
     useRpc ? RPC_FIXTURE_AGENTMBX_VERSION : FIXTURE_AGENTMBX_VERSION,
   );
-  const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir);
+  const modules = await loadFixtureModules(agentmbx.root, agentmbx.moduleDir, useRpc);
   const home = join(sandbox, 'mbx');
   const sandboxHome = join(sandbox, 'home');
   mkdirSync(home, { recursive: true });
@@ -1098,6 +1143,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
     runProcess(process.execPath, [agentmbx.bin, ...args], { env, input });
   const fixture = await makeFixture(modules, home, agentmbx.bin, useRpc);
   if (useRpc) fixture.relay = modules.startMcpRelay(fixture.node);
+  trace(`fixture ready: transport=${options.transport}`);
   const { node } = fixture;
   const sessionOf = (name) => {
     const session = fixture.clients.find((client) => client.name === name)?.session;
@@ -1128,9 +1174,6 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
   if (process.env.AGENTMBX_CHECKOUT && !agentMbxSha) {
     throw new Error('AGENTMBX_CHECKOUT must be a git checkout with a readable HEAD');
   }
-  const tokenEncoding = await import('js-tiktoken').then((module) =>
-    module.getEncoding('cl100k_base'),
-  );
   const scenarios = {};
   const record = (name, values) => {
     const warmupSamples = values.warmupSamples ?? [];
@@ -1251,6 +1294,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       ['local-direct-cli', 'direct', ['direct']],
       ['local-group-cli', 'group-a,group-b', ['group-a', 'group-b']],
     ]) {
+      trace(`${name}: begin`);
       const warmupSamples = [];
       for (let w = 0; w < options.warmupRuns; w += 1) {
         const sent = await send(to, `${name}:warmup:${w}:${randomUUID()}`, payload);
@@ -1333,7 +1377,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       });
     }
 
+    trace('direct/group complete; seeding backlog');
     seedHistory(node, modules, expectDirect, 0, options.backlog, payload);
+    trace('backlog seeded');
     for (const [name, args] of [
       [
         'inbox-1k-unread-cli',
@@ -1373,7 +1419,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       });
     }
 
+    trace('inbox/status complete; seeding history');
     seedHistory(node, modules, expectDirect, options.backlog, options.history, payload);
+    trace('history seeded; replay warm-up');
     const replayWarmupSamples = [];
     for (let w = 0; w < options.warmupRuns; w += 1) {
       const warmupResult = await directCli([
@@ -1396,7 +1444,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       replayWarmupSamples.push(warmupResult.ms);
     }
     const replaySamples = [];
-    let replayTokens = 0;
+    const replayOutputs = [];
     const replayRows = [];
     let firstPageMessages = 0;
     let cursor;
@@ -1418,7 +1466,8 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       ];
       const result = await directCli(args);
       replaySamples.push(result.ms);
-      replayTokens += tokenEncoding.encode(result.stdout).length;
+      if (replaySamples.length % 25 === 0) trace(`replay pages=${replaySamples.length}`);
+      replayOutputs.push(result.stdout);
       const page = JSON.parse(result.stdout);
       if (!Array.isArray(page.messages)) throw new Error('replay page has no messages array');
       if (replaySamples.length === 1) firstPageMessages = page.messages.length;
@@ -1431,6 +1480,9 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       replaySamples.length <
       Math.ceil((options.history + options.runs + options.warmupRuns + 1) / 50) + 10
     );
+    trace(`counting ${replayOutputs.length} replay pages`);
+    const replayTokens = (await countCl100kTokens(replayOutputs)).reduce((sum, n) => sum + n, 0);
+    trace('token counting complete');
     const replayAudit = auditReplay(replayRows, expectedBodies);
     if (!lastId) throw new Error('replay returned no final stable ID');
     const retrieved = await directCli([
@@ -1464,6 +1516,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       resources: { inputTokens: replayTokens, tokenizer: 'cl100k_base' },
     });
 
+    trace(`replay complete: pages=${replaySamples.length}; acknowledgement`);
     const ack = await directCli([
       'ack',
       lastId,
@@ -1645,4 +1698,9 @@ async function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
+if (!isMainThread && workerData?.tokenCounter === true) {
+  const encoding = await import('js-tiktoken').then((module) => module.getEncoding('cl100k_base'));
+  parentPort?.postMessage(workerData.texts.map((text) => encoding.encode(text).length));
+} else if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  await main();
+}

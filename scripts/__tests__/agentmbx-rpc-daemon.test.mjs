@@ -80,6 +80,7 @@ describe('CLEO adapter against the real T929 daemon', () => {
           authRefusal: true,
           busy: true,
           disconnect: true,
+          persistentReconnect: true,
         });
       } finally {
         if (storeLocked) node.store.db.exec('ROLLBACK');
