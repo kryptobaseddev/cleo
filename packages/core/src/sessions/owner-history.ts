@@ -80,6 +80,7 @@ async function recordHistory(dir: string, value: string): Promise<boolean> {
   });
 }
 
+/** Request full enrollment verification in every checkout sharing this Git directory. */
 export async function rememberOwnerHistory(root: string, home: string): Promise<void> {
   try {
     const common = probe(root, [
@@ -218,6 +219,9 @@ async function tipsClear(root: string, linked: boolean): Promise<boolean> {
     : raw.trimEnd().split('\n');
   if (!ids.length || ids.some((id) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) return false;
   const unique = [...new Set(ids)];
+  // The stash commit's own tree excludes untracked files. Include both the
+  // separate index snapshot and the optional untracked snapshot in this batch.
+  if (!linked) unique.push('refs/stash^2', 'refs/stash^3');
   const size = Math.max(2048, Math.ceil(unique.length / 4));
   const checks: Promise<boolean>[] = [];
   for (let i = 0; i < unique.length; i += size) {

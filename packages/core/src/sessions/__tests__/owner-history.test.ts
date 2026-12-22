@@ -143,6 +143,33 @@ describe('owner history probe', () => {
     expect(calls.filter((op) => op === 'cat-file')).toHaveLength(2);
   });
 
+  it('rechecks the untracked stash parent even with a matching absence record', async () => {
+    const path = '.cleo/owner-settings.json';
+    mkdirSync(join(root, '.cleo'));
+    writeFileSync(join(root, path), '{}');
+    git(root, 'stash', 'push', '--include-untracked', '--quiet');
+    expect(git(root, 'ls-tree', 'refs/stash', '--', path)).toBe('');
+    expect(git(root, 'ls-tree', 'refs/stash^3', '--', path)).toContain(path);
+
+    // Simulate an incorrect earlier proof in this disposable repository.
+    // Only its final log result is stubbed. The entire repeat runs real Git.
+    const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    vi.mocked(spawnSync)
+      .mockImplementationOnce(native.spawnSync)
+      .mockImplementationOnce(native.spawnSync)
+      .mockReturnValueOnce(
+        native.spawnSync('git', ['log', '--', 'unused'], { cwd: root, encoding: 'utf8' }),
+      );
+    await hasOwnerHistory(root, home);
+    expect(readFileSync(record(), 'utf8')).toMatch(/^[a-f0-9]{64}$/);
+    vi.clearAllMocks();
+    const found = await hasOwnerHistory(root, home);
+    const walked = vi
+      .mocked(execFileSync)
+      .mock.calls.some(([, args]) => args?.includes('--reflog'));
+    expect(found || walked).toBe(true);
+  });
+
   it('refuses a symlink, oversized state or directory in place of a record', async () => {
     expect(await hasOwnerHistory(root, home)).toBe(false);
     const file = record();
