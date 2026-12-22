@@ -776,6 +776,9 @@ async function startMcpIdentity(home, bin, name, providerHome = join(home, '..',
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  child.on('error', (error) => {
+    stderr = `${stderr}\n${error.message}`.slice(-4000);
+  });
   let buffer = '';
   let stderr = '';
   let nextId = 0;
@@ -969,6 +972,10 @@ async function startProviderIdentity(home, bin, name) {
   const pending = new Map();
   let nextId = 0;
   let stderr = '';
+  let spawnError;
+  child.once('error', (error) => {
+    spawnError = error;
+  });
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-4000);
   });
@@ -1034,6 +1041,8 @@ async function startProviderIdentity(home, bin, name) {
     }
   });
   for (let i = 0; i < 100 && provider.session === null; i += 1) {
+    if (spawnError)
+      throw new Error(`provider fixture spawn failed for ${name}: ${spawnError.message}`);
     if (child.exitCode !== null) throw new Error(`provider fixture exited: ${stderr}`);
     await new Promise((resolveWait) => setTimeout(resolveWait, 50));
   }
