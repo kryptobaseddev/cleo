@@ -228,10 +228,9 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
         fallback: 'Use the CLEO CLI for lifecycle operations',
       },
       spawn: {
-        contracts: [1],
-        features: ['observe', 'parallel'],
-        reason:
-          'Codex spawn code exists but is disabled until its implementation and registration agree',
+        contracts: [],
+        features: [],
+        reason: 'Codex spawn code exists but its adapter manifest disables runtime registration',
         fallback: 'Use the current harness or an explicit Orca launch',
         task: 'T14306',
       },
@@ -450,25 +449,16 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
         fallback: 'Use the CLEO CLI directly',
       },
       hooks: {
-        contracts: [1],
-        features: [
-          'session-start',
-          'prompt-submit',
-          'pre-tool',
-          'post-tool',
-          'turn-end',
-          'session-end',
-          'subagent-start',
-          'pre-compact',
-        ],
-        reason: 'Tool rewriting and blocking turn-end responses are not wired',
+        contracts: [],
+        features: [],
+        reason: 'Pi hook registration is a no-op and does not install working native hooks',
         fallback: 'Use the CLEO CLI directly',
       },
       spawn: {
         contracts: [1],
-        features: ['exact-stop', 'observe', 'parallel'],
+        features: ['observe', 'parallel'],
         reason:
-          'Lead tool stripping, worker isolation, MCP profiles and model choice are not proven; Pi is frozen under ADR-098',
+          'Lead tool stripping, exact stop, worker isolation, MCP profiles and model choice are not proven; Pi is frozen under ADR-098',
         fallback: 'Refuse launches that require those features',
       },
       resume: {

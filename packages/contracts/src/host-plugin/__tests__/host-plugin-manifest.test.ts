@@ -32,6 +32,11 @@ describe('host-plugin manifest schema', () => {
     expect(Object.keys(parsed.capabilities)).toEqual(HOST_CAPABILITY_IDS);
   });
 
+  it('refuses an unknown manifest schema major', () => {
+    const future = { ...readyManifest(), schema: 'cleo.host-manifest/v99' };
+    expect(hostManifestSchema.safeParse(future).success).toBe(false);
+  });
+
   it('requires every capability and rejects a feature outside its closed list', () => {
     const missing = readyManifest();
     delete (missing.capabilities as Partial<HostManifest['capabilities']>).tasks;

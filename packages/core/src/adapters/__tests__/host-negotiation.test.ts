@@ -125,6 +125,14 @@ describe('host capability negotiation', () => {
       state: 'unavailable',
       reason: 'Frozen under ADR-098',
     });
+
+    const discovery = makeManifest();
+    discovery.lifecycle = 'discovery';
+    discovery.lifecycleReason = 'Runtime integration is unverified';
+    expect(negotiate(discovery, makeProbe()).capabilities.tasks).toMatchObject({
+      state: 'unavailable',
+      reason: 'Runtime integration is unverified',
+    });
   });
 
   it('returns unavailable when the capability probe fails', () => {

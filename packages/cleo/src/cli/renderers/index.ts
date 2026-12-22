@@ -126,6 +126,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
     current: r.renderCurrent,
 
     // System
+    adapter: (data) => (typeof data.text === 'string' ? data.text : ''),
     doctor: r.renderDoctor,
     stats: r.renderStats,
     next: r.renderNext,

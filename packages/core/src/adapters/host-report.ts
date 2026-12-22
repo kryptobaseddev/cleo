@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   BUNDLED_HOST_MANIFESTS,
   HOST_CAPABILITY_IDS,
@@ -43,11 +44,18 @@ export function negotiateBundledHost(
 ): HostNegotiation | null {
   const manifest = BUNDLED_HOST_MANIFESTS.find((candidate) => candidate.hostId === hostId);
   if (!manifest) return null;
-  const detection = manifest.detection.map((pattern) =>
-    pattern.type === 'file' && !pattern.pattern.startsWith('/')
-      ? { ...pattern, pattern: resolve(projectRoot, pattern.pattern) }
-      : pattern,
-  );
+  const detection = manifest.detection.map((pattern) => {
+    if (pattern.type !== 'file') return pattern;
+    let path = pattern.pattern;
+    if (path === '$HOME' || path.startsWith('$HOME/')) {
+      path = join(homedir(), path.slice(5));
+    } else if (path === '~' || path.startsWith('~/')) {
+      path = join(homedir(), path.slice(1));
+    }
+    return path.startsWith('/')
+      ? { ...pattern, pattern: path }
+      : { ...pattern, pattern: resolve(projectRoot, path) };
+  });
   const observed =
     probe ??
     ({

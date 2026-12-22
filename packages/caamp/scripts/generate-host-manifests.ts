@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   HOST_CAPABILITY_IDS,
@@ -151,4 +151,4 @@ function main(): void {
   writeFileSync(OUTPUT_PATH, generated);
 }
 
-if (resolve(process.argv[1] ?? '') === SCRIPT_PATH) main();
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(SCRIPT_PATH)) main();

@@ -28,7 +28,12 @@ describe('bundled host manifests', () => {
 
   it('degrades capabilities that the adapter code does not prove', () => {
     const pi = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'pi');
+    expect(pi?.capabilities.hooks).toMatchObject({ contracts: [], features: [] });
     expect(pi?.capabilities.spawn.features).not.toContain('lead-tool-strip');
+    expect(pi?.capabilities.spawn.features).not.toContain('exact-stop');
+
+    const codex = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'codex');
+    expect(codex?.capabilities.spawn).toMatchObject({ contracts: [], features: [] });
 
     const opencode = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'opencode');
     expect(opencode?.capabilities.spawn.features).not.toContain('mcp-profile');

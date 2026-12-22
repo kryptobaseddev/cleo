@@ -47,7 +47,7 @@
         "identity": { "contracts": [1], "features": ["native-session-id", "resumable-id", "mailbox-claim"], "reason": "Codex subagents do not expose a stable CLEO agent key", "fallback": "Use the CLEO CLI directly" },
         "presence": { "contracts": [1], "features": ["last-activity"], "reason": "No verified per-session live-state probe is wired", "fallback": "Use the CLEO CLI directly" },
         "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "turn-end", "turn-end-block"], "reason": "Tool, session-end, subagent and compaction hooks are not installed", "fallback": "Use the CLEO CLI for lifecycle operations" },
-        "spawn": { "contracts": [1], "features": ["observe", "parallel"], "reason": "Codex spawn code exists but is disabled until its implementation and registration agree", "fallback": "Use the current harness or an explicit Orca launch", "task": "T14306" },
+        "spawn": { "contracts": [], "features": [], "reason": "Codex spawn code exists but its adapter manifest disables runtime registration", "fallback": "Use the current harness or an explicit Orca launch", "task": "T14306" },
         "resume": { "contracts": [1], "features": [], "reason": "Automatic resume delivery is not wired", "fallback": "Run cleo briefing at session start" },
         "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "transcript"], "reason": "Agent-definition writing and usage monitoring are not wired", "fallback": "Use the CLEO CLI directly" }
       }
@@ -87,8 +87,8 @@
         "tasks": { "contracts": [1], "features": ["cli"], "reason": "The local MCP route and native board are not wired", "fallback": "Use the CLEO CLI directly" },
         "identity": { "contracts": [1], "features": ["native-session-id", "mailbox-claim"], "reason": "Process identity cannot distinguish every subagent", "fallback": "Use the CLEO CLI directly" },
         "presence": { "contracts": [1], "features": ["last-activity"], "reason": "No verified per-session live-state probe is wired", "fallback": "Use the CLEO CLI directly" },
-        "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "pre-tool", "post-tool", "turn-end", "session-end", "subagent-start", "pre-compact"], "reason": "Tool rewriting and blocking turn-end responses are not wired", "fallback": "Use the CLEO CLI directly" },
-        "spawn": { "contracts": [1], "features": ["exact-stop", "observe", "parallel"], "reason": "Lead tool stripping, worker isolation, MCP profiles and model choice are not proven; Pi is frozen under ADR-098", "fallback": "Refuse launches that require those features" },
+        "hooks": { "contracts": [], "features": [], "reason": "Pi hook registration is a no-op and does not install working native hooks", "fallback": "Use the CLEO CLI directly" },
+        "spawn": { "contracts": [1], "features": ["observe", "parallel"], "reason": "Lead tool stripping, exact stop, worker isolation, MCP profiles and model choice are not proven; Pi is frozen under ADR-098", "fallback": "Refuse launches that require those features" },
         "resume": { "contracts": [1], "features": [], "reason": "Automatic resume delivery is not wired", "fallback": "Run cleo briefing at session start" },
         "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills"], "reason": "Agent-definition writing, usage monitoring and transcript reading are not wired", "fallback": "Use the CLEO CLI directly" }
       }

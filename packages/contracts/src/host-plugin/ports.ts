@@ -1,19 +1,53 @@
-import type { EngineResult } from '../engine-result.js';
+import type { EngineErrorPayload, EngineSuccess } from '../engine-result.js';
 import type { GoalRuntimeInstall, GoalRuntimeStatus } from '../goal-runtime.js';
 import type { HookJsonValue } from '../heavy-command-hook.js';
-import type { ProjectHookDeliveryResult } from '../project-hook-delivery.js';
-import type { HookInvocation } from '../project-hooks.js';
+import type {
+  ProjectHookDeliveryResult,
+  ProjectHookNativeRequest,
+  ProjectHookNativeResult,
+} from '../project-hook-delivery.js';
 import type { ResumeSummary } from '../resume.js';
 import type { SpawnContext } from '../spawn.js';
 import type { HostManifest, HostProbeResult } from './manifest.js';
 
+/** Closed refusal codes returned by host capability ports. */
+export type HostRefusalCode =
+  | 'E_HOST_CAPABILITY_UNAVAILABLE'
+  | 'E_HOST_FEATURE_MISSING'
+  | 'E_HOST_INPUT_INVALID'
+  | 'E_HOST_UNREACHABLE'
+  | 'E_HOST_TIMEOUT'
+  | 'E_HOST_PROTOCOL'
+  | 'E_HOST_OPERATION_FAILED'
+  | 'E_HOST_ADMISSION_MISMATCH'
+  | 'E_HOST_ADAPTER_FAULT'
+  | 'E_SESSION_AMBIGUOUS'
+  | 'E_LEAD_TOOLS_UNSTRIPPED';
+
+/** Typed host refusal with a required remediation and optional native error code. */
+export interface HostRefusal extends EngineErrorPayload {
+  code: HostRefusalCode;
+  fix: string;
+  nativeCode?: string;
+}
+
+/** Failed host result branch. */
+export interface HostFailure {
+  readonly success: false;
+  readonly error: HostRefusal;
+}
+
 /** CLEO's result envelope returned by every host port operation. */
-export type HostResult<T> = EngineResult<T>;
+export type HostResult<T> = EngineSuccess<T> | HostFailure;
 
 /** Read-only inputs supplied to a host probe. */
 export interface HostProbeContext {
   /** Canonical project checkout being inspected. */
   projectRoot: string;
+  /** Environment supplied by the caller rather than read from the process. */
+  env: Readonly<Record<string, string | undefined>>;
+  /** Total probe budget in milliseconds. */
+  timeoutMs: number;
 }
 
 /** Host access to CLEO's task system of record. */
@@ -21,24 +55,21 @@ export interface HostTasksPort {
   /** Describe the host's available CLEO access routes. */
   access(): Promise<HostResult<{ route: 'cli' | 'mcp' | 'both'; cleoVersion: string }>>;
   /** Render a CLEO-owned board without turning it into host-local task state. */
-  render?(view: ResumeSummary): Promise<HostResult<void>>;
+  render?(view: ResumeSummary): Promise<HostResult<null>>;
 }
 
 /** Native run identity used to collect host receipts. */
 export interface HostRunRef {
   hostId: string;
-  nativeRef: string;
-  sessionId: string;
   taskId: string;
+  sessionId: string;
+  nativeRef: string;
 }
 
 /** A host observation submitted to CLEO's evidence validators. */
-export interface HostReceipt {
+export interface HostReceipt extends HostRunRef {
   kind: 'worker-report' | 'hook-run' | 'goal-outcome';
-  hostId: string;
-  taskId: string;
-  sessionId: string;
-  nativeRef: string;
+  original: string;
   sha256: string;
   observedAt: string;
 }
@@ -90,8 +121,20 @@ export interface HostPresencePort {
   list(projectRoot: string): Promise<HostResult<HostPresence[]>>;
 }
 
+/** Native hook input captured at a host's registered entry point. */
+export interface HostNativeHookInput {
+  event: string;
+  cwd: string;
+  payload: HookJsonValue;
+}
+
 /** Canonical hook invocation emitted by a host adapter. */
-export type HostHookEvent = HookInvocation;
+export interface HostHookEvent {
+  request: ProjectHookNativeRequest;
+  agentKey: string | null;
+  continuation: boolean;
+  lastMessage: string | null;
+}
 
 /** CLEO's provider-neutral answer to a native host hook. */
 export type HostHookAnswer =
@@ -108,9 +151,9 @@ export interface HostHooksPort {
     mode: 'preview' | 'apply' | 'remove';
   }): Promise<HostResult<ProjectHookDeliveryResult>>;
   /** Translate one native payload into CLEO's canonical invocation. */
-  decode(native: HookJsonValue): HostResult<HostHookEvent | null>;
+  decode(native: HostNativeHookInput): HostResult<HostHookEvent | null>;
   /** Encode CLEO's answer in the host's native protocol. */
-  encode(answer: HostHookAnswer): HostResult<{ stdout: string; stderr: string; exitCode: number }>;
+  encode(event: HostHookEvent, answer: HostHookAnswer): HostResult<ProjectHookNativeResult>;
 }
 
 /** Idempotent host spawn request. */
@@ -122,12 +165,16 @@ export interface HostSpawnRequest {
   attemptId: string;
 }
 
-/** Admission decision persisted before a host start is attempted. */
+/** Admission persisted before a host start is attempted. */
 export interface HostSpawnAdmission {
+  hostId: string;
   attemptId: string;
-  admitted: boolean;
-  reason: string | null;
-  fix: string | null;
+  taskId: string;
+  role: 'worker' | 'lead';
+  worktreePath: string;
+  workerSessionId: string;
+  promptSha256: string;
+  warnings: string[];
 }
 
 /** Observable state of one host spawn attempt. */
@@ -161,7 +208,7 @@ export interface HostResumePort {
 
 /** Result of synchronizing CLEO-managed host context. */
 export interface HostContextSync {
-  state: 'planned' | 'current' | 'updated';
+  state: 'planned' | 'current' | 'updated' | 'conflict';
   files: string[];
   diagnostics: string[];
   nativeTrust: 'unverified';
@@ -199,6 +246,6 @@ export interface HostPorts {
 export interface HostPlugin {
   readonly manifest: HostManifest;
   /** Probe the real host boundary without mutating it. */
-  probe(ctx: HostProbeContext): Promise<HostResult<HostProbeResult>>;
+  probe(ctx: HostProbeContext): Promise<HostProbeResult>;
   readonly ports: Partial<HostPorts>;
 }
