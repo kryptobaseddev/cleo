@@ -163,6 +163,7 @@ export async function getSymbolImpact(
     return emptyResult(projectCoverage);
   const db = await getNexusDb(repoPath);
   const native = getNexusNativeDb(repoPath);
+  // @sync-invariant none:local-only a missing local graph handle stops this read before traversal
   if (!native) throw new Error('The graph database is unavailable.');
 
   // Keep successive index probes on a single published graph generation.
