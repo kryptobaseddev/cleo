@@ -1146,6 +1146,14 @@ describe('project anchors beyond recent sessions', () => {
           'Review PRs 430 and 431',
           'Review pull request: 431',
           'Review #430 or 431',
+          'Run gh pr merge 431 --squash',
+          'Review #430, 431',
+          '#430 & 431',
+          '#430-431',
+          'PR-431',
+          'PR no. 431',
+          'Review #430 and 431, then run tests',
+          'Review #430, 430, 431',
           'Review #430, then PR431',
           'Compare #430 with #431',
           'Review owner/repo#430',
@@ -1156,6 +1164,8 @@ describe('project anchors beyond recent sessions', () => {
         const after = await read();
         expect(after.handoff).toEqual(original.handoff);
         expect(after.roots[0]).toEqual(original.roots[0]);
+        await save(430, 'Review #430 and 3 test shards');
+        expect((await read()).handoff.success).toBe(true);
       });
 
       it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
@@ -1860,9 +1870,11 @@ describe('project anchors beyond recent sessions', () => {
 
       it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
         const { updateTask } = await import('../../tasks/update.js');
-        await expect(
-          updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes: 'Ship #430' }, root),
-        ).rejects.toThrow(/checkpoint action conflicts/i);
+        for (const notes of ['Ship #430', 'gh pr merge 431']) {
+          await expect(
+            updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes }, root),
+          ).rejects.toThrow(/checkpoint action conflicts/i);
+        }
         expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
       });
 
