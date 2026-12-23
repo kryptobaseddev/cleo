@@ -246,7 +246,7 @@ export async function readLeadHandoff(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
-): Promise<EngineResult<ResumeLeadCheckpoint>> {
+): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
@@ -304,7 +304,9 @@ export async function readLeadHandoff(
     return engineError('E_VALIDATION', 'Handoff mismatch.', {
       fix: 'Reconcile sources, PR head and receipt.',
     });
-  return engineSuccess(saved);
+  // A legacy receipt proves the selected PR fields only. Without a digest,
+  // even a matching queue can carry new instructions outside those fields.
+  return { ...engineSuccess(saved), unboundQueue: queue };
 }
 
 // A successful empty connection and an incomplete response must never be

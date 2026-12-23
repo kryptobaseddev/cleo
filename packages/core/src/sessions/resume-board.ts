@@ -482,7 +482,8 @@ async function readProjectAnchors(
         try {
           if (reference.kind === 'task') {
             const taskId = reference.id;
-            const withNotes = taskId === continuationId || anchors.rootTaskIds.includes(taskId);
+            const withNotes =
+              !!leadPages || taskId === continuationId || anchors.rootTaskIds.includes(taskId);
             const [before, after] = liveClaimSqlParts('t');
             const row = db
               .prepare(
@@ -739,7 +740,10 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const unchecked =
     observation.state === 'skipped' ||
     (observation.state === 'unknown' && observation.reason === 'disabled');
-  const incumbent = unchecked ? { check: 'AgentMBX' as const, ...observation } : observation;
+  const incumbent =
+    unchecked || (observation.state === 'unknown' && observation.reason === 'unavailable')
+      ? { check: 'AgentMBX' as const, ...observation }
+      : observation;
   const prCheck =
     live === undefined
       ? { state: 'unchecked' as const, check: '--prs / prs=true' }
@@ -758,7 +762,14 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
           ...a.roots.filter((r) => r.reference.kind !== 'task' || r.reference.id !== continuation),
         ]
       : a.roots;
-  const roots = items.flatMap((r) => {
+  // A separate task source may carry a hold. Expose its latest page without
+  // expanding the set of roots eligible to substantiate a checkpoint.
+  const source = a.source;
+  const sourceId = source?.task?.id;
+  const separateSource =
+    sourceId && pages.has(sourceId) && !items.some((r) => r.task?.id === sourceId);
+  const visible = separateSource && source ? [...items, source] : items;
+  const roots = visible.flatMap((r) => {
     if (r.reference.kind !== 'task') return [];
     const id = r.reference.id;
     const page = r.status === 'resolved' ? pages.get(id) : undefined;
@@ -907,6 +918,12 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     notes.set(task.id, page?.note ?? '');
   }
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
+  const { unboundQueue, ...typed } = await readLeadHandoff(
+    continuation,
+    notes,
+    projectRoot,
+    a.sha256,
+  );
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
@@ -915,7 +932,13 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       // A valid checkpoint can coexist with a later stop on another root.
       // Surface the note sources without trying to classify prose or timestamps.
       const reviewHoldsOn = visibleRoots
-        .filter(({ id, note }) => note && !handoff.data.sourceTaskIds.includes(id))
+        .filter(
+          ({ id, note }) =>
+            note &&
+            (id === unboundQueue ||
+              (separateSource && id === sourceId) ||
+              !handoff.data.sourceTaskIds.includes(id)),
+        )
         .map(({ id }) => id);
       projected.leadTransfer = {
         ...result.leadTransfer,
@@ -928,7 +951,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     const snapshot = JSON.stringify([
       a.sha256,
       live,
-      items.map((r) => r.task?.status),
+      visible.map((r) => r.task?.status),
       { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
@@ -949,7 +972,6 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     const board = bind(handoff, visibleRoots);
     return fits(board) ? board : null;
   };
-  const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
   if (live && typed.success) {
     const saved = typed.data;
     const task = 'kind' in saved;

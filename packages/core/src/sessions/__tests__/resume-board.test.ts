@@ -1093,17 +1093,56 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
+      const first = await read();
+      const revised =
+        '2026-12-22 04:32:02 UTC: ' +
+        JSON.stringify({
+          openPRs: [pr],
+          instructions: ['Wait for external review.'],
+        });
+      note('T9002', revised);
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9002');
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9002', note: revised }));
+      expect(board.recheckCursor).not.toBe(first.recheckCursor);
+      expect(board.leadTransfer.authorized).toBe(false);
+    });
+
+    it('T15572 reads a separate project source without treating it as queue evidence', async () => {
+      const first = await read();
+      const hold = 'Hold the release for a second reviewer.';
+      note('T9007', 'Historical instruction', hold);
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9007');
+      expect(board.roots.filter(({ id }) => id === 'T9007')).toMatchObject([
+        { note: hold, total: 2, beforeNote: 2 },
+      ]);
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(board)).not.toContain('Historical instruction');
+      expect(JSON.stringify((await computeResumeSummary(root)).projectAnchors)).not.toContain(hold);
+      note('T9007', 'x'.repeat(9000));
+      const large = await refused();
+      expect(large.recheckCursor).toBeNull();
+      expect(large.roots).toContainEqual(
+        expect.objectContaining({ id: 'T9007', withheld: true, beforeNote: 1 }),
+      );
+    });
+
     it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
       const before = await read();
       expect(before.handoff.success).toBe(true);
-      expect(before.leadTransfer.reviewHoldsOn).toBeUndefined();
+      expect(before.leadTransfer.reviewHoldsOn).toEqual(['T9002']);
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
       note('T9003', hold);
       const board = await read();
       expect(board.handoff).toEqual(before.handoff);
       expect(board.leadTransfer).toMatchObject({
         authorized: false,
-        reviewHoldsOn: ['T9003'],
+        reviewHoldsOn: ['T9002', 'T9003'],
       });
       expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
       expect(board.recheckCursor).toBeTruthy();
@@ -1150,6 +1189,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(task.notes?.[0]).toContain('Historical lead note');
         const result = await read();
         expect(result.authority).toBe('evidence-only');
+        expect(result.leadTransfer.reviewHoldsOn).toBeUndefined();
         expect(result.handoff).toEqual({
           success: true,
           data: { ...saved, receiptId: receipt.id },
@@ -2265,13 +2305,17 @@ describe('project anchors beyond recent sessions', () => {
     expect(result.leadTransfer.reason).toContain('AgentMBX');
   });
 
-  it('T15426 reports an absent binary through the default lead reader', async () => {
+  it('T15426 T15572 labels an absent binary through the default lead reader', async () => {
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'missing-agentmbx'));
-    expect((await readResumeLead(root)).incumbent).toEqual({
+    const result = await readResumeLead(root);
+    expect(result.incumbent).toEqual({
+      check: 'AgentMBX',
       state: 'unknown',
       reason: 'unavailable',
     });
+    expect(result.leadTransfer.authorized).toBe(false);
+    expect(result.recheckCursor).toBeNull();
   });
 
   it('T15426 matches the portable identity, redacts raw MBX fields and rechecks the epoch', async () => {
