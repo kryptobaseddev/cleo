@@ -834,6 +834,10 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
+      /** Declared roots with strictly later stamped notes, in declaration order.
+       * Review them before acting. This is not a supersession or authority decision.
+       * For an unstructured continuation, text then points to the passive read. */
+      newerRootTaskIds?: readonly string[];
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
