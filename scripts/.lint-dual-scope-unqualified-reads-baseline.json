@@ -221,6 +221,9 @@
       "brain_usage_log": 2,
       "brain_weight_history": 2
     },
+    "packages/core/migrations/drizzle-cleo-project/20261223190000_t15597-decision-recorder/migration.sql": {
+      "brain_decisions": 2
+    },
     "packages/core/src/deriver/deriver.ts": {
       "brain_observations": 3
     },
