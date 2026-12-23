@@ -447,15 +447,23 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
   return `session:${session.id}`;
 }
 
-/** Compare instructions before background activity, retaining chronological ties. @internal */
-export function handoffPriority(row: {
-  continuation?: SessionContinuation | null;
-  nextAction?: string | null;
-  recoveredActivity?: true;
-}): number {
-  if (row.nextAction || row.continuation?.nextActions.length || row.continuation?.blockers.length)
-    return 2;
-  return row.recoveredActivity ? 0 : 1;
+/** Reserve the latest written note, then rank instructions before background activity. @internal */
+export function prioritizeHandoffs<
+  T extends {
+    note?: string | null;
+    continuation?: SessionContinuation | null;
+    nextAction?: string | null;
+    recoveredActivity?: true;
+  },
+>(rows: T[]) {
+  const latestNote = rows.find((row) => row.note?.trim());
+  const priority = (row: T) => {
+    if (row === latestNote) return 3;
+    if (row.nextAction || row.continuation?.nextActions.length || row.continuation?.blockers.length)
+      return 2;
+    return row.recoveredActivity ? 0 : 1;
+  };
+  return rows.sort((a, b) => priority(b) - priority(a));
 }
 
 /**
@@ -497,7 +505,7 @@ export function selectHandoffWorkstreams(
     }
   }
   // A list of changes alone must not evict an older instruction or hold.
-  if (work.length > limit) work.sort((a, b) => handoffPriority(b) - handoffPriority(a));
+  if (work.length > limit) prioritizeHandoffs(work);
   const selected = new Set(work.slice(0, limit));
   for (const row of activity.values()) {
     if (selected.size === limit) break;

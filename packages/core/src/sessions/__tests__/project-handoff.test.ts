@@ -309,24 +309,36 @@ describe('project handoff aggregated across sessions (T14958)', () => {
 
     it('retains the latest plain note ahead of older actions even after automatic closures', async () => {
       const accessor = await getTaskAccessor(root);
-      for (let i = 0; i < 11; i++) {
+      for (let i = 0; i < 21; i++) {
         await accessor.upsertSingleSession(
           closed(i, { continuation: { nextActions: ['Continue T' + i] } }),
         );
       }
       await accessor.upsertSingleSession(
-        closed(11, { orphan: undefined, continuation: undefined, note: 'HOLD: do not merge' }),
+        closed(21, { orphan: undefined, continuation: undefined, note: 'HOLD: do not merge' }),
       );
-      await accessor.upsertSingleSession(closed(12));
+      await accessor.upsertSingleSession(closed(22));
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity).toHaveLength(5);
-      expect(board.continuity[0]).toMatchObject({ id: 'ses_event11', note: 'HOLD: do not merge' });
+      expect(board.continuity[0]).toMatchObject({ id: 'ses_event21', note: 'HOLD: do not merge' });
       expect(board.continuity.slice(1).map((row) => row.id)).toEqual([
-        'ses_event10',
-        'ses_event9',
-        'ses_event8',
-        'ses_event7',
+        'ses_event20',
+        'ses_event19',
+        'ses_event18',
+        'ses_event17',
       ]);
+      const hold = expect.objectContaining({
+        sessionId: 'ses_event21',
+        note: 'HOLD: do not merge',
+      });
+      expect(board.projectHandoff.workstreams).toContainEqual(hold);
+      expect((await computeBriefing(root)).projectHandoff?.workstreams).toContainEqual(hold);
+      for (let i = 23; i < 44; i++) {
+        await accessor.upsertSingleSession(closed(i, { continuation: { prHeads: [String(i)] } }));
+      }
+      const later = await computeResumeBoard(root, { prs: false, mbx: false });
+      expect(later.projectHandoff.workstreams).toContainEqual(hold);
+      expect((await computeBriefing(root)).projectHandoff?.workstreams).toContainEqual(hold);
     });
 
     it('recovers the written steps and hold after newer duplicate automatic closures', async () => {
@@ -384,7 +396,11 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       );
       for (let i = 2; i <= 26; i++) {
         await accessor.upsertSingleSession(
-          closed(i, { orphan: undefined, continuation: { changedWork: ['Change ' + i] } }),
+          closed(i, {
+            orphan: undefined,
+            note: i === 2 ? 'Written status' : undefined,
+            continuation: { changedWork: ['Change ' + i] },
+          }),
         );
       }
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
@@ -394,13 +410,13 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(board.continuity.map((row) => row.id)).toEqual([
         'ses_event26',
         'ses_event25',
+        'ses_event2',
         'ses_event1',
         'ses_event0',
-        'ses_worker',
       ]);
-      expect(board.continuity.at(-1)?.note).toBe('small worker done');
-      expect(board.continuity.at(-2)?.continuation?.blockers).toEqual(['Keep the hold']);
-      expect(board.continuity.at(-3)).toMatchObject({
+      expect(board.continuity.at(-3)?.note).toBe('Written status');
+      expect(board.continuity.at(-1)?.continuation?.blockers).toEqual(['Keep the hold']);
+      expect(board.continuity.at(-2)).toMatchObject({
         nextAction: 'Check the queue',
         actionPrStatus: 'unknown',
       });
@@ -410,7 +426,8 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(parsed.nextSuggested).toEqual(['T1', 'T2']);
       expect(parsed.workstreams.every((row: object) => !('openBlockers' in row))).toBe(true);
       expect(Buffer.byteLength(preview.content!)).toBeLessThanOrEqual(8000);
-      expect(rows.slice(-2)).toMatchObject([
+      expect(rows.slice(-3)).toMatchObject([
+        { sessionId: 'ses_event2', note: 'Written status' },
         { sessionId: 'ses_event1', nextAction: 'Check the queue' },
         { sessionId: 'ses_event0', continuation: { blockers: ['Keep the hold'] } },
       ]);
