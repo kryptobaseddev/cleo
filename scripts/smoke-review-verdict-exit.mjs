@@ -64,6 +64,23 @@ const project = join(sandbox, 'project');
 const stubBin = join(sandbox, 'bin');
 mkdirSync(project, { recursive: true });
 mkdirSync(stubBin, { recursive: true });
+// The packet hashes the PR's merge base (T15609), so the stub PR's base and head are a real commit.
+spawnSync('git', ['init', '-q'], { cwd: project });
+spawnSync(
+  'git',
+  ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false'].concat([
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'base',
+  ]),
+  { cwd: project },
+);
+const prSha = spawnSync('git', ['rev-parse', 'HEAD'], {
+  cwd: project,
+  encoding: 'utf-8',
+}).stdout.trim();
 writeFileSync(
   join(stubBin, 'gh'),
   [
@@ -72,7 +89,8 @@ writeFileSync(
     'case "$*" in',
     // T14718: the verdict reads the PR's commits for Cleo-Session/Cleo-Agent trailers.
     `  *"pr view"*"--json commits"*) echo '{"commits":[{"messageHeadline":"fix: T1 a","messageBody":""}]}' ;;`,
-    '  *"pr view"*) echo 0123456789abcdef0123456789abcdef01234567 ;;',
+    `  *"pr view"*baseRefOid*) echo "${prSha} ${prSha} main" ;;`,
+    `  *"pr view"*) echo ${prSha} ;;`,
     '  *"pr diff"*) printf "diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-a\\n+b\\n" ;;',
     '  *) echo "stub gh: unsupported: $*" >&2; exit 1 ;;',
     'esac',
@@ -125,7 +143,6 @@ for (const dir of ['home', 'xdg-data', 'xdg-config', 'xdg-cache', 'xdg-state', '
   mkdirSync(join(sandbox, dir), { recursive: true });
 }
 
-spawnSync('git', ['init', '-q'], { cwd: project });
 cleo(['init', 'verdict-smoke']);
 // The author: a session, then a saga (a fresh project's first task must be one)
 // with one criterion per run, claimed so the verdict has an author to differ from.

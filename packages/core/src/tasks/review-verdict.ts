@@ -61,7 +61,9 @@ import {
   type LocalPrDiff,
   localPrDiff,
   type PatchFingerprint,
+  type PrRefs,
   prCommitsDescendFrom,
+  prMergeBase,
 } from './review-carry.js';
 
 /** The audit action a verdict is recorded under. */
@@ -314,6 +316,8 @@ export interface ReviewDeps {
   prHead(cwd: string, prNumber: number): Promise<string | null>;
   /** The PR's diff at its current head, or null when it cannot be read; may throw gh's own error (T14328). */
   prDiff(cwd: string, prNumber: number): Promise<string | null>;
+  /** The merge base of the PR's base and head: what its diff is taken from (T15609). Throws when it cannot be found. */
+  prMergeBase(cwd: string, prNumber: number): Promise<string>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
   /**
@@ -355,15 +359,14 @@ const runGh: GhRunner = (args, cwd) =>
 /** The code name of a PR diff GitHub refuses with HTTP 406 `too_large` (T15609). */
 export const PR_DIFF_TOO_LARGE = 'E_PR_DIFF_TOO_LARGE';
 
-const TOO_LARGE_FIX =
-  "Run the command again in a clone whose `origin` is the PR's repository: CLEO then reads the diff from local git.";
+/** The code name of a PR whose merge base local git cannot find (T15609). */
+export const PR_MERGE_BASE_UNKNOWN = 'E_PR_MERGE_BASE_UNKNOWN';
 
-/**
- * The PR's diff from local git, for a diff GitHub refuses as too large (T15609).
- * It throws {@link PR_DIFF_TOO_LARGE} when git cannot compute it, or when the
- * head `origin` serves is not the `headRefOid` gh reports.
- */
-function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitRunner): string {
+const CLONE_FIX =
+  "Run the command again in a full clone whose `origin` is the PR's repository: CLEO reads the PR's commits from local git.";
+
+/** The PR's base and head as gh reports them now, or null when gh names no commits. */
+function readPrRefs(run: GhRunner, cwd: string, prNumber: number): PrRefs | null {
   const [headSha = '', baseSha = '', base = ''] = gh(
     run,
     [
@@ -379,30 +382,50 @@ function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitR
   )
     .trim()
     .split(' ');
-  const refuse = (code: ExitCode, why: string, cause?: unknown): CleoError =>
+  const sha = /^[0-9a-f]{40}$/;
+  return sha.test(headSha) && sha.test(baseSha) && /^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)
+    ? { base, baseSha, headSha }
+    : null;
+}
+
+/**
+ * The PR's diff from local git, for a diff GitHub refuses as too large (T15609).
+ * It throws {@link PR_DIFF_TOO_LARGE} when git cannot compute it whole, or when
+ * the head `origin` serves is not the `headRefOid` gh reports.
+ */
+function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitRunner): string {
+  const refuse = (code: ExitCode, why: string, fix: string, cause?: unknown): CleoError =>
     // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
     new CleoError(code, `PR #${prNumber}'s diff is too large for GitHub to serve, and ${why}`, {
       codeName: PR_DIFF_TOO_LARGE,
-      fix: TOO_LARGE_FIX,
+      fix,
       cause,
     });
-  const sha = /^[0-9a-f]{40}$/;
-  if (!sha.test(headSha) || !sha.test(baseSha) || !/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base))
+  const pr = readPrRefs(run, cwd, prNumber);
+  if (pr === null)
     // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
-    throw refuse(ExitCode.DEPENDENCY_ERROR, 'gh did not name its base and head commits');
+    throw refuse(ExitCode.DEPENDENCY_ERROR, 'gh did not name its base and head commits', CLONE_FIX);
   let local: LocalPrDiff;
   try {
-    local = localPrDiff(cwd, prNumber, { base, baseSha, headSha }, git);
+    local = localPrDiff(cwd, prNumber, pr, git);
   } catch (err) {
     const said = err instanceof Error ? err.message : String(err);
     // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
-    throw refuse(ExitCode.DEPENDENCY_ERROR, `local git could not compute it: ${said}`, err);
+    throw refuse(
+      ExitCode.DEPENDENCY_ERROR,
+      `local git could not compute it: ${said}`,
+      CLONE_FIX,
+      err,
+    );
   }
   if (local.diff === null)
     // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
     throw refuse(
       ExitCode.CONTEXT_STALE,
-      `origin's refs/pull/${prNumber}/head is ${local.localHead || 'missing'}, not the head gh reports (${headSha})`,
+      `origin's refs/pull/${prNumber}/head is ${local.localHead || 'missing'}, not the head gh reports (${pr.headSha})`,
+      local.localHead === ''
+        ? CLONE_FIX
+        : "The PR head moved; rerun the command. If it is refused again, this clone's `origin` is not the PR's repository.",
     );
   return local.diff;
 }
@@ -428,7 +451,7 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
       throw new CleoError(
         ExitCode.DEPENDENCY_ERROR,
         `gh ${args.slice(0, 3).join(' ')} failed: GitHub does not serve a diff this large: ${said}`,
-        { codeName: PR_DIFF_TOO_LARGE, fix: TOO_LARGE_FIX, cause: err },
+        { codeName: PR_DIFF_TOO_LARGE, fix: CLONE_FIX, cause: err },
       );
     // @sync-invariant none:input-shape a PR gh cannot read is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `gh ${args.slice(0, 3).join(' ')} failed: ${said}`, {
@@ -473,6 +496,23 @@ export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps
         if (!(err instanceof CleoError) || err.codeName !== PR_DIFF_TOO_LARGE) throw err;
         return tooLargePrDiff(run, cwd, prNumber, git);
       }
+    },
+    async prMergeBase(cwd, prNumber) {
+      const pr = readPrRefs(run, cwd, prNumber);
+      let why = 'gh did not name its base and head commits';
+      let cause: unknown;
+      try {
+        if (pr !== null) return prMergeBase(cwd, prNumber, pr, git);
+      } catch (err) {
+        why = err instanceof Error ? err.message : String(err);
+        cause = err;
+      }
+      // @sync-invariant none:input-shape a PR whose merge base is unknown is refused before anything is written
+      throw new CleoError(
+        ExitCode.DEPENDENCY_ERROR,
+        `The merge base of PR #${prNumber} could not be read: ${why}`,
+        { codeName: PR_MERGE_BASE_UNKNOWN, fix: CLONE_FIX, cause },
+      );
     },
     async prPatchIds(cwd, prNumber, shas) {
       const base = gh(
@@ -636,11 +676,14 @@ export function canonicalDiff(diff: string): string {
 
 function packetHash(
   headSha: string,
+  mergeBaseSha: string,
   taskId: string,
   acs: ReviewPacket['acs'],
   diff: string,
 ): string {
-  return createHash('sha256').update(JSON.stringify({ headSha, taskId, acs, diff })).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify({ headSha, mergeBaseSha, taskId, acs, diff }))
+    .digest('hex');
 }
 
 /**
@@ -677,6 +720,7 @@ export async function buildReviewPacket(
     });
   const before = await deps.prHead(projectRoot, prNumber);
   const raw = before === null ? null : await deps.prDiff(projectRoot, prNumber);
+  const mergeBaseSha = raw === null ? '' : await deps.prMergeBase(projectRoot, prNumber);
   const after = raw === null ? null : await deps.prHead(projectRoot, prNumber);
   // @sync-invariant none:input-shape a PR gh cannot read is refused before anything is written
   if (before === null || raw === null || after === null) throw unreadable();
@@ -696,7 +740,7 @@ export async function buildReviewPacket(
     acs,
     diff,
     withheldPaths,
-    packetSha256: packetHash(after, taskId, acs, diff),
+    packetSha256: packetHash(after, mergeBaseSha, taskId, acs, diff),
   };
 }
 

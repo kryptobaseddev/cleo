@@ -399,6 +399,7 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     const deps: ReviewDeps = {
       prHead: async () => head,
       prCommitMessages: async () => [],
+      prMergeBase: async () => 'e'.repeat(40),
       prDiff: async () =>
         [
           'diff --git a/src/list.ts b/src/list.ts',

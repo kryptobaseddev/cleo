@@ -11,3 +11,9 @@ about authentication. The packet now computes the same three-dot diff from local
 git, fetching the PR's base and head when the clone lacks them, and gives the
 same packet sha gh's diff would. It refuses with `E_PR_DIFF_TOO_LARGE` when
 `origin` serves another head than gh reports, or when git cannot compute the diff.
+
+Git attributes and `core.bigFileThreshold` in the clone can no longer hide a
+file's change behind "Binary files differ". The packet sha now covers the PR's
+merge base, so a packet read before the base changed is refused. Building a
+packet therefore needs a clone whose `origin` is the PR's repository, else it
+stops with `E_PR_MERGE_BASE_UNKNOWN`.

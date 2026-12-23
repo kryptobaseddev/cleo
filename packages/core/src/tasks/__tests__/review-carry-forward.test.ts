@@ -73,6 +73,7 @@ function depsAt(head: string, ids?: ReviewDeps['prPatchIds']): ReviewDeps {
   return {
     prHead: async () => head,
     prDiff: async () => DIFF,
+    prMergeBase: async () => 'e'.repeat(40),
     prCommitMessages: async () => [],
     prPatchIds:
       ids ??
@@ -286,6 +287,7 @@ describe('verdict carry-forward (T14908)', () => {
     const none = await check(headB, {
       prHead: async () => headB,
       prDiff: async () => DIFF,
+      prMergeBase: async () => 'e'.repeat(40),
       prCommitMessages: async () => [],
     });
     expect(none?.gaps.map((g) => g.kind)).toEqual(['stale']);

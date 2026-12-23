@@ -53,6 +53,7 @@ import {
   identityKey,
   judgeReviewVerdicts,
   PR_DIFF_TOO_LARGE,
+  PR_MERGE_BASE_UNKNOWN,
   type ReviewDeps,
   recordReviewVerdict,
   reviewAuthors,
@@ -96,6 +97,7 @@ function stubGh(
   return {
     prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
     prDiff: async () => diff,
+    prMergeBase: async () => 'e'.repeat(40),
     prCommitMessages: async () => commits,
     prCommitsFrom: async () => commitsFrom,
   };
@@ -181,10 +183,14 @@ describe('the review packet (T14122)', () => {
 
   it("gh is asked for the diff verbatim, and a gh failure reports gh's own error (T14328)", async () => {
     const calls: string[][] = [];
-    const ok = ghReviewDeps((args) => {
-      calls.push(args);
-      return args[1] === 'view' ? `${HEAD}\n` : DIFF;
-    });
+    const ok = ghReviewDeps(
+      (args) => {
+        calls.push(args);
+        if (args[1] === 'diff') return DIFF;
+        return args.includes('headRefOid') ? `${HEAD}\n` : `${HEAD} ${NEXT} main\n`;
+      },
+      () => `${NEXT}\n`,
+    );
     await buildReviewPacket(env.tempDir, 7, 'T001', ok);
     expect(calls.find((a) => a[1] === 'diff')).toEqual([
       'pr',
@@ -384,10 +390,82 @@ describe('a PR diff GitHub refuses as too large (T15609)', () => {
       buildReviewPacket(env.tempDir, 7, 'T001', {
         ...gh,
         prDiff: (_cwd, n) => gh.prDiff(clone, n),
+        prMergeBase: (_cwd, n) => gh.prMergeBase(clone, n),
       });
     const fromGit = await packet(ghAt(head));
     const fromGh = await packet(ghAt(head, PR_3273_GH_DIFF));
     expect(fromGit.packetSha256).toBe(fromGh.packetSha256);
+    // Main moving on keeps the merge base; a base with another merge base is another packet.
+    expect(await ghAt(head).prMergeBase(clone, 7)).toBe(git(clone, 'rev-parse', `${head}^`));
+    base = head;
+    expect((await packet(ghAt(head, PR_3273_GH_DIFF))).packetSha256).not.toBe(fromGh.packetSha256);
+  });
+
+  it.each([
+    ['.git/info/attributes', () => put(clone, '.git/info/attributes', '*.ts -diff\n')],
+    ['an uncommitted .gitattributes', () => put(clone, '.gitattributes', '*.ts binary\n')],
+    [
+      'core.attributesFile',
+      () => {
+        put(root, 'attributes', '*.ts -diff\n');
+        git(clone, 'config', 'core.attributesFile', path.join(root, 'attributes'));
+      },
+    ],
+  ])('shows the text of a file %s would hide', async (_name, hide) => {
+    hide();
+    git(clone, 'fetch', '-q', 'origin', 'refs/pull/7/head');
+    // The clone's own diff hides the change.
+    expect(git(clone, 'diff', 'FETCH_HEAD^', 'FETCH_HEAD')).toMatch(/^Binary files .* differ$/m);
+    const local = await ghAt(head).prDiff(clone, 7);
+    expect(canonicalDiff(local ?? '')).toBe(canonicalDiff(PR_3273_GH_DIFF));
+  });
+
+  it('shows text over core.bigFileThreshold, names a real binary as gh does, and refuses a text file git will not show', async () => {
+    const author = path.join(root, 'author');
+    git(author, 'checkout', '-q', 'pr');
+    put(author, 'a.bin', 'a\0b\n');
+    put(author, 'empty.ts', '');
+    put(author, 'added.ts', 'export const added = 1;\n');
+    git(author, 'add', '-A');
+    git(author, 'commit', '-q', '-m', 'binary');
+    git(author, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
+    const next = git(author, 'rev-parse', 'HEAD');
+    git(clone, 'config', 'core.bigFileThreshold', '1');
+    git(clone, 'fetch', '-q', 'origin', 'refs/pull/7/head');
+    expect(git(clone, 'diff', 'FETCH_HEAD^', 'FETCH_HEAD', '--', 'added.ts')).toMatch(
+      /^Binary files .* differ$/m,
+    );
+    const local = canonicalDiff((await ghAt(next).prDiff(clone, 7)) ?? '');
+    expect(local).toContain(
+      'diff --git a/a.bin b/a.bin\nnew file mode 100644\nindex\nBinary files /dev/null and b/a.bin differ\n',
+    );
+    expect(local).toContain('@@ -0,0 +1 @@\n+export const added = 1;\n');
+    expect(local).toContain('diff --git a/empty.ts b/empty.ts\nnew file mode 100644\nindex\n');
+
+    const hiding = ghReviewDeps(
+      (args) => {
+        if (args[1] === 'view') return `${HEAD} ${NEXT} main`;
+        throw Object.assign(new Error('Command failed: gh pr diff 7'), { stderr: TOO_LARGE });
+      },
+      (args) => {
+        if (args[0] === 'ls-remote') return `${HEAD}\trefs/pull/7/head\n`;
+        if (args[0] === 'merge-base') return NEXT;
+        if (args[0] === 'cat-file') return 'export const a = 1;\n';
+        return `diff --git a/a.ts b/a.ts\nindex ${HEAD}..${NEXT} 100644\nBinary files a/a.ts and b/a.ts differ\n`;
+      },
+    );
+    await expect(hiding.prDiff(clone, 7)).rejects.toMatchObject({
+      codeName: PR_DIFF_TOO_LARGE,
+      message: expect.stringContaining('git hides the changed text of diff --git a/a.ts b/a.ts'),
+    });
+  });
+
+  it('refuses a packet whose merge base git cannot find', async () => {
+    base = NEXT;
+    await expect(ghAt(head).prMergeBase(clone, 7)).rejects.toMatchObject({
+      code: ExitCode.DEPENDENCY_ERROR,
+      codeName: PR_MERGE_BASE_UNKNOWN,
+    });
   });
 
   it('refuses when origin serves another head than gh reports', async () => {
@@ -395,6 +473,7 @@ describe('a PR diff GitHub refuses as too large (T15609)', () => {
       code: ExitCode.CONTEXT_STALE,
       codeName: PR_DIFF_TOO_LARGE,
       message: expect.stringContaining(`refs/pull/7/head is ${head}, not the head gh reports`),
+      fix: expect.stringMatching(/^The PR head moved; rerun/),
     });
   });
 
