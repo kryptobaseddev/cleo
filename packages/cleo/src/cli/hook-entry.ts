@@ -1322,7 +1322,7 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     const answer = await entry.stopDispatch(await io.readStdin(), io.env, deps);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
-    if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-write-allowed: flushes the hook answer above, writes nothing
+    if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {
     io.writeStderr(
       `[cleo hook] stop dispatch failed: ${err instanceof Error ? err.message : String(err)}\n`,
