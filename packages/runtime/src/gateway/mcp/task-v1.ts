@@ -9,6 +9,7 @@ import type {
   TaskV1ResultMessage,
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
+import { resolveClaimMode } from '@cleocode/core/store/task-claim.js';
 import type {
   TaskV1LedgerEffect,
   TaskV1LedgerResult,
@@ -329,6 +330,7 @@ function operationFor(
           taskId: task.task,
           ...(task.mode === 'renew' ? { renew: true } : {}),
           ...(task.mode === 'take-over' ? { takeOver: true } : {}),
+          ...(task.mode === 'force' ? { forceClaim: true } : {}),
           ...(epoch === undefined ? {} : { expectedEpoch: epoch }),
         },
       };
@@ -552,11 +554,9 @@ export function projectTaskV1Result(
     epoch === undefined ? value : { ...value, epoch };
 
   if (request.domain === 'tasks' && ['claim', 'start'].includes(request.operation)) {
-    if (params.forceClaim === true) return null;
     const progress = request.operation === 'claim' && typeof params.note === 'string';
     const op = progress ? ('progress' as const) : ('claim' as const);
-    const mode: NonNullable<TaskV1Meta['mode']> =
-      params.renew === true ? 'renew' : params.takeOver === true ? 'take-over' : 'acquire';
+    const mode: NonNullable<TaskV1Meta['mode']> = resolveClaimMode(params);
     if (!response.success) {
       return progress ? withEpoch({ ...base, op }) : withEpoch({ ...base, op, mode });
     }

@@ -39,7 +39,7 @@ export interface TaskV1Meta {
   /** CLEO lease expiry for an applied claim. */
   lease_expires_at?: string;
   /** Claim mode. */
-  mode?: 'acquire' | 'renew' | 'take-over';
+  mode?: 'acquire' | 'renew' | 'take-over' | 'force';
   /** Progress state. */
   state?: 'active' | 'testing' | 'in_review' | 'paused';
   /** Progress percentage. */

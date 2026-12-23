@@ -31,7 +31,10 @@ import {
   type TaskV1ReplayStore,
 } from '../task-v1.js';
 
-const moduleChoice = await chooseAgentMbxModule('core', 'agentmbx/core');
+const moduleChoice = await chooseAgentMbxModule(
+  'core',
+  process.env.CLEO_TEST_AGENTMBX_CORE ?? 'agentmbx/core',
+);
 if (!moduleChoice.ok) throw new Error(moduleChoice.reason);
 const agentmbx = (await import(moduleChoice.specifier)) as AgentMbxTaskModule;
 
@@ -233,6 +236,7 @@ function adapterFor(
               rule_id: 'owner-standing-rule',
               rule_operations: [
                 'tasks.claim:takeover',
+                'tasks.claim:force',
                 'tasks.update:force',
                 'tasks.unclaim:force',
               ],
@@ -817,6 +821,22 @@ describe('task/v1 claim mapping', () => {
     ).toMatchObject({ stage: 'applied', mode: 'take-over' });
     expect(calls).toHaveLength(1);
     expect(calls[0]?.params).toMatchObject({ takeOver: true, expectedEpoch: 1 });
+  });
+
+  it('admits force with owner delegation and binds the new epoch', async () => {
+    const { adapter, calls } = adapterFor(success);
+    const task = intent({ mode: 'force', epoch: 2 });
+    expect(
+      (
+        await adapter.handle({
+          envelope: envelope(task),
+          body: grantBody(task),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+      )?.metadata.task,
+    ).toMatchObject({ stage: 'applied', mode: 'force' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params).toMatchObject({ forceClaim: true, expectedEpoch: 2 });
   });
 
   it('maps an owner-delegated unblock override through the holder force guard', async () => {
@@ -1496,10 +1516,18 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
     ).toBeNull();
   });
 
-  it('holds forced-claim facts until AgentMBX supports the force mode', () => {
+  it('projects forced claims as force with the executed epoch', () => {
     const forced = request('tasks', 'claim', { taskId: 'T100', forceClaim: true });
-    expect(projectTaskV1Result(forced, response(forced, claim), 1)).toBeNull();
-    expect(projectTaskV1Result(forced, response(forced, null, false), 1)).toBeNull();
+    const applied = projectTaskV1Result(forced, response(forced, claim), 1);
+    expect(applied).toMatchObject({ op: 'claim', stage: 'applied', mode: 'force', epoch: 2 });
+    expect(agentmbx.buildTaskMetadata(applied as Omit<TaskV1Meta, 'v'>).task).toMatchObject({
+      mode: 'force',
+      epoch: 2,
+    });
+    expect(projectTaskV1Result(forced, response(forced, null, false), 1)).toMatchObject({
+      stage: 'refused',
+      mode: 'force',
+    });
   });
 
   it('projects start/stop, refuses failed operations, and rejects malformed successes', () => {
