@@ -69,7 +69,13 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import { aggregateProjectHandoff, readHandoffWindow, selectHandoffWorkstreams } from './handoff.js';
+import {
+  aggregateProjectHandoff,
+  handoffCuts,
+  prioritizeHandoffs,
+  readHandoffWindow,
+  selectHandoffWorkstreams,
+} from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -2092,7 +2098,7 @@ export async function readResumeJobs(
  */
 async function readContinuity(
   accessor: DataAccessor,
-  { rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+  { rows, latestPrSessionId }: Awaited<ReturnType<typeof readHandoffWindow>>,
 ): Promise<ResumeSessionNote[]> {
   const marker = (session: Session): ResumeSessionNote => ({
     id: session.id,
@@ -2103,15 +2109,41 @@ async function readContinuity(
     continuation: null,
   });
   const notes: ResumeSessionNote[] = [];
-  for (const { session, note, continuation } of rows) {
+  const activity = new Map<string, ResumeSessionNote>();
+  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
+    if (!note && !continuation && !hint) continue;
     const entry: ResumeSessionNote = {
       ...marker(session),
+      ...(session.scope.type !== 'global' && {
+        epicId: session.scope.rootTaskId ?? session.scope.epicId,
+      }),
+      ...(handoff?.lastTask && { lastTask: handoff.lastTask }),
       note,
       continuation,
-      ...(continuation?.nextActions.length && { actionPrStatus: 'unknown' as const }),
+      ...(recoveredActivity && { recoveredActivity: true }),
+      ...(hint && !continuation?.nextActions.length && { nextAction: hint }),
+      ...((hint || continuation?.nextActions.length) && { actionPrStatus: 'unknown' as const }),
     };
-    if (entry.note || entry.continuation) notes.push(entry);
-    if (notes.length === 5) break;
+    if (recoveredActivity) {
+      const key = JSON.stringify([
+        session.name,
+        continuation,
+        handoff?.nextSuggested,
+        handoff?.openBlockers,
+      ]);
+      const first = activity.get(key);
+      if (first) {
+        first.copies = (first.copies ?? 1) + 1;
+        continue;
+      }
+      activity.set(key, entry);
+    }
+    notes.push(entry);
+  }
+  if (notes.length > 5) {
+    const latestPr = notes.find((entry) => entry.id === latestPrSessionId);
+    const kept = new Set(prioritizeHandoffs([...notes], latestPr).slice(0, 5));
+    return notes.filter((row) => kept.has(row));
   }
   if (notes.length) return notes;
   // The SDK can end a session without either handoff blob. Only a content-free
@@ -2721,7 +2753,9 @@ async function readResumeBoardSnapshot(
     projectHandoff.workstreams,
     RESUME_SECTION_LIMIT,
     'resume',
+    projectHandoff.workstreams.length ? (await handoffs).latestPrSessionId : undefined,
   );
+  const cut = handoffCuts(projectHandoff.workstreams, workstreams, projectHandoff.cut);
   const sections: ResumeBoard['sections'] = {
     ...(jobPreview?.total
       ? {
@@ -2782,6 +2816,7 @@ async function readResumeBoardSnapshot(
     continuity,
     projectHandoff: {
       ...projectHandoff,
+      ...(cut && { cut, truncated: true, full: sections.projectHandoff.full }),
       workstreams,
     },
     warnings,
