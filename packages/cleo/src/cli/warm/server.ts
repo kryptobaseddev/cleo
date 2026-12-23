@@ -36,12 +36,12 @@ import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } fro
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { isWarmCommand } from '../../../bin/warm-commands.js';
 import { warmGuard } from '../../../bin/warm-lock.js';
 import { socketIsLive } from './lifecycle.js';
 import {
   checkWarmRequestShape,
   encodeWarmFrame,
-  WARM_COMMANDS,
   WARM_FRAME_EXIT,
   WARM_FRAME_REFUSE,
   WARM_FRAME_STDERR,
@@ -314,8 +314,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
         void close('version');
         return;
       }
-      if (!WARM_COMMANDS.includes(request.argv[0] ?? ''))
-        return refuse(socket, 'E_WARM_UNSUPPORTED');
+      if (!isWarmCommand(request.argv)) return refuse(socket, 'E_WARM_UNSUPPORTED');
       queue = queue.then(() => serve(request, socket));
     });
     socket.on('error', () => socket.destroy());
