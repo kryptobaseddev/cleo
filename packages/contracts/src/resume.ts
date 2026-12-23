@@ -784,6 +784,13 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
+/** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
+export interface ResumeLeadRead {
+  cli: 'cleo session board --lead';
+  mcp: 'cleo_session_board';
+  params: { lead: true };
+}
+
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
   /** Optional declaration diagnostics, separate from reference diagnostics. */
@@ -803,6 +810,12 @@ export interface ResumeProjectAnchors {
   conflicts: 'unassessed';
   /** At most eight roots, read independently of the selected task page. */
   roots: ResumeProjectAnchorResolution[];
+  /** Passive project read, including when the continuation contains only historical prose. */
+  leadRead?: ResumeLeadRead & {
+    /** Discovery alone never delegates the role or verifies a proposed action. */
+    transferAuthorized: false;
+    actionVerified: false;
+  };
   /** Pinned latest nonblank notes on other task roots, in declaration order. No note bodies. */
   rootNotes?: {
     /** Pass each params object directly to this tool. The continuation has its own fetch. */
@@ -826,11 +839,7 @@ export interface ResumeProjectAnchors {
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
-      lead?: {
-        cli: 'cleo session board --lead';
-        mcp: 'cleo_session_board';
-        params: { lead: true };
-      };
+      lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */
