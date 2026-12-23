@@ -406,6 +406,18 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       },
     });
     expect(fallback).not.toHaveProperty('historicalHandoff.changedWork');
+    const band = await dispatch({
+      lastSession,
+      projectHandoff: { workstreams: [worker, tooLarge] },
+    });
+    const tightHold = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12),
+    });
+    expect(tightHold).toMatchObject({
+      historicalHandoff: { blockers: held.continuation.blockers, nextAction: held.nextAction },
+    });
+    expect(tightHold).not.toHaveProperty('historicalHandoff.endedAt');
     const full = await dispatch({ lastSession, projectHandoff: { workstreams: [worker, held] } });
     const tight = await run({
       ...held,
@@ -457,6 +469,14 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     });
     expect(view).toMatchObject({ lastSession: latest });
     expect(view).not.toHaveProperty('historicalHandoff');
+    const both = await dispatch({
+      lastSession: latest,
+      projectHandoff: { workstreams: [worker, prior] },
+    });
+    expect(both.view).toMatchObject({
+      lastSession: latest,
+      historicalHandoff: { blockers: prior.continuation.blockers },
+    });
   });
 
   it('recovers the complete earlier blocker when only the newer workstream survives', async () => {

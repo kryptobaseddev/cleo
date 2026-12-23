@@ -200,15 +200,15 @@ async function noteWithheldRecovery(
   const preview = commands['projectHandoff']
     ? historicalHandoffPreview(original, record)
     : undefined;
-  if (!preview) {
+  const restoreChanges = () => {
     const latest = writtenInstructions(original, record);
     if (latest) {
       const previous = record['lastSession'];
       record['lastSession'] = latest;
       if (!fits()) record['lastSession'] = previous;
     }
-    return;
-  }
+  };
+  if (!preview) return restoreChanges();
   const offer = (candidate: object) => {
     record['historicalHandoff'] = candidate;
     if (fits()) return true;
@@ -241,23 +241,16 @@ async function noteWithheldRecovery(
     Reflect.deleteProperty(record, 'historicalHandoff');
     return false;
   };
-  if (offer(preview)) return;
+  if (offer(preview)) return restoreChanges();
   // Never lose the earlier hold just because its associated plan is large.
   if ('nextAction' in preview && preview.nextActions?.length) {
     const { nextAction: _hint, ...plan } = preview;
-    if (offer(plan)) return;
+    if (offer(plan)) return restoreChanges();
     const { authority, endedAt, sessionId, note, actionPrStatus, blockers } = preview;
-    offer({
-      authority,
-      endedAt,
-      sessionId,
-      note,
-      actionPrStatus,
-      nextAction: preview.nextActions[0],
-      blockers,
-    });
+    const hold = { sessionId, note, actionPrStatus, nextAction: preview.nextActions[0], blockers };
+    if (!offer({ authority, endedAt, ...hold })) offer(hold);
   }
-  return undefined;
+  restoreChanges();
 }
 
 /**
