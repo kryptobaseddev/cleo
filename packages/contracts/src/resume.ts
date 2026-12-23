@@ -954,7 +954,7 @@ export interface ResumeBoard {
   summary: ResumeSummary;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
   mail?: {
-    /** Project member work, separate from private office unread mail and stranded mail. */
+    /** Project member work, with separate private counts when available. */
     backlog:
       | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
       | {
@@ -965,6 +965,19 @@ export interface ResumeBoard {
           unknownScope: number;
           /** Pending digest watermark coverage, visible only to a held lead. */
           digestCovered: number | null;
+          /** Null for an older AgentMBX or a caller outside the held lead scope. */
+          lead: {
+            /** Unopened original office mail. */
+            officeUnread: number;
+            /** Unopened forwarded or transferred office copies. */
+            forwardedUnread: number;
+            /** Unresolved member deliveries to confirmed offline recipients, including opened mail. */
+            stranded: number;
+            /** Urgent subset of stranded deliveries. */
+            strandedUrgent: number;
+            /** Deliveries with uncertain or unchecked holders. Stranded counts are lower bounds. */
+            unknownHolder: number;
+          } | null;
         };
     /** Read-only next steps for the current identity. */
     cli: string;

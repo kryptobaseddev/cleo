@@ -231,7 +231,7 @@ describe('project mail on first resume (T14983)', () => {
       });
     }
     const board = await computeResumeBoard(root, options);
-    expect(board.mail?.backlog).toEqual({ state: 'available', ...counts });
+    expect(board.mail?.backlog).toEqual({ state: 'available', ...counts, lead: null });
     expect(board.mail?.order).toEqual([
       'identity and lead',
       'focus, claims and PRs',
@@ -261,6 +261,54 @@ describe('project mail on first resume (T14983)', () => {
     expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(2);
     vi.stubEnv('CLEO_AGENT_ID', 'new-reader');
     expect((await computeResumeBoard(root, options)).mail).toEqual(board.mail);
+  });
+
+  it('shows the current lead private counts once and drops them immediately after replacement', async () => {
+    const project = await realpath(root);
+    const lead = {
+      officeUnread: 12,
+      forwardedUnread: 3,
+      stranded: 2,
+      strandedUrgent: 1,
+      unknownHolder: 1,
+    };
+    const run = vi.fn<mbx.MbxRunner>();
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const read = async (fields: object) => {
+      run.mockResolvedValue({
+        exitCode: 0,
+        missing: false,
+        stdout: JSON.stringify({ project, ...counts, ...fields }),
+        stderr: '',
+      });
+      return (await computeResumeBoard(root, options)).mail?.backlog;
+    };
+    expect(await read({ digestCovered: 2, lead: { ...lead, mailbox: 'private' } })).toEqual({
+      state: 'available',
+      ...counts,
+      digestCovered: 2,
+      lead,
+    });
+    expect(await read({})).toEqual({ state: 'available', ...counts, lead: null });
+    expect(await read({ digestCovered: 0 })).toEqual({
+      state: 'available',
+      ...counts,
+      digestCovered: 0,
+      lead: null,
+    });
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(3);
+    for (const fields of [
+      { lead },
+      { digestCovered: 0, lead: { ...lead, officeUnread: -1 } },
+      { digestCovered: 0, lead: { ...lead, forwardedUnread: 0.5 } },
+      { digestCovered: 0, lead: { ...lead, stranded: 0 } },
+      { digestCovered: 0, lead: { ...lead, strandedUrgent: 2 } },
+      { digestCovered: 0, urgent: 4, lead },
+      { digestCovered: 0, lead: { ...lead, unknownHolder: 3 } },
+      { digestCovered: 0, lead: { ...lead, unknownHolder: undefined } },
+    ]) {
+      expect(await read(fields)).toEqual({ state: 'unknown', reason: 'invalid' });
+    }
   });
 
   it('keeps unknown, unsupported and foreign counts distinct from an empty project', async () => {
