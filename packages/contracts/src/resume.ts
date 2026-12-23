@@ -516,6 +516,10 @@ export type ActionPrStatus = 'unknown' | 'verified-open' | 'merged' | 'closed';
 
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
+  /** Source scope, independent of the session's display key. */
+  epicId?: string;
+  /** Last focused task, if known. */
+  lastTask?: string;
   /** Session id. */
   id: string;
   /** Session name. */
@@ -646,6 +650,8 @@ export interface ImplicitSessionStart {
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
+  /** Retained even when another session holds the epic display key. */
+  epicId?: string;
   /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
   key: string;
   /** Session that wrote this handoff. */

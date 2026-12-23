@@ -338,6 +338,52 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       }
     });
 
+    it('protects each epic’s instruction from a burst of newer holds on another epic', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = (id: string) => ({
+        scope: { type: 'epic' as const, epicId: id, rootTaskId: id },
+      });
+      const plan = {
+        lastTask: 'T801',
+        note: 'Rebase T801',
+        orphan: undefined,
+        continuation: undefined,
+      };
+      await accessor.upsertSingleSession(closed(0, plan, scope('T800')));
+      await accessor.upsertSingleSession(
+        closed(1, { ...plan, note: 'HOLD until reviewed' }, scope('T800')),
+      );
+      for (let i = 2; i < 26; i++)
+        await accessor.upsertSingleSession(
+          closed(
+            i,
+            {
+              lastTask: 'T901',
+              note: 'HOLD from writer ' + i,
+              continuation: { nextActions: ['Check ' + i] },
+            },
+            scope('T900'),
+          ),
+        );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await computeBriefing(root)).projectHandoff?.workstreams,
+      ]) {
+        for (const note of ['Rebase T801', 'HOLD until reviewed'])
+          expect(view).toContainEqual(
+            expect.objectContaining({ note, epicId: 'T800', lastTask: 'T801' }),
+          );
+        expect(
+          view
+            ?.filter((row) => row.note?.startsWith('HOLD from writer'))
+            .every((row) => row.epicId === 'T900'),
+        ).toBe(true);
+      }
+      expect(board.projectHandoff.truncated).toBe(true);
+    });
+
     it('retains every distinct changed work item and PR head on the same anonymous task', async () => {
       const accessor = await getTaskAccessor(root);
       for (const [i, change] of ['A', 'B', 'C'].entries()) {
@@ -376,7 +422,9 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       }
     });
 
-    it('keeps an empty full section null', async () => {
+    // Isolate single-scope burst cases from the three independently authored
+    // project fixtures, each of which now receives a reserved slot.
+    async function clearSeedHandoffs() {
       const accessor = await getTaskAccessor(root);
       for (const id of ['ses_worker', 'ses_epic', 'ses_lead']) {
         await accessor.upsertSingleSession(
@@ -388,6 +436,10 @@ describe('project handoff aggregated across sessions (T14958)', () => {
           ),
         );
       }
+    }
+
+    it('keeps an empty full section null', async () => {
+      await clearSeedHandoffs();
       const raw = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
       expect(raw).toMatchObject({ content: null, totalTokens: 0, truncated: false });
     });
@@ -437,6 +489,7 @@ describe('project handoff aggregated across sessions (T14958)', () => {
     });
 
     it('keeps earlier holds and blockers through a later note and distinct orphan heads', async () => {
+      await clearSeedHandoffs();
       const accessor = await getTaskAccessor(root);
       const notes = ['HOLD for a maintainer', 'Blocked on approval', 'Written update'];
       for (const [i, note] of notes.entries())
@@ -479,7 +532,10 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity[0]?.note).toBe('Rerun the checks');
       expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
-      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 15, instructions: 1 });
+      expect(board.continuity.map((row) => row.id)).toEqual(
+        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker']),
+      );
       expect(board.projectHandoff.full).toContain('--full');
       expect(board.continuity.some((row) => row.note === 'Done, no blockers')).toBe(false);
     });
@@ -542,6 +598,7 @@ describe('project handoff aggregated across sessions (T14958)', () => {
     });
 
     it('retains the latest plain note ahead of older actions even after automatic closures', async () => {
+      await clearSeedHandoffs();
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 21; i++) {
         await accessor.upsertSingleSession(

@@ -1905,6 +1905,10 @@ async function readContinuity(
     if (!note && !continuation && !hint) continue;
     const entry: ResumeSessionNote = {
       ...marker(session),
+      ...(session.scope.type !== 'global' && {
+        epicId: session.scope.rootTaskId ?? session.scope.epicId,
+      }),
+      ...(handoff?.lastTask && { lastTask: handoff.lastTask }),
       note,
       continuation,
       ...(recoveredActivity && { recoveredActivity: true }),

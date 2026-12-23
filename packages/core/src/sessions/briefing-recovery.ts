@@ -178,6 +178,8 @@ async function fitHandoff(
     offer(kept.length, {
       key: row.key,
       sessionId: row.sessionId,
+      epicId: row.epicId,
+      lastTask: row.lastTask,
       recoveredActivity: row.recoveredActivity,
       actionPrStatus: row.actionPrStatus,
     });

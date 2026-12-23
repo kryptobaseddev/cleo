@@ -448,6 +448,8 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
 }
 
 type HandoffEvidence = {
+  epicId?: string;
+  lastTask?: string | null;
   note?: string | null;
   continuation?: SessionContinuation | null;
   nextAction?: string | null;
@@ -464,11 +466,20 @@ function evidenceClass(row: HandoffEvidence) {
 
 /** Reserve the newest instruction, then holds, other instructions and activity. @internal */
 export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
-  const newest = rows.find(written);
-  const instruction = rows.find((row) => evidenceClass(row) === 'instructions');
+  const primary = new Map<string, T>();
+  const instructions = new Map<string, T>();
+  for (const row of rows) {
+    const key = row.epicId
+      ? 'epic:' + row.epicId
+      : row.lastTask
+        ? 'task:' + row.lastTask
+        : 'global';
+    if (written(row) && !primary.has(key)) primary.set(key, row);
+    if (evidenceClass(row) === 'instructions' && !instructions.has(key)) instructions.set(key, row);
+  }
+  const reserved = new Set([...primary.values(), ...instructions.values()]);
   const rank = { holds: 1, instructions: 2, activity: 3 };
-  const priority = (row: T) =>
-    row === newest || row === instruction ? 0 : rank[evidenceClass(row)];
+  const priority = (row: T) => (reserved.has(row) ? 0 : rank[evidenceClass(row)]);
   return rows.sort((a, b) => priority(a) - priority(b));
 }
 
@@ -527,7 +538,15 @@ export function selectHandoffWorkstreams(
     }
   }
   // A list of changes alone must not evict an older instruction or hold.
-  if (work.length > limit) prioritizeHandoffs(work);
+  if (work.length > limit) {
+    prioritizeHandoffs(work);
+    // The single-slot preview must still disclose a structured stop.
+    if (limit === 1)
+      work.sort(
+        (a, b) =>
+          Number(!!b.continuation?.blockers.length) - Number(!!a.continuation?.blockers.length),
+      );
+  }
   const selected = new Set(work.slice(0, limit));
   for (const row of activity.values()) {
     if (selected.size === limit) break;
@@ -608,13 +627,19 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
+  const seen = new Set<string>();
   const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
       (a, b) =>
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
-    );
+    )
+    .filter((session) => {
+      if (seen.has(session.id)) return false;
+      seen.add(session.id);
+      return true;
+    });
   return {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
     rows: sessions.map((session) => {
@@ -705,6 +730,7 @@ export async function aggregateProjectHandoff(
     agents.set(session.id, Boolean(session.agentIdentifier || session.agentHandle));
     history.push({
       key,
+      ...(key.startsWith('epic:') && { epicId: key.slice(5) }),
       sessionId: session.id,
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
@@ -731,6 +757,8 @@ export async function aggregateProjectHandoff(
     else if (
       head.sessionId !== row.sessionId &&
       (row.continuation ||
+        row.endedAt > head.endedAt ||
+        (evidenceClass(head) === 'holds' && evidenceClass(row) === 'instructions') ||
         row.nextAction ||
         evidenceClass(row) === 'holds' ||
         (row.key.startsWith('task:') && agents.get(head.sessionId) && agents.get(row.sessionId)))
