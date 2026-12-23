@@ -17,7 +17,9 @@ import type {
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { DocsLineage } from '@cleocode/contracts/operations/docs.js';
-import { eq, inArray } from 'drizzle-orm';
+import { countDistinct, eq, inArray } from 'drizzle-orm';
+import { resolveCleoDir } from '../paths.js';
+import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import {
   conduitAttachments,
   conduitAttachmentVersions,
@@ -269,6 +271,38 @@ export async function attachCurrentDocs(
 const DOC_RRF_K = 60;
 
 /**
+ * Resolve an exact slug through the current identity and successor even when
+ * the index is stale. Restored stores can have only the verified blob copy.
+ * @internal
+ */
+export async function namedTextDoc(root: string, query: string) {
+  const name = query.trim();
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) return null;
+  const lineage = await readDocLineage(root, name);
+  if (!lineage) return null;
+  const { resolveDocRef } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(root, lineage.currentSlug, { quiet: true });
+  if (!ref || (ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus) === 'superseded')
+    return null;
+  const { isTextAttachment } = await import('./docs-fts.js');
+  if (!isTextAttachment(ref.row.attachmentJson)) return null;
+  const bytes = readVerifiedBlobBytes(resolveCleoDir(root), ref.sha256);
+  return bytes ? { ref, bytes } : null;
+}
+
+/** Count the same owned, distinct attachments as listAllInProject without loading the corpus. */
+export async function countOwnedDocs(projectRoot: string, type?: string): Promise<number> {
+  const db = await getDb(projectRoot);
+  const row = await db
+    .select({ total: countDistinct(attachments.id) })
+    .from(attachmentRefs)
+    .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
+    .where(type ? eq(attachments.type, type) : undefined)
+    .get();
+  return row?.total ?? 0;
+}
+
+/**
  * Full-text search of the project's docs as a `memory find` source (T14152).
  * Ranks the docs against the query through the derived FTS5 index
  * (`docs-fts.ts`, BM25, T14197; the n-gram scan of every body is the
@@ -287,6 +321,7 @@ export async function findCurrentDocs(
   query: string,
   limit = 10,
 ): Promise<BrainCompactHit[]> {
+  const named = await namedTextDoc(projectRoot, query);
   // Over-fetch: superseded matches fold into their current doc.
   const { searchDocsFts } = await import('./docs-fts.js');
   let partial = false;
@@ -301,17 +336,17 @@ export async function findCurrentDocs(
       const { hits } = await searchAllProjectDocs(query, { projectRoot, limit: limit * 3 });
       slugs = hits.flatMap((hit) => (hit.slug ? [hit.slug] : []));
     } catch {
-      return [];
+      slugs = [];
     }
   }
+  // The head can be newer than the index, or have no indexable words.
+  if (named) slugs = [query.trim(), ...slugs.filter((slug) => slug !== query.trim())];
   const out: BrainCompactHit[] = [];
   for (const slug of slugs) {
     if (out.length >= limit) break;
-    const lineage = await readDocLineage(projectRoot, slug);
-    if (!lineage) continue;
-    const current = lineage.currentSlug;
-    // Superseded with no successor recorded: nothing current to surface.
-    if (current === slug && lineage.lifecycleStatus === 'superseded') continue;
+    const direct = slug === query.trim() ? named?.ref : undefined;
+    const current = direct?.slug ?? (await readDocLineage(projectRoot, slug))?.currentSlug;
+    if (!current) continue;
     const existing = out.find((h) => h.id === current);
     if (existing) {
       if (current !== slug && existing.replaces === undefined) existing.replaces = slug;
@@ -319,13 +354,13 @@ export async function findCurrentDocs(
     }
     // T14288: the current doc's metadata through its identity.
     const { resolveDocRef } = await import('./slug-rename.js');
-    const ref = await resolveDocRef(projectRoot, current);
+    const ref = direct ?? (await resolveDocRef(projectRoot, current));
     const status = ref ? (ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus) : null;
     if (!ref || status === 'superseded') continue;
     out.push({
       id: current,
       type: 'doc',
-      ...(partial ? { partial: true as const } : {}),
+      ...(partial && current !== named?.ref.slug ? { partial: true as const } : {}),
       title: ref.meta.summary ?? current,
       date: ref.ownRow.createdAt,
       rrfScore: 1 / (out.length + 1 + DOC_RRF_K),

@@ -292,8 +292,8 @@ export interface SessionBriefing {
    */
   resume?: ResumeSummary;
   /**
-   * Agents of this project that show live but look stuck (T14924): no
-   * activity past the threshold with unacked mail, or a wake that failed.
+   * Project agents with unacked mail and prolonged inactivity while held,
+   * or explicit untaken work after a wake, including idle holders (T14956).
    * A `W_STUCK_AGENTS` line in `warnings` names them.
    */
   stuckAgents?: MbxStuckAgent[];
@@ -423,9 +423,7 @@ export async function computeBriefing(
 ): Promise<SessionBriefing> {
   // T15476: these two only wait on subprocesses, so they overlap the store reads
   // below. Each is awaited, and its failure handled, where its section is built.
-  const stuckProbe = import('../orchestrate/agentmbx.js').then((m) =>
-    m.listStuckAgents(projectRoot),
-  );
+  const stuckProbe = import('./resume-intent.js').then((m) => m.briefingStuckAgents(projectRoot));
   stuckProbe.catch(() => undefined);
   const ownerAnchor = hasPotentialOwnerAnchor(projectRoot);
   ownerAnchor.catch(() => undefined);

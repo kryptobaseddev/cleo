@@ -223,21 +223,30 @@ describe('refreshProjectPresence (T13289)', () => {
 
   it('sends to every origin at once, so teardown waits one timeout at most (T13308)', async () => {
     const { otherDevice } = linkTwoOrigins();
-    let inFlight = 0;
-    let most = 0;
+    // Each send probes git (child processes) before its request, so the two
+    // requests start any time apart. Hold every answer until both are open:
+    // sends made one after the other leave one open, and the wait below fails.
+    // Never reject in the stub: the next serial send would open and pass.
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let open = 0;
     const ok = okFetch();
     const fetch = vi.fn(async (input: string, init?: RequestInit) => {
-      inFlight++;
-      most = Math.max(most, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      inFlight--;
+      open++;
+      await held;
       return ok(input, init);
     });
-    expect(await run({ fetch, deviceStore: { list: async () => [otherDevice, device()] } })).toBe(
-      'sent',
-    );
+    const refresh = run({ fetch, deviceStore: { list: async () => [otherDevice, device()] } });
+    try {
+      await vi.waitFor(() => expect(open).toBe(2), { timeout: 20_000 });
+    } finally {
+      release();
+      await refresh;
+    }
+    expect(await refresh).toBe('sent');
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(most).toBe(2);
   });
 
   it('every origin failing is failed, after trying each once', async () => {

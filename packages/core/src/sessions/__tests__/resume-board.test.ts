@@ -1289,7 +1289,7 @@ describe('project anchors beyond recent sessions', () => {
       });
     });
 
-    it('T15477 binds the entire live PR set and checks the saved head, even when local notes do not change', async () => {
+    it('T15477 T15590 binds the entire live PR set and refuses a changed queue even with an unchanged target', async () => {
       const train = await import('../../tasks/merge-train.js');
       const gh = vi.spyOn(train, 'runMergeTrainGh');
       const live = () => readResumeLead(root, false, true);
@@ -1330,15 +1330,32 @@ describe('project anchors beyond recent sessions', () => {
         expect(query).not.toMatch(/body|--cache/);
         feed([second, row]);
         expect(first.actionPrStatus).toBe('verified-open');
-        expect((await live()).recheckCursor).toBe(first.recheckCursor);
+        const reordered = await live();
+        expect(reordered.recheckCursor).toBe(first.recheckCursor);
+        expect(reordered.handoff).toEqual(first.handoff);
         for (const nodes of [
           [row],
           [row, second, { ...row, number: 4010 }],
           [row, { ...second, headRefOid: 'f'.repeat(40) }],
         ]) {
           feed(nodes);
-          expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+          const changed = await live();
+          expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+          expect(changed.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
+          expect(changed.actionPrStatus).toBe('verified-open');
+          expect(changed.handoff).toMatchObject({
+            success: false,
+            error: { code: 'E_VALIDATION', fix: expect.stringMatching(/queue/i) },
+          });
+          expect(changed.handoff).not.toHaveProperty('data');
+          expect(changed.leadTransfer.authorized).toBe(false);
+          expect(changed.roots).toEqual(first.roots);
+          expect(changed).toMatchObject({
+            openPrHeads: [...nodes].sort((a, b) => a.number - b.number),
+          });
+          expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         }
+        expect((await read()).handoff).toEqual(local.handoff);
         feed([row, second], 'other-repo');
         expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
         for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {

@@ -705,6 +705,8 @@ export function rankAndCapFindHits(
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const terms = lessonScores?.size ? lessonTerms(query) : undefined;
   const score = (hit: BrainCompactHit): number => {
+    if (hit.type === 'doc' && (hit.id === query.trim() || hit.replaces === query.trim()))
+      return words.length + 2;
     const title = hit.title.toLowerCase();
     if (hit.partial && terms) {
       const support = lessonScores?.get(hit);
