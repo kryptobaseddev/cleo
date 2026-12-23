@@ -8,15 +8,18 @@
  */
 
 import type { MemoryDecisionRecorder } from '@cleocode/contracts/operations/memory.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
+import {
+  getCurrentConnectionSessionId,
+  isServingConnection,
+} from '../sessions/connection-session-handle.js';
 
 /**
  * Resolve the recorder of the current call.
  *
  * The session is the BOUND one or null: an unbound or ambiguous caller is never
  * attributed to a guessed session, and a failed lookup never blocks the store.
- * A call served for a daemon connection has no agent id here: the environment
- * is the host's, not the caller's.
+ * A call served for a daemon connection has no agent id, and no session unless
+ * the connection named one: the environment is the host's, not the caller's.
  *
  * @param projectRoot - Project root whose sessions are consulted.
  * @param env - Environment naming the caller (defaults to `process.env`).
@@ -28,9 +31,10 @@ export async function resolveDecisionRecorder(
 ): Promise<MemoryDecisionRecorder> {
   const { resolveBoundSessionId } = await import('../store/session-store.js');
   const sessionId = await resolveBoundSessionId(projectRoot, env).catch(() => null);
-  const agentId =
-    getCurrentConnectionSessionId() === null
-      ? (env ?? process.env)['CLEO_AGENT_ID']?.trim() || null
-      : null;
-  return { sessionId, agentId };
+  if (isServingConnection()) {
+    // Without a session row for the connection, the lookup falls back to the host's.
+    const own = sessionId !== null && sessionId === getCurrentConnectionSessionId();
+    return { sessionId: own ? sessionId : null, agentId: null };
+  }
+  return { sessionId, agentId: (env ?? process.env)['CLEO_AGENT_ID']?.trim() || null };
 }

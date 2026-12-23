@@ -43,6 +43,7 @@ export type DecisionGetRow = Pick<
   | 'contextTaskId'
   | 'createdAt'
   | 'supersededBy'
+  | 'invalidAt'
   | 'recorderSessionId'
   | 'recorderAgentId'
 >;
@@ -190,6 +191,7 @@ export async function getGlobalDecision(id: string): Promise<DecisionGetRow | nu
       `SELECT id, decision, rationale, decided_by AS decidedBy,
               confirmation_state AS confirmationState, context_task_id AS contextTaskId,
               created_at AS createdAt, superseded_by AS supersededBy,
+              invalid_at AS invalidAt,
               recorder_session_id AS recorderSessionId, recorder_agent_id AS recorderAgentId
        FROM main.brain_decisions WHERE id = ?`,
     )

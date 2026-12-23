@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { ProjectContext } from '$lib/server/project-context.js';
 import { POST as decisionPOST } from '../decision-store/+server.js';
@@ -81,7 +81,9 @@ const BRAIN_DDL = `
     invalid_at TEXT,
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
-    created_at TEXT
+    created_at TEXT,
+    recorder_session_id TEXT,
+    recorder_agent_id TEXT
   );
   CREATE TABLE brain_patterns (
     id TEXT PRIMARY KEY,
@@ -315,6 +317,27 @@ describe('POST /api/memory/decision-store', () => {
       expect(body.success).toBe(true);
       expect(body.data?.id).toMatch(/^D-/);
     } finally {
+      cleanupCtx(dir);
+    }
+  });
+
+  it('never records the agent that started Studio as the recorder (T15597)', async () => {
+    const { ctx, dir } = makeTmpCtx();
+    vi.stubEnv('CLEO_AGENT_ID', 'studio-starter');
+    try {
+      const ev = event(ctx, 'http://localhost/api/memory/decision-store', 'POST', {
+        decision: 'Use SQLite',
+        rationale: 'Simplicity',
+      });
+      expect((await decisionPOST(asEv<typeof decisionPOST>(ev))).status).toBe(200);
+      const db = new SqliteCtor(ctx.brainDbPath);
+      const row = db
+        .prepare('SELECT recorder_session_id AS s, recorder_agent_id AS a FROM brain_decisions')
+        .get();
+      db.close();
+      expect(row).toEqual({ s: null, a: null });
+    } finally {
+      vi.unstubAllEnvs();
       cleanupCtx(dir);
     }
   });

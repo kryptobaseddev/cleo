@@ -516,6 +516,8 @@ export async function memoryDecisionFind(
  *
  * Reads exactly one store: project and global decisions are numbered
  * separately, so a miss never falls through to the other store's same id.
+ * A retired row (replaced, or invalidated by a sweep) reads as `superseded`;
+ * `supersededBy` is null when nothing replaced it.
  * `recorder.agentId` is a same-user convention, not an attestation (T15383).
  *
  * @param params - Decision id and the store to read (default `project`).
@@ -558,7 +560,8 @@ export async function memoryDecisionGet(
         decision: row.decision,
         rationale: row.rationale,
         decidedBy: row.decidedBy,
-        confirmationState: row.confirmationState,
+        // A replaced or swept row keeps its stored state; it no longer counts as accepted.
+        confirmationState: row.supersededBy || row.invalidAt ? 'superseded' : row.confirmationState,
         linkedTask: row.contextTaskId,
         scope,
         createdAt: toIsoUtc(row.createdAt),

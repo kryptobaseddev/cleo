@@ -26,6 +26,7 @@
  * @wave 1D
  */
 
+import { resolveDecisionRecorder } from '@cleocode/core/memory/decision-recorder.js';
 import { json } from '@sveltejs/kit';
 import { getBrainDb } from '$lib/server/db/connections.js';
 import {
@@ -88,6 +89,9 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     const id = `D-${shortId()}`;
     const createdAt = new Date().toISOString();
     const confidence = 'medium';
+    // An HTTP request names no caller: the server's own environment is that of
+    // whoever started Studio, so it never identifies the recorder (T15597).
+    const recorder = await resolveDecisionRecorder(locals.projectCtx.projectPath, {});
     const altsJson = alternatives ? JSON.stringify(alternatives) : null;
 
     if (hasAlternativesColumn(db)) {
@@ -95,10 +99,11 @@ export const POST: RequestHandler = async ({ locals, request }) => {
         `INSERT INTO brain_decisions
            (id, type, decision, rationale, confidence, alternatives,
             context_epic_id, context_task_id, context_phase,
-            memory_tier, verified, prune_candidate, created_at)
+            memory_tier, verified, prune_candidate, created_at,
+            recorder_session_id, recorder_agent_id)
          VALUES (?, 'owner', ?, ?, ?, ?,
                  ?, ?, ?,
-                 'short', 0, 0, ?)`,
+                 'short', 0, 0, ?, ?, ?)`,
       ).run(
         id,
         decisionR.value,
@@ -109,16 +114,19 @@ export const POST: RequestHandler = async ({ locals, request }) => {
         taskId ?? null,
         contextPhase ?? null,
         createdAt,
+        recorder.sessionId,
+        recorder.agentId,
       );
     } else {
       db.prepare(
         `INSERT INTO brain_decisions
            (id, type, decision, rationale, confidence,
             context_epic_id, context_task_id, context_phase,
-            memory_tier, verified, prune_candidate, created_at)
+            memory_tier, verified, prune_candidate, created_at,
+            recorder_session_id, recorder_agent_id)
          VALUES (?, 'owner', ?, ?, ?,
                  ?, ?, ?,
-                 'short', 0, 0, ?)`,
+                 'short', 0, 0, ?, ?, ?)`,
       ).run(
         id,
         decisionR.value,
@@ -128,6 +136,8 @@ export const POST: RequestHandler = async ({ locals, request }) => {
         taskId ?? null,
         contextPhase ?? null,
         createdAt,
+        recorder.sessionId,
+        recorder.agentId,
       );
     }
 
