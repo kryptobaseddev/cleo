@@ -391,6 +391,7 @@ const handoffCommand = defineCommand({
       note: handoff.note ?? null,
       noteChars: handoff.noteChars ?? (typeof handoff.note === 'string' ? handoff.note.length : 0),
       nextAction: handoff.nextAction ?? null,
+      nextActionTruncation: handoff.nextActionTruncation,
       ...(handoff.nextAction ? { actionPrStatus: 'unknown' } : {}),
       nextActionChars:
         handoff.nextActionChars ??

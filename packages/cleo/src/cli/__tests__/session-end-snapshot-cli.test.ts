@@ -247,7 +247,14 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
         step: 1,
         originalChars: 600,
         limit: 500,
+        count: 1,
         warning: expect.stringContaining('600'),
+      },
+    });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: {
+        nextActionChars: 500,
+        nextActionTruncation: { truncated: true, count: 1, originalChars: 600 },
       },
     });
   }, 60_000);

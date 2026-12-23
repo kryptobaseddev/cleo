@@ -213,11 +213,12 @@ export async function computeHandoff(
   const continuation = normalizeContinuation(options.continuation);
   const steps = options.continuation?.nextActions;
   const clipped = Array.isArray(steps)
-    ? steps.findIndex(
-        (step) => typeof step === 'string' && step.trim().length > CONTINUATION_MAX_CHARS,
-      )
-    : -1;
-  const originalChars = clipped < 0 ? 0 : steps?.[clipped]?.trim().length;
+    ? steps.flatMap((step, i) => {
+        const originalChars = typeof step === 'string' ? step.trim().length : 0;
+        return originalChars > CONTINUATION_MAX_CHARS ? [{ step: i + 1, originalChars }] : [];
+      })
+    : [];
+  const first = clipped[0];
   const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
     // Compact, as every other caller stores it: the full report put 2.5 MB in
@@ -240,13 +241,13 @@ export async function computeHandoff(
     noteChars: options.note?.length ?? 0,
     nextAction,
     nextActionChars: nextAction?.length ?? 0,
-    ...(originalChars && {
+    ...(first && {
       nextActionTruncation: {
         truncated: true,
-        step: clipped + 1,
-        originalChars,
+        ...first,
+        count: clipped.length,
         limit: CONTINUATION_MAX_CHARS,
-        warning: `Step ${clipped + 1} was shortened from ${originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the original before acting.`,
+        warning: `Shortened ${clipped.length} action(s). Step ${first.step} went from ${first.originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the originals before acting.`,
       },
     }),
     // T14959: emitted unconditionally, like `note`; null when none was given.

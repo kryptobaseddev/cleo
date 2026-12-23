@@ -705,6 +705,8 @@ export interface SessionEndResult {
   /** First action clipped in the ordered list, with its one-based input position. */
   nextActionTruncation?: {
     truncated: true;
+    /** Total clipped steps. Absent from older receipts. */
+    count?: number;
     step: number;
     originalChars: number;
     limit: number;

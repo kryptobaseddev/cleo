@@ -172,14 +172,19 @@ describe('computeHandoff scope resolution', () => {
     const handoff = await computeHandoff('/fake/project', {
       sessionId: 'session-test-1',
       nextAction: first,
-      continuation: { nextActions: [first, 'Second'] },
+      continuation: { nextActions: [first, 'Second', 'y'.repeat(501)] },
     });
-    expect(handoff.continuation?.nextActions).toEqual([first.slice(0, 500), 'Second']);
+    expect(handoff.continuation?.nextActions).toEqual([
+      first.slice(0, 500),
+      'Second',
+      'y'.repeat(500),
+    ]);
     expect(handoff.nextAction).toBe(handoff.continuation?.nextActions[0]);
     expect(handoff.nextActionChars).toBe(500);
     expect(handoff.nextActionTruncation).toMatchObject({
       truncated: true,
       step: 1,
+      count: 2,
       originalChars: 600,
       limit: 500,
       warning: expect.stringContaining('600'),
