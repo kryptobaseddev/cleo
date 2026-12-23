@@ -11,7 +11,7 @@ Every task/v1 operation maps to one canonical CLEO operation and one reverse pro
 
 Intent, applied and refused results use stable sender, task and sequence identities. Generic cleo-rpc single-use grants and confirm tickets are consumed in the project store before dispatch. Final responses replay after restart. A different operation with a consumed grant is refused without another dispatch, and an unresolved pending outcome fails closed. A keyless redelivery after restart is refused before dispatch, so an authorized mutation applies exactly once.
 
-The Nexus mutation grant rides only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field. It is never read from relay-readable envelope metadata and has no metadata fallback. AgentMBX PR #561 supplies the parser; all 45 task/v1 tests pass against its merged source as well as the default fixture.
+The Nexus mutation grant rides only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field. It is never read from relay-readable envelope metadata and has no metadata fallback. AgentMBX PR #561 supplies the parser; all 47 task/v1 tests pass against its merged source as well as the default fixture.
 
 ## Crash and queue recovery
 
@@ -23,6 +23,6 @@ A task-pending row remains unacknowledged while later mail continues through the
 
 ## Verification and open evidence
 
-The implementation is draft PR #3436. There are 781 passing focused contract, runtime, store and dispatch tests, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock and active-holder decomposition. The full workspace build passes. Architecture is 44/45 with only the established Gate 39 startup-budget failures.
+The implementation is draft PR #3436. There are 933 passing focused contract, runtime, store and dispatch tests across 15 files, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock and active-holder decomposition. The full workspace build passes. Architecture is 45/45.
 
-Independent AgentMBX and CLEO security verdicts remain pending. Two-harness adversarial proof and a real two-host cloud/edge run remain open.
+Independent AgentMBX and CLEO security verdicts remain pending. Four-harness adversarial proof passes on Claude Code, OpenCode, Codex and Kimi; a real two-host cloud/edge run remains open.
