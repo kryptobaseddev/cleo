@@ -2577,7 +2577,7 @@ export type QueryMemoryFindData = {
          */
         lessons?: boolean;
         /**
-         * Include project full-text fallback matches after stronger matches, marked partial
+         * Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.
          */
         includePartial?: boolean;
         /**

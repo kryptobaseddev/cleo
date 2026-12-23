@@ -40,7 +40,7 @@ export type MemoryScope = 'project' | 'global';
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BrainCompactHit {
-  /** Only a disjunctive project full-text match, without independent graph or vector support. */
+  /** Partial lexical evidence, including a disjunctive full-text hit or a suggested lesson. */
   partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
   matchedHistoricalIds?: string[];
