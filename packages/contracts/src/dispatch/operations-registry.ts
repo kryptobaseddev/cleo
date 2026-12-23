@@ -1263,6 +1263,13 @@ export const OPERATIONS: OperationDef[] = [
           'Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.',
       },
       {
+        name: 'workers',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.',
+      },
+      {
         name: 'jobs',
         type: 'boolean',
         required: false,

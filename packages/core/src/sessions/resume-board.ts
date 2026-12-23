@@ -935,19 +935,31 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     return { ...projected, recheckCursor };
   };
   const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
+    // An optional discovery hint must never evict a note, PR head or cursor.
+    const hint = <T extends object>(board: T) => {
+      const expanded = {
+        ...board,
+        localOrca: {
+          cli: 'cleo session board --workers',
+          mcp: 'cleo_session_board',
+          params: { workers: true },
+        },
+      };
+      return fits(expanded) ? expanded : board;
+    };
     if (live) {
       const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
-      if (fits(listed)) return listed;
+      if (fits(listed)) return hint(listed);
       // Prefer exact live revisions to optional titles. Keep the original
       // titles if even that cannot fit the entire list. Never trim a note.
       if (visibleRoots.some((row) => row.title !== undefined)) {
         const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
         const compact = { ...bind(handoff, terse, true), openPrHeads: live.nodes };
-        if (fits(compact)) return compact;
+        if (fits(compact)) return hint(compact);
       }
     }
     const board = bind(handoff, visibleRoots);
-    return fits(board) ? board : null;
+    return fits(board) ? hint(board) : null;
   };
   const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
   if (live && typed.success) {

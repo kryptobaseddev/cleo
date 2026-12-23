@@ -461,9 +461,13 @@ const boardCommand = defineCommand({
         ...(negatedFlag(args, 'prs') ? { prs: false } : args.prs === true ? { prs: true } : {}),
         ...(negatedFlag(args, 'mbx') ? { mbx: false } : args.mbx === true ? { mbx: true } : {}),
         ...(args.jobs === true && { jobs: true }),
+        ...(args.workers === true && { workers: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || args.lead === true || allowsCompactProjection()) && {
+          (args.jobs === true ||
+            args.lead === true ||
+            args.workers === true ||
+            allowsCompactProjection()) && {
             compact: true,
           }),
       },
@@ -1202,6 +1206,11 @@ export const sessionCommand = defineCommand({
       ...boardCommand,
       args: {
         ...(await import('./resume.js')).resumeCommand.args,
+        workers: {
+          type: 'boolean' as const,
+          description:
+            'Check active local Orca dispatches for this project. Use alone or with the worker recheck cursor. Inspect coverage before relying on an empty list.',
+        },
         prs: {
           type: 'boolean' as const,
           description: 'With --lead, check open GitHub PR heads and include them in the cursor.',
