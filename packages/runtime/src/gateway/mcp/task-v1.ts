@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import type {
@@ -174,6 +175,8 @@ export interface TaskV1ReplayStore {
   } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Read the retained claim epoch for an unrecoverable applied result. */
+  getTaskEpoch?(taskId: string): Promise<number | null>;
   /** Refresh one live listener's pending heartbeat. */
   heartbeat(key: string, ownerId: string, heartbeatAt: string): Promise<void>;
   /** Finalize a stale unapplied operation only if its owner and marker are unchanged. */
@@ -191,6 +194,15 @@ export interface TaskV1ReplayStore {
   begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
   put(result: TaskV1StoredResult): Promise<void>;
+  /** Persist a result inside the outbox's SQLite transaction. */
+  putAtomic(native: DatabaseSync | null, result: TaskV1StoredResult): void;
+  /** Finalize a stale result inside the outbox's SQLite transaction. */
+  refuseStaleAtomic(
+    native: DatabaseSync | null,
+    result: TaskV1StoredResult,
+    ownerId: string | null,
+    ownerHeartbeatAt: string | null,
+  ): boolean;
 }
 
 /** Construction for {@link createTaskV1RpcAdapter}. */
@@ -278,10 +290,10 @@ function resultCode(response: CleoRpcResponse): string {
   return response.response.error?.code ?? 'E_TASK_DISPATCH_FAILED';
 }
 
-function resultMessage(response: CleoRpcResponse): string {
+function resultMessage(response: CleoRpcResponse, taskId: string): string {
   if (response.status === 'ok') {
     return response.response.success
-      ? 'CLEO applied the operation, but its result is unrecoverable; inspect the ledger before retrying'
+      ? `CLEO applied the operation, but its result is unrecoverable; inspect with cleo show ${taskId} --full before retrying`
       : (response.response.error?.message ?? 'CLEO operation failed');
   }
   if (response.status === 'ask') return 'CLEO requires a delegated mutation grant';
@@ -824,6 +836,8 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       }
       const key = operationKey(task, actor, input.auth.senderKeyId, expectedTaskProject);
       const fingerprint = operationFingerprint(task, actor, input.auth.senderKeyId);
+      const replayStore = options.replayStore;
+      let pending: TaskV1StoredResult | undefined;
       const replyFor = (result: Omit<TaskV1Meta, 'v'>, message?: string): TaskV1RpcReply => ({
         body: message ?? (result.code === undefined ? 'CLEO claim applied' : result.code),
         metadata: codec.buildMetadata(result),
@@ -835,27 +849,74 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       const deliver = async (
         result: Omit<TaskV1Meta, 'v'>,
         message?: string,
+        staleOwner?: { ownerId: string | null; ownerHeartbeatAt: string | null },
+        persistReplay = true,
       ): Promise<TaskV1RpcReply> => {
         const { project: _project, ...withoutProject } = result;
-        const entry = await options.outbox.enqueue({
-          requestId: `${id}\0${fingerprint}`,
-          sender: options.as ?? 'cleo-rpc',
-          taskId: task.task,
-          resultForSeq: (seq) =>
-            replyFor(
-              {
-                ...withoutProject,
-                seq,
-                ...(options.taskProject === undefined ? {} : { project: options.taskProject }),
-              },
-              message,
-            ),
-        });
-        outboxRequests.set(entry.result, entry.requestId);
-        return entry.result;
+        try {
+          const entry = await options.outbox.enqueue({
+            requestId: `${id}\0${fingerprint}${result.code === 'E_TASK_AUTHORIZATION_REQUIRED' ? '\0authorization' : ''}`,
+            sender: options.as ?? 'cleo-rpc',
+            taskId: task.task,
+            resultForSeq: (seq) =>
+              replyFor(
+                {
+                  ...withoutProject,
+                  seq,
+                  ...(options.taskProject === undefined ? {} : { project: options.taskProject }),
+                },
+                message,
+              ),
+            commit: (native, stored) => {
+              const code = stored.metadata.task.code;
+              if (
+                !persistReplay ||
+                !replayStore ||
+                !pending ||
+                pending.grantJti.length === 0 ||
+                code === 'E_TASK_AUTHORIZATION_REQUIRED'
+              )
+                return;
+              const next = { ...pending, result: stored, updatedAt: new Date().toISOString() };
+              if (staleOwner) {
+                const finalized = replayStore.refuseStaleAtomic(
+                  native,
+                  next,
+                  staleOwner.ownerId,
+                  staleOwner.ownerHeartbeatAt,
+                );
+                if (!finalized) throw new TaskV1PendingError();
+                return;
+              }
+              replayStore.putAtomic(native, next);
+            },
+          });
+          outboxRequests.set(entry.result, entry.requestId);
+          return entry.result;
+        } catch (error) {
+          const code = replayRefusalCode(error);
+          if (code) {
+            return deliver(commonResult(task, 'refused', code), undefined, undefined, false);
+          }
+          throw error;
+        }
       };
-      const respond = (stage: 'applied' | 'refused', code?: string, message?: string) =>
-        deliver(commonResult(task, stage, code), message);
+      const respond = (
+        stage: 'applied' | 'refused',
+        code?: string,
+        message?: string,
+        staleOwner?: { ownerId: string | null; ownerHeartbeatAt: string | null },
+        epoch?: number,
+      ) =>
+        deliver(
+          { ...commonResult(task, stage, code), ...(epoch === undefined ? {} : { epoch }) },
+          message,
+          staleOwner,
+        );
+      const appliedEpoch = async (): Promise<number | undefined> =>
+        replayStore?.getTaskEpoch
+          ? ((await replayStore.getTaskEpoch(task.task)) ?? task.epoch)
+          : task.epoch;
       if (task.stage !== 'intent') return null;
       if (task.project !== undefined && task.project !== expectedTaskProject) {
         return respond('refused', 'E_PROJECT_MISMATCH');
@@ -877,7 +938,6 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           idempotencyKey: codec.idempotencyKey(result),
         };
       }
-      const replayStore = options.replayStore;
       const expiresAt = task.expires_at ?? '';
       const expiryMs = Date.parse(expiresAt);
       if (!Number.isFinite(expiryMs)) return respond('refused', 'E_TASK_INTENT_INVALID');
@@ -904,7 +964,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         },
       };
       const now = new Date().toISOString();
-      const pending: TaskV1StoredResult = {
+      pending = {
         key,
         fingerprint,
         grantJti: '',
@@ -915,14 +975,13 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         ownerId,
         ownerHeartbeatAt: now,
       };
-      const replayRefusal = (error: unknown): Promise<TaskV1RpcReply> | null => {
+      const replayRefusalCode = (
+        error: unknown,
+      ): 'E_TASK_AUTHORIZATION_REQUIRED' | 'E_TASK_IDEMPOTENCY_CONFLICT' | null => {
         if (!isRecord(error) || error.code !== ExitCode.VERSION_CONFLICT) return null;
-        return respond(
-          'refused',
-          error.codeName === 'E_TASK_AUTHORIZATION_REQUIRED'
-            ? 'E_TASK_AUTHORIZATION_REQUIRED'
-            : 'E_TASK_IDEMPOTENCY_CONFLICT',
-        );
+        return error.codeName === 'E_TASK_AUTHORIZATION_REQUIRED'
+          ? 'E_TASK_AUTHORIZATION_REQUIRED'
+          : 'E_TASK_IDEMPOTENCY_CONFLICT';
       };
       const finalize = async (response: CleoRpcResponse): Promise<TaskV1RpcReply> => {
         const applied = appliedResult(task, response, actor);
@@ -934,25 +993,14 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
               : `CLEO ${task.op} applied`,
           );
         }
+        const code = resultCode(response);
         return deliver(
-          commonResult(task, 'refused', resultCode(response)),
-          resultMessage(response),
+          {
+            ...commonResult(task, 'refused', code),
+            ...(code === 'E_TASK_RESULT_UNRECOVERABLE' ? { epoch: await appliedEpoch() } : {}),
+          },
+          resultMessage(response, task.task),
         );
-      };
-      const persistFinal = async (reply: TaskV1RpcReply): Promise<TaskV1RpcReply> => {
-        if (!replayStore) return reply;
-        try {
-          await replayStore.put({
-            ...pending,
-            result: reply,
-            updatedAt: new Date().toISOString(),
-          });
-          return reply;
-        } catch (error) {
-          const refusal = replayRefusal(error);
-          if (refusal) return refusal;
-          throw error;
-        }
       };
       const reconcile = async (cached: {
         fingerprint: string;
@@ -969,6 +1017,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           cached.result.metadata.task.stage !== 'refused' ||
           cached.result.metadata.task.code !== 'E_TASK_IN_PROGRESS'
         ) {
+          outboxRequests.set(cached.result, `${id}\0${fingerprint}`);
           return cached.result;
         }
         if (!replayStore) throw new TaskV1PendingError();
@@ -983,7 +1032,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           const response = await withLedgerEffect(key, () =>
             withoutTaskV1Projection(() => handler.handle(request, input.auth)),
           );
-          return persistFinal(await finalize(response));
+          return finalize(response);
         }
         if (!recovered) {
           const heartbeatAt = cached.ownerHeartbeatAt ?? cached.createdAt;
@@ -991,21 +1040,18 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           const stale =
             !Number.isFinite(heartbeatMs) || Date.now() - heartbeatMs >= ownerStaleAfterMs;
           if (!cached.ledgerApplied && stale) {
-            const refusal = await respond('refused', 'E_TASK_NOT_APPLIED');
-            const finalized = await replayStore.refuseStale(
-              { ...pending, result: refusal, updatedAt: new Date().toISOString() },
-              cached.ownerId,
-              cached.ownerHeartbeatAt,
-            );
-            if (finalized) return refusal;
+            return respond('refused', 'E_TASK_NOT_APPLIED', undefined, {
+              ownerId: cached.ownerId,
+              ownerHeartbeatAt: cached.ownerHeartbeatAt,
+            });
           }
           if (cached.ledgerApplied) {
-            return persistFinal(
-              await respond(
-                'refused',
-                'E_TASK_RESULT_UNRECOVERABLE',
-                'CLEO applied the operation, but its result is unrecoverable; inspect the ledger before retrying',
-              ),
+            return respond(
+              'refused',
+              'E_TASK_RESULT_UNRECOVERABLE',
+              `CLEO applied the operation, but its result is unrecoverable; inspect with cleo show ${task.task} --full before retrying`,
+              undefined,
+              await appliedEpoch(),
             );
           }
           throw new TaskV1PendingError();
@@ -1031,8 +1077,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
             ...(recovered.error ? { error: recovered.error } : {}),
           },
         };
-        const reply = await finalize(response);
-        return persistFinal(reply);
+        return finalize(response);
       };
       if (replayStore) {
         const cached = await replayStore.get(key);
@@ -1075,8 +1120,8 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
             throw new TaskV1PendingError();
           }
         } catch (error) {
-          const refusal = replayRefusal(error);
-          if (refusal) return refusal;
+          const code = replayRefusalCode(error);
+          if (code) return respond('refused', code);
           throw error;
         }
       }
@@ -1095,8 +1140,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         const response = await withLedgerEffect(key, () =>
           withoutTaskV1Projection(() => handler.handle(request, input.auth)),
         );
-        const reply = await persistFinal(await finalize(response));
-        return reply;
+        return finalize(response);
       } finally {
         if (heartbeat) clearInterval(heartbeat);
       }

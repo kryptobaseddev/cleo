@@ -119,6 +119,23 @@ describe('task/v1 durable operation results', () => {
     expect((await store.get(stored.key))?.result).toEqual(stored.result);
   });
 
+  it('finalizes a pending result once and preserves the first terminal result', async () => {
+    const store = createTaskV1ReplayStore(env.tempDir);
+    const pending = pendingResult();
+    const terminal = storedResult({ updatedAt: '2026-12-22T00:00:01.000Z' });
+    await store.begin(pending);
+    await store.put(terminal);
+    await store.put(terminal);
+    await expect(
+      store.put({
+        ...terminal,
+        updatedAt: '2026-12-22T00:00:02.000Z',
+        result: { ...terminal.result, body: 'replacement must not persist' },
+      }),
+    ).rejects.toMatchObject({ code: 23 });
+    expect((await store.get(terminal.key))?.result).toEqual(terminal.result);
+  });
+
   it('heartbeats a pending owner and atomically refuses a stale unapplied operation', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
     const base = storedResult();

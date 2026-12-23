@@ -58,9 +58,32 @@ describe('task/v1 local outbound store', () => {
         })
       ).result.metadata.task.seq,
     ).toBe(1);
+    const replay = await store.enqueue({ ...input, resultForSeq: (seq) => result('T101', seq) });
+    expect(replay).toEqual(first);
+  });
+
+  it('rolls back the outbox entry and its sequence when the paired write fails', async () => {
+    const store = createTaskV1Outbox(env.tempDir);
+    const input = {
+      requestId: 'req-rollback',
+      sender: 'cleo-rpc',
+      taskId: 'T100',
+      resultForSeq: (seq: number) => result('T100', seq),
+    };
     await expect(
-      store.enqueue({ ...input, resultForSeq: (seq) => result('T101', seq) }),
-    ).rejects.toMatchObject({ codeName: 'E_TASK_IDEMPOTENCY_CONFLICT' });
+      store.enqueue({
+        ...input,
+        commit: () => {
+          throw new Error('simulated replay failure');
+        },
+      }),
+    ).rejects.toThrow('simulated replay failure');
+    expect(await store.pending('cleo-rpc')).toEqual([]);
+    const retry = await store.enqueue(input);
+    expect(retry.result.metadata.task.seq).toBe(1);
+    expect((await store.pending('cleo-rpc')).map((entry) => entry.requestId)).toEqual([
+      'req-rollback',
+    ]);
   });
 
   it('preserves every sequence under concurrent enqueue calls', async () => {

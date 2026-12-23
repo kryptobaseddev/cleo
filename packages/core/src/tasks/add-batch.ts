@@ -199,17 +199,17 @@ export async function addBatchTasks(
   const results: AddTaskResult[] = [];
 
   await dataAccessor.transaction(async () => {
-    if (opts.expectedEpoch !== undefined && defaultParent) {
+    if (defaultParent) {
       const parent = await dataAccessor.loadSingleTask(defaultParent);
       const claim = parent?.claim
         ? {
             sessionId: await resolveBoundSessionId(cwd),
-            mode: 'release' as const,
+            mode: 'acquire' as const,
             now: new Date().toISOString(),
             expectedEpoch: opts.expectedEpoch,
           }
         : undefined;
-      // @sync-side-effect task.claim.stale-epoch the parent generation and any active holder are checked before any child is created
+      // @sync-side-effect task.claim.stale-epoch the parent generation is checked and advanced before any child is created
       await dataAccessor.updateTaskFields(
         defaultParent,
         {},

@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import type {
   TaskV1BodyContent,
@@ -8,7 +9,7 @@ import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { createTestDb, makeTasks } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { bindTasksDomain, getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
-import type { TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
+import { createTaskV1Outbox, type TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
 import { describe, expect, it } from 'vitest';
 import {
   type CleoRpcMutationGrant,
@@ -131,6 +132,33 @@ function grantBody(
   return `${summary}${summary ? '\n' : ''}~~~task-body/v1\n${JSON.stringify({ mutation_grant: token })}\n~~~`;
 }
 
+function asPending(result: TaskV1ResultMessage): TaskV1ResultMessage {
+  return {
+    ...result,
+    metadata: {
+      ...result.metadata,
+      task: { ...result.metadata.task, stage: 'refused', code: 'E_TASK_IN_PROGRESS' },
+    },
+  };
+}
+
+function resetMemoryReplayRows(rows: Map<string, TaskV1StoredResult>): void {
+  for (const [key, row] of rows) rows.set(key, { ...row, result: asPending(row.result) });
+}
+
+function resetNativeReplayRows(native: DatabaseSync): void {
+  native.prepare('DELETE FROM tasks_task_v1_outbox').run();
+  const rows = native
+    .prepare('SELECT key, response_json FROM tasks_task_operation_results')
+    .all() as Array<{ key: string; response_json: string }>;
+  for (const row of rows) {
+    const pending = asPending(JSON.parse(row.response_json) as TaskV1ResultMessage);
+    native
+      .prepare('UPDATE tasks_task_operation_results SET response_json = ? WHERE key = ?')
+      .run(JSON.stringify(pending), row.key);
+  }
+}
+
 function gatewayWith(
   result: (req: DispatchRequest) => DispatchResponse | Promise<DispatchResponse>,
 ) {
@@ -203,17 +231,15 @@ function claimed(req: DispatchRequest): DispatchResponse {
   };
 }
 
-function memoryOutbox(): TaskV1Outbox {
+function memoryOutbox(): TaskV1Outbox & { clear: () => void } {
   const entries = new Map<string, { result: TaskV1ResultMessage; sentMessageId: string | null }>();
   const sequences = new Map<string, number>();
   return {
+    clear: () => entries.clear(),
     enqueue: async (input) => {
       const existing = entries.get(input.requestId);
       if (existing) {
-        const expected = input.resultForSeq(existing.result.metadata.task.seq);
-        if (JSON.stringify(existing.result) !== JSON.stringify(expected)) {
-          throw new Error('task/v1 outbox request conflict');
-        }
+        input.commit?.(null, existing.result);
         return { requestId: input.requestId, ...existing };
       }
       const sequenceKey = `${input.sender}\0${input.taskId}`;
@@ -221,6 +247,7 @@ function memoryOutbox(): TaskV1Outbox {
       sequences.set(sequenceKey, seq);
       const entry = { result: input.resultForSeq(seq), sentMessageId: null };
       entries.set(input.requestId, entry);
+      input.commit?.(null, entry.result);
       return { requestId: input.requestId, ...entry };
     },
     markSent: async (requestId, messageId) => {
@@ -231,6 +258,24 @@ function memoryOutbox(): TaskV1Outbox {
       [...entries.entries()]
         .filter(([, entry]) => entry.sentMessageId === null)
         .map(([requestId, entry]) => ({ requestId, ...entry })),
+  };
+}
+
+function crashAfterCommit(outbox: TaskV1Outbox): void {
+  const enqueue = outbox.enqueue;
+  let fail = true;
+  outbox.enqueue = async (input) => {
+    try {
+      const entry = await enqueue(input);
+      if (fail) {
+        fail = false;
+        throw new Error('simulated crash before final put');
+      }
+      return entry;
+    } catch (error) {
+      fail = false;
+      throw error;
+    }
   };
 }
 
@@ -375,6 +420,31 @@ function memoryReplayStore(failFinalPut = false) {
       rows.set(result.key, result);
       return 'started' as const;
     },
+    putAtomic: (_native, result) => {
+      if (failNextPut) {
+        failNextPut = false;
+        throw new Error('simulated crash before final put');
+      }
+      const existing = rows.get(result.key);
+      if (existing && existing.fingerprint !== result.fingerprint) {
+        throw Object.assign(new Error('idempotency conflict'), { code: 23 });
+      }
+      rows.set(result.key, result);
+    },
+    refuseStaleAtomic: (_native, result, ownerId, ownerHeartbeatAt) => {
+      const row = rows.get(result.key);
+      if (
+        !row ||
+        row.fingerprint !== result.fingerprint ||
+        row.result.metadata.task.code !== 'E_TASK_IN_PROGRESS' ||
+        (row.ownerId ?? null) !== ownerId ||
+        (row.ownerHeartbeatAt ?? null) !== ownerHeartbeatAt
+      ) {
+        return false;
+      }
+      rows.set(result.key, result);
+      return true;
+    },
     put: async (result) => {
       if (failNextPut) {
         failNextPut = false;
@@ -436,7 +506,7 @@ describe('task/v1 claim mapping', () => {
   });
 
   it('replays one durable result after an adapter restart with one gateway call', async () => {
-    const { store } = memoryReplayStore();
+    const { rows, store } = memoryReplayStore();
     const first = adapterFor(success, store);
     const input = {
       envelope: envelope(intent()),
@@ -444,6 +514,7 @@ describe('task/v1 claim mapping', () => {
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     expect((await first.adapter.handle(input))?.metadata.task.stage).toBe('applied');
+    expect([...rows.values()][0]?.result.metadata.task.stage).toBe('applied');
     const restarted = adapterFor(success, store);
     expect((await restarted.adapter.handle(input))?.metadata.task.stage).toBe('applied');
     expect(first.calls).toHaveLength(1);
@@ -451,8 +522,10 @@ describe('task/v1 claim mapping', () => {
   });
 
   it('keeps a crash pending, then recovers the ledger result without dispatching again', async () => {
-    const { store, ledger } = memoryReplayStore(true);
-    const first = adapterFor(success, store);
+    const { rows, store, ledger } = memoryReplayStore(true);
+    const outbox = memoryOutbox();
+    crashAfterCommit(outbox);
+    const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
     const input = {
       envelope: envelope(intent()),
       body: grantBody(intent()),
@@ -460,7 +533,9 @@ describe('task/v1 claim mapping', () => {
     };
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
     expect(first.calls).toHaveLength(1);
-    const restarted = adapterFor(success, store);
+    outbox.clear();
+    resetMemoryReplayRows(rows);
+    const restarted = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
     await expect(restarted.adapter.handle(input)).rejects.toBeInstanceOf(TaskV1PendingError);
     expect(restarted.calls).toHaveLength(0);
     const canonicalRequest: DispatchRequest = {
@@ -507,7 +582,9 @@ describe('task/v1 claim mapping', () => {
   ])('recovers $name using the original pending timestamp', async ({ task, data }) => {
     const { store, rows, ledger } = memoryReplayStore(true);
     const result = withData(data);
-    const first = adapterFor(result, store);
+    const outbox = memoryOutbox();
+    crashAfterCommit(outbox);
+    const first = adapterFor(result, store, undefined, 'proj-a', undefined, outbox);
     const input = {
       envelope: envelope(task),
       body:
@@ -522,6 +599,8 @@ describe('task/v1 claim mapping', () => {
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    outbox.clear();
+    resetMemoryReplayRows(rows);
     const pending = [...rows.values()][0];
     if (!pending) throw new Error('pending operation was not stored');
     const createdAt = pending.createdAt;
@@ -542,7 +621,7 @@ describe('task/v1 claim mapping', () => {
       }),
     );
 
-    const restarted = adapterFor(result, store);
+    const restarted = adapterFor(result, store, undefined, 'proj-a', undefined, outbox);
     expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
       op: task.op,
       stage: 'applied',
@@ -554,16 +633,9 @@ describe('task/v1 claim mapping', () => {
     const env = await createTestDb();
     try {
       const store = createTaskV1ReplayStore(env.tempDir);
-      const originalPut = store.put;
-      let fail = true;
-      store.put = async (result) => {
-        if (fail) {
-          fail = false;
-          throw new Error('simulated crash before final put');
-        }
-        return originalPut(result);
-      };
-      const first = adapterFor(success, store);
+      const outbox = createTaskV1Outbox(env.tempDir);
+      crashAfterCommit(outbox);
+      const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
       const input = {
         envelope: envelope(intent()),
         body: grantBody(intent()),
@@ -575,6 +647,7 @@ describe('task/v1 claim mapping', () => {
       );
       const native = getNativeTasksDb(env.tempDir);
       if (!native) throw new Error('test database is not open');
+      resetNativeReplayRows(native);
       native
         .prepare(
           "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z'",
@@ -606,9 +679,16 @@ describe('task/v1 claim mapping', () => {
           1,
         );
 
-      const restarted = adapterFor(success, store, undefined, 'proj-a', () => {
-        throw new Error('expired applied replay must not reverify the grant');
-      });
+      const restarted = adapterFor(
+        success,
+        store,
+        undefined,
+        'proj-a',
+        () => {
+          throw new Error('expired applied replay must not reverify the grant');
+        },
+        outbox,
+      );
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         op: 'claim',
         stage: 'applied',
@@ -651,24 +731,24 @@ describe('task/v1 claim mapping', () => {
           .run();
       }
       const store = createTaskV1ReplayStore(env.tempDir);
-      const originalPut = store.put;
-      let fail = true;
-      store.put = async (result) => {
-        if (fail) {
-          fail = false;
-          throw new Error('simulated crash before final put');
-        }
-        return originalPut(result);
-      };
-      const first = adapterFor(async (request) => {
-        const lease = await env.accessor.claimTask('T100', {
-          sessionId: 'ses-worker',
-          agentId: 'worker@host-a',
-          mode,
-        });
-        if (!lease) throw new Error(`${op} did not commit`);
-        return withData({ taskId: 'T100', agentId: lease.agentId, claim: lease })(request);
-      }, store);
+      const outbox = createTaskV1Outbox(env.tempDir);
+      crashAfterCommit(outbox);
+      const first = adapterFor(
+        async (request) => {
+          const lease = await env.accessor.claimTask('T100', {
+            sessionId: 'ses-worker',
+            agentId: 'worker@host-a',
+            mode,
+          });
+          if (!lease) throw new Error(`${op} did not commit`);
+          return withData({ taskId: 'T100', agentId: lease.agentId, claim: lease })(request);
+        },
+        store,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
       const task = intent(
         op === 'claim' ? { mode, epoch: 1 } : { op, epoch: 1, state: 'testing', pct: 50 },
       );
@@ -678,6 +758,8 @@ describe('task/v1 claim mapping', () => {
         auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
       };
       await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+      const { native } = await bindTasksDomain(env.tempDir);
+      resetNativeReplayRows(native);
       if (mode === 'acquire') {
         expect(
           await env.accessor.unclaimTask('T100', { sessionId: 'ses-worker', force: true }),
@@ -692,9 +774,16 @@ describe('task/v1 claim mapping', () => {
       }
       vi.spyOn(Date, 'now').mockReturnValue(Date.parse(task.expires_at ?? '') + 1000);
 
-      const restarted = adapterFor(success, store, undefined, 'proj-a', () => {
-        throw new Error('expired applied replay must not reverify the grant');
-      });
+      const restarted = adapterFor(
+        success,
+        store,
+        undefined,
+        'proj-a',
+        () => {
+          throw new Error('expired applied replay must not reverify the grant');
+        },
+        outbox,
+      );
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         op,
         stage: 'applied',
@@ -709,27 +798,36 @@ describe('task/v1 claim mapping', () => {
   });
 
   it('terminates an applied operation when no receipt can be recovered', async () => {
-    const { store } = memoryReplayStore(true);
-    const first = adapterFor(success, store);
-    const task = intent({ epoch: 1 });
-    const input = {
-      envelope: envelope(task),
-      body: grantBody(task),
-      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
-    };
-    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
-    const get = store.get;
-    store.get = async (key) => {
-      const cached = await get(key);
-      return cached ? { ...cached, ledgerApplied: true } : null;
-    };
-    const restarted = adapterFor(success, store);
-    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
-      stage: 'refused',
-      code: 'E_TASK_RESULT_UNRECOVERABLE',
-      epoch: 1,
-    });
-    expect(restarted.calls).toHaveLength(0);
+    const env = await createTestDb();
+    try {
+      const { store } = memoryReplayStore(true);
+      const outbox = createTaskV1Outbox(env.tempDir);
+      crashAfterCommit(outbox);
+      const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
+      const task = intent({ epoch: 1 });
+      const input = {
+        envelope: envelope(task),
+        body: grantBody(task),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      };
+      await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+      const { native } = await bindTasksDomain(env.tempDir);
+      resetNativeReplayRows(native);
+      const get = store.get;
+      store.get = async (key) => {
+        const cached = await get(key);
+        return cached ? { ...cached, result: asPending(cached.result), ledgerApplied: true } : null;
+      };
+      const restarted = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
+      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+        stage: 'refused',
+        code: 'E_TASK_RESULT_UNRECOVERABLE',
+        epoch: 1,
+      });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
   });
 
   it('terminates a recovered decompose when its child was renamed', async () => {
@@ -744,22 +842,22 @@ describe('task/v1 claim mapping', () => {
         mode: 'acquire',
       });
       const store = createTaskV1ReplayStore(env.tempDir);
-      const originalPut = store.put;
-      let fail = true;
-      store.put = async (result) => {
-        if (fail) {
-          fail = false;
-          throw new Error('simulated crash before final put');
-        }
-        return originalPut(result);
-      };
-      const first = adapterFor(async (request) => {
-        const child = makeTasks([
-          { id: 'T101', title: 'Original child', parentId: 'T100', status: 'pending' },
-        ])[0]!;
-        await env.accessor.upsertSingleTask(child);
-        return withData({ tasks: [{ task: child }] })(request);
-      }, store);
+      const outbox = createTaskV1Outbox(env.tempDir);
+      crashAfterCommit(outbox);
+      const first = adapterFor(
+        async (request) => {
+          const child = makeTasks([
+            { id: 'T101', title: 'Original child', parentId: 'T100', status: 'pending' },
+          ])[0]!;
+          await env.accessor.upsertSingleTask(child);
+          return withData({ tasks: [{ task: child }] })(request);
+        },
+        store,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
       const task = intent({ op: 'decompose', epoch: 1, children: 1 });
       const body = `Split\n~~~task-body/v1\n${JSON.stringify({ children: [{ title: 'Original child', acceptance: ['Done'] }] })}\n~~~`;
       const input = {
@@ -770,6 +868,7 @@ describe('task/v1 claim mapping', () => {
       await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
       expect(first.calls).toHaveLength(1);
       const { native } = await bindTasksDomain(env.tempDir);
+      resetNativeReplayRows(native);
       native
         .prepare(
           "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z'",
@@ -777,7 +876,7 @@ describe('task/v1 claim mapping', () => {
         .run();
       native.prepare('UPDATE tasks_tasks SET title = ? WHERE id = ?').run('Renamed child', 'T101');
 
-      const restarted = adapterFor(success, store);
+      const restarted = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         stage: 'refused',
         code: 'E_TASK_RESULT_UNRECOVERABLE',
@@ -791,18 +890,22 @@ describe('task/v1 claim mapping', () => {
 
   it('finalizes a stale unapplied owner without dispatching or blocking a later retry', async () => {
     const { rows, store } = memoryReplayStore(true);
-    const first = adapterFor(success, store);
+    const outbox = memoryOutbox();
+    crashAfterCommit(outbox);
+    const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
     const input = {
       envelope: envelope(intent()),
       body: grantBody(intent()),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     };
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    outbox.clear();
+    resetMemoryReplayRows(rows);
     const pending = [...rows.values()][0];
     if (!pending) throw new Error('pending operation was not stored');
     rows.set(pending.key, { ...pending, ownerHeartbeatAt: '2000-01-01T00:00:00.000Z' });
 
-    const restarted = adapterFor(success, store);
+    const restarted = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
     expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
       stage: 'refused',
       code: 'E_TASK_NOT_APPLIED',
@@ -816,6 +919,8 @@ describe('task/v1 claim mapping', () => {
 
   it('answers a review query again after a crash with no audit result', async () => {
     const { store } = memoryReplayStore(true);
+    const outbox = memoryOutbox();
+    crashAfterCommit(outbox);
     const task = intent({
       op: 'review_request',
       pr: 7,
@@ -832,10 +937,10 @@ describe('task/v1 claim mapping', () => {
       ...success(request),
       data: { headSha: 'a'.repeat(40), packetSha256: 'a'.repeat(64) },
     });
-    const first = adapterFor(result, store);
+    const first = adapterFor(result, store, undefined, 'proj-a', undefined, outbox);
     await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
 
-    const restarted = adapterFor(result, store);
+    const restarted = adapterFor(result, store, undefined, 'proj-a', undefined, outbox);
     expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
       op: 'review_request',
       stage: 'applied',
@@ -1007,6 +1112,32 @@ describe('task/v1 claim mapping', () => {
     });
     expect(view.conflicts).toEqual([]);
     expect(view.holder).toMatchObject({ agent: 'worker@host-b', epoch: 2 });
+  });
+
+  it('allows an authorized retry after an undelivered authorization refusal', async () => {
+    const { store } = memoryReplayStore();
+    const outbox = memoryOutbox();
+    let authorized = false;
+    const first = adapterFor(success, store, () => authorized, 'proj-a', undefined, outbox);
+    const task = intent();
+    const input = {
+      envelope: envelope(task),
+      body: grantBody(task),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    expect((await first.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_AUTHORIZATION_REQUIRED',
+      seq: 1,
+    });
+    expect(first.calls).toHaveLength(0);
+    authorized = true;
+    const restarted = adapterFor(success, store, () => authorized, 'proj-a', undefined, outbox);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'applied',
+      seq: 2,
+    });
+    expect(restarted.calls).toHaveLength(1);
   });
 
   it('revalidates cached-result authority without dispatching', async () => {
@@ -1540,6 +1671,87 @@ describe('task/v1 claim mapping', () => {
       }),
     });
     expect(acked).toEqual(['m1']);
+  });
+
+  it('acknowledges a redelivered reply whose idempotency key was already sent', async () => {
+    const task = intent();
+    const stored = envelope(task);
+    const outbox = memoryOutbox();
+    const { store } = memoryReplayStore();
+    const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
+    const sentMarks: string[] = [];
+    const markSent = outbox.markSent;
+    outbox.markSent = async (requestId, messageId) => {
+      sentMarks.push(messageId);
+      return markSent(requestId, messageId);
+    };
+    let replyAttempts = 0;
+    let ackAttempts = 0;
+    let acknowledged = false;
+    const mailbox: CleoRpcListenerMailbox = {
+      list: async () =>
+        acknowledged
+          ? []
+          : [
+              {
+                id: 'm1',
+                from: 'worker@host-a',
+                subject: agentmbx.taskSubject(task),
+                kind: 'request',
+              },
+            ],
+      open: async () => ({
+        body: grantBody(task),
+        envelope: stored,
+        senderKeyId: 'key-a',
+        senderAddress: 'worker@host-a',
+      }),
+      reply: async () => {
+        replyAttempts += 1;
+        if (replyAttempts > 1) {
+          throw Object.assign(new Error('already sent as reply-1 (same idempotency key)'), {
+            code: 'IDEMPOTENT_DUPLICATE',
+            id: 'reply-1',
+          });
+        }
+        return { id: 'reply-1' };
+      },
+      ack: async () => {
+        ackAttempts += 1;
+        if (ackAttempts === 1) throw new Error('simulated lost acknowledgement');
+        acknowledged = true;
+      },
+    };
+    const handler = {
+      handle: async () => {
+        throw new Error('ordinary RPC path should not run');
+      },
+    };
+    expect(
+      (
+        await startCleoRpcHostListener({
+          mailbox,
+          handler,
+          taskHandler: first.adapter,
+          maxPolls: 1,
+        }).done
+      ).ackFailures,
+    ).toBe(1);
+    const restarted = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
+    expect(
+      (
+        await startCleoRpcHostListener({
+          mailbox,
+          handler,
+          taskHandler: restarted.adapter,
+          maxPolls: 1,
+        }).done
+      ).replied,
+    ).toBe(1);
+    expect(first.calls).toHaveLength(1);
+    expect(restarted.calls).toHaveLength(0);
+    expect(sentMarks).toEqual(['reply-1', 'reply-1']);
+    expect(acknowledged).toBe(true);
   });
 
   it('leaves an unresolved crash pending without a final reply or acknowledgement', async () => {

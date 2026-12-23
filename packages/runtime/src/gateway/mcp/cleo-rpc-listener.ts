@@ -379,8 +379,8 @@ export function cleoRpcResponseTooLarge(
 /**
  * True when a reply failure is permanent: the transport refused the body
  * itself (agentmbx "body must be a string of at most N bytes" / "body is over
- * N KB"), so resending the same reply can never succeed. Anything else is
- * treated as transient and retried on a later poll.
+ * N KB"), so resending the same reply can never succeed. Other failures are
+ * transient; the listener handles an idempotent duplicate as already sent.
  *
  * @param err - What `mailbox.reply` threw.
  * @returns Whether the reply should be dropped (and the request acked).
@@ -388,6 +388,13 @@ export function cleoRpcResponseTooLarge(
 export function isNonRetryableReplyError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   return /\bbody (?:must be a string of at most|is over|over) \d+/i.test(msg);
+}
+
+function duplicateReplyId(err: unknown): string | null {
+  if (typeof err !== 'object' || err === null || !('code' in err) || !('id' in err)) return null;
+  return err.code === 'IDEMPOTENT_DUPLICATE' && typeof err.id === 'string' && err.id.length > 0
+    ? err.id
+    : null;
 }
 
 /**
@@ -656,7 +663,21 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       });
       if (taskHandler) await taskHandler.markSent?.(taskReply!, sentReply.id);
     } catch (err) {
-      if (isNonRetryableReplyError(err)) {
+      const duplicateId = duplicateReplyId(err);
+      if (duplicateId !== null) {
+        try {
+          if (taskHandler) await taskHandler.markSent?.(taskReply!, duplicateId);
+        } catch (markErr) {
+          stats.replyFailures += 1;
+          log({
+            level: 'warn',
+            event: 'rpc.reply-failed',
+            ...base,
+            error: describeListenerError(markErr),
+          });
+          return 'reply-failed';
+        }
+      } else if (isNonRetryableReplyError(err)) {
         // Resending cannot succeed: ack so the request never stalls the inbox.
         stats.replyDropped += 1;
         log({
@@ -679,10 +700,16 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           return 'ack-failed';
         }
         return 'reply-dropped';
+      } else {
+        stats.replyFailures += 1;
+        log({
+          level: 'warn',
+          event: 'rpc.reply-failed',
+          ...base,
+          error: describeListenerError(err),
+        });
+        return 'reply-failed';
       }
-      stats.replyFailures += 1;
-      log({ level: 'warn', event: 'rpc.reply-failed', ...base, error: describeListenerError(err) });
-      return 'reply-failed';
     }
     try {
       await mailbox.ack(row.id);

@@ -9,9 +9,8 @@
  * @task T14981
  */
 
-import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DatabaseSync } from 'node:sqlite';
 import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
-import { CleoError } from '../errors.js';
 import { bindTasksDomain } from './sqlite.js';
 import { runWithWriteActorOp } from './sync/write-actor.js';
 import { parseTaskV1Result } from './task-operation-results.js';
@@ -37,6 +36,8 @@ export interface TaskV1OutboxEnqueueInput {
   taskId: string;
   /** Build the complete result for an allocated sequence. */
   resultForSeq: (seq: number) => TaskV1ResultMessage;
+  /** Persist the corresponding replay result in the same SQLite transaction. */
+  commit?: (native: DatabaseSync | null, result: TaskV1ResultMessage) => void;
 }
 
 /** Durable sequence and delivery storage for local task/v1 projection. */
@@ -55,69 +56,68 @@ interface OutboxRow {
   sent_message_id: string | null;
 }
 
-// @sync-invariant none:local-only one local outbound request id names one immutable result
-function conflict(): CleoError {
-  return new CleoError(
-    ExitCode.VERSION_CONFLICT,
-    'A different task/v1 result already uses this dispatch request id',
-    {
-      codeName: 'E_TASK_IDEMPOTENCY_CONFLICT',
-      fix: 'Use a new dispatch request id; retry the original operation with its original id',
-    },
-  );
-}
-
 /** Create the local outbound store for one CLEO project. */
 export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
   return {
     async enqueue(input) {
       const { native } = await bindTasksDomain(projectRoot);
       for (let attempt = 0; attempt < 32; attempt += 1) {
-        const existing = native
-          .prepare(
-            'SELECT request_id, result_json, sent_message_id FROM tasks_task_v1_outbox WHERE request_id = ?',
-          )
-          .get(input.requestId) as OutboxRow | undefined;
-        if (existing) {
-          const stored = parseTaskV1Result(existing.result_json);
-          const expected = input.resultForSeq(stored.metadata.task.seq);
-          if (JSON.stringify(stored) !== JSON.stringify(expected)) throw conflict();
-          return {
-            requestId: input.requestId,
-            result: stored,
-            sentMessageId: existing.sent_message_id,
-          };
-        }
-        const next = native
-          .prepare(
-            `SELECT COALESCE(MAX(seq), 0) + 1 AS seq
-             FROM tasks_task_v1_outbox WHERE sender = ? AND task_id = ?`,
-          )
-          .get(input.sender, input.taskId) as { seq: number };
-        const result = input.resultForSeq(next.seq);
         try {
-          const inserted = await withWriteRetry(async () =>
-            runWithWriteActorOp('tasks.task-v1-outbox', () =>
-              native
-                .prepare(
-                  `INSERT INTO tasks_task_v1_outbox
-                     (request_id, sender, task_id, seq, result_json, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(request_id) DO NOTHING`,
-                )
-                .run(
-                  input.requestId,
-                  input.sender,
-                  input.taskId,
-                  next.seq,
-                  JSON.stringify(result),
-                  new Date().toISOString(),
-                ),
-            ),
+          return await withWriteRetry(async () =>
+            runWithWriteActorOp('tasks.task-v1-outbox', () => {
+              native.exec('BEGIN IMMEDIATE');
+              try {
+                return (() => {
+                  const existing = native
+                    .prepare(
+                      'SELECT request_id, result_json, sent_message_id FROM tasks_task_v1_outbox WHERE request_id = ?',
+                    )
+                    .get(input.requestId) as OutboxRow | undefined;
+                  if (existing) {
+                    const stored = parseTaskV1Result(existing.result_json);
+                    input.commit?.(native, stored);
+                    native.exec('COMMIT');
+                    return {
+                      requestId: input.requestId,
+                      result: stored,
+                      sentMessageId: existing.sent_message_id,
+                    };
+                  }
+                  const next = native
+                    .prepare(
+                      `SELECT COALESCE(MAX(seq), 0) + 1 AS seq
+                     FROM tasks_task_v1_outbox WHERE sender = ? AND task_id = ?`,
+                    )
+                    .get(input.sender, input.taskId) as { seq: number };
+                  const result = input.resultForSeq(next.seq);
+                  const inserted = native
+                    .prepare(
+                      `INSERT INTO tasks_task_v1_outbox
+                       (request_id, sender, task_id, seq, result_json, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(request_id) DO NOTHING`,
+                    )
+                    .run(
+                      input.requestId,
+                      input.sender,
+                      input.taskId,
+                      next.seq,
+                      JSON.stringify(result),
+                      new Date().toISOString(),
+                    );
+                  if (Number(inserted.changes) !== 1) {
+                    throw new Error('task/v1 outbox request changed concurrently');
+                  }
+                  input.commit?.(native, result);
+                  native.exec('COMMIT');
+                  return { requestId: input.requestId, result, sentMessageId: null };
+                })();
+              } catch (error) {
+                if (native.isTransaction) native.exec('ROLLBACK');
+                throw error;
+              }
+            }),
           );
-          if (Number(inserted.changes) === 1) {
-            return { requestId: input.requestId, result, sentMessageId: null };
-          }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (!message.includes('uq_tasks_task_v1_outbox_sender_task_seq')) throw error;

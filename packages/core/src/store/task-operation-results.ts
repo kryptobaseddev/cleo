@@ -76,6 +76,8 @@ export interface TaskV1ReplayStore {
   } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
+  /** Read the retained claim epoch for an unrecoverable applied result. */
+  getTaskEpoch?(taskId: string): Promise<number | null>;
   /** Refresh one live listener's pending heartbeat. */
   heartbeat(key: string, ownerId: string, heartbeatAt: string): Promise<void>;
   /** Finalize a stale unapplied operation only if its owner and marker are unchanged. */
@@ -93,6 +95,15 @@ export interface TaskV1ReplayStore {
   begin(result: TaskV1StoredResult): Promise<'started' | 'exists'>;
   /** Persist one result, refusing to overwrite a different operation with the same key. */
   put(result: TaskV1StoredResult): Promise<void>;
+  /** Persist a result inside the outbox's SQLite transaction. */
+  putAtomic(native: DatabaseSync | null, result: TaskV1StoredResult): void;
+  /** Finalize a stale result inside the outbox's SQLite transaction. */
+  refuseStaleAtomic(
+    native: DatabaseSync | null,
+    result: TaskV1StoredResult,
+    ownerId: string | null,
+    ownerHeartbeatAt: string | null,
+  ): boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,44 +162,42 @@ export function parseTaskV1Result(value: string): TaskV1ResultMessage {
   };
 }
 
-async function writeResult(
+/** Write one replay result inside the caller's transaction and actor scope. */
+export function writeTaskV1Result(
   native: DatabaseSync,
   result: TaskV1StoredResult,
   conflict: 'nothing' | 'update',
-): Promise<number> {
+): number {
   try {
-    return await withWriteRetry(async () =>
-      runWithWriteActorOp('tasks.task-operation-result', () => {
-        const write = native
-          .prepare(
-            `INSERT INTO tasks_task_operation_results
-               (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at,
-                owner_id, owner_heartbeat_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ${
-               conflict === 'update'
-                 ? `ON CONFLICT(key) DO UPDATE SET
-                     response_json = excluded.response_json,
-                     expires_at = excluded.expires_at,
-                     updated_at = excluded.updated_at
-                   WHERE tasks_task_operation_results.fingerprint = excluded.fingerprint`
-                 : 'ON CONFLICT(key) DO NOTHING'
-             }`,
-          )
-          .run(
-            result.key,
-            result.fingerprint,
-            result.grantJti,
-            JSON.stringify(result.result),
-            result.expiresAt,
-            result.createdAt,
-            result.updatedAt,
-            result.ownerId ?? null,
-            result.ownerHeartbeatAt ?? null,
-          );
-        return Number(write.changes);
-      }),
-    );
+    const write = native
+      .prepare(
+        `INSERT INTO tasks_task_operation_results
+           (key, fingerprint, grant_jti, response_json, expires_at, created_at, updated_at,
+            owner_id, owner_heartbeat_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ${
+           conflict === 'update'
+             ? `ON CONFLICT(key) DO UPDATE SET
+                 response_json = excluded.response_json,
+                 expires_at = excluded.expires_at,
+                 updated_at = excluded.updated_at
+               WHERE tasks_task_operation_results.fingerprint = excluded.fingerprint
+                 AND json_extract(tasks_task_operation_results.response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`
+             : 'ON CONFLICT(key) DO NOTHING'
+         }`,
+      )
+      .run(
+        result.key,
+        result.fingerprint,
+        result.grantJti,
+        JSON.stringify(result.result),
+        result.expiresAt,
+        result.createdAt,
+        result.updatedAt,
+        result.ownerId ?? null,
+        result.ownerHeartbeatAt ?? null,
+      );
+    return Number(write.changes);
   } catch (error) {
     if (
       isRecord(error) &&
@@ -207,6 +216,41 @@ async function writeResult(
     }
     throw error;
   }
+}
+
+async function writeResult(
+  native: DatabaseSync,
+  result: TaskV1StoredResult,
+  conflict: 'nothing' | 'update',
+): Promise<number> {
+  return withWriteRetry(async () =>
+    runWithWriteActorOp('tasks.task-operation-result', () =>
+      writeTaskV1Result(native, result, conflict),
+    ),
+  );
+}
+
+function assertResultWritten(
+  native: DatabaseSync,
+  result: TaskV1StoredResult,
+  changed: number,
+): void {
+  if (changed === 1) return;
+  const existing = native
+    .prepare('SELECT fingerprint, response_json FROM tasks_task_operation_results WHERE key = ?')
+    .get(result.key) as { fingerprint: string; response_json: string } | undefined;
+  if (
+    existing?.fingerprint === result.fingerprint &&
+    existing.response_json === JSON.stringify(result.result)
+  ) {
+    return;
+  }
+  // @sync-invariant task.operation.idempotency-conflict one verified task sequence names one operation
+  throw new CleoError(
+    ExitCode.VERSION_CONFLICT,
+    'A different task operation already uses this verified task sequence',
+    { fix: 'Use a new task sequence or inspect the stored operation before retrying' },
+  );
 }
 
 interface TaskStateRow {
@@ -407,6 +451,32 @@ function recoverTaskEffect(
   return null;
 }
 
+/** Finalize a stale unapplied result only when its owner and marker are unchanged. */
+export function refuseStaleTaskV1Result(
+  native: DatabaseSync,
+  result: TaskV1StoredResult,
+  ownerId: string | null,
+  ownerHeartbeatAt: string | null,
+): boolean {
+  const write = native
+    .prepare(
+      `UPDATE tasks_task_operation_results
+       SET response_json = ?, updated_at = ?
+       WHERE key = ? AND fingerprint = ? AND ledger_applied_at IS NULL
+         AND owner_id IS ? AND owner_heartbeat_at IS ?
+         AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
+    )
+    .run(
+      JSON.stringify(result.result),
+      result.updatedAt,
+      result.key,
+      result.fingerprint,
+      ownerId,
+      ownerHeartbeatAt,
+    );
+  return Number(write.changes) === 1;
+}
+
 /** Create the canonical durable replay store for task/v1 operation results. */
 export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore {
   return {
@@ -448,6 +518,13 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         .get(jti) as { key: string; fingerprint: string } | undefined;
       return row ?? null;
     },
+    async getTaskEpoch(taskId) {
+      const { native } = await bindTasksDomain(projectRoot);
+      const row = native.prepare('SELECT claim_epoch FROM tasks_tasks WHERE id = ?').get(taskId) as
+        | { claim_epoch: number }
+        | undefined;
+      return row?.claim_epoch ?? null;
+    },
     async heartbeat(key, ownerId, heartbeatAt) {
       const { native } = await bindTasksDomain(projectRoot);
       await withWriteRetry(async () =>
@@ -465,25 +542,9 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
     async refuseStale(result, ownerId, ownerHeartbeatAt) {
       const { native } = await bindTasksDomain(projectRoot);
       return withWriteRetry(async () =>
-        runWithWriteActorOp('tasks.task-operation-result', () => {
-          const write = native
-            .prepare(
-              `UPDATE tasks_task_operation_results
-               SET response_json = ?, updated_at = ?
-               WHERE key = ? AND fingerprint = ? AND ledger_applied_at IS NULL
-                 AND owner_id IS ? AND owner_heartbeat_at IS ?
-                 AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
-            )
-            .run(
-              JSON.stringify(result.result),
-              result.updatedAt,
-              result.key,
-              result.fingerprint,
-              ownerId,
-              ownerHeartbeatAt,
-            );
-          return Number(write.changes) === 1;
-        }),
+        runWithWriteActorOp('tasks.task-operation-result', () =>
+          refuseStaleTaskV1Result(native, result, ownerId, ownerHeartbeatAt),
+        ),
       );
     },
     async getLedgerResult(requestId, effect) {
@@ -531,17 +592,16 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
       }
       return 'exists';
     },
+    putAtomic(native, result) {
+      if (native) assertResultWritten(native, result, writeTaskV1Result(native, result, 'update'));
+    },
+    refuseStaleAtomic(native, result, ownerId, ownerHeartbeatAt) {
+      return native ? refuseStaleTaskV1Result(native, result, ownerId, ownerHeartbeatAt) : false;
+    },
     async put(result) {
       const { native } = await bindTasksDomain(projectRoot);
       const changed = await writeResult(native, result, 'update');
-      if (changed === 0) {
-        // @sync-invariant task.operation.idempotency-conflict one verified task sequence names one operation
-        throw new CleoError(
-          ExitCode.VERSION_CONFLICT,
-          'A different task operation already uses this verified task sequence',
-          { fix: 'Use a new task sequence or inspect the stored operation before retrying' },
-        );
-      }
+      assertResultWritten(native, result, changed);
     },
   };
 }
