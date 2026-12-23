@@ -185,6 +185,10 @@ describe('computeHandoff scope resolution', () => {
       truncated: true,
       step: 1,
       count: 2,
+      steps: [
+        { step: 1, originalChars: 600 },
+        { step: 3, originalChars: 501 },
+      ],
       originalChars: 600,
       limit: 500,
       warning: expect.stringContaining('600'),

@@ -1313,16 +1313,28 @@ export function displayedSteps(
       : 'cleo briefing inject --section projectHandoff --full';
   const actions = Array.isArray(steps) && steps.length ? steps : undefined;
   const nextActions = actions?.map((step: string, index: number) => {
-    if (typeof step !== 'string' || step.length !== 500) return step;
+    if (typeof step !== 'string') return step;
     const n = index + 1;
-    const original =
-      marker?.['step'] === n && typeof marker['originalChars'] === 'number'
-        ? marker['originalChars']
+    const entries = marker?.['steps'];
+    const entry = Array.isArray(entries)
+      ? entries.find((item) => isRecord(item) && item['step'] === n)
+      : marker?.['step'] === n
+        ? marker
         : undefined;
+    const original =
+      typeof entry?.['originalChars'] === 'number' ? entry['originalChars'] : undefined;
+    // Reading an old continuation trims trailing spaces after its original cut.
+    // With a complete receipt, only the listed positions were clipped.
+    // Longer steps were never bounded by the 500-character writer.
+    if (
+      !original &&
+      (Array.isArray(entries) || marker?.['count'] === 1 || step.length < 490 || step.length > 500)
+    )
+      return step;
     if (
       !index &&
       hint &&
-      hint.length > step.length &&
+      hint.trim().length > step.length &&
       hint.startsWith(step) &&
       (!original || original === hint.length)
     )
@@ -1330,9 +1342,13 @@ export function displayedSteps(
     const status = original ? 'clipped' : 'possibly clipped';
     return compact
       ? `[step ${n} ${status}. Check ${source}]`
-      : step + ` [${status}: 500${original ? ' of ' + original : ''} characters. Check ${source}]`;
+      : step +
+          ` [${status}: ${step.length}${original ? ' of ' + original : ''} characters. Check ${source}]`;
   });
-  const nextAction = hint && actions?.includes(hint) ? nextActions?.[actions.indexOf(hint)] : hint;
+  const match = hint
+    ? actions?.findIndex((step) => step === hint || step === hint.trim())
+    : undefined;
+  const nextAction = match !== undefined && match >= 0 ? nextActions?.[match] : hint;
   return { nextAction, nextActions };
 }
 

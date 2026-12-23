@@ -252,21 +252,8 @@ async function noteWithheldRecovery(
   if (offer(preview)) return restoreChanges();
   const short = historicalHandoffPreview(original, record, true);
   if (short?.nextActions?.some((step: string, i: number) => step !== preview.nextActions?.[i])) {
-    // Prefer an intact alternative hint with its step count to a clipped first step.
-    if (
-      'nextAction' in short &&
-      short.nextAction &&
-      short.nextActions.includes(short.nextAction) &&
-      short.nextAction !== short.nextActions[0] &&
-      offer({ ...short, nextActions: undefined, nextActionCount: short.nextActions.length })
-    )
-      return restoreChanges();
     if (offer(short)) return restoreChanges();
-    if (
-      'nextAction' in short &&
-      short.nextAction === short.nextActions[0] &&
-      offer({ ...short, nextAction: undefined })
-    )
+    if ('nextAction' in short && offer({ ...short, nextAction: undefined }))
       return restoreChanges();
   }
   // Never lose the earlier hold just because its associated plan is large.
@@ -284,8 +271,7 @@ async function noteWithheldRecovery(
     }
     const { authority, endedAt, sessionId, note, actionPrStatus, blockers, nextActions } = preview;
     const hold = { sessionId, note, actionPrStatus, blockers };
-    // The saved hint can be much shorter than step one. Keep the blocker even
-    // when neither action fits. Never present one step as a complete plan.
+    // Never promote a later hint to step one. A partial plan must disclose its size.
     const offerHold = (candidate: object) =>
       offer({ authority, endedAt, ...candidate }) || offer(candidate);
     const step = (nextAction: string) =>
@@ -293,7 +279,11 @@ async function noteWithheldRecovery(
       (nextActions.length === 1 && offerHold({ ...hold, nextAction }));
     if (
       !step(nextActions[0]) &&
-      !(typeof hint === 'string' && hint && hint !== nextActions[0] && step(hint))
+      !(
+        short?.nextActions?.[0] &&
+        short.nextActions[0] !== nextActions[0] &&
+        step(short.nextActions[0])
+      )
     ) {
       offerHold(hold);
     }

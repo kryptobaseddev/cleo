@@ -17,5 +17,6 @@ keeps its ordered actions and changes when they fit. An identical first
 step need only appear once. Under pressure a saved hint can stand in for
 the first step with a count for a multi-step plan. A clipped first step uses
 its original scalar when available. Otherwise each clipped step carries an
-inline warning and a link to its saved evidence. A possible legacy cutoff
-also gets a warning. The hold takes priority.
+inline warning and a link to its saved evidence. Positions are recorded after
+normalization. Legacy steps near the cutoff get a warning. Keep the hold
+and the start of the plan ahead of later hints.

@@ -142,14 +142,39 @@ export interface BriefingRecoveryRead {
   full: string;
 }
 
+function displayHandoff(value: ProjectHandoff, warnings?: Map<string, string[]>) {
+  const display = (row: ProjectHandoffWorkstream) => {
+    const actions = row.continuation?.nextActions;
+    if (
+      !Array.isArray(actions) ||
+      (!row.nextActionTruncation && !actions.some((s) => s.length >= 490))
+    )
+      return row;
+    const { nextAction, nextActions } = displayedSteps(row, actions);
+    warnings?.set(row.sessionId, displayedSteps(row, actions, true).nextActions!);
+    return {
+      ...row,
+      nextAction: nextAction ?? row.nextAction,
+      continuation: { ...row.continuation!, nextActions: nextActions! },
+    };
+  };
+  return {
+    ...value,
+    workstreams: value.workstreams.map(display),
+    ...('history' in value &&
+      Array.isArray(value.history) && { history: value.history.map(display) }),
+  };
+}
+
 /** Give each active workstream a turn before long notes and repeated task lists. */
 function fitHandoff(
   value: ProjectHandoff,
   capBytes: number,
   originalBytes: number,
   fullView: string,
-  warnings: ReadonlyMap<string, string[]>,
 ) {
+  const warnings = new Map<string, string[]>();
+  value = displayHandoff(value, warnings);
   const marker: EnvelopeCapMarker = {
     capBytes,
     originalBytes,
@@ -258,23 +283,7 @@ export async function readBriefingRecoverySection(
   options: { full?: boolean; tokenBound?: number; scope?: string } = {},
 ): Promise<BriefingRecoveryRead> {
   const { computeBriefingRecoverySection } = await import('./briefing.js');
-  const raw = await computeBriefingRecoverySection(projectRoot, section, options.scope);
-  const warnings = new Map<string, string[]>();
-  const display = (row: ProjectHandoffWorkstream) => {
-    const actions = row.continuation?.nextActions;
-    if (!Array.isArray(actions) || !actions.some((s) => s.length === 500)) return row;
-    const { nextAction, nextActions } = displayedSteps(row, actions);
-    warnings.set(row.sessionId, displayedSteps(row, actions, true).nextActions!);
-    return {
-      ...row,
-      nextAction: nextAction ?? row.nextAction,
-      continuation: { ...row.continuation!, nextActions: nextActions! },
-    };
-  };
-  const value =
-    section === 'projectHandoff' && raw && 'workstreams' in raw
-      ? { ...raw, workstreams: raw.workstreams.map(display) }
-      : raw;
+  const value = await computeBriefingRecoverySection(projectRoot, section, options.scope);
   const fullCommand = briefingRecoveryCommand(section, { full: true, scope: options.scope });
   const bound = options.full ? null : (options.tokenBound ?? BRIEFING_RECOVERY_TOKEN_BOUND);
   if (value === null || value === undefined) {
@@ -287,16 +296,18 @@ export async function readBriefingRecoverySection(
       full: fullCommand,
     };
   }
-  const text = JSON.stringify(value);
+  const shown =
+    section === 'projectHandoff' && 'workstreams' in value ? displayHandoff(value) : value;
+  const text = JSON.stringify(shown);
   const originalBytes = Buffer.byteLength(text, 'utf8');
   const totalTokens = Math.ceil(originalBytes / BYTES_PER_TOKEN);
   const cut =
     bound === null
-      ? { data: value, capped: false }
+      ? { data: shown, capped: false }
       : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
-          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand, warnings)
+          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
           : undefined) ??
-        capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
+        capEnvelopeData(shown, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {
     section,
     content: cut.capped ? JSON.stringify(cut.data) : text,

@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const computeBriefingRecoverySection = vi.fn();
 vi.mock('../briefing.js', () => ({ computeBriefingRecoverySection }));
+vi.mock('../handoff.js', () => ({ getProjectHandoff: computeBriefingRecoverySection }));
 
 import {
   briefingRecoveryCommand,
@@ -34,7 +35,11 @@ describe('briefing recovery sections (T15051)', () => {
         branches: ['b'.repeat(9000)],
       },
     };
-    computeBriefingRecoverySection.mockResolvedValue({ workstreams: [original] });
+    computeBriefingRecoverySection.mockResolvedValue({
+      workstreams: [original],
+      sessionsRead: 1,
+      history: [original],
+    });
     for (const full of [false, true]) {
       const result = await readBriefingRecoverySection('/p', 'projectHandoff', { full });
       const row = JSON.parse(result.content!).workstreams[0];
@@ -44,6 +49,7 @@ describe('briefing recovery sections (T15051)', () => {
         second +
           ' [clipped: 500 of 551 characters. Check cleo session status --session ses_1 --full]',
       ]);
+      if (full) expect(JSON.parse(result.content!).history[0]).toEqual(row);
       expect(row.continuation.blockers).toEqual(['Wait']);
       expect(row.note).toBe('Keep this');
     }

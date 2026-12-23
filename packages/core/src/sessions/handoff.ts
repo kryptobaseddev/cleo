@@ -147,22 +147,27 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
  */
 export function normalizeContinuation(
   input: Partial<SessionContinuation> | null | undefined,
+  clipped?: { step: number; originalChars: number }[],
 ): SessionContinuation | null {
   if (!input) return null;
-  const clean = (items: unknown): string[] => {
+  const clean = (items: unknown, actions = false): string[] => {
     if (!Array.isArray(items)) return [];
     const kept: string[] = [];
     for (const item of items) {
       if (typeof item !== 'string') continue;
-      const text = item.trim().slice(0, CONTINUATION_MAX_CHARS);
-      if (text && !kept.includes(text)) kept.push(text);
+      const original = item.trim();
+      const text = original.slice(0, CONTINUATION_MAX_CHARS);
+      if (!text || kept.includes(text)) continue;
+      kept.push(text);
+      if (actions && original.length > text.length)
+        clipped?.push({ step: kept.length, originalChars: original.length });
       if (kept.length === CONTINUATION_MAX_ITEMS) break;
     }
     return kept;
   };
   const out: SessionContinuation = {
     changedWork: clean(input.changedWork),
-    nextActions: clean(input.nextActions),
+    nextActions: clean(input.nextActions, true),
     blockers: clean(input.blockers),
     branches: clean(input.branches),
     worktrees: clean(input.worktrees),
@@ -210,14 +215,8 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
-  const continuation = normalizeContinuation(options.continuation);
-  const steps = options.continuation?.nextActions;
-  const clipped = Array.isArray(steps)
-    ? steps.flatMap((step, i) => {
-        const originalChars = typeof step === 'string' ? step.trim().length : 0;
-        return originalChars > CONTINUATION_MAX_CHARS ? [{ step: i + 1, originalChars }] : [];
-      })
-    : [];
+  const clipped: { step: number; originalChars: number }[] = [];
+  const continuation = normalizeContinuation(options.continuation, clipped);
   const first = clipped[0];
   const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
@@ -246,6 +245,7 @@ export async function computeHandoff(
         truncated: true,
         ...first,
         count: clipped.length,
+        steps: clipped,
         limit: CONTINUATION_MAX_CHARS,
         warning: `Shortened ${clipped.length} action(s). Step ${first.step} went from ${first.originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the originals before acting.`,
       },

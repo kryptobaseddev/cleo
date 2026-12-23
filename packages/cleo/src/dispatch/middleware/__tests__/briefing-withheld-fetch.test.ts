@@ -496,6 +496,73 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     }
   });
 
+  it('T15585 preserves a cutoff across trimming and never advances a later hint', async () => {
+    const { normalizeContinuation } = await import('@cleocode/core/sessions/handoff');
+    const instruction = 'x'.repeat(499) + ' only after approval';
+    const steps: { step: number; originalChars: number }[] = [];
+    const stored = normalizeContinuation(
+      { nextActions: [' ', 'Read', 'Read', 'Report', instruction] },
+      steps,
+    )!;
+    const reread = normalizeContinuation(stored)!;
+    expect(steps).toEqual([{ step: 3, originalChars: instruction.length }]);
+    expect(reread.nextActions[2]).toHaveLength(499);
+    const run = (padding = 0) =>
+      dispatch({
+        lastSession,
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: 'Report',
+              nextActionTruncation: { steps, ...steps[0], count: 1, limit: 500, truncated: true },
+              continuation: { ...prior.continuation, nextActions: reread.nextActions },
+            },
+          ],
+        },
+      });
+    const full = await run();
+    expect(full.view).toHaveProperty('historicalHandoff.nextActions', [
+      'Read',
+      'Report',
+      expect.stringContaining('[clipped: 499 of '),
+    ]);
+    for (const extra of [10, 100, 250, 400]) {
+      const { view } = await run(8192 - size(full.data) + extra);
+      expect(view).toHaveProperty('historicalHandoff.nextActions.0', 'Read');
+      expect(view).toHaveProperty(
+        'historicalHandoff.nextActions.2',
+        expect.stringContaining('step 3 clipped'),
+      );
+    }
+    for (const marked of [true, false]) {
+      const data = await dispatch({
+        lastSession,
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: stored.nextActions[2],
+              ...(marked && {
+                nextActionTruncation: { step: 1, count: 1, originalChars: instruction.length },
+              }),
+              continuation: { ...prior.continuation, nextActions: [reread.nextActions[2]] },
+            },
+          ],
+        },
+      });
+      expect(data.view).toHaveProperty(
+        'historicalHandoff.nextAction',
+        expect.stringContaining(
+          marked ? '[clipped: 499 of ' : '[possibly clipped: 499 characters.',
+        ),
+      );
+    }
+  });
+
   it('T15585 keeps the earlier blocker when the first action costs 500 bytes', async () => {
     const nextActions = ['a'.repeat(500), 'Report'];
     const earlier = {
@@ -521,10 +588,14 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
         historicalHandoff: {
           sessionId: prior.sessionId,
           blockers: prior.continuation.blockers,
-          nextAction: 'Report',
-          nextActionCount: 2,
         },
       });
+      const row = JSON.parse(JSON.stringify(view)).historicalHandoff;
+      if (row.nextActions) expect(row.nextActions[0]).toContain('step 1 possibly clipped');
+      else if (row.nextAction) {
+        expect(row.nextAction).toContain('step 1 possibly clipped');
+        expect(row.nextActionCount).toBe(2);
+      }
     }
   });
 
