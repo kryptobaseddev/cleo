@@ -2895,6 +2895,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     removeRelates: { type: 'array', items: { type: 'string' } },
     expectedUpdatedAt: { type: 'string', minLength: 1 },
+    expectedEpoch: { type: 'number', minimum: 0 },
   },
 };
 

@@ -2,9 +2,9 @@ CREATE TABLE tasks_task_operation_results (
   key TEXT PRIMARY KEY,
   fingerprint TEXT NOT NULL,
   response_json TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL CHECK ("expires_at" IS NULL OR "expires_at" GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
+  created_at TEXT NOT NULL CHECK ("created_at" IS NULL OR "created_at" GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
+  updated_at TEXT NOT NULL CHECK ("updated_at" IS NULL OR "updated_at" GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
   uid TEXT
 );
 --> statement-breakpoint

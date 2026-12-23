@@ -2,7 +2,7 @@ CREATE TABLE tasks_task_claim_reservations (
   task_id TEXT PRIMARY KEY REFERENCES tasks_tasks(id) ON DELETE CASCADE,
   reserved_for TEXT NOT NULL,
   until TEXT NOT NULL,
-  created_at TEXT NOT NULL,
+  created_at TEXT NOT NULL CHECK ("created_at" IS NULL OR "created_at" GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
   uid TEXT
 );
 --> statement-breakpoint

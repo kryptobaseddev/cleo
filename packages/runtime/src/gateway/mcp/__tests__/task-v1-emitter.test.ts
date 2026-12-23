@@ -1,12 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
 import type { AgentMbxCoreMailbox, MbxSendInput } from '@cleocode/core/orchestrate/agentmbx.js';
-import {
-  createAgentMbxCoreTransport,
-  resolveAgentMbxBin,
-} from '@cleocode/core/orchestrate/agentmbx.js';
+import { createAgentMbxCoreTransport } from '@cleocode/core/orchestrate/agentmbx.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import type {
@@ -220,10 +218,22 @@ describe('task/v1 local projection emitter', () => {
     const env = await createTestDb();
     const previousHome = process.env.MBX_HOME;
     process.env.MBX_HOME = join(env.tempDir, 'agentmbx-home');
-    execFileSync(resolveAgentMbxBin(), ['init', '--host', 'test-host'], {
-      env: process.env,
-      stdio: 'pipe',
-    });
+    const choice = await chooseAgentMbxModule(
+      'core',
+      process.env.CLEO_TEST_AGENTMBX_CORE ?? 'agentmbx/core',
+    );
+    if (!choice.ok) throw new Error(choice.reason);
+    const corePath = choice.specifier.startsWith('file:')
+      ? fileURLToPath(choice.specifier)
+      : fileURLToPath(import.meta.resolve(choice.specifier));
+    execFileSync(
+      join(dirname(corePath), '..', 'bin', 'agentmbx.js'),
+      ['init', '--host', 'test-host'],
+      {
+        env: process.env,
+        stdio: 'pipe',
+      },
+    );
     let mailbox:
       | (AgentMbxCoreMailbox & {
           node?: NonNullable<AgentMbxCoreMailbox['node']> & {
@@ -233,8 +243,6 @@ describe('task/v1 local projection emitter', () => {
         })
       | null = null;
     try {
-      const choice = await chooseAgentMbxModule('core', 'agentmbx/core');
-      if (!choice.ok) throw new Error(choice.reason);
       const module = (await import(choice.specifier)) as AgentMbxTaskModule & {
         openMailbox(selection: {
           as?: string;
