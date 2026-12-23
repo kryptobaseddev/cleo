@@ -195,114 +195,29 @@ async function linkedSource(
   };
 }
 
-const targetConflict = 'Checkpoint action conflicts with its target.';
 const targetFix =
-  'Use an explicit PR number for each gh pr command and name only the linked local PR. Omit PR references for a task checkpoint.';
+  'Name only the linked local PR. Move unrelated numbers or repository references into a separate note. Omit PR references for a task checkpoint.';
 
-// Only inspect text. Never run the supplied command. Short options are case-sensitive.
-// Value flags vary by verb. In particular, -s is boolean on merge, and
-// --comment takes text on close/reopen but is boolean on review.
-const body = '-b --body -F --body-file';
-const format = '--json --jq -q --template -t';
-const prValueFlags: Record<string, string> = {
-  merge: body + ' -A --author-email -t --subject --match-head-commit',
-  review: body,
-  comment: body + ' --attach',
-  close: '-c --comment',
-  reopen: '-c --comment',
-  checks: format + ' -i --interval',
-  view: format,
-  diff: '--color -e --exclude',
-  checkout: '-b --branch --worktree',
-  list:
-    format +
-    ' -s --state -L --limit -B --base -H --head -A --author -a --assignee -l --label -S --search --app',
-  edit:
-    body +
-    ' -t --title -B --base -m --milestone --add-label --remove-label --add-assignee --remove-assignee --add-reviewer --remove-reviewer --add-project --remove-project',
-  create:
-    body +
-    ' -B --base -H --head -t --title --attach --recover -T --template -r --reviewer -a --assignee -p --project -l --label -m --milestone',
-  status: format,
-  'update-branch': '',
-  ready: '',
-  lock: '-r --reason',
-  unlock: '',
-};
-
-function commandTargetsMatch(action: string, target: string | undefined) {
-  // Scan each invocation independently, including commands quoted in prose.
-  // Do not infer a repository or branch from the verifier's own checkout.
-  const commands = /(?:^|[\s"'(\x60;|&])(?:[^\s"'()\x60;|&]*[/\\])?gh(?=[ \t])/gi;
-  for (const match of action.matchAll(commands)) {
-    const suffix = action.slice(match.index + match[0].length);
-    const words = suffix.match(/"[^"\n]*"|'[^'\n]*'|[^\s"'()\x60;|&]+|[()'"\x60;|&\n]/g) ?? [];
-    const pr = words.findIndex((token) => token.toLowerCase() === 'pr');
-    if (pr < 0) continue;
-    const prefix = words.slice(0, pr);
-    if (prefix.length && !prefix[0]?.startsWith('-')) continue;
-    if (prefix.length || !target) return false;
-    const verb = words[pr + 1]?.toLowerCase();
-    if (!verb || !Object.hasOwn(prValueFlags, verb)) return false;
-    const values = prValueFlags[verb]!.split(' ');
-    let seen = false;
-    for (let i = pr + 2; i < words.length; i++) {
-      const token = words[i]!;
-      if (/^(?:[;|&)\x60'"\n]|then)$/i.test(token)) break;
-      if (/^and$/i.test(token) && words[i + 1]?.toLowerCase() === 'then') break;
-      if (token.startsWith('-R') || token === '--repo' || token.startsWith('--repo=')) return false;
-      if (values.includes(token)) {
-        const value = words[++i];
-        if (!value || /^(?:[;|&)\x60\n]|then)$/i.test(value) || value.startsWith('-')) return false;
-        continue;
-      }
-      if (token.startsWith('-')) continue;
-      const positional = token.replace(/^['"]|['".,]$/g, '');
-      if (/^\d+$/.test(positional)) {
-        if (positional !== target) return false;
-        seen = true;
-      } else if (seen && /^(?:after|before|with|once|when)$/i.test(positional)) {
-        break;
-      } else return false;
-    }
-    if (!seen) return false;
-  }
-  return true;
-}
-
-// Lists may elide the PR prefix. Quantities such as "3 approvals" are not targets.
-function matchesCheckpointAction(action: string, pr?: number) {
-  const target = pr?.toString();
-  if (/\/pull\/\d/i.test(action) || !commandTargetsMatch(action, target)) return false;
-  const tokens = action.matchAll(
-    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|[,&/–—-]|\b\w+\b|[^\s]/gi,
+// This is a consistency check on prose, never a command parser or permission to execute.
+// A refusal preserves the original note and identifies the first conflicting number.
+function checkpointConflict(action: string, pr?: number): string | undefined {
+  const prefix = 'Checkpoint action conflicts with its target.';
+  const text = action.replace(
+    /\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    ' ',
   );
-  let list = false;
-  let separator = false;
-  for (const token of tokens) {
-    const [text, named, numbered] = token;
-    if (named || numbered) {
-      if (numbered && /[\w./-]/.test(action[token.index - 1] ?? '')) return false;
-      if ((named ?? numbered) !== target) return false;
-      list = true;
-      separator = false;
-    } else if (list && /^(?:[,&/–—-]|and|or|to|plus)$/i.test(text)) {
-      separator = true;
-    } else if (list && separator && /^\d+$/.test(text)) {
-      const rest = action.slice(token.index + text.length);
-      if (
-        /^\s+(?:approvals?|tests?|shards?|checks?|files?|jobs?|runs?|minutes?|hours?|days?)\b/i.test(
-          rest,
-        )
-      ) {
-        list = false;
-      } else if (text !== target) return false;
-      separator = false;
-    } else {
-      list = false;
-    }
+  const aboutPr = /\b(?:gh\s+pr|merge)\b/i.test(text);
+  for (const match of text.matchAll(
+    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|\b(\d{3,})\b/gi,
+  )) {
+    const number = match[1] ?? match[2] ?? match[3];
+    if (pr === undefined && !aboutPr && match[3]) continue;
+    if (number !== pr?.toString()) return prefix + ' Unexpected number ' + number + '.';
   }
-  return true;
+  if (/(?:^|[^\w-])(?:-R|--repo\b)|\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
+    return prefix + ' Cannot verify the repository.';
+  if (pr === undefined && /\bgh\s+pr\s+merge\b/i.test(text))
+    return prefix + ' Cannot merge on a task checkpoint.';
 }
 
 /** Prepare an ordinary task note from project evidence. No write or network. */
@@ -331,9 +246,10 @@ export async function linkedCheckpointNote(
     notes: savedNextAction,
     checkpointBlockers: blockers,
   } = parsed.data;
-  if (!matchesCheckpointAction(savedNextAction, checkpointPr)) {
+  const conflict = checkpointConflict(savedNextAction, checkpointPr);
+  if (conflict) {
     // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
-    throw new CleoError(ExitCode.VALIDATION_ERROR, targetConflict, { fix: targetFix });
+    throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix });
   }
   if (checkpointTask) {
     if (checkpointPr !== undefined) return;
@@ -366,9 +282,13 @@ export async function readLeadHandoff(
   const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
   if (!checked.success) return checked;
   const saved = checked.data;
-  if (!matchesCheckpointAction(saved.savedNextAction, 'kind' in saved ? undefined : saved.prNumber))
+  const conflict = checkpointConflict(
+    saved.savedNextAction,
+    'kind' in saved ? undefined : saved.prNumber,
+  );
+  if (conflict)
     // @sync-invariant none:local-only Keep the historical note available for inspection.
-    return engineError('E_VALIDATION', targetConflict, { fix: targetFix });
+    return engineError('E_VALIDATION', conflict, { fix: targetFix });
   return checked;
 }
 
@@ -519,10 +439,7 @@ export async function leadCheckpointPreview(
   const text = preview.text + ' Saved action: ' + savedNextAction;
   return fits(text) &&
     !savedNextAction.endsWith('…') &&
-    matchesCheckpointAction(
-      savedNextAction,
-      'kind' in checked.data ? undefined : checked.data.prNumber,
-    )
+    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
     ? { ...withHolds, text }
     : withHolds;
 }

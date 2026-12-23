@@ -1182,6 +1182,15 @@ describe('project anchors beyond recent sessions', () => {
         for (const action of [
           'Recheck #3305 at 1dbfe8866 before considering any action.',
           'Review PR 431',
+          'gh pr merge 430 then merge 431',
+          'gh pr merge 430 once 431 lands',
+          '**gh pr merge 431**',
+          'Run:gh pr merge 431',
+          'gh pr merge #430 then 431 or 432',
+          'gh pr -Rowner/repo view 430',
+          'gh pr review --comment -b "Release 431" 430',
+          'gh pr close --comment "review 431" 430',
+          'gh pr edit -t "Release 431" -b 431 430',
           'Review PRs 430 and 431',
           'Review pull request: 431',
           'Review #430 or 431',
@@ -1194,11 +1203,8 @@ describe('project anchors beyond recent sessions', () => {
           'gh pr review --comment 431',
           'gh -R other/repo pr merge 431',
           '#430 plus 431',
-          'gh pr merge --squash',
-          'gh pr merge --match-head-commit 430',
           'gh pr merge 430 then gh pr review --approve 431',
           'gh pr merge 430 && gh pr view 431',
-          'gh pr merge 430; gh pr merge',
           'gh pr merge 430 | gh pr checks 431',
           'gh pr close --comment 431',
           'gh pr view --repo=owner/repo 430',
@@ -1222,23 +1228,32 @@ describe('project anchors beyond recent sessions', () => {
         ]) {
           await expect(save(430, action)).rejects.toThrow(/checkpoint action conflicts/i);
         }
+        await expect(save(430, 'Review 430, 431 then 432')).rejects.toThrow(/conflicts.*431/);
         const after = await read();
         expect(after.handoff).toEqual(original.handoff);
         expect(after.roots[0]).toEqual(original.roots[0]);
         for (const action of [
           'Review #430 and 3 test shards',
+          'Run gh pr list and triage',
+          'gh pr status',
+          'gh pr create --fill',
+          'gh pr merge 430 if green',
+          'gh pr checks 430 until green',
+          'gh pr merge #430',
+          'gh pr merge #430 if green',
+          'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111',
+          'gh pr merge --squash',
+          'gh pr merge --match-head-commit 430',
+          'gh pr merge 430; gh pr merge',
           'Merge #430, 3 approvals recorded',
           'gh pr merge 430 -r',
           'gh pr merge 430 after 3 approvals',
           'gh pr checks 430 then wait 5 minutes',
-          'gh pr review --comment -b "Release 431" 430',
           'gh pr review --approve 430 and then gh pr checks 430',
           'gh pr merge -s 430',
-          'gh pr close --comment "review 431" 430',
           '(gh pr merge 430)',
           'Run "gh pr merge 430"',
           'gh pr merge --match-head-commit abc 430',
-          'gh pr edit -t "Release 431" -b 431 430',
         ]) {
           await save(430, action);
           expect((await read()).handoff.success).toBe(true);
@@ -1967,6 +1982,8 @@ describe('project anchors beyond recent sessions', () => {
         const { updateTask } = await import('../../tasks/update.js');
         for (const notes of [
           'Ship #430',
+          'merge 431',
+          'Run gh pr list then check 431',
           'Run "gh pr merge 431"',
           'gh pr review --comment 431',
           'gh pr merge --auto',
