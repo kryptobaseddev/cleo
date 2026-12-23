@@ -1224,6 +1224,103 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
+      it('T15605 recovers a displaced checkpoint and all later objections without authorizing it', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        const { endSession } = await import('../index.js');
+        const { closeAllDatabases } = await import('../../store/sqlite.js');
+        await link();
+        vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+        const { task } = await save();
+        const previous = await read();
+        expect(previous.handoff.success).toBe(true);
+        expect((await endSession(root, { sessionId: 'ses_live' })).status).toBe('ended');
+        vi.stubEnv('CLEO_SESSION_ID', undefined);
+        await closeAllDatabases();
+        const newer = ['HOLD from a second author', 'Update without an instruction'];
+        for (const notes of newer) await updateTask({ taskId: 'T9001', notes }, root);
+        for (const compact of [false, true]) {
+          await closeAllDatabases();
+          const board = await readResumeLead(root, false, false, compact);
+          expect(board.recheckCursor).toBeNull();
+          expect(board.leadTransfer.authorized).toBe(false);
+          expect(board.handoff).toMatchObject({
+            success: false,
+            error: {
+              message: expect.stringContaining('historical'),
+              fix: expect.stringContaining(
+                'cleo show T9001 --recent-notes 3 --before-note 4 --field /data/task/notePage',
+              ),
+            },
+          });
+          expect(board.handoff).not.toHaveProperty('data');
+          expect(board.handoff).toMatchObject({
+            error: { message: expect.stringContaining('Invalidated by newer notes') },
+          });
+          const row = board.roots[0];
+          expect(row?.note).toContain(newer[1]);
+          expect(row?.history).toEqual({
+            historicalCheckpoint: task.notes?.[1],
+            interveningNotes: [expect.stringContaining(newer[0])],
+            checkpointBeforeNote: 2,
+            params: { taskId: 'T9001', beforeNote: 4, recentNotes: 3 },
+          });
+          if (!row?.history) throw Error('missing recovery page');
+          const page = await taskShowOperation(root, row.history.params);
+          if (!page.success) throw Error(page.error.message);
+          expect(page.data.task.notePage?.items).toEqual([
+            task.notes?.[1],
+            expect.stringContaining(newer[0]),
+            expect.stringContaining(newer[1]),
+          ]);
+          expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        }
+      });
+
+      it('T15608 names the actual eligible roots when only a child has a valid link', async () => {
+        await link('T9005');
+        await expect(save()).rejects.toThrow(/Cannot bind.*430.*T9002, T9003.*child task/);
+        expect((await read()).roots[0]?.total).toBe(1);
+      });
+
+      it('T15608 retains the 18:39 checkpoint as history after a plain 18:41 objection', async () => {
+        const checkpoint = '2026-12-23 18:39:49 UTC: ' + JSON.stringify({ leadHandoff: saved });
+        const objection = '2026-12-23 18:41:24 UTC: OBJECTION. Hold all actions.';
+        note('T9001', checkpoint, objection);
+        const board = await refused();
+        expect(board.roots[0]).toMatchObject({
+          note: objection,
+          history: { historicalCheckpoint: checkpoint },
+        });
+        expect(board.handoff).toMatchObject({
+          error: { message: expect.stringContaining('Invalidated by') },
+        });
+        expect(board.recheckCursor).toBeNull();
+      });
+
+      it('T15605 caps history at 20 and finds the last exact marker across multiple pages', async () => {
+        const checkpoint = stamp + JSON.stringify({ leadHandoff: saved });
+        const later = Array.from({ length: 21 }, (_, i) => 'Hold ' + i);
+        note('T9001', checkpoint, 'Prior', checkpoint, ...later, 'prose ' + checkpoint);
+        const board = await refused();
+        expect(board.roots[0]?.history).toEqual({
+          checkpointBeforeNote: 3,
+          params: { taskId: 'T9001', beforeNote: 25, recentNotes: 20 },
+        });
+        expect(board.recheckCursor).toBeNull();
+        expect(board.handoff).toMatchObject({
+          error: { fix: expect.stringContaining('nextBeforeNote') },
+        });
+        note('T9001', checkpoint, 'x'.repeat(20000));
+        const large = await refused();
+        expect(large.roots[0]).toMatchObject({
+          withheld: true,
+          history: { checkpointBeforeNote: 1 },
+        });
+        expect(large.recheckCursor).toBeNull();
+        note('T9001', 'prose ' + checkpoint, 'ordinary update');
+        expect((await refused()).roots[0]?.history).toBeUndefined();
+      });
+
       it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
         await link();
         await save();

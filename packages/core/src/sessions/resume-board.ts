@@ -501,7 +501,7 @@ async function readProjectAnchors(
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
             const history = textOrNull(row, 'anchor_notes');
-            const note = latestTaskNote(history);
+            const note = latestTaskNote(history, Boolean(leadPages) && taskId === continuationId);
             // A root with no history is normal. A nonempty history that cannot
             // supply a readable page must never look like a complete snapshot.
             if (history !== null && !note?.entry.text && !/^\s*\[\s*\]\s*$/.test(history))
@@ -523,7 +523,13 @@ async function readProjectAnchors(
                 taskId,
                 !leadPages && Buffer.byteLength(note.last) > 8192
                   ? null
-                  : { beforeNote, total, note: note.last },
+                  : {
+                      beforeNote,
+                      total,
+                      note: note.last,
+                      checkpointBeforeNote: note.checkpointBeforeNote,
+                      prior: note.prior,
+                    },
               );
               reads.set(taskId, {
                 total,
@@ -701,7 +707,13 @@ async function readProjectAnchors(
   }
 }
 
-type LeadPage = { beforeNote: number; total: number; note: string };
+type LeadPage = {
+  beforeNote: number;
+  total: number;
+  note: string;
+  checkpointBeforeNote?: number;
+  prior?: unknown[];
+};
 
 /** Resolve only complete local sources from this read, including a separate continuation. */
 function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, LeadPage | null>) {
@@ -739,7 +751,27 @@ export async function prepareLeadCheckpoint(
   const sources = openLeadSources(a, pages);
   if (!sources || a.continuation?.task?.id !== input.taskId) return;
   const { linkedCheckpointNote } = await import('./resume-lead.js');
-  return linkedCheckpointNote(projectRoot, input.taskId, sources.notes, sources.manifest, input);
+  const note = await linkedCheckpointNote(
+    projectRoot,
+    input.taskId,
+    sources.notes,
+    sources.manifest,
+    input,
+  );
+  if (!note && input.checkpointPr) {
+    const { CleoError } = await import('../errors.js');
+    const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+    const ids = [...sources.notes.keys()].filter((id) => id !== input.taskId);
+    // @sync-invariant none:input-shape A checkpoint requires a matching local root receipt.
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Cannot bind the checkpoint to PR #${input.checkpointPr}. Eligible roots searched: ${ids.join(', ') || 'none'}. A child task link alone does not qualify.`,
+      {
+        fix: 'Check the declared queue root, the single open review link, head and CI state. Reconcile any stale queue note before retrying.',
+      },
+    );
+  }
+  return note;
 }
 
 /**
@@ -815,6 +847,18 @@ export async function readResumeLead(
           ? {
               beforeNote: page.beforeNote,
               total: page.total,
+              ...(page.checkpointBeforeNote && {
+                history: {
+                  historicalCheckpoint: undefined as string | undefined,
+                  interveningNotes: undefined as string[] | undefined,
+                  checkpointBeforeNote: page.checkpointBeforeNote,
+                  params: {
+                    taskId: id,
+                    beforeNote: page.total,
+                    recentNotes: Math.min(20, page.total - page.checkpointBeforeNote + 1),
+                  },
+                },
+              }),
               withheld: true as true | undefined,
               note: undefined as string | undefined,
               noteParts: undefined as
@@ -825,6 +869,7 @@ export async function readResumeLead(
       },
     ];
   });
+  const history = roots[0]?.history;
   const verifiedLive =
     incumbent.state === 'live' &&
     incumbent.liveness?.authoritative &&
@@ -845,9 +890,17 @@ export async function readResumeLead(
     },
     authority: 'evidence-only' as const,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
-    handoff: engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Incomplete evidence.', {
-      fix: 'Refresh and verify all lead sources.',
-    }),
+    handoff: engineError<ResumeLeadCheckpoint>(
+      'E_VALIDATION',
+      history
+        ? `Checkpoint is historical. Invalidated by newer notes on ${history.params.taskId} after note ${history.checkpointBeforeNote}. Review all later instructions and holds.`
+        : 'Incomplete evidence.',
+      {
+        fix: history
+          ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
+          : 'Refresh and verify all lead sources.',
+      },
+    ),
     projectId,
     anchors: a.status,
     source: a.source?.status,
@@ -908,6 +961,38 @@ export async function readResumeLead(
     }
     return result;
   };
+  // A displaced checkpoint can never seed a cursor or action. Still report
+  // exact live heads when they fit, even when the newest note was withheld.
+  if (history) {
+    const refused = incomplete();
+    // The latest instruction is already on the root. All preceding entries fit
+    // as one unit or remain available through the pinned page. No partial holds.
+    const prior = pages.get(history.params.taskId)?.prior;
+    if (
+      roots[0]?.note &&
+      prior?.length &&
+      prior.every(
+        (item): item is string =>
+          typeof item === 'string' && item.length <= limit && item.trim().length > 0,
+      )
+    ) {
+      history.historicalCheckpoint = prior[0];
+      history.interveningNotes = prior.slice(1);
+      if (!fitNotes()) {
+        history.historicalCheckpoint = undefined;
+        history.interveningNotes = undefined;
+      }
+    }
+    if (live && prCheck.state === 'live') {
+      const withHeads = {
+        ...refused,
+        prCheck: { ...prCheck, headsOmitted: undefined },
+        openPrHeads: live.nodes,
+      };
+      if (fits(withHeads)) return withHeads;
+    }
+    return refused;
+  }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
