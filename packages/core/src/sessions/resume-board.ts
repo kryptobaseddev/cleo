@@ -927,6 +927,24 @@ export async function readResumeLead(
     };
     if (listed && prCheck.state === 'live')
       projected.prCheck = { ...prCheck, headsOmitted: undefined };
+    // A reader may quote the refusal without reaching the final observation.
+    // Repeat only a verified address, and never displace a source, PR or cursor for it.
+    if (verifiedLive && incumbent.head) {
+      const { agent, host } = incumbent.head;
+      const named = {
+        ...projected.leadTransfer,
+        reason: `You cannot assume the role. The live incumbent is ${agent}@${host}.`,
+      };
+      if (
+        fits({
+          ...projected,
+          leadTransfer: named,
+          recheckCursor: `lead.${'x'.repeat(43)}`,
+          ...(listed && live && { openPrHeads: live.nodes }),
+        })
+      )
+        projected.leadTransfer = named;
+    }
     const snapshot = JSON.stringify([
       a.sha256,
       live,

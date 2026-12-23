@@ -431,7 +431,7 @@ export const querySessionJobList = <ThrowOnError extends boolean = false>(option
 });
 
 /**
- * Resume this project. For a returning lead, call first with lead=true alone to check the incumbent, latest instructions, holds and review queue. Read only. No IDs required. Omit lead for the full work board.
+ * Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.
  */
 export const querySessionBoard = <ThrowOnError extends boolean = false>(options?: Options<QuerySessionBoardData, ThrowOnError>): RequestResult<QuerySessionBoardResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QuerySessionBoardResponses, unknown, ThrowOnError>({
     url: '/v1/session/board',

@@ -193,7 +193,8 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
 
   it('T15595 directs returning leads to the passive board before asking for an ID', () => {
     const board = buildToolsList().find((tool) => tool.name === 'cleo_session_board');
-    expect(board?.description).toContain('lead=true alone');
+    expect(board?.description).toContain('First call with only lead=true');
+    expect(board?.description).toContain('separate task list');
     expect(board?.description).toContain('No IDs required');
     expect(board?.inputSchema.properties.compact?.description).toContain('noteParts');
     expect(board?.inputSchema.properties.lead).toMatchObject({

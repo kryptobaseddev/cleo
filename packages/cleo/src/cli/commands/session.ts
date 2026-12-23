@@ -442,7 +442,7 @@ const boardCommand = defineCommand({
   meta: {
     name: 'board',
     description:
-      'Read the project board without changing sessions or claims. Returning leads use --lead first. No IDs required.',
+      'Resume or continue a project with --lead first. Omit --lead for a separate task list. Read only. No IDs required.',
   },
   async run({ args }) {
     await dispatchFromCli(

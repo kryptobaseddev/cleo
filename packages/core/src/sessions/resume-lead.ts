@@ -251,7 +251,7 @@ export async function readLeadHandoff(
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
     return engineError('E_VALIDATION', 'No typed handoff.', {
-      fix: 'Read every root note for reported actions, holds and PR order. Verify with the incumbent before acting.',
+      fix: 'Report the lead, actions, holds and PR order with exact IDs from every root note. Verify before acting.',
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;

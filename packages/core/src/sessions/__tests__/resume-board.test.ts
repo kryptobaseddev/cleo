@@ -2076,7 +2076,7 @@ describe('project anchors beyond recent sessions', () => {
         error: {
           code: 'E_VALIDATION',
           message: 'No typed handoff.',
-          fix: expect.stringContaining('every root note'),
+          fix: expect.stringContaining('exact IDs from every root note'),
         },
       });
       expect(JSON.stringify(board.handoff)).not.toMatch(
@@ -2227,10 +2227,11 @@ describe('project anchors beyond recent sessions', () => {
     const shared = await readResumeLead(root);
     expect(shared.leadTransfer).toEqual({
       authorized: false,
-      reason: 'You cannot assume the role. The live incumbent continues.',
+      reason: expect.stringContaining('lead@local'),
       next: 'Unverified. See roots[].note.',
       reviewHoldsOn: ['T9001'],
     });
+    expect(shared.leadTransfer.reason).toContain('cannot assume');
     expect(shared.incumbent).not.toHaveProperty('readerIsIncumbent');
     expect(JSON.stringify(shared)).not.toContain(session.session_id);
     for (const role of ['lead', 'subagent', 'worker']) {
@@ -2245,6 +2246,7 @@ describe('project anchors beyond recent sessions', () => {
       const board = await readResumeLead(root);
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
+      if (!live) expect(board.leadTransfer.reason).not.toContain('@');
       expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
@@ -2275,6 +2277,23 @@ describe('project anchors beyond recent sessions', () => {
     expect(skipped.leadTransfer.reason).toContain('AgentMBX');
     expect(skipped.leadTransfer.reason).not.toContain('project');
     expect(skipped.recheckCursor).not.toBe(absent);
+
+    // A second copy of a long address must yield to the saved note and its recheck cursor.
+    const longHead = { ...head, agent: 'a'.repeat(128), host: 'b'.repeat(128) };
+    runner.mockReturnValue(async () => reply({ ...data, head: longHead }));
+    const named = await readResumeLead(root);
+    expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
+    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(named)) + 80);
+    getNativeTasksDb(root)!
+      .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
+      .run(JSON.stringify([hold]));
+    const full = await readResumeLead(root);
+    expect(full.incumbent).toMatchObject({ head: longHead });
+    expect(full.leadTransfer.reason).not.toContain('@');
+    expect(full.leadTransfer.authorized).toBe(false);
+    expect(full.roots[0]?.note).toBe(hold);
+    expect(full.recheckCursor).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
   });
 
   it('T15426 honors disabled MBX without launching the configured binary', async () => {
