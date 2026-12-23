@@ -856,8 +856,21 @@ export async function readResumeLead(
       row.withheld = true;
     }
   }
+  // Without a usable checkpoint any visible or withheld source can carry a hold.
+  // Preserve every note and selector before repeating IDs in the guidance.
+  const incomplete = () => {
+    const review = roots.filter((row) => row.note || row.withheld || pages.get(row.id) === null);
+    if (review.length) {
+      result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
+      if (!fitNotes()) {
+        result.leadTransfer.reviewHoldsOn = undefined;
+        result.leadTransfer.next = 'Review all roots for holds.';
+      }
+    }
+    return result;
+  };
   // An unavailable live listing must never fall back to a local-only cursor.
-  if (live === null) return result;
+  if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
   if (
     !projectId ||
@@ -877,7 +890,7 @@ export async function readResumeLead(
         row.beforeNote !== row.total,
     )
   )
-    return result;
+    return incomplete();
   // A clean offline restore may have no local record. Preserve that exact
   // unknown state. A timeout, relayed lease or stale observation cannot match.
   if (
@@ -887,7 +900,7 @@ export async function readResumeLead(
       verifiedLive
     )
   )
-    return result;
+    return incomplete();
   // Ignore only sampling time and the ticking age. A threshold crossing
   // changes the observation itself. The reply always carries fresh evidence.
   const role =
@@ -988,7 +1001,7 @@ export async function readResumeLead(
           fix: 'Refresh PR and lead notes.',
         },
       );
-      return result;
+      return incomplete();
     }
   }
   const complete = fit(typed);
@@ -1035,7 +1048,7 @@ export async function readResumeLead(
       // @sync-invariant none:local-only The local reply budget cannot fit a second copy.
       engineError('E_VALIDATION', 'Handoff too large.', { fix: 'Shorten the latest lead notes.' }),
     ) ??
-    result
+    incomplete()
   );
 }
 

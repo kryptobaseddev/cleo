@@ -108,7 +108,22 @@ describe('session.board is a read-only project query (T15277)', () => {
       expect(leadRead).toHaveBeenLastCalledWith('/local-project', true, false, true);
       setFieldContext(resolveFieldContext({ field: '/data/roots' }));
       await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
-      expect(dispatch.mock.calls[2]?.[3]).toEqual({ lead: true });
+      expect(dispatch.mock.calls[2]?.[3]).toEqual({ lead: true, compact: true });
+      const cursor = 'lead.' + 'a'.repeat(43);
+      setFieldContext(resolveFieldContext({ field: '/data/unchanged' }));
+      await runCommand(sessionCommand, {
+        rawArgs: ['board', '--lead', '--compact', '--cursor', cursor],
+      });
+      const recheck = dispatch.mock.calls[3]![3];
+      expect(recheck).toEqual({ lead: true, compact: true, cursor });
+      expect(await handler.query('board', recheck)).toMatchObject({
+        error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--compact') },
+      });
+      leadRead.mockResolvedValueOnce({ authority: 'evidence-only', recheckCursor: cursor });
+      expect(await handler.query('board', recheck)).toMatchObject({
+        success: true,
+        data: { unchanged: true },
+      });
       setFieldContext(resolveFieldContext({}));
       for (const bad of [
         { lead: 'yes' },
@@ -123,7 +138,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       }
       expect(read).not.toHaveBeenCalled();
       await handler.query('board', {});
-      expect(leadRead).toHaveBeenCalledTimes(2);
+      expect(leadRead).toHaveBeenCalledTimes(4);
       expect(read).toHaveBeenCalledTimes(1);
     } finally {
       dispatch.mockRestore();

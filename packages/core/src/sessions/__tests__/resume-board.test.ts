@@ -2189,6 +2189,10 @@ describe('project anchors beyond recent sessions', () => {
       write.run(data, 'T9002');
       const board = await readResumeLead(root, false);
       expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
+      if (board.roots.some((r) => r.withheld))
+        expect(board.leadTransfer.reviewHoldsOn).toContain('T9002');
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     }
   });

@@ -464,7 +464,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || allowsCompactProjection()) && {
+          (args.lead === true || args.jobs === true || allowsCompactProjection()) && {
             compact: true,
           }),
       },
