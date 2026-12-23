@@ -1093,6 +1093,25 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
+      const before = await read();
+      expect(before.handoff.success).toBe(true);
+      expect(before.leadTransfer.reviewHoldsOn).toBeUndefined();
+      const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
+      note('T9003', hold);
+      const board = await read();
+      expect(board.handoff).toEqual(before.handoff);
+      expect(board.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9003'],
+      });
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).not.toBe(before.recheckCursor);
+      expect((await read()).recheckCursor).toBe(board.recheckCursor);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
     describe('T15485 linked checkpoints', () => {
       const link = (
         taskId = 'T9002',
@@ -1732,7 +1751,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(board.authority).toBe('evidence-only');
         expect(board.leadTransfer).toMatchObject({
           authorized: false,
-          next: 'Quote action and every blocker.',
+          reviewHoldsOn: ['T9002'],
         });
         expect(board.prCheck.state).toBe('unchecked');
         expect(board.recheckCursor).toBeTruthy();
@@ -2156,7 +2175,9 @@ describe('project anchors beyond recent sessions', () => {
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     const result = await readResumeLead(root);
     expect(existsSync(marker)).toBe(false);
-    expect(result.incumbent).toEqual({ state: 'unknown', reason: 'disabled' });
+    expect(result.incumbent).toEqual({ check: 'AgentMBX', state: 'unknown', reason: 'disabled' });
+    expect(result.leadTransfer.authorized).toBe(false);
+    expect(result.leadTransfer.reason).toContain('AgentMBX');
   });
 
   it('T15426 reports an absent binary through the default lead reader', async () => {

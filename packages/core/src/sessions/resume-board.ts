@@ -721,10 +721,14 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
-  const [incumbent, live] = await Promise.all([
-    mbx ? observeLead(projectRoot, projectId) : ({ check: 'AgentMBX', state: 'skipped' } as const),
+  const [observation, live] = await Promise.all([
+    mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
+  const unchecked =
+    observation.state === 'skipped' ||
+    (observation.state === 'unknown' && observation.reason === 'disabled');
+  const incumbent = unchecked ? { check: 'AgentMBX' as const, ...observation } : observation;
   const prCheck =
     live === undefined
       ? { state: 'unchecked' as const, check: '--prs / prs=true' }
@@ -778,12 +782,13 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       authorized: false as const,
       reason: verifiedLive
         ? 'You cannot assume the role. The live incumbent continues.'
-        : incumbent.state === 'skipped'
+        : unchecked
           ? 'You cannot assume the lead role. AgentMBX was unchecked.'
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
       next: verifiedLive
         ? 'Brief on PRs, holds, task order.'
         : 'Other readers brief on PRs, holds and task order.',
+      reviewHoldsOn: undefined as string[] | undefined,
     },
     authority: 'evidence-only' as const,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
@@ -896,7 +901,18 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
     const projected = { ...result, roots: visibleRoots, handoff };
     if (handoff.success) {
-      projected.leadTransfer = { ...result.leadTransfer, next: 'Quote action and every blocker.' };
+      // A valid checkpoint can coexist with a later stop on another root.
+      // Surface the note sources without trying to classify prose or timestamps.
+      const reviewHoldsOn = visibleRoots
+        .filter(({ id, note }) => note && !handoff.data.sourceTaskIds.includes(id))
+        .map(({ id }) => id);
+      projected.leadTransfer = {
+        ...result.leadTransfer,
+        next: reviewHoldsOn.length
+          ? 'Quote action and blockers. Review PRs and other holds.'
+          : 'Quote action and every blocker.',
+        reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
+      };
     }
     if (listed && prCheck.state === 'live')
       projected.prCheck = { ...prCheck, headsOmitted: undefined };
