@@ -1133,7 +1133,7 @@ export async function checkGoalRuntime(
     };
   }
   // Bounded like --version: a slow machine reports the goal as unknown, not a slow doctor.
-  const status = readGoalStatus(projectRoot, process.env, 2000);
+  const status = await readGoalStatus(projectRoot, process.env, 2000);
   const details = {
     bin: s.bin,
     version: s.version,

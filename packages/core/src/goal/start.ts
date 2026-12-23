@@ -268,7 +268,7 @@ export async function startGoal(
       });
     }
 
-    const bin = resolveGoalStartBin(projectRoot, slug);
+    const bin = await resolveGoalStartBin(projectRoot, slug);
     if (!bin.success) {
       refuse(bin.error.code, bin.error.message);
       return bin;

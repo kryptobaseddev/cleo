@@ -20,6 +20,7 @@
 import type {
   SessionOps as SessionContracts,
   SessionEndParams,
+  SessionEndResult,
   SessionGcParams,
   SessionHandoffShowParams,
   SessionLintParams,
@@ -695,6 +696,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       );
     }
 
+    let nextActionTruncation: SessionEndResult['nextActionTruncation'];
     // If session ended successfully, compute and persist debrief + handoff data
     if (endResult.data) {
       const sessionId = endResult.data.sessionId;
@@ -710,14 +712,16 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
             nextAction: params.nextAction,
             continuation: params.continuation,
           });
+          nextActionTruncation = debriefResult?.data?.handoff?.nextActionTruncation;
         } catch {
           // Debrief failure — fall back to handoff only
           try {
-            await sessionComputeHandoff(projectRoot, sessionId, {
+            const fallback = await sessionComputeHandoff(projectRoot, sessionId, {
               note: params.note,
               nextAction: params.nextAction,
               continuation: params.continuation,
             });
+            if (fallback.success) nextActionTruncation = fallback.data?.nextActionTruncation;
           } catch {
             // Handoff computation failure should not fail the end operation
           }
@@ -754,7 +758,10 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     if (!endResult.data) {
       return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
     }
-    return lafsSuccess(endResult.data, 'end');
+    return lafsSuccess(
+      nextActionTruncation ? { ...endResult.data, nextActionTruncation } : endResult.data,
+      'end',
+    );
   },
 
   resume: async (params: SessionOps['resume'][0]) => {
