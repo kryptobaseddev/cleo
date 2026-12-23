@@ -1611,7 +1611,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Include project full-text fallback matches after stronger matches, marked partial',
+          'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
         cli: { flag: '--include-partial' },
       },
       {

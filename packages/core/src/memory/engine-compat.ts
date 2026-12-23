@@ -39,6 +39,7 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
+import { isMemoryQuestion, isQuestionFiller } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -688,6 +689,7 @@ export function memoryFindLimit(limit: number | undefined): number | undefined {
  * @param hits - Every source's hits, in source order.
  * @param query - The find query.
  * @param limit - The most to return.
+ * @param lessonScores - Evidence for partial lesson suggestions, computed before trimming titles.
  * @returns The ranked hits kept, and the notice when any were cut.
  * @task T14930
  */
@@ -695,13 +697,21 @@ export function rankAndCapFindHits(
   hits: BrainCompactHit[],
   query: string,
   limit: number,
+  lessonScores?: ReadonlyMap<BrainCompactHit, number>,
 ): { results: BrainCompactHit[]; truncated?: MemoryFindTruncation } {
   const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u))].filter(
     (w) => w.length > 1,
   );
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
+  const terms = lessonScores?.size ? lessonTerms(query) : undefined;
   const score = (hit: BrainCompactHit): number => {
     const title = hit.title.toLowerCase();
+    if (hit.partial && terms) {
+      const support = lessonScores?.get(hit);
+      if (support !== undefined) return support;
+      const tokens = wordSet(title);
+      return terms.filter((term) => tokens.has(term)).length;
+    }
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };
@@ -774,6 +784,18 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
 const LESSON_WORD = /^lessons?$/i;
 
+/** Match whole words only. Literal queries keep their original punctuation. */
+function wordSet(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu));
+}
+
+/** Ignore question framing when looking for supporting words, never for exact matches. */
+function lessonTerms(query: string): string[] {
+  return [...wordSet(query)].filter(
+    (word) => word.length >= 3 && !LESSON_WORD.test(word) && !isQuestionFiller(word),
+  );
+}
+
 /**
  * Lessons a find matches (T14321): lessons are observations whose rule and
  * why rarely contain the word "lesson", so a query naming the type (or
@@ -785,7 +807,8 @@ const LESSON_WORD = /^lessons?$/i;
  * @param only - `--type lesson`: lessons are the whole result.
  * @param limit - The most to return.
  * @param unavailable - Per-request record of failed memory stores.
- * @returns The lesson hits, newest first.
+ * @param scores - Per-request ranking evidence for eligible partial hits.
+ * @returns Literal hits first, then qualified suggestions, newest first on ties.
  * @task T14321
  */
 async function lessonHits(
@@ -794,10 +817,14 @@ async function lessonHits(
   only: boolean,
   limit: number,
   unavailable: Set<MemoryScope>,
+  scores: Map<BrainCompactHit, number>,
 ): Promise<BrainCompactHit[]> {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!only && !words.some((w) => LESSON_WORD.test(w))) return [];
+  const named = only || words.some((w) => LESSON_WORD.test(w));
+  if (!named && !isMemoryQuestion(query)) return [];
   const terms = words.filter((w) => !LESSON_WORD.test(w));
+  const candidates = lessonTerms(query);
+  if (!named && candidates.length < 2) return [];
   const lessons = await listLessons(root, {
     scope: 'all',
     limit: MEMORY_FIND_ALL_LIMIT,
@@ -807,20 +834,42 @@ async function lessonHits(
     unavailable.add('project').add('global');
     return [];
   });
-  return lessons
-    .filter((l) => {
-      const text = `${l.rule} ${l.why}`.toLowerCase();
-      return terms.every((t) => text.includes(t));
-    })
-    .slice(0, limit)
-    .map((l) => ({
+  const exact: BrainCompactHit[] = [];
+  const partial: BrainCompactHit[] = [];
+  for (const l of lessons) {
+    const text = named ? `${l.rule} ${l.why}`.toLowerCase() : '';
+    const literal = named && terms.every((t) => text.includes(t));
+    let support = 0;
+    if (!literal) {
+      if (candidates.length < 2) continue;
+      // A term in the rule needs corroboration in the incident or a second
+      // rule term. Never suggest a lesson based on an incidental body hit.
+      const rule = wordSet(l.rule);
+      const matched = candidates.filter((term) => rule.has(term));
+      if (!matched.length) continue;
+      const why = wordSet(l.why);
+      support = matched.length + matched.filter((term) => why.has(term)).length;
+      if (support < 2) continue;
+    }
+    const hit: BrainCompactHit = {
       id: l.id,
       type: 'observation' as const,
       title: l.rule.slice(0, 80),
       date: l.createdAt,
       _next: memoryFindHitNext(l.id),
       ...(l.scope === 'global' ? { scope: 'global' as const } : {}),
-    }));
+    };
+    if (literal) {
+      exact.push(hit);
+      if (exact.length === limit) break;
+    } else {
+      hit.partial = true;
+      scores.set(hit, support);
+      partial.push(hit);
+    }
+  }
+  partial.sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0));
+  return exact.concat(partial).slice(0, limit);
 }
 
 /**
@@ -850,7 +899,7 @@ export async function memoryFind(
     dateEnd?: string;
     /** T418: filter results to observations produced by a specific agent. */
     agent?: string;
-    /** Opt into partial project FTS matches after fully supported hits. */
+    /** Opt into partial full-text and lesson matches after fully supported hits. */
     includePartial?: boolean;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
@@ -863,17 +912,45 @@ export async function memoryFind(
   params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
     const unavailable = new Set<MemoryScope>();
+    const lessonScores = new Map<BrainCompactHit, number>();
     if (params.lessons === true) {
+      if (
+        params.agent !== undefined ||
+        params.dateStart ||
+        params.dateEnd ||
+        (params.tables && !params.tables.includes('observations'))
+      ) {
+        // @sync-invariant none:input-shape reject unsupported filters before any lesson read or write
+        return {
+          success: false,
+          error: {
+            code: 'E_INVALID_INPUT',
+            message: 'Lesson-only search cannot apply agent, date or unrelated table filters.',
+          },
+        };
+      }
       const root = resolveRoot(projectRoot);
-      const hits = await lessonHits(root, params.query, true, params.limit ?? 10, unavailable);
+      const hits = await lessonHits(
+        root,
+        params.query,
+        true,
+        params.limit ?? 10,
+        unavailable,
+        lessonScores,
+      );
+      const result: SearchBrainCompactResult = {
+        results: hits,
+        total: hits.length,
+        tokensEstimated: hits.length * 50,
+      };
+      applyPartialMatchPolicy(result, params.includePartial);
       return {
         success: true,
         data: {
-          results: params.compact ? compactFindHits(hits) : hits,
+          ...result,
+          results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size ? { unavailableScopes: [...unavailable] } : {}),
-          ...(await logGlobalRetrieval(root, 'find', hits)),
-          total: hits.length,
-          tokensEstimated: hits.length * 50,
+          ...(await logGlobalRetrieval(root, 'find', result.results)),
         },
       };
     }
@@ -913,8 +990,8 @@ export async function memoryFind(
             dateStart: params.dateStart,
             dateEnd: params.dateEnd,
             agent: params.agent,
-            // Pool document and BRAIN candidates before counting partial hits.
-            includePartial: withDocs || params.includePartial,
+            // Count and filter once after merging all eligible sources.
+            includePartial: true,
             includeHistory: params.includeHistory,
           },
           'defer',
@@ -931,7 +1008,6 @@ export async function memoryFind(
       result.results = rankDocHitsWithBrain(result.results, docs);
       result.total += docs.length;
       result.tokensEstimated += docs.length * 50;
-      applyPartialMatchPolicy(result, params.includePartial);
     }
     // T13720: main-brain hits follow the project's, under their own limit, so a
     // busy project never hides them. Agent provenance and date windows are
@@ -952,20 +1028,40 @@ export async function memoryFind(
         unavailable.add('global');
       }
     }
-    // A query mentioning lessons can surface them, except in a decision-only search.
-    if (!docsOnly && !decisionSearch && params.agent === undefined) {
-      const seen = new Set(result.results.map((h) => h.id));
-      const lessons = (await lessonHits(root, params.query, false, pool, unavailable)).filter(
-        (h) => !seen.has(h.id),
+    if (
+      !docsOnly &&
+      !decisionSearch &&
+      params.agent === undefined &&
+      !params.dateStart &&
+      !params.dateEnd &&
+      (!brainTables || brainTables.includes('observations'))
+    ) {
+      const lessons = await lessonHits(root, params.query, false, pool, unavailable, lessonScores);
+      const key = (h: BrainCompactHit) => `${h.scope ?? 'project'}:${h.id}`;
+      const byId = new Map(
+        lessons.length
+          ? result.results.filter((h) => h.type === 'observation').map((h) => [key(h), h] as const)
+          : [],
       );
-      result.results.push(...lessons);
-      result.total += lessons.length;
-      result.tokensEstimated += lessons.length * 50;
+      for (const hit of lessons) {
+        const existing = byId.get(key(hit));
+        if (existing) {
+          if (existing.partial && !hit.partial) delete existing.partial;
+          const score = lessonScores.get(hit);
+          if (score !== undefined) lessonScores.set(existing, score);
+          continue;
+        }
+        result.results.push(hit);
+        result.total++;
+        result.tokensEstimated += 50;
+      }
     }
+    delete result.partialMatches;
+    applyPartialMatchPolicy(result, params.includePartial);
     if (unavailable.size) result.unavailableScopes = [...unavailable];
     // T14930: every source above returns up to the limit; rank the merged hits
     // and cut them to it, so a broad term never returns several limits.
-    const capped = rankAndCapFindHits(result.results, params.query, limit);
+    const capped = rankAndCapFindHits(result.results, params.query, limit, lessonScores);
     result.results = capped.results;
     result.tokensEstimated = result.results.length * 50;
     if (capped.truncated) {

@@ -496,7 +496,7 @@ function searchWithFts5(
   // T12073: conjunctive-first. `fts5Queries.and` requires every term (high
   // precision); the OR form is used only when AND matches nothing, preserving
   // the recall the disjunctive builder was introduced for (T553).
-  const fts5Queries = buildFts5Queries(query, { regularPlurals: true });
+  const fts5Queries = buildFts5Queries(query, { regularPlurals: true, questionFallback: true });
   const partialTypes: NonNullable<BrainMemorySearchResult['partialTypes']> = [];
 
   if (tables.includes('decisions')) {
@@ -860,6 +860,20 @@ export interface Fts5QueryPair {
   readonly termCount: number;
 }
 
+/** Recognize questions without treating ordinary multiword keyword searches as questions. */
+export function isMemoryQuestion(query: string): boolean {
+  return (
+    query.trimEnd().endsWith('?') || /^\s*(?:how|when|where|why|what|which|who)\s/i.test(query)
+  );
+}
+
+/** Exclude common question framing from partial suggestions only. */
+export function isQuestionFiller(word: string): boolean {
+  return /^(?:a|an|and|are|can|could|did|do|does|for|from|had|has|have|how|i|in|into|is|it|its|my|of|on|or|our|should|the|their|this|that|to|use|using|was|we|were|what|when|where|which|who|why|will|with|without|would|you|your)$/.test(
+    word,
+  );
+}
+
 /**
  * Build the AND and OR MATCH expressions for a natural-language query.
  *
@@ -891,7 +905,7 @@ export interface Fts5QueryPair {
  * without letting it dominate the common case.
  *
  * @param query - the raw user query.
- * @param options - Allow regular English plurals to match a complete singular token in multiword project queries.
+ * @param options - Allow regular plurals and omit question framing from the disjunctive retry.
  * @returns AND/OR MATCH expressions and the usable term count.
  *
  * @example
@@ -906,12 +920,14 @@ export interface Fts5QueryPair {
  */
 export function buildFts5Queries(
   query: string,
-  options?: { regularPlurals?: boolean },
+  options?: { regularPlurals?: boolean; questionFallback?: boolean },
 ): Fts5QueryPair {
   const rawTokens = query.trim().split(/\s+/).filter(Boolean);
   const seen = new Set<string>();
   const terms: string[] = [];
   const forms: string[] = [];
+  const fallback: string[] = [];
+  const question = options?.questionFallback && isMemoryQuestion(query);
 
   for (const t of rawTokens) {
     // Strip leading/trailing non-word characters (e.g. "EPIC:" → "EPIC", "—" → "")
@@ -927,6 +943,7 @@ export function buildFts5Queries(
     // a quoted string with a prefix match.
     const term = `"${stripped.replace(/"/g, '""')}"*`;
     terms.push(term);
+    if (!question || !isQuestionFiller(lower)) fallback.push(term);
     // Prefixes find "counts" from "count" but not the reverse. Only retry
     // simple words, never shorten IDs, and never turn "counts" into "counter".
     const plural =
@@ -941,7 +958,7 @@ export function buildFts5Queries(
   const allForms = forms.join(' AND ');
   return {
     and,
-    or: terms.join(' OR '),
+    or: fallback.join(' OR ') || '""',
     termCount: terms.length,
     ...(terms.length > 1 && allForms !== and ? { allForms } : {}),
   };

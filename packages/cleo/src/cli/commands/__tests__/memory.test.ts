@@ -279,6 +279,28 @@ describe('explicit memory-use front door (T15117)', () => {
     ).rejects.toThrow(/--include-partial cannot be combined/);
   });
 
+  it('forwards partial lesson queries through CLI and dispatch (T15579)', async () => {
+    const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');
+    const { id } = await observeGlobalBrain({
+      type: 'lesson',
+      title: 'Keep a separate deployment ledger',
+      text: 'The ledger records the previous release for rollback.',
+    });
+    const query = 'How do I recover the deployment ledger after a failed rollout?';
+    const args = ['find', query, '--type', 'lesson', '--compact'];
+    const strict = JSON.parse(await runMemory(args));
+    expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
+    const expanded = JSON.parse(await runMemory([...args, '--include-partial']));
+    expect(expanded.data.results).toMatchObject([{ id, scope: 'global', partial: true }]);
+    const adapter = await new MemoryHandler().query('find', {
+      query,
+      lessons: true,
+      compact: true,
+      includePartial: true,
+    });
+    expect(adapter.data).toEqual(expanded.data);
+  });
+
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
     const query = 'fixture nonexistentword';
     const base = ['find', query, '--type', 'observation', '--compact'];

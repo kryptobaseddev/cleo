@@ -89,6 +89,112 @@ describe('lessons through memory find (T14321)', () => {
     expect(hits.map((h) => h.id)).toContain('O-rule');
   });
 
+  it('keeps literal results first, discloses fallback counts and labels opt-in hits', async () => {
+    await seed([
+      {
+        id: 'O-strong',
+        type: 'lesson',
+        title: 'Keep explicit commit boundaries',
+        narrative: 'Check the boundary and each explicit commit before merging.',
+      },
+    ]);
+    const params = { query: 'explicit commit boundaries', lessons: true, compact: true };
+    expect(await memoryFind(params, root)).toMatchObject({
+      success: true,
+      data: {
+        results: [{ id: 'O-strong' }],
+        total: 1,
+        tokensEstimated: 50,
+        partialMatches: { included: false, atLeast: 1, flag: '--include-partial' },
+      },
+    });
+    const expanded = { ...params, includePartial: true };
+    const hits = await find(expanded);
+    expect(hits).toMatchObject([{ id: 'O-strong' }, { id: 'O-rule', partial: true }]);
+    expect(hits[0]).not.toHaveProperty('partial');
+    expect(await find({ ...expanded, limit: 1 })).toEqual(hits.slice(0, 1));
+    expect(await find({ ...expanded, limit: 0 })).toEqual(hits);
+  });
+
+  it('can recover a current owner rule from a question without widening filtered reads', async () => {
+    const { observeGlobalBrain } = await import('../global-brain.js');
+    const { id } = await observeGlobalBrain({
+      type: 'lesson',
+      title: 'Check the packaging manifest before publishing',
+      text: 'An obsolete manifest caused an empty distribution.',
+    });
+    const query = 'How should I verify the manifest for a new distribution?';
+    for (const lessons of [true, false]) {
+      const base = { query, lessons, compact: true };
+      const strict = await memoryFind(base, root);
+      expect(strict).toMatchObject({
+        success: true,
+        data: { results: [], total: 0, partialMatches: { included: false } },
+      });
+      const hits = await find({ ...base, includePartial: true });
+      expect(hits[0]).toMatchObject({
+        id,
+        scope: 'global',
+        partial: true,
+        _next: expect.anything(),
+      });
+      expect(hits.filter((hit) => hit.id === id)).toHaveLength(1);
+    }
+    for (const filter of [
+      { tables: ['docs'] },
+      { tables: ['decisions'] },
+      { tables: ['patterns'] },
+      { agent: 'foreign' },
+      { dateEnd: '1990-01-01' },
+    ]) {
+      expect(
+        (await find({ query, ...filter, includePartial: true })).map((h) => h.id),
+      ).not.toContain(id);
+    }
+  });
+
+  it('does not infer support from substrings, filler, or repeated question terms', async () => {
+    for (const query of [
+      'How should I do it?',
+      'How do I age a cache?',
+      'commit commit?',
+      'How can I fix an unrelated catalog?',
+    ]) {
+      expect(await find({ query, lessons: true, includePartial: true })).toEqual([]);
+    }
+    const [exact] = await find({ query: 'paths paths', lessons: true, includePartial: true });
+    expect(exact?.id).toBe('O-rule');
+    expect(exact?.partial).toBeUndefined();
+  });
+
+  it('refuses unsupported filters rather than searching both stores without them', async () => {
+    for (const filter of [
+      { agent: 'other' },
+      { dateStart: '2020-01-01' },
+      { tables: ['patterns'] },
+    ]) {
+      expect(await memoryFind({ query: 'commit', lessons: true, ...filter }, root)).toMatchObject({
+        success: false,
+        error: { code: 'E_INVALID_INPUT' },
+      });
+    }
+  });
+
+  it('does not return project observations on question framing alone', async () => {
+    await seed([
+      {
+        id: 'O-filler',
+        type: 'lesson',
+        title: 'Use a staging server',
+        narrative: 'Use this for testing.',
+      },
+    ]);
+    const query = 'Which nautical unicorns use starlight to levitate?';
+    for (const lessons of [true, false]) {
+      expect(await find({ query, lessons, includePartial: true })).toEqual([]);
+    }
+  });
+
   it('--type lesson filters to lessons, matched on the rule and the why', async () => {
     expect((await find({ query: 'explicit', lessons: true })).map((h) => h.id)).toEqual(['O-rule']);
     expect((await find({ query: 'stray index', lessons: true })).map((h) => h.id)).toEqual([
