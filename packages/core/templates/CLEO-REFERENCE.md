@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.48.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.49.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -27,6 +27,8 @@ Output detail (ADR-086): `--output count` counts the returned rows, agreeing wit
 **Lead evidence in one read.** Use `cleo session board --lead` or `cleo_session_board` with `lead=true`. This passive read includes the current AgentMBX observation and bounded latest notes for each declared root. With `--no-mbx` or `mbx=false`, `incumbent.state=skipped` applies only to the AgentMBX check. `roots[].status=resolved` means Cleo found the record. Read `open` for task counts. Missing, stale, relayed or skipped observations leave authority unconfirmed. No read identifies the reader or transfers the role. Verify the epoch and holder before acting.
 
 Keep the full tool result separate from the model's summary. When it contains a nonempty `recheckCursor`, repeat the same read with `--cursor <recheckCursor>` or MCP `cursor`, keeping the same MBX and PR settings. Only `unchanged=true` permits reuse of the retained evidence. Use the new incumbent observation. A missing cursor, error or lost original requires a full read. The comparison covers the declaration, displayed root pages, open counts and incumbent state. It ignores sampling time and ticking heartbeat age.
+
+For active local Orca dispatches use `cleo session board --workers` or `cleo_session_board` with `workers=true`. Recheck with the worker cursor separately. Check coverage before relying on an empty list. Only verified bindings identify a Cleo task. Check liveness and outcome before restarting work.
 
 PRs default to `prCheck.state=unchecked`. For a fresh comparison start with `cleo session board --lead --prs` or `cleo_session_board` with `lead=true, prs=true`. Require `prCheck.state=live`. The cursor covers the repository and all open PR numbers and heads, even when the list does not fit. `prCheck.headsOmitted=true` means the full board could only fit a count. An `unchanged=true` reply always omits the list. Use `openPrHeads` from the retained board when present. Fetch current revisions before acting. For one valid structured queue, `prCheck.savedQueue` compares its entire set of open numbers and heads (`matches` or `differs`). If the source is missing or ambiguous, it returns `unknown`. Reconcile differences before acting. An unavailable or incomplete listing yields no cursor. A typed handoff must match an open head. An unambiguous saved action can report `actionPrStatus` of `verified-open`, `merged` or `closed` from GitHub. Treat `unknown` as unchecked. `cleo briefing --prs` or `cleo_session_briefing_show` with `prs=true` checks action references in one read. Offline handoffs remain historical. Verify the intended action, CI, reviews and deployment independently. No read can recover unsaved instructions.
 
