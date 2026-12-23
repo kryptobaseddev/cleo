@@ -35,6 +35,7 @@ import type {
   Session,
   SessionContinuation,
 } from '@cleocode/contracts';
+import type { SQL } from 'drizzle-orm';
 import {
   claimTerminalForSession,
   createSession,
@@ -735,68 +736,91 @@ function hasEmptyOrphanClaims(tail: Uint8Array): boolean {
 
 /** Recently closed orphans never adopted whose claimed tasks are still adoptable, newest first. */
 async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
-  const { and, desc, eq, inArray, sql } = await import('drizzle-orm');
+  const { and, desc, eq, inArray, isNull, lte, sql } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
   const { sessions } = await import('../store/tasks-schema.js');
   const db = await getDb(projectRoot);
   // T15568: match the expression and literal predicate of idx_tasks_sessions_orphan_window.
-  // Bound the original window before filtering. Its large historical coverage
-  // reports can otherwise block the Git and mailbox callbacks during resume.
+  // Page over the indexed suffixes. Only adoptable records consume the
+  // output limit. A tie on endedAt (including null) resumes by decreasing id.
   const order = [desc(sessions.endedAt), desc(sessions.id)];
-  const candidates = await db
-    .select({
-      id: sessions.id,
-      tail: sql<Uint8Array>`substr(cast(${sessions.handoffJson} as blob), -512)`,
-    })
-    .from(sessions)
-    .where(
-      and(
-        eq(sessions.status, 'ended'),
-        sql`${sessions.handoffJson} glob '*"[oO][rR][pP][hH][aA][nN]":{*'`,
-      ),
-    )
-    .orderBy(...order)
-    .limit(ORPHAN_LIST_LIMIT * 5)
-    .all();
-  const ids = candidates.filter((row) => !hasEmptyOrphanClaims(row.tail)).map((row) => row.id);
-  if (ids.length === 0) return [];
-  const rows = await db
-    .select({
-      id: sessions.id,
-      name: sessions.name,
-      agent: sessions.agentIdentifier,
-      startedAt: sessions.startedAt,
-      handoffJson: sessions.handoffJson,
-      notesJson: sessions.notesJson,
-    })
-    .from(sessions)
-    .where(and(eq(sessions.status, 'ended'), inArray(sessions.id, ids)))
-    .orderBy(...order)
-    .all();
+  const batch = ORPHAN_LIST_LIMIT * 5;
+  const readPage = (range?: SQL) =>
+    db
+      .select({
+        id: sessions.id,
+        endedAt: sessions.endedAt,
+        tail: sql<Uint8Array>`substr(cast(${sessions.handoffJson} as blob), -512)`,
+      })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.status, 'ended'),
+          sql`${sessions.handoffJson} glob '*"[oO][rR][pP][hH][aA][nN]":{*'`,
+          range,
+        ),
+      )
+      .orderBy(...order)
+      .limit(batch + 1)
+      .all();
   const out: OrphanRecord[] = [];
-  for (const row of rows) {
-    // Offered once: an orphan already adopted is never offered again, even
-    // when the adopter later released its tasks.
-    if (alreadyAdopted(row.notesJson)) continue;
-    const parsed = parseOrphanHandoff(row.handoffJson);
-    if (!parsed) continue;
-    const claims = await adoptableTasks(projectRoot, parsed.marker.claims);
-    if (claims.length === 0) continue;
-    out.push({
-      signature: parsed.marker.signature,
-      view: {
-        sessionId: row.id,
-        name: row.name,
-        agent: row.agent ?? null,
-        reason: parsed.marker.reason,
-        startedAt: row.startedAt,
-        closedAt: parsed.marker.closedAt,
-        claims,
-        continuation: parsed.continuation,
-        adopt: adoptCommand(row.id),
-      },
-    });
-    if (out.length >= ORPHAN_LIST_LIMIT) break;
+  let page = readPage();
+  let datedOnly = false;
+  while (page.length > 0 || datedOnly) {
+    const ids = page
+      .slice(0, batch)
+      .filter((row) => !hasEmptyOrphanClaims(row.tail))
+      .map((row) => row.id);
+    if (ids.length) {
+      const rows = await db
+        .select({
+          id: sessions.id,
+          name: sessions.name,
+          agent: sessions.agentIdentifier,
+          startedAt: sessions.startedAt,
+          handoffJson: sessions.handoffJson,
+          notesJson: sessions.notesJson,
+        })
+        .from(sessions)
+        .where(and(eq(sessions.status, 'ended'), inArray(sessions.id, ids)))
+        .orderBy(...order)
+        .all();
+      for (const row of rows) {
+        // Offered once: an orphan already adopted is never offered again, even
+        // when the adopter later released its tasks.
+        if (alreadyAdopted(row.notesJson)) continue;
+        const parsed = parseOrphanHandoff(row.handoffJson);
+        if (!parsed) continue;
+        const claims = await adoptableTasks(projectRoot, parsed.marker.claims);
+        if (claims.length === 0) continue;
+        out.push({
+          signature: parsed.marker.signature,
+          view: {
+            sessionId: row.id,
+            name: row.name,
+            agent: row.agent ?? null,
+            reason: parsed.marker.reason,
+            startedAt: row.startedAt,
+            closedAt: parsed.marker.closedAt,
+            claims,
+            continuation: parsed.continuation,
+            adopt: adoptCommand(row.id),
+          },
+        });
+        if (out.length >= ORPHAN_LIST_LIMIT) return out;
+      }
+    }
+    // The extra row is the inclusive start of the next page. A row-value
+    // comparison excludes null dates. Seek them separately after the dated
+    // range so SQLite can seek by date and id instead of rescanning the prefix.
+    const next = page[batch];
+    if (!next && !datedOnly) break;
+    datedOnly = next?.endedAt != null;
+    page = readPage(
+      next?.endedAt != null
+        ? sql`(${sessions.endedAt}, ${sessions.id}) <= (${next.endedAt}, ${next.id})`
+        : and(isNull(sessions.endedAt), next && lte(sessions.id, next.id)),
+    );
   }
   return out;
 }

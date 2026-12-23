@@ -402,22 +402,73 @@ describe('crash-safe sessions (T14996)', () => {
     expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
   });
 
-  it('T15568: keeps the original window before filtering empty and already adopted rows', async () => {
+  it('T15569: finds and adopts real claims behind multiple windows of newer empty handoffs', async () => {
+    await crash(env, now);
+    await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    const db = await getDb(env.tempDir);
+    const endedAt = new Date(now + 11 * MINUTE).toISOString();
+    const empty = JSON.stringify({ coverage: '🟢'.repeat(4096), orphan: { claims: [] } });
+    await db.insert(sessions).values(
+      Array.from({ length: 205 }, (_, i) => ({
+        id: `newer-${i}`,
+        name: 'empty',
+        status: 'ended' as const,
+        endedAt,
+        handoffJson: empty,
+      })),
+    );
+    const prepare = vi.spyOn(getNativeTasksDb(env.tempDir)!, 'prepare');
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toMatchObject([
+        { sessionId: CRASHED, claims: ['T001', 'T002'] },
+      ]);
+      const bodies = prepare.mock.calls
+        .map(([statement]) => String(statement))
+        .filter((query) => query.includes('from "tasks_sessions"') && !query.includes('substr('));
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toMatch(/"id" in \(\?\)/i);
+    } finally {
+      prepare.mockRestore();
+    }
+    const adopter = 'ses_20261216100500_adopt1';
+    await env.accessor.upsertSingleSession(session(adopter, now));
+    const result = await adoptOrphanClaims(env.tempDir, CRASHED, {
+      sessionId: adopter,
+      agentId: null,
+    });
+    expect(result.adopted).toEqual(['T001', 'T002']);
+    expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+  });
+
+  it('T15569: skips empty and already adopted rows while preserving newest-first order', async () => {
     const db = await getDb(env.tempDir);
     await db.insert(sessions).values(
-      Array.from({ length: 101 }, (_, i) => ({
+      Array.from({ length: 207 }, (_, i) => ({
         id: `row-${i}`,
         name: 'row',
         status: 'ended' as const,
-        endedAt: new Date(now - i * 1000).toISOString(),
+        endedAt: i <= 100 ? new Date(now - i * 1000).toISOString() : null,
         notesJson: i === 0 ? '["[orphan-adopted-by:other]"]' : '[]',
         handoffJson: JSON.stringify({
           note: 'history',
-          [i === 1 ? 'ORPHAN' : 'orphan']: { claims: i === 0 || i >= 99 ? ['T001'] : [] },
+          [i === 1 ? 'ORPHAN' : 'orphan']: {
+            claims: [0, 99, 100, 101, 106, 107, 206].includes(i) ? ['T001'] : [],
+          },
         }),
       })),
     );
-    expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toEqual(['row-99']);
+    expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toEqual([
+      'row-99',
+      'row-100',
+      'row-206',
+      'row-107',
+      'row-106',
+      'row-101',
+    ]);
   });
 
   it('T15568: ambiguous tails fall back to the full record, with or without the index', async () => {
