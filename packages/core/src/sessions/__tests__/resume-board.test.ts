@@ -1751,6 +1751,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(board.authority).toBe('evidence-only');
         expect(board.leadTransfer).toMatchObject({
           authorized: false,
+          next: 'Quote action and every blocker.',
           reviewHoldsOn: ['T9002'],
         });
         expect(board.prCheck.state).toBe('unchecked');

@@ -908,9 +908,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         .map(({ id }) => id);
       projected.leadTransfer = {
         ...result.leadTransfer,
-        next: reviewHoldsOn.length
-          ? 'Quote action and blockers. Review PRs and other holds.'
-          : 'Quote action and every blocker.',
+        next: 'Quote action and every blocker.',
         reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
       };
     }
