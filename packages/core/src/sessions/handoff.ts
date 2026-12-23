@@ -469,7 +469,7 @@ function evidenceClass(row: HandoffEvidence) {
   return written(row) ? 'instructions' : 'activity';
 }
 
-/** Keep stops ahead of unrelated updates. Retain the action each stop qualifies. @internal */
+/** Keep each scope's newest stop, then each newest instruction, before repeat holds. @internal */
 export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
   const holds = new Map<string, T>();
   const instructions = new Map<string, T>();
@@ -485,9 +485,9 @@ export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
   }
   // Cover each affected scope before a burst of repeated holds from any one.
   const priority = new Map<T, number>();
-  for (const [key, row] of instructions) priority.set(row, holds.has(key) ? 1 : 3);
+  for (const row of instructions.values()) priority.set(row, 1);
   for (const row of holds.values()) priority.set(row, 0);
-  const rank = { holds: 2, instructions: 4, activity: 5 };
+  const rank = { holds: 2, instructions: 3, activity: 4 };
   const order = (row: T) => priority.get(row) ?? rank[evidenceClass(row)];
   return rows.sort((a, b) => order(a) - order(b));
 }

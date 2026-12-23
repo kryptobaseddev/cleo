@@ -338,7 +338,10 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       }
     });
 
-    it('protects each epic’s instruction from a burst of newer holds on another epic', async () => {
+    it.each([
+      false,
+      true,
+    ])('protects each epic’s instruction from a burst of newer holds on another epic (own hold = %s)', async (ownHold) => {
       const accessor = await getTaskAccessor(root);
       const scope = (id: string) => ({
         scope: { type: 'epic' as const, epicId: id, rootTaskId: id },
@@ -350,9 +353,10 @@ describe('project handoff aggregated across sessions (T14958)', () => {
         continuation: undefined,
       };
       await accessor.upsertSingleSession(closed(0, plan, scope('T800')));
-      await accessor.upsertSingleSession(
-        closed(1, { ...plan, note: 'HOLD until reviewed' }, scope('T800')),
-      );
+      if (ownHold)
+        await accessor.upsertSingleSession(
+          closed(1, { ...plan, note: 'HOLD until reviewed' }, scope('T800')),
+        );
       for (let i = 2; i < 26; i++)
         await accessor.upsertSingleSession(
           closed(
@@ -371,7 +375,7 @@ describe('project handoff aggregated across sessions (T14958)', () => {
         board.projectHandoff.workstreams,
         (await computeBriefing(root)).projectHandoff?.workstreams,
       ]) {
-        for (const note of ['Rebase T801', 'HOLD until reviewed'])
+        for (const note of ownHold ? ['Rebase T801', 'HOLD until reviewed'] : ['Rebase T801'])
           expect(view).toContainEqual(
             expect.objectContaining({ note, epicId: 'T800', lastTask: 'T801' }),
           );
@@ -558,10 +562,11 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity[0]?.note).toBe('Rerun the checks');
       expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
-      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
-      expect(board.continuity.slice(1).every((row) => row.continuation?.blockers.length)).toBe(
-        true,
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 15, instructions: 1 });
+      expect(board.continuity.map((row) => row.id)).toEqual(
+        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker']),
       );
+      expect(board.continuity).toContainEqual(expect.objectContaining({ id: 'ses_event20' }));
       expect(board.projectHandoff.full).toContain('--full');
       expect(board.continuity.some((row) => row.note === 'Done, no blockers')).toBe(false);
     });
