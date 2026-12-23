@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { orcaActiveWorkerPageSchema } from '@cleocode/contracts/orca-execution.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readResumeWorkers } from '../resume-workers.js';
@@ -155,7 +158,14 @@ describe('T15592 local active Orca evidence', () => {
     const changed = page(...linked.map((_, i) => row('ctx_' + i, linked[(i + 1) % linked.length])));
     expect(await read(changed, retained)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
     worktrees.mockReturnValueOnce([{ path: '/parent' }, { path: '/other' }]);
-    expect(await read(snapshot)).toMatchObject({ data: { coverage: 'complete', workers: [] } });
+    expect(await read(snapshot)).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['worktrees-unavailable'],
+        workers: [],
+        recheckCursor: null,
+      },
+    });
     worktrees.mockImplementationOnce(() => {
       throw Error('private error');
     });
@@ -167,6 +177,40 @@ describe('T15592 local active Orca evidence', () => {
         recheckCursor: null,
       },
     });
+  });
+
+  it('does not lose linked workers under symlinks or promote a nested project to its parent', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'cleo-orca-link-'));
+    try {
+      const actual = join(temp, 'main');
+      const alias = join(temp, 'alias');
+      const other = join(temp, 'work');
+      await mkdir(join(actual, 'sub'), { recursive: true });
+      await mkdir(other);
+      await symlink(actual, alias, 'junction');
+      worktrees.mockReturnValue([{ path: actual }, { path: other + '/' }]);
+      const snapshot = page(row('ctx_linked', other));
+      for (const directory of [alias, actual + '/']) {
+        const result = await readResumeWorkers(directory, async () => snapshot);
+        expect(result).toMatchObject({
+          data: {
+            coverage: 'complete',
+            workers: [{ dispatchId: 'ctx_linked', binding: 'unbound' }],
+          },
+        });
+        cursorOf(result);
+      }
+      expect(await readResumeWorkers(join(actual, 'sub'), async () => snapshot)).toMatchObject({
+        data: {
+          coverage: 'partial',
+          gaps: ['worktrees-unavailable'],
+          workers: [],
+          recheckCursor: null,
+        },
+      });
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
   });
 
   it('reports unreadable record IDs without losing verified peers', async () => {

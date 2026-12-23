@@ -3,7 +3,8 @@
  * @packageDocumentation
  */
 import { hash } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import type { OrcaActiveWorkerPage } from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { engineError, engineSuccess } from '../engine-result.js';
@@ -39,6 +40,15 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     },
   );
   const current = records.filter(isCurrentOrcaWorker);
+  // Canonical paths establish project membership only. A missing checkout
+  // keeps its lexical path so that a listed worker cannot silently disappear.
+  const canonical = (path: string) => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return resolve(path);
+    }
+  };
   let linked: Set<string> | undefined;
   async function linkedWorkspace(path: string) {
     if (!linked) {
@@ -47,14 +57,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
         const { readResumeCheckouts } = await import('./resume-git.js');
         const { checkouts: entries } = await readResumeCheckouts(root);
         // A nested project must never inherit a parent repository's other worktrees.
-        if (entries.some((entry) => entry.path === root)) {
-          for (const entry of entries) linked.add(entry.path);
-        }
+        const paths = new Set(entries.map((entry) => canonical(entry.path)));
+        if (paths.has(canonical(root))) linked = paths;
+        else gaps.add('worktrees-unavailable');
       } catch {
         gaps.add('worktrees-unavailable');
       }
     }
-    return linked.has(path);
+    return linked.has(canonical(path));
   }
   const counts = new Map<string, number>();
   for (const row of result.workers) {
