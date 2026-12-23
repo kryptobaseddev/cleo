@@ -400,6 +400,20 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     }
   });
 
+  it('T15585 keeps a blocker even when the only scalar action exceeds the budget', async () => {
+    const run = (padding: number) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, { ...prior, nextAction: 'a'.repeat(500) }] },
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+      });
+    const full = await run(0);
+    expect(full.view).toHaveProperty('historicalHandoff.nextAction', 'a'.repeat(500));
+    const { view } = await run(8192 - size(full.data) + 300);
+    expect(view).toHaveProperty('historicalHandoff.blockers', prior.continuation.blockers);
+    expect(view).not.toHaveProperty('historicalHandoff.nextAction');
+  });
+
   it('T15585 keeps the actions and changes belonging to the earlier hold together', async () => {
     const held = {
       ...ordered,
@@ -460,10 +474,15 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       ...tooLarge,
       note: held.note + 'x'.repeat(8192 - size(band.data) + 12 + 8192 - size(counted.data) + 1),
     });
-    expect(exact).toMatchObject({
-      historicalHandoff: { blockers: held.continuation.blockers, nextAction: held.nextAction },
+    expect(exact).toHaveProperty('historicalHandoff.blockers', held.continuation.blockers);
+    expect(exact).not.toHaveProperty('historicalHandoff.nextAction');
+    const single = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12 + 8192 - size(counted.data) + 1),
+      continuation: { ...tooLarge.continuation, nextActions: [held.nextAction] },
     });
-    expect(exact).not.toHaveProperty('historicalHandoff.nextActionCount');
+    expect(single).toHaveProperty('historicalHandoff.nextAction', held.nextAction);
+    expect(single).not.toHaveProperty('historicalHandoff.nextActionCount');
     const full = await dispatch({ lastSession, projectHandoff: { workstreams: [worker, held] } });
     const tight = await run({
       ...held,
