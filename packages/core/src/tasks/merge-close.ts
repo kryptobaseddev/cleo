@@ -3352,6 +3352,7 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       dryRun: dryRun === true,
       rescue: true,
     };
+    if (!opts.dryRun) return cleanupMergedWork(opts, { mergeApply: true });
     return mergePreview ? cleanupMergedWork(opts, { mergePreview }) : cleanupMergedWork(opts);
   },
   canCleanup() {

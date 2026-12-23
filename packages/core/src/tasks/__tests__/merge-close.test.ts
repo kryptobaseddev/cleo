@@ -3585,6 +3585,16 @@ describe('default retirement deps (T15063 review)', () => {
       expect(cleanup).toHaveBeenCalledWith(
         expect.objectContaining({ projectRoot: root, taskIds: ['T1'], dryRun: true, rescue: true }),
       );
+      await cleanupMerged(root, ['T1'], false);
+      expect(cleanup).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectRoot: root,
+          taskIds: ['T1'],
+          dryRun: false,
+          rescue: true,
+        }),
+        { mergeApply: true },
+      );
       stop.mockRejectedValueOnce(new Error('ps failed'));
       await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');
     } finally {
