@@ -249,6 +249,7 @@ async function noteWithheldRecovery(
     const { sessionId, note, actionPrStatus, blockers } = preview;
     offer({ sessionId, note, actionPrStatus, nextAction, blockers });
   }
+  return undefined;
 }
 
 /**
