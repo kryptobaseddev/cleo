@@ -13,6 +13,7 @@ import type { BlobAttachment } from '@cleocode/contracts';
 import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
+import { writeBlobStoreBytesSync } from '../../store/blob-keep.js';
 import { closeDb } from '../../store/sqlite.js';
 import { createDocsReadModel } from '../docs-read-model.js';
 import { buildDocsFetchResult } from '../fetch-result.js';
@@ -61,6 +62,38 @@ describe('T14110 — doc lineage', () => {
       type: 'plan',
     });
   }
+
+  it('resolves an exact slug even without indexable words and follows its replacement', async () => {
+    await seed('a-b', '# Checkpoint', 'T101');
+    const { memoryFind } = await import('../../memory/engine-compat.js');
+    const params = { query: 'a-b', tables: ['docs'], compact: true, limit: 1 };
+    expect(await memoryFind(params, projectRoot)).toMatchObject({
+      success: true,
+      data: { results: [{ id: 'a-b', _next: { fetch: 'cleo docs fetch a-b' } }] },
+    });
+    await seed('current-checkpoint', '# Current', 'T101');
+    await supersedeDoc(projectRoot, { oldSlug: 'a-b', newSlug: 'current-checkpoint' });
+    const hits = await findCurrentDocs(projectRoot, 'a-b', 1);
+    expect(hits).toMatchObject([{ id: 'current-checkpoint', replaces: 'a-b' }]);
+    expect(hits[0]).not.toHaveProperty('partial');
+    const { searchAllProjectDocs } = await import('../docs-ops.js');
+    const result = await searchAllProjectDocs('a-b', { projectRoot, limit: 1 });
+    expect(result.hits).toMatchObject([{ slug: 'current-checkpoint', snippet: '# Current' }]);
+  });
+
+  it('finds restored text without the legacy attachment tree', async () => {
+    await seed('x-y', '# Restored content', 'T102');
+    const dir = join(projectRoot, '.cleo');
+    const [row] = await createAttachmentStore().listAllInProject(projectRoot);
+    if (!row) throw new Error('Missing seeded document');
+    writeBlobStoreBytesSync(dir, row.metadata.sha256, Buffer.from('# Restored content'));
+    rmSync(join(dir, 'attachments', 'keep'), { recursive: true, force: true });
+    rmSync(join(dir, 'attachments', 'sha256'), { recursive: true, force: true });
+    const { searchAllProjectDocs } = await import('../docs-ops.js');
+    const search = await searchAllProjectDocs('x-y', { projectRoot, limit: 1 });
+    expect(search.hits).toMatchObject([{ slug: 'x-y', snippet: '# Restored content' }]);
+    expect(await findCurrentDocs(projectRoot, 'x-y', 1)).toMatchObject([{ id: 'x-y' }]);
+  });
 
   it('follows a supersession chain to the current doc and lists the tasks served', async () => {
     await seed('plan-draft', '# Draft\n\nfor T100\n', 'T100');

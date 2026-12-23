@@ -193,6 +193,78 @@ describe('computeBriefing scope filtering', () => {
     vi.clearAllMocks();
   });
 
+  it.runIf(process.platform !== 'win32')(
+    'T14956 caches only the bounded project alarm and preserves the idle warning',
+    async () => {
+      setupMockAccessor();
+      const { mkdtemp, readFile, readdir, rm, writeFile } = await import('node:fs/promises');
+      const { join } = await import('node:path');
+      const { tmpdir } = await import('node:os');
+      const paths = await import('@cleocode/paths');
+      const root = await mkdtemp(join(tmpdir(), 'cleo-wake-'));
+      const bin = join(root, 'agentmbx');
+      const log = join(root, 'calls');
+      const platform = paths.getCleoPlatformPaths();
+      const spy = vi
+        .spyOn(paths, 'getCleoPlatformPaths')
+        .mockReturnValue({ ...platform, cache: root });
+      try {
+        const row = {
+          name: 'idle-agent',
+          registered: true,
+          state: 'idle',
+          projects: ['/fake/project'],
+          holder: { cli: 'claude', session_id: 'PRIVATE' },
+          unread: 2,
+        };
+        const roster =
+          'idle-agent@mac\tidle\tlead\tclaude\tstamp\tdesc\tidle; 2 woken work message(s) untaken for over 15 min';
+        await writeFile(
+          bin,
+          `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(log)},'x');
+if(process.argv[2]==='agents' && process.env.MBX_HOME==='broken') process.exit(1);
+console.log(process.argv[2]==='agents'?${JSON.stringify(roster)}:${JSON.stringify(JSON.stringify({ host: 'mac', identities: [row] }))});
+`,
+          { mode: 0o700 },
+        );
+        vi.stubEnv('CLEO_AGENTMBX_BIN', bin);
+        vi.stubEnv('MBX_HOME', root);
+        vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+        const read = () => computeBriefing('/fake/project');
+        const calls = async () => (await readFile(log, 'utf8')).length;
+        const one = await read();
+        expect(one.stuckAgents).toMatchObject([{ name: 'idle-agent', idle: true, failedWakes: 2 }]);
+        expect(
+          one.warnings?.some((w) => w.includes('idle-agent') && w.includes('W_STUCK_AGENTS')),
+        ).toBe(true);
+        expect((await read()).stuckAgents).toEqual(one.stuckAgents);
+        expect(await calls()).toBe(2);
+        const cacheDir = join(root, 'resume');
+        const files = await readdir(cacheDir);
+        expect(files).toHaveLength(1);
+        const path = join(cacheDir, files[0]!);
+        const saved = await readFile(path, 'utf8');
+        expect(saved).not.toContain('PRIVATE');
+        await writeFile(path, JSON.stringify({ ...JSON.parse(saved), at: Date.now() - 11000 }));
+        expect((await read()).stuckAgents).toEqual(one.stuckAgents);
+        expect(await calls()).toBe(4);
+        vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+        expect((await read()).stuckAgents).toBeUndefined();
+        expect(await calls()).toBe(4);
+        vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+        vi.stubEnv('MBX_HOME', 'broken');
+        expect((await read()).stuckAgents).toBeUndefined();
+        expect((await read()).stuckAgents).toBeUndefined();
+        expect(await calls()).toBe(8);
+      } finally {
+        vi.unstubAllEnvs();
+        spy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('scope-filters nextTasks with epic scope', async () => {
     setupMockAccessor();
 

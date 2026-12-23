@@ -14,14 +14,20 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GraphIndexFreshness } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockAssess, mockBackground, mockContext, root } = vi.hoisted(() => ({
-  mockAssess: vi.fn(),
-  mockBackground: vi.fn(),
-  mockContext: vi.fn(),
-  root: { path: '' },
-}));
+const { mockAssess, mockBackground, mockContext, mockImpact, mockResolve, root } = vi.hoisted(
+  () => ({
+    mockImpact: vi.fn(),
+    mockResolve: vi.fn(async (_root: string, id?: string) => id ?? 'proj'),
+    mockAssess: vi.fn(),
+    mockBackground: vi.fn(),
+    mockContext: vi.fn(),
+    root: { path: '' },
+  }),
+);
 
 vi.mock('@cleocode/core/nexus/freshness', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/nexus/freshness')>()),
@@ -29,8 +35,9 @@ vi.mock('@cleocode/core/nexus/freshness', async (importOriginal) => ({
   startBackgroundNexusRefresh: mockBackground,
 }));
 vi.mock('@cleocode/core/nexus/context', () => ({ nexusContext: mockContext }));
+vi.mock('@cleocode/core/nexus/impact', () => ({ nexusImpact: mockImpact }));
 vi.mock('@cleocode/core/nexus/registry.js', () => ({
-  resolveNexusQueryProjectId: vi.fn(async (_root: string, id?: string) => id ?? 'proj'),
+  resolveNexusQueryProjectId: mockResolve,
 }));
 vi.mock('@cleocode/core/project-scope', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/project-scope')>()),
@@ -79,6 +86,8 @@ beforeEach(() => {
   root.path = mkdtempSync(join(tmpdir(), 'cleo-nexus-stale-'));
   handler = new NexusHandler();
   mockAssess.mockReset();
+  mockImpact.mockReset();
+  mockResolve.mockClear();
   mockContext.mockReset();
   mockBackground.mockReset();
   mockBackground.mockResolvedValue({ started: true, pid: 4242, reason: 'started' });
@@ -91,6 +100,82 @@ afterEach(() => {
 });
 
 describe('stale nexus answers (T14008 · T14868)', () => {
+  it('T15575 refuses a foreign impact project before any refresh or graph read', async () => {
+    const malformed = await handler.query('impact', { symbol: 'alpha', projectId: 123 });
+    expect(malformed.error?.code).toBe('E_INVALID_INPUT');
+    expect(mockResolve).not.toHaveBeenCalled();
+    mockResolve.mockRejectedValueOnce(new CleoError(ExitCode.INVALID_INPUT, 'Foreign project'));
+    mockAssess.mockResolvedValue(assessment(3239));
+    mockImpact.mockResolvedValue({ success: true, data: { targetNodeId: null } });
+    const result = await handler.query('impact', { symbol: 'alpha', projectId: 'other' });
+    expect(result.success).toBe(false);
+    expect(result.error?.exitCode).toBe(ExitCode.INVALID_INPUT);
+    expect(mockResolve).toHaveBeenCalledWith(root.path, 'other');
+    expect(mockAssess).not.toHaveBeenCalled();
+    expect(mockBackground).not.toHaveBeenCalled();
+    expect(mockImpact).not.toHaveBeenCalled();
+  });
+
+  it('T15575 forwards coverage detail and the resolved project for both impact attempts', async () => {
+    mockResolve.mockResolvedValueOnce('canonical');
+    mockAssess.mockResolvedValueOnce(assessment(10)).mockResolvedValueOnce(assessment(0, 'fresh'));
+    mockImpact
+      .mockResolvedValueOnce({ success: true, data: { targetNodeId: null } })
+      .mockResolvedValueOnce({
+        success: true,
+        data: { targetNodeId: 'src/a.ts::alpha', totalImpact: 0, affected: [] },
+      });
+    const result = await handler.query('impact', {
+      symbol: 'alpha',
+      projectId: 'alias',
+      coverageDetail: true,
+      depth: 2,
+      why: true,
+    });
+    expect(result.data).toMatchObject({
+      targetNodeId: 'src/a.ts::alpha',
+      totalImpact: 0,
+      affected: [],
+    });
+    expect(mockAssess.mock.calls[1]?.[1]).toMatchObject({ force: true });
+    expect(mockResolve).toHaveBeenCalledTimes(1);
+    for (const call of [1, 2])
+      expect(mockImpact).toHaveBeenNthCalledWith(call, root.path, {
+        symbol: 'alpha',
+        projectId: 'canonical',
+        coverageDetail: true,
+        depth: 2,
+        why: true,
+      });
+  });
+
+  it('T15575 distinguishes stale, explicitly allowed, strict and fresh impact misses', async () => {
+    mockAssess.mockResolvedValue(assessment(10));
+    mockImpact.mockResolvedValue({
+      success: true,
+      data: { targetNodeId: null, riskLevel: 'UNKNOWN' },
+    });
+    const params = { symbol: 'missing', noRefresh: true };
+    const stale = await handler.query('impact', params);
+    expect(stale.error).toMatchObject({
+      code: 'E_NOT_FOUND',
+      retryable: true,
+      details: { retryable: true },
+    });
+    expect((await handler.query('impact', { ...params, allowStale: true })).success).toBe(true);
+    const strict = await handler.query('impact', {
+      ...params,
+      allowStale: true,
+      requireFresh: true,
+    });
+    expect(strict.error?.code).toBe('E_NEXUS_INDEX_STALE');
+    mockAssess.mockResolvedValue(assessment(0, 'fresh'));
+    const fresh = await handler.query('impact', params);
+    expect(fresh.success).toBe(true);
+    expect(fresh.data).toMatchObject({ targetNodeId: null, riskLevel: 'UNKNOWN' });
+    expect(mockBackground).not.toHaveBeenCalled();
+  });
+
   it('answers an index past the threshold with the facts and one background refresh (T14868)', async () => {
     mockAssess.mockResolvedValue(assessment(3239));
     mockContext.mockResolvedValue(found);

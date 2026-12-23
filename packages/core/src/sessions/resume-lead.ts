@@ -202,14 +202,22 @@ const targetFix =
 // Allow reference-free actions. Every explicit PR must identify the same
 // local target, even if the receipt and original note are both still valid.
 function matchesCheckpointAction(action: string, pr?: number) {
-  if (/\/pull\/\d|\b(?:PRs|pull\s+requests):?\s*\d/i.test(action)) return false;
+  if (/\/pull\/\d|\b(?:PRs|pull\s+requests):?\s*\d|\bgh\s+pr\b.*(?:--repo\b|-R\b)/i.test(action))
+    return false;
   const references = action.matchAll(
-    /\b(?:PR|pull\s+request)(?:\s*:)?\s*(?:#\s*)?(\d+)\b|#\s*(\d+)\b/gi,
+    /\b(?:PR|pull\s+request)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|\bgh\s+pr\s+(?!list\b|create\b|status\b)\w+\s+(?:--[\w-]+\s+)*(\d+)\b/gi,
   );
   for (const ref of references) {
     if (ref[2] && /[\w./-]/.test(action[ref.index - 1] ?? '')) return false;
-    if (pr === undefined || (ref[1] ?? ref[2]) !== String(pr)) return false;
-    if (/^\s*(?:\/|and\b|or\b)\s*\d+\b/i.test(action.slice(ref.index + ref[0].length)))
+    if (pr === undefined || (ref[1] ?? ref[2] ?? ref[3]) !== String(pr)) return false;
+    // A numeric list or range after a PR is ambiguous. Ordinary quantities
+    // such as "and 3 test shards" and commit prefixes aren't PR references.
+    const rest = action.slice(ref.index + ref[0].length);
+    if (
+      /^\s*(?:[,/&–—-]|and\b|or\b)\s*\d+\b(?!\s+(?:tests?|shards?|checks?|files?|jobs?|runs?|minutes?|hours?|days?)\b)/i.test(
+        rest,
+      )
+    )
       return false;
   }
   return true;
@@ -272,7 +280,7 @@ export async function readLeadHandoff(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
-): Promise<EngineResult<ResumeLeadCheckpoint>> {
+): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
   const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
   if (!checked.success) return checked;
   const saved = checked.data;
@@ -288,7 +296,7 @@ async function readCheckpointSource(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
-): Promise<EngineResult<ResumeLeadCheckpoint>> {
+): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
@@ -346,7 +354,9 @@ async function readCheckpointSource(
     return engineError('E_VALIDATION', 'Handoff mismatch.', {
       fix: 'Reconcile sources, PR head and receipt.',
     });
-  return engineSuccess(saved);
+  // A legacy receipt proves the selected PR fields only. Without a digest,
+  // even a matching queue can carry new instructions outside those fields.
+  return { ...engineSuccess(saved), unboundQueue: queue };
 }
 
 // A successful empty connection and an incomplete response must never be
