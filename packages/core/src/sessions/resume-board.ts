@@ -749,29 +749,37 @@ export async function prepareLeadCheckpoint(
   const pages = new Map<string, LeadPage | null>();
   const a = await readProjectAnchors(projectRoot, nativeDb(projectRoot), claimClockNow(), pages);
   const sources = openLeadSources(a, pages);
-  if (!sources || a.continuation?.task?.id !== input.taskId) return;
+  const continuation = a.continuation?.task?.id;
+  const { CleoError } = await import('../errors.js');
+  const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+  const refuse = (reason: string): never => {
+    const ids = sources ? [...sources.notes.keys()].filter((id) => id !== continuation) : [];
+    // @sync-invariant none:input-shape Refuse before appending a checkpoint.
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Cannot bind the checkpoint to PR #${input.checkpointPr} on ${input.taskId}. Eligible roots: ${ids.join(', ') || 'none'}. ${reason}`,
+      {
+        fix: 'Save on the continuation with a single current open review link on a separate eligible root.',
+      },
+    );
+  };
+  if (!sources || continuation !== input.taskId) {
+    if (input.checkpointPr === undefined) return;
+    return refuse(
+      !sources
+        ? 'Project anchors or source notes are incomplete. Check the lead board.'
+        : `The declared continuation is ${continuation}. Only that task can receive the checkpoint.`,
+    );
+  }
   const { linkedCheckpointNote } = await import('./resume-lead.js');
-  const note = await linkedCheckpointNote(
+  return linkedCheckpointNote(
     projectRoot,
     input.taskId,
     sources.notes,
     sources.manifest,
     input,
+    input.checkpointPr === undefined ? undefined : refuse,
   );
-  if (!note && input.checkpointPr) {
-    const { CleoError } = await import('../errors.js');
-    const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-    const ids = [...sources.notes.keys()].filter((id) => id !== input.taskId);
-    // @sync-invariant none:input-shape A checkpoint requires a matching local root receipt.
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `Cannot bind the checkpoint to PR #${input.checkpointPr}. Eligible roots searched: ${ids.join(', ') || 'none'}. A child task link alone does not qualify.`,
-      {
-        fix: 'Check the declared queue root, the single open review link, head and CI state. Reconcile any stale queue note before retrying.',
-      },
-    );
-  }
-  return note;
 }
 
 /**
@@ -870,6 +878,12 @@ export async function readResumeLead(
     ];
   });
   const history = roots[0]?.history;
+  if (history && live && prCheck.state === 'live') {
+    // Newer instructions invalidate the action, independently of queue drift.
+    // Compare before fitting the result so the true status is budgeted.
+    const sources = openLeadSources(a, pages);
+    if (sources) prCheck.savedQueue = compareLeadQueue(sources.notes, live);
+  }
   const verifiedLive =
     incumbent.state === 'live' &&
     incumbent.liveness?.authoritative &&

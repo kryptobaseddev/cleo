@@ -1278,7 +1278,29 @@ describe('project anchors beyond recent sessions', () => {
 
       it('T15608 names the actual eligible roots when only a child has a valid link', async () => {
         await link('T9005');
-        await expect(save()).rejects.toThrow(/Cannot bind.*430.*T9002, T9003.*child task/);
+        await expect(save()).rejects.toThrow(/Cannot bind.*430.*T9002, T9003.*T9005.*child task/);
+        expect((await read()).roots[0]?.total).toBe(1);
+      });
+
+      it('T15608 reports the actual refusal on eligible roots without appending a note', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        await expect(save()).rejects.toThrow(/T9002, T9003.*No receipt/);
+        await link();
+        await expect(save(430, ' ')).rejects.toThrow(/T9002, T9003.*blank.*notes/);
+        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/T9002, T9003.*T9002.*8192/);
+        await expect(
+          updateTask({ taskId: 'T9005', checkpointPr: 430, notes: 'Review' }, root),
+        ).rejects.toThrow(/T9005.*T9002, T9003.*continuation is T9001/);
+        queue({ number: 430, head: 'b'.repeat(40) === head ? 'c'.repeat(40) : 'b'.repeat(40) });
+        await expect(save()).rejects.toThrow(/T9002, T9003.*queue on T9002.*stale/);
+        await linkTaskPr(
+          root,
+          { taskId: 'T9002', prNumber: 430 },
+          {
+            readPr: async () => ({ headSha: head, state: 'CLOSED', ciState: 'success' }),
+          },
+        );
+        await expect(save()).rejects.toThrow(/T9002, T9003.*link on T9002 is CLOSED/);
         expect((await read()).roots[0]?.total).toBe(1);
       });
 
@@ -1597,6 +1619,18 @@ describe('project anchors beyond recent sessions', () => {
         feed([]);
         expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
         note('T9003', 'Other work');
+        note('T9001', stamp + JSON.stringify({ leadHandoff: saved }), 'New objection');
+        for (const nodes of [[], [row]]) {
+          feed(nodes);
+          const displaced = await live();
+          expect(displaced.prCheck).toMatchObject({
+            savedQueue: nodes.length ? 'differs' : 'matches',
+          });
+          expect(displaced.handoff.success).toBe(false);
+          expect(displaced.recheckCursor).toBeNull();
+          expect(displaced.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
+          expect(Buffer.byteLength(JSON.stringify(displaced))).toBeLessThanOrEqual(8192);
+        }
         queue(pr, pr);
         feed([row]);
         expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });

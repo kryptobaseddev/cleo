@@ -141,18 +141,20 @@ function isLink(v: unknown): v is TaskPrLink {
  * The newest stored snapshot of each PR linked to the tasks, by `taskId` then PR number.
  *
  * @param projectRoot - Project root.
- * @param taskIds - The tasks; omitted, every task with a linked PR.
- * @returns The newest link per task and PR.
+ * @param taskIds - Tasks to inspect. Omit to include every task with a linked PR.
+ * @param limit - Bound raw receipts for diagnostic hints only. Authority checks must use the full set.
+ * @returns The newest link per task and PR in the inspected receipts.
  */
 export async function latestPrLinks(
   projectRoot: string,
   taskIds?: readonly string[],
+  limit = Number.MAX_SAFE_INTEGER,
 ): Promise<TaskPrLink[]> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
     ...(taskIds !== undefined ? { taskIds } : {}),
     actions: [PR_LINK_ACTION],
-    limit: Number.MAX_SAFE_INTEGER,
+    limit,
   });
   const newest = new Map<string, TaskPrLink>();
   for (const row of rows) {
