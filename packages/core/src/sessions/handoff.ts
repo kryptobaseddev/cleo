@@ -792,7 +792,15 @@ export async function aggregateProjectHandoff(
       : false;
   const history: ProjectHandoffWorkstream[] = [];
   const agents = new Map<string, boolean>();
-  for (const { session, handoff, note, continuation, hint, recoveredActivity, nextActionTruncation } of rows) {
+  for (const {
+    session,
+    handoff,
+    note,
+    continuation,
+    hint,
+    recoveredActivity,
+    nextActionTruncation,
+  } of rows) {
     if (!handoff) continue;
     const key = workstreamKey(session, handoff);
     const nextAction = hint ?? continuation?.nextActions[0] ?? null;
