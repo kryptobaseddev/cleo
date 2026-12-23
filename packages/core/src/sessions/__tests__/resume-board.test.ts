@@ -356,6 +356,9 @@ describe('T15342: verify ownership before offering a restart', () => {
     ).run(lease);
     const board = await computeResumeBoard(root, options);
     expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
+    expect(board.summary.totals).toMatchObject(
+      lease === FUTURE ? { active: 2, pending: FILLER + 2 } : { active: 1, pending: FILLER + 3 },
+    );
     expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
       stateClass: 'paused',
       pauseReason: 'holder-unverified',
