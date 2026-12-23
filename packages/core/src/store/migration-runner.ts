@@ -87,7 +87,7 @@ export interface MigrationBracketHooks {
   /** Inside each bracket, before the statements: drop the capture triggers (S2). */
   suspendCapture?(db: DatabaseSync): void;
   /** Inside each bracket, after the statements: reinstall the capture triggers (S2). */
-  reinstallCapture?(db: DatabaseSync): void;
+  reinstallCapture?(db: DatabaseSync, indexJournalInsert?: boolean): void;
   /** After each committed bracket: re-baseline `chash` for the file's tables (S3). */
   afterMigration?(db: DatabaseSync, migration: { name: string; hash: string }): void;
 }
@@ -645,7 +645,7 @@ function migrationBracket(
       }
     }
     for (const stmt of statements) nativeDb.prepare(stmt).run();
-    nativeDb
+    const journal = nativeDb
       .prepare(
         `INSERT INTO main."${MIGRATIONS_TABLE}" ("hash", "created_at", "name", "applied_at") values(?, ?, ?, ?)`,
       )
@@ -665,7 +665,11 @@ function migrationBracket(
       // @sync-invariant none:local-only a migration that adds FK violations is refused locally before commit; schema, not synced rows
       if (added.length > 0) throw new MigrationForeignKeyError(migration.name ?? '', added);
     }
-    hooks.reinstallCapture?.(nativeDb);
+    const indexJournalInsert =
+      journal.changes === 1 &&
+      statements.length > 0 &&
+      statements.every((stmt) => /^\s*CREATE\s+INDEX\b/i.test(code(stmt)));
+    hooks.reinstallCapture?.(nativeDb, indexJournalInsert);
     nativeDb.exec('COMMIT');
     committed = true;
   } catch (err) {

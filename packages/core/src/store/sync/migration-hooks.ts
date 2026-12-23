@@ -61,6 +61,9 @@ export function syncMigrationHooks(
   // The snapshot is taken before the first pending migration, under the old
   // schema; each re-baseline hands the next one its updated snapshot.
   let snapshot: ChashSnapshot | null = null;
+  const syncDataVersion = (d: DatabaseSync) =>
+    Number(d.prepare('PRAGMA data_version').get()?.['data_version']);
+  let beforeVersion = Number.NaN;
   return {
     ...hooks,
     beforeMigrations: (d) => {
@@ -78,14 +81,29 @@ export function syncMigrationHooks(
           );
         }
       }
+      beforeVersion = syncDataVersion(d);
       snapshot = chashBaselineSnapshot(d, scope);
     },
     // Inside each bracket, after the statements and before COMMIT: the
     // re-baseline is part of the migration's transaction, so a crash or a
     // throw rolls both back and the next open runs them again.
-    reinstallCapture: (d) => {
+    reinstallCapture: (d, indexJournalInsert) => {
       hooks.reinstallCapture?.(d);
-      if (snapshot !== null) snapshot = rebaselineChash(d, scope, snapshot).snapshot;
+      if (snapshot === null) return;
+      // total_changes() only sees this handle. Compare against the version
+      // from BEFORE the snapshot while holding the bracket's writer lock.
+      // A custom metadata trigger could turn a suspect marker or version
+      // stamp into an application write. Never assume those are bookkeeping.
+      const indexOnly =
+        indexJournalInsert === true &&
+        Number.isSafeInteger(beforeVersion) &&
+        syncDataVersion(d) === beforeVersion &&
+        !d
+          .prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = '_sync_meta' COLLATE NOCASE
+          UNION ALL SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name = '_sync_meta' COLLATE NOCASE LIMIT 1`)
+          .get();
+      snapshot = rebaselineChash(d, scope, snapshot, indexOnly).snapshot;
+      if (!indexOnly) beforeVersion = Number.NaN;
     },
   };
 }

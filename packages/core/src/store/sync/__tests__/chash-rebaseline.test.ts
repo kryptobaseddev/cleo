@@ -9,10 +9,11 @@
  * @task T12775
  */
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
@@ -27,9 +28,11 @@ import { setSyncFlag } from '../flags.js';
 import { syncMigrationHooks } from '../migration-hooks.js';
 import {
   CHASH_BASELINE_KEY,
+  canonicalJson,
   chashBaselineSnapshot,
   rebaselineChash,
   rowChash,
+  sealerRowView,
   sealPending,
   syncSetVersion,
 } from '../sealer.js';
@@ -127,6 +130,173 @@ function migrate(db: DatabaseSync, name: string, sql: string): void {
 }
 
 describe('migration backfills re-baseline chash and emit nothing (T12775)', () => {
+  it('reuses the statement per definition but reads live typed values on every call', async () => {
+    const db = await store();
+    const base = captureTableDef(db, 'project', 'tasks_tasks');
+    if (!base) throw new Error('missing task definition');
+    db.exec(`CREATE TABLE zz_projection(uid, txt, i, r, b, blank, absent, hidden);
+      INSERT INTO zz_projection VALUES ('u', 'it''s ☕', 9007199254740993, 1.25, X'00FF', '', NULL, 'omit')`);
+    const def = {
+      ...base,
+      table: 'zz_projection',
+      columns: ['uid', 'txt', 'i', 'r', 'b', 'blank', 'absent', 'hidden'],
+      secret: new Set(['hidden']),
+    };
+    const view = sealerRowView(db, 'project');
+    const expected = (txt: string) =>
+      createHash('sha256')
+        .update(
+          canonicalJson({
+            txt,
+            i: { $i: '9007199254740993' },
+            r: { $r: '1.25' },
+            b: { $b: 'AP8=' },
+            blank: '',
+          }),
+        )
+        .digest('hex');
+    const prepare = vi.spyOn(db, 'prepare');
+    expect(view.chash(def, 'u')).toBe(expected("it's ☕"));
+    db.exec("UPDATE zz_projection SET txt = 'new'");
+    expect(view.chash(def, 'u')).toBe(expected('new'));
+    expect(view.chash(def, 'missing')).toBeNull();
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes('FROM "zz_projection"'))).toHaveLength(
+      1,
+    );
+    expect(view.chash({ ...def, columns: ['uid', 'hidden'] }, 'u')).toBeNull();
+    expect(view.chash({ ...def, columns: ['txt'] }, 'u')).toBe(
+      createHash('sha256').update('{"txt":"new"}').digest('hex'),
+    );
+    prepare.mockRestore();
+  });
+
+  it('scans once for two pure index files and still records the baseline and captures later edits', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    const before = metaChash(db, 'uid-T1');
+    const first = join(dir, 'extra', '20991231000010_first');
+    mkdirSync(first, { recursive: true });
+    writeFileSync(
+      join(first, 'migration.sql'),
+      '-- ordered\nCREATE INDEX IF NOT EXISTS zz_a ON tasks_tasks(title)',
+    );
+    const prepare = vi.spyOn(db, 'prepare');
+    migrate(
+      db,
+      '20991231000011_second',
+      "CREATE INDEX zz_b ON tasks_tasks(substr(title,-3)) WHERE status = 'pending'",
+    );
+    expect(
+      prepare.mock.calls.filter(([sql]) =>
+        sql.includes('SELECT tbl, uid, chash FROM _sync_row_meta'),
+      ),
+    ).toHaveLength(1);
+    prepare.mockRestore();
+    expect(n(db, "SELECT count(*) AS n FROM sqlite_master WHERE name IN ('zz_a','zz_b')")).toBe(2);
+    expect(metaChash(db, 'uid-T1')).toBe(before);
+    expect(
+      db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(CHASH_BASELINE_KEY),
+    ).toEqual({ value: syncSetVersion(db, 'project') });
+    addTask(db, 'T2');
+    expect(seal(db).txns).toBeGreaterThan(0);
+    expect(metaChash(db, 'uid-T2')).toBe(liveChash(db, 'uid-T2'));
+  });
+
+  it('keeps an uncaptured divergence visible even on an index-only upgrade', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    const before = metaChash(db, 'uid-T1');
+    suspended(db, "UPDATE tasks_tasks SET title = 'unsent' WHERE id = 'T1'");
+    const first = join(dir, 'extra', '20991231000011_first');
+    mkdirSync(first, { recursive: true });
+    writeFileSync(join(first, 'migration.sql'), 'CREATE INDEX zz_first ON tasks_tasks(priority)');
+    const prepare = vi.spyOn(db, 'prepare');
+    migrate(db, '20991231000012_index', 'CREATE INDEX zz_a ON tasks_tasks(title)');
+    expect(
+      prepare.mock.calls.filter(([sql]) =>
+        sql.includes('SELECT tbl, uid, chash FROM _sync_row_meta'),
+      ),
+    ).toHaveLength(1);
+    prepare.mockRestore();
+    expect(suspect(db)).toContain('tasks_tasks');
+    expect(metaChash(db, 'uid-T1')).toBe(before);
+    expect(liveChash(db, 'uid-T1')).not.toBe(before);
+  });
+
+  it('treats a temporary metadata trigger as a possible application write', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    addTask(db, 'T2');
+    seal(db);
+    const before = metaChash(db, 'uid-T2');
+    suspended(db, "UPDATE tasks_tasks SET title = 'unsent' WHERE id = 'T1'");
+    db.exec(`CREATE TEMP TRIGGER zz_meta AFTER INSERT ON main._sync_meta
+      WHEN NEW.key = 'suspect:tasks_tasks'
+      BEGIN UPDATE tasks_tasks SET title = 'trigger write' WHERE id = 'T2'; END`);
+    const prepare = vi.spyOn(db, 'prepare');
+    migrate(db, '20991231000015_index', 'CREATE INDEX zz_a ON tasks_tasks(title)');
+    expect(
+      prepare.mock.calls.filter(([sql]) =>
+        sql.includes('SELECT tbl, uid, chash FROM _sync_row_meta'),
+      ),
+    ).toHaveLength(2);
+    prepare.mockRestore();
+    // Capture is already back on when the marker is written. The pending
+    // change belongs to the sealer, even though we ran the full scan.
+    expect(
+      n(db, "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND uid = 'uid-T2'"),
+    ).toBeGreaterThan(0);
+    expect(metaChash(db, 'uid-T2')).toBe(before);
+    expect(liveChash(db, 'uid-T2')).not.toBe(before);
+    expect(suspect(db)).toContain('tasks_tasks');
+    seal(db);
+    expect(metaChash(db, 'uid-T2')).toBe(liveChash(db, 'uid-T2'));
+  });
+
+  it('re-baselines a journal trigger write even when the file only adds an index', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    const before = metaChash(db, 'uid-T1');
+    db.exec(`CREATE TRIGGER zz_extra AFTER INSERT ON __drizzle_migrations
+      BEGIN UPDATE tasks_tasks SET title = 'backfilled' WHERE id = 'T1'; END`);
+    migrate(db, '20991231000013_index', 'CREATE INDEX zz_a ON tasks_tasks(title)');
+    expect(metaChash(db, 'uid-T1')).not.toBe(before);
+    expect(metaChash(db, 'uid-T1')).toBe(liveChash(db, 'uid-T1'));
+  });
+
+  it('falls back to the full scan if another connection commits after the snapshot', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    const folder = join(dir, 'extra');
+    const file = join(folder, '20991231000014_index');
+    mkdirSync(file, { recursive: true });
+    writeFileSync(join(file, 'migration.sql'), 'CREATE INDEX zz_a ON tasks_tasks(title)');
+    const hooks = syncMigrationHooks(db, 'project');
+    const prepare = vi.spyOn(db, 'prepare');
+    runBracketedMigrations(db, drizzle({ client: db }), [{ folder }], {
+      ...hooks,
+      beforeMigrations: (d) => {
+        hooks.beforeMigrations?.(d);
+        const other = new DatabaseSync(dbPath);
+        try {
+          other.exec('CREATE TABLE zz_elsewhere(id TEXT)');
+        } finally {
+          other.close();
+        }
+      },
+    });
+    expect(
+      prepare.mock.calls.filter(([sql]) =>
+        sql.includes('SELECT tbl, uid, chash FROM _sync_row_meta'),
+      ),
+    ).toHaveLength(2);
+    prepare.mockRestore();
+  });
+
   it('a data backfill in a migration is not captured, and row meta takes the new hash', async () => {
     const db = await store();
     addTask(db, 'T1');
