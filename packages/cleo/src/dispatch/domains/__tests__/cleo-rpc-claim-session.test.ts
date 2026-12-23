@@ -183,7 +183,10 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     );
     expect(stale.status).toBe('ok');
     if (stale.status !== 'ok') return;
-    expect(stale.response.success).toBe(false);
+    expect(stale.response).toMatchObject({
+      success: false,
+      error: { code: 'E_TASK_CLAIMED', exitCode: 35 },
+    });
     expect((await env.accessor.getChildren('T001')).length).toBe(0);
 
     const nonHolder = await rpc.handle(

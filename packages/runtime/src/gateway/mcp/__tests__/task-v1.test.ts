@@ -634,6 +634,71 @@ describe('task/v1 claim mapping', () => {
     expect(restarted.calls).toHaveLength(0);
   });
 
+  it('serializes shared-connection workers so one rollback cannot erase a replied fact', async () => {
+    const env = await createTestDb();
+    let releaseFirst = (): void => {};
+    const firstMayFinish = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let markFirstStarted = (): void => {};
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    try {
+      const outbox = createTaskV1Outbox(env.tempDir);
+      const fixture = adapterFor(
+        async (request) => {
+          if (request.requestId === 'msg-key-a-1') {
+            const { native } = await bindTasksDomain(env.tempDir);
+            native.exec('BEGIN IMMEDIATE');
+            markFirstStarted();
+            await firstMayFinish;
+            if (native.isTransaction) native.exec('ROLLBACK');
+          }
+          return success(request);
+        },
+        undefined,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
+      const firstTask = intent();
+      const secondTask = intent({ seq: 2 });
+      const first = fixture.adapter.handle({
+        envelope: envelope(firstTask),
+        body: grantBody(firstTask),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      });
+      await firstStarted;
+      let secondFinished = false;
+      const second = fixture.adapter
+        .handle({
+          envelope: envelope(secondTask),
+          body: grantBody(secondTask),
+          auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+        })
+        .then((reply) => {
+          secondFinished = true;
+          return reply;
+        });
+      for (let turn = 0; turn < 20; turn += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const overlapped = secondFinished;
+      releaseFirst();
+      const replies = await Promise.all([first, second]);
+      expect(overlapped).toBe(false);
+      expect(replies.map((reply) => reply?.metadata.task.seq)).toEqual([1, 2]);
+      expect(
+        (await outbox.pending('cleo-rpc')).map((entry) => entry.result.metadata.task.seq),
+      ).toEqual([1, 2]);
+    } finally {
+      releaseFirst();
+      await env.cleanup();
+    }
+  });
+
   it('recovers an expired applied intent through the real store and audit', async () => {
     const env = await createTestDb();
     try {
@@ -1206,6 +1271,49 @@ describe('task/v1 claim mapping', () => {
     expect(view.holder).toMatchObject({ agent: 'worker@host-b', epoch: 2 });
   });
 
+  it('allocates an early refusal before an applied claim without an authority sequence conflict', async () => {
+    const { adapter } = adapterFor(success);
+    const malformed = intent({ op: 'progress', state: 'testing', pct: 10 });
+    const refusal = await adapter.handle({
+      envelope: envelope(malformed, 'key-b', 'worker@host-b'),
+      body: grantBody(malformed, 'key-b'),
+      auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
+    });
+    const claim = intent({ epoch: 0 });
+    const applied = await adapter.handle({
+      envelope: envelope(claim),
+      body: grantBody(claim),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    expect(refusal?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_EPOCH_REQUIRED',
+      seq: 1,
+    });
+    expect(applied?.metadata.task).toMatchObject({ stage: 'applied', seq: 2, epoch: 1 });
+    const authority = agentmbx.taskActor(
+      {
+        from: 'cleo-rpc@macbook',
+        sig: { host: 'macbook', key: 'authority-key', value: 'signed' },
+        meta: { sender_verification: 'leased' },
+      },
+      { senderVerified: true },
+    );
+    const facts = [refusal, applied].map((reply, index) => ({
+      id: `early-refusal-${index + 1}`,
+      ts: new Date(Date.UTC(2026, 11, 22, 0, index)).toISOString(),
+      actor: authority,
+      task: reply!.metadata.task,
+    }));
+    for (const order of [facts, [...facts].reverse()]) {
+      const view = agentmbx.reduceTaskEvents('T100', order, {
+        isAuthority: (actor) => actor.host_key === 'authority-key',
+      });
+      expect(view.conflicts).toEqual([]);
+      expect(view.holder).toMatchObject({ agent: 'worker@host-a', epoch: 1 });
+    }
+  });
+
   it('allows an authorized retry after an undelivered authorization refusal', async () => {
     const { store } = memoryReplayStore();
     const outbox = memoryOutbox();
@@ -1441,7 +1549,7 @@ describe('task/v1 claim mapping', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('scopes inline refusal idempotency keys to the verified sender', async () => {
+  it('allocates inline refusals from distinct authority sequences', async () => {
     const { adapter } = adapterFor(success);
     const task = intent({ op: 'decompose', children: 1 });
     const first = await adapter.handle({
@@ -1454,10 +1562,8 @@ describe('task/v1 claim mapping', () => {
       body: grantBody(task, 'key-b'),
       auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
     });
-    expect(first?.metadata.task.code).toBe('E_TASK_EPOCH_REQUIRED');
-    expect(second?.metadata.task.code).toBe('E_TASK_EPOCH_REQUIRED');
-    expect(first?.idempotencyKey).toMatch(/^key-a:/);
-    expect(second?.idempotencyKey).toMatch(/^key-b:/);
+    expect(first?.metadata.task).toMatchObject({ code: 'E_TASK_EPOCH_REQUIRED', seq: 1 });
+    expect(second?.metadata.task).toMatchObject({ code: 'E_TASK_EPOCH_REQUIRED', seq: 2 });
     expect(first?.idempotencyKey).not.toBe(second?.idempotencyKey);
   });
 
@@ -2206,6 +2312,19 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
         }).task,
       },
       { id: 'decompose', actor: authority, task: agentmbx.buildTaskMetadata(decomposeFact).task },
+      {
+        id: 'holder-after-decompose',
+        actor: worker,
+        task: agentmbx.buildTaskMetadata({
+          op: 'progress',
+          stage: 'applied',
+          task: 'T100',
+          seq: 4,
+          epoch: 1,
+          state: 'testing',
+          pct: 90,
+        }).task,
+      },
     ].map((fact, index) => ({
       ...fact,
       ts: new Date(Date.UTC(2026, 11, 22, 0, index)).toISOString(),
@@ -2218,7 +2337,7 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
         epoch: 1,
         holder: { agent: 'worker@host-a', epoch: 1 },
         state: 'testing',
-        pct: 40,
+        pct: 90,
         blocked: { by: ['T99'], needs: 'agent' },
         child_ids: ['T101'],
         conflicts: [],

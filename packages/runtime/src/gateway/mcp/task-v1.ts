@@ -272,10 +272,6 @@ function commonResult(task: TaskV1Meta, stage: 'applied' | 'refused', code?: str
   return { ...rest, stage, ...(code === undefined ? {} : { code }) } as const;
 }
 
-function refusedResult(task: TaskV1Meta, code: string): Omit<TaskV1Meta, 'v'> & { code: string } {
-  return { ...commonResult(task, 'refused', code), code };
-}
-
 function resultCode(response: CleoRpcResponse): string {
   if (response.status === 'refused') {
     return `E_${response.reason.replaceAll('-', '_').toUpperCase()}`;
@@ -815,7 +811,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
   const ownerId = options.ownerId ?? randomUUID();
   const ownerStaleAfterMs = Math.max(1_000, options.ownerStaleAfterMs ?? 30_000);
   const outboxRequests = new WeakMap<TaskV1RpcReply, string>();
-  return {
+  const adapter: TaskV1RpcAdapter = {
     async handle(input): Promise<TaskV1RpcReply | null> {
       const allowed =
         typeof options.allowedSenderKeyIds === 'function'
@@ -929,20 +925,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           ? input.envelope.ts
           : null;
       const mapped = operationFor(codec, task, input.body, actor.address, envelopeTs ?? '');
-      if ('code' in mapped) {
-        const result = refusedResult(task, mapped.code);
-        const metadata = codec.buildMetadata(result);
-        return {
-          body: result.code,
-          metadata,
-          subject: codec.subject(result),
-          kind: codec.envelopeKind(result).kind,
-          needsReply: codec.envelopeKind(result).needs_reply,
-          idempotencyKey: `${input.auth.senderKeyId}:${createHash('sha256')
-            .update(codec.idempotencyKey(result))
-            .digest('hex')}`,
-        };
-      }
+      if ('code' in mapped) return respond('refused', mapped.code);
       const expiresAt = task.expires_at ?? '';
       const expiryMs = Date.parse(expiresAt);
       if (!Number.isFinite(expiryMs)) return respond('refused', 'E_TASK_INTENT_INVALID');
@@ -1153,6 +1136,18 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
     async markSent(reply, messageId) {
       const requestId = outboxRequests.get(reply);
       if (requestId !== undefined) await options.outbox.markSent(requestId, messageId);
+    },
+  };
+  let dispatchQueue: Promise<void> = Promise.resolve();
+  return {
+    ...adapter,
+    handle(input) {
+      const reply = dispatchQueue.then(() => adapter.handle(input));
+      dispatchQueue = reply.then(
+        () => undefined,
+        () => undefined,
+      );
+      return reply;
     },
   };
 }

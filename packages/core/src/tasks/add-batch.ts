@@ -26,6 +26,7 @@
  */
 
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
 import { parseAcceptanceCriteria } from './acceptance-input.js';
@@ -371,12 +372,7 @@ function toAddTaskOptions(spec: AddBatchTaskSpec): AddTaskOptions {
   };
 }
 
-/** The `E_BATCH_FAILED` result for an error thrown while preparing or inserting the batch. */
+/** Preserve a batch refusal's canonical code and exit code, falling back to `E_BATCH_FAILED`. */
 function batchError(err: unknown): EngineResult<AddBatchResult> {
-  const message = err instanceof Error ? err.message : 'Unknown batch error';
-  const cleo = err as { exitCode?: number; fix?: string };
-  return engineError<AddBatchResult>('E_BATCH_FAILED', message, {
-    exitCode: cleo.exitCode,
-    fix: typeof cleo.fix === 'string' ? cleo.fix : undefined,
-  });
+  return cleoErrorToEngineResult(err, 'E_BATCH_FAILED', 'Unknown batch error');
 }
