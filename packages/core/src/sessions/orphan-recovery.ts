@@ -721,27 +721,57 @@ function alreadyAdopted(notesJson: string | null | undefined): boolean {
   return (notesJson ?? '').includes(ORPHAN_ADOPTED_NOTE);
 }
 
+/**
+ * The writer appends the orphan marker last. Only skip a row when the entire
+ * suffix, including the outer closing brace, proves an empty claim list.
+ * Nested, truncated and differently formatted markers fall back to the full
+ * handoff. A suffix is never evidence that a task can be claimed.
+ */
+function hasEmptyOrphanClaims(tail: Uint8Array): boolean {
+  const text = Buffer.from(tail).toString('utf8');
+  const start = text.lastIndexOf(',"orphan":{');
+  return start >= 0 && parseOrphanHandoff(`{${text.slice(start + 1)}`)?.marker.claims.length === 0;
+}
+
 /** Recently closed orphans never adopted whose claimed tasks are still adoptable, newest first. */
 async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
-  const { and, desc, eq, like } = await import('drizzle-orm');
+  const { and, desc, eq, inArray, sql } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
-  const schema = await import('../store/tasks-schema.js');
+  const { sessions } = await import('../store/tasks-schema.js');
   const db = await getDb(projectRoot);
+  // T15568: match the expression and literal predicate of idx_tasks_sessions_orphan_window.
+  // Bound the original window before filtering. Its large historical coverage
+  // reports can otherwise block the Git and mailbox callbacks during resume.
+  const order = [desc(sessions.endedAt), desc(sessions.id)];
+  const candidates = await db
+    .select({
+      id: sessions.id,
+      tail: sql<Uint8Array>`substr(cast(${sessions.handoffJson} as blob), -512)`,
+    })
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.status, 'ended'),
+        sql`${sessions.handoffJson} glob '*"[oO][rR][pP][hH][aA][nN]":{*'`,
+      ),
+    )
+    .orderBy(...order)
+    .limit(ORPHAN_LIST_LIMIT * 5)
+    .all();
+  const ids = candidates.filter((row) => !hasEmptyOrphanClaims(row.tail)).map((row) => row.id);
+  if (ids.length === 0) return [];
   const rows = await db
     .select({
-      id: schema.sessions.id,
-      name: schema.sessions.name,
-      agent: schema.sessions.agentIdentifier,
-      startedAt: schema.sessions.startedAt,
-      handoffJson: schema.sessions.handoffJson,
-      notesJson: schema.sessions.notesJson,
+      id: sessions.id,
+      name: sessions.name,
+      agent: sessions.agentIdentifier,
+      startedAt: sessions.startedAt,
+      handoffJson: sessions.handoffJson,
+      notesJson: sessions.notesJson,
     })
-    .from(schema.sessions)
-    .where(
-      and(eq(schema.sessions.status, 'ended'), like(schema.sessions.handoffJson, '%"orphan":{%')),
-    )
-    .orderBy(desc(schema.sessions.endedAt))
-    .limit(ORPHAN_LIST_LIMIT * 5)
+    .from(sessions)
+    .where(and(eq(sessions.status, 'ended'), inArray(sessions.id, ids)))
+    .orderBy(...order)
     .all();
   const out: OrphanRecord[] = [];
   for (const row of rows) {
