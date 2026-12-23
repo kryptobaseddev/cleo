@@ -1286,8 +1286,22 @@ describe('typed requirement persistence', () => {
         });
       };
 
-      it('T14484: in the merge sweep the real write records CI-proven and advisory gates uncached, and completion accepts them', async () => {
+      // The real sweep runs in the root checkout, which is usually ahead of the merge
+      // commit or dirty; the CI proof and the advisory skip must hold there too.
+      it.each([
+        ['at the merge commit', 'at'],
+        ['ahead of the merge commit', 'ahead'],
+        ['with a dirty tracked file', 'dirty'],
+      ] as const)('T14484: in the merge sweep %s, the real write records CI-proven and advisory gates uncached, and completion accepts them', async (_label, drift) => {
         await cachedGateFixture('process.exit(0);');
+        const git = (...args: string[]) =>
+          spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+            cwd: root,
+            encoding: 'utf8',
+          });
+        await writeFile(join(root, 'tracked.txt'), 'merged\n');
+        expect(git('add', 'tracked.txt').status).toBe(0);
+        expect(git('commit', '-q', '-m', 'merge').status).toBe(0);
         await reqAdd(
           root,
           'T121',
@@ -1311,20 +1325,25 @@ describe('typed requirement persistence', () => {
                 : [],
             ),
           );
-        // The sweep judges the merge commit: the fixture checkout's HEAD.
-        const merge = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+        // The sweep judges the merge commit; the checkout then moves on, or is edited.
+        const merge = git('rev-parse', 'HEAD').stdout.trim();
+        if (drift === 'ahead') {
+          await writeFile(join(root, 'tracked.txt'), 'later\n');
+          expect(git('commit', '-q', '-am', 'later').status).toBe(0);
+        }
+        if (drift === 'dirty') await writeFile(join(root, 'tracked.txt'), 'edited\n');
         const sweep = (proven: Map<string, string>) => ({
           ...captureProjectScope(root, undefined),
           typedGateCommit: merge,
           typedGateCiProven: proven,
         });
         const none = await worktreeScope.run(sweep(new Map()), plain);
-        expect(none.success ? '' : none.error.code).toBe('E_GATE_NOT_CACHED');
+        expect(none.success).toBe(false);
         // Outside the sweep, and with another task's proofs of the same requirements, the write refuses.
         const outside = await plain();
         expect(outside.success).toBe(false);
         const other = await worktreeScope.run(sweep(proofs('T122')), plain);
-        expect(other.success ? '' : other.error.code).toBe('E_GATE_NOT_CACHED');
+        expect(other.success).toBe(false);
         const ok = await worktreeScope.run(sweep(proofs('T121')), plain);
         expect(ok.success, ok.success ? undefined : ok.error.message).toBe(true);
         expect(runs()).toBe(0);

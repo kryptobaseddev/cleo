@@ -1806,11 +1806,13 @@ export async function revalidateTaskGateResults(
     options,
     requirePassing,
   );
+  // T14484: in the merge sweep an advisory gate never blocks, and a gate the merge
+  // commit's green CI ran owes no stored result, on the write path too.
+  const sweep = worktreeScope.getStore()?.typedGateCommit !== undefined;
   await worktreeScope.run(project, async () => {
     for (const [index, gate] of (task.acceptance ?? []).entries()) {
-      if (typeof gate === 'string' || (requirePassing && gate.advisory)) continue;
-      // T14484: the merge commit's green CI ran this test gate; no stored result is owed.
-      if (requirePassing && ciProofFor(task.id, gate, index) !== undefined) continue;
+      if (typeof gate === 'string' || (gate.advisory && (requirePassing || sweep))) continue;
+      if (ciProofFor(task.id, gate, index) !== undefined) continue;
       await revalidateTypedResult(scope, index, gate);
     }
   });
