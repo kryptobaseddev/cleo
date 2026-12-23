@@ -2102,6 +2102,106 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
     });
 
+    it('T15593 directs both startup paths to the lead board before showing older prose', async () => {
+      const original = stamp + 'Deploy the old revision.';
+      const correction = '2026-12-22 05:37:11 UTC: Preserve the production fix.';
+      note('T9001', 'old work', original);
+      note('T9003', correction);
+      for (const latest of await previews()) {
+        expect(latest).toMatchObject({
+          newerRootTaskIds: ['T9003'],
+          text: expect.stringContaining('cleo session board --lead'),
+          ref: 'T9001',
+          at: '2026-12-22T04:32:01.000Z',
+          actionPrStatus: 'unknown',
+          fetch: { total: 2 },
+        });
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.text.length).toBeLessThanOrEqual(240);
+        // A short startup excerpt must not end with the older note's fetch command.
+        expect(Object.keys(latest ?? {}).at(-1)).toBe('text');
+        expect(latest?.text).toContain('cleo_session_board with lead=true');
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
+        expect(JSON.stringify(latest)).not.toMatch(/old revision|production fix/);
+        expect(latest?.fetch.mcp).toContain('"beforeNote":2');
+      }
+      const board = await read();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9001', note: original }));
+      expect(board.roots).toContainEqual(
+        expect.objectContaining({ id: 'T9003', note: correction }),
+      );
+    });
+
+    it('T15593 treats an oversized opening brace as unverified prose when another root is newer', async () => {
+      note('T9001', stamp + '{"old":"' + 'x'.repeat(9000) + '"}');
+      note('T9003', '2026-12-22 05:37:11 UTC: New hold.');
+      for (const latest of await previews()) {
+        expect(latest?.newerRootTaskIds).toEqual(['T9003']);
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1 --before-note 1');
+        expect(latest?.actionPrStatus).toBe('unknown');
+      }
+    });
+
+    it('T15593 retains the declared order and original selectors without importing sibling prose', async () => {
+      const later = '2026-12-22 04:32:02 UTC: ';
+      note('T9001', stamp + 'Promote candidate.');
+      note('T9002', later + 'Secret queue correction.', '   ');
+      note('T9003', '2026-12-23 00:00:00 UTC: Secret stop.');
+      note('T9007', later + 'Not a declared root.');
+      const a = (await computeResumeSummary(root)).projectAnchors;
+      expect(a.continuation?.latestNote?.newerRootTaskIds).toEqual(['T9002', 'T9003']);
+      expect(a.leadRead).toMatchObject({
+        mcp: 'cleo_session_board',
+        params: { lead: true },
+        actionVerified: false,
+        transferAuthorized: false,
+      });
+      expect(a.rootNotes?.items[0]).toMatchObject({
+        total: 2,
+        params: { taskId: 'T9002', beforeNote: 1 },
+      });
+      expect(JSON.stringify(a)).not.toMatch(/Secret|Promote candidate|Not a declared root/);
+      note('T9001', stamp + 'Promote candidate.', '2026-12-23 00:00:01 UTC: Reconciled.');
+      const refreshed = (await computeResumeSummary(root)).projectAnchors;
+      expect(refreshed.continuation?.latestNote?.newerRootTaskIds).toBeUndefined();
+      expect(refreshed.continuation?.latestNote?.text).toBe('Reconciled.');
+    });
+
+    it('T15593 never infers ordering from equal, missing or malformed timestamps or dates inside prose', async () => {
+      note('T9001', stamp + 'Recheck the board.');
+      note('T9002', stamp + 'Updated in 2099.');
+      for (const value of [
+        '2026-12-21 23:59:59 UTC: Older.',
+        'No stamp.',
+        '2026-14-45 99:00:00 UTC: Invalid.',
+        '2027-02-30 04:32:01 UTC: Impossible.',
+      ]) {
+        note('T9003', value);
+        const a = (await computeResumeSummary(root)).projectAnchors;
+        expect(a.continuation?.latestNote?.text).toBe('Recheck the board.');
+        expect(a.continuation?.latestNote?.newerRootTaskIds).toBeUndefined();
+        expect(a.leadRead?.actionVerified).toBe(false);
+      }
+      note('T9001', 'No timestamp.');
+      expect(
+        (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote
+          ?.newerRootTaskIds,
+      ).toBeUndefined();
+    });
+
+    it('T15593 preserves structured evidence and existing refusals while naming newer sources', async () => {
+      note('T9003', '2026-12-22 04:33:01 UTC: Separate hold.');
+      const valid = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+      expect(valid?.newerRootTaskIds).toEqual(['T9003']);
+      expect(valid?.lead?.params).toEqual({ lead: true });
+      expect(valid?.text).toContain('Unverified PR #430');
+      expect((await read()).leadTransfer.reviewHoldsOn).toContain('T9003');
+      queue();
+      await expectHistorical();
+    });
+
     it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {
       const memo = 'PR #430 first. ' + 'History '.repeat(40) + 'Review the release receipt.';
       const hold = 'Keep shipment on hold until sign-off.';

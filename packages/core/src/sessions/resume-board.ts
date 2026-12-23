@@ -459,6 +459,7 @@ async function readProjectAnchors(
     // a page selector for secondary roots. A task title is never a read instruction.
     type NoteRead = NonNullable<ResumeProjectAnchors['rootNotes']>['items'][number];
     const reads = new Map<string, NoteRead>();
+    const noteTimes = new Map<string, string>();
     const pages = leadPages ?? new Map<string, LeadPage | null>();
     // Resolve the bounded anchor set together. The passive lead and checkpoint
     // paths consume only notes and state, never the per-PR verdict projections.
@@ -507,6 +508,15 @@ async function readProjectAnchors(
               pages.set(taskId, null);
             if (note?.entry.text) {
               const { beforeNote, total } = note;
+              // Only compare exact UTC stamps from the same pinned pages. Date.parse
+              // can normalize impossible calendar dates into a different month.
+              const at = note.entry.at;
+              if (
+                !leadPages &&
+                at &&
+                note.last.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
+              )
+                noteTimes.set(taskId, at);
               // Reuse the row that produced the selector. A preview must never
               // join a clipped note to another root or requery a newer note.
               pages.set(
@@ -640,6 +650,11 @@ async function readProjectAnchors(
       const taskId = result.continuation.task.id;
       const read = reads.get(taskId);
       if (read) {
+        const at = noteTimes.get(taskId);
+        const newerRootTaskIds = at
+          ? items.map(({ params }) => params.taskId).filter((id) => (noteTimes.get(id) ?? '') > at)
+          : [];
+        let structured = false;
         if (!leadPages && preview.text.startsWith('{')) {
           const { leadCheckpointPreview } = await import('./resume-lead.js');
           const checkpoint = await leadCheckpointPreview(
@@ -649,22 +664,35 @@ async function readProjectAnchors(
             openLeadSources(result, pages),
             INTENT_TEXT_MAX,
           );
-          if (checkpoint) preview = { ...preview, ...checkpoint };
+          if (checkpoint) {
+            // A withheld page can only produce the large-note warning.
+            // Its opening brace provides no evidence of a typed checkpoint.
+            structured = pages.get(taskId) != null;
+            preview = { ...preview, ...checkpoint };
+          }
         }
-        // Never mutate the cached resolution shared with other anchor roles.
-        result.continuation = {
-          ...result.continuation,
-          latestNote: {
-            ...preview,
-            actionPrStatus: 'unknown',
-            ref: taskId,
-            fetch: {
-              total: read.total,
-              cli: read.cli,
-              mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
-            },
+        let latestNote = {
+          ...(newerRootTaskIds.length && { newerRootTaskIds }),
+          ...preview,
+          actionPrStatus: 'unknown' as const,
+          ref: taskId,
+          fetch: {
+            total: read.total,
+            cli: read.cli,
+            mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
           },
         };
+        if (!structured && newerRootTaskIds.length) {
+          // Preserve the pinned source, but end the preview with the safe read.
+          // A reader given the old fetch last can miss a hold on another root.
+          const { text: _oldAction, ...source } = latestNote;
+          latestNote = {
+            ...source,
+            text: 'Other roots have newer notes. Before fetching this note, use cleo_session_board with lead=true or run this command first.\ncleo session board --lead',
+          };
+        }
+        // Never mutate the cached resolution shared with other anchor roles.
+        result.continuation = { ...result.continuation, latestNote };
       }
     }
     return result;
