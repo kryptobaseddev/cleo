@@ -18,5 +18,6 @@ step need only appear once. Under pressure a saved hint can stand in for
 the first step with a count for a multi-step plan. A clipped first step uses
 its original scalar when available. Otherwise each clipped step carries an
 inline warning and a link to its saved evidence. Positions are recorded after
-normalization. Legacy steps near the cutoff get a warning. Keep the hold
+normalization. Distinct instructions with a shared prefix keep their positions.
+Legacy input positions are mapped only when unambiguous. Keep the hold
 and the start of the plan ahead of later hints.

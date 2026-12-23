@@ -150,11 +150,12 @@ function displayHandoff(value: ProjectHandoff, warnings?: Map<string, string[]>)
       (!row.nextActionTruncation && !actions.some((s) => s.length >= 490))
     )
       return row;
-    const { nextAction, nextActions } = displayedSteps(row, actions);
+    const { nextAction, nextActions, nextActionTruncation } = displayedSteps(row, actions);
     warnings?.set(row.sessionId, displayedSteps(row, actions, true).nextActions!);
     return {
       ...row,
       nextAction: nextAction ?? row.nextAction,
+      nextActionTruncation,
       continuation: { ...row.continuation!, nextActions: nextActions! },
     };
   };

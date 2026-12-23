@@ -195,6 +195,28 @@ describe('computeHandoff scope resolution', () => {
     });
   });
 
+  it('T15585 retains distinct instructions sharing a 500-character prefix after a fresh read', async () => {
+    const prefix = 'x'.repeat(500);
+    const later = prefix + ' only after approval';
+    setupMockAccessor([makeSession()]);
+    const saved = await computeHandoff('/fake/project', {
+      sessionId: 'session-test-1',
+      continuation: { nextActions: [' ', prefix, later, later, 'Report'] },
+    });
+    expect(saved.nextActionTruncation?.steps).toEqual([{ step: 2, originalChars: later.length }]);
+    expect(saved.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    setupMockAccessor([
+      makeSession({
+        status: 'ended',
+        endedAt: '2026-12-23T12:00:00Z',
+        handoffJson: JSON.stringify(saved),
+      }),
+    ]);
+    const [row] = (await getProjectHandoff('/fake/project')).workstreams;
+    expect(row?.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    expect(row?.nextActionTruncation).toEqual(saved.nextActionTruncation);
+  });
+
   it('scopes tasks to epicId and its descendants', async () => {
     const session = makeSession({
       scope: { type: 'epic', epicId: 'T100' },

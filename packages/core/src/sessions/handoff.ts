@@ -35,6 +35,7 @@ import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
 import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
+import { retainedActionReceipt } from './action-truncation.js';
 import { getDecisionLog } from './decisions.js';
 
 const execFileAsync = promisify(execFile);
@@ -148,16 +149,22 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
 export function normalizeContinuation(
   input: Partial<SessionContinuation> | null | undefined,
   clipped?: { step: number; originalChars: number }[],
+  storedSteps = false,
 ): SessionContinuation | null {
   if (!input) return null;
   const clean = (items: unknown, actions = false): string[] => {
     if (!Array.isArray(items)) return [];
     const kept: string[] = [];
+    const originals = new Set<string>();
     for (const item of items) {
       if (typeof item !== 'string') continue;
       const original = item.trim();
       const text = original.slice(0, CONTINUATION_MAX_CHARS);
-      if (!text || kept.includes(text)) continue;
+      // Only originals identify duplicates. Distinct stored actions can now
+      // have identical prefixes, so their positions must survive a reread.
+      if (!text || (!(actions && storedSteps) && originals.has(actions ? original : text)))
+        continue;
+      originals.add(actions ? original : text);
       kept.push(text);
       if (actions && original.length > text.length)
         clipped?.push({ step: kept.length, originalChars: original.length });
@@ -362,6 +369,15 @@ export async function getHandoff(
 /** Status is read-time evidence. Never replay a prior or user-supplied verdict. */
 export function historicalAction(handoff: HandoffData): HandoffData {
   delete handoff.actionPrStatus;
+  if (handoff.nextActionTruncation) {
+    const receipt = retainedActionReceipt(
+      handoff.nextActionTruncation,
+      handoff.continuation?.nextActions,
+    );
+    if (receipt) handoff.nextActionTruncation = receipt;
+    // An ambiguous input position remains source evidence. The preview cannot
+    // attribute it to one action, so it warns on all plausible cutoffs.
+  }
   if (handoff.nextAction || handoff.continuation?.nextActions?.length)
     handoff.actionPrStatus = 'unknown';
   return handoff;
@@ -582,7 +598,11 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     rows: sessions.map((session) => {
       const handoff = readWindowHandoff(session);
       const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
-      const continuation = normalizeContinuation(handoff?.continuation);
+      const continuation = normalizeContinuation(
+        handoff?.continuation,
+        undefined,
+        Array.isArray(handoff?.nextActionTruncation?.steps),
+      );
       // A partial primary handoff can coexist with richer debrief fields.
       const fallback =
         session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;

@@ -29,6 +29,7 @@ import type { CompactResumeBudgetFit, ResumeBudgetFit } from '@cleocode/contract
 import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
 import { TokenEstimator } from '@cleocode/lafs/tokenEstimator';
 import { CleoError } from '../errors.js';
+import { retainedActionReceipt } from '../sessions/action-truncation.js';
 
 /**
  * Mode of projection applied to a single record.
@@ -1300,12 +1301,13 @@ export function writtenInstructions(original: unknown, projected: Record<string,
  * evidence, which may itself have been clipped by the original writer.
  * @internal
  */
-export function displayedSteps(
-  row: { sessionId?: unknown; nextAction?: unknown; nextActionTruncation?: unknown },
+export function displayedSteps<T>(
+  row: { sessionId?: unknown; nextAction?: unknown; nextActionTruncation?: T },
   steps: unknown,
   compact = false,
 ) {
-  const marker = isRecord(row.nextActionTruncation) ? row.nextActionTruncation : undefined;
+  const nextActionTruncation = retainedActionReceipt(row.nextActionTruncation, steps);
+  const marker = isRecord(nextActionTruncation) ? nextActionTruncation : undefined;
   const hint = typeof row.nextAction === 'string' ? row.nextAction : undefined;
   const source =
     typeof row.sessionId === 'string' && /^[\w-]+$/.test(row.sessionId)
@@ -1349,7 +1351,7 @@ export function displayedSteps(
     ? actions?.findIndex((step) => step === hint || step === hint.trim())
     : undefined;
   const nextAction = match !== undefined && match >= 0 ? nextActions?.[match] : hint;
-  return { nextAction, nextActions };
+  return { nextAction, nextActions, nextActionTruncation };
 }
 
 /**
@@ -1388,14 +1390,18 @@ export function historicalHandoffPreview(
       row['continuation']['blockers'].length > 0,
   );
   if (prior) {
-    const { sessionId, note, continuation, nextActionTruncation } = prior;
+    const { sessionId, note, continuation } = prior;
     const { changedWork } = continuation;
-    const { nextActions, nextAction } = displayedSteps(prior, continuation.nextActions, compact);
+    const { nextActions, nextAction, nextActionTruncation } = displayedSteps(
+      prior,
+      continuation.nextActions,
+      compact,
+    );
     return {
       sessionId,
       note,
       nextAction,
-      ...(nextActionTruncation && { nextActionTruncation }),
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
       actionPrStatus: prior['actionPrStatus'],
       blockers: [...continuation.blockers],
       ...(Array.isArray(nextActions) && nextActions.length
@@ -1422,11 +1428,11 @@ export function historicalHandoffPreview(
     )
       continue;
     const steps = row['continuation'];
-    const { nextActions: plan, nextAction: hint } = displayedSteps(
-      row,
-      isRecord(steps) ? steps['nextActions'] : undefined,
-      compact,
-    );
+    const {
+      nextActions: plan,
+      nextAction: hint,
+      nextActionTruncation,
+    } = displayedSteps(row, isRecord(steps) ? steps['nextActions'] : undefined, compact);
     const nextActions = plan ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
     if (!nextActions) continue;
     return {
@@ -1434,7 +1440,7 @@ export function historicalHandoffPreview(
       sessionId: row['sessionId'],
       endedAt: row['endedAt'],
       note: row['note'],
-      ...(row['nextActionTruncation'] ? { nextActionTruncation: row['nextActionTruncation'] } : {}),
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
       actionPrStatus: row['actionPrStatus'] ?? 'unknown',
       nextActions,
       changedWork: isRecord(steps) ? steps['changedWork'] : undefined,
