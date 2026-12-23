@@ -2005,7 +2005,7 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.
+         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.
          */
         lead?: boolean;
         /**

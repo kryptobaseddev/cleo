@@ -796,9 +796,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         : unchecked
           ? 'You cannot assume the lead role. AgentMBX was unchecked.'
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: verifiedLive
-        ? 'Brief on PRs, holds, task order.'
-        : 'Other readers brief on PRs, holds and task order.',
+      next: 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     authority: 'evidence-only' as const,
@@ -911,18 +909,17 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
     const projected = { ...result, roots: visibleRoots, handoff };
-    if (handoff.success) {
-      // A valid checkpoint can coexist with a later stop on another root.
-      // Surface the note sources without trying to classify prose or timestamps.
-      const reviewHoldsOn = visibleRoots
-        .filter(({ id, note }) => note && !handoff.data.sourceTaskIds.includes(id))
-        .map(({ id }) => id);
-      projected.leadTransfer = {
-        ...result.leadTransfer,
-        next: 'Quote action and every blocker.',
-        reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
-      };
-    }
+    // Any note outside a verified checkpoint may carry a hold. Without
+    // a checkpoint, review every visible note. Never classify free text.
+    const covered: readonly string[] = handoff.success ? handoff.data.sourceTaskIds : [];
+    const reviewHoldsOn = visibleRoots
+      .filter(({ id, note }) => note && !covered.includes(id))
+      .map(({ id }) => id);
+    projected.leadTransfer = {
+      ...result.leadTransfer,
+      next: handoff.success ? 'Quote action and every blocker.' : result.leadTransfer.next,
+      reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
+    };
     if (listed && prCheck.state === 'live')
       projected.prCheck = { ...prCheck, headsOmitted: undefined };
     const snapshot = JSON.stringify([

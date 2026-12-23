@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.48.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.49.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -25,6 +25,8 @@ An impossible internal mutation budget rejects before execution. If a successful
 
 Output detail (ADR-086): `--output count` counts the returned rows, agreeing with IDs/table. `data.population` separates matched/returned counts and archive scope; scalar modes disclose these facts on stderr. `--field` resolves projected `description`/`acceptance`/`verification` without `--full`. `--output id` emits affected IDs once in created/updated/deleted order; `--full` restores full records. Delete receipts retain every affected ID, including cascaded children. Rejected output parsing: `cleo show … | tail -1 | jq …`, `cleo list … | jq -r '.data.tasks[].id'`, `cleo add 'X' 2>&1 | grep -oE 'T[0-9]+'`.
 **Lead evidence in one read.** Use `cleo session board --lead` or `cleo_session_board` with `lead=true`. This passive read includes the current AgentMBX observation and bounded latest notes for each declared root. With `--no-mbx` or `mbx=false`, `incumbent.state=skipped` applies only to the AgentMBX check. `roots[].status=resolved` means Cleo found the record. Read `open` for task counts. Missing, stale, relayed or skipped observations leave authority unconfirmed. No read identifies the reader or transfers the role. Verify the epoch and holder before acting.
+
+Returning leads should make this read first, with no prior ID. If a typed handoff is missing, check every root note for reported actions, holds and review order. Verify them with the incumbent before acting.
 
 Keep the full tool result separate from the model's summary. When it contains a nonempty `recheckCursor`, repeat the same read with `--cursor <recheckCursor>` or MCP `cursor`, keeping the same MBX and PR settings. Only `unchanged=true` permits reuse of the retained evidence. Use the new incumbent observation. A missing cursor, error or lost original requires a full read. The comparison covers the declaration, displayed root pages, open counts and incumbent state. It ignores sampling time and ticking heartbeat age.
 
