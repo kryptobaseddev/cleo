@@ -1510,6 +1510,7 @@ async function handleImpact(
     projectId,
     why: params.why === true,
     depth,
+    coverageDetail: params.coverageDetail === true,
   });
   return wrapResult(result, 'query', 'nexus', operation, startTime);
 }
