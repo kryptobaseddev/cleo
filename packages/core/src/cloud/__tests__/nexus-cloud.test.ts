@@ -21,7 +21,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  _resetDualScopeDbCache,
+  getDualScopeNativeDb,
+  openDualScopeDbAtPath,
+} from '../../store/dual-scope-db.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { setSyncFlag } from '../../store/sync/flags.js';
 import { listReplicas, reconcileDue } from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
 import { generateEd25519, generateX25519 } from '../crypto.js';
@@ -816,9 +822,107 @@ describe('cloud status (E3, §4.4)', () => {
     expect(result.remote?.replica?.attachedElsewhere).toBe(true);
   });
 
+  async function configureSync(scope: 'project' | 'global', enabled: boolean) {
+    const dir = scope === 'global' ? home : join(projectRoot, '.cleo');
+    const db = getDualScopeNativeDb(await openDualScopeDbAtPath(scope, join(dir, 'cleo.db')));
+    try {
+      const schemaRoot = join(import.meta.dirname, '../../../migrations/sync-journal');
+      setCaptureEnabled(db, scope, enabled, { schemaRoot });
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const)
+        setSyncFlag(db, flag, enabled, { schemaRoot, allowUnreleased: true });
+    } finally {
+      _resetDualScopeDbCache(scope);
+    }
+  }
+
+  it('T15565 keeps local sync flags separate from connection and last sync across scopes', async () => {
+    linkProject();
+    bindReplica();
+    await configureSync('global', true);
+    const server = mockServer({
+      '/v1/status': () => ok(remote),
+      '/v1/account/home/replicas': () =>
+        ok({
+          replicas: [{ replicaId: OTHER_GLOBAL_REPLICA, deviceId: OTHER_DEVICE, lastSyncAt: NOW }],
+        }),
+    });
+    const flags = {
+      projectFlags: { capture: false, seal: false, push: false, pull: false, strict: false },
+      globalFlags: { capture: true, seal: true, push: true, pull: true, strict: false },
+    };
+    const signedOut = await getNexusCloudStatus(opts(server.fetch));
+    expect(signedOut.summary.sync).toEqual({
+      ...flags,
+      globalAttached: null,
+      globalLastSyncAt: null,
+    });
+    expect(server.calls).toHaveLength(0);
+    await signIn();
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.verdict).toBe('ok');
+    expect(result.summary).toMatchObject({ linked: true, replicaAttached: true, lastSyncAt: null });
+    expect(result.summary.sync).toEqual({
+      ...flags,
+      globalAttached: false,
+      globalLastSyncAt: null,
+    });
+    expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
+    expect(server.calls.filter((c) => c.url.pathname === '/v1/account/home/replicas')).toHaveLength(
+      1,
+    );
+    const other = await getNexusCloudStatus(opts(server.fetch, { projectId: REMOTE_PROJECT_ID }));
+    expect(other.summary.sync).toMatchObject({
+      projectFlags: null,
+      globalFlags: flags.globalFlags,
+    });
+  });
+
+  it('T15565 reports enabled project sync independently of a disabled but attached home', async () => {
+    await signIn();
+    linkProject();
+    await configureSync('project', true);
+    await configureSync('global', false);
+    const server = mockServer({
+      '/v1/status': () => ok(remote),
+      '/v1/account/home/replicas': () =>
+        ok({ replicas: [{ replicaId: GLOBAL_REPLICA, deviceId: DEVICE, lastSyncAt: NOW }] }),
+    });
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.summary.sync).toEqual({
+      projectFlags: { capture: true, seal: true, push: true, pull: true, strict: false },
+      globalFlags: { capture: false, seal: false, push: false, pull: false, strict: false },
+      globalAttached: true,
+      globalLastSyncAt: NOW,
+    });
+    expect(result.summary.lastSyncAt).toBeNull();
+    expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+
+  it('T15565 leaves an ambiguous home sync time unknown even with an attached device', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/status': () => ok(remote),
+      '/v1/account/home/replicas': () =>
+        ok({
+          replicas: [
+            { replicaId: GLOBAL_REPLICA, deviceId: DEVICE, lastSyncAt: NOW },
+            { replicaId: OTHER_GLOBAL_REPLICA, deviceId: DEVICE, lastSyncAt: null },
+          ],
+        }),
+    });
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.summary.sync).toEqual({
+      projectFlags: null,
+      globalFlags: null,
+      globalAttached: true,
+      globalLastSyncAt: null,
+    });
+  });
+
   it('offline is E_NEXUS_UNREACHABLE carrying the local facts', async () => {
     await signIn();
     linkProject();
+    bindReplica();
     const fetch: FetchLike = async () => {
       throw new Error('getaddrinfo ENOTFOUND');
     };
@@ -829,6 +933,12 @@ describe('cloud status (E3, §4.4)', () => {
     expect(details.local.projectId).toBe(PROJECT_ID);
     expect(details.local.signedIn).toBe(true);
     expect(details.summary.headSeq).toBeNull();
+    expect(details.summary.sync).toMatchObject({
+      projectFlags: { push: false, pull: false },
+      globalFlags: null,
+      globalAttached: null,
+      globalLastSyncAt: null,
+    });
     expect(Array.isArray(details.warnings)).toBe(true);
   });
 
@@ -967,7 +1077,7 @@ describe('cloud status (E3, §4.4)', () => {
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
   });
 
-  it("fills the project stream's server head and device syncs, and the home stream head (T13717)", async () => {
+  it("fills the project stream's server head and device syncs, and the home stream head (T13717, T15565)", async () => {
     await signIn();
     linkProject();
     bindReplica();
@@ -1007,6 +1117,11 @@ describe('cloud status (E3, §4.4)', () => {
     // The home list's stream head and device syncs reach the global store.
     expect(result.global?.stream).toEqual({ streamId: 'home:u1', headSeq: 3 });
     expect(result.global?.deviceSync).toEqual([{ deviceId: DEVICE, lastSyncAt: synced }]);
+    expect(result.summary.sync).toMatchObject({
+      globalAttached: true,
+      globalLastSyncAt: synced,
+      globalFlags: null,
+    });
   });
 
   it("warns W_NEXUS_GLOBAL_NOT_ATTACHED when this device's global store is not listed", async () => {
@@ -1040,6 +1155,7 @@ describe('cloud status (E3, §4.4)', () => {
     bindReplica();
     const server = mockServer({ '/v1/status': () => ok(remote) });
     const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.summary.sync).toMatchObject({ globalAttached: null, globalLastSyncAt: null });
     expect(result.global).toEqual({
       supported: false,
       attached: false,
