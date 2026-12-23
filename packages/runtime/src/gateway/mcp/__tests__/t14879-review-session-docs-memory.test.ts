@@ -22,7 +22,7 @@ import {
   createCleoRpcHandler,
 } from '../cleo-rpc.js';
 import { operationToToolName } from '../tool-naming.js';
-import { exposedOperations } from '../tools-list.js';
+import { buildToolsList, exposedOperations } from '../tools-list.js';
 
 const READS: Record<string, Record<string, unknown>> = {
   'check.review.packet': { prNumber: 7, taskId: 'T1' },
@@ -40,7 +40,7 @@ const READS: Record<string, Record<string, unknown>> = {
   'docs.status': {},
   'memory.find': { query: 'x', limit: 3, lessons: true },
   'memory.timeline': { anchor: 'O-1' },
-  'memory.fetch': { ids: 'O-1' },
+  'memory.fetch': { ids: ['O-1', 'D-2'] },
   'memory.decision.find': { query: 'x', taskId: 'T1' },
   'memory.pattern.find': { query: 'x', minFrequency: 2 },
   'memory.learning.find': { query: 'x', actionableOnly: true },
@@ -129,6 +129,14 @@ describe('T14879 registry exposure', () => {
     expect(verdict?.mcpExposed).toBe(true);
     expect(verdict?.sessionRequired).toBe(true);
     expect(CLEO_RPC_REMOTE_OPERATIONS).toContain(VERDICT);
+  });
+
+  it('lists a required array of memory IDs for a single or batch fetch (T15606)', () => {
+    const tool = buildToolsList().find((entry) => entry.name === 'cleo_memory_fetch');
+    expect(tool?.inputSchema).toMatchObject({
+      required: ['ids'],
+      properties: { ids: { type: 'array', items: { type: 'string' } } },
+    });
   });
 
   it('the verdict acts as the caller session, so it is session-bound over cleo-rpc', () => {

@@ -2651,9 +2651,9 @@ export type QueryMemoryTimelineResponse = QueryMemoryTimelineResponses[keyof Que
 export type QueryMemoryFetchData = {
     body: {
         /**
-         * ids parameter
+         * One or more BRAIN entry IDs, one per array item (e.g. ["O-1", "D-2"]).
          */
-        ids: string;
+        ids: Array<string>;
     };
     path?: never;
     query?: never;

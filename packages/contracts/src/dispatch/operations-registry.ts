@@ -1661,9 +1661,9 @@ export const OPERATIONS: OperationDef[] = [
     params: [
       {
         name: 'ids',
-        type: 'string',
+        type: 'array',
         required: true,
-        description: 'ids parameter',
+        description: 'One or more BRAIN entry IDs, one per array item (e.g. ["O-1", "D-2"]).',
       },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI

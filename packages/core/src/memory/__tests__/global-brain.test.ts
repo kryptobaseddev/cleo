@@ -407,6 +407,13 @@ describe('main brain (global store) memory (T13720)', () => {
     ]);
   });
 
+  it('rejects a malformed fetch before reading either scope (T15606)', async () => {
+    expect(await memoryFetch({ ids: ['O-1', ' '] }, project)).toMatchObject({
+      success: false,
+      error: { code: 'E_INVALID_INPUT' },
+    });
+  });
+
   it('find and fetch return global entries beside project ones, tagged scope global', async () => {
     const local = await memoryObserve({ text: 'zebra notes for this project' }, project);
     expect(local.success).toBe(true);

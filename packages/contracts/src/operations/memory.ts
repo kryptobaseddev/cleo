@@ -23,6 +23,7 @@
  * @see packages/contracts/src/brain.ts
  */
 
+import { z } from 'zod';
 import type { BrainCognitiveType, BrainMemoryTier, BrainSourceConfidence } from '../brain.js';
 import type { LAFSPage } from '../lafs.js';
 import type { MemoryScope } from '../memory/search.js';
@@ -227,10 +228,16 @@ export interface MemoryTimelineResult {
 // memory.fetch → batch fetch by IDs (layer-2 retrieval)
 // --------------------------------------------------------------------------
 
+/** Validate complete batches before either brain is read. ID prefixes are open-ended. */
+export const memoryFetchIdsSchema = z
+  .array(z.string().regex(/^[^\s,]+$/))
+  .min(1)
+  .describe('One or more BRAIN entry IDs, one per array item.');
+
 /** Parameters for `memory.fetch`. */
 export interface MemoryFetchParams {
   /** One or more memory entry IDs to retrieve. Must be non-empty. */
-  ids: string[];
+  ids: z.infer<typeof memoryFetchIdsSchema>;
 }
 /** Result of `memory.fetch`. */
 export interface MemoryFetchResult {

@@ -558,10 +558,8 @@ const fetchCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const ids = args.ids
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    // Preserve empty comma fields so a malformed batch cannot become a partial read.
+    const ids = args.ids.trim().split(/\s*,\s*|\s+/);
     await dispatchFromCli(
       'query',
       'memory',
