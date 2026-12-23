@@ -326,10 +326,23 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(seeded.success, JSON.stringify(seeded)).toBe(true);
     const note = 'Review the published change. ' + '历史记录。'.repeat(440);
     const next = 'Check queue';
+    const later = 'Report queue state';
     const wait = 'Wait for independent review';
-    const end = cli(['session', 'end', '--note', note, '--next-action', next, '--blocker', wait], {
-      CLEO_SESSION_ID: owner,
-    });
+    const end = cli(
+      [
+        'session',
+        'end',
+        '--note',
+        note,
+        '--next-action',
+        next,
+        '--next-action',
+        later,
+        '--blocker',
+        wait,
+      ],
+      { CLEO_SESSION_ID: owner },
+    );
     expect(end.json.data?.ended).toBe(true);
     const fresh = join(sandbox, 'new-home');
     mkdirSync(fresh);
@@ -339,13 +352,17 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(incoming.json.data?.id).not.toBe(owner);
     const handoff = {
       note: expect.stringMatching(/^Review the published change/),
-      continuation: { nextActions: [next], blockers: [wait] },
+      nextAction: next,
+      continuation: { nextActions: [next, later], blockers: [wait] },
     };
     expect(incoming.json.data).toMatchObject({ briefing: { lastSession: { handoff } } });
     const brief = cli(['briefing']).json.data;
     expect(brief).toMatchObject({ lastSession: { handoff }, _truncated: true });
     expect(Object.keys(brief ?? {}).slice(0, 2)).toEqual(['resume', 'lastSession']);
     const full = cli(['briefing', '--full']).json.data as Record<string, unknown>;
+    expect(full['lastSession']).toMatchObject({
+      handoff: { ...handoff, nextActionChars: next.length },
+    });
     expect(full['resume']).toMatchObject({ totals: { all: tasks.length + 1 } });
     expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(8192);
     const commands = withheldRecoveryCommands({ _withheld: { currentGuidance: 1024 } }, 'global');

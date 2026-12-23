@@ -218,7 +218,7 @@ const endCommand = defineCommand({
     'next-action': {
       type: 'string',
       description:
-        'Suggested next action; repeat it to record several, in order, in the structured continuation (T14959)',
+        'Suggested next action. Repeat to record the steps in order. The first nonblank step is the handoff hint.',
     },
     changed: {
       type: 'string',
@@ -286,11 +286,13 @@ const endCommand = defineCommand({
       return;
     }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
+    const continuation = await continuationFromArgv(rawArgs ?? []);
+    // Citty keeps the last flag. Follow the written order, preserving an explicit empty hint.
+    const firstAction = continuation.nextActions?.find((value) => value.trim())?.trim();
     const endParams = {
       note: args.note as string | undefined,
-      nextAction: args['next-action'] as string | undefined,
-      // T14959: every value of each repeatable continuation flag, in order.
-      continuation: await continuationFromArgv(rawArgs ?? []),
+      nextAction: firstAction ?? (args['next-action'] as string | undefined),
+      continuation,
       // T12500: an unbound terminal names its target explicitly.
       ...(args.session ? { sessionId: args.session as string } : {}),
     };
