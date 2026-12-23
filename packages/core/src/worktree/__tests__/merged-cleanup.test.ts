@@ -266,6 +266,35 @@ describe('cleanupMergedWork', () => {
     expect(existsSync(copy)).toBe(true);
   });
 
+  it('limits a merge apply to named copies and rechecks links from other worktrees (T15567)', async () => {
+    const target = taskWorktree('T45');
+    mergeTask('T45');
+    const other = taskWorktree('T46');
+    const unrelated = join(other, 'unrelated');
+    const copy = join(unrelated, 'copy');
+    mkdirSync(unrelated);
+    git(other, 'clone', '-q', join(tmp, 'origin.git'), copy);
+    const opts = { projectRoot: project, taskIds: ['T45'], dryRun: false };
+    const preview = { ...noOpenPrs, mergePreview: createWorktreeDependentsScan() };
+    const before = await cleanupMergedWork({ ...opts, dryRun: true }, preview);
+    expect(before.worktrees).toMatchObject([{ taskId: 'T45', removed: true }]);
+
+    symlinkSync(target, join(other, 'node_modules'), 'dir');
+    const reads = vi.mocked(readdirSync);
+    reads.mockClear();
+    const apply = { ...noOpenPrs, mergeApply: true };
+    const linked = await cleanupMergedWork(opts, apply);
+    expect(linked.worktrees).toMatchObject([{ taskId: 'T45', removed: false }]);
+    expect(existsSync(target)).toBe(true);
+    expect(reads.mock.calls.some(([dir]) => dir === unrelated)).toBe(false);
+    expect(linked.nestedCopies).toEqual([]);
+    expect(existsSync(copy)).toBe(true);
+
+    const named = await cleanupMergedWork({ ...opts, taskIds: ['T46'] }, apply);
+    expect(named.nestedCopies).toMatchObject([{ target: copy, removed: true }]);
+    expect(existsSync(copy)).toBe(false);
+  });
+
   it('ignores a preview scan at apply time, including links added since the preview (T15532)', async () => {
     const target = taskWorktree('T43');
     mergeTask('T43');
