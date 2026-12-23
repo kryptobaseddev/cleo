@@ -668,29 +668,28 @@ async function readProjectAnchors(
             preview = { ...preview, ...checkpoint };
           }
         }
+        let latestNote = {
+          ...(newerRootTaskIds.length && { newerRootTaskIds }),
+          ...preview,
+          actionPrStatus: 'unknown' as const,
+          ref: taskId,
+          fetch: {
+            total: read.total,
+            cli: read.cli,
+            mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
+          },
+        };
         if (!structured && newerRootTaskIds.length) {
-          // Do not present older prose as the next action or promote another
-          // root on recency alone. Both original reads remain pinned.
-          preview = {
-            ...preview,
-            text: 'Other project roots have newer notes. Review cleo session board --lead or cleo_session_board with lead=true before acting.',
+          // Preserve the pinned source, but end the preview with the safe read.
+          // A reader given the old fetch last can miss a hold on another root.
+          const { text: _oldAction, ...source } = latestNote;
+          latestNote = {
+            ...source,
+            text: 'Other roots have newer notes. Before fetching this note, use cleo_session_board with lead=true or run this command first.\ncleo session board --lead',
           };
         }
         // Never mutate the cached resolution shared with other anchor roles.
-        result.continuation = {
-          ...result.continuation,
-          latestNote: {
-            ...(newerRootTaskIds.length && { newerRootTaskIds }),
-            ...preview,
-            actionPrStatus: 'unknown',
-            ref: taskId,
-            fetch: {
-              total: read.total,
-              cli: read.cli,
-              mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
-            },
-          },
-        };
+        result.continuation = { ...result.continuation, latestNote };
       }
     }
     return result;

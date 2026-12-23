@@ -2030,6 +2030,10 @@ describe('project anchors beyond recent sessions', () => {
         });
         expect(latest?.lead).toBeUndefined();
         expect(latest?.text.length).toBeLessThanOrEqual(240);
+        // A short startup excerpt must not end with the older note's fetch command.
+        expect(Object.keys(latest ?? {}).at(-1)).toBe('text');
+        expect(latest?.text).toContain('cleo_session_board with lead=true');
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
         expect(JSON.stringify(latest)).not.toMatch(/old revision|production fix/);
         expect(latest?.fetch.mcp).toContain('"beforeNote":2');
       }
