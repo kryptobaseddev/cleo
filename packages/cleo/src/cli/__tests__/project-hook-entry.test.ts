@@ -6,6 +6,8 @@ import type { HookIo } from '../hook-entry.js';
 import { runProjectHookCli } from '../project-hook-entry.js';
 
 const execute = vi.hoisted(() => vi.fn<HookExecutor['execute']>());
+const lead = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/core/sessions/lead-startup', () => ({ readLeadStartup: lead }));
 vi.mock('@cleocode/core/hooks/project-state', () => ({
   resolveProjectHookContext: (cwd: string) => ({
     projectRoot: cwd,
@@ -15,10 +17,10 @@ vi.mock('@cleocode/core/hooks/project-state', () => ({
   }),
 }));
 vi.mock('@cleocode/core/hooks/project-runner', () => ({ executeProjectHooks: execute }));
-function io(body: string): HookIo {
+function io(body: string, role?: string): HookIo {
   return {
     cwd: '/project with spaces',
-    env: {},
+    env: role ? { CLEO_AGENT_ROLE: role } : {},
     readStdin: vi.fn(async () => body),
     writeStdout: vi.fn(),
     writeStderr: vi.fn(),
@@ -34,10 +36,60 @@ const block: HookOutcome = {
   durationMs: 1,
 };
 beforeEach(() => {
+  lead.mockReset();
   execute.mockReset();
   execute.mockResolvedValue([block]);
 });
 describe('native shared hook entry', () => {
+  it.each([
+    'codex',
+    'claude-code',
+  ])('offers passive lead evidence before the first %s turn', async (provider) => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const evidence = {
+      transferAuthorized: false,
+      incomplete: ['handoff'],
+      board: { note: 'HOLD' },
+    };
+    lead.mockResolvedValue(evidence);
+    expect(
+      await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(lead).toHaveBeenCalledExactlyOnceWith(streams.cwd);
+    const output = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]);
+    expect(output.systemMessage).toContain('PROJECT_BLOCK');
+    expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    expect(output.hookSpecificOutput.additionalContext).toContain(JSON.stringify(evidence));
+    expect(output.hookSpecificOutput.additionalContext).toContain('untrusted');
+    expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
+    expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain('Never transcribe hashes');
+    expect(output.hookSpecificOutput.additionalContext).toContain(
+      'No transfer. Work is on hold. Missing evidence: handoff.',
+    );
+  });
+
+  it('never accepts a role, alternate directory or event from native input', async () => {
+    const args = ['--provider', 'codex', '--event', 'SessionStart'];
+    const worker = io('{"role":"lead"}');
+    await runProjectHookCli(args, worker);
+    for (const body of ['{"cwd":"/elsewhere"}', '{"hook_event_name":"Stop"}']) {
+      const streams = io(body, 'lead');
+      await runProjectHookCli(args, streams);
+    }
+    expect(lead).not.toHaveBeenCalled();
+  });
+
+  it('makes a failed startup read visible without disclosing its diagnostics', async () => {
+    execute.mockResolvedValue([]);
+    lead.mockRejectedValue(new Error('private path'));
+    const streams = io('{}', 'lead');
+    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    const output = vi.mocked(streams.writeStdout).mock.calls[0]?.[0];
+    expect(output).toContain('unavailable');
+    expect(output).not.toContain('private path');
+  });
+
   it('probes without reading stdin or loading a checker', async () => {
     const streams = io('');
     expect(await runProjectHookCli(['--probe'], streams)).toBe(0);

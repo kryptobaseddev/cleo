@@ -1,0 +1,176 @@
+/**
+ * Passive startup evidence retained by a host, independently of model tool selection.
+ * @task T15596
+ */
+import type { ResumeLeadRead } from '@cleocode/contracts/resume.js';
+import type { ResolvedProject } from '@cleocode/paths';
+import { resolveProjectByCwd } from '@cleocode/paths';
+import { z } from 'zod';
+
+type LeadQuery = ResumeLeadRead['params'] & { readonly prs: true; readonly cursor?: string };
+type ReadBoard = (projectRoot: string, params: LeadQuery) => Promise<unknown>;
+
+// Accept the installed board without leadTransfer as well as the newer explicit refusal.
+// Keep the original note strings and checkpoint fields, including a split note's JSON target.
+const observation = z.object({
+  authority: z.literal('evidence-only'),
+  projectId: z.string().min(1),
+  incumbent: z.looseObject({
+    state: z.string(),
+    head: z.looseObject({ agent: z.string(), host: z.string() }).nullish(),
+    liveness: z
+      .looseObject({
+        scope: z.string(),
+        authoritative: z.boolean(),
+        heartbeat_age_s: z.number().nonnegative().nullable(),
+      })
+      .nullish(),
+  }),
+  prCheck: z.looseObject({ state: z.string() }),
+  actionPrStatus: z.string(),
+  leadTransfer: z.looseObject({ authorized: z.literal(false) }).optional(),
+});
+const checkpoint = z.looseObject({
+  sourceTaskIds: z.tuple([z.string(), z.string()]),
+  savedNextAction: z.string().min(1),
+  blockers: z.array(z.string()),
+});
+const board = observation.extend({
+  anchors: z.literal('valid'),
+  source: z.literal('resolved'),
+  continuation: z.string().min(1),
+  open: z.record(z.string(), z.number().int().nonnegative()),
+  handoff: z.discriminatedUnion('success', [
+    z.looseObject({ success: z.literal(false) }),
+    // Parsing a shaped object reorders keys, which would corrupt noteParts.
+    z.object({
+      success: z.literal(true),
+      data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
+    }),
+  ]),
+  roots: z.array(z.looseObject({ id: z.string(), status: z.string() })).min(1),
+  openPrHeads: z
+    .array(
+      z.object({
+        number: z.number().int().positive(),
+        headRefOid: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+      }),
+    )
+    .optional(),
+  recheckCursor: z
+    .string()
+    .regex(/^lead\.[A-Za-z0-9_-]{43}$/)
+    .nullable(),
+});
+const checked = observation.extend({ unchanged: z.literal(true) });
+const response = z.discriminatedUnion('success', [
+  z.object({ success: z.literal(true), data: z.unknown() }),
+  z.object({
+    success: z.literal(false),
+    error: z.object({
+      code: z.union([z.string(), z.number()]).optional(),
+      codeName: z.string().optional(),
+    }),
+  }),
+]);
+type Board = z.infer<typeof board>;
+
+/** A one-shot native host uses the same passive read as CLI and MCP session.board.
+ * No inherited session binding, project note or model-selected input is required.
+ * @internal
+ */
+export async function readLeadStartup(cwd: string) {
+  const project = resolveProjectByCwd(cwd);
+  if (!project) return null;
+  const { readResumeLead } = await import('./resume-board.js');
+  const read = createLeadStartup(async (root, params) => ({
+    success: true,
+    data: await readResumeLead(root, true, params.prs),
+  }));
+  return read(project);
+}
+
+function projectEvidence(value: Board) {
+  const { recheckCursor, ...data } = value;
+  const incomplete: string[] = [];
+  if (!recheckCursor) incomplete.push('cursor');
+  const { head, liveness, state } = data.incumbent;
+  if (
+    state !== 'live' ||
+    !head ||
+    !liveness?.authoritative ||
+    liveness.scope !== 'native' ||
+    liveness.heartbeat_age_s === null
+  )
+    incomplete.push('incumbent');
+  if (!data.handoff.success) incomplete.push('handoff');
+  if (
+    data.prCheck.state !== 'live' ||
+    data.prCheck.headsOmitted ||
+    !data.openPrHeads ||
+    data.prCheck.open !== data.openPrHeads.length
+  )
+    incomplete.push('PR heads');
+  if (data.prCheck.savedQueue === 'differs') incomplete.push('changed PR queue');
+  if (
+    !data.roots.some((r) => r.id === data.continuation) ||
+    data.roots.some(
+      (r) =>
+        r.status !== 'resolved' ||
+        r.withheld ||
+        r.beforeNote !== r.total ||
+        (r.total && !r.note && !r.noteParts),
+    )
+  )
+    incomplete.push('notes');
+  return { transferAuthorized: false as const, incomplete, board: data };
+}
+
+/**
+ * Create one reader per host session. Supply the CLI or MCP session.board transport
+ * returning the unwrapped LAFS envelope. The same project and options are required
+ * for every cursor check. A stale cursor costs one fresh read. On other failures
+ * the previous snapshot is discarded and the model receives no historical fallback.
+ * No read establishes the caller's authority or authorizes an action.
+ * @task T15596
+ */
+export function createLeadStartup(read: ReadBoard) {
+  let retained: { root: string; value: Board } | undefined;
+  let generation = 0;
+  return async (project: Pick<ResolvedProject, 'projectRoot' | 'projectId'>) => {
+    const current = ++generation;
+    const { projectId, projectRoot } = project;
+    const previous =
+      retained?.root === projectRoot && retained.value.projectId === projectId
+        ? retained.value
+        : undefined;
+    retained = undefined;
+    const unavailable = { transferAuthorized: false as const, incomplete: ['board'], board: null };
+    const query = { lead: true, prs: true } as const;
+    try {
+      let value: Board | undefined;
+      if (previous?.recheckCursor) {
+        const reply = response.parse(
+          await read(projectRoot, { ...query, cursor: previous.recheckCursor }),
+        );
+        if (reply.success) {
+          const { unchanged: _, ...fresh } = checked.parse(reply.data);
+          value = { ...previous, ...fresh };
+        } else if ((reply.error.codeName ?? reply.error.code) !== 'E_CURSOR_STALE')
+          return unavailable;
+      }
+      if (!value) {
+        const reply = response.parse(await read(projectRoot, query));
+        if (!reply.success) return unavailable;
+        value = board.parse(reply.data);
+      }
+      if (current !== generation || value.projectId !== projectId) return unavailable;
+      // A consumer may manipulate its copy while composing model context.
+      if (value.recheckCursor) retained = { root: projectRoot, value: structuredClone(value) };
+      return projectEvidence(value);
+    } catch {
+      // Diagnostics may include paths or process output. They are not model context.
+      return unavailable;
+    }
+  };
+}
