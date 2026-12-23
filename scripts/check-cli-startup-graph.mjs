@@ -65,6 +65,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
+import { waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
@@ -1115,28 +1116,6 @@ export function buildPrecondition(build, requireBuild) {
 }
 
 /**
- * Wait for detached session-end snapshot workers writing in this sandbox.
- * Their worker arguments contain the project path, which remains visible after
- * the probe exits and the worker is re-parented. A missing `ps` keeps the
- * retry-and-warn fallback; a live worker gets a bounded wait.
- *
- * @param {string} sandbox
- * @returns {void}
- */
-function waitForSnapshotWorkers(sandbox) {
-  const deadline = Date.now() + 120_000;
-  while (Date.now() < deadline) {
-    const processes = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
-    if (processes.error || processes.status !== 0) return;
-    const writing = processes.stdout
-      .split('\n')
-      .some((line) => line.includes('session-end-snapshot-entry.') && line.includes(sandbox));
-    if (!writing) return;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-  }
-}
-
-/**
  * Remove a probe sandbox after its synchronous and detached snapshot children
  * have exited. Retries cover other descendants that are still exiting; a
  * remaining cleanup error is a warning so it cannot hide the gate verdicts.
@@ -1148,7 +1127,8 @@ function waitForSnapshotWorkers(sandbox) {
  */
 export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
   try {
-    waitForSnapshotWorkers(sandbox);
+    // The worker's arguments name the project path even once it is re-parented.
+    waitForSandboxProcesses(sandbox, { naming: 'session-end-snapshot-entry.' });
     remove(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch (error) {
     warn(`check-cli-startup-graph: WARNING: could not remove sandbox ${sandbox}: ${String(error)}`);
