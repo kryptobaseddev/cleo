@@ -658,6 +658,7 @@ export async function aggregateProjectHandoff(
       note,
       nextAction,
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
+      ...(handoff.nextActionTruncation && { nextActionTruncation: handoff.nextActionTruncation }),
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],

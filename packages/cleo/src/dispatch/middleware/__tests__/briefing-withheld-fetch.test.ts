@@ -401,6 +401,58 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     expect(briefing).toEqual(original);
   });
 
+  it('T15585 never presents a clipped step as the whole instruction', async () => {
+    const { normalizeContinuation } = await import('@cleocode/core/sessions/handoff');
+    const instruction = 'a'.repeat(500) + ' only after owner approval';
+    const marker = {
+      truncated: true,
+      step: 1,
+      count: 1,
+      originalChars: instruction.length,
+      limit: 500,
+      warning: 'Verify the original before acting',
+    };
+    for (const blockers of [[], ['Wait for review']]) {
+      const continuation = normalizeContinuation({ nextActions: [instruction], blockers })!;
+      expect(continuation.nextActions[0]).toHaveLength(500);
+      const run = async (nextAction: string, marked: boolean, padding = 0) =>
+        dispatch({
+          lastSession,
+          resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+          projectHandoff: {
+            workstreams: [
+              worker,
+              {
+                ...prior,
+                nextAction,
+                ...(marked && { nextActionTruncation: marker }),
+                continuation: { ...continuation, refs: prior.continuation.refs },
+              },
+            ],
+          },
+        });
+      for (const marked of [false, true]) {
+        const full = await run(instruction, marked);
+        expect(full.view).toHaveProperty('historicalHandoff.nextActions', [instruction]);
+        const tight = await run(
+          instruction,
+          marked,
+          8192 - size(full.data) + (blockers.length ? 720 : 200),
+        );
+        expect(tight.view).not.toHaveProperty('historicalHandoff.nextAction');
+        expect(tight.view).not.toHaveProperty('historicalHandoff.nextActions');
+        if (blockers.length)
+          expect(tight.view).toHaveProperty('historicalHandoff.blockers', blockers);
+      }
+      const clipped = await run(continuation.nextActions[0]!, true);
+      expect(clipped.view).toHaveProperty('historicalHandoff.nextActionTruncation', marker);
+      // Check the exact response sent over the wire, where undefined fields are absent.
+      const wire = JSON.parse(JSON.stringify(clipped.view));
+      expect(wire).not.toHaveProperty('historicalHandoff.nextAction');
+      expect(wire).not.toHaveProperty('historicalHandoff.nextActions');
+    }
+  });
+
   it('T15585 keeps the earlier blocker when the first action costs 500 bytes', async () => {
     const nextActions = ['a'.repeat(500), 'Report'];
     const earlier = {

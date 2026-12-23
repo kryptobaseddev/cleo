@@ -1316,6 +1316,28 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   )
     return;
   const end = Date.parse(last['endedAt']);
+  // Older writers could retain the complete first instruction only in
+  // the scalar. A marked list must travel with its disclosure or stay hidden.
+  const planFor = (row: Record<string, unknown>, actions: unknown) => {
+    const hint = row['nextAction'];
+    const marker = row['nextActionTruncation'];
+    const first = Array.isArray(actions) ? actions[0] : undefined;
+    const complete =
+      typeof hint === 'string' &&
+      typeof first === 'string' &&
+      first.length === 500 &&
+      hint.length > first.length &&
+      hint.startsWith(first) &&
+      (!marker ||
+        (isRecord(marker) &&
+          marker['step'] === 1 &&
+          marker['count'] === 1 &&
+          marker['originalChars'] === hint.length));
+    if (complete)
+      return { nextActions: [hint, ...(Array.isArray(actions) ? actions.slice(1) : [])] };
+    if (marker) return { nextActionTruncation: marker };
+    return { nextActions: Array.isArray(actions) && actions.length ? actions : undefined };
+  };
   const prior = project['workstreams'].find(
     (row) =>
       isRecord(row) &&
@@ -1328,11 +1350,13 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   );
   if (prior) {
     const { sessionId, note, nextAction, continuation } = prior;
-    const { nextActions, changedWork } = continuation;
+    const { changedWork } = continuation;
+    const { nextActions, nextActionTruncation } = planFor(prior, continuation.nextActions);
     return {
       sessionId,
       note,
-      nextAction,
+      nextAction: nextActionTruncation ? undefined : nextAction,
+      ...(nextActionTruncation && { nextActionTruncation }),
       actionPrStatus: prior['actionPrStatus'],
       blockers: [...continuation.blockers],
       ...(Array.isArray(nextActions) && nextActions.length
@@ -1359,14 +1383,18 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
     )
       continue;
     const steps = row['continuation'];
-    const actions = isRecord(steps) ? steps['nextActions'] : undefined;
+    const plan = planFor(row, isRecord(steps) ? steps['nextActions'] : undefined);
+    if (plan.nextActionTruncation)
+      return {
+        authority: 'historical',
+        sessionId: row['sessionId'],
+        endedAt: row['endedAt'],
+        nextActionTruncation: plan.nextActionTruncation,
+        blockers: [],
+      };
     const hint = row['nextAction'];
     const nextActions =
-      Array.isArray(actions) && actions.length
-        ? actions
-        : typeof hint === 'string' && hint.trim()
-          ? [hint]
-          : undefined;
+      plan.nextActions ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
     if (!nextActions) continue;
     return {
       authority: 'historical',

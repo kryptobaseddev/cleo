@@ -253,7 +253,16 @@ async function noteWithheldRecovery(
   // Never lose the earlier hold just because its associated plan is large.
   if ('nextAction' in preview) {
     const { nextAction: hint, ...plan } = preview;
-    if (offer(plan) || !preview.nextActions?.length) return restoreChanges();
+    if ((!hint || preview.nextActions?.includes(hint)) && offer(plan)) return restoreChanges();
+    if (!preview.nextActions?.length) {
+      offer({
+        sessionId: preview.sessionId,
+        note: preview.note,
+        actionPrStatus: preview.actionPrStatus,
+        blockers: preview.blockers,
+      });
+      return restoreChanges();
+    }
     const { authority, endedAt, sessionId, note, actionPrStatus, blockers, nextActions } = preview;
     const hold = { sessionId, note, actionPrStatus, blockers };
     // The saved hint can be much shorter than step one. Keep the blocker even

@@ -14,4 +14,7 @@ In a tight session start receipt, an exact lesson link can replace its
 text. The root and continuation summaries may omit paired null lastEvidence
 and empty linkedPrs fields when the resume command is available. A hold
 keeps its ordered actions and changes when they fit. An identical first
-step need only appear once. An oversized plan still yields to its hold.
+step need only appear once. Under pressure a saved hint can stand in for
+the first step with a count for a multi-step plan. A clipped first step uses
+its original scalar when available. Otherwise the warning and the recovery
+link replace the partial plan. The hold takes priority.
