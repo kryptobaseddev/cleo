@@ -246,9 +246,17 @@ export async function readBriefingRecoverySection(
   options: { full?: boolean; tokenBound?: number; scope?: string } = {},
 ): Promise<BriefingRecoveryRead> {
   const { computeBriefingRecoverySection } = await import('./briefing.js');
+  const readFull = async () => {
+    const handoff = await (await import('./handoff.js')).getProjectHandoff(
+      projectRoot,
+      undefined,
+      true,
+    );
+    return handoff.sessionsRead ? handoff : null;
+  };
   const value =
     options.full && section === 'projectHandoff'
-      ? await (await import('./handoff.js')).getProjectHandoff(projectRoot, undefined, true)
+      ? await readFull()
       : await computeBriefingRecoverySection(projectRoot, section, options.scope);
   const fullCommand = briefingRecoveryCommand(section, { full: true, scope: options.scope });
   const bound = options.full ? null : (options.tokenBound ?? BRIEFING_RECOVERY_TOKEN_BOUND);

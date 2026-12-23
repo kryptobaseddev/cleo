@@ -331,8 +331,65 @@ describe('project handoff aggregated across sessions (T14958)', () => {
         expect(data?.workstreams).toContainEqual(
           expect.objectContaining({ sessionId: 'ses_event1', note: hold }),
         );
-        expect(data).toMatchObject({ superseded: 2, truncated: false });
+        expect(data).toMatchObject({ truncated: false });
+        expect(data?.workstreams.map((w) => w.sessionId)).toEqual(
+          expect.arrayContaining(['ses_event2', 'ses_event3']),
+        );
       }
+    });
+
+    it('retains every distinct changed work item and PR head on the same anonymous task', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (const [i, change] of ['A', 'B', 'C'].entries()) {
+        await accessor.upsertSingleSession(
+          closed(i, {
+            lastTask: 'T5',
+            continuation: { changedWork: [change], prHeads: ['#' + (i + 1)] },
+          }),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [board.projectHandoff, (await computeBriefing(root)).projectHandoff]) {
+        const changes = view?.workstreams
+          .filter((w) => w.lastTask === 'T5')
+          .map((w) => w.continuation);
+        expect(changes).toMatchObject([
+          { changedWork: ['C'], prHeads: ['#3'] },
+          { changedWork: ['B'], prHeads: ['#2'] },
+          { changedWork: ['A'], prHeads: ['#1'] },
+        ]);
+      }
+    });
+
+    it('keeps the newest non-hold instruction even when the latest note is a hold', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 23; i++)
+        await accessor.upsertSingleSession(
+          closed(i, { note: i === 21 ? 'Rebase T5' : 'HOLD for reviewer ' + i, orphan: undefined }),
+        );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const rows of [board.continuity, board.projectHandoff.workstreams]) {
+        expect(rows.slice(0, 2).map((row) => row.note)).toEqual([
+          'HOLD for reviewer 22',
+          'Rebase T5',
+        ]);
+      }
+    });
+
+    it('keeps an empty full section null', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (const id of ['ses_worker', 'ses_epic', 'ses_lead']) {
+        await accessor.upsertSingleSession(
+          ended(
+            id,
+            '2026-01-02T00:00:00.000Z',
+            { lastTask: null, note: '' },
+            { handoffJson: undefined },
+          ),
+        );
+      }
+      const raw = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
+      expect(raw).toMatchObject({ content: null, totalTokens: 0, truncated: false });
     });
 
     it('keeps deliberate completions and counts supersession separately from overflow', async () => {

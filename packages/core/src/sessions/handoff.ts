@@ -465,8 +465,10 @@ function evidenceClass(row: HandoffEvidence) {
 /** Reserve the newest instruction, then holds, other instructions and activity. @internal */
 export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
   const newest = rows.find(written);
+  const instruction = rows.find((row) => evidenceClass(row) === 'instructions');
   const rank = { holds: 1, instructions: 2, activity: 3 };
-  const priority = (row: T) => (row === newest ? 0 : rank[evidenceClass(row)]);
+  const priority = (row: T) =>
+    row === newest || row === instruction ? 0 : rank[evidenceClass(row)];
   return rows.sort((a, b) => priority(a) - priority(b));
 }
 
@@ -727,11 +729,11 @@ export async function aggregateProjectHandoff(
     const head = byKey.get(row.key);
     if (!head) byKey.set(row.key, row);
     else if (
-      row.key.startsWith('task:') &&
       head.sessionId !== row.sessionId &&
-      ((agents.get(head.sessionId) && agents.get(row.sessionId)) ||
+      (row.continuation ||
         row.nextAction ||
-        (row.continuation && !activityOnly(row)))
+        evidenceClass(row) === 'holds' ||
+        (row.key.startsWith('task:') && agents.get(head.sessionId) && agents.get(row.sessionId)))
     ) {
       const key = 'session:' + row.sessionId;
       byKey.set(key, { ...row, key });
