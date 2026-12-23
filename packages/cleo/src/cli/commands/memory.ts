@@ -548,8 +548,6 @@ const timelineCommand = defineCommand({
 const fetchCommand = defineCommand({
   meta: { name: 'fetch', description: 'Fetch full details for specific observation IDs' },
   args: {
-    // Note: citty doesn't support variadic positional args, so we accept a single
-    // positional and split on commas/spaces to support: `cleo memory fetch ID1,ID2`
     // Output format is controlled by the global --json/--human flags (format-context).
     ids: {
       type: 'positional',
@@ -558,8 +556,9 @@ const fetchCommand = defineCommand({
     },
   },
   async run({ args }) {
-    // Preserve empty comma fields so a malformed batch cannot become a partial read.
-    const ids = args.ids.trim().split(/\s*,\s*|\s+/);
+    // Citty includes the named first ID in _. Keep every positional exactly once
+    // and preserve empty comma fields for the handler's whole-batch validation.
+    const ids = args._.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
     await dispatchFromCli(
       'query',
       'memory',
