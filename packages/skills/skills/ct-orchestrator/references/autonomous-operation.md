@@ -44,7 +44,7 @@ Use this protocol block when operating autonomously:
 - Skipping manifest verification between spawns
 - Continuing past 80% context
 - Spawning out of dependency wave order
-- Making architectural decisions without HITL
+- Making architectural decisions without a decision tool and a recorded rationale
 ```
 
 ## Common Corrections
@@ -98,7 +98,7 @@ Use this protocol block when operating autonomously:
 STOP CONDITIONS (stop at a commit if ANY):
 ├─ Context usage >= 80%
 ├─ User requests stop
-├─ HITL gate reached (architectural decision)
+├─ HITL gate reached (closed-list item) and no other task is ready
 ├─ Wave boundary AND user requested pause
 ├─ Unrecoverable error
 └─ Scope complete (all tasks done)
@@ -137,16 +137,20 @@ cleo orchestrate next <epic_id>
 - Spawning subagents in wave order
 - Creating followup tasks for partial/blocked
 - Small scope adjustments within epic
+- Architectural decisions, breaking changes, scope expansion, cross-epic work and new
+  epics, once decided with a decision tool (`ct-council`, `ct-consensus-voter`,
+  non-author review, goal engine) and the rationale is recorded
 
 ### Requires HITL
 
-- Architectural decisions
-- Scope expansion beyond epic
-- Force/destructive operations
-- Breaking changes
-- Cross-epic work
-- New epic creation
-- Git push to main/master
+Only this closed list, through the ask tool:
+
+- Money or spend
+- Irreversible external harm (deleting others' data, public posts as the owner)
+- Secrets or credentials
+- Items the owner explicitly reserved
+
+Never push to main/master directly, with or without HITL: open a PR.
 
 ## Stopping Mid-Epic
 

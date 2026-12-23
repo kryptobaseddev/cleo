@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.47.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.48.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -11,8 +11,8 @@ Version: 2.47.0 | CLI-only dispatch | `cleo <command> [args]`
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
 5. **Verify.** Run relevant checks, record validated evidence, then complete. Report unresolved and failed findings and missing coverage instead of claiming success.
 6. **Learn.** Log incidents via `cleo memory observe` (source, project, revision, observation, correction, verification). Lessons default to global. Use `--type lesson --scope project` for project rules. Preserve historical handoffs and present corrections separately. Avoid empty completion traces.
-7. **Ask the owner.** Every owner answer, decision, approval or choice goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, each stating what happens and trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. No ask tool or answer yet: park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` (`--via ask-tool` when relaying) returns it to pending.
-8. **Reply lean.** Answer first: line one is the result, answer or decision; then only the evidence the reader needs and what was skipped or unverified. No preamble, recap or routine status chatter: report when done or when a decision is needed. Owner questions go only through the ask tool (step 7), with 2-4 populated options.
+7. **Ask the owner.** Decide routine choices yourself with a decision tool (`ct-council`, `ct-consensus-voter`, non-author review, goal engine), record the rationale and proceed. Escalate only this closed list: money or spend; irreversible external harm (deleting others' data, public posts as the owner); secrets or credentials; owner-reserved items. Each goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, each stating what happens and trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. No ask tool or answer yet: park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` (`--via ask-tool` when relaying) returns it to pending.
+8. **Reply lean.** Answer first: line one is the result, answer or decision; then only the evidence the reader needs and what was skipped or unverified. No preamble, recap or routine status chatter: report when done or when step 7 needs the owner, with 2-4 populated options.
 
 See `cleo <command> --help` and `ct-cleo`. `cleo show <id>` lists hidden description and verification in `_withheld`. Use `cleo show <id> --full`. No `_withheld` means a complete record.
 <!-- /CLEO-INJECTION:section=session-start -->

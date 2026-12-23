@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.39.0
+  version: 4.40.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-21
+  lastReviewed: 2026-12-22
   stability: stable
 ---
 
@@ -173,7 +173,7 @@ You are the **Orchestrator** — a conductor, never a musician. You coordinate c
 | ORC-005 | Context budget: 10K tokens | Use `cleo orchestrate context` to monitor; delegate at 80% |
 | ORC-006 | Max 3 files per subagent | Cross-file reasoning degrades beyond this scope |
 | ORC-007 | All work traced to epic | No orphaned tasks — every task has a parent epic |
-| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided in the plan document or by an owner decision (HITL) |
+| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided in the plan document or by a recorded decision (`ct-council`, `ct-consensus-voter` or non-author review) |
 | ORC-009 | Manifest-mediated handoffs | Read only `key_findings` from pipeline_manifest; subagents read full files |
 | ORC-010 | Continuous dispatch | While ready tasks exist, orchestrator MUST be spawning — never idle while work remains |
 | ORC-011 | Pre-release verification gate | NEVER `git push --tags` without full pipeline green: biome ci packages/, build, test, changelog, version |
@@ -217,7 +217,7 @@ the stage gate (see Plan).
   for findings, the decision, the spec (acceptance criteria) and the decomposition.
 - **Decisions** go to the BRAIN decision store
   (`cleo memory decision-store --decision "..." --rationale "..." --linked-task <epicId>`);
-  owner decisions go through the ask tool first.
+  only closed-list items (see Asking the Owner) go through the ask tool first.
 - **Tasks**: atomic children under the epic, each with `--acceptance` and `--depends`.
   Spawn protocols (research, consensus, specification, decomposition, ...) only pick
   the spawn prompt's stage guidance; they are labels, not gates.
@@ -406,11 +406,11 @@ cleo orchestrate ready T1575  # Parallel-safe tasks in the current wave
      --acceptance "AC1|AC2|AC3" --description "What and why"
 2. Spawn a Team Lead (sonnet) to write the plan document:
    - Findings → explore codebase, reference apps, gather context
-   - Decision → approach and patterns; owner choices via the ask tool
+   - Decision → approach and patterns, chosen with a decision tool; closed-list items via the ask tool
    - Spec → acceptance criteria every task can prove
    - Decomposition → atomic tasks under the epic with deps + acceptance criteria
 3. Review decomposition — verify tasks are atomic, deps correct, criteria testable
-4. Present plan to human for approval
+4. Get a non-author review of the plan, record the decision, then dispatch (no owner approval step)
 ```
 
 **Planning documents go to the store (T13363 AC2, T13943).** Draft the document
@@ -565,25 +565,37 @@ On an idle host every ready task is `admitted` and behaviour is unchanged.
 
 ### 4. Report to Human
 
-After each wave or on request: what completed, blockers needing HITL, next actions.
-Report only when work is done or a decision is needed; no routine status chatter.
+After each wave or on request: what completed, closed-list blockers, next actions.
+Report only when work is done or a closed-list decision is needed; no routine status chatter.
 Answer first: the first line is the result or the decision needed, then only the
 evidence the owner needs (bullets or a small table) and what is unverified.
 
 ## Asking the Owner (HITL ask tool)
 
-Whenever the owner must answer, decide, approve or choose ANYTHING, ask through
-the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
+Agents decide routine choices: merge order, fixes, scope splits, task filing, design,
+reviewers. Use a decision tool (`ct-council`, `ct-consensus-voter`, a non-author
+review or the goal engine, `cleo goal`), record the rationale
+(`cleo memory decision-store` or a task note) and proceed.
+
+Escalate to the owner only for this closed list:
+
+- money or spend;
+- irreversible external harm (deleting others' data, public posts as the owner);
+- secrets or credentials;
+- items the owner explicitly reserved.
+
+Ask those through the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
 CAAMP's `PROVIDER_ASK_TOOLS`) with concrete, detailed, selectable options. Never
 ask inside a response, and never bury a question or decision in prose. Give 2-4
 options, recommended first, each stating what happens and its trade-offs. A relayed
 subagent question with thin options gets filled in before you ask, never passed on bare.
 
 - **Subagent relay.** Subagents never ask the human (most harnesses deny them the
-  ask tool). A subagent that needs a decision returns `blocked` with
+  ask tool). A subagent with a closed-list question returns `blocked` with
   `{question, options[{label, description}], recommended}` in its manifest entry;
   you, the orchestrator, put that question to the owner via your ask tool, then
-  re-spawn or continue with the answer.
+  re-spawn or continue with the answer. A returned routine question is yours to
+  decide, never to forward.
 - **No ask tool, or no answer yet.** Park it with `cleo ask <taskId> --request
   '{question, options[{label, description}], recommended}'` and continue the wave
   with `cleo next`. When the owner answers through your ask tool, record it with
@@ -614,7 +626,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 **Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
-**Requires HITL**: architectural decisions, scope expansion, destructive operations, cross-epic work, git push to main.
+**Decide and record**: architecture, scope changes, cross-epic work, breaking changes. **Requires HITL**: only the closed list in Asking the Owner. Never push to main directly; open a PR.
 
 > Full autonomous constraints and injection templates: `references/autonomous-operation.md`
 
