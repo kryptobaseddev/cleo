@@ -1258,8 +1258,48 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }
 
+/** Omit repeated empty evidence pairs in a capped start receipt without changing shared tasks. */
+export function compactEmptyRootEvidence(resume: unknown) {
+  if (!isRecord(resume)) return;
+  const anchors = resume['projectAnchors'];
+  if (!isRecord(anchors) || !Array.isArray(anchors['roots'])) return;
+  const roots = anchors['roots'].map((entry: unknown) => {
+    if (!isRecord(entry) || !isRecord(entry['task'])) return entry;
+    const { lastEvidence, linkedPrs, ...task } = entry['task'];
+    if (lastEvidence !== null || !Array.isArray(linkedPrs) || linkedPrs.length) return entry;
+    return { ...entry, task };
+  });
+  return { ...resume, projectAnchors: { ...anchors, roots } };
+}
+
+/** Restore the latest author's whole change list only beside their complete ordered steps. */
+export function writtenInstructions(original: unknown, projected: Record<string, unknown>) {
+  if (!isRecord(original)) return;
+  const source = isRecord(original['briefing']) ? original['briefing'] : original;
+  const latest = source['lastSession'];
+  const visible = projected['lastSession'];
+  if (!isRecord(latest) || !isRecord(visible) || latest['endedAt'] !== visible['endedAt']) return;
+  const saved = latest['handoff'];
+  const shown = visible['handoff'];
+  if (!isRecord(saved) || !isRecord(shown)) return;
+  const full = saved['continuation'];
+  const preview = shown['continuation'];
+  if (!isRecord(full) || !isRecord(preview) || 'changedWork' in preview) return;
+  const { changedWork, nextActions } = full;
+  if (
+    !Array.isArray(changedWork) ||
+    !changedWork.length ||
+    !Array.isArray(nextActions) ||
+    !nextActions.length ||
+    JSON.stringify(nextActions) !== JSON.stringify(preview['nextActions'])
+  )
+    return;
+  return { ...visible, handoff: { ...shown, continuation: { ...preview, changedWork } } };
+}
+
 /**
- * Find the first earlier blocked writer in the original workstreams after the briefing was cut.
+ * Prefer an earlier blocker. When the last writer left no steps, also
+ * consider the newest earlier ordered plan. Neither is present authority.
  * @param original - The unabridged briefing or session start receipt.
  * @param projected - The compact briefing with recovery links.
  * @returns The earlier writer's whole instructions, if available.
@@ -1288,13 +1328,47 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
       Array.isArray(row['continuation']['blockers']) &&
       row['continuation']['blockers'].length > 0,
   );
-  if (!prior) return;
-  const { sessionId, note, nextAction, continuation } = prior;
-  return {
-    sessionId,
-    note,
-    nextAction,
-    actionPrStatus: prior['actionPrStatus'],
-    blockers: [...continuation.blockers],
-  };
+  if (prior) {
+    const { sessionId, note, nextAction, continuation } = prior;
+    return {
+      sessionId,
+      note,
+      nextAction,
+      actionPrStatus: prior['actionPrStatus'],
+      blockers: [...continuation.blockers],
+    };
+  }
+  const latest = source['lastSession'];
+  const handoff = isRecord(latest) ? latest['handoff'] : undefined;
+  if (!isRecord(handoff) || handoff['nextAction']) return;
+  const saved = handoff['continuation'];
+  if (
+    isRecord(saved) &&
+    [saved['nextActions'], saved['blockers']].some((items) => Array.isArray(items) && items.length)
+  )
+    return;
+  for (const row of project['workstreams']) {
+    if (
+      !isRecord(row) ||
+      typeof row['sessionId'] !== 'string' ||
+      !row['sessionId'] ||
+      typeof row['endedAt'] !== 'string' ||
+      !(Date.parse(row['endedAt']) < end)
+    )
+      continue;
+    const steps = row['continuation'];
+    if (!isRecord(steps) || !Array.isArray(steps['nextActions']) || !steps['nextActions'].length)
+      continue;
+    return {
+      authority: 'historical',
+      sessionId: row['sessionId'],
+      endedAt: row['endedAt'],
+      note: row['note'],
+      actionPrStatus: row['actionPrStatus'] ?? 'unknown',
+      nextActions: steps['nextActions'],
+      changedWork: steps['changedWork'],
+      blockers: [],
+    };
+  }
+  return undefined;
 }

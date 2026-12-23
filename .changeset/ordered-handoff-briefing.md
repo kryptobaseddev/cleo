@@ -1,0 +1,15 @@
+---
+id: ordered-handoff-briefing
+tasks: [T15585]
+kind: fix
+summary: "Keep a writer’s ordered actions and changes visible in a compact briefing after an unrelated worker ends."
+---
+
+Earlier blockers retain priority. When the latest session has no written
+actions, the briefing can surface the previous ordered instructions as
+historical context. If there is too little room, follow the project handoff
+command included in the briefing.
+
+In a tight session start receipt, an exact lesson link can replace its
+text. The root summaries may omit paired null lastEvidence and empty
+linkedPrs fields when the resume command is available.

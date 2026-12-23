@@ -27,8 +27,10 @@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   capEnvelopeData,
+  compactEmptyRootEvidence,
   ENVELOPE_DATA_BYTE_CAP,
   historicalHandoffPreview,
+  writtenInstructions,
 } from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
@@ -192,17 +194,26 @@ async function noteWithheldRecovery(
   if (Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP) {
     return Buffer.byteLength(JSON.stringify({ _withheldFetch: commands })) - 1;
   }
-  if (!commands['projectHandoff']) return;
-  const preview = historicalHandoffPreview(original, record);
-  if (!preview) return;
-  // Try the complete receipt with scoped fetch commands before spending spare bytes.
-  record['historicalHandoff'] = preview;
   const fits = () =>
     Buffer.byteLength(JSON.stringify(root)) <= ENVELOPE_DATA_BYTE_CAP &&
     (!policy || isWithinBudget({ meta: response.meta, data: root }, policy.budget));
+  const preview = commands['projectHandoff']
+    ? historicalHandoffPreview(original, record)
+    : undefined;
+  if (!preview) {
+    const latest = writtenInstructions(original, record);
+    if (latest) {
+      const previous = record['lastSession'];
+      record['lastSession'] = latest;
+      if (!fits()) record['lastSession'] = previous;
+    }
+    return;
+  }
+  // Try the complete receipt with scoped fetch commands before spending spare bytes.
+  record['historicalHandoff'] = preview;
   if (fits()) return undefined;
   // Session start also carries a separate predecessor receipt. Prefer a complete
-  // blocker and an exact lesson read over duplicating the lesson prose. Keep
+  // handoff and an exact lesson read over duplicating the lesson prose. Keep
   // owner guidance inline and revert if the trade still leaves too little room.
   const lessons = record['lessons'];
   if (
@@ -215,6 +226,15 @@ async function noteWithheldRecovery(
     if (typeof id === 'string' && id && _next?.fetch === `cleo memory fetch ${id}`) {
       record['lessons'] = [{ id, scope, _next }];
       if (fits()) return undefined;
+      if (!preview.blockers.length && commands['resume']) {
+        const resume = record['resume'];
+        const compact = compactEmptyRootEvidence(resume);
+        if (compact) {
+          record['resume'] = compact;
+          if (fits()) return undefined;
+          record['resume'] = resume;
+        }
+      }
       record['lessons'] = lessons;
     }
   }
