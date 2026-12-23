@@ -9,3 +9,5 @@ CLI help and the MCP tool description now show how to check the incumbent,
 holds and review queue on the first read. If a structured handoff is missing,
 the passive board keeps the refusal and points readers to the saved notes.
 It no longer suggests writing a replacement checkpoint.
+Compact lead reads preserve ordinary notes and share exact copies of a
+validated checkpoint through the existing noteParts representation.

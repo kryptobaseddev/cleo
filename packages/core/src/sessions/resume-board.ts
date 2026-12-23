@@ -719,7 +719,12 @@ export async function prepareLeadCheckpoint(
  * @internal
  * @task T15426
  */
-export async function readResumeLead(projectRoot: string, mbx = true, prs = false) {
+export async function readResumeLead(
+  projectRoot: string,
+  mbx = true,
+  prs = false,
+  compact = false,
+) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
@@ -969,12 +974,12 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     }
   }
   const complete = fit(typed);
-  if (complete) return complete;
-  // A linked update stores the exact serialized handoff inside its note.
+  // Prefer an exact reference for compact reads. On ordinary reads use
+  // the same lossless representation only when the full text did not fit.
   // Share that value only if it round-trips byte for byte. The cursor binds
   // both literal pieces and the value they reference. Keep all other notes.
   const first = roots[0];
-  if (typed.success && first?.id === continuation && first.note) {
+  if ((!complete || compact) && typed.success && first?.id === continuation && first.note) {
     const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
     // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
     const { isoOf } = await import('./resume-intent.js');
@@ -984,7 +989,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       (prefix === '{"leadHandoff":' ||
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
-      /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix) &&
+      ((compact && suffix === '}') || /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix)) &&
       !more.length
     ) {
       const shared = [
@@ -995,15 +1000,16 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         },
         ...roots.slice(1),
       ];
-      const compact =
+      const sharedBoard =
         fit(typed, shared) ??
         fit(
           typed,
           shared.map((row) => ({ ...row, title: undefined })),
         );
-      if (compact) return compact;
+      if (sharedBoard) return sharedBoard;
     }
   }
+  if (complete) return complete;
   for (const row of roots) row.title = undefined;
   return (
     fit(typed) ??

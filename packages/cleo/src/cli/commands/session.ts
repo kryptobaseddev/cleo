@@ -464,7 +464,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || args.lead === true || allowsCompactProjection()) && {
+          (args.jobs === true || allowsCompactProjection()) && {
             compact: true,
           }),
       },
@@ -1210,7 +1210,7 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Use --lead alone first to check the incumbent, root notes, holds and queue. No transfer. Add --prs for live open PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
+            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
         },
       },
     }),

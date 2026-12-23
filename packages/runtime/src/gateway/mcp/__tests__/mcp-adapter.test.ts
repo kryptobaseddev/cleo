@@ -195,6 +195,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     const board = buildToolsList().find((tool) => tool.name === 'cleo_session_board');
     expect(board?.description).toContain('lead=true alone');
     expect(board?.description).toContain('No IDs required');
+    expect(board?.inputSchema.properties.compact?.description).toContain('noteParts');
     expect(board?.inputSchema.properties.lead).toMatchObject({
       type: 'boolean',
       description: expect.stringContaining('No transfer'),

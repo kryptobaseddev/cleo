@@ -2013,7 +2013,7 @@ export type QuerySessionBoardData = {
          */
         jobs?: boolean;
         /**
-         * Share repeated handoff notes, blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.
+         * Share repeated handoff text using $ref on the board or noteParts on lead checkpoints. Retain the entire result. Incompatible with jobs.
          */
         compact?: boolean;
         /**

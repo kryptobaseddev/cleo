@@ -1093,6 +1093,25 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
+      const compact = () => readResumeLead(root, false, false, true);
+      // The field order differs from the parsed value. Never normalize the source.
+      const raw = stamp + JSON.stringify({ leadHandoff: saved });
+      const checkpoint = await compact();
+      expect(checkpoint.handoff.success).toBe(true);
+      expect(checkpoint.roots[0]?.note).toBe(raw);
+      expect(checkpoint.roots[0]?.noteParts).toBeUndefined();
+      note('T9001', 'Check receipt Δ. Do not release.');
+      note('T9002', 'Wait for review 101. Review #511 before #320.');
+      const prose = await compact();
+      expect(prose.handoff.success).toBe(false);
+      expect(prose.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(prose).toEqual(await read());
+    });
+
     it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
       const before = await read();
       expect(before.handoff.success).toBe(true);
