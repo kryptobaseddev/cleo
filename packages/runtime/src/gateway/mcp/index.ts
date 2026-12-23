@@ -175,6 +175,7 @@ export {
   withoutTaskV1Projection,
 } from './task-v1.js';
 export {
+  configureLocalTaskV1Projection,
   createTaskV1ProjectionEmitter,
   emitLocalTaskV1Projection,
   type TaskV1ProjectionEmitterOptions,

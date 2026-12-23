@@ -8,6 +8,7 @@ import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { createTestDb, makeTasks } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
+import type { TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
 import { describe, expect, it } from 'vitest';
 import {
   type CleoRpcMutationGrant,
@@ -30,6 +31,7 @@ import {
   TaskV1PendingError,
   type TaskV1ReplayStore,
 } from '../task-v1.js';
+import { createTaskV1ProjectionEmitter } from '../task-v1-emitter.js';
 
 const moduleChoice = await chooseAgentMbxModule(
   'core',
@@ -158,9 +160,9 @@ function success(req: DispatchRequest): DispatchResponse {
     success: true,
     data: {
       taskId: 'T100',
-      agentId: 'worker',
+      agentId: 'worker@host-a',
       claim: {
-        agentId: 'worker',
+        agentId: 'worker@host-a',
         claimedAt: '2026-12-12T00:00:00.000Z',
         leaseExpiresAt: '2026-12-12T01:00:00.000Z',
         epoch: 1,
@@ -201,12 +203,44 @@ function claimed(req: DispatchRequest): DispatchResponse {
   };
 }
 
+function memoryOutbox(): TaskV1Outbox {
+  const entries = new Map<string, { result: TaskV1ResultMessage; sentMessageId: string | null }>();
+  const sequences = new Map<string, number>();
+  return {
+    enqueue: async (input) => {
+      const existing = entries.get(input.requestId);
+      if (existing) {
+        const expected = input.resultForSeq(existing.result.metadata.task.seq);
+        if (JSON.stringify(existing.result) !== JSON.stringify(expected)) {
+          throw new Error('task/v1 outbox request conflict');
+        }
+        return { requestId: input.requestId, ...existing };
+      }
+      const sequenceKey = `${input.sender}\0${input.taskId}`;
+      const seq = (sequences.get(sequenceKey) ?? 0) + 1;
+      sequences.set(sequenceKey, seq);
+      const entry = { result: input.resultForSeq(seq), sentMessageId: null };
+      entries.set(input.requestId, entry);
+      return { requestId: input.requestId, ...entry };
+    },
+    markSent: async (requestId, messageId) => {
+      const existing = entries.get(requestId);
+      if (existing) entries.set(requestId, { ...existing, sentMessageId: messageId });
+    },
+    pending: async () =>
+      [...entries.entries()]
+        .filter(([, entry]) => entry.sentMessageId === null)
+        .map(([requestId, entry]) => ({ requestId, ...entry })),
+  };
+}
+
 function adapterFor(
   result: (req: DispatchRequest) => DispatchResponse | Promise<DispatchResponse>,
   replayStore?: TaskV1ReplayStore,
   authorized: () => boolean = () => true,
   expectedTaskProject = 'proj-a',
   verifyOverride?: MutationGrantVerifier,
+  outbox: TaskV1Outbox = memoryOutbox(),
 ) {
   const gateway = gatewayWith(result);
   const verifyMutationGrant =
@@ -274,6 +308,8 @@ function adapterFor(
       expectedOrgId: 'org-a',
       expectedProjectId: 'proj-a',
       expectedTaskProject,
+      taskProject: expectedTaskProject,
+      outbox,
       expectedOwnerId: 'owner-1',
       allowedSenderKeyIds: ['key-a', 'key-b'],
       verifyMutationGrant,
@@ -771,6 +807,53 @@ describe('task/v1 claim mapping', () => {
     ).toMatchObject({ stage: 'refused', code: 'E_TASK_IDEMPOTENCY_CONFLICT' });
     expect(first.calls).toHaveLength(1);
     expect(second.calls).toHaveLength(1);
+  });
+
+  it('allocates authority and local facts from one sender sequence across requesters', async () => {
+    const outbox = memoryOutbox();
+    const first = adapterFor(success, undefined, undefined, 'proj-a', undefined, outbox);
+    const second = adapterFor(success, undefined, undefined, 'proj-a', undefined, outbox);
+    const firstReply = await first.adapter.handle({
+      envelope: envelope(intent()),
+      body: grantBody(intent()),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    const secondReply = await second.adapter.handle({
+      envelope: envelope(intent(), 'key-b', 'worker@host-b'),
+      body: grantBody(intent(), 'key-b'),
+      auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
+    });
+    expect(firstReply?.metadata.task).toMatchObject({ seq: 1, project: 'proj-a' });
+    expect(secondReply?.metadata.task).toMatchObject({ seq: 2, project: 'proj-a' });
+    expect(secondReply?.idempotencyKey).not.toBe(firstReply?.idempotencyKey);
+    await first.adapter.markSent?.(firstReply!, 'mbx-first');
+    await second.adapter.markSent?.(secondReply!, 'mbx-second');
+    expect(await outbox.pending('cleo-rpc')).toEqual([]);
+
+    const req: DispatchRequest = {
+      gateway: 'mutate',
+      domain: 'tasks',
+      operation: 'claim',
+      params: { taskId: 'T100' },
+      source: 'cli',
+      requestId: 'local-after-remote',
+    };
+    let localSeq = 0;
+    const emit = createTaskV1ProjectionEmitter({
+      codec,
+      taskAddress: (task) => `task:${task}`,
+      transport: {
+        send: async (input) => {
+          localSeq = input.metadata?.task.seq ?? 0;
+          return { ok: true, value: { id: 'mbx-local', duplicate: false } };
+        },
+        inbox: async () => ({ ok: true, value: [] }),
+      },
+      outbox,
+      project: 'proj-a',
+    });
+    await emit(req, success(req));
+    expect(localSeq).toBe(3);
   });
 
   it('revalidates cached-result authority without dispatching', async () => {
@@ -1297,7 +1380,11 @@ describe('task/v1 claim mapping', () => {
     expect(replies[0]).toMatchObject({
       metadata: { task: { op: 'claim', stage: 'applied', epoch: 1 } },
       kind: 'status',
-      idempotencyKey: agentmbx.taskIdempotencyKey({ ...task, stage: 'applied' }),
+      idempotencyKey: agentmbx.taskIdempotencyKey({
+        ...task,
+        stage: 'applied',
+        project: 'proj-a',
+      }),
     });
     expect(acked).toEqual(['m1']);
   });

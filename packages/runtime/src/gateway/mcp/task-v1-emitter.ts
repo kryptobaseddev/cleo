@@ -122,6 +122,13 @@ interface AgentMbxEmitterModule extends AgentMbxTaskModule {
   openMailbox: AgentMbxCoreOpener;
 }
 
+let localTaskProject: string | undefined;
+
+/** Select the relay slug shared with inbound task/v1 delivery; omit it for local-only delivery. */
+export function configureLocalTaskV1Projection(options: { project?: string }): void {
+  localTaskProject = options.project;
+}
+
 /** Emit one local CLEO result through the host's signed in-process AgentMBX mailbox. */
 export async function emitLocalTaskV1Projection(
   request: DispatchRequest,
@@ -133,19 +140,16 @@ export async function emitLocalTaskV1Projection(
   const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxEmitterModule;
-  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }, { getProjectInfo }] =
-    await Promise.all([
-      import('@cleocode/core/orchestrate/agentmbx'),
-      import('@cleocode/core/store/task-v1-outbox.js'),
-      import('@cleocode/core/project-info'),
-    ]);
-  const info = await getProjectInfo(projectRoot);
+  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }] = await Promise.all([
+    import('@cleocode/core/orchestrate/agentmbx'),
+    import('@cleocode/core/store/task-v1-outbox.js'),
+  ]);
   const emit = createTaskV1ProjectionEmitter({
     codec: taskV1CodecFrom(module),
     taskAddress: (task) => module.taskAddress(task),
     transport: createAgentMbxCoreTransport(module.openMailbox),
     outbox: createTaskV1Outbox(projectRoot),
-    project: info.projectId || info.projectHash,
+    ...(localTaskProject === undefined ? {} : { project: localTaskProject }),
   });
   await emit(request, response);
 }

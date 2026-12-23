@@ -11,7 +11,7 @@ Every task/v1 operation maps to one canonical CLEO operation and one reverse pro
 
 Claim mode force is additive in AgentMBX 0.5.107. CLEO projects the exact `resolveClaimMode` result, so a signed fact's mode and epoch equal the executed live-lease override. The acquire, renew and take-over forms stay byte-identical. A receiver older than 0.5.107 refuses force with `bad task.mode`; CLEO never downgrades it to acquire or take-over.
 
-Intent, applied and refused results use stable sender, task and sequence identities. Generic cleo-rpc single-use grants and confirm tickets are consumed in the project store before dispatch. Final responses replay after restart. A different operation with a consumed grant is refused without another dispatch, and an unresolved pending outcome fails closed. A keyless redelivery after restart is refused before dispatch, so an authorized mutation applies exactly once.
+Intent, applied and refused results use stable sender, task and sequence identities. Authority replies and local reverse projections allocate from one durable cleo-rpc sender sequence per task, with listener acceptance recorded separately, so equal requester sequences cannot collide. Cross-host facts use the relay project slug, and a claim holder without a verified name@host AgentMBX address is refused before allocation. Generic cleo-rpc single-use grants and confirm tickets are consumed in the project store before dispatch. Final responses replay after restart. A different operation with a consumed grant is refused without another dispatch, and an unresolved pending outcome fails closed. A keyless redelivery after restart is refused before dispatch, so an authorized mutation applies exactly once.
 
 The Nexus mutation grant rides only as an opaque compact JWS in the sealed task-body/v1 mutation_grant field. It is never read from relay-readable envelope metadata and has no metadata fallback. AgentMBX PR #561 supplies the parser; all 48 task/v1 tests pass against its merged source as well as the default fixture.
 
@@ -25,6 +25,6 @@ A task-pending row remains unacknowledged while later mail continues through the
 
 ## Verification and open evidence
 
-The implementation is draft PR #3436. There are 936 passing focused contract, runtime, store and dispatch tests across 15 files, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock and active-holder decomposition. The full workspace build passes. Architecture is 45/45.
+The implementation is draft PR #3436. There are 938 passing focused contract, runtime, store and dispatch tests across 15 files, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock and active-holder decomposition. The full workspace build passes. Architecture is 45/45.
 
 Independent AgentMBX and CLEO security verdicts remain pending. Four-harness adversarial proof passes on Claude Code, OpenCode, Codex and Kimi; a real two-host cloud/edge run remains open.

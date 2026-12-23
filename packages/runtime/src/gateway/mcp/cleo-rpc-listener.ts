@@ -639,7 +639,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       log({ level: 'warn', event: 'rpc.reply-oversized', ...base, responseBytes: bytes });
     }
     try {
-      await mailbox.reply({
+      const sentReply = await mailbox.reply({
         to: row.from,
         inReplyTo: row.id,
         thread: opened.thread ?? null,
@@ -654,6 +654,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
             }
           : {}),
       });
+      if (taskHandler) await taskHandler.markSent?.(taskReply!, sentReply.id);
     } catch (err) {
       if (isNonRetryableReplyError(err)) {
         // Resending cannot succeed: ack so the request never stalls the inbox.

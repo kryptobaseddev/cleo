@@ -47,6 +47,7 @@ import {
   CLEO_RPC_ORG_SLUG,
   type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
+  configureLocalTaskV1Projection,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
@@ -564,6 +565,7 @@ async function startPresence(
 export async function runCloudListen(args: Args): Promise<Record<string, unknown>> {
   const { resolveNexusApiUrl } = await import('@cleocode/core/cloud/nexus-auth.js');
   const cfg = parseCloudListenArgs(args, process.env, resolveNexusApiUrl);
+  configureLocalTaskV1Projection({ project: cfg.relayDirect?.relayProject });
   const core = cfg.relayDirect ? null : await loadAgentMbxCore();
   let taskModule: AgentMbxTaskModule | null = core;
   const { createCliGatewayHandler } = await import('../../dispatch/adapters/cli.js');
@@ -676,6 +678,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const grantStore = (await import('@cleocode/core/store/rpc-grant-usage')).createCleoRpcGrantStore(
     projectRoot,
   );
+  const taskOutbox = (await import('@cleocode/core/store/task-v1-outbox.js')).createTaskV1Outbox(
+    projectRoot,
+  );
   const handler = createCleoRpcHandler(createCliGatewayHandler(), {
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
@@ -711,6 +716,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         expectedTaskProject: cfg.relayDirect
           ? (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject
           : cfg.projectId,
+        as: cfg.as,
+        outbox: taskOutbox,
+        ...(cfg.relayDirect ? { taskProject: cfg.relayDirect.relayProject } : {}),
         allowedSenderKeyIds: wiring.allowedSenderKeyIds,
         verifyMutationGrant: nexus.verifyMutationGrant,
         ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
