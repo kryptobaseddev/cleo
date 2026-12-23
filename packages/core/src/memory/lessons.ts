@@ -74,8 +74,8 @@ export function readProjectLessonPreview(db: DatabaseSync) {
   const row = db.prepare(`SELECT id, title ${CURRENT_LESSONS}`).get(1);
   if (!row) return undefined;
   const id = row.id;
-  // @sync-invariant none:input-shape a malformed imported reference cannot form a CLI command
   if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
+    // @sync-invariant none:input-shape a malformed imported reference cannot form a CLI command
     throw new Error('Invalid project lesson identifier');
   }
   const title = typeof row.title === 'string' ? row.title.trim() : '';
