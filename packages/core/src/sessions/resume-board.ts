@@ -734,6 +734,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
             state: 'live' as const,
             open: live.nodes.length,
             savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
+            headsOmitted: true as true | undefined,
           };
   const items =
     a.continuation && continuation
@@ -789,14 +790,20 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
   };
+  // Budget every projection for the same heartbeat width. A nonnegative
+  // JSON number needs at most 24 bytes ("0.00000" and 17 significant
+  // digits). Keep the actual age in the reply and check expiry as usual.
+  const age = incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined;
+  const limit = 8192 - (age == null ? 0 : 24 - String(age).length);
+  const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
   // Keep every reference. Prefer the continuation, then declared order.
   // Oversized notes are omitted whole, with the exact one-note page cursor.
   // A typed refusal must not push the last source off a near-full board.
   // Drop optional titles first, only when that recovers enough space.
   const fitNotes = () => {
-    if (Buffer.byteLength(JSON.stringify(result)) <= 8192) return true;
+    if (fits(result)) return true;
     const withoutTitles = roots.map((row) => ({ ...row, title: undefined }));
-    if (Buffer.byteLength(JSON.stringify({ ...result, roots: withoutTitles })) > 8192) return false;
+    if (!fits({ ...result, roots: withoutTitles })) return false;
     for (const row of roots) row.title = undefined;
     return true;
   };
@@ -804,7 +811,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   for (const row of roots) {
     if (!row.withheld) continue;
     const page = pages.get(row.id);
-    if (!page || page.note.length > 8192) continue;
+    if (!page || page.note.length > limit) continue;
     row.note = page.note;
     delete row.withheld;
     if (!fitNotes()) {
@@ -871,8 +878,10 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
-  const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots) => {
+  const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
     const projected = { ...result, roots: visibleRoots, handoff };
+    if (listed && prCheck.state === 'live')
+      projected.prCheck = { ...prCheck, headsOmitted: undefined };
     const snapshot = JSON.stringify([
       a.sha256,
       live,
@@ -883,19 +892,19 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     return { ...projected, recheckCursor };
   };
   const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
-    const board = bind(handoff, visibleRoots);
     if (live) {
-      const listed = { ...board, openPrHeads: live.nodes };
-      if (Buffer.byteLength(JSON.stringify(listed)) <= 8192) return listed;
+      const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
+      if (fits(listed)) return listed;
       // Prefer exact live revisions to optional titles. Keep the original
       // titles if even that cannot fit the entire list. Never trim a note.
       if (visibleRoots.some((row) => row.title !== undefined)) {
         const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
-        const compact = { ...bind(handoff, terse), openPrHeads: live.nodes };
-        if (Buffer.byteLength(JSON.stringify(compact)) <= 8192) return compact;
+        const compact = { ...bind(handoff, terse, true), openPrHeads: live.nodes };
+        if (fits(compact)) return compact;
       }
     }
-    return Buffer.byteLength(JSON.stringify(board)) <= 8192 ? board : null;
+    const board = bind(handoff, visibleRoots);
+    return fits(board) ? board : null;
   };
   const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
   if (live && typed.success) {
