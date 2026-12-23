@@ -514,6 +514,32 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(board.projectHandoff.truncated).toBe(true);
     });
 
+    it('keeps a new blocker-only ending and an older HOLD over plain notes from other tasks', async () => {
+      const accessor = await getTaskAccessor(root);
+      const plain = { orphan: undefined, continuation: undefined, openBlockers: [] };
+      const hold = 'HOLD for audit';
+      const stop = 'Wait for review';
+      await accessor.upsertSingleSession(closed(0, { ...plain, note: hold, lastTask: 'T500' }));
+      for (let i = 1; i <= 22; i++) {
+        await accessor.upsertSingleSession(
+          closed(i, { ...plain, note: 'Updated ' + i, lastTask: 'T' + (500 + i) }),
+        );
+      }
+      await accessor.upsertSingleSession(
+        closed(23, { ...plain, continuation: { blockers: [stop] } }),
+      );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await getProjectHandoff(root)).workstreams,
+      ]) {
+        expect(view[0]?.continuation?.blockers).toEqual([stop]);
+        expect(view).toContainEqual(expect.objectContaining({ note: hold }));
+      }
+      expect(board.projectHandoff.cut?.holds).toBe(0);
+    });
+
     it('protects the newest instruction from older holds without treating status prose as a hold', async () => {
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 21; i++)
@@ -532,9 +558,9 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity[0]?.note).toBe('Rerun the checks');
       expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
-      expect(board.projectHandoff.cut).toMatchObject({ holds: 15, instructions: 1 });
-      expect(board.continuity.map((row) => row.id)).toEqual(
-        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker']),
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
+      expect(board.continuity.slice(1).every((row) => row.continuation?.blockers.length)).toBe(
+        true,
       );
       expect(board.projectHandoff.full).toContain('--full');
       expect(board.continuity.some((row) => row.note === 'Done, no blockers')).toBe(false);

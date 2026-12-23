@@ -456,7 +456,12 @@ type HandoffEvidence = {
 };
 
 function written(row: HandoffEvidence) {
-  return !!(row.note?.trim() || row.nextAction?.trim() || row.continuation?.nextActions.length);
+  return !!(
+    row.note?.trim() ||
+    row.nextAction?.trim() ||
+    row.continuation?.nextActions.length ||
+    row.continuation?.blockers.length
+  );
 }
 
 function evidenceClass(row: HandoffEvidence) {
@@ -464,23 +469,27 @@ function evidenceClass(row: HandoffEvidence) {
   return written(row) ? 'instructions' : 'activity';
 }
 
-/** Reserve the newest instruction, then holds, other instructions and activity. @internal */
+/** Keep stops ahead of unrelated updates. Retain the action each stop qualifies. @internal */
 export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
-  const primary = new Map<string, T>();
+  const holds = new Map<string, T>();
   const instructions = new Map<string, T>();
   for (const row of rows) {
+    if (!written(row)) continue;
     const key = row.epicId
       ? 'epic:' + row.epicId
       : row.lastTask
         ? 'task:' + row.lastTask
         : 'global';
-    if (written(row) && !primary.has(key)) primary.set(key, row);
-    if (evidenceClass(row) === 'instructions' && !instructions.has(key)) instructions.set(key, row);
+    const latest = evidenceClass(row) === 'holds' ? holds : instructions;
+    if (!latest.has(key)) latest.set(key, row);
   }
-  const reserved = new Set([...primary.values(), ...instructions.values()]);
-  const rank = { holds: 1, instructions: 2, activity: 3 };
-  const priority = (row: T) => (reserved.has(row) ? 0 : rank[evidenceClass(row)]);
-  return rows.sort((a, b) => priority(a) - priority(b));
+  // Cover each affected scope before a burst of repeated holds from any one.
+  const priority = new Map<T, number>();
+  for (const [key, row] of instructions) priority.set(row, holds.has(key) ? 1 : 3);
+  for (const row of holds.values()) priority.set(row, 0);
+  const rank = { holds: 2, instructions: 4, activity: 5 };
+  const order = (row: T) => priority.get(row) ?? rank[evidenceClass(row)];
+  return rows.sort((a, b) => order(a) - order(b));
 }
 
 /** Record exactly which part of the bounded handoff was withheld. @internal */
@@ -627,19 +636,13 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
-  const seen = new Set<string>();
   const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
       (a, b) =>
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
-    )
-    .filter((session) => {
-      if (seen.has(session.id)) return false;
-      seen.add(session.id);
-      return true;
-    });
+    );
   return {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
     rows: sessions.map((session) => {
@@ -764,11 +767,15 @@ export async function aggregateProjectHandoff(
         (row.key.startsWith('task:') && agents.get(head.sessionId) && agents.get(row.sessionId)))
     ) {
       const key = 'session:' + row.sessionId;
-      byKey.set(key, { ...row, key });
+      // Keep the first (newest) revision if the accessor replays this session.
+      if (!byKey.has(key)) byKey.set(key, { ...row, key });
     }
   }
-  const represented = new Map([...byKey.values()].map((row) => [row.sessionId, row]));
-  const ordered = history.flatMap((row) => represented.get(row.sessionId) ?? []);
+  const ordered = [...byKey.values()].sort(
+    (a, b) =>
+      Date.parse(b.endedAt) - Date.parse(a.endedAt) ||
+      (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0),
+  );
   const workstreams = selectHandoffWorkstreams(ordered, PROJECT_HANDOFF_MAX_WORKSTREAMS, 'full');
   const cut = handoffCuts(ordered, workstreams);
   const sessionsRead = history.length;
