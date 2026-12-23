@@ -14,13 +14,28 @@ const aggregate = z
     urgent: count,
     unknownScope: count,
     digestCovered: count.nullable(),
+    lead: z
+      .object({
+        officeUnread: count,
+        forwardedUnread: count,
+        stranded: count,
+        strandedUrgent: count,
+        unknownHolder: count,
+      })
+      .optional(),
   })
   .refine(
     (v) =>
       v.messages <= v.deliveries &&
       (v.messages === 0) === (v.deliveries === 0) &&
       v.urgent <= v.deliveries &&
-      (v.digestCovered ?? 0) <= v.deliveries,
+      (v.digestCovered ?? 0) <= v.deliveries &&
+      (!v.lead ||
+        (v.digestCovered !== null &&
+          v.lead.stranded + v.lead.unknownHolder <= v.deliveries &&
+          v.lead.strandedUrgent <= v.lead.stranded &&
+          v.lead.strandedUrgent <= v.urgent &&
+          v.lead.stranded - v.lead.strandedUrgent <= v.deliveries - v.urgent)),
   );
 
 async function readBacklog(root: string): Promise<Mail['backlog']> {
@@ -36,9 +51,9 @@ async function readBacklog(root: string): Promise<Mail['backlog']> {
     if (reply.exitCode !== 0) return unavailable;
     const parsed = aggregate.safeParse(JSON.parse(reply.stdout));
     if (!parsed.success) return { state: 'unknown', reason: 'invalid' };
-    const { project, ...counts } = parsed.data;
+    const { project, lead, ...counts } = parsed.data;
     if (project !== folder) return { state: 'unknown', reason: 'project-mismatch' };
-    return { state: 'available', ...counts };
+    return { state: 'available', ...counts, lead: lead ?? null };
   } catch (error) {
     // Neither an older CLI's output nor a rejected probe may expose mail on the board.
     return error instanceof SyntaxError ? { state: 'unknown', reason: 'invalid' } : unavailable;
