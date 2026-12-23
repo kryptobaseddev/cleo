@@ -910,6 +910,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
       execFileSync('/bin/sh', ['-c', settings.hooks[event][0].hooks[0].command], {
         env: { PATH: '/usr/bin:/bin' },
       });
+    expect(settings.hooks.SessionStart[0].hooks[0].command).toContain('CLEO_AGENT_ROLE=lead');
     run('SessionStart');
     expect(existsSync(mcpFile)).toBe(false);
     expect(existsSync(spawnDir)).toBe(true);
@@ -917,6 +918,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
     expect(existsSync(spawnDir)).toBe(false);
     const calls = readFileSync(log, 'utf-8').trim().split('\n');
     expect(calls).toEqual([
+      'cleo hook run --source agent --provider claude-code --event SessionStart',
       'cleo session end --note lead exited',
       `agentmbx identity release --cli claude --session ${SESSION} --json`,
     ]);

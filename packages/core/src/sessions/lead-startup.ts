@@ -126,6 +126,7 @@ function projectEvidence(value: Board) {
     data.roots.some(
       (r) =>
         r.status !== 'resolved' ||
+        r.unreadable ||
         r.withheld ||
         r.beforeNote !== r.total ||
         (r.total && !r.note && !r.noteParts),

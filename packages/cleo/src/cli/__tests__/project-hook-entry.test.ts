@@ -194,15 +194,32 @@ describe('native shared hook entry', () => {
       expect.any(AbortSignal),
     );
   });
+  it('keeps the pre-push verdict when a lead pushes to a remote named SessionStart', async () => {
+    const streams = io(
+      'refs/heads/main ' + 'a'.repeat(40) + ' refs/heads/main ' + '0'.repeat(40) + '\n',
+      'lead',
+    );
+    expect(
+      await runProjectHookCli(
+        ['--source=git', '--event', 'pre-push', '--', 'SessionStart', '/remote'],
+        streams,
+      ),
+    ).toBe(1);
+    expect(execute.mock.calls[0]?.[0].remote?.name).toBe('SessionStart');
+    expect(lead).not.toHaveBeenCalled();
+  });
   it('allows Git on runner infrastructure failure and reports the fault', async () => {
     execute.mockRejectedValue(new Error('unavailable'));
     const streams = io('');
     expect(await runProjectHookCli(['--source', 'git'], streams)).toBe(0);
     expect(streams.writeStderr).toHaveBeenCalledWith(expect.stringContaining('operation allowed'));
   });
-  it('reports an explicit refusal for malformed lead startup JSON without reading the project', async () => {
+  it.each([
+    ['--event', 'SessionStart'],
+    ['--event=SessionStart'],
+  ])('reports a refusal for malformed lead JSON with %s', async (...event) => {
     const streams = io('invalid', 'lead');
-    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    await runProjectHookCli(['--provider', 'codex', ...event], streams);
     expect(execute).not.toHaveBeenCalled();
     expect(lead).not.toHaveBeenCalled();
     expect(vi.mocked(streams.writeStdout).mock.calls[0]?.[0]).toContain('No transfer');

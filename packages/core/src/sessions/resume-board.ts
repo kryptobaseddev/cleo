@@ -767,6 +767,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         id,
         status: r.status,
         title: r.task?.title.slice(0, 72),
+        ...(page === null && { unreadable: true as const }),
         ...(page
           ? {
               beforeNote: page.beforeNote,

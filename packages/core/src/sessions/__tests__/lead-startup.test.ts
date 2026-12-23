@@ -85,6 +85,14 @@ describe('lead startup host', () => {
     expect(result.transferAuthorized).toBe(false);
   });
 
+  it('distinguishes an unreadable note from a root with no notes', async () => {
+    for (const unreadable of [true, false]) {
+      const roots = [...full.roots, { id: 'T4', status: 'resolved', unreadable }];
+      const result = await createLeadStartup(async () => ok({ ...full, roots }))(project);
+      expect(result.incomplete.includes('notes')).toBe(unreadable);
+    }
+  });
+
   it('reads the actual store from a linked worktree and a host-selected CLEO_ROOT', async () => {
     const base = await mkdtemp(join(tmpdir(), 'cleo-linked-start-'));
     const main = join(base, 'main');

@@ -2147,6 +2147,8 @@ describe('project anchors beyond recent sessions', () => {
     for (const data of ['{}', '["PR #19", " "]', JSON.stringify(['💡'.repeat(3300)])]) {
       write.run(data, 'T9002');
       const board = await readResumeLead(root, false);
+      if (data === '{}')
+        expect(board.roots.find((row) => row.id === 'T9002')?.unreadable).toBe(true);
       expect(board.recheckCursor).toBeNull();
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     }
