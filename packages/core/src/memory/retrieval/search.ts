@@ -154,6 +154,7 @@ async function searchBrainCompactScoped(
   )
     return result;
   const historical = await searchBrain(projectRoot, params.query, {
+    questionFallback: params.includePartial,
     tables: ['decisions'],
     limit: Math.max(params.limit ?? 10, 10),
     includeHistory: true,
@@ -342,6 +343,7 @@ async function searchBrainCompactCurrent(
     // source, plus vector and graph hits. hybridSearch applies quality, peer,
     // lifecycle and auto-row gating to every source and returns row dates.
     const rrfResults = await hybridSearch(query, projectRoot, {
+      questionFallback: params.includePartial,
       limit: effectiveLimit * 2,
       tables,
       peerId,
@@ -413,6 +415,7 @@ async function searchBrainCompactCurrent(
     : tables;
 
   const searchResult = await searchBrain(projectRoot, query, {
+    questionFallback: params.includePartial,
     limit: effectiveLimit,
     tables: effectiveTables,
     peerId,

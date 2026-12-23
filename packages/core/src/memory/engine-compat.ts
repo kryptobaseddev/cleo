@@ -912,6 +912,18 @@ export async function memoryFind(
   params = { ...params, limit: memoryFindLimit(params.limit) };
   try {
     const unavailable = new Set<MemoryScope>();
+    // Never rank partial suggestions against an incomplete set of stores.
+    // Strict searches keep their existing unavailableScopes contract.
+    const partialRecall =
+      params.includePartial === true && (params.lessons === true || isMemoryQuestion(params.query));
+    const requirePartialCoverage = () => {
+      if (partialRecall && unavailable.size) {
+        // @sync-invariant none:local-only incomplete memory read, no mutation
+        throw new Error(
+          `Partial recall unavailable. Cannot read ${[...unavailable].join(' and ')} memory. Retry when available.`,
+        );
+      }
+    };
     const lessonScores = new Map<BrainCompactHit, number>();
     if (params.lessons === true) {
       if (
@@ -938,6 +950,7 @@ export async function memoryFind(
         unavailable,
         lessonScores,
       );
+      requirePartialCoverage();
       const result: SearchBrainCompactResult = {
         results: hits,
         total: hits.length,
@@ -996,7 +1009,13 @@ export async function memoryFind(
           },
           'defer',
           'pool',
-        );
+        ).catch((error: unknown) => {
+          if (!partialRecall) throw error;
+          // @sync-invariant none:local-only do not expose the failed store's path
+          throw new Error('Project memory search failed. Partial recall is unavailable.', {
+            cause: error,
+          });
+        });
     const decisionSearch =
       brainTables?.includes('decisions') && !brainTables.includes('observations');
     if (withDocs) {
@@ -1056,6 +1075,7 @@ export async function memoryFind(
         result.tokensEstimated += 50;
       }
     }
+    requirePartialCoverage();
     delete result.partialMatches;
     applyPartialMatchPolicy(result, params.includePartial);
     if (unavailable.size) result.unavailableScopes = [...unavailable];

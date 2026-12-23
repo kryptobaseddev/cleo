@@ -37,6 +37,8 @@ export interface BrainMemorySearchResult {
 
 /** Search options. */
 export interface BrainSearchOptions {
+  /** Remove question framing only from an explicitly requested partial candidate pool. */
+  questionFallback?: boolean;
   /** Max results per table. Default 10. */
   limit?: number;
   /** Which tables to search. Default: all four. */
@@ -438,7 +440,16 @@ export async function searchBrain(
   }
 
   if (ftsAvailable) {
-    return searchWithFts5(nativeDb, query, tables, limit, peerId, includeGlobal, includeHistory);
+    return searchWithFts5(
+      nativeDb,
+      query,
+      tables,
+      limit,
+      peerId,
+      includeGlobal,
+      includeHistory,
+      options?.questionFallback,
+    );
   }
 
   return searchWithLike(nativeDb, query, tables, limit, peerId, includeGlobal, includeHistory);
@@ -485,6 +496,7 @@ function searchWithFts5(
   peerId?: string,
   includeGlobal = true,
   includeHistory = false,
+  questionFallback = false,
 ): BrainMemorySearchResult {
   const result: BrainMemorySearchResult = {
     decisions: [],
@@ -496,7 +508,7 @@ function searchWithFts5(
   // T12073: conjunctive-first. `fts5Queries.and` requires every term (high
   // precision); the OR form is used only when AND matches nothing, preserving
   // the recall the disjunctive builder was introduced for (T553).
-  const fts5Queries = buildFts5Queries(query, { regularPlurals: true, questionFallback: true });
+  const fts5Queries = buildFts5Queries(query, { regularPlurals: true, questionFallback });
   const partialTypes: NonNullable<BrainMemorySearchResult['partialTypes']> = [];
 
   if (tables.includes('decisions')) {
@@ -1152,6 +1164,8 @@ export interface HybridResult {
 
 /** Options for hybridSearch. */
 export interface HybridSearchOptions {
+  /** Forward the compact reader's partial candidate policy to the FTS retry. */
+  questionFallback?: boolean;
   limit?: number;
   /**
    * RRF smoothing constant k. Default: 60 (research-proven).
@@ -1289,6 +1303,7 @@ export async function hybridSearch(
   const [ftsResults, vector, codeResults] = await Promise.all([
     searchBrain(projectRoot, query, {
       limit: maxResults * 3,
+      questionFallback: options?.questionFallback,
       tables: options?.tables,
       peerId,
       includeGlobal,

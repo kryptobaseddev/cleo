@@ -6,7 +6,7 @@
  * @task T14321
  */
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrainCompactHit } from '@cleocode/contracts';
@@ -114,6 +114,60 @@ describe('lessons through memory find (T14321)', () => {
     expect(hits[0]).not.toHaveProperty('partial');
     expect(await find({ ...expanded, limit: 1 })).toEqual(hits.slice(0, 1));
     expect(await find({ ...expanded, limit: 0 })).toEqual(hits);
+  });
+
+  it.each([
+    'global',
+    'project',
+  ])('fails closed for partial recall when the %s store cannot open, then recovers', async (scope) => {
+    const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+    const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
+    const file = join(root, 'unavailable');
+    await writeFile(file, '');
+    const key = scope === 'global' ? 'CLEO_HOME' : 'CLEO_DIR';
+    const original = process.env[key];
+    const query = 'How should I stage explicit paths?';
+    closeBrainDb();
+    _resetDualScopeDbCache();
+    process.env[key] = file;
+    try {
+      for (const lessons of [true, false]) {
+        const result = await memoryFind(
+          { query, lessons, includePartial: true },
+          scope === 'project' ? join(root, 'nowhere') : root,
+        );
+        expect(result).toMatchObject({
+          success: false,
+          error: { code: 'E_BRAIN_SEARCH', message: expect.stringMatching(new RegExp(scope, 'i')) },
+        });
+        expect(result).not.toHaveProperty('data');
+        expect(JSON.stringify(result)).not.toContain(root);
+      }
+    } finally {
+      process.env[key] = original;
+      closeBrainDb();
+      _resetDualScopeDbCache();
+    }
+    for (const lessons of [true, false]) {
+      const hits = await find({ query, lessons, includePartial: true });
+      expect(hits.map((h) => h.id)).toContain('O-rule');
+    }
+  });
+
+  it('keeps the legacy OR retry for ordinary searchBrain callers', async () => {
+    const { searchBrain } = await import('../brain-search.js');
+    await seed([
+      {
+        id: 'O-legacy',
+        type: 'discovery',
+        title: 'How to scan a tag',
+        narrative: 'Scan the sample tag.',
+      },
+    ]);
+    const query = 'How can I grow peppercorns?';
+    const results = await searchBrain(root, query, { tables: ['observations'] });
+    expect(results.observations.map((hit) => hit.id)).toContain('O-legacy');
+    expect(await find({ query, includePartial: true })).toEqual([]);
   });
 
   it('can recover a current owner rule from a question without widening filtered reads', async () => {
