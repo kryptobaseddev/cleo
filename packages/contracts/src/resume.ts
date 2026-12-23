@@ -784,7 +784,7 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
-/** Read the declared roots and incumbent without changing sessions or claims. */
+/** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
   cli: 'cleo session board --lead';
   mcp: 'cleo_session_board';

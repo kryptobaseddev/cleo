@@ -2020,6 +2020,35 @@ describe('project anchors beyond recent sessions', () => {
       ]);
     });
 
+    it.each([
+      'document',
+      'missing task',
+    ])('T15570 keeps root evidence discoverable with a %s continuation', async (kind) => {
+      const ref =
+        kind === 'document' ? await anchorDocument() : { kind: 'task' as const, id: 'T99999' };
+      writeProjectResumeAnchors(
+        root,
+        ANCHOR_PROJECT,
+        anchors({ continuation: ref, rootTaskIds: ['T9002'] }),
+      );
+      const hold = 'Do not proceed until review.';
+      note('T9002', hold);
+      const { projectAnchors } = await computeResumeSummary(root);
+      expect(projectAnchors.continuation?.status).toBe(
+        kind === 'document' ? 'resolved' : 'missing',
+      );
+      expect(projectAnchors.leadRead).toMatchObject({
+        cli: 'cleo session board --lead',
+        mcp: 'cleo_session_board',
+        params: { lead: true },
+        actionVerified: false,
+        transferAuthorized: false,
+      });
+      const board = await refused();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9002', note: hold }));
+    });
+
     it('T15494 ignores prose, invalid typed notes and a different continuation', async () => {
       for (const raw of [
         'Read this ' + JSON.stringify({ leadHandoff: saved }),
