@@ -148,6 +148,7 @@ function mailbox(
   extra: {
     onAckError?: (err: unknown) => void;
     senderKeys?: ((host: string) => readonly string[] | undefined) | null;
+    refreshSenderKeys?: () => Promise<void>;
   } = {},
 ) {
   return createRelayDirectRpcMailbox({
@@ -198,6 +199,24 @@ describe('createRelayDirectRpcMailbox', () => {
     const unpinned = mailbox(relay, undefined, { senderKeys: null });
     await unpinned.list({ limit: 1 });
     expect((await unpinned.open('A')).senderAddress).toBeNull();
+  });
+
+  it('refreshes rotated sender keys before every pull', async () => {
+    const { relay, calls } = fakeRelay([{ seq: 1, id: 'A' }]);
+    let keys = ['initial-key'];
+    let refreshes = 0;
+    const mb = mailbox(relay, undefined, {
+      senderKeys: () => keys,
+      refreshSenderKeys: async () => {
+        refreshes += 1;
+        keys = [refreshes === 1 ? 'rotated-key' : 'next-key'];
+      },
+    });
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys[0]?.senderKeys?.('nexus-acme')).toEqual(['rotated-key']);
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys.at(-1)?.senderKeys?.('nexus-acme')).toEqual(['next-key']);
+    expect(refreshes).toBe(calls.pulls.length);
   });
 
   it('reports the sender key only when sig.key is the relay-authenticated key', async () => {

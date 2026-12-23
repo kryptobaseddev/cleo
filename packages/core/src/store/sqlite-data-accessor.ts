@@ -1753,7 +1753,7 @@ function assertNotRenamed(
 /** Reject a write whose retained claim generation differs from the caller's. */
 function assertClaimEpoch(
   taskId: string,
-  row: TaskClaimColumns,
+  row: Pick<TaskClaimColumns, 'claimEpoch'>,
   expectedEpoch: number,
   operation: string,
 ): void {
@@ -3815,7 +3815,17 @@ async function createOwnedSqliteDataAccessor(
           const task = await accessor.loadSingleTask(taskId);
           if (!task) throw new Error(`Task not found: ${taskId}`);
           const held = task.claim;
-          if (!held) return false;
+          if (!held) {
+            if (release.expect?.epoch !== undefined) {
+              assertClaimEpoch(
+                taskId,
+                { claimEpoch: task.claimEpoch ?? 0 },
+                release.expect.epoch,
+                'release',
+              );
+            }
+            return false;
+          }
           // T14996: a lease renewed or replaced since the caller read it is not
           // the one it judged; leave it alone.
           const expected = release.expect;

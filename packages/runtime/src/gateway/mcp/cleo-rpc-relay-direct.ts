@@ -314,6 +314,8 @@ export interface RelayDirectRpcMailboxOptions {
   relayPubkey?: string;
   /** Raw public keys pinned for each sending host; required for an authenticated address. */
   senderKeys?: (host: string) => readonly string[] | undefined;
+  /** Refresh rotated sender keys before a pull; a failure leaves the poll unacknowledged. */
+  refreshSenderKeys?: () => Promise<void>;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -410,6 +412,7 @@ export function createRelayDirectRpcMailbox(
 
   return {
     async list({ limit: want }): Promise<readonly CleoRpcInboxHeader[]> {
+      await o.refreshSenderKeys?.();
       const c = await getClient();
       const page = await c.pull({ after: cursor, limit, ...(epoch ? { epoch } : {}) });
       if (epoch !== null && page.epoch !== epoch) {

@@ -1159,7 +1159,19 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
   },
-  tasks_audit_log: { class: 'portable-project', status: 'resolved', source: 'cleo-dev §F.8' },
+  tasks_audit_log: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'cleo-dev §F.8',
+    columns: [
+      {
+        column: 'after_json',
+        class: 'local-only',
+        reason:
+          'T14981: exact dispatch responses stay on the origin for replay; peers receive the signed task/v1 fact, not the full response payload',
+      },
+    ],
+  },
   tasks_background_jobs: {
     class: 'local-only',
     status: 'draft',
@@ -1438,7 +1450,13 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
           '§F.14 / PR #1570: evidence resolvedPath is an absolute path on the verifying device (ADR-094)',
       },
       ...(
-        ['claimed_by_session', 'claimed_by_agent', 'claimed_at', 'lease_expires_at'] as const
+        [
+          'claimed_by_session',
+          'claimed_by_agent',
+          'claimed_at',
+          'lease_expires_at',
+          'claim_epoch',
+        ] as const
       ).map((column) => ({
         column,
         class: 'local-only' as const,

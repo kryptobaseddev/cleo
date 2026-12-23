@@ -26,6 +26,7 @@
  */
 
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
@@ -235,18 +236,17 @@ export async function addBatchTasks(
         // The outer transaction catch will rollback all prior inserts.
         const message =
           err instanceof Error ? err.message : `Unknown error in task spec at index ${i}`;
-        const contextErr = new Error(
-          `tasks.add-batch: failed at index ${i} (title: "${spec.title ?? '?'}"): ${message}`,
-        );
-        // Preserve exit code if available (CleoError shape)
-        const cleo = err as { exitCode?: number; fix?: string };
-        if (cleo.exitCode !== undefined) {
-          (contextErr as { exitCode?: number }).exitCode = cleo.exitCode;
+        const contextMessage = `tasks.add-batch: failed at index ${i} (title: "${spec.title ?? '?'}"): ${message}`;
+        if (err instanceof CleoError) {
+          throw new CleoError(err.code, contextMessage, {
+            cause: err,
+            codeName: err.codeName,
+            fix: err.fix,
+            alternatives: err.alternatives,
+            details: err.details,
+          });
         }
-        if (cleo.fix) {
-          (contextErr as { fix?: string }).fix = cleo.fix;
-        }
-        throw contextErr;
+        throw new Error(contextMessage);
       }
     }
   });

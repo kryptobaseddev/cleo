@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { updateTask } from '../../tasks/update.js';
 import { getNativeTasksDb } from '../sqlite.js';
+import { captureTableDef } from '../sync/capture.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
 const T0 = '2026-01-01T00:00:00.000Z';
@@ -87,6 +88,27 @@ describe('claim epochs (T14981)', () => {
         },
       }),
     ).toBe(true);
+
+    await expect(
+      env.accessor.unclaimTask('T1', {
+        sessionId: 'ses_b',
+        expect: {
+          sessionId: 'ses_b',
+          leaseExpiresAt: replaced?.leaseExpiresAt ?? '',
+          epoch: 1,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(
+      await env.accessor.unclaimTask('T1', {
+        sessionId: 'ses_b',
+        expect: {
+          sessionId: 'ses_b',
+          leaseExpiresAt: replaced?.leaseExpiresAt ?? '',
+          epoch: 2,
+        },
+      }),
+    ).toBe(false);
 
     await expect(
       env.accessor.claimTask('T1', {
@@ -217,5 +239,13 @@ describe('claim epochs (T14981)', () => {
       now: T2,
     });
     expect(replaced?.epoch).toBe(1);
+  });
+
+  it('keeps the local fencing epoch out of synced capture images', async () => {
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    const def = captureTableDef(native, 'project', 'tasks_tasks');
+    expect(def?.localOnly?.has('claim_epoch')).toBe(true);
+    expect(def?.columns).not.toContain('claim_epoch');
   });
 });

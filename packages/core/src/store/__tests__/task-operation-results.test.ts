@@ -2,6 +2,7 @@ import type { TaskV1StoredResult } from '@cleocode/contracts/task-v1.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addBatchTasks } from '../../tasks/add-batch.js';
 import { getNativeTasksDb } from '../sqlite.js';
+import { captureTableDef } from '../sync/capture.js';
 import {
   createTaskV1ReplayStore,
   markTaskV1LedgerApplied,
@@ -62,6 +63,14 @@ describe('task/v1 durable operation results', () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.cleanup();
+  });
+
+  it('keeps exact replay responses on the origin out of synced capture images', async () => {
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    const def = captureTableDef(native, 'project', 'tasks_audit_log');
+    expect(def?.localOnly?.has('after_json')).toBe(true);
+    expect(def?.columns).not.toContain('after_json');
   });
 
   it('round-trips a result and rejects a conflicting fingerprint', async () => {

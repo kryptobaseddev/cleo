@@ -1128,7 +1128,7 @@ export function createCleoRpcHandler(
     return runWithConnectionHandle(connId, () => gateway.handle(dreq), sessionId);
   };
 
-  return {
+  const handler: CleoRpcHandler = {
     idempotencyEntries(): number {
       purge();
       return cache.size;
@@ -1605,6 +1605,18 @@ export function createCleoRpcHandler(
       } catch (err) {
         return fail(err);
       }
+    },
+  };
+  let dispatchQueue: Promise<void> = Promise.resolve();
+  return {
+    ...handler,
+    handle(envelope, auth) {
+      const response = dispatchQueue.then(() => handler.handle(envelope, auth));
+      dispatchQueue = response.then(
+        () => undefined,
+        () => undefined,
+      );
+      return response;
     },
   };
 }

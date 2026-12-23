@@ -610,7 +610,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       sign: (m) => signer.sign(m),
     });
     const senderHost = cfg.expectedSender.slice(cfg.expectedSender.indexOf('@') + 1);
-    const senderPublicKeys = await nexus.getSenderPublicKeys({
+    let senderPublicKeys = await nexus.getSenderPublicKeys({
       orgId: cfg.orgId,
       host: senderHost,
     });
@@ -624,6 +624,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       encKey,
       grant: (force) => grants.get(force),
       senderKeys: (host) => (host === senderHost ? senderPublicKeys : undefined),
+      refreshSenderKeys: async () => {
+        senderPublicKeys = await nexus.getSenderPublicKeys({ orgId: cfg.orgId, host: senderHost });
+      },
       ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
       onAckError: (err) =>
         writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),

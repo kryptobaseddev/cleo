@@ -12,6 +12,7 @@
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { createCleoRpcGrantStore } from '@cleocode/core/store/rpc-grant-usage.js';
+import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
@@ -776,6 +777,72 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
       ).toMatchObject({ status: 'ask', wake: false });
       expect(restarted.calls).toHaveLength(0);
     } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('serializes grant consumption and dispatch on the shared connection', async () => {
+    const env = await createTestDb();
+    let releaseFirst = (): void => {};
+    const firstMayFinish = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let markFirstStarted = (): void => {};
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    try {
+      const grantStore = createCleoRpcGrantStore(env.tempDir);
+      const fake = fakeGateway();
+      const gateway: GatewayHandler = {
+        handle: async (request) => {
+          if (fake.calls.length === 0) {
+            const native = getNativeTasksDb(env.tempDir);
+            if (!native) throw new Error('test database is not open');
+            native.exec('BEGIN IMMEDIATE');
+            markFirstStarted();
+            await firstMayFinish;
+            if (native.isTransaction) native.exec('COMMIT');
+          }
+          return fake.handler.handle(request);
+        },
+      };
+      const rpc = createCleoRpcHandler(
+        gateway,
+        opts({
+          grantStore,
+          verifyMutationGrant: () => grantClaims({ single_use: true, jti: 'shared-transaction' }),
+        }),
+      );
+      const first = rpc.handle(
+        addReq({ rpc_id: 'rpc-first', idempotency_key: 'grant-first' }),
+        AUTH,
+      );
+      await firstStarted;
+      let secondFinished = false;
+      const second = rpc
+        .handle(addReq({ rpc_id: 'rpc-second', idempotency_key: 'grant-second' }), AUTH)
+        .then((response) => {
+          secondFinished = true;
+          return response;
+        });
+      for (let turn = 0; turn < 20; turn += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const overlapped = secondFinished;
+      releaseFirst();
+      const responses = await Promise.all([first, second]);
+      expect(overlapped).toBe(false);
+      expect(responses[0]).toMatchObject({ status: 'ok' });
+      expect(responses[1]).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
+      expect(responses.some((response) => response.status === 'error')).toBe(false);
+      const consumed = await grantStore.getByJti('grant:shared-transaction');
+      expect(consumed).not.toBeNull();
+      expect(await grantStore.getByOperationKey(consumed!.operationKey)).toMatchObject({
+        responseJson: expect.stringContaining('"success":true'),
+      });
+    } finally {
+      releaseFirst();
       await env.cleanup();
     }
   });
