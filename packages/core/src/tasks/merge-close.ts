@@ -210,6 +210,17 @@ export interface MergeCloseDeps {
   ): Promise<StepResult>;
   /** Complete the task, as `cleo done --pr` does after recording. */
   complete(storeRoot: string, taskId: string, prNumber: number): Promise<StepResult>;
+  /**
+   * The task's typed test gates the merge commit's green test jobs ran, by
+   * acceptance index with each proof (T14484); consulted only with
+   * `evidence.ciSatisfies` on. Unset: none is proven.
+   */
+  typedGateCiProof?(
+    storeRoot: string,
+    root: string,
+    task: Task,
+    mergeSha: string,
+  ): Promise<ReadonlyMap<number, string>>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -1727,9 +1738,17 @@ async function applyDirective(
     };
   if (open)
     return { ...base, action: 'closed', reason: 'would close once it merges with green CI' };
+  // T14484: with evidence.ciSatisfies on, a typed test gate whose test file the
+  // merge commit's green CI ran stands on that run; no local run is owed.
+  const { readCiSatisfies } = await import('../release/ci-evidence.js');
+  const typedGateCiProven =
+    pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
+      ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
+      : new Map<number, string>();
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: pr.mergeCommitSha ?? undefined,
+    ...(typedGateCiProven.size > 0 ? { typedGateCiProven } : {}),
   };
   const recorded = await worktreeScope.run(gateScope, () =>
     deps.record(storeRoot, taskId, pr.number, [...union], dryRun),
@@ -1755,7 +1774,12 @@ async function applyDirective(
       return { ...base, action: 'already', reason: `${taskId} was completed meanwhile.` };
     return { ...base, action: 'waiting', reason: completed.reason };
   }
-  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
+  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, {
+    ...audit,
+    ...(typedGateCiProven.size > 0
+      ? { typedGateCi: Object.fromEntries([...typedGateCiProven].map(([i, p]) => [`${i}`, p])) }
+      : {}),
+  });
   const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
   return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
 }
@@ -3193,6 +3217,10 @@ function stepOf<T>(r: EngineResult<T>): StepResult {
 
 /** The default {@link MergeCloseDeps}: `gh`, and the `cleo done --pr` record and complete path. */
 export const defaultMergeCloseDeps: MergeCloseDeps = {
+  async typedGateCiProof(storeRoot, root, task, mergeSha) {
+    const { proveTypedGatesByCi } = await import('./typed-gate-ci.js');
+    return proveTypedGatesByCi(task, storeRoot, root, mergeSha);
+  },
   async listMergedPrs(root, since, until) {
     const out = await gh(
       [

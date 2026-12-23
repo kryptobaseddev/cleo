@@ -308,6 +308,17 @@ export interface DonePlanTypedGate {
   reason?: string;
   /** Command that re-binds that pass without re-running the test suite (T14063). */
   fix?: string;
+  /**
+   * The gate is advisory: it never blocks `cleo done` or the merge sweep, and
+   * the plan only reports its status (T14484).
+   */
+  advisory?: boolean;
+  /**
+   * How the merge commit's green CI proved this `pass` (T14484): the merge
+   * sweep, with `evidence.ciSatisfies` on, found the gate's test file passing
+   * in a test job's log. No local run is owed.
+   */
+  ci?: string;
 }
 
 /**

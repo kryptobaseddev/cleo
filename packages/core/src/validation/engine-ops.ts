@@ -70,6 +70,7 @@ import {
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import {
+  ciProvenTypedGates,
   createTaskGateReceipt,
   GATE_ADMISSION_REFUSED_PREFIX,
   GATE_CACHE_INVALID_PREFIX,
@@ -1245,6 +1246,8 @@ export async function validateGateVerify(
         (item, index) =>
           typeof item === 'string' ||
           item.advisory ||
+          // T14484: the merge commit's green CI ran this typed test gate.
+          ciProvenTypedGates().has(index) ||
           verification.gateResults?.some(
             (result) =>
               result.index === index &&

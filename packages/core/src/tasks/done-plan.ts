@@ -84,6 +84,7 @@ import {
 } from './evidence.js';
 import { PROFILE_WAIVED_GATES } from './gate-notes.js';
 import {
+  ciProvenTypedGates,
   extractTypedGates,
   mergedGateVerifyCommand,
   probeTypedGateCache,
@@ -359,7 +360,8 @@ function checkoutBlocker(
         `${local ? '' : ' (not fetched into this checkout yet)'}.${target} A squash- or rebase-merged branch never ` +
         'contains its merge commit, so the tools must run on the merged tree' +
         (ciSatisfies
-          ? '; evidence.ciSatisfies is set, so ci:<pr> needs no local run.'
+          ? // T14484: ci:<pr> covers testsPassed and qaPassed; what still needs this tree is a typed gate.
+            '; evidence.ciSatisfies is set, so ci:<pr> covers testsPassed and qaPassed and only the typed gates run here.'
           : '. (Setting evidence.ciSatisfies would let ci:<pr>, the merged CI, stand in.)'),
       next: {
         command: `${fetch}git -C ${shellQuote(root)} switch --detach ${cs.mergeCommitSha} && ${context.cleo(retry)}`,
@@ -569,6 +571,7 @@ async function planTypedGates(
       alias: `AC${row?.ordinal ?? originalIndex + 1}`,
       kind: gate.kind,
       ...(gate.req ? { req: gate.req } : {}),
+      ...(gate.advisory ? { advisory: true } : {}),
       status,
     };
     return { entry, originalIndex };
@@ -583,7 +586,15 @@ async function planTypedGates(
       originalIndex,
     };
   });
-  return planTypedCache(task, typed, checked, projectRoot, projectId);
+  const cached = await planTypedCache(task, typed, checked, projectRoot, projectId);
+  // T14484: in the merge sweep, a gate the merge commit's green CI ran passes on that proof.
+  const ciProven = ciProvenTypedGates();
+  return cached.map((entry, i): DonePlanTypedGate => {
+    const proof = ciProven.get(typed[i]!.originalIndex);
+    if (proof === undefined || entry.status === 'pass' || entry.status === 'fail') return entry;
+    const { reason: _reason, fix: _fix, cacheMiss: _miss, cachedAt: _at, ...current } = entry;
+    return { ...current, status: 'pass', ci: proof };
+  });
 }
 
 /**
@@ -755,6 +766,9 @@ function mapCriteria(
       const gates = writable([...EVIDENCE_GATES]);
       return { ...base, mapped: true, gates, basis: 'agent' };
     }
+    // T14484: an advisory typed gate never blocks; its criterion owes no evidence.
+    if (typedGates.some((g) => g.alias === alias && g.advisory && g.status !== 'pass'))
+      return { ...base, mapped: true, gates: [], basis: 'typed-gate' };
     // T13799: with --run-typed, cleo done runs a not-yet-run typed gate before
     // the write and refuses on failure, so its criterion links to that run.
     if (
@@ -865,6 +879,8 @@ function toolAndTypedGateBlockers(
     }
   }
   for (const typed of typedGates) {
+    // T14484: an advisory gate is reported (plan.typedGates, a warning), never a blocker.
+    if (typed.advisory) continue;
     const label = `Typed gate ${typed.alias} (${typed.kind}${typed.req ? ` ${typed.req}` : ''})`;
     const mergeCommit = worktreeScope.getStore()?.typedGateCommit;
     const mergedRun = mergeCommit
@@ -1646,6 +1662,24 @@ export async function deriveTaskEvidence(
     );
   }
   const typedGates = await planTypedGates(task, rows, storeRoot, root);
+  for (const g of typedGates) {
+    if (g.advisory && g.status !== 'pass')
+      changeSet.warnings.push(
+        `Typed gate ${g.alias} (${g.kind}${g.req ? ` ${g.req}` : ''}) is advisory and has no current pass (${g.status}); it does not block completion.`,
+      );
+  }
+  // The typed gates that need a tree: hard ones not proven by merged CI. In the
+  // merge sweep a test gate revalidates on the merge commit, so only file,
+  // http and manual gates need one there.
+  const hardTyped = typedGates.filter(
+    (g) =>
+      !g.advisory &&
+      g.ci === undefined &&
+      (!worktreeScope.getStore()?.typedGateCommit ||
+        g.kind === 'file' ||
+        g.kind === 'http' ||
+        g.kind === 'manual'),
+  );
   const acMapping = mapCriteria(
     task,
     rows,
@@ -1740,13 +1774,7 @@ export async function deriveTaskEvidence(
           taskId,
           storeRoot,
           changeSet,
-          needsTree:
-            toolRuns.length > 0 ||
-            (typedGates.length > 0 &&
-              (!worktreeScope.getStore()?.typedGateCommit ||
-                typedGates.some(
-                  ({ kind }) => kind === 'file' || kind === 'http' || kind === 'manual',
-                ))),
+          needsTree: toolRuns.length > 0 || hardTyped.length > 0,
           retry,
           gates,
           additionalImplemented,

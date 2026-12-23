@@ -133,6 +133,45 @@ describe('typed requirement persistence', () => {
     });
   });
 
+  it('T14484: completion accepts a typed test gate the merge sweep proved by merged CI, and only that one', async () => {
+    await writeFile(
+      join(root, '.cleo/project-info.json'),
+      JSON.stringify({ projectId: 'requirement-verifier', projectHash: 'fixture-path' }),
+    );
+    await reqAdd(root, 'T121', gate(), accessor);
+    const task = (await accessor.loadSingleTask('T121'))!;
+    const rows = await accessor.getAcRows('T121');
+    const execution = createOperationExecutionContext(
+      {
+        projectId: 'requirement-verifier',
+        projectRoot: root,
+        actor: 'merge-close',
+        operation: 'tasks.complete',
+        idempotencyKey: 'complete-ci-proven',
+      },
+      { budgetMs: 10_000 },
+    );
+    const complete = () =>
+      validateTaskGateCompletion(task, rows, { projectRoot: root, execution }, accessor);
+    try {
+      // No stored result: refused, inside and outside the sweep.
+      await expect(complete()).rejects.toThrow(/no unique verified result/);
+      const sweep = (proven: Map<number, string>) => ({
+        ...captureProjectScope(root, undefined),
+        typedGateCommit: 'a'.repeat(40),
+        typedGateCiProven: proven,
+      });
+      await expect(
+        worktreeScope.run(sweep(new Map([[0, 'another gate']])), complete),
+      ).rejects.toThrow(/no unique verified result/);
+      await expect(
+        worktreeScope.run(sweep(new Map([[2, 'a.test.ts: 3 passing']])), complete),
+      ).resolves.toBeUndefined();
+    } finally {
+      execution.close();
+    }
+  });
+
   it.each([
     { ...gate(), kind: 'unrecognized' },
     { ...gate(), timeoutMs: -1 },

@@ -63,6 +63,12 @@ export interface WorktreeScope {
   /** Merge sweep's immutable tree for typed-gate input revalidation; never executes tools. */
   readonly typedGateCommit?: string;
   /**
+   * Typed test gates the merge commit's green CI ran (T14484), by acceptance
+   * index, with each proof; set only by the merge sweep with
+   * `evidence.ciSatisfies` on, beside {@link WorktreeScope.typedGateCommit}.
+   */
+  readonly typedGateCiProven?: ReadonlyMap<number, string>;
+  /**
    * Absolute path to the worktree directory (value of `CLEO_WORKTREE_ROOT`).
    */
   worktreeRoot: string;

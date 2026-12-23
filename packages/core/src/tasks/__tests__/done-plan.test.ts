@@ -45,7 +45,11 @@ vi.mock('../../resources/top-memory.js', async (importOriginal) => ({
 import { engineSuccess } from '../../engine-result.js';
 import { canonicalProjectId } from '../../nexus/identity.js';
 import { getProjectRoot } from '../../paths.js';
-import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
+import {
+  captureProjectScope,
+  readProjectInfoAtDirectorySync,
+  worktreeScope,
+} from '../../project-scope.js';
 import { ResourceMonitor } from '../../resources/monitor.js';
 import { _resetMemoryGateForTest } from '../../resources/pressure-gate.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -903,6 +907,78 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
       expect(ev['testsPassed'], label).toBe(`ci:42@41;satisfies:${id}#AC1`);
       expect(ev['qaPassed'], label).toBe(`ci:42@41;satisfies:${id}#AC1`);
     }
+  });
+
+  it('T14484: an advisory typed gate never blocks the plan; it is reported', async () => {
+    const { id, prDeps } = await mergedPrSetup(true);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'node',
+        args: ['-e', 'process.exit(1)'],
+        expect: 'exit0',
+        description: 'An advisory regression check',
+        req: 'ADVISORY-1',
+        advisory: true,
+      },
+      env.accessor,
+    );
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      prNumber: 42,
+      deps: prDeps,
+      previewEvidence: async () => ({ ok: true as const }),
+    });
+    expect(plan.typedGates).toEqual([
+      expect.objectContaining({ advisory: true, status: 'not-run' }),
+    ]);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.changeSet.warnings.join('\n')).toMatch(/ADVISORY-1\) is advisory/);
+  });
+
+  it('T14484: in the sweep, a typed test gate the merge commit CI ran passes with no local run', async () => {
+    const { id, prDeps } = await mergedPrSetup(true);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'pnpm',
+        args: ['exec', 'vitest', 'run', 'src/a.test.ts'],
+        expect: 'pass',
+        description: 'The change is tested',
+        req: 'CI-RAN',
+      },
+      env.accessor,
+    );
+    const options = {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all' as const,
+      prNumber: 42,
+      deps: prDeps,
+      previewEvidence: async () => ({ ok: true as const }),
+    };
+    const scope = (proven?: Map<number, string>) => ({
+      ...captureProjectScope(root, undefined),
+      typedGateCommit: merge,
+      ...(proven ? { typedGateCiProven: proven } : {}),
+    });
+    const unproven = await worktreeScope.run(scope(), () => deriveTaskEvidence(id, options));
+    expect(unproven.blockers.map((b) => b.code)).toEqual(['typed-gate-not-run']);
+    const proven = await worktreeScope.run(scope(new Map([[1, 'src/a.test.ts: 3 passing']])), () =>
+      deriveTaskEvidence(id, options),
+    );
+    expect(proven.typedGates).toEqual([
+      expect.objectContaining({ status: 'pass', ci: 'src/a.test.ts: 3 passing' }),
+    ]);
+    expect(proven.blockers).toEqual([]);
+    expect(proven.toolRuns).toEqual([]);
   });
 
   it('a ci:/pr:-only close needs no task worktree, even when one is registered (T12671)', async () => {
