@@ -723,15 +723,16 @@ function alreadyAdopted(notesJson: string | null | undefined): boolean {
 }
 
 /**
- * The writer appends the orphan marker last. Only skip a row when the entire
- * suffix, including the outer closing brace, proves an empty claim list.
- * Nested, truncated and differently formatted markers fall back to the full
- * handoff. A suffix is never evidence that a task can be claimed.
+ * The writer appends the orphan marker last. A complete suffix can rule
+ * out stale claims, never authorize adoption. An ambiguous suffix needs
+ * the full handoff, including markers too long to fit in the index.
  */
-function hasEmptyOrphanClaims(tail: Uint8Array): boolean {
+function orphanTailClaims(tail: Uint8Array): string[] | undefined {
   const text = Buffer.from(tail).toString('utf8');
   const start = text.lastIndexOf(',"orphan":{');
-  return start >= 0 && parseOrphanHandoff(`{${text.slice(start + 1)}`)?.marker.claims.length === 0;
+  const json = tail.length < 512 ? text : start >= 0 ? `{${text.slice(start + 1)}` : undefined;
+  const claims = parseOrphanHandoff(json)?.marker.claims;
+  return claims?.every((id) => typeof id === 'string') ? claims : undefined;
 }
 
 /** Recently closed orphans never adopted whose claimed tasks are still adoptable, newest first. */
@@ -763,14 +764,28 @@ async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
       .orderBy(...order)
       .limit(batch + 1)
       .all();
+  // Resolve task state once per page. Read adoption notes only for rows
+  // that may have live claims, keeping large handoffs out of both reads.
+  const candidateIds = async (page: ReturnType<typeof readPage>) => {
+    const candidates = page.map(({ id, tail }) => ({ id, claims: orphanTailClaims(tail) }));
+    const tasks = new Set(candidates.flatMap(({ claims }) => claims ?? []));
+    const open = new Set(await adoptableTasks(projectRoot, [...tasks]));
+    const possible = candidates
+      .filter(({ claims }) => !claims || claims.some((id) => open.has(id)))
+      .map(({ id }) => id);
+    if (!possible.length) return [];
+    const notes = await db
+      .select({ id: sessions.id, notesJson: sessions.notesJson })
+      .from(sessions)
+      .where(inArray(sessions.id, possible))
+      .all();
+    return notes.filter((row) => !alreadyAdopted(row.notesJson)).map((row) => row.id);
+  };
   const out: OrphanRecord[] = [];
   let page = readPage();
   let datedOnly = false;
   while (page.length > 0 || datedOnly) {
-    const ids = page
-      .slice(0, batch)
-      .filter((row) => !hasEmptyOrphanClaims(row.tail))
-      .map((row) => row.id);
+    const ids = await candidateIds(page.slice(0, batch));
     if (ids.length) {
       const rows = await db
         .select({

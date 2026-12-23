@@ -402,6 +402,17 @@ describe('crash-safe sessions (T14996)', () => {
     expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
   });
 
+  function expectOneHandoffRead(reads: string[]): void {
+    const bodies = reads.filter(
+      (query) =>
+        query.includes('from "tasks_sessions"') &&
+        query.includes('"handoff_json"') &&
+        !query.includes('substr('),
+    );
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatch(/"id" in \(\?\)/i);
+  }
+
   it('T15569: finds and adopts real claims behind multiple windows of newer empty handoffs', async () => {
     await crash(env, now);
     await closeOrphanedSessions(env.tempDir, {
@@ -426,11 +437,17 @@ describe('crash-safe sessions (T14996)', () => {
       expect(await listOrphanSessions(env.tempDir)).toMatchObject([
         { sessionId: CRASHED, claims: ['T001', 'T002'] },
       ]);
-      const bodies = prepare.mock.calls
-        .map(([statement]) => String(statement))
-        .filter((query) => query.includes('from "tasks_sessions"') && !query.includes('substr('));
-      expect(bodies).toHaveLength(1);
-      expect(bodies[0]).toMatch(/"id" in \(\?\)/i);
+      const reads = prepare.mock.calls.map(([statement]) => String(statement));
+      expectOneHandoffRead(reads);
+      const pages = reads.filter((query) => query.includes('substr('));
+      const later = pages.find((query) => query.includes('<='));
+      expect(later).toBeDefined();
+      const plan = getNativeTasksDb(env.tempDir)!
+        .prepare(`EXPLAIN QUERY PLAN ${later}`)
+        .all('ended', endedAt, 'newer-2', 101);
+      expect(JSON.stringify(plan)).toContain('idx_tasks_sessions_orphan_window');
+      expect(JSON.stringify(plan)).toContain('ended_at');
+      expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
     } finally {
       prepare.mockRestore();
     }
@@ -442,6 +459,44 @@ describe('crash-safe sessions (T14996)', () => {
     });
     expect(result.adopted).toEqual(['T001', 'T002']);
     expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+  });
+
+  it('T15569: avoids body reads for completed, retaken and already adopted claims', async () => {
+    const db = await getDb(env.tempDir);
+    await db
+      .update(tasks)
+      .set({
+        status: 'done',
+        pipelineStage: 'contribution',
+        completedAt: new Date(now).toISOString(),
+      })
+      .where(eq(tasks.id, 'T002'));
+    const owner = 'ses_20261216100500_owner1';
+    await env.accessor.upsertSingleSession(session(owner, now));
+    await env.accessor.claimTask('T003', { sessionId: owner, agentId: null, mode: 'acquire' });
+    const coverage = 'x'.repeat(8192);
+    await db.insert(sessions).values(
+      Array.from({ length: 211 }, (_, i) => ({
+        id: `old-${i}`,
+        name: 'history',
+        status: 'ended' as const,
+        endedAt: new Date(now - i * 1000).toISOString(),
+        notesJson: i < 210 && i % 3 === 0 ? '["[orphan-adopted-by:other]"]' : '[]',
+        handoffJson: JSON.stringify({
+          coverage,
+          orphan: { claims: i === 210 ? ['T001', 'T002', 'T003'] : [`T00${1 + (i % 3)}`] },
+        }),
+      })),
+    );
+    const prepare = vi.spyOn(getNativeTasksDb(env.tempDir)!, 'prepare');
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toMatchObject([
+        { sessionId: 'old-210', claims: ['T001'] },
+      ]);
+      expectOneHandoffRead(prepare.mock.calls.map(([statement]) => String(statement)));
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it('T15569: skips empty and already adopted rows while preserving newest-first order', async () => {
