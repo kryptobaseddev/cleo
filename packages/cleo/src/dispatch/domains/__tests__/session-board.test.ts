@@ -170,7 +170,12 @@ describe('session.board is a read-only project query (T15277)', () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     const cursor = 'lead.' + 'a'.repeat(43);
     const incumbent = { state: 'skipped' };
+    const leadTransfer = {
+      authorized: false,
+      reason: 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+    };
     const retained = {
+      leadTransfer,
       authority: 'evidence-only',
       projectId: 'p',
       incumbent,
@@ -187,7 +192,13 @@ describe('session.board is a read-only project query (T15277)', () => {
       const result = await handler.query('board', params);
       expect(result).toMatchObject({
         success: true,
-        data: { unchanged: true, authority: 'evidence-only', projectId: 'p', incumbent },
+        data: {
+          unchanged: true,
+          leadTransfer,
+          authority: 'evidence-only',
+          projectId: 'p',
+          incumbent,
+        },
       });
       expect(JSON.stringify(result)).not.toContain('PRIVATE');
       expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);

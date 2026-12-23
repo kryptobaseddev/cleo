@@ -765,7 +765,21 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       },
     ];
   });
+  const verifiedLive =
+    incumbent.state === 'live' &&
+    incumbent.liveness?.authoritative &&
+    incumbent.liveness.heartbeat_age_s !== null &&
+    incumbent.liveness.scope === 'native';
   const result = {
+    // T15559: distinguish the reader's authority from the observed owner's
+    // authority before exposing the incumbent or any historical instructions.
+    leadTransfer: {
+      authorized: false as const,
+      reason: verifiedLive
+        ? 'No takeover. A live incumbent still holds this project.'
+        : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+      next: 'Brief only. Include the PRs, workers, holds and ordered next tasks.',
+    },
     authority: 'evidence-only' as const,
     incumbent,
     projectId,
@@ -840,10 +854,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     !(
       incumbent.state === 'skipped' ||
       (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
-      (incumbent.state === 'live' &&
-        incumbent.liveness?.authoritative &&
-        incumbent.liveness.heartbeat_age_s !== null &&
-        incumbent.liveness.scope === 'native')
+      verifiedLive
     )
   )
     return result;
