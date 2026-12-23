@@ -502,7 +502,11 @@ export function sessionStatsAtEnd(
   session: Session,
 ): Session['stats'] {
   const { id, endedAt, stats } = session;
-  if (session.status !== 'ended' || !endedAt || stats?.claimsAtEnd?.endedAt === endedAt)
+  if (
+    (session.status !== 'ended' && session.status !== 'orphaned') ||
+    !endedAt ||
+    stats?.claimsAtEnd?.endedAt === endedAt
+  )
     return stats;
   const t = schema.tasks;
   const held = db

@@ -458,7 +458,9 @@ export async function orchestrateLead(
     if (held === null) return;
     await client.release({ cli: LEAD_PROVIDER_CLI, session: sessionId });
     if (shouldEnd) {
-      await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => undefined);
+      const ended = await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => null);
+      // A later reaper still needs the record when the store was unavailable.
+      if (ended?.status !== 'ended') return;
     }
     removeLeadRecord(root, epicId);
   };

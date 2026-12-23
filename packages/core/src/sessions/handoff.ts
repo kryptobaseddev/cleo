@@ -228,7 +228,7 @@ export async function computeHandoff(
     // each handoff of a project with a large index (T15476).
     knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(projectRoot)),
     lastTask: lastTaskId,
-    ...(session.status === 'ended' &&
+    ...((session.status === 'ended' || session.status === 'orphaned') &&
       claims &&
       claims.endedAt === session.endedAt &&
       claims.taskIds?.length && { claimedTaskIdsAtEnd: claims.taskIds }),

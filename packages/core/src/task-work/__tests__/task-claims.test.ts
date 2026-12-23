@@ -19,9 +19,11 @@
  * @epic T12497
  */
 
+import { once } from 'node:events';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import {
   ExitCode,
   type Session,
@@ -261,6 +263,50 @@ describe('leased task claims (T12502)', () => {
     expect(Date.parse(task?.claim?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
     expect(taskVersion(task)).toBe(v);
     expect(await renewClaimsForSession(env.accessor, SES_B)).toBe(0);
+  });
+
+  it('T15617 waits for a competing writer before reading the release set', async () => {
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    // A separate thread can commit while the main SQLite handle waits.
+    const writer = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+       const { DatabaseSync } = require('node:sqlite');
+       const db = new DatabaseSync(workerData);
+       db.exec('BEGIN IMMEDIATE');
+       parentPort.postMessage('locked');
+       setTimeout(() => { db.exec('COMMIT'); db.close(); }, 400);`,
+      { eval: true, workerData: join(env.cleoDir, 'cleo.db') },
+    );
+    try {
+      expect(await once(writer, 'message')).toEqual(['locked']);
+      const ended = await endSession(SES_A, 'lead exited', env.tempDir);
+      expect(ended?.status).toBe('ended');
+      expect(ended?.stats?.claimsAtEnd?.taskIds).toEqual(['T001']);
+      expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    } finally {
+      await writer.terminate();
+    }
+  });
+
+  it('T15617 joins an existing transaction on partial end without nesting BEGIN', async () => {
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await env.accessor.transaction(async () => {
+      const ended = await endSession(SES_A, 'lead exited', env.tempDir);
+      expect(ended?.stats?.claimsAtEnd?.taskIds).toEqual(['T001']);
+    });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+  });
+
+  it('T15617 preserves assignments when worker retirement orphans a session', async () => {
+    const { orphanSessionsAndReleaseLocks } = await import(
+      '../../sessions/retire-worker-session.js'
+    );
+    const { computeHandoff } = await import('../../sessions/handoff.js');
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await orphanSessionsAndReleaseLocks(env.tempDir, [session(SES_A)]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    const history = await computeHandoff(env.tempDir, { sessionId: SES_A });
+    expect(history.claimedTaskIdsAtEnd).toEqual(['T001']);
   });
 
   it('T15617 exposes a lead exit in the shared briefing even after a lease lapses', async () => {

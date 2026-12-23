@@ -240,14 +240,16 @@ export async function updateSession(
     if (updates.debriefJson !== undefined) updateRow.debriefJson = updates.debriefJson;
     if (updates.handoffJson !== undefined) updateRow.handoffJson = updates.handoffJson;
 
-    if (updates.status === 'ended') {
-      // The lead runner and reaper use this partial update. Capture the same
-      // release set as a full upsert without replacing unrelated columns.
-      db.transaction((tx) => {
+    if (updates.status === 'ended' || updates.status === 'orphaned') {
+      // Reserve the writer before reading claims. A deferred read transaction
+      // cannot wait for a competing WAL writer when upgraded to a write.
+      const release = (tx: Pick<typeof db, 'select' | 'update'>) => {
         const stats = sessionStatsAtEnd(tx, { ...existing, ...updates });
         if (stats?.claimsAtEnd) updateRow.statsJson = JSON.stringify(stats);
         tx.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
-      });
+      };
+      if (getNativeTasksDb(scope.worktreeRoot)?.isTransaction) release(db);
+      else db.transaction(release, { behavior: 'immediate' });
     } else {
       db.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
     }
