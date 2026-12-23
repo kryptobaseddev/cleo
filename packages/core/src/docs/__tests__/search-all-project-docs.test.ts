@@ -63,6 +63,40 @@ async function publishDoc(
 }
 
 describe('T9647 — searchAllProjectDocs', () => {
+  it('prefers an exact slug even without a body match and preserves the filtered population', async () => {
+    const store = createAttachmentStore();
+    await publishDoc(store, '# Continue from the queue', 'project-work-index', 'guide');
+    await publishDoc(store, '# Mentions project-work-index', 'older-guide', 'guide');
+    await publishDoc(store, 'Private binary', 'other-file', 'note', 'image/png');
+    const args = { projectRoot: tmpRoot, type: 'guide' };
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+    const [first] = await store.listAllInProject(tmpRoot, { type: 'guide' });
+    if (!first) throw new Error('Missing seeded guide');
+    await store.ref(first.metadata.id, 'task', 'T9648', 'second-owner', tmpRoot);
+    const one = await searchAllProjectDocs('project-work-index', { ...args, limit: 1 });
+    expect(one).toMatchObject({
+      totalDocs: 2,
+      hits: [{ slug: 'project-work-index', score: 1, ownerId: 'T9647', type: 'guide' }],
+    });
+    expect(one.hits[0]?.snippet).toContain('Continue from the queue');
+    const unfiltered = await searchAllProjectDocs('project-work-index', {
+      projectRoot: tmpRoot,
+      limit: 1,
+    });
+    expect(unfiltered.totalDocs).toBe(3);
+    expect(unfiltered.hits).toEqual(one.hits);
+    expect(simMod.rankBySimilarity).not.toHaveBeenCalled();
+
+    vi.mocked(simMod.rankBySimilarity).mockImplementation((_q, bodies) =>
+      bodies.map((_text, index) => ({ index, score: 0.8 })),
+    );
+    const many = await searchAllProjectDocs('project-work-index', args);
+    expect(many.hits.map((h) => h.slug)).toEqual(['project-work-index', 'older-guide']);
+    const note = { projectRoot: tmpRoot, type: 'note', limit: 1 };
+    expect((await searchAllProjectDocs('project-work-index', note)).hits).toEqual([]);
+    expect((await searchAllProjectDocs('other-file', note)).hits).toEqual([]);
+  });
+
   it('returns an empty hit list with totalDocs=0 on a fresh project', async () => {
     const result = await searchAllProjectDocs('anything', { projectRoot: tmpRoot });
     expect(result.query).toBe('anything');
