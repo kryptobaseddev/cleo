@@ -56,11 +56,6 @@ export async function discoverProviders(): Promise<Map<string, () => Promise<unk
     return new CursorAdapter();
   });
 
-  providers.set('gemini-cli', async () => {
-    const { GeminiCliAdapter } = await import('./providers/gemini-cli/index.js');
-    return new GeminiCliAdapter();
-  });
-
   providers.set('kimi', async () => {
     const { KimiAdapter } = await import('./providers/kimi/index.js');
     return new KimiAdapter();

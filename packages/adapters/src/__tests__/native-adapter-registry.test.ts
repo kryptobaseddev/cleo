@@ -8,7 +8,6 @@ describe('discoverProviders', () => {
       'claude-code',
       'codex',
       'cursor',
-      'gemini-cli',
       'kimi',
       'opencode',
       'pi',
