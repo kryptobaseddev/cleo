@@ -293,6 +293,7 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
         killSignal:
           args[0] === 'search' ||
           args[0] === 'status' ||
+          (args[0] === 'inbox' && args[1] === '--backlog') ||
           (args[0] === 'lead' && args[1] === 'state')
             ? 'SIGKILL'
             : 'SIGTERM',

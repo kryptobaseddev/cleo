@@ -1,0 +1,69 @@
+/** AgentMBX recovery order (ADR-100 §2.7). No mailbox selection, replay or transfer. */
+import { realpath } from 'node:fs/promises';
+import type { ResumeBoard } from '@cleocode/contracts';
+import { z } from 'zod';
+import { runnerOf } from '../orchestrate/agentmbx.js';
+
+type Mail = NonNullable<ResumeBoard['mail']>;
+const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const aggregate = z
+  .object({
+    project: z.string(),
+    deliveries: count,
+    messages: count,
+    urgent: count,
+    unknownScope: count,
+    digestCovered: count.nullable(),
+  })
+  .refine(
+    (v) =>
+      v.messages <= v.deliveries &&
+      (v.messages === 0) === (v.deliveries === 0) &&
+      v.urgent <= v.deliveries &&
+      (v.digestCovered ?? 0) <= v.deliveries,
+  );
+
+async function readBacklog(root: string): Promise<Mail['backlog']> {
+  const unavailable = { state: 'unknown', reason: 'unavailable' } as const;
+  try {
+    const folder = await realpath(root);
+    // Let AgentMBX enforce the current provider lease and cwd. Never adopt the incumbent.
+    const reply = await runnerOf()(['inbox', '--backlog', '--json', '--project', folder], {
+      timeoutMs: 1500,
+    });
+    if (reply.missing) return unavailable;
+    if (reply.exitCode === null) return { state: 'unknown', reason: 'timeout' };
+    if (reply.exitCode !== 0) return unavailable;
+    const parsed = aggregate.safeParse(JSON.parse(reply.stdout));
+    if (!parsed.success) return { state: 'unknown', reason: 'invalid' };
+    const { project, ...counts } = parsed.data;
+    if (project !== folder) return { state: 'unknown', reason: 'project-mismatch' };
+    return { state: 'available', ...counts };
+  } catch (error) {
+    // Neither an older CLI's output nor a rejected probe may expose mail on the board.
+    return error instanceof SyntaxError ? { state: 'unknown', reason: 'invalid' } : unavailable;
+  }
+}
+
+/** Return only validated counts and the fixed path to the caller's private context. */
+export async function readResumeMail(root: string): Promise<Mail> {
+  const backlog = await readBacklog(root);
+  // The MCP process may predate the CLI. 0.5.104 lists ledger and office only.
+  const office = '{"view":"office"} for held leads';
+  return {
+    backlog,
+    cli: 'agentmbx lead context --no-cleo --json',
+    mcp:
+      'mbx_whoami then mbx_project ' +
+      (backlog.state === 'available' ? '{"view":"context"} if listed, else ' + office : office),
+    order: [
+      'identity and lead',
+      'focus, claims and PRs',
+      'decisions and docs',
+      'digest',
+      'open threads',
+      'receipts',
+      'handoff',
+    ],
+  };
+}

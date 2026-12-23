@@ -2007,6 +2007,16 @@ async function readResumeBoardSnapshot(
   const limit = Math.min(Math.max(options.limit ?? RESUME_DEFAULT_LIMIT, 1), RESUME_MAX_LIMIT);
 
   // Launch GitHub and Git reads immediately, overlapping with store open and module imports (T15265).
+  // T14983: one count per initial board, never per task, page or budget retry.
+  const mailPending =
+    options.mbx === false || after || gitAfter
+      ? undefined
+      : import('./resume-mail.js')
+          .then(({ readResumeMail }) => readResumeMail(projectRoot))
+          .catch(() => {
+            warnings.push('Project mail unavailable');
+            return undefined;
+          });
   const listingStarted = options.reconcile ? new Date().toISOString() : undefined;
   const queuePending =
     options.prs !== false
@@ -2330,8 +2340,8 @@ async function readResumeBoardSnapshot(
     return { byTask, warnings: mbxWarnings };
   })();
 
-  const [inventory, queueRead, jobPreview, continuity, commits, decisions, mbx] = await Promise.all(
-    [
+  const [inventory, queueRead, jobPreview, continuity, commits, decisions, mbx, mail] =
+    await Promise.all([
       inventoryRead,
       queuePending,
       backgroundJobsRead,
@@ -2339,8 +2349,8 @@ async function readResumeBoardSnapshot(
       commitsRead,
       decisionsRead,
       mbxRead,
-    ],
-  );
+      mailPending,
+    ]);
   for (const warning of mbx.warnings) warnings.push(warning);
   const mergeQueue = queueRead.queue;
   const git =
@@ -2476,6 +2486,7 @@ async function readResumeBoardSnapshot(
     // pointers to each full view outlive the rows they stand for.
     sections,
     summary,
+    ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },
     epics: epicRollups,
     git,
