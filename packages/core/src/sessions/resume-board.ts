@@ -748,7 +748,12 @@ export async function prepareLeadCheckpoint(
  * @internal
  * @task T15426
  */
-export async function readResumeLead(projectRoot: string, mbx = true, prs = false) {
+export async function readResumeLead(
+  projectRoot: string,
+  mbx = true,
+  prs = false,
+  compact = false,
+) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
@@ -835,9 +840,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         : unchecked
           ? 'You cannot assume the lead role. AgentMBX was unchecked.'
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: verifiedLive
-        ? 'Brief on PRs, holds, task order.'
-        : 'Other readers brief on PRs, holds and task order.',
+      next: 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     authority: 'evidence-only' as const,
@@ -892,8 +895,21 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       row.withheld = true;
     }
   }
+  // Without a usable checkpoint any visible or withheld source can carry a hold.
+  // Preserve every note and selector before repeating IDs in the guidance.
+  const incomplete = () => {
+    const review = roots.filter((row) => row.note || row.withheld || pages.get(row.id) === null);
+    if (review.length) {
+      result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
+      if (!fitNotes()) {
+        result.leadTransfer.reviewHoldsOn = undefined;
+        result.leadTransfer.next = 'Review all roots for holds.';
+      }
+    }
+    return result;
+  };
   // An unavailable live listing must never fall back to a local-only cursor.
-  if (live === null) return result;
+  if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
   if (
     !projectId ||
@@ -913,7 +929,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         row.beforeNote !== row.total,
     )
   )
-    return result;
+    return incomplete();
   // A clean offline restore may have no local record. Preserve that exact
   // unknown state. A timeout, relayed lease or stale observation cannot match.
   if (
@@ -923,7 +939,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       verifiedLive
     )
   )
-    return result;
+    return incomplete();
   // Ignore only sampling time and the ticking age. A threshold crossing
   // changes the observation itself. The reply always carries fresh evidence.
   const role =
@@ -956,26 +972,41 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
     const projected = { ...result, roots: visibleRoots, handoff };
-    if (handoff.success) {
-      // A valid checkpoint can coexist with a later stop on another root.
-      // Surface the note sources without trying to classify prose or timestamps.
-      const reviewHoldsOn = visibleRoots
-        .filter(
-          ({ id, note }) =>
-            note &&
-            (id === unboundQueue ||
-              (separateSource && id === sourceId) ||
-              !handoff.data.sourceTaskIds.includes(id)),
-        )
-        .map(({ id }) => id);
-      projected.leadTransfer = {
-        ...result.leadTransfer,
-        next: 'Quote action and every blocker.',
-        reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
-      };
-    }
+    // Any note outside a verified checkpoint may carry a hold. Without
+    // a checkpoint, review every visible note. Never classify free text.
+    const covered: readonly string[] = handoff.success ? handoff.data.sourceTaskIds : [];
+    const reviewHoldsOn = visibleRoots
+      .filter(
+        ({ id, note }) =>
+          note &&
+          (id === unboundQueue || (separateSource && id === sourceId) || !covered.includes(id)),
+      )
+      .map(({ id }) => id);
+    projected.leadTransfer = {
+      ...result.leadTransfer,
+      next: handoff.success ? 'Quote action and every blocker.' : result.leadTransfer.next,
+      reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
+    };
     if (listed && prCheck.state === 'live')
       projected.prCheck = { ...prCheck, headsOmitted: undefined };
+    // A reader may quote the refusal without reaching the final observation.
+    // Repeat only a verified address, and never displace a source, PR or cursor for it.
+    if (verifiedLive && incumbent.head) {
+      const { agent, host } = incumbent.head;
+      const named = {
+        ...projected.leadTransfer,
+        reason: `You cannot assume the role. The live incumbent is ${agent}@${host}.`,
+      };
+      if (
+        fits({
+          ...projected,
+          leadTransfer: named,
+          recheckCursor: `lead.${'x'.repeat(43)}`,
+          ...(listed && live && { openPrHeads: live.nodes }),
+        })
+      )
+        projected.leadTransfer = named;
+    }
     const snapshot = JSON.stringify([
       a.sha256,
       live,
@@ -1018,7 +1049,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
           fix: 'Refresh PR and lead notes.',
         },
       );
-      return result;
+      return incomplete();
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
@@ -1031,16 +1062,16 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
           fix: 'Reconcile the live PR queue and holds before saving a new action.',
         },
       );
-      return fit(conflict) ?? result;
+      return fit(conflict) ?? incomplete();
     }
   }
   const complete = fit(typed);
-  if (complete) return complete;
-  // A linked update stores the exact serialized handoff inside its note.
+  // Prefer an exact reference for compact reads. On ordinary reads use
+  // the same lossless representation only when the full text did not fit.
   // Share that value only if it round-trips byte for byte. The cursor binds
   // both literal pieces and the value they reference. Keep all other notes.
   const first = roots[0];
-  if (typed.success && first?.id === continuation && first.note) {
+  if ((!complete || compact) && typed.success && first?.id === continuation && first.note) {
     const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
     // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
     const { isoOf } = await import('./resume-intent.js');
@@ -1050,7 +1081,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       (prefix === '{"leadHandoff":' ||
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
-      /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix) &&
+      ((compact && suffix === '}') || /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix)) &&
       !more.length
     ) {
       const shared = [
@@ -1061,23 +1092,26 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         },
         ...roots.slice(1),
       ];
-      const compact =
+      const sharedBoard =
         fit(typed, shared) ??
         fit(
           typed,
           shared.map((row) => ({ ...row, title: undefined })),
         );
-      if (compact) return compact;
+      if (sharedBoard) return sharedBoard;
     }
   }
+  if (complete) return complete;
   for (const row of roots) row.title = undefined;
   return (
     fit(typed) ??
     fit(
-      // @sync-invariant none:local-only The local reply budget cannot fit a second copy.
-      engineError('E_VALIDATION', 'Handoff too large.', { fix: 'Shorten the latest lead notes.' }),
+      // @sync-invariant none:local-only The passive read can omit the full diagnostic too.
+      engineError('E_VALIDATION', 'Read lead notes.', {
+        fix: continuation ? `cleo show ${continuation} --recent-notes 1` : 'Review all root notes.',
+      }),
     ) ??
-    result
+    incomplete()
   );
 }
 

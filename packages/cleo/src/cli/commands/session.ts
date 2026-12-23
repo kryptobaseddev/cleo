@@ -441,7 +441,8 @@ const statusCommand = defineCommand({
 const boardCommand = defineCommand({
   meta: {
     name: 'board',
-    description: 'Read the project board without recovering sessions or releasing claims',
+    description:
+      'Resume or continue a project with --lead first. Omit --lead for a separate task list. Read only. No IDs required.',
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -463,7 +464,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || args.lead === true || allowsCompactProjection()) && {
+          (args.lead === true || args.jobs === true || allowsCompactProjection()) && {
             compact: true,
           }),
       },
@@ -1209,7 +1210,7 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Inspect incumbent and root notes. No transfer. Add --prs for live open PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
+            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
         },
       },
     }),

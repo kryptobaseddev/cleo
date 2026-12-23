@@ -431,7 +431,7 @@ export const querySessionJobList = <ThrowOnError extends boolean = false>(option
 });
 
 /**
- * Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.
+ * Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.
  */
 export const querySessionBoard = <ThrowOnError extends boolean = false>(options?: Options<QuerySessionBoardData, ThrowOnError>): RequestResult<QuerySessionBoardResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QuerySessionBoardResponses, unknown, ThrowOnError>({
     url: '/v1/session/board',

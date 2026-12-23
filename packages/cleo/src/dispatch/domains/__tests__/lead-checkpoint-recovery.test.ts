@@ -175,10 +175,11 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
-    const read = async (cursor?: string) => {
+    const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,
         mbx: false,
+        ...(compact && { compact: true }),
         ...(cursor && { cursor }),
       });
       const envelope = JSON.parse(reply.content[0]!.text);
@@ -209,6 +210,32 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
       authority: 'evidence-only',
     };
     expect(await read(cursor)).toMatchObject({ success: true, data: unchanged });
+    const compact = await read(undefined, true);
+    expect(compact).toMatchObject({
+      success: true,
+      data: { leadTransfer, handoff: first.data.handoff, authority: 'evidence-only' },
+    });
+    const [shared, ...others] = compact.data.roots;
+    expect(shared.note).toBeUndefined();
+    expect(shared.noteParts.jsonPointer).toBe('/handoff/data');
+    const { prefix, suffix } = shared.noteParts;
+    expect(prefix + JSON.stringify(compact.data.handoff.data) + suffix).toBe(
+      first.data.roots[0].note,
+    );
+    expect(others).toEqual(first.data.roots.slice(1));
+    expect(Buffer.byteLength(JSON.stringify(compact.data))).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(first.data)),
+    );
+    const compactCli = [...route.cli.split(' ').slice(1), '--no-mbx', '--compact'];
+    expect(cli(compactCli)).toMatchObject(compact.data);
+    const compactCursor = compact.data.recheckCursor;
+    expect(compactCursor).toMatch(/^lead\./);
+    expect(compactCursor).not.toBe(cursor);
+    expect(await read(compactCursor, true)).toMatchObject({ success: true, data: unchanged });
+    expect(await read(cursor, true)).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--compact') },
+    });
     expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--cursor', cursor])).toMatchObject(
       unchanged,
     );
@@ -224,6 +251,11 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
       error: { code: 'E_CURSOR_STALE' },
     });
     const changed = await read();
+    expect(await read(compactCursor, true)).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE' },
+    });
+    expect((await read(undefined, true)).data).toEqual(changed.data);
     expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
     expect(changed.data.handoff).not.toHaveProperty('data');
     if (kind !== 'pr') {

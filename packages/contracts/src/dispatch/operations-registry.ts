@@ -1229,7 +1229,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'session',
     operation: 'board',
     description:
-      'Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.',
+      'Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.',
     tier: 0,
     idempotent: true,
     sessionRequired: false,
@@ -1260,7 +1260,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.',
+          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
       },
       {
         name: 'jobs',
@@ -1274,7 +1274,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Share repeated handoff notes, blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.',
+          'Share repeated handoff text using $ref on the board or noteParts on lead checkpoints. Retain the entire result. Incompatible with jobs.',
       },
       {
         name: 'gitCursor',

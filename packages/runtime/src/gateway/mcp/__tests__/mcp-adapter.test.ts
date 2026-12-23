@@ -191,6 +191,18 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
   });
 
+  it('T15595 directs returning leads to the passive board before asking for an ID', () => {
+    const board = buildToolsList().find((tool) => tool.name === 'cleo_session_board');
+    expect(board?.description).toContain('First call with only lead=true');
+    expect(board?.description).toContain('separate task list');
+    expect(board?.description).toContain('No IDs required');
+    expect(board?.inputSchema.properties.compact?.description).toContain('noteParts');
+    expect(board?.inputSchema.properties.lead).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('No transfer'),
+    });
+  });
+
   it('T15363: advertises local job controls without registering remote mutations', async () => {
     const tools = new Map(buildToolsList().map((t) => [t.name, t]));
     const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
