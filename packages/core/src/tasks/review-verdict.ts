@@ -58,6 +58,8 @@ import {
   fetchPrRefs,
   type GitRunner,
   gitPatchFingerprint,
+  type LocalPrDiff,
+  localPrDiff,
   type PatchFingerprint,
   prCommitsDescendFrom,
 } from './review-carry.js';
@@ -350,6 +352,58 @@ const runGh: GhRunner = (args, cwd) =>
     }),
   );
 
+/** The code name of a PR diff GitHub refuses with HTTP 406 `too_large` (T15609). */
+export const PR_DIFF_TOO_LARGE = 'E_PR_DIFF_TOO_LARGE';
+
+const TOO_LARGE_FIX =
+  "Run the command again in a clone whose `origin` is the PR's repository: CLEO then reads the diff from local git.";
+
+/**
+ * The PR's diff from local git, for a diff GitHub refuses as too large (T15609).
+ * It throws {@link PR_DIFF_TOO_LARGE} when git cannot compute it, or when the
+ * head `origin` serves is not the `headRefOid` gh reports.
+ */
+function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitRunner): string {
+  const [headSha = '', baseSha = '', base = ''] = gh(
+    run,
+    [
+      'pr',
+      'view',
+      String(prNumber),
+      '--json',
+      'headRefOid,baseRefOid,baseRefName',
+      '-q',
+      '[.headRefOid,.baseRefOid,.baseRefName]|join(" ")',
+    ],
+    cwd,
+  )
+    .trim()
+    .split(' ');
+  const refuse = (code: ExitCode, why: string, cause?: unknown): CleoError =>
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
+    new CleoError(code, `PR #${prNumber}'s diff is too large for GitHub to serve, and ${why}`, {
+      codeName: PR_DIFF_TOO_LARGE,
+      fix: TOO_LARGE_FIX,
+      cause,
+    });
+  const sha = /^[0-9a-f]{40}$/;
+  if (!sha.test(headSha) || !sha.test(baseSha) || !/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base))
+    throw refuse(ExitCode.DEPENDENCY_ERROR, 'gh did not name its base and head commits');
+  let local: LocalPrDiff;
+  try {
+    local = localPrDiff(cwd, prNumber, { base, baseSha, headSha }, git);
+  } catch (err) {
+    const said = err instanceof Error ? err.message : String(err);
+    throw refuse(ExitCode.DEPENDENCY_ERROR, `local git could not compute it: ${said}`, err);
+  }
+  if (local.diff === null)
+    throw refuse(
+      ExitCode.CONTEXT_STALE,
+      `origin's refs/pull/${prNumber}/head is ${local.localHead || 'missing'}, not the head gh reports (${headSha})`,
+    );
+  return local.diff;
+}
+
 /**
  * One `gh` call; a failure throws gh's own stderr (T14328), never a bare
  * "could not be read".
@@ -366,6 +420,13 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
           ? stderr.toString('utf-8')
           : ''
       ).trim() || (err instanceof Error ? err.message : String(err));
+    if (/\bHTTP 406\b/.test(said) && /\btoo_large\b/.test(said))
+      // @sync-invariant none:input-shape a PR diff over GitHub's limit is refused before anything is written
+      throw new CleoError(
+        ExitCode.DEPENDENCY_ERROR,
+        `gh ${args.slice(0, 3).join(' ')} failed: GitHub does not serve a diff this large: ${said}`,
+        { codeName: PR_DIFF_TOO_LARGE, fix: TOO_LARGE_FIX, cause: err },
+      );
     // @sync-invariant none:input-shape a PR gh cannot read is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `gh ${args.slice(0, 3).join(' ')} failed: ${said}`, {
       fix: 'Check `gh auth status` and that the PR number belongs to this repository.',
@@ -376,9 +437,11 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
 /**
  * {@link ReviewDeps} over a `gh` runner (T14328): `gh pr view` and
  * `gh pr diff`, the diff verbatim (`--allow-escape-sequences`, no colour), so
- * a diff carrying terminal escapes in its content is read, not refused.
+ * a diff carrying terminal escapes in its content is read, not refused. A diff
+ * GitHub refuses as too large is read from local git instead (T15609).
  *
  * @param run - The `gh` runner (tests inject one).
+ * @param git - The `git` runner (tests inject one).
  * @returns The deps.
  * @task T14328
  */
@@ -397,11 +460,16 @@ export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps
       return gh(run, ['pr', 'view', String(prNumber), '--json', 'body', '-q', '.body'], cwd);
     },
     async prDiff(cwd, prNumber) {
-      return gh(
-        run,
-        ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
-        cwd,
-      );
+      try {
+        return gh(
+          run,
+          ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
+          cwd,
+        );
+      } catch (err) {
+        if (!(err instanceof CleoError) || err.codeName !== PR_DIFF_TOO_LARGE) throw err;
+        return tooLargePrDiff(run, cwd, prNumber, git);
+      }
     },
     async prPatchIds(cwd, prNumber, shas) {
       const base = gh(

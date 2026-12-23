@@ -287,6 +287,69 @@ export function fetchPrRefs(
   }
 }
 
+/** A PR's diff as local git reads it ({@link localPrDiff}). */
+export interface LocalPrDiff {
+  /** What `origin`'s `refs/pull/<n>/head` points at. */
+  localHead: string;
+  /** The three-dot diff, or null when `localHead` is not the head asked for. */
+  diff: string | null;
+}
+
+/**
+ * A PR's three-dot diff from local git, shaped as `gh pr diff` prints it (T15609): renames
+ * detected, blob ids abbreviated. GitHub refuses a diff over 20,000 lines; git has no limit. The
+ * base and head are fetched only when this clone lacks them.
+ *
+ * @param cwd - A work tree of the repository.
+ * @param prNumber - The PR.
+ * @param pr - The base branch and the base and head shas GitHub reports for the PR.
+ * @param run - The `git` runner (tests inject one).
+ * @returns The head `origin` serves for the PR, and the diff when it is `pr.headSha`.
+ * @throws When git cannot reach `origin`, lacks a commit or finds no merge base.
+ * @task T15609
+ */
+export function localPrDiff(
+  cwd: string,
+  prNumber: number,
+  pr: { base: string; baseSha: string; headSha: string },
+  run: GitRunner = gitSync,
+): LocalPrDiff {
+  const ref = 'refs/pull/' + prNumber + '/head';
+  const localHead = run(['ls-remote', 'origin', ref], cwd).split(/\s/)[0] ?? '';
+  if (localHead !== pr.headSha) return { localHead, diff: null };
+  const mergeBase = (): string => run(['merge-base', pr.baseSha, pr.headSha], cwd).trim();
+  let from: string;
+  try {
+    from = mergeBase();
+  } catch {
+    fetchPrRefs(cwd, pr.base, prNumber, run);
+    from = mergeBase();
+  }
+  const diff = run(
+    [
+      ...DIFF_CONFIG,
+      // Git's defaults, which GitHub diffs with, whatever this clone configures.
+      '-c',
+      'core.quotePath=true',
+      '-c',
+      'diff.indentHeuristic=true',
+      '-c',
+      'diff.renameLimit=1000',
+      'diff',
+      '-U3',
+      ...DIFF_FLAGS,
+      '--find-renames',
+      '-O/dev/null',
+      '--submodule=short',
+      from,
+      pr.headSha,
+    ],
+    cwd,
+  );
+  // The runner reads bytes as latin1; gh's diff is read as UTF-8.
+  return { localHead, diff: Buffer.from(diff, 'latin1').toString('utf-8') };
+}
+
 /**
  * Every verdict reading on `headSha` that was carried from an older head (T14908), per criterion in
  * the order recorded, so a carried verdict that decides the outcome (a carried unmet that still
