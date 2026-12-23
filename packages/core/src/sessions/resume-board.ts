@@ -1034,7 +1034,7 @@ export async function readResumeLead(
           fix: 'Reconcile the live PR queue and holds before saving a new action.',
         },
       );
-      return fit(conflict) ?? result;
+      return fit(conflict) ?? incomplete();
     }
   }
   const complete = fit(typed);
@@ -1078,8 +1078,10 @@ export async function readResumeLead(
   return (
     fit(typed) ??
     fit(
-      // @sync-invariant none:local-only The local reply budget cannot fit a second copy.
-      engineError('E_VALIDATION', 'Handoff too large.', { fix: 'Shorten the latest lead notes.' }),
+      // @sync-invariant none:local-only The passive read can omit the full diagnostic too.
+      engineError('E_VALIDATION', 'Read lead notes.', {
+        fix: continuation ? `cleo show ${continuation} --recent-notes 1` : 'Review all root notes.',
+      }),
     ) ??
     incomplete()
   );

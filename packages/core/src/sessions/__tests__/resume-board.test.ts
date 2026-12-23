@@ -1426,6 +1426,30 @@ describe('project anchors beyond recent sessions', () => {
           expect(conflict.handoff).not.toHaveProperty('data');
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
         }
+        // Leave room for the notes and hold IDs, but not a conflict cursor.
+        note('T9003', 'HOLD');
+        feed([row]);
+        const conflict = await live();
+        const withoutCursor = {
+          ...conflict,
+          roots: conflict.roots.map((item) => ({ ...item, title: undefined })),
+          openPrHeads: undefined,
+          prCheck: { ...conflict.prCheck, headsOmitted: true },
+          recheckCursor: null,
+        };
+        const hold = 'HOLD' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(withoutCursor)));
+        note('T9003', hold);
+        feed([row]);
+        const tight = await live();
+        expect(tight.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
+        expect(tight.roots[2]?.note).toBe(hold);
+        expect(tight.recheckCursor).toBeNull();
+        expect(tight.leadTransfer).toMatchObject({
+          authorized: false,
+          reviewHoldsOn: ['T9001', 'T9002', 'T9003'],
+        });
+        expect(Buffer.byteLength(JSON.stringify(tight))).toBeLessThanOrEqual(8192);
+        note('T9003');
         note('T9001', 'Merge #430 now');
         feed([]);
         const historical = await live();
@@ -2140,6 +2164,17 @@ describe('project anchors beyond recent sessions', () => {
         /cleo update|cleo review link|--checkpoint/,
       );
       expect(board.roots[1]?.note).toBe('Review #430 before #401.');
+      // Go just one byte over with the full diagnostic and no optional titles.
+      const bare = { ...board, roots: board.roots.map((item) => ({ ...item, title: undefined })) };
+      const longer =
+        board.roots[1]!.note! + 'x'.repeat(8193 - Buffer.byteLength(JSON.stringify(bare)));
+      note('T9002', longer);
+      const tight = await refused();
+      expect(tight.roots[1]?.note).toBe(longer);
+      expect(tight.handoff).toMatchObject({
+        error: { fix: expect.stringContaining('cleo show T9001 --recent-notes 1') },
+      });
+      expect(JSON.stringify(tight.handoff)).not.toMatch(/shorten|too large|cleo update/i);
     });
 
     it.each([
