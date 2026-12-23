@@ -346,11 +346,18 @@ describe('T15342: verify ownership before offering a restart', () => {
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
   });
-  it('does not infer that a missing holder stopped when the lease lapsed', async () => {
+  it.each([
+    PAST,
+    FUTURE,
+  ])('pauses a missing holder regardless of lease expiry %s', async (lease) => {
     const db = getNativeTasksDb(root)!;
-    db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_missing' WHERE id='T9002'").run();
+    db.prepare(
+      "UPDATE tasks_tasks SET claimed_by_session='ses_missing', lease_expires_at=? WHERE id='T9002'",
+    ).run(lease);
     const board = await computeResumeBoard(root, options);
+    expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
     expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
       pauseReason: 'holder-unverified',
       spawn: null,
     });
