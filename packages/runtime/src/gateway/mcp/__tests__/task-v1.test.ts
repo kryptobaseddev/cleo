@@ -2122,6 +2122,112 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
     }
   });
 
+  it('preserves holder progress, block and review when a later decompose keeps the epoch', () => {
+    const claimRequest = request('tasks', 'claim', { taskId: 'T100' });
+    const claimFact = projectTaskV1Result(
+      claimRequest,
+      response(claimRequest, {
+        claim: {
+          agentId: 'worker@host-a',
+          sessionId: 'ses-worker',
+          leaseExpiresAt: '2099-01-01T01:00:00.000Z',
+          epoch: 1,
+        },
+      }),
+      1,
+    );
+    const batchRequest = request('tasks', 'add-batch', {
+      defaultParent: 'T100',
+      tasks: [{ title: 'child', acceptance: [] }],
+      expectedEpoch: 1,
+    });
+    const decomposeFact = projectTaskV1Result(
+      batchRequest,
+      response(batchRequest, { tasks: [{ task: { id: 'T101' } }] }),
+      2,
+    );
+    if (!claimFact || !decomposeFact) throw new Error('task facts did not project');
+    const authority = agentmbx.taskActor(
+      {
+        from: 'cleo-rpc@macbook',
+        sig: { host: 'macbook', key: 'authority-key', value: 'signed' },
+        meta: { sender_verification: 'leased' },
+      },
+      { senderVerified: true },
+    );
+    const worker = agentmbx.taskActor(
+      {
+        from: 'worker@host-a',
+        sig: { host: 'host-a', key: 'worker-key', value: 'signed' },
+        meta: { sender_verification: 'leased' },
+      },
+      { senderVerified: true },
+    );
+    const facts = [
+      { id: 'claim', actor: authority, task: agentmbx.buildTaskMetadata(claimFact).task },
+      {
+        id: 'progress',
+        actor: worker,
+        task: agentmbx.buildTaskMetadata({
+          op: 'progress',
+          stage: 'applied',
+          task: 'T100',
+          seq: 1,
+          epoch: 1,
+          state: 'testing',
+          pct: 40,
+        }).task,
+      },
+      {
+        id: 'block',
+        actor: worker,
+        task: agentmbx.buildTaskMetadata({
+          op: 'block',
+          stage: 'applied',
+          task: 'T100',
+          seq: 2,
+          epoch: 1,
+          blocked_by: ['T99'],
+          needs: 'agent',
+        }).task,
+      },
+      {
+        id: 'review',
+        actor: worker,
+        task: agentmbx.buildTaskMetadata({
+          op: 'review_request',
+          stage: 'applied',
+          task: 'T100',
+          seq: 3,
+          epoch: 1,
+          pr: 7,
+          head: 'a'.repeat(40),
+          acs: ['AC1'],
+        }).task,
+      },
+      { id: 'decompose', actor: authority, task: agentmbx.buildTaskMetadata(decomposeFact).task },
+    ].map((fact, index) => ({
+      ...fact,
+      ts: new Date(Date.UTC(2026, 11, 22, 0, index)).toISOString(),
+    }));
+    for (const order of [facts, [...facts].reverse()]) {
+      const view = agentmbx.reduceTaskEvents('T100', order, {
+        isAuthority: (actor) => actor.host_key === 'authority-key',
+      });
+      expect(view).toMatchObject({
+        epoch: 1,
+        holder: { agent: 'worker@host-a', epoch: 1 },
+        state: 'testing',
+        pct: 40,
+        blocked: { by: ['T99'], needs: 'agent' },
+        child_ids: ['T101'],
+        conflicts: [],
+        ignored: [],
+      });
+      expect(view.reviews).toMatchObject([{ pr: 7, acs: ['AC1'], by: 'worker@host-a' }]);
+    }
+  });
+
   it('does not project dry-run mutations as applied task facts', () => {
     const update = request('tasks', 'update', { taskId: 'T100', status: 'blocked', dryRun: true });
     expect(
