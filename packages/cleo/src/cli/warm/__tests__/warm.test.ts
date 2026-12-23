@@ -274,6 +274,40 @@ describe('warm CLI daemon (T15090)', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('passes only exact lead reads to the daemon and keeps the caller context', async () => {
+    const lead = ['session', 'board', '--lead'];
+    const cursor = ['--cursor', `lead.${'aB9-_'.repeat(8)}abc`];
+    for (const offline of [[], ['--no-mbx']]) {
+      for (const recheck of [[], cursor]) {
+        const argv = [...lead, ...offline, ...recheck];
+        expect(await client(argv).code).toBe(0);
+        expect(seen.at(-1)).toMatchObject({ argv, cwd: project, marker: 'caller' });
+      }
+    }
+    expect(seen).toHaveLength(4);
+  });
+
+  it('keeps other session operations, ambiguous flags and invalid cursors direct', async () => {
+    const lead = ['session', 'board', '--lead'];
+    for (const argv of [
+      ['session', 'start'],
+      ['session', 'end'],
+      ['session', 'resume', '--lead'],
+      ['session', 'board'],
+      ...['--workers', '--jobs', '--prs', '--help', '--cursor', '--lead'].map((arg) => [
+        ...lead,
+        arg,
+      ]),
+      [...lead, '--no-mbx', '--no-mbx'],
+      [...lead, '--cursor', 'lead.short'],
+      [...lead, '--cursor', `lead.${'!'.repeat(43)}`],
+      [...lead, '--cursor', `lead.${'x'.repeat(43)}`, '--no-mbx'],
+    ]) {
+      expect(await client(argv).code, argv.join(' ')).toBeNull();
+    }
+    expect(seen).toHaveLength(0);
+  });
+
   it('falls back without contacting the daemon for verbs it does not serve', async () => {
     expect(await client(['update', 'T1']).code).toBeNull();
     expect(await client(['show', 'T1', '--help']).code).toBeNull();

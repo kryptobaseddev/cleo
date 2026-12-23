@@ -28,14 +28,22 @@ import type {
 } from '@cleocode/contracts';
 import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
-import type { MbxRunResult } from '../orchestrate/agentmbx.js';
+import type { MbxRunResult, MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { atomicWrite } from '../store/atomic.js';
 
 /** One short-lived, private PR snapshot per project. Mailbox access must be checked live. */
 export function resumePrCache(projectRoot: string, scope: readonly (string | undefined)[]) {
+  return resumeSnapshotCache(projectRoot, scope, 'prs');
+}
+
+function resumeSnapshotCache(
+  projectRoot: string,
+  scope: readonly (string | undefined)[],
+  kind: 'prs' | 'stuck-agents',
+) {
   const digest = (keys: readonly (string | undefined)[]) =>
     createHash('sha256').update(JSON.stringify(keys)).digest('hex');
-  const file = join(getCleoPlatformPaths().cache, 'resume', digest([projectRoot, 'prs']) + '.json');
+  const file = join(getCleoPlatformPaths().cache, 'resume', digest([projectRoot, kind]) + '.json');
   const key = digest(scope);
   let capturedAt: number | undefined;
   return {
@@ -43,7 +51,12 @@ export function resumePrCache(projectRoot: string, scope: readonly (string | und
       try {
         const { at, value, identity } = JSON.parse(await readFile(file, 'utf8'));
         const age = Date.now() - at;
-        if (identity === key && age >= 0 && age < 30_000 && typeof value === 'string') {
+        if (
+          identity === key &&
+          age >= 0 &&
+          age < (kind === 'prs' ? 30_000 : 10_000) &&
+          typeof value === 'string'
+        ) {
           const decoded = decode(value);
           if (decoded !== undefined) capturedAt = at;
           return decoded;
@@ -60,6 +73,49 @@ export function resumePrCache(projectRoot: string, scope: readonly (string | und
       }).catch(() => undefined);
     },
   };
+}
+
+/** Only the project advisory crosses processes. Never store access evidence, leases or message text. */
+export async function briefingStuckAgents(projectRoot: string) {
+  const { listStuckAgents, resolveAgentMbxBin, MBX_NAME } = await import(
+    '../orchestrate/agentmbx.js'
+  );
+  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return listStuckAgents(projectRoot);
+  const scope = [
+    await mbxBinaryIdentity(resolveAgentMbxBin()),
+    process.env['HOME'],
+    process.env['MBX_HOME'],
+    process.env['MBX_HOST'],
+  ];
+  const cache = resumeSnapshotCache(projectRoot, scope, 'stuck-agents');
+  const previous = await cache.read((raw) => {
+    const rows: unknown = JSON.parse(raw);
+    if (!Array.isArray(rows) || rows.length > 100) return;
+    const alerts: MbxStuckAgent[] = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') return;
+      const { name, harness, quietMinutes, unackedMail, failedWakes, idle } = row;
+      if (
+        typeof name !== 'string' ||
+        !MBX_NAME.test(name) ||
+        typeof harness !== 'string' ||
+        !/^[a-z0-9_-]{1,64}$/.test(harness) ||
+        ![unackedMail, failedWakes, quietMinutes ?? 0].every(
+          (n) => Number.isSafeInteger(n) && n >= 0,
+        ) ||
+        quietMinutes === undefined ||
+        (idle !== undefined && idle !== true)
+      )
+        return;
+      alerts.push({ name, harness, quietMinutes, unackedMail, failedWakes, ...(idle && { idle }) });
+    }
+    return alerts;
+  });
+  if (previous) return { ok: true as const, value: previous };
+  const fresh = await listStuckAgents(projectRoot);
+  if (fresh.ok && !fresh.partial && fresh.value.length <= 100)
+    await cache.write(JSON.stringify(fresh.value));
+  return fresh;
 }
 
 /** Longest intent line kept. */

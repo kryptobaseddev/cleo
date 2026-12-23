@@ -2577,7 +2577,7 @@ export type QueryMemoryFindData = {
          */
         lessons?: boolean;
         /**
-         * Include project full-text fallback matches after stronger matches, marked partial
+         * Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.
          */
         includePartial?: boolean;
         /**
@@ -12011,7 +12011,7 @@ export type QueryNexusTopEntriesResponse = QueryNexusTopEntriesResponses[keyof Q
 export type QueryNexusImpactData = {
     body: {
         /**
-         * Symbol name to analyze (case-insensitive substring match)
+         * Qualified symbol ID, exact name or case-insensitive substring
          */
         symbol: string;
         /**
@@ -12026,6 +12026,22 @@ export type QueryNexusImpactData = {
          * Override project ID (default: auto-detected from cwd)
          */
         projectId?: string;
+        /**
+         * Return all coverage reasons instead of a sample
+         */
+        coverageDetail?: boolean;
+        /**
+         * Read the existing graph without refreshing it
+         */
+        noRefresh?: boolean;
+        /**
+         * Allow an answer from a stale graph
+         */
+        allowStale?: boolean;
+        /**
+         * Refuse stale results with E_NEXUS_INDEX_STALE
+         */
+        requireFresh?: boolean;
     };
     path?: never;
     query?: never;

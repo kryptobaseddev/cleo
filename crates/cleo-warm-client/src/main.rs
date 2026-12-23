@@ -343,6 +343,34 @@ fn offline(arg: &str) -> Option<String> {
     }
 }
 
+/// Only the passive lead view is eligible within the session family (T15594).
+/// Match bin/warm-commands.js, including the fixed-size base64url digest.
+#[cfg(unix)]
+fn is_warm_lead_read(args: &[String]) -> bool {
+    let [verb, board, lead, rest @ ..] = args else {
+        return false;
+    };
+    if verb != "session" || board != "board" || lead != "--lead" {
+        return false;
+    }
+    let rest = match rest {
+        [flag, tail @ ..] if flag == "--no-mbx" => tail,
+        _ => rest,
+    };
+    match rest {
+        [] => true,
+        [flag, cursor] if flag == "--cursor" => {
+            cursor.strip_prefix("lead.").is_some_and(|digest| {
+                digest.len() == 43
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Run the command through the daemon; None means "use the direct path".
 #[cfg(unix)]
 fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
@@ -353,7 +381,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         return None;
     }
     let verb = args.first()?;
-    if !WARM_COMMANDS.contains(&verb.as_str())
+    if (!WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
         || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
     {
         return None;

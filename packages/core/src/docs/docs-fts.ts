@@ -72,7 +72,7 @@ interface StoreDoc {
 }
 
 /** Whether an attachment's JSON describes text the index should read. */
-function isTextAttachment(attachmentJson: string): boolean {
+export function isTextAttachment(attachmentJson: string): boolean {
   let parsed: { kind?: unknown; mime?: unknown };
   try {
     parsed = JSON.parse(attachmentJson) as { kind?: unknown; mime?: unknown };

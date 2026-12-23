@@ -2986,7 +2986,7 @@ export const queryNexusTopEntries = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * nexus.impact (query) — BFS blast radius for a symbol with optional reasons[] path-strings when why=true
+ * Find upstream callers of a symbol and report graph coverage. Stale indexes may refresh.
  */
 export const queryNexusImpact = <ThrowOnError extends boolean = false>(options: Options<QueryNexusImpactData, ThrowOnError>): RequestResult<QueryNexusImpactResponses, unknown, ThrowOnError> => (options.client ?? client).post<QueryNexusImpactResponses, unknown, ThrowOnError>({
     url: '/v1/nexus/impact',
