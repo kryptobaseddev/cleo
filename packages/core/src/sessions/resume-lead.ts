@@ -197,7 +197,7 @@ async function linkedSource(
 
 function targetFix(pr?: number) {
   return pr === undefined
-    ? 'Omit PR references for a task checkpoint.'
+    ? 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.'
     : `Name only PR #${pr}. Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
 }
 
@@ -206,14 +206,18 @@ function targetFix(pr?: number) {
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
   const text = action.replace(
-    /\b(?:T|SG-?|E)\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[\w.-]+)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
-    ' ',
+    /\bT\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    // Explicit references keep their digits even when they look like
+    // a version, date or short revision (for example #431.0 or #4310000).
+    (token, index: number) =>
+      /(?:#|\bprs?[\s:-]*|\bpulls?\/)\s*$/i.test(action.slice(0, index)) ? token : ' ',
   );
-  if (pr === undefined && !/\bprs?\b|\bpr(?=\d)|#|\bpull(?:\/| requests?\b)/i.test(text)) return;
   for (const [digits] of text.matchAll(/\d+/g)) {
     if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
   }
-  if (/(?:^|[^\w-])(?:-R|--repo\b)|\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
+  // No authenticated repository binding is available in a historical preview.
+  // Treat repository overrides and qualified targets as unverifiable.
+  if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(action))
     return prefix + ' Cannot verify the repository.';
   return undefined;
 }
