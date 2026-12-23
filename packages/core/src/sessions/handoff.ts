@@ -658,6 +658,19 @@ export async function aggregateProjectHandoff(
     sessionsRead++;
     let key = workstreamKey(session, handoff);
     const nextAction = hint ?? continuation?.nextActions[0] ?? null;
+    const current = byKey.get(key);
+    // Activity can be newer without superseding an instruction on this key.
+    // Reinsert at the older row's true chronological position.
+    if (
+      current &&
+      !current.note &&
+      !current.nextAction &&
+      !current.continuation?.blockers.length &&
+      (note || nextAction || continuation?.blockers.length)
+    ) {
+      byKey.delete(key);
+      taskHeads.delete(key);
+    }
     if (key.startsWith('task:')) {
       // Keep the newest task key. Labels and the scope's chronological chain
       // cannot establish that a different session superseded this one (T14961).
@@ -705,7 +718,7 @@ export async function aggregateProjectHandoff(
     nextSuggested: union((w) => w.nextSuggested),
     openBlockers: union((w) => w.openBlockers),
     sessionsRead,
-    truncated: truncated || byKey.size > workstreams.length,
+    truncated: truncated || sessionsRead > workstreams.length,
   };
 }
 

@@ -307,6 +307,56 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       );
     };
 
+    it('preserves epic instructions and an unattributed task hold through newer activity', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;
+      const plan = { nextActions: ['Read reviews'], blockers: ['Wait for CI'] };
+      const hold = 'HOLD for approval';
+      for (const row of [
+        closed(0, { orphan: undefined, continuation: plan }, { scope }),
+        closed(1, { lastTask: 'T990', note: hold, orphan: undefined, continuation: undefined }),
+        closed(2, {}, { scope }),
+        closed(3, { lastTask: 'T990' }),
+      ])
+        await accessor.upsertSingleSession(row);
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const data of [board.projectHandoff, (await computeBriefing(root)).projectHandoff]) {
+        expect(data?.workstreams).toContainEqual(
+          expect.objectContaining({
+            sessionId: 'ses_event0',
+            key: 'epic:T900',
+            continuation: expect.objectContaining(plan),
+          }),
+        );
+        expect(data?.workstreams).toContainEqual(
+          expect.objectContaining({ sessionId: 'ses_event1', note: hold }),
+        );
+        expect(data?.truncated).toBe(true);
+      }
+    });
+
+    it('reserves the newest written hold in a capped section before filling it with actions', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 19; i++) {
+        await accessor.upsertSingleSession(
+          closed(i, {
+            orphan: undefined,
+            continuation: { nextActions: ['a'.repeat(200)] },
+          }),
+        );
+      }
+      const note = 'HOLD' + 'x'.repeat(796);
+      await accessor.upsertSingleSession(
+        closed(20, { note, orphan: undefined, continuation: undefined }),
+      );
+      const section = await readBriefingRecoverySection(root, 'projectHandoff', {
+        tokenBound: 1500,
+      });
+      expect(section.truncated).toBe(true);
+      expect(JSON.parse(section.content!).workstreams[0]?.note).toBe(note);
+      expect(Buffer.byteLength(section.content!)).toBeLessThanOrEqual(6000);
+    });
+
     it('retains the latest plain note ahead of older actions even after automatic closures', async () => {
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 21; i++) {

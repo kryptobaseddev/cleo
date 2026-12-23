@@ -182,7 +182,10 @@ async function fitHandoff(
     if (workstreams.length > kept.length) kept.push(row);
   }
   // Never split an instruction, even when a single value exceeds the entire cap.
+  const newestNote = kept.findIndex((row) => row.note?.trim());
   for (const key of ['blockers', 'nextActions', 'refs', 'prHeads'] as const) {
+    if (key === 'nextActions' && newestNote !== -1)
+      offer(newestNote, { note: kept[newestNote]?.note });
     kept.forEach((row, i) => {
       const first = row.continuation?.[key]?.[0];
       if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
