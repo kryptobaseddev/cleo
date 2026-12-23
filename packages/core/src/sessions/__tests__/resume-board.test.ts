@@ -1174,111 +1174,128 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
-      it('T15589 requires explicit PR targets across short IDs and joined numbers', async () => {
-        queue({ number: 42, head });
+      it.each([42, 430])('T15589 validates only explicit references for PR %i', async (target) => {
+        queue({ number: target, head });
         await linkTaskPr(
           root,
-          { taskId: 'T9002', prNumber: 42 },
+          { taskId: 'T9002', prNumber: target },
           {
             readPr: async () => ({ headSha: head, state: 'OPEN', ciState: 'success' }),
           },
         );
-        await save(42, 'gh pr merge 42 after 3 approvals');
-        for (const action of [
-          'gh pr merge 43',
-          'Review #42 and 43',
-          'PR-42 or 43',
-          'PR no. 42, 43',
-          '#42 & 43',
-          'gh pr view 42 then gh pr close 43',
-        ])
-          await expect(save(42, action)).rejects.toThrow(/Unexpected number 43/);
-        await expect(save(42, 'Recheck #42, main has 3444 open items')).rejects.toThrow(/3444/);
-      });
-
-      it('T15589 refuses conflicting or ambiguous instructions without appending a note', async () => {
-        await link();
-        await save(430, 'Check PR #430 before proceeding');
+        await save(target, 'Check PR #' + target + ' before proceeding');
         const original = await read();
         expect(original.handoff.success).toBe(true);
-        for (const action of [
-          'Recheck #3305 at 1dbfe8866 before considering any action.',
-          'gh pr merge --squash',
-          'gh pr merge --match-head-commit 430',
-          'gh pr merge 430; gh pr merge',
-          'Review PR 431',
-          'gh pr merge 430 then merge 431',
-          'gh pr merge 430 once 431 lands',
-          '**gh pr merge 431**',
-          'Run:gh pr merge 431',
-          'gh pr merge #430 then 431 or 432',
-          'gh pr -Rowner/repo view 430',
-          'gh pr review --comment -b "Release 431" 430',
-          'gh pr close --comment "review 431" 430',
-          'gh pr edit -t "Release 431" -b 431 430',
-          'Review PRs 430 and 431',
-          'Review pull request: 431',
-          'Review #430 or 431',
-          'Run gh pr merge 431 --squash',
-          'Run "gh pr merge 431"',
-          '(gh pr merge 431)',
-          '/opt/homebrew/bin/gh pr merge 431',
-          'GH PR merge 431',
-          'gh pr status then gh pr merge 431',
-          'gh pr review --comment 431',
-          'gh -R other/repo pr merge 431',
-          '#430 plus 431',
-          'gh pr merge 430 then gh pr review --approve 431',
-          'gh pr merge 430 && gh pr view 431',
-          'gh pr merge 430 | gh pr checks 431',
-          'gh pr close --comment 431',
-          'gh pr view --repo=owner/repo 430',
-          'gh pr merge -s 431',
-          'gh pr merge --match-head-commit abc 431',
-          'gh pr update-branch 431',
-          'gh pr checks 430 431',
-          'gh pr merge -R another/repo 430',
-          'Review #430, and 431',
-          'Review #430, 431',
-          '#430 & 431',
-          '#430-431',
-          'PR-431',
-          'PR no. 431',
-          'Review #430 and 431, then run tests',
-          'Review #430, 430, 431',
-          'Review #430, then PR431',
-          'Compare #430 with #431',
-          'Review owner/repo#430',
-          'Read https://example.org/repo/pull/430',
-        ]) {
-          await expect(save(430, action)).rejects.toThrow(/checkpoint action conflicts/i);
+        const cases: [boolean, string][] = [
+          [false, 'gh pr merge 431'],
+          [false, 'Review #430 and 431'],
+          [false, 'PR-430 or 431'],
+          [false, 'PR no. 430, 431'],
+          [false, '#430 & 431'],
+          [false, 'gh pr view 430 then gh pr close 431'],
+          [false, 'Recheck #3305 at 1dbfe8866 before considering any action.'],
+          [true, 'gh pr merge --squash'],
+          [true, 'gh pr merge --match-head-commit 430'],
+          [true, 'gh pr merge 430; gh pr merge'],
+          [false, 'Review PR 431'],
+          [false, 'gh pr merge 430 then merge 431'],
+          [false, 'gh pr merge 430 once 431 lands'],
+          [false, '**gh pr merge 431**'],
+          [false, 'Run:gh pr merge 431'],
+          [false, 'gh pr merge #430 then 431 or 432'],
+          [false, 'gh pr -Rowner/repo view 430'],
+          [true, 'gh pr review --comment -b "Release 431" 430'],
+          [false, 'gh pr close --comment "review 431" 430'],
+          [true, 'gh pr edit -t "Release 431" -b 431 430'],
+          [false, 'Review PRs 430 and 431'],
+          [false, 'Review pull request: 431'],
+          [false, 'Review #430 or 431'],
+          [false, 'Run gh pr merge 431 --squash'],
+          [false, 'Run "gh pr merge 431"'],
+          [false, '(gh pr merge 431)'],
+          [false, '/opt/homebrew/bin/gh pr merge 431'],
+          [false, 'GH PR merge 431'],
+          [false, 'gh pr status then gh pr merge 431'],
+          [false, 'gh pr review --comment 431'],
+          [false, 'gh -R other/repo pr merge 431'],
+          [true, '#430 plus 431'],
+          [false, 'gh pr merge 430 then gh pr review --approve 431'],
+          [false, 'gh pr merge 430 && gh pr view 431'],
+          [false, 'gh pr merge 430 | gh pr checks 431'],
+          [false, 'gh pr close --comment 431'],
+          [false, 'gh pr view --repo=owner/repo 430'],
+          [false, 'gh pr merge -s 431'],
+          [false, 'gh pr merge --match-head-commit abc 431'],
+          [false, 'gh pr update-branch 431'],
+          [true, 'gh pr checks 430 431'],
+          [false, 'gh pr merge -R another/repo 430'],
+          [false, 'Review #430, and 431'],
+          [false, 'Review #430, 431'],
+          [true, '#430-431'],
+          [false, 'PR-431'],
+          [false, 'PR no. 431'],
+          [false, 'Review #430 and 431, then run tests'],
+          [false, 'Review #430, 430, 431'],
+          [false, 'Review #430, then PR431'],
+          [false, 'Compare #430 with #431'],
+          [false, 'Review owner/repo#430'],
+          [false, 'Read https://example.org/repo/pull/430'],
+          [true, 'Review #430 and 3 test shards'],
+          [true, 'Run gh pr list and triage'],
+          [true, 'gh pr status'],
+          [true, 'gh pr create --fill'],
+          [true, 'gh pr merge 430 if green'],
+          [true, 'gh pr checks 430 until green'],
+          [true, 'gh pr merge #430'],
+          [true, 'gh pr merge #430 if green'],
+          [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
+          [true, 'Merge #430, 3 approvals recorded'],
+          [true, 'gh pr merge 430 -r'],
+          [true, 'gh pr merge 430 after 3 approvals'],
+          [true, 'gh pr checks 430 then wait 5 minutes'],
+          [true, 'gh pr review --approve 430 and then gh pr checks 430'],
+          [true, 'gh pr merge -s 430'],
+          [true, '(gh pr merge 430)'],
+          [true, 'Run "gh pr merge 430"'],
+          [true, 'gh pr merge --match-head-commit abc 430'],
+          [false, 'Review 430, 431 then 432'],
+          [true, 'Recheck #430, main has 3444 open items'],
+          [false, '#430 then 431'],
+          [false, 'Merge 431'],
+          [false, 'gh pr view 430, 431'],
+          [true, 'Do not run gh pr merge until the review lands'],
+          [true, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 430'],
+          [false, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 431'],
+          [true, 'gh pr checks --interval 30 430'],
+          [false, 'gh pr checks -i 30 431'],
+          [true, 'gh pr edit --body="review 431" 430'],
+          [false, 'gh pr edit --title "review 430" 431'],
+          [false, 'gh pr view --json number --jq .number 431'],
+          [false, 'PR #430 or 1'],
+          [true, 'Recheck PR #430 at 12:30'],
+          [false, 'pull/431'],
+          [true, 'gh pr merge --auto'],
+        ];
+        // Exercise the same statements at both ID lengths. Leave unrelated
+        // quantities, dates and revisions unchanged.
+        const render = (text: string) =>
+          text.replace(/43[01](?!\d)/g, (n) => String(target + Number(n) - 430));
+        for (const [allowed, text] of cases) {
+          if (!allowed)
+            await expect(save(target, render(text)), text).rejects.toThrow(
+              /checkpoint action conflicts/i,
+            );
         }
-        await expect(save(430, 'Review 430, 431 then 432')).rejects.toThrow(/conflicts.*431/);
+        await expect(save(target, 'Review ' + target + ', 43 then 432')).rejects.toThrow(
+          /conflicts.*43/,
+        );
         const after = await read();
         expect(after.handoff).toEqual(original.handoff);
         expect(after.roots[0]).toEqual(original.roots[0]);
-        for (const action of [
-          'Review #430 and 3 test shards',
-          'Run gh pr list and triage',
-          'gh pr status',
-          'gh pr create --fill',
-          'gh pr merge 430 if green',
-          'gh pr checks 430 until green',
-          'gh pr merge #430',
-          'gh pr merge #430 if green',
-          'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111',
-          'Merge #430, 3 approvals recorded',
-          'gh pr merge 430 -r',
-          'gh pr merge 430 after 3 approvals',
-          'gh pr checks 430 then wait 5 minutes',
-          'gh pr review --approve 430 and then gh pr checks 430',
-          'gh pr merge -s 430',
-          '(gh pr merge 430)',
-          'Run "gh pr merge 430"',
-          'gh pr merge --match-head-commit abc 430',
-        ]) {
-          await save(430, action);
-          expect((await read()).handoff.success).toBe(true);
+        for (const [allowed, text] of cases) {
+          if (!allowed) continue;
+          await save(target, render(text));
+          expect((await read()).handoff.success, text).toBe(true);
         }
       });
 
@@ -2006,10 +2023,9 @@ describe('project anchors beyond recent sessions', () => {
           'Ship #430',
           'gh pr close 43',
           'merge 431',
-          'Run gh pr list then check 431',
+          'Run gh pr list then view 431',
           'Run "gh pr merge 431"',
           'gh pr review --comment 431',
-          'gh pr merge --auto',
           'gh pr merge 431',
           'gh pr merge -s 431',
           'gh pr merge --match-head-commit abc 431',

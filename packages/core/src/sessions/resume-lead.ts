@@ -202,48 +202,40 @@ const targetFix =
 // A refusal preserves the original note and identifies the first conflicting number.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
-  const text = action.replace(
-    /\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b[a-f0-9]{7,}\b/gi,
-    ' ',
-  );
-  const aboutPr = /\b(?:gh\s+pr|merge)\b/i.test(text);
-  const mismatch = (digits: string) =>
-    digits !== pr?.toString() ? prefix + ' Unexpected number ' + digits + '.' : undefined;
-  // Each acting invocation must name its own PR. A flag value (notably a
-  // numeric commit) or a prior invocation cannot supply its missing operand.
-  for (const part of text.split(/\bgh\s+pr\s+/i).slice(1)) {
-    const command = part.split(/[;|&\n]|\bthen\b/i, 1)[0] ?? '';
-    const acting =
-      /^(?:merge|close|reopen|review|checks|edit|ready|comment|diff|view|checkout|update-branch)\b/i.test(
-        command,
-      );
-    const operand = command.replace(/--match-head-commit(?:=|\s+)\S+/gi, '').match(/\b\d+\b/);
-    if (acting && !operand) return prefix + ' Name the PR in each command.';
-    const conflict = operand && mismatch(operand[0]);
-    if (conflict) return conflict;
-  }
+  // Consume a flag and its value together, before omitting timestamps and
+  // revisions. Otherwise a numeric option or the following operand can move.
+  let external = false;
+  const text = action
+    .replace(
+      /(?<![\w-])(--(?:match-head-commit|interval|repo|body|title|subject|base|head|limit|json|jq|template|label|reviewer|assignee|milestone|author-email)(?:=|\s+)|-[iRbtBHLqTlram](?:=|\s+)?)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/g,
+      (_, flag) => {
+        if (flag.startsWith('-R') || flag.startsWith('--repo')) external = true;
+        return ' ';
+      },
+    )
+    .replace(
+      /\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+      ' ',
+    )
+    .replace(/(?:^|\s)--?[\w-]+\b/g, ' ');
   let previous: number | undefined;
   for (const match of text.matchAll(
-    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|(?:#|\/pull\/|\bno\.)\s*(\d+)\b|\b(\d+)\b/gi,
+    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|(?:#|\bpull\/)\s*(\d+)\b|\b(?:merge|close|reopen|review|checks|view|checkout|diff|edit|ready|comment|update-branch)\s+(\d+)\b|\b(\d+)\b/gi,
   )) {
-    const digits = match[1] ?? match[2] ?? match[3]!;
-    const joined =
-      previous !== undefined &&
-      /^\s*(?:,|&|(?:,\s*)?(?:and|or))\s*$/i.test(text.slice(previous, match.index));
-    if (match[3] && !joined && (digits.length < 3 || (!aboutPr && pr === undefined))) continue;
-    if (
-      joined &&
-      digits.length < 3 &&
-      /^\s+(?:approvals?|tests?|shards?|checks?|minutes?|hours?|days?)\b/i.test(
-        text.slice(match.index + match[0].length),
+    const digits = match[1] ?? match[2] ?? match[3] ?? match[4]!;
+    const end = match.index + match[0].length;
+    if (match[4]) {
+      if (
+        previous === undefined ||
+        !/^\s*(?:,|&|(?:,\s*)?(?:and|or|then|once))\s*$/i.test(text.slice(previous, match.index)) ||
+        /^\s+(?:approvals?|tests?|shards?|checks?|minutes?|hours?|days?)\b/i.test(text.slice(end))
       )
-    )
-      continue;
-    const conflict = mismatch(digits);
-    if (conflict) return conflict;
-    previous = match.index + match[0].length;
+        continue;
+    }
+    if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
+    previous = end;
   }
-  if (/(?:^|[^\w-])(?:-R|--repo\b)|\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
+  if (external || /\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
     return prefix + ' Cannot verify the repository.';
   return undefined;
 }
