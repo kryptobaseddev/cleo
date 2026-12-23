@@ -371,6 +371,35 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     expect(briefing).toEqual(original);
   });
 
+  it('T15585 keeps the earlier blocker when the first action costs 500 bytes', async () => {
+    const nextActions = ['a'.repeat(500), 'Report'];
+    const earlier = {
+      ...prior,
+      nextAction: 'Report',
+      continuation: { ...prior.continuation, nextActions },
+    };
+    const run = (padding: number) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, earlier] },
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+      });
+    const full = await run(0);
+    expect(full.view).toHaveProperty('historicalHandoff.nextActions', nextActions);
+    const limit = 8192 - size(full.data);
+    for (let extra = 100; extra <= 450; extra += 50) {
+      const { view } = await run(limit + extra);
+      expect(view).toMatchObject({
+        historicalHandoff: {
+          sessionId: prior.sessionId,
+          blockers: prior.continuation.blockers,
+          nextAction: 'Report',
+          nextActionCount: 2,
+        },
+      });
+    }
+  });
+
   it('T15585 keeps the actions and changes belonging to the earlier hold together', async () => {
     const held = {
       ...ordered,

@@ -200,7 +200,7 @@ async function noteWithheldRecovery(
   const preview = commands['projectHandoff']
     ? historicalHandoffPreview(original, record)
     : undefined;
-  const restoreChanges = () => {
+  const restoreChanges = (): undefined => {
     const latest = writtenInstructions(original, record);
     if (latest) {
       const previous = record['lastSession'];
@@ -244,13 +244,24 @@ async function noteWithheldRecovery(
   if (offer(preview)) return restoreChanges();
   // Never lose the earlier hold just because its associated plan is large.
   if ('nextAction' in preview && preview.nextActions?.length) {
-    const { nextAction: _hint, ...plan } = preview;
+    const { nextAction: hint, ...plan } = preview;
     if (offer(plan)) return restoreChanges();
-    const { authority, endedAt, sessionId, note, actionPrStatus, blockers } = preview;
-    const hold = { sessionId, note, actionPrStatus, nextAction: preview.nextActions[0], blockers };
-    if (!offer({ authority, endedAt, ...hold })) offer(hold);
+    const { authority, endedAt, sessionId, note, actionPrStatus, blockers, nextActions } = preview;
+    const hold = { sessionId, note, actionPrStatus, blockers };
+    // The saved hint can be much shorter than step one. Keep the blocker even
+    // when neither action fits. Never present one step as a complete plan.
+    const offerHold = (candidate: object) =>
+      offer({ authority, endedAt, ...candidate }) || offer(candidate);
+    const step = (nextAction: string) =>
+      offerHold({ ...hold, nextAction, nextActionCount: nextActions.length });
+    if (
+      !step(nextActions[0]) &&
+      !(typeof hint === 'string' && hint && hint !== nextActions[0] && step(hint))
+    ) {
+      offerHold(hold);
+    }
   }
-  restoreChanges();
+  return restoreChanges();
 }
 
 /**
