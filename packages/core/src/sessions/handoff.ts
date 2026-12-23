@@ -28,6 +28,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
+import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -35,7 +36,6 @@ import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
 import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
-import { retainedActionReceipt } from './action-truncation.js';
 import { getDecisionLog } from './decisions.js';
 
 const execFileAsync = promisify(execFile);
@@ -586,6 +586,12 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
+  const storedContinuation = (source: HandoffData | null) =>
+    normalizeContinuation(
+      source?.continuation,
+      undefined,
+      Array.isArray(source?.nextActionTruncation?.steps),
+    );
   const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
@@ -598,21 +604,24 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     rows: sessions.map((session) => {
       const handoff = readWindowHandoff(session);
       const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
-      const continuation = normalizeContinuation(
-        handoff?.continuation,
-        undefined,
-        Array.isArray(handoff?.nextActionTruncation?.steps),
-      );
+      const continuation = storedContinuation(handoff);
       // A partial primary handoff can coexist with richer debrief fields.
       const fallback =
         session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
+      const saved = continuation ?? storedContinuation(fallback);
+      // Receipt positions refer only to the stored list that supplied the actions.
+      const nextActionTruncation =
+        !continuation && saved?.nextActions.length
+          ? fallback?.nextActionTruncation
+          : handoff?.nextActionTruncation;
       return {
         session,
         handoff,
+        nextActionTruncation,
         note:
           note ??
           (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
-        continuation: continuation ?? normalizeContinuation(fallback?.continuation),
+        continuation: saved,
       };
     }),
   };
@@ -643,7 +652,7 @@ export async function aggregateProjectHandoff(
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   const taskHeads = new Map<string, Session>();
   let sessionsRead = 0;
-  for (const { session, handoff, note, continuation } of rows) {
+  for (const { session, handoff, note, continuation, nextActionTruncation } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     let key = workstreamKey(session, handoff);
@@ -678,7 +687,7 @@ export async function aggregateProjectHandoff(
       note,
       nextAction,
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
-      ...(handoff.nextActionTruncation && { nextActionTruncation: handoff.nextActionTruncation }),
+      ...(nextActionTruncation && { nextActionTruncation }),
       ...(continuation ? { continuation } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
