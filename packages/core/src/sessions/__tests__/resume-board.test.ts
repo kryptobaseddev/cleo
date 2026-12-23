@@ -815,6 +815,31 @@ it('recovers useful continuity beyond blank sessions from the same bounded hando
       )
       .map((r) => r.rows),
   ).toEqual([50, 1]);
+
+  const { getProjectHandoff } = await import('../handoff.js');
+  const briefing = await getProjectHandoff(root);
+  const head = expect.objectContaining({
+    sessionId: 'ses_window_43',
+    continuation: expect.objectContaining({ prHeads: ['#29@abc1234'] }),
+  });
+  expect(briefing.workstreams).toHaveLength(20);
+  expect(briefing.workstreams).toContainEqual(head);
+  expect(board.projectHandoff.workstreams).toHaveLength(10);
+  expect(board.projectHandoff.workstreams).toContainEqual(head);
+
+  // The same reference on an automatic closure cannot displace written work.
+  await accessor.upsertSingleSession({
+    ...session('ses_window_43', 'ended'),
+    endedAt,
+    handoffJson: JSON.stringify({
+      orphan: { reason: 'harness-gone', closedAt: endedAt, claims: [] },
+      continuation: { prHeads: ['#29@abc1234'] },
+    }),
+  });
+  const automatic = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(automatic.continuity.map((row) => row.id)).not.toContain('ses_window_43');
+  expect(automatic.projectHandoff.workstreams).not.toContainEqual(head);
+  expect((await getProjectHandoff(root)).workstreams).not.toContainEqual(head);
 });
 
 it('keeps just the most recent end marker if no session left a note or continuation (T15302)', async () => {

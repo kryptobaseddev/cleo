@@ -1889,7 +1889,7 @@ export async function readResumeJobs(
  */
 async function readContinuity(
   accessor: DataAccessor,
-  { rows }: Awaited<ReturnType<typeof readHandoffWindow>>,
+  { rows, latestPrSessionId }: Awaited<ReturnType<typeof readHandoffWindow>>,
 ): Promise<ResumeSessionNote[]> {
   const marker = (session: Session): ResumeSessionNote => ({
     id: session.id,
@@ -1901,7 +1901,6 @@ async function readContinuity(
   });
   const notes: ResumeSessionNote[] = [];
   const activity = new Map<string, ResumeSessionNote>();
-  let latestPr: ResumeSessionNote | undefined;
   for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
     if (!note && !continuation && !hint) continue;
     const entry: ResumeSessionNote = {
@@ -1930,12 +1929,10 @@ async function readContinuity(
       }
       activity.set(key, entry);
     }
-    if (!latestPr && continuation?.prHeads.length && !(handoff && 'orphan' in handoff)) {
-      latestPr = entry;
-    }
     notes.push(entry);
   }
   if (notes.length > 5) {
+    const latestPr = notes.find((entry) => entry.id === latestPrSessionId);
     const kept = new Set(prioritizeHandoffs([...notes], latestPr).slice(0, 5));
     return notes.filter((row) => kept.has(row));
   }
@@ -2549,6 +2546,7 @@ async function readResumeBoardSnapshot(
     projectHandoff.workstreams,
     RESUME_SECTION_LIMIT,
     'resume',
+    projectHandoff.workstreams.length ? (await handoffs).latestPrSessionId : undefined,
   );
   const cut = handoffCuts(projectHandoff.workstreams, workstreams, projectHandoff.cut);
   const sections: ResumeBoard['sections'] = {

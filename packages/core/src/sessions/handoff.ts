@@ -516,6 +516,7 @@ export function handoffCuts(
  * @param rows - The newest handoff per workstream, newest first.
  * @param limit - Maximum rows to retain.
  * @param view - The full section fills spare slots with original snapshots.
+ * @param latestPrSessionId - Most recent explicit PR evidence from the shared window.
  * @returns Original, unmodified rows in chronological order, newest first.
  * @internal
  */
@@ -523,6 +524,7 @@ export function selectHandoffWorkstreams(
   rows: ProjectHandoffWorkstream[],
   limit: number,
   view: 'full' | 'resume',
+  latestPrSessionId?: string,
 ): ProjectHandoffWorkstream[] {
   if (view === 'full' && rows.length <= limit) return rows;
   const work: ProjectHandoffWorkstream[] = [];
@@ -551,7 +553,10 @@ export function selectHandoffWorkstreams(
   }
   // A list of changes alone must not evict an older instruction or hold.
   if (work.length > limit) {
-    prioritizeHandoffs(work);
+    prioritizeHandoffs(
+      work,
+      work.find((row) => row.sessionId === latestPrSessionId),
+    );
     // The single-slot preview must still disclose a structured stop.
     if (limit === 1)
       work.sort(
@@ -646,7 +651,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
-  return {
+  const window = {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
     rows: sessions.map((session) => {
       const handoff = readWindowHandoff(session);
@@ -702,6 +707,14 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       };
     }),
   };
+  // All three previews rank the same explicit PR evidence, even after
+  // grouping sessions into workstreams. Automatic closures are not writers.
+  const latestPr = window.rows.find(
+    ({ continuation, handoff }) =>
+      continuation?.prHeads.length &&
+      !(handoff && typeof handoff === 'object' && 'orphan' in handoff),
+  );
+  return { ...window, latestPrSessionId: latestPr?.session.id };
 }
 
 /**
@@ -711,7 +724,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
  */
 export async function aggregateProjectHandoff(
   accessor: DataAccessor,
-  { full, rows }: HandoffWindow,
+  { full, rows, latestPrSessionId }: HandoffWindow,
   includeHistory = false,
 ): Promise<ProjectHandoff> {
   // A full window probes one row past it (keyset), so no read exceeds the
@@ -779,7 +792,12 @@ export async function aggregateProjectHandoff(
       Date.parse(b.endedAt) - Date.parse(a.endedAt) ||
       (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0),
   );
-  const workstreams = selectHandoffWorkstreams(ordered, PROJECT_HANDOFF_MAX_WORKSTREAMS, 'full');
+  const workstreams = selectHandoffWorkstreams(
+    ordered,
+    PROJECT_HANDOFF_MAX_WORKSTREAMS,
+    'full',
+    latestPrSessionId,
+  );
   const cut = handoffCuts(ordered, workstreams);
   const sessionsRead = history.length;
   const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
