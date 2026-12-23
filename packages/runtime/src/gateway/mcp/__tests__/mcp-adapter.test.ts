@@ -185,8 +185,13 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'mbx',
       'prs',
       'state',
+      'workers',
     ]);
     expect(tool?.inputSchema.properties.lead).toMatchObject({ type: 'boolean' });
+    expect(tool?.inputSchema.properties.workers).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('local Orca dispatches for this project'),
+    });
     const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
     expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
   });
