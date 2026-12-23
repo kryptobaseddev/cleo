@@ -207,17 +207,45 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
     ' ',
   );
   const aboutPr = /\b(?:gh\s+pr|merge)\b/i.test(text);
+  const mismatch = (digits: string) =>
+    digits !== pr?.toString() ? prefix + ' Unexpected number ' + digits + '.' : undefined;
+  // Each acting invocation must name its own PR. A flag value (notably a
+  // numeric commit) or a prior invocation cannot supply its missing operand.
+  for (const part of text.split(/\bgh\s+pr\s+/i).slice(1)) {
+    const command = part.split(/[;|&\n]|\bthen\b/i, 1)[0] ?? '';
+    const acting =
+      /^(?:merge|close|reopen|review|checks|edit|ready|comment|diff|view|checkout|update-branch)\b/i.test(
+        command,
+      );
+    const operand = command.replace(/--match-head-commit(?:=|\s+)\S+/gi, '').match(/\b\d+\b/);
+    if (acting && !operand) return prefix + ' Name the PR in each command.';
+    const conflict = operand && mismatch(operand[0]);
+    if (conflict) return conflict;
+  }
+  let previous: number | undefined;
   for (const match of text.matchAll(
-    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|\b(\d{3,})\b/gi,
+    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|(?:#|\/pull\/|\bno\.)\s*(\d+)\b|\b(\d+)\b/gi,
   )) {
-    const number = match[1] ?? match[2] ?? match[3];
-    if (pr === undefined && !aboutPr && match[3]) continue;
-    if (number !== pr?.toString()) return prefix + ' Unexpected number ' + number + '.';
+    const digits = match[1] ?? match[2] ?? match[3]!;
+    const joined =
+      previous !== undefined &&
+      /^\s*(?:,|&|(?:,\s*)?(?:and|or))\s*$/i.test(text.slice(previous, match.index));
+    if (match[3] && !joined && (digits.length < 3 || (!aboutPr && pr === undefined))) continue;
+    if (
+      joined &&
+      digits.length < 3 &&
+      /^\s+(?:approvals?|tests?|shards?|checks?|minutes?|hours?|days?)\b/i.test(
+        text.slice(match.index + match[0].length),
+      )
+    )
+      continue;
+    const conflict = mismatch(digits);
+    if (conflict) return conflict;
+    previous = match.index + match[0].length;
   }
   if (/(?:^|[^\w-])(?:-R|--repo\b)|\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
     return prefix + ' Cannot verify the repository.';
-  if (pr === undefined && /\bgh\s+pr\s+merge\b/i.test(text))
-    return prefix + ' Cannot merge on a task checkpoint.';
+  return undefined;
 }
 
 /** Prepare an ordinary task note from project evidence. No write or network. */

@@ -1174,6 +1174,28 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
+      it('T15589 requires explicit PR targets across short IDs and joined numbers', async () => {
+        queue({ number: 42, head });
+        await linkTaskPr(
+          root,
+          { taskId: 'T9002', prNumber: 42 },
+          {
+            readPr: async () => ({ headSha: head, state: 'OPEN', ciState: 'success' }),
+          },
+        );
+        await save(42, 'gh pr merge 42 after 3 approvals');
+        for (const action of [
+          'gh pr merge 43',
+          'Review #42 and 43',
+          'PR-42 or 43',
+          'PR no. 42, 43',
+          '#42 & 43',
+          'gh pr view 42 then gh pr close 43',
+        ])
+          await expect(save(42, action)).rejects.toThrow(/Unexpected number 43/);
+        await expect(save(42, 'Recheck #42, main has 3444 open items')).rejects.toThrow(/3444/);
+      });
+
       it('T15589 refuses conflicting or ambiguous instructions without appending a note', async () => {
         await link();
         await save(430, 'Check PR #430 before proceeding');
@@ -1181,6 +1203,9 @@ describe('project anchors beyond recent sessions', () => {
         expect(original.handoff.success).toBe(true);
         for (const action of [
           'Recheck #3305 at 1dbfe8866 before considering any action.',
+          'gh pr merge --squash',
+          'gh pr merge --match-head-commit 430',
+          'gh pr merge 430; gh pr merge',
           'Review PR 431',
           'gh pr merge 430 then merge 431',
           'gh pr merge 430 once 431 lands',
@@ -1242,9 +1267,6 @@ describe('project anchors beyond recent sessions', () => {
           'gh pr merge #430',
           'gh pr merge #430 if green',
           'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111',
-          'gh pr merge --squash',
-          'gh pr merge --match-head-commit 430',
-          'gh pr merge 430; gh pr merge',
           'Merge #430, 3 approvals recorded',
           'gh pr merge 430 -r',
           'gh pr merge 430 after 3 approvals',
@@ -1982,6 +2004,7 @@ describe('project anchors beyond recent sessions', () => {
         const { updateTask } = await import('../../tasks/update.js');
         for (const notes of [
           'Ship #430',
+          'gh pr close 43',
           'merge 431',
           'Run gh pr list then check 431',
           'Run "gh pr merge 431"',
