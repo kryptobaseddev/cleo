@@ -2303,12 +2303,18 @@ describe('project anchors beyond recent sessions', () => {
       );
       expect(board.roots[1]?.note).toBe('Review #430 before #401.');
       // Go just one byte over with the full diagnostic and no optional titles.
-      const bare = { ...board, roots: board.roots.map((item) => ({ ...item, title: undefined })) };
+      // The worker lookup is optional and gives way before any diagnostic.
+      const bare = {
+        ...board,
+        localOrca: undefined,
+        roots: board.roots.map((item) => ({ ...item, title: undefined })),
+      };
       const longer =
         board.roots[1]!.note! + 'x'.repeat(8193 - Buffer.byteLength(JSON.stringify(bare)));
       note('T9002', longer);
       const tight = await refused();
       expect(tight.roots[1]?.note).toBe(longer);
+      expect(tight).not.toHaveProperty('localOrca');
       expect(tight.handoff).toMatchObject({
         error: { fix: expect.stringContaining('cleo show T9001 --recent-notes 1') },
       });
@@ -2517,7 +2523,10 @@ describe('project anchors beyond recent sessions', () => {
     runner.mockReturnValue(async () => reply({ ...data, head: longHead }));
     const named = await readResumeLead(root);
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
-    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(named)) + 80);
+    // Measure from the incumbent and evidence alone. The optional worker
+    // lookup would otherwise absorb the padding before the repeated name.
+    const required = { ...named, localOrca: undefined };
+    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
       .run(JSON.stringify([hold]));
