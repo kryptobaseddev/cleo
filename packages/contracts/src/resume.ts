@@ -351,10 +351,12 @@ export interface ResumeTask {
   type: TaskType | null;
   /** Priority. */
   priority: TaskPriority;
-  /** Stored (derived) status. */
+  /** Lease-derived task status. Can remain active after its session ends. */
   status: TaskStatus;
-  /** Its state class. */
+  /** Board column, including holder state. Use this when reconciling summary.open. */
   stateClass: ResumeStateClass;
+  /** Same reason as the restart preview, including paused rows beyond its limit. */
+  pauseReason?: ResumeRespawn['reason'];
   /** Parent task. */
   parentId: string | null;
   /** Nearest epic ancestor. */
@@ -693,8 +695,8 @@ export interface ProjectHandoff {
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
  * checkpoint. These are local observations only. Recheck before use and
- * verify live authority, holds and PR status separately. When a linked
- * checkpoint would exceed the lead board budget, the continuation root
+ * verify live authority, holds and PR status separately. On a compact read
+ * or when a linked checkpoint exceeds the budget, the continuation root
  * can carry noteParts instead of a duplicate note. Its jsonPointer is
  * /handoff/data within the board. The exact note is the prefix followed
  * by JSON.stringify(board.handoff.data) and the suffix.
@@ -834,6 +836,10 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
+      /** Declared roots with strictly later stamped notes, in declaration order.
+       * Review them before acting. This is not a supersession or authority decision.
+       * For an unstructured continuation, text then points to the passive read. */
+      newerRootTaskIds?: readonly string[];
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
@@ -863,7 +869,7 @@ export interface ResumeSummary {
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
-  /** Every task in the store per stored status (archived included), uncapped. */
+  /** Every task by lease-derived status (archived included), uncapped. */
   totals: Partial<Record<TaskStatus, number>> & { all: number };
   /** Every open task per state class, uncapped. */
   open: ResumeStateCounts;

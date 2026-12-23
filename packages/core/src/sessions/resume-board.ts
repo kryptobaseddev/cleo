@@ -459,6 +459,7 @@ async function readProjectAnchors(
     // a page selector for secondary roots. A task title is never a read instruction.
     type NoteRead = NonNullable<ResumeProjectAnchors['rootNotes']>['items'][number];
     const reads = new Map<string, NoteRead>();
+    const noteTimes = new Map<string, string>();
     const pages = leadPages ?? new Map<string, LeadPage | null>();
     // Resolve the bounded anchor set together. The passive lead and checkpoint
     // paths consume only notes and state, never the per-PR verdict projections.
@@ -482,7 +483,8 @@ async function readProjectAnchors(
         try {
           if (reference.kind === 'task') {
             const taskId = reference.id;
-            const withNotes = taskId === continuationId || anchors.rootTaskIds.includes(taskId);
+            const withNotes =
+              !!leadPages || taskId === continuationId || anchors.rootTaskIds.includes(taskId);
             const [before, after] = liveClaimSqlParts('t');
             const row = db
               .prepare(
@@ -506,6 +508,15 @@ async function readProjectAnchors(
               pages.set(taskId, null);
             if (note?.entry.text) {
               const { beforeNote, total } = note;
+              // Only compare exact UTC stamps from the same pinned pages. Date.parse
+              // can normalize impossible calendar dates into a different month.
+              const at = note.entry.at;
+              if (
+                !leadPages &&
+                at &&
+                note.last.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
+              )
+                noteTimes.set(taskId, at);
               // Reuse the row that produced the selector. A preview must never
               // join a clipped note to another root or requery a newer note.
               pages.set(
@@ -639,6 +650,11 @@ async function readProjectAnchors(
       const taskId = result.continuation.task.id;
       const read = reads.get(taskId);
       if (read) {
+        const at = noteTimes.get(taskId);
+        const newerRootTaskIds = at
+          ? items.map(({ params }) => params.taskId).filter((id) => (noteTimes.get(id) ?? '') > at)
+          : [];
+        let structured = false;
         if (!leadPages && preview.text.startsWith('{')) {
           const { leadCheckpointPreview } = await import('./resume-lead.js');
           const checkpoint = await leadCheckpointPreview(
@@ -648,22 +664,35 @@ async function readProjectAnchors(
             openLeadSources(result, pages),
             INTENT_TEXT_MAX,
           );
-          if (checkpoint) preview = { ...preview, ...checkpoint };
+          if (checkpoint) {
+            // A withheld page can only produce the large-note warning.
+            // Its opening brace provides no evidence of a typed checkpoint.
+            structured = pages.get(taskId) != null;
+            preview = { ...preview, ...checkpoint };
+          }
         }
-        // Never mutate the cached resolution shared with other anchor roles.
-        result.continuation = {
-          ...result.continuation,
-          latestNote: {
-            ...preview,
-            actionPrStatus: 'unknown',
-            ref: taskId,
-            fetch: {
-              total: read.total,
-              cli: read.cli,
-              mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
-            },
+        let latestNote = {
+          ...(newerRootTaskIds.length && { newerRootTaskIds }),
+          ...preview,
+          actionPrStatus: 'unknown' as const,
+          ref: taskId,
+          fetch: {
+            total: read.total,
+            cli: read.cli,
+            mcp: `cleo_tasks_show ${JSON.stringify(read.params)}`,
           },
         };
+        if (!structured && newerRootTaskIds.length) {
+          // Preserve the pinned source, but end the preview with the safe read.
+          // A reader given the old fetch last can miss a hold on another root.
+          const { text: _oldAction, ...source } = latestNote;
+          latestNote = {
+            ...source,
+            text: 'Other roots have newer notes. Before fetching this note, use cleo_session_board with lead=true or run this command first.\ncleo session board --lead',
+          };
+        }
+        // Never mutate the cached resolution shared with other anchor roles.
+        result.continuation = { ...result.continuation, latestNote };
       }
     }
     return result;
@@ -719,7 +748,12 @@ export async function prepareLeadCheckpoint(
  * @internal
  * @task T15426
  */
-export async function readResumeLead(projectRoot: string, mbx = true, prs = false) {
+export async function readResumeLead(
+  projectRoot: string,
+  mbx = true,
+  prs = false,
+  compact = false,
+) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
@@ -739,7 +773,10 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   const unchecked =
     observation.state === 'skipped' ||
     (observation.state === 'unknown' && observation.reason === 'disabled');
-  const incumbent = unchecked ? { check: 'AgentMBX' as const, ...observation } : observation;
+  const incumbent =
+    unchecked || (observation.state === 'unknown' && observation.reason === 'unavailable')
+      ? { check: 'AgentMBX' as const, ...observation }
+      : observation;
   const prCheck =
     live === undefined
       ? { state: 'unchecked' as const, check: '--prs / prs=true' }
@@ -758,7 +795,14 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
           ...a.roots.filter((r) => r.reference.kind !== 'task' || r.reference.id !== continuation),
         ]
       : a.roots;
-  const roots = items.flatMap((r) => {
+  // A separate task source may carry a hold. Expose its latest page without
+  // expanding the set of roots eligible to substantiate a checkpoint.
+  const source = a.source;
+  const sourceId = source?.task?.id;
+  const separateSource =
+    sourceId && pages.has(sourceId) && !items.some((r) => r.task?.id === sourceId);
+  const visible = separateSource && source ? [...items, source] : items;
+  const roots = visible.flatMap((r) => {
     if (r.reference.kind !== 'task') return [];
     const id = r.reference.id;
     const page = r.status === 'resolved' ? pages.get(id) : undefined;
@@ -796,9 +840,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         : unchecked
           ? 'You cannot assume the lead role. AgentMBX was unchecked.'
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: verifiedLive
-        ? 'Brief on PRs, holds, task order.'
-        : 'Other readers brief on PRs, holds and task order.',
+      next: 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     authority: 'evidence-only' as const,
@@ -853,8 +895,21 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       row.withheld = true;
     }
   }
+  // Without a usable checkpoint any visible or withheld source can carry a hold.
+  // Preserve every note and selector before repeating IDs in the guidance.
+  const incomplete = () => {
+    const review = roots.filter((row) => row.note || row.withheld || pages.get(row.id) === null);
+    if (review.length) {
+      result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
+      if (!fitNotes()) {
+        result.leadTransfer.reviewHoldsOn = undefined;
+        result.leadTransfer.next = 'Review all roots for holds.';
+      }
+    }
+    return result;
+  };
   // An unavailable live listing must never fall back to a local-only cursor.
-  if (live === null) return result;
+  if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
   if (
     !projectId ||
@@ -874,7 +929,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         row.beforeNote !== row.total,
     )
   )
-    return result;
+    return incomplete();
   // A clean offline restore may have no local record. Preserve that exact
   // unknown state. A timeout, relayed lease or stale observation cannot match.
   if (
@@ -884,7 +939,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       verifiedLive
     )
   )
-    return result;
+    return incomplete();
   // Ignore only sampling time and the ticking age. A threshold crossing
   // changes the observation itself. The reply always carries fresh evidence.
   const role =
@@ -907,28 +962,55 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     notes.set(task.id, page?.note ?? '');
   }
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
+  const { unboundQueue, ...typed } = await readLeadHandoff(
+    continuation,
+    notes,
+    projectRoot,
+    a.sha256,
+  );
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
     const projected = { ...result, roots: visibleRoots, handoff };
-    if (handoff.success) {
-      // A valid checkpoint can coexist with a later stop on another root.
-      // Surface the note sources without trying to classify prose or timestamps.
-      const reviewHoldsOn = visibleRoots
-        .filter(({ id, note }) => note && !handoff.data.sourceTaskIds.includes(id))
-        .map(({ id }) => id);
-      projected.leadTransfer = {
-        ...result.leadTransfer,
-        next: 'Quote action and every blocker.',
-        reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
-      };
-    }
+    // Any note outside a verified checkpoint may carry a hold. Without
+    // a checkpoint, review every visible note. Never classify free text.
+    const covered: readonly string[] = handoff.success ? handoff.data.sourceTaskIds : [];
+    const reviewHoldsOn = visibleRoots
+      .filter(
+        ({ id, note }) =>
+          note &&
+          (id === unboundQueue || (separateSource && id === sourceId) || !covered.includes(id)),
+      )
+      .map(({ id }) => id);
+    projected.leadTransfer = {
+      ...result.leadTransfer,
+      next: handoff.success ? 'Quote action and every blocker.' : result.leadTransfer.next,
+      reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
+    };
     if (listed && prCheck.state === 'live')
       projected.prCheck = { ...prCheck, headsOmitted: undefined };
+    // A reader may quote the refusal without reaching the final observation.
+    // Repeat only a verified address, and never displace a source, PR or cursor for it.
+    if (verifiedLive && incumbent.head) {
+      const { agent, host } = incumbent.head;
+      const named = {
+        ...projected.leadTransfer,
+        reason: `You cannot assume the role. The live incumbent is ${agent}@${host}.`,
+      };
+      if (
+        fits({
+          ...projected,
+          leadTransfer: named,
+          recheckCursor: `lead.${'x'.repeat(43)}`,
+          ...(listed && live && { openPrHeads: live.nodes }),
+        })
+      )
+        projected.leadTransfer = named;
+    }
     const snapshot = JSON.stringify([
       a.sha256,
       live,
-      items.map((r) => r.task?.status),
+      visible.map((r) => r.task?.status),
       { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
@@ -961,7 +1043,6 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     const board = bind(handoff, visibleRoots);
     return fits(board) ? hint(board) : null;
   };
-  const typed = await readLeadHandoff(continuation, notes, projectRoot, a.sha256);
   if (live && typed.success) {
     const saved = typed.data;
     const task = 'kind' in saved;
@@ -980,16 +1061,29 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
           fix: 'Refresh PR and lead notes.',
         },
       );
-      return result;
+      return incomplete();
+    }
+    // The target can still be open after another PR merged or changed.
+    // Preserve the live heads and pinned sources for reconciliation.
+    if (prCheck.state === 'live' && prCheck.savedQueue === 'differs') {
+      // @sync-invariant none:local-only A passive comparison leaves the saved notes intact.
+      const conflict = engineError<ResumeLeadCheckpoint>(
+        'E_VALIDATION',
+        'Saved PR queue changed.',
+        {
+          fix: 'Reconcile the live PR queue and holds before saving a new action.',
+        },
+      );
+      return fit(conflict) ?? incomplete();
     }
   }
   const complete = fit(typed);
-  if (complete) return complete;
-  // A linked update stores the exact serialized handoff inside its note.
+  // Prefer an exact reference for compact reads. On ordinary reads use
+  // the same lossless representation only when the full text did not fit.
   // Share that value only if it round-trips byte for byte. The cursor binds
   // both literal pieces and the value they reference. Keep all other notes.
   const first = roots[0];
-  if (typed.success && first?.id === continuation && first.note) {
+  if ((!complete || compact) && typed.success && first?.id === continuation && first.note) {
     const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
     // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
     const { isoOf } = await import('./resume-intent.js');
@@ -999,7 +1093,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       (prefix === '{"leadHandoff":' ||
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
-      /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix) &&
+      ((compact && suffix === '}') || /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix)) &&
       !more.length
     ) {
       const shared = [
@@ -1010,23 +1104,26 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
         },
         ...roots.slice(1),
       ];
-      const compact =
+      const sharedBoard =
         fit(typed, shared) ??
         fit(
           typed,
           shared.map((row) => ({ ...row, title: undefined })),
         );
-      if (compact) return compact;
+      if (sharedBoard) return sharedBoard;
     }
   }
+  if (complete) return complete;
   for (const row of roots) row.title = undefined;
   return (
     fit(typed) ??
     fit(
-      // @sync-invariant none:local-only The local reply budget cannot fit a second copy.
-      engineError('E_VALIDATION', 'Handoff too large.', { fix: 'Shorten the latest lead notes.' }),
+      // @sync-invariant none:local-only The passive read can omit the full diagnostic too.
+      engineError('E_VALIDATION', 'Read lead notes.', {
+        fix: continuation ? `cleo show ${continuation} --recent-notes 1` : 'Review all root notes.',
+      }),
     ) ??
-    result
+    incomplete()
   );
 }
 
@@ -2459,6 +2556,7 @@ async function readResumeBoardSnapshot(
   );
 
   const items: ResumeTask[] = page.rows.map((row) => {
+    const paused = row.state === 'paused' ? respawnOf(row, now, incomplete) : undefined;
     const isInFlight = inFlightSet.has(row.id);
     let intent: ResumeTask['intent'] = null;
     if (isInFlight || !checkoutsAvailable) {
@@ -2503,12 +2601,9 @@ async function readResumeBoardSnapshot(
       lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
       branch: branches.get(row.id) ?? null,
       linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-      spawn:
-        row.state === 'ready' || (row.state === 'paused' && canRestart(row, now, incomplete))
-          ? spawnCommand(row.id)
-          : null,
-      ...(row.state === 'paused' &&
-        !canRestart(row, now, incomplete) && { checkClaim: checkClaim(row.id) }),
+      spawn: row.state === 'ready' ? spawnCommand(row.id) : (paused?.spawn ?? null),
+      ...(paused && { pauseReason: paused.reason }),
+      ...(paused?.checkClaim && { checkClaim: paused.checkClaim }),
     };
   });
 

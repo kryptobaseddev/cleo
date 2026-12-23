@@ -380,7 +380,7 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
 }
 
 /**
- * Rank every published doc in the project against `query` using
+ * Rank the exact current text document first, then other published docs using
  * `llmtxt/similarity.rankBySimilarity` over their text content.
  *
  * Unlike {@link searchDocs}, which is scoped to a single owner and ranks by
@@ -428,6 +428,30 @@ export async function searchAllProjectDocs(
   const limit = opts?.limit ?? 10;
   const store = createAttachmentStore();
 
+  const { namedTextDoc, countOwnedDocs } = await import('./lineage.js');
+  const named = await namedTextDoc(root, query);
+  const owner = named && (await store.listRefs(named.ref.ownRow.id, root))[0];
+  const exact: DocsProjectSearchHit[] = [];
+  if (
+    named &&
+    owner &&
+    (!opts?.type || (named.ref.meta.docType ?? named.ref.ownRow.type) === opts.type)
+  ) {
+    exact.push({
+      id: named.ref.ownRow.id,
+      slug: named.ref.slug,
+      name: named.ref.slug,
+      ownerType: owner.ownerType,
+      ownerId: owner.ownerId,
+      type: named.ref.meta.docType ?? named.ref.ownRow.type,
+      score: 1,
+      snippet: buildSnippet(named.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC), query),
+    });
+    if (limit === 1) {
+      return { query, totalDocs: await countOwnedDocs(root, opts?.type), hits: exact };
+    }
+  }
+
   const rows = await store.listAllInProject(root, opts?.type ? { type: opts.type } : undefined);
 
   // Dedupe by attachment id so a doc referenced by N owners is ranked once.
@@ -449,6 +473,7 @@ export async function searchAllProjectDocs(
   };
   const candidates: Candidate[] = [];
   for (const row of deduped) {
+    if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
     const mime =
       row.metadata.attachment.kind === 'blob'
         ? row.metadata.attachment.mime
@@ -467,7 +492,7 @@ export async function searchAllProjectDocs(
   }
 
   if (candidates.length === 0) {
-    return { query, totalDocs: deduped.length, hits: [] };
+    return { query, totalDocs: deduped.length, hits: exact.slice(0, limit) };
   }
 
   const ranked = rankBySimilarity(
@@ -489,7 +514,7 @@ export async function searchAllProjectDocs(
     };
   });
 
-  return { query, totalDocs: deduped.length, hits };
+  return { query, totalDocs: deduped.length, hits: [...exact, ...hits].slice(0, limit) };
 }
 
 // ─── Similarity ranking by seed slug (T10163) ────────────────────────────────

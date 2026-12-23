@@ -271,6 +271,15 @@ describe('T15342: verify ownership before offering a restart', () => {
     expect(board.tasks?.items.map((item) => item.id)).toEqual(
       expect.arrayContaining(['T9001', 'T9002']),
     );
+    const active = board.tasks?.items.find((item) => item.id === 'T9001');
+    expect(active).toMatchObject({ stateClass: 'active', status: 'active', spawn: null });
+    expect(active).not.toHaveProperty('pauseReason');
+    expect(board.tasks?.items.find((item) => item.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
+      status: 'pending',
+      pauseReason: 'lease-expired',
+      spawn: 'cleo orchestrate spawn T9002',
+    });
     expect(board.recovery).toBeUndefined();
     expect([writes(), version()]).toEqual(before);
   });
@@ -298,6 +307,7 @@ describe('T15342: verify ownership before offering a restart', () => {
     });
     expect(board.tasks?.items.find((t) => t.id === 'T9002')).toMatchObject({
       stateClass: 'paused',
+      pauseReason: 'holder-unverified',
       spawn: null,
       checkClaim: 'cleo claim show T9002',
     });
@@ -319,7 +329,10 @@ describe('T15342: verify ownership before offering a restart', () => {
         reconcileOptions: { callerSessionId: 'ses_live', keys: [] },
       });
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
-      expect(board.tasks.items.find((t) => t.id === 'T9002')?.spawn).toBeNull();
+      expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+        pauseReason: 'holder-unverified',
+        spawn: null,
+      });
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
       expect(board.respawn[0]).toMatchObject({
         reason: 'holder-unverified',
@@ -333,10 +346,24 @@ describe('T15342: verify ownership before offering a restart', () => {
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
   });
-  it('does not infer that a missing holder stopped when the lease lapsed', async () => {
+  it.each([
+    PAST,
+    FUTURE,
+  ])('pauses a missing holder regardless of lease expiry %s', async (lease) => {
     const db = getNativeTasksDb(root)!;
-    db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_missing' WHERE id='T9002'").run();
+    db.prepare(
+      "UPDATE tasks_tasks SET claimed_by_session='ses_missing', lease_expires_at=? WHERE id='T9002'",
+    ).run(lease);
     const board = await computeResumeBoard(root, options);
+    expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
+    expect(board.summary.totals).toMatchObject(
+      lease === FUTURE ? { active: 2, pending: FILLER + 2 } : { active: 1, pending: FILLER + 3 },
+    );
+    expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
+      pauseReason: 'holder-unverified',
+      spawn: null,
+    });
     expect(board.respawn[0]).toMatchObject({
       taskId: 'T9002',
       reason: 'holder-unverified',
@@ -351,8 +378,12 @@ describe('T15342: verify ownership before offering a restart', () => {
     for (const lease of [null, '2026-01-02', FUTURE]) {
       db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(lease);
       const board = await computeResumeBoard(root, { ...options, state: 'paused', limit: 1 });
+      expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
       expect(board.tasks.items[0]).toMatchObject({
         id: 'T9002',
+        stateClass: 'paused',
+        pauseReason: 'session-ended',
+        ...(lease === FUTURE && { status: 'active', claim: { live: false } }),
         spawn: null,
         checkClaim: 'cleo claim show T9002',
       });
@@ -1093,6 +1124,64 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
+      const compact = () => readResumeLead(root, false, false, true);
+      // The field order differs from the parsed value. Never normalize the source.
+      const raw = stamp + JSON.stringify({ leadHandoff: saved });
+      const checkpoint = await compact();
+      expect(checkpoint.handoff.success).toBe(true);
+      expect(checkpoint.roots[0]?.note).toBe(raw);
+      expect(checkpoint.roots[0]?.noteParts).toBeUndefined();
+      note('T9001', 'Check receipt Δ. Do not release.');
+      note('T9002', 'Wait for review 101. Review #511 before #320.');
+      const prose = await compact();
+      expect(prose.handoff.success).toBe(false);
+      expect(prose.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(prose).toEqual(await read());
+    });
+
+    it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
+      const first = await read();
+      const revised =
+        '2026-12-22 04:32:02 UTC: ' +
+        JSON.stringify({
+          openPRs: [pr],
+          instructions: ['Wait for external review.'],
+        });
+      note('T9002', revised);
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9002');
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9002', note: revised }));
+      expect(board.recheckCursor).not.toBe(first.recheckCursor);
+      expect(board.leadTransfer.authorized).toBe(false);
+    });
+
+    it('T15572 reads a separate project source without treating it as queue evidence', async () => {
+      const first = await read();
+      const hold = 'Hold the release for a second reviewer.';
+      note('T9007', 'Historical instruction', hold);
+      const board = await read();
+      expect(board.handoff).toEqual({ success: true, data: saved });
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9007');
+      expect(board.roots.filter(({ id }) => id === 'T9007')).toMatchObject([
+        { note: hold, total: 2, beforeNote: 2 },
+      ]);
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(board)).not.toContain('Historical instruction');
+      expect(JSON.stringify((await computeResumeSummary(root)).projectAnchors)).not.toContain(hold);
+      note('T9007', 'x'.repeat(9000));
+      const large = await refused();
+      expect(large.recheckCursor).toBeNull();
+      expect(large.roots).toContainEqual(
+        expect.objectContaining({ id: 'T9007', withheld: true, beforeNote: 1 }),
+      );
+    });
+
     it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
       const before = await read();
       expect(before).toMatchObject({
@@ -1103,14 +1192,14 @@ describe('project anchors beyond recent sessions', () => {
         },
       });
       expect(before.handoff.success).toBe(true);
-      expect(before.leadTransfer.reviewHoldsOn).toBeUndefined();
+      expect(before.leadTransfer.reviewHoldsOn).toEqual(['T9002']);
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
       note('T9003', hold);
       const board = await read();
       expect(board.handoff).toEqual(before.handoff);
       expect(board.leadTransfer).toMatchObject({
         authorized: false,
-        reviewHoldsOn: ['T9003'],
+        reviewHoldsOn: ['T9002', 'T9003'],
       });
       expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
       expect(board.recheckCursor).toBeTruthy();
@@ -1157,6 +1246,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(task.notes?.[0]).toContain('Historical lead note');
         const result = await read();
         expect(result.authority).toBe('evidence-only');
+        expect(result.leadTransfer.reviewHoldsOn).toBeUndefined();
         expect(result.handoff).toEqual({
           success: true,
           data: { ...saved, receiptId: receipt.id },
@@ -1296,7 +1386,7 @@ describe('project anchors beyond recent sessions', () => {
       });
     });
 
-    it('T15477 binds the entire live PR set and checks the saved head, even when local notes do not change', async () => {
+    it('T15477 T15590 binds the entire live PR set and refuses a changed queue even with an unchanged target', async () => {
       const train = await import('../../tasks/merge-train.js');
       const gh = vi.spyOn(train, 'runMergeTrainGh');
       const live = () => readResumeLead(root, false, true);
@@ -1337,15 +1427,32 @@ describe('project anchors beyond recent sessions', () => {
         expect(query).not.toMatch(/body|--cache/);
         feed([second, row]);
         expect(first.actionPrStatus).toBe('verified-open');
-        expect((await live()).recheckCursor).toBe(first.recheckCursor);
+        const reordered = await live();
+        expect(reordered.recheckCursor).toBe(first.recheckCursor);
+        expect(reordered.handoff).toEqual(first.handoff);
         for (const nodes of [
           [row],
           [row, second, { ...row, number: 4010 }],
           [row, { ...second, headRefOid: 'f'.repeat(40) }],
         ]) {
           feed(nodes);
-          expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
+          const changed = await live();
+          expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+          expect(changed.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
+          expect(changed.actionPrStatus).toBe('verified-open');
+          expect(changed.handoff).toMatchObject({
+            success: false,
+            error: { code: 'E_VALIDATION', fix: expect.stringMatching(/queue/i) },
+          });
+          expect(changed.handoff).not.toHaveProperty('data');
+          expect(changed.leadTransfer.authorized).toBe(false);
+          expect(changed.roots).toEqual(first.roots);
+          expect(changed).toMatchObject({
+            openPrHeads: [...nodes].sort((a, b) => a.number - b.number),
+          });
+          expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         }
+        expect((await read()).handoff).toEqual(local.handoff);
         feed([row, second], 'other-repo');
         expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
         for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
@@ -1357,6 +1464,30 @@ describe('project anchors beyond recent sessions', () => {
           expect(conflict.handoff).not.toHaveProperty('data');
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
         }
+        // Leave room for the notes and hold IDs, but not a conflict cursor.
+        note('T9003', 'HOLD');
+        feed([row]);
+        const conflict = await live();
+        const withoutCursor = {
+          ...conflict,
+          roots: conflict.roots.map((item) => ({ ...item, title: undefined })),
+          openPrHeads: undefined,
+          prCheck: { ...conflict.prCheck, headsOmitted: true },
+          recheckCursor: null,
+        };
+        const hold = 'HOLD' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(withoutCursor)));
+        note('T9003', hold);
+        feed([row]);
+        const tight = await live();
+        expect(tight.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
+        expect(tight.roots[2]?.note).toBe(hold);
+        expect(tight.recheckCursor).toBeNull();
+        expect(tight.leadTransfer).toMatchObject({
+          authorized: false,
+          reviewHoldsOn: ['T9001', 'T9002', 'T9003'],
+        });
+        expect(Buffer.byteLength(JSON.stringify(tight))).toBeLessThanOrEqual(8192);
+        note('T9003');
         note('T9001', 'Merge #430 now');
         feed([]);
         const historical = await live();
@@ -2021,6 +2152,106 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
     });
 
+    it('T15593 directs both startup paths to the lead board before showing older prose', async () => {
+      const original = stamp + 'Deploy the old revision.';
+      const correction = '2026-12-22 05:37:11 UTC: Preserve the production fix.';
+      note('T9001', 'old work', original);
+      note('T9003', correction);
+      for (const latest of await previews()) {
+        expect(latest).toMatchObject({
+          newerRootTaskIds: ['T9003'],
+          text: expect.stringContaining('cleo session board --lead'),
+          ref: 'T9001',
+          at: '2026-12-22T04:32:01.000Z',
+          actionPrStatus: 'unknown',
+          fetch: { total: 2 },
+        });
+        expect(latest?.lead).toBeUndefined();
+        expect(latest?.text.length).toBeLessThanOrEqual(240);
+        // A short startup excerpt must not end with the older note's fetch command.
+        expect(Object.keys(latest ?? {}).at(-1)).toBe('text');
+        expect(latest?.text).toContain('cleo_session_board with lead=true');
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
+        expect(JSON.stringify(latest)).not.toMatch(/old revision|production fix/);
+        expect(latest?.fetch.mcp).toContain('"beforeNote":2');
+      }
+      const board = await read();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9001', note: original }));
+      expect(board.roots).toContainEqual(
+        expect.objectContaining({ id: 'T9003', note: correction }),
+      );
+    });
+
+    it('T15593 treats an oversized opening brace as unverified prose when another root is newer', async () => {
+      note('T9001', stamp + '{"old":"' + 'x'.repeat(9000) + '"}');
+      note('T9003', '2026-12-22 05:37:11 UTC: New hold.');
+      for (const latest of await previews()) {
+        expect(latest?.newerRootTaskIds).toEqual(['T9003']);
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1 --before-note 1');
+        expect(latest?.actionPrStatus).toBe('unknown');
+      }
+    });
+
+    it('T15593 retains the declared order and original selectors without importing sibling prose', async () => {
+      const later = '2026-12-22 04:32:02 UTC: ';
+      note('T9001', stamp + 'Promote candidate.');
+      note('T9002', later + 'Secret queue correction.', '   ');
+      note('T9003', '2026-12-23 00:00:00 UTC: Secret stop.');
+      note('T9007', later + 'Not a declared root.');
+      const a = (await computeResumeSummary(root)).projectAnchors;
+      expect(a.continuation?.latestNote?.newerRootTaskIds).toEqual(['T9002', 'T9003']);
+      expect(a.leadRead).toMatchObject({
+        mcp: 'cleo_session_board',
+        params: { lead: true },
+        actionVerified: false,
+        transferAuthorized: false,
+      });
+      expect(a.rootNotes?.items[0]).toMatchObject({
+        total: 2,
+        params: { taskId: 'T9002', beforeNote: 1 },
+      });
+      expect(JSON.stringify(a)).not.toMatch(/Secret|Promote candidate|Not a declared root/);
+      note('T9001', stamp + 'Promote candidate.', '2026-12-23 00:00:01 UTC: Reconciled.');
+      const refreshed = (await computeResumeSummary(root)).projectAnchors;
+      expect(refreshed.continuation?.latestNote?.newerRootTaskIds).toBeUndefined();
+      expect(refreshed.continuation?.latestNote?.text).toBe('Reconciled.');
+    });
+
+    it('T15593 never infers ordering from equal, missing or malformed timestamps or dates inside prose', async () => {
+      note('T9001', stamp + 'Recheck the board.');
+      note('T9002', stamp + 'Updated in 2099.');
+      for (const value of [
+        '2026-12-21 23:59:59 UTC: Older.',
+        'No stamp.',
+        '2026-14-45 99:00:00 UTC: Invalid.',
+        '2027-02-30 04:32:01 UTC: Impossible.',
+      ]) {
+        note('T9003', value);
+        const a = (await computeResumeSummary(root)).projectAnchors;
+        expect(a.continuation?.latestNote?.text).toBe('Recheck the board.');
+        expect(a.continuation?.latestNote?.newerRootTaskIds).toBeUndefined();
+        expect(a.leadRead?.actionVerified).toBe(false);
+      }
+      note('T9001', 'No timestamp.');
+      expect(
+        (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote
+          ?.newerRootTaskIds,
+      ).toBeUndefined();
+    });
+
+    it('T15593 preserves structured evidence and existing refusals while naming newer sources', async () => {
+      note('T9003', '2026-12-22 04:33:01 UTC: Separate hold.');
+      const valid = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+      expect(valid?.newerRootTaskIds).toEqual(['T9003']);
+      expect(valid?.lead?.params).toEqual({ lead: true });
+      expect(valid?.text).toContain('Unverified PR #430');
+      expect((await read()).leadTransfer.reviewHoldsOn).toContain('T9003');
+      queue();
+      await expectHistorical();
+    });
+
     it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {
       const memo = 'PR #430 first. ' + 'History '.repeat(40) + 'Review the release receipt.';
       const hold = 'Keep shipment on hold until sign-off.';
@@ -2049,6 +2280,39 @@ describe('project anchors beyond recent sessions', () => {
         'Review #430 before #401.',
         hold,
       ]);
+    });
+
+    it('T15595 keeps missing-checkpoint guidance passive for a returning reader', async () => {
+      note('T9001', stamp + 'Do not release without the receipt.');
+      note('T9002', 'Review #430 before #401.');
+      const board = await refused();
+      expect(board.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(board.handoff).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_VALIDATION',
+          message: 'No typed handoff.',
+          fix: expect.stringContaining('exact IDs from every root note'),
+        },
+      });
+      expect(JSON.stringify(board.handoff)).not.toMatch(
+        /cleo update|cleo review link|--checkpoint/,
+      );
+      expect(board.roots[1]?.note).toBe('Review #430 before #401.');
+      // Go just one byte over with the full diagnostic and no optional titles.
+      const bare = { ...board, roots: board.roots.map((item) => ({ ...item, title: undefined })) };
+      const longer =
+        board.roots[1]!.note! + 'x'.repeat(8193 - Buffer.byteLength(JSON.stringify(bare)));
+      note('T9002', longer);
+      const tight = await refused();
+      expect(tight.roots[1]?.note).toBe(longer);
+      expect(tight.handoff).toMatchObject({
+        error: { fix: expect.stringContaining('cleo show T9001 --recent-notes 1') },
+      });
+      expect(JSON.stringify(tight.handoff)).not.toMatch(/shorten|too large|cleo update/i);
     });
 
     it.each([
@@ -2155,6 +2419,10 @@ describe('project anchors beyond recent sessions', () => {
       write.run(data, 'T9002');
       const board = await readResumeLead(root, false);
       expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
+      if (board.roots.some((r) => r.withheld))
+        expect(board.leadTransfer.reviewHoldsOn).toContain('T9002');
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     }
   });
@@ -2193,9 +2461,11 @@ describe('project anchors beyond recent sessions', () => {
     const shared = await readResumeLead(root);
     expect(shared.leadTransfer).toEqual({
       authorized: false,
-      reason: 'You cannot assume the role. The live incumbent continues.',
-      next: 'Brief on PRs, holds, task order.',
+      reason: expect.stringContaining('lead@local'),
+      next: 'Unverified. See roots[].note.',
+      reviewHoldsOn: ['T9001'],
     });
+    expect(shared.leadTransfer.reason).toContain('cannot assume');
     expect(shared.incumbent).not.toHaveProperty('readerIsIncumbent');
     expect(JSON.stringify(shared)).not.toContain(session.session_id);
     for (const role of ['lead', 'subagent', 'worker']) {
@@ -2210,6 +2480,7 @@ describe('project anchors beyond recent sessions', () => {
       const board = await readResumeLead(root);
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
+      if (!live) expect(board.leadTransfer.reason).not.toContain('@');
       expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
@@ -2240,6 +2511,23 @@ describe('project anchors beyond recent sessions', () => {
     expect(skipped.leadTransfer.reason).toContain('AgentMBX');
     expect(skipped.leadTransfer.reason).not.toContain('project');
     expect(skipped.recheckCursor).not.toBe(absent);
+
+    // A second copy of a long address must yield to the saved note and its recheck cursor.
+    const longHead = { ...head, agent: 'a'.repeat(128), host: 'b'.repeat(128) };
+    runner.mockReturnValue(async () => reply({ ...data, head: longHead }));
+    const named = await readResumeLead(root);
+    expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
+    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(named)) + 80);
+    getNativeTasksDb(root)!
+      .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
+      .run(JSON.stringify([hold]));
+    const full = await readResumeLead(root);
+    expect(full.incumbent).toMatchObject({ head: longHead });
+    expect(full.leadTransfer.reason).not.toContain('@');
+    expect(full.leadTransfer.authorized).toBe(false);
+    expect(full.roots[0]?.note).toBe(hold);
+    expect(full.recheckCursor).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
   });
 
   it('T15426 honors disabled MBX without launching the configured binary', async () => {
@@ -2255,13 +2543,17 @@ describe('project anchors beyond recent sessions', () => {
     expect(result.leadTransfer.reason).toContain('AgentMBX');
   });
 
-  it('T15426 reports an absent binary through the default lead reader', async () => {
+  it('T15426 T15572 labels an absent binary through the default lead reader', async () => {
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'missing-agentmbx'));
-    expect((await readResumeLead(root)).incumbent).toEqual({
+    const result = await readResumeLead(root);
+    expect(result.incumbent).toEqual({
+      check: 'AgentMBX',
       state: 'unknown',
       reason: 'unavailable',
     });
+    expect(result.leadTransfer.authorized).toBe(false);
+    expect(result.recheckCursor).toBeNull();
   });
 
   it('T15426 matches the portable identity, redacts raw MBX fields and rechecks the epoch', async () => {

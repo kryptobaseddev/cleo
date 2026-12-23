@@ -1,5 +1,36 @@
 # Changelog
 
+## [2026.12.19] (2026-12-23)
+
+### Added
+
+- cleo goal start <slug> reviews a goal and starts it through CLEO Goal, for the owner, an orchestrator or a lead _(provenance: [T15448](https://github.com/kryptobaseddev/cleo/search?q=T15448&type=commits))_
+
+### Changed
+
+- The presence refresh concurrency test waits for both requests to be open instead of a 30 ms overlap _(provenance: [T15577](https://github.com/kryptobaseddev/cleo/search?q=T15577&type=commits))_
+- Merged PR previews limit nested repository searches to the named tasks and share dependency checks within a single dry run. Cleanup still checks current files and links before removing anything. _(provenance: [T15532](https://github.com/kryptobaseddev/cleo/search?q=T15532&type=commits))_
+- Agents now decide routine choices with a decision tool and record why. They ask the owner only about spend, irreversible harm or data loss, secrets or credentials, and items the owner reserved. _(provenance: [T15553](https://github.com/kryptobaseddev/cleo/search?q=T15553&type=commits))_
+- Merge cleanup searches for nested repositories only in the named task worktrees. It still checks all worktrees for dependency links before removing anything. Standalone cleanup keeps its full inventory. _(provenance: [T15567](https://github.com/kryptobaseddev/cleo/search?q=T15567&type=commits))_
+
+### Fixed
+
+- Wait for all three child session fields before checking supervisor inheritance in tests. _(provenance: [T15576](https://github.com/kryptobaseddev/cleo/search?q=T15576&type=commits))_
+- Follow epics.coverage.nextCursor in Cleo resume and session board to read the remaining epic summaries without reloading tasks or changing claims. _(provenance: [T14971](https://github.com/kryptobaseddev/cleo/search?q=T14971&type=commits), [T15530](https://github.com/kryptobaseddev/cleo/search?q=T15530&type=commits), [T15531](https://github.com/kryptobaseddev/cleo/search?q=T15531&type=commits))_
+- Read one project branch with tasks.tree and a required rootId. Use cleo tree ID --containment for paged descendants. The default tree view and direct taskTree API are unchanged. The deprecated client.tasks.tree2 now forwards to tasks.tree. _(provenance: [T15134](https://github.com/kryptobaseddev/cleo/search?q=T15134&type=commits), [T15517](https://github.com/kryptobaseddev/cleo/search?q=T15517&type=commits), [T15518](https://github.com/kryptobaseddev/cleo/search?q=T15518&type=commits), [T15519](https://github.com/kryptobaseddev/cleo/search?q=T15519&type=commits), [T15520](https://github.com/kryptobaseddev/cleo/search?q=T15520&type=commits), [T15521](https://github.com/kryptobaseddev/cleo/search?q=T15521&type=commits), [T15522](https://github.com/kryptobaseddev/cleo/search?q=T15522&type=commits), [T15523](https://github.com/kryptobaseddev/cleo/search?q=T15523&type=commits), [T15524](https://github.com/kryptobaseddev/cleo/search?q=T15524&type=commits), [T15525](https://github.com/kryptobaseddev/cleo/search?q=T15525&type=commits))_
+- Adjust cleo run reservations to measured memory, let smaller jobs pass blocked builds with aging, and show the queue with cleo run status. _(provenance: [T15385](https://github.com/kryptobaseddev/cleo/search?q=T15385&type=commits))_
+- Recover decision observations in the project SDK and search tool with their original ID and verification status while preserving formal decision priority and peer filters _(provenance: [T15461](https://github.com/kryptobaseddev/cleo/search?q=T15461&type=commits), [T15514](https://github.com/kryptobaseddev/cleo/search?q=T15514&type=commits), [T15515](https://github.com/kryptobaseddev/cleo/search?q=T15515&type=commits))_
+- Mark historical PR instructions as unverified and let lead recovery recheck live open heads through CLI and MCP _(provenance: [T15477](https://github.com/kryptobaseddev/cleo/search?q=T15477&type=commits), [T15478](https://github.com/kryptobaseddev/cleo/search?q=T15478&type=commits))_
+- List ended sessions newest-ended first in session find and include when each ended _(provenance: [T15479](https://github.com/kryptobaseddev/cleo/search?q=T15479&type=commits))_
+- Expose read-only host capabilities on local MCP and support compact reports on CLI and MCP while preserving the default output _(provenance: [T15480](https://github.com/kryptobaseddev/cleo/search?q=T15480&type=commits), [T15481](https://github.com/kryptobaseddev/cleo/search?q=T15481&type=commits), [T15482](https://github.com/kryptobaseddev/cleo/search?q=T15482&type=commits))_
+- Link capped session starts to the actionable project handoff when an unrelated worker ended more recently _(provenance: [T15483](https://github.com/kryptobaseddev/cleo/search?q=T15483&type=commits))_
+- Save an explicit next action and blockers with a linked PR receipt, recheck it on lead recovery, and describe list inputs as arrays on local MCP _(provenance: [T15485](https://github.com/kryptobaseddev/cleo/search?q=T15485&type=commits), [T15486](https://github.com/kryptobaseddev/cleo/search?q=T15486&type=commits), [T15487](https://github.com/kryptobaseddev/cleo/search?q=T15487&type=commits), [T15488](https://github.com/kryptobaseddev/cleo/search?q=T15488&type=commits))_
+- Point returning agents from resume and briefing to the checked lead board and keep short blocker lists visible _(provenance: [T15494](https://github.com/kryptobaseddev/cleo/search?q=T15494&type=commits))_
+- Share lead checkpoint data only when the entire note matches the saved format _(provenance: [T15498](https://github.com/kryptobaseddev/cleo/search?q=T15498&type=commits))_
+- A merge sweep started from a worktree no longer recreates that worktree after it is disposed _(provenance: [T15505](https://github.com/kryptobaseddev/cleo/search?q=T15505&type=commits))_
+- Save and recheck a lead action and holds against a distinct open task when no PR is in flight _(provenance: [T15506](https://github.com/kryptobaseddev/cleo/search?q=T15506&type=commits), [T15509](https://github.com/kryptobaseddev/cleo/search?q=T15509&type=commits), [T15510](https://github.com/kryptobaseddev/cleo/search?q=T15510&type=commits), [T15511](https://github.com/kryptobaseddev/cleo/search?q=T15511&type=commits), [T15512](https://github.com/kryptobaseddev/cleo/search?q=T15512&type=commits), [T15526](https://github.com/kryptobaseddev/cleo/search?q=T15526&type=commits))_
+- Recover older claims even when hundreds of newer orphan sessions have empty claim lists _(provenance: [T15569](https://github.com/kryptobaseddev/cleo/search?q=T15569&type=commits))_
+
 ## [2026.12.18] (2026-12-22)
 
 ### Added
