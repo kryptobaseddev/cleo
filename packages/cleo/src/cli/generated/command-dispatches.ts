@@ -1101,6 +1101,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.code.links',
       'memory.code.memories-for-code',
       'memory.decision.find',
+      'memory.decision.get',
       'memory.decision.store',
       'memory.digest',
       'memory.doctor',

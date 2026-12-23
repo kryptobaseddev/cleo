@@ -1705,6 +1705,32 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'memory',
+    operation: 'decision.get',
+    description:
+      'memory.decision.get (query) — one decision by id, with the session and agent that recorded it (the agent id is a convention, not an attestation)',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['id'],
+    params: [
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Decision id (D###)',
+        cli: { positional: true },
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to read: project (default) or global, the synced main brain',
+      },
+    ] satisfies ParamDef[],
+  },
+  {
+    gateway: 'query',
+    domain: 'memory',
     operation: 'pattern.find',
     description:
       'memory.pattern.find (query) — search BRAIN pattern memory by type, impact, or keyword',

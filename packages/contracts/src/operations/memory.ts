@@ -351,6 +351,55 @@ export interface MemoryDecisionEntry {
 export type MemoryDecisionFindResult = MemoryDecisionEntry[];
 
 // --------------------------------------------------------------------------
+// memory.decision.get → one decision with its recorder (T15597)
+// --------------------------------------------------------------------------
+
+/**
+ * The call that recorded a decision (T15597).
+ *
+ * `agentId` is a same-user convention, not an attestation: any process of the
+ * same user can set `CLEO_AGENT_ID`, until per-agent keys exist (T15383).
+ */
+export interface MemoryDecisionRecorder {
+  /** CLEO session bound to the call; null when unbound or recorded before T15597. */
+  sessionId: string | null;
+  /** `CLEO_AGENT_ID` of the call; null when unset or recorded before T15597. */
+  agentId: string | null;
+}
+
+/** Parameters for `memory.decision.get`. */
+export interface MemoryDecisionGetParams {
+  /** Decision id (`D###`), read from exactly one store. */
+  id: string;
+  /** Store to read: `project` (default) or `global`; the two number decisions separately. */
+  scope?: MemoryScope;
+}
+
+/** Result of `memory.decision.get`. */
+export interface MemoryDecisionGetResult {
+  /** Decision id. */
+  id: string;
+  /** Decision statement. */
+  decision: string;
+  /** Rationale body. */
+  rationale: string;
+  /** Who the row says decided; recorded by the caller, not verified. */
+  decidedBy: 'owner' | 'council' | 'agent';
+  /** Lifecycle state. */
+  confirmationState: 'proposed' | 'accepted' | 'superseded';
+  /** Linked task, or null. */
+  linkedTask: string | null;
+  /** The store the row was read from. */
+  scope: MemoryScope;
+  /** ISO 8601 creation timestamp. */
+  createdAt: string;
+  /** Id of the decision that replaced this one, or null while current. */
+  supersededBy: string | null;
+  /** The recording call. */
+  recorder: MemoryDecisionRecorder;
+}
+
+// --------------------------------------------------------------------------
 // memory.pattern.find → pattern memory search
 // --------------------------------------------------------------------------
 

@@ -190,6 +190,17 @@ export function getCurrentConnectionSessionId(): string | null {
 }
 
 /**
+ * Whether the current call is served for a connection, bound to a session or not.
+ *
+ * Then `process.env` describes the host process, not the caller (T15597).
+ *
+ * @returns `true` inside {@link runWithConnectionHandle}.
+ */
+export function isServingConnection(): boolean {
+  return connectionHandleStore.getStore() !== undefined;
+}
+
+/**
  * Test-only: clear every connection binding.
  *
  * Lets unit tests reset the process-local registry between cases without
