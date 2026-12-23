@@ -1,0 +1,256 @@
+import { orcaActiveWorkerPageSchema } from '@cleocode/contracts/orca-execution.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readResumeWorkers } from '../resume-workers.js';
+
+const records = vi.hoisted(() => vi.fn());
+const identity = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/paths', () => ({ readDeclaredProjectIdentity: identity }));
+vi.mock('../../orchestrate/worker-records.js', () => ({
+  listWorkerRecords: records,
+  isCurrentOrcaWorker: (record: { retiredAt?: string }) => !record.retiredAt,
+}));
+
+const root = '/work/project';
+function row(id = 'ctx_one', path = root) {
+  const keys = { dispatchId: id, taskId: 'task_one', runId: 'run_one' };
+  return {
+    ...keys,
+    terminalState: 'active',
+    workerState: 'ready',
+    dispatchStatus: 'dispatched',
+    title: 'Cleo T666 private instructions',
+    agentTerminalHandle: 'private-terminal',
+    projection: {
+      ...keys,
+      host: { kind: 'local' },
+      workspace: { kind: 'folder_or_worktree', id: 'folder::' + path },
+      provider: { id: 'claude', model: 'private-model' },
+      stage: {
+        worker: 'ready',
+        dispatch: 'dispatched',
+        detail: 'input_accepted',
+        activity: 'unknown',
+        backgroundWait: { commands: ['private-command'] },
+      },
+      outcome: 'in_progress',
+      liveness: { verdict: 'unverifiable', reason: 'stale_status', observedAt: 1 },
+    },
+  };
+}
+
+function page(...workers: ReturnType<typeof row>[]) {
+  return orcaActiveWorkerPageSchema.parse({
+    ok: true,
+    _meta: { runtimeId: 'local-1' },
+    result: {
+      scope: { source: 'all' },
+      page: { hasMore: false, total: workers.length, nextCursor: null },
+      workers,
+    },
+  });
+}
+
+function record(worktree = root) {
+  return {
+    taskId: 'T123',
+    sessionId: 'session',
+    worktree,
+    recordId: 'record',
+    execution: {
+      launch: {
+        projectId: 'p1',
+        projectRoot: root,
+        taskId: 'T123',
+        workerSessionId: 'session',
+        worktreePath: worktree,
+      },
+      context: { runtimeId: 'local-1' },
+      workspaceId: 'folder::' + worktree,
+      dispatchId: 'ctx_one',
+      runId: 'run_one',
+      orcaTaskId: 'task_one',
+    },
+  };
+}
+
+async function read(snapshot: ReturnType<typeof page> | null, cursor?: string) {
+  return readResumeWorkers(root, async () => snapshot, cursor);
+}
+
+function cursorOf(result: Awaited<ReturnType<typeof read>>) {
+  expect(result).toMatchObject({
+    success: true,
+    data: { coverage: 'complete', recheckCursor: expect.stringMatching(/^workers\./) },
+  });
+  if (!result.success) throw Error('Expected complete read');
+  return (result.data as { recheckCursor: string }).recheckCursor;
+}
+
+describe('T15592 local active Orca evidence', () => {
+  beforeEach(() => {
+    records.mockReset().mockResolvedValue([]);
+    identity.mockReset().mockReturnValue({ projectId: 'p1' });
+  });
+
+  it('keeps stage, liveness and outcome separate, with no task guess or private data', async () => {
+    const snapshot = page(
+      row(),
+      row('ctx_private', root + '-other'),
+      row('ctx_private2', root + '/sub'),
+    );
+    const result = await read(snapshot);
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        authority: 'evidence-only',
+        coverage: 'complete',
+        workers: [
+          {
+            dispatchId: 'ctx_one',
+            binding: 'unbound',
+            orcaTaskId: 'task_one',
+            process: 'ready',
+            dispatch: 'dispatched',
+            activity: 'unknown',
+            detail: 'input_accepted',
+            liveness: 'unverifiable',
+            reason: 'stale_status',
+            outcome: 'in_progress',
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private|T666|taskId|\/work/);
+    expect(records).toHaveBeenCalledExactlyOnceWith(root, true);
+  });
+
+  it('shows a linked task worktree only on an exact current attempt', async () => {
+    const path = '/linked/worker';
+    const snapshot = page(row('ctx_one', path));
+    const r = record(path);
+    records.mockResolvedValue([r]);
+    expect(await read(snapshot)).toMatchObject({
+      data: { workers: [{ binding: 'verified', taskId: 'T123', recordId: 'record' }] },
+    });
+    for (const mismatch of [
+      { retiredAt: 'then' },
+      { sessionId: 'another' },
+      { taskId: 'T222' },
+      { worktree: root },
+      ...[
+        { runId: 'other' },
+        { dispatchId: 'other' },
+        { orcaTaskId: 'other' },
+        { workspaceId: 'other' },
+        { context: { runtimeId: 'other' } },
+        { launch: { ...r.execution.launch, projectId: 'other' } },
+        { launch: { ...r.execution.launch, projectRoot: '/other' } },
+      ].map((change) => ({ execution: { ...r.execution, ...change } })),
+    ]) {
+      records.mockResolvedValue([{ ...r, ...mismatch }]);
+      expect(await read(snapshot)).toMatchObject({ data: { workers: [] } });
+    }
+  });
+
+  it('refuses ambiguous, duplicate and contradictory evidence', async () => {
+    records.mockResolvedValue([record(), record()]);
+    expect(await read(page(row()))).toMatchObject({
+      data: { coverage: 'partial', workers: [{ binding: 'ambiguous' }], recheckCursor: null },
+    });
+    const bad = row('bad');
+    bad.projection.runId = 'another';
+    const wrong = row('wrong');
+    wrong.workerState = 'stopped';
+    expect(await read(page(row(), row(), bad, wrong))).toMatchObject({
+      data: { coverage: 'partial', workers: [], recheckCursor: null },
+    });
+  });
+
+  it('does not leak unknown workspaces or remote rows', async () => {
+    const unknown = row('unknown');
+    unknown.projection.workspace.id = 'opaque';
+    const remote = row('remote');
+    remote.projection.host.kind = 'remote';
+    expect(await read(page(unknown, remote))).toMatchObject({
+      data: { coverage: 'partial', workers: [], recheckCursor: null },
+    });
+  });
+
+  it('never treats a limited view, unreadable custody or missing identity as a complete empty list', async () => {
+    for (const change of [
+      { scope: { source: 'bound' } },
+      { warnings: true },
+      { page: { hasMore: true } },
+      { page: { nextCursor: true } },
+      { page: { total: 1 } },
+    ]) {
+      const snapshot = page();
+      Object.assign(snapshot.result, change);
+      expect(await read(snapshot)).toMatchObject({
+        data: { coverage: 'partial', recheckCursor: null },
+      });
+    }
+    records.mockRejectedValueOnce(Error('private-error'));
+    expect(await read(page())).toMatchObject({
+      data: { coverage: 'partial', gaps: ['records-unavailable'] },
+    });
+    identity.mockReturnValue(null);
+    expect(await read(page())).toMatchObject({
+      data: { coverage: 'partial', recheckCursor: null },
+    });
+  });
+
+  it('rechecks without replay across reordering, other projects and sampling times', async () => {
+    const two = row('ctx_two');
+    const cursor = cursorOf(await read(page(two, row())));
+    two.projection.liveness.observedAt++;
+    expect(await read(page(row(), two, row('ctx_other', '/other')), cursor)).toEqual({
+      success: true,
+      data: { authority: 'evidence-only', source: 'orca', scope: 'local-active', unchanged: true },
+    });
+  });
+
+  it('invalidates on membership, runtime, binding, project, stage, activity, liveness or outcome drift', async () => {
+    const cursor = cursorOf(await read(page(row())));
+    const stale = { success: false, error: { code: 'E_CURSOR_STALE' } };
+    for (const snapshot of [page(), page(row('ctx_two')), page(row(), row('ctx_two'))]) {
+      expect(await read(snapshot, cursor)).toMatchObject(stale);
+    }
+    const runtime = page(row());
+    runtime._meta.runtimeId = 'different';
+    expect(await read(runtime, cursor)).toMatchObject(stale);
+    for (const change of [
+      { outcome: 'completed' },
+      { workspace: { kind: 'folder_or_worktree', id: 'replaced::' + root } },
+      { stage: { ...row().projection.stage, activity: 'working' } },
+      { provider: { id: 'codex' } },
+      { liveness: { verdict: 'live' } },
+      { stage: { ...row().projection.stage, detail: 'turn_started' } },
+    ]) {
+      const worker = row();
+      Object.assign(worker.projection, change);
+      expect(await read(page(worker), cursor)).toMatchObject(stale);
+    }
+    records.mockResolvedValueOnce([record()]);
+    expect(await read(page(row()), cursor)).toMatchObject(stale);
+    identity.mockReturnValue({ projectId: 'p2' });
+    expect(await read(page(row()), cursor)).toMatchObject(stale);
+  });
+
+  it('fails closed on incomplete rechecks, unavailable probes and synchronous runner failures', async () => {
+    const cursor = cursorOf(await read(page()));
+    const limited = page();
+    limited.result.scope.source = 'bound';
+    const stale = { success: false, error: { code: 'E_CURSOR_STALE' } };
+    expect(await read(limited, cursor)).toMatchObject(stale);
+    expect(await read(null, cursor)).toMatchObject(stale);
+    expect(
+      await readResumeWorkers(root, () => {
+        throw Error('private');
+      }),
+    ).toMatchObject({
+      success: true,
+      data: { coverage: 'unavailable', workers: null, recheckCursor: null },
+    });
+  });
+});
