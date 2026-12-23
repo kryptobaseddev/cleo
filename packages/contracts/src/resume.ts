@@ -351,10 +351,12 @@ export interface ResumeTask {
   type: TaskType | null;
   /** Priority. */
   priority: TaskPriority;
-  /** Stored (derived) status. */
+  /** Lease-derived task status. Can remain active after its session ends. */
   status: TaskStatus;
-  /** Its state class. */
+  /** Board column, including holder state. Use this when reconciling board totals. */
   stateClass: ResumeStateClass;
+  /** Same reason as the restart preview, including paused rows beyond its limit. */
+  pauseReason?: ResumeRespawn['reason'];
   /** Parent task. */
   parentId: string | null;
   /** Nearest epic ancestor. */
