@@ -9,10 +9,9 @@ import type {
   TaskV1ResultMessage,
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
-import {
-  type TaskV1LedgerEffect,
-  type TaskV1LedgerResult,
-  withTaskV1LedgerEffect,
+import type {
+  TaskV1LedgerEffect,
+  TaskV1LedgerResult,
 } from '@cleocode/core/store/task-operation-results.js';
 import {
   CLEO_RPC_VERSION,
@@ -29,6 +28,14 @@ import {
 } from './cleo-rpc.js';
 
 const projectionSuppression = new AsyncLocalStorage<boolean>();
+
+async function withLedgerEffect(
+  key: string,
+  work: () => Promise<CleoRpcResponse>,
+): Promise<CleoRpcResponse> {
+  const { withTaskV1LedgerEffect } = await import('@cleocode/core/store/task-operation-results.js');
+  return withTaskV1LedgerEffect(key, work);
+}
 
 /** Run one inbound task/v1 dispatch without emitting a duplicate reverse projection. */
 export function withoutTaskV1Projection<T>(work: () => T): T {
@@ -545,6 +552,7 @@ export function projectTaskV1Result(
     epoch === undefined ? value : { ...value, epoch };
 
   if (request.domain === 'tasks' && ['claim', 'start'].includes(request.operation)) {
+    if (params.forceClaim === true) return null;
     const progress = request.operation === 'claim' && typeof params.note === 'string';
     const op = progress ? ('progress' as const) : ('claim' as const);
     const mode: NonNullable<TaskV1Meta['mode']> =
@@ -959,7 +967,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           params: mapped.params,
         });
         if (!recovered && task.op === 'review_request') {
-          const response = await withTaskV1LedgerEffect(key, () =>
+          const response = await withLedgerEffect(key, () =>
             withoutTaskV1Projection(() => handler.handle(request, input.auth)),
           );
           return persistFinal(finalize(response));
@@ -1063,7 +1071,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         : undefined;
       heartbeat?.unref();
       try {
-        const response = await withTaskV1LedgerEffect(key, () =>
+        const response = await withLedgerEffect(key, () =>
           withoutTaskV1Projection(() => handler.handle(request, input.auth)),
         );
         const reply = await persistFinal(finalize(response));

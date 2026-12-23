@@ -1092,10 +1092,10 @@ fn build_task_record(
                 "leaseExpiresAt".to_owned(),
                 OrderedJson::string(row.lease_expires_at.as_deref().unwrap_or("")),
             ),
+            ("epoch".to_owned(), OrderedJson::int(row.claim_epoch)),
         ]);
         push_val(&mut own, "claim", claim_obj);
     }
-    push_val(&mut own, "claimEpoch", OrderedJson::int(row.claim_epoch));
 
     // Assigned after `taskToRecord` by `taskToShowRecord`, so it is last.
     let rel_counts = OrderedJson::Object(vec![

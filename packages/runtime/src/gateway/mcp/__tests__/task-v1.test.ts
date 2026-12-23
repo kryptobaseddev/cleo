@@ -1496,6 +1496,12 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
     ).toBeNull();
   });
 
+  it('holds forced-claim facts until AgentMBX supports the force mode', () => {
+    const forced = request('tasks', 'claim', { taskId: 'T100', forceClaim: true });
+    expect(projectTaskV1Result(forced, response(forced, claim), 1)).toBeNull();
+    expect(projectTaskV1Result(forced, response(forced, null, false), 1)).toBeNull();
+  });
+
   it('projects start/stop, refuses failed operations, and rejects malformed successes', () => {
     const started = request('tasks', 'start', { taskId: 'T100' });
     expect(projectTaskV1Result(started, response(started, claim), 1)).toMatchObject({
