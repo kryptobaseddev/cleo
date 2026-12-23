@@ -15,7 +15,7 @@ import type { GraphIndexFileReport } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTempDirSync } from '../../__tests__/test-cleanup.js';
 import { getNexusDb, getNexusNativeDb, resetNexusDbState } from '../../store/nexus-sqlite.js';
-import { getSymbolImpact } from '../impact.js';
+import { getSymbolImpact, nexusImpact } from '../impact.js';
 import { assessKnowledgeCoverage } from '../knowledge.js';
 import { resolveSourceRoots } from '../source-roots.js';
 
@@ -190,6 +190,123 @@ describe('nexus impact scoped coverage (T14365)', () => {
     );
     relation.run('rel-caller-target', CALLER_ID, TARGET_ID);
   }
+
+  it('T11870 fetches indexed incoming edges instead of loading the graph', async () => {
+    await seed({ failed: [] });
+    const native = getNexusNativeDb(projectRoot);
+    if (!native) throw new Error('Missing fixture database');
+    const spy = vi.spyOn(native, 'prepare');
+    let reads: string[];
+    try {
+      const impact = await getSymbolImpact(TARGET_ID, PROJECT_ID, projectRoot);
+      expect(impact.totalImpactedNodes).toBe(1);
+      reads = spy.mock.calls.map(([sql]) => sql);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(
+      reads.some(
+        (sql) => /from "?nexus_nodes"?/i.test(sql) && /where .*"?id"?\s*=\s*\?/is.test(sql),
+      ),
+    ).toBe(true);
+    expect(reads.some((sql) => /as display from nexus_nodes/i.test(sql))).toBe(false);
+    const edges = reads.find(
+      (sql) => /from "?nexus_relations"?\s/i.test(sql) && /source_id/i.test(sql),
+    );
+    if (!edges) throw new Error('No incoming edge read');
+    expect(edges).toMatch(/where .*target_id\s*=\s*\?/is);
+    const plan = native.prepare('EXPLAIN QUERY PLAN ' + edges).all(TARGET_ID);
+    expect(JSON.stringify(plan)).toContain('idx_nexus_relations_target');
+    expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
+  });
+
+  it('T11870 keeps first-edge explanations, cycles, dangling callers and depth boundaries', async () => {
+    await seed({ failed: [] });
+    const native = getNexusNativeDb(projectRoot);
+    if (!native) throw new Error('Missing fixture database');
+    native.exec(
+      "INSERT INTO nexus_relation_weights (relation_id,weight) VALUES ('rel-caller-target',0.625)",
+    );
+    const link = native.prepare(
+      'INSERT INTO nexus_relations (id, source_id, target_id, type, confidence) VALUES (?, ?, ?, ?, 1)',
+    );
+    link.run('duplicate', CALLER_ID, TARGET_ID, 'accesses');
+    link.run('ignored', BROKEN_ID, TARGET_ID, 'defines');
+    link.run('second', BROKEN_ID, CALLER_ID, 'imports');
+    link.run('cycle', TARGET_ID, CALLER_ID, 'calls');
+    link.run('dangling', 'absent', BROKEN_ID, 'accesses');
+    const compact = await getSymbolImpact(TARGET_ID, PROJECT_ID, projectRoot, { maxDepth: 1 });
+    expect(compact.impactByDepth).toMatchObject([{ nodes: [{ nodeId: CALLER_ID, reasons: [] }] }]);
+    const result = await nexusImpact(projectRoot, {
+      symbol: 'tarGET',
+      projectId: PROJECT_ID,
+      why: true,
+    });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        projectId: PROJECT_ID,
+        totalImpact: 3,
+        affected: [
+          {
+            depth: 1,
+            nodeId: CALLER_ID,
+            reasons: [
+              'called by 2 places',
+              'strength=0.625 via calls',
+              'depth=1 hop from target target',
+            ],
+          },
+          {
+            depth: 2,
+            nodeId: BROKEN_ID,
+            reasons: [
+              'called by 1 place',
+              'edge type imports (weight=0 — no plasticity yet)',
+              'depth=2 hop from target target',
+            ],
+          },
+          { depth: 3, nodeId: 'absent', label: 'absent', kind: 'unknown', filePath: null },
+        ],
+      },
+    });
+  });
+
+  it('T11870 streams folded names, preserving label fallback, ID precedence and qualified ties', async () => {
+    await seed({ failed: [] });
+    const native = getNexusNativeDb(projectRoot);
+    if (!native) throw new Error('Missing fixture database');
+    const add = native.prepare(
+      'INSERT INTO nexus_nodes (id,kind,name,label,file_path) VALUES (?,?,?,?,?)',
+    );
+    add.run('prefix', 'function', 'Übungen', 'Übungen', CALLER_FILE);
+    add.run('dir', 'folder', null, 'Übung', TARGET_FILE);
+    add.run('proc', 'process', 'Übung', 'Übung', null);
+    add.run('file', 'file', null, 'Übung', TARGET_FILE);
+    add.run('decoy', 'function', TARGET_ID, TARGET_ID, CALLER_FILE);
+    const exact = await getSymbolImpact('üBUNG', PROJECT_ID, projectRoot);
+    expect(exact.targetNodeId).toBe('file');
+    const partial = await getSymbolImpact('Übunge', PROJECT_ID, projectRoot);
+    expect(partial.targetNodeId).toBe('prefix');
+    expect((await getSymbolImpact(TARGET_ID, PROJECT_ID, projectRoot)).targetNodeId).toBe(
+      TARGET_ID,
+    );
+    add.run('another', 'function', 'übung', 'übung', CALLER_FILE);
+    expect(
+      await nexusImpact(projectRoot, { symbol: 'Übung', projectId: PROJECT_ID }),
+    ).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_AMBIGUOUS_SYMBOL',
+        details: {
+          candidates: [
+            { id: 'file', filePath: TARGET_FILE },
+            { id: 'another', filePath: CALLER_FILE },
+          ],
+        },
+      },
+    });
+  });
 
   it('control: with every file analyzed the answer is current and tiered', async () => {
     await seed({ failed: [] });

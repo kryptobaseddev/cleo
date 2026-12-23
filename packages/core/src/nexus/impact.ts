@@ -14,10 +14,10 @@ import type {
   NexusImpactParams,
   RiskTier,
 } from '@cleocode/contracts';
-import { eq, notInArray } from 'drizzle-orm';
+import { eq, placeholder } from 'drizzle-orm';
 import { compactKnowledgeCoverage } from '../doctor/knowledge-summary.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { getNexusDb, nexusSchema } from '../store/nexus-sqlite.js';
+import { getNexusDb, getNexusNativeDb, nexusSchema } from '../store/nexus-sqlite.js';
 import {
   assessKnowledgeCoverage,
   KnowledgeSymbolAmbiguityError,
@@ -100,10 +100,9 @@ export interface NexusImpactResult {
 /**
  * Analyse the blast radius for a named code symbol via BFS upstream traversal.
  *
- * Loads all nodes and relations from the nexus DB, builds a reverse adjacency
- * map (calls/imports/accesses edges pointing TO the target), and traverses
- * breadth-first up to `maxDepth` levels. Returns per-depth layers with risk
- * classification.
+ * Resolves identifiers directly and streams names for short queries. At each
+ * depth, follows the target index for callers, imports and accesses. The search
+ * tracks the reached nodes and the best matching symbols.
  *
  * Coverage is judged by the files this answer rests on — the target's file and
  * every traversed caller's file (T14365) — so a failed file elsewhere cannot
@@ -113,7 +112,7 @@ export interface NexusImpactResult {
  * qualified candidates.
  *
  * @param symbolName - Symbol name to analyse (partial match).
- * @param projectId  - Nexus project ID.
+ * @param requestedProjectId - Optional Nexus project ID, inferred from coverage when absent.
  * @param repoPath   - Absolute repository root path used for freshness checks.
  * @param opts       - Traversal options.
  * @returns Impact analysis result.
@@ -124,7 +123,7 @@ export interface NexusImpactResult {
  */
 export async function getSymbolImpact(
   symbolName: string,
-  projectId: string,
+  requestedProjectId: string | undefined,
   repoPath: string,
   opts: NexusImpactOptions = {},
 ): Promise<NexusImpactResult> {
@@ -133,7 +132,8 @@ export async function getSymbolImpact(
     Math.min(Number.isFinite(opts.maxDepth) ? (opts.maxDepth ?? 3) : 3, 5),
   );
   const whyFlag = opts.why ?? false;
-  const assessed = await assessKnowledgeCoverage(repoPath, projectId);
+  const assessed = await assessKnowledgeCoverage(repoPath, requestedProjectId);
+  const projectId = assessed.projectId;
   const present = (scoped: KnowledgeCoverage): KnowledgeCoverage =>
     opts.coverageDetail
       ? scoped
@@ -162,93 +162,103 @@ export async function getSymbolImpact(
   if (projectCoverage.status === 'failed' || projectCoverage.status === 'missing')
     return emptyResult(projectCoverage);
   const db = await getNexusDb(repoPath);
-  const projectSymbolNodes = db
-    .select()
-    .from(nexusSchema.nexusNodes)
-    .where(notInArray(nexusSchema.nexusNodes.kind, ['community', 'process']))
-    .all();
-  const targetNode = resolveKnowledgeSymbol(symbolName, projectSymbolNodes);
-  if (!targetNode) {
+  const native = getNexusNativeDb(repoPath);
+  if (!native) throw new Error('The graph database is unavailable.');
+
+  // Keep successive index probes on a single published graph generation.
+  const traversal = db.transaction((tx) => {
+    const byId = tx
+      .select()
+      .from(nexusSchema.nexusNodes)
+      .where(eq(nexusSchema.nexusNodes.id, placeholder('id')))
+      .prepare();
+    const lookup = (id: string) => byId.get({ id });
+    const direct = lookup(symbolName);
+    const resolveName = () => {
+      // SQLite lower() only folds ASCII. Keep JS case folding for Unicode names.
+      // Only hydrate matching rows. Look for substrings in a second pass so a
+      // common prefix cannot fill the heap before a late exact match.
+      const names = native.prepare(`SELECT id, COALESCE(name, label) AS display FROM nexus_nodes
+        WHERE kind NOT IN ('community', 'process', 'folder')`);
+      const needle = symbolName.toLowerCase();
+      for (const exact of [true, false]) {
+        const matches = [];
+        for (const row of names.iterate()) {
+          const display = String(row['display']).toLowerCase();
+          if (exact ? display === needle : display.includes(needle)) {
+            const node = lookup(String(row['id']));
+            if (node) matches.push(node);
+          }
+        }
+        if (matches.length) return resolveKnowledgeSymbol(symbolName, matches);
+      }
+      return null;
+    };
+    const targetNode =
+      direct && direct.kind !== 'community' && direct.kind !== 'process' ? direct : resolveName();
+    if (!targetNode) return null;
+    const targetId = targetNode.id;
+    const targetLabel = targetNode.name ?? targetNode.label;
+
+    // Preserve first-edge wins across duplicate paths. The target index already
+    // orders a target's incoming relations by rowid.
+    const incoming =
+      native.prepare(`SELECT r.source_id, n.name, n.kind, n.file_path ${whyFlag ? ', r.type, w.weight' : ''}
+      FROM nexus_relations r
+      ${whyFlag ? 'LEFT JOIN nexus_relation_weights w ON w.relation_id = r.id' : ''}
+      LEFT JOIN nexus_nodes n ON n.id = r.source_id AND n.kind NOT IN ('community','process')
+      WHERE r.target_id = ? AND r.type IN ('calls','imports','accesses')
+      ORDER BY r.rowid`);
+    const incomingCount = whyFlag
+      ? native.prepare(`SELECT count(*) AS total FROM nexus_relations
+      WHERE target_id = ? AND type IN ('calls','imports','accesses')`)
+      : undefined;
+
+    // BFS traversal
+    const visited = new Set<string>([targetId]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: targetId, depth: 0 }];
+    const impactByDepth: NexusImpactNode[][] = [];
+
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i]!;
+      for (const edge of incoming.iterate(item.id)) {
+        const callerId = String(edge['source_id']);
+        if (visited.has(callerId)) continue;
+        visited.add(callerId);
+        const depth = item.depth + 1;
+        const reasons: string[] = [];
+        if (incomingCount) {
+          const calls = Number(incomingCount.get(callerId)?.['total'] ?? 0);
+          const weight = Number(edge['weight'] ?? 0);
+          if (calls > 0) {
+            reasons.push(`called by ${calls} place${calls === 1 ? '' : 's'}`);
+          }
+          if (weight > 0) {
+            reasons.push(`strength=${weight.toFixed(3)} via ${edge['type']}`);
+          } else {
+            reasons.push(`edge type ${edge['type']} (weight=0 — no plasticity yet)`);
+          }
+          reasons.push(`depth=${depth} hop from target ${targetLabel}`);
+        }
+        if (!impactByDepth[depth - 1]) impactByDepth[depth - 1] = [];
+        impactByDepth[depth - 1].push({
+          nodeId: callerId,
+          name: String(edge['name'] ?? callerId),
+          kind: String(edge['kind'] ?? 'unknown'),
+          filePath: edge['file_path'] ? String(edge['file_path']) : null,
+          reasons,
+        });
+        if (depth < maxDepth) queue.push({ id: callerId, depth });
+      }
+    }
+
+    return { targetNode, impactByDepth, totalImpact: visited.size - 1 };
+  });
+  if (!traversal) {
     recordKnowledgeGap(projectCoverage, 'missing', `No indexed symbol matches '${symbolName}'.`);
     return emptyResult(projectCoverage);
   }
-  const joined = db
-    .select()
-    .from(nexusSchema.nexusRelations)
-    .leftJoin(
-      nexusSchema.nexusRelationWeights,
-      eq(nexusSchema.nexusRelationWeights.relationId, nexusSchema.nexusRelations.id),
-    )
-    .all();
-  const allRelations = joined.map((row) => ({
-    ...row.nexus_relations,
-    weight: row.nexus_relation_weights?.weight ?? null,
-  }));
-  const nodeById = new Map(projectSymbolNodes.map((node) => [node.id, node]));
-  const targetId = targetNode.id;
-  const targetLabel = targetNode.name ?? targetNode.label;
-
-  // Build reverse adjacency: targetId → [{ sourceId, type, weight }]
-  const reverseAdj = new Map<
-    string,
-    Array<{ sourceId: string; type: string; weight: number | null }>
-  >();
-  const incomingCount = new Map<string, number>();
-  for (const r of allRelations) {
-    if (r['type'] === 'calls' || r['type'] === 'imports' || r['type'] === 'accesses') {
-      const tid = String(r['targetId']);
-      const sid = String(r['sourceId']);
-      const typ = String(r['type']);
-      const wRaw = r['weight'];
-      const weight = typeof wRaw === 'number' ? wRaw : wRaw != null ? Number(wRaw) : null;
-      if (!reverseAdj.has(tid)) reverseAdj.set(tid, []);
-      reverseAdj.get(tid)!.push({ sourceId: sid, type: typ, weight });
-      incomingCount.set(tid, (incomingCount.get(tid) ?? 0) + 1);
-    }
-  }
-
-  // BFS traversal
-  const visited = new Set<string>([targetId]);
-  const queue: Array<{ id: string; depth: number }> = [{ id: targetId, depth: 0 }];
-  const impactByDepth: NexusImpactNode[][] = [];
-
-  while (queue.length > 0) {
-    const item = queue.shift()!;
-    if (item.depth >= maxDepth) continue;
-
-    const callers = reverseAdj.get(item.id) ?? [];
-    for (const edge of callers) {
-      const callerId = edge.sourceId;
-      if (visited.has(callerId)) continue;
-      visited.add(callerId);
-      const depth = item.depth + 1;
-      const callerNode = nodeById.get(callerId);
-      const reasons: string[] = [];
-      if (whyFlag) {
-        const calls = incomingCount.get(callerId) ?? 0;
-        if (calls > 0) {
-          reasons.push(`called by ${calls} place${calls === 1 ? '' : 's'}`);
-        }
-        if (edge.weight != null && edge.weight > 0) {
-          reasons.push(`strength=${edge.weight.toFixed(3)} via ${edge.type}`);
-        } else {
-          reasons.push(`edge type ${edge.type} (weight=0 — no plasticity yet)`);
-        }
-        reasons.push(`depth=${depth} hop from target ${targetLabel}`);
-      }
-      if (!impactByDepth[depth - 1]) impactByDepth[depth - 1] = [];
-      impactByDepth[depth - 1].push({
-        nodeId: callerId,
-        name: String(callerNode?.['name'] ?? callerId),
-        kind: String(callerNode?.['kind'] ?? 'unknown'),
-        filePath: callerNode?.['filePath'] ? String(callerNode['filePath']) : null,
-        reasons,
-      });
-      queue.push({ id: callerId, depth });
-    }
-  }
-
-  const totalImpact = visited.size - 1;
+  const { targetNode, impactByDepth, totalImpact } = traversal;
   const answerFiles = [targetNode.filePath, ...impactByDepth.flat().map((node) => node.filePath)];
   const coverage = scopeTo(answerFiles.filter((path): path is string => path !== null));
   const riskLevel: NexusRiskLevel =
@@ -272,22 +282,14 @@ export async function getSymbolImpact(
   const layers: NexusImpactLayer[] = impactByDepth.map((layer, i) => ({
     depth: i + 1,
     label: depthLabels[i] ?? `depth ${i + 1}`,
-    nodes: whyFlag
-      ? layer
-      : layer.map(({ nodeId, name, kind, filePath }) => ({
-          nodeId,
-          name,
-          kind,
-          filePath,
-          reasons: [],
-        })),
+    nodes: layer,
   }));
 
   return {
     query: symbolName,
     projectId,
     coverage: present(coverage),
-    targetNodeId: targetId,
+    targetNodeId: targetNode.id,
     targetName: targetNode['name'],
     targetKind: targetNode['kind'],
     targetFilePath: targetNode['filePath'],
@@ -325,8 +327,7 @@ export async function nexusImpact(
   params: NexusImpactParams,
 ): Promise<EngineResult<ImpactOperationResult>> {
   try {
-    const coverage = await assessKnowledgeCoverage(projectRoot, params.projectId);
-    const impact = await getSymbolImpact(params.symbol, coverage.projectId, projectRoot, {
+    const impact = await getSymbolImpact(params.symbol, params.projectId, projectRoot, {
       why: params.why,
       maxDepth: params.depth,
       coverageDetail: params.coverageDetail,
