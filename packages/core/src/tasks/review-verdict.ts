@@ -388,15 +388,18 @@ function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitR
     });
   const sha = /^[0-9a-f]{40}$/;
   if (!sha.test(headSha) || !sha.test(baseSha) || !/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base))
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
     throw refuse(ExitCode.DEPENDENCY_ERROR, 'gh did not name its base and head commits');
   let local: LocalPrDiff;
   try {
     local = localPrDiff(cwd, prNumber, { base, baseSha, headSha }, git);
   } catch (err) {
     const said = err instanceof Error ? err.message : String(err);
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
     throw refuse(ExitCode.DEPENDENCY_ERROR, `local git could not compute it: ${said}`, err);
   }
   if (local.diff === null)
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
     throw refuse(
       ExitCode.CONTEXT_STALE,
       `origin's refs/pull/${prNumber}/head is ${local.localHead || 'missing'}, not the head gh reports (${headSha})`,
