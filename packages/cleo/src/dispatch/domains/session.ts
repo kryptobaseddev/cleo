@@ -240,6 +240,7 @@ async function sessionBoardOp(
     return {
       success: true as const,
       data: {
+        leadTransfer: board.leadTransfer,
         unchanged: true,
         authority: board.authority,
         projectId: board.projectId,

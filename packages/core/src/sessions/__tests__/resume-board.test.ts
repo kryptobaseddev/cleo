@@ -1980,7 +1980,7 @@ describe('project anchors beyond recent sessions', () => {
     }
   });
 
-  it('T15446 rechecks the incumbent and distinguishes scope, holder, epoch and lost liveness from a ticking clock', async () => {
+  it('T15446 T15559 rechecks the incumbent without authorizing transfer, even for a live owner', async () => {
     writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors());
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
@@ -2003,22 +2003,59 @@ describe('project anchors beyond recent sessions', () => {
       stderr: '',
     });
     const runner = vi.spyOn(mbx, 'runnerOf');
-    const check = async (value: object) => {
+    // A shared MCP process can see the very same provider ID for a lead
+    // and for its child. Neither this ID nor an agent label proves the caller.
+    const session = { cli: 'claude', session_id: 'private-reader-id' };
+    runner.mockReturnValue(async () => reply({ ...data, liveness: { ...liveness, session } }));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', session.session_id);
+    vi.stubEnv('CODEX_THREAD_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const shared = await readResumeLead(root);
+    expect(shared.leadTransfer).toEqual({
+      authorized: false,
+      reason: 'No transfer. The live incumbent continues.',
+      next: 'Other readers brief on PRs, holds and task order.',
+    });
+    expect(shared.incumbent).not.toHaveProperty('readerIsIncumbent');
+    expect(JSON.stringify(shared)).not.toContain(session.session_id);
+    for (const role of ['lead', 'subagent', 'worker']) {
+      vi.stubEnv('CLEO_AGENT_ROLE', role);
+      vi.stubEnv('CLEO_AGENT_ID', role);
+      const peer = await readResumeLead(root);
+      expect(peer.leadTransfer).toEqual(shared.leadTransfer);
+      expect(peer.recheckCursor).toBe(shared.recheckCursor);
+    }
+    const check = async (value: object, live = false) => {
       runner.mockReturnValue(async () => reply(value));
-      return (await readResumeLead(root)).recheckCursor;
+      const board = await readResumeLead(root);
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
+      expect(Object.keys(board)[0]).toBe('leadTransfer');
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      return board.recheckCursor;
     };
-    const current = await check(data);
+    const current = await check(data, true);
     expect(current).toBeTruthy();
-    expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: 5 } })).toBe(current);
-    expect(await check({ ...data, epoch: 4 })).not.toBe(current);
-    expect(await check({ ...data, head: { ...head, agent: 'other' } })).not.toBe(current);
+    expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: 5 } }, true)).toBe(
+      current,
+    );
+    expect(await check({ ...data, epoch: 4 }, true)).not.toBe(current);
+    expect(await check({ ...data, head: { ...head, agent: 'other' } }, true)).not.toBe(current);
+    expect(await check({ ...data, liveness: { ...liveness, authoritative: false } })).toBeNull();
+    expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: null } })).toBeNull();
     expect(await check({ ...data, liveness: { ...liveness, heartbeat_age_s: 600 } })).toBeNull();
     expect(await check({ ...data, liveness: { ...liveness, scope: 'peer' } })).toBeNull();
     expect(await check({ ...data, key: 'other-project' })).toBeNull();
     const absent = await check({ ...data, state: 'none', epoch: 0, head: null, liveness: null });
     expect(absent).toBeTruthy();
     expect(absent).not.toBe(current);
-    expect((await readResumeLead(root, false)).recheckCursor).not.toBe(absent);
+    const skipped = await readResumeLead(root, false);
+    expect(skipped.leadTransfer).toMatchObject({
+      authorized: false,
+      reason: expect.stringContaining('cannot assume'),
+    });
+    expect(skipped.recheckCursor).not.toBe(absent);
   });
 
   it('T15426 honors disabled MBX without launching the configured binary', async () => {

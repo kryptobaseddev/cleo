@@ -765,7 +765,21 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       },
     ];
   });
+  const verifiedLive =
+    incumbent.state === 'live' &&
+    incumbent.liveness?.authoritative &&
+    incumbent.liveness.heartbeat_age_s !== null &&
+    incumbent.liveness.scope === 'native';
   const result = {
+    // T15559: distinguish the reader's authority from the observed owner's
+    // authority before exposing the incumbent or any historical instructions.
+    leadTransfer: {
+      authorized: false as const,
+      reason: verifiedLive
+        ? 'No transfer. The live incumbent continues.'
+        : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+      next: 'Other readers brief on PRs, holds and task order.',
+    },
     authority: 'evidence-only' as const,
     incumbent,
     projectId,
@@ -784,7 +798,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       fix: 'Refresh and verify all lead sources.',
     }),
     guidance:
-      'No transfer. Notes are historical. Recheck with the same flags and cursor=recheckCursor. Verify reviews, CI and deploy.',
+      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
@@ -840,10 +854,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     !(
       incumbent.state === 'skipped' ||
       (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
-      (incumbent.state === 'live' &&
-        incumbent.liveness?.authoritative &&
-        incumbent.liveness.heartbeat_age_s !== null &&
-        incumbent.liveness.scope === 'native')
+      verifiedLive
     )
   )
     return result;
