@@ -5672,6 +5672,7 @@ export type MutateTasksUpdateData = {
         }>;
         removeRelates?: Array<string>;
         expectedUpdatedAt?: string;
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
