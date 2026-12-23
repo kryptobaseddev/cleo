@@ -24,7 +24,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { getProjectRoot } from '@cleocode/core';
+import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
@@ -229,7 +229,7 @@ const statusCommand = defineCommand({
   },
   async run({ args }) {
     const { goalStatus } = await import('@cleocode/core/goal/status.js');
-    const result = goalStatus({
+    const result = await goalStatus({
       projectRoot: getProjectRoot(),
       ...(typeof args.task === 'string' && args.task ? { taskId: args.task } : {}),
     });

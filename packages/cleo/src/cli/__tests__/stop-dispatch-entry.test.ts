@@ -582,6 +582,32 @@ describe('stopDispatch (T13796)', () => {
     expect(missing.runTick).not.toHaveBeenCalled();
     expect(missing.askEnforce).toHaveBeenCalledOnce();
     expect(readdirSync(stateDir)).toEqual([]);
+    // An in-process tick replaces the spawn; null (an older runtime) keeps it (T15563).
+    const inProcess = deps({ started: true, status: 0, stdout: '' });
+    const block = '{"decision":"block","reason":"in-process"}\n';
+    const tickInProcess = vi.fn(async () => ({ status: 0, stdout: block }));
+    expect(await stopDispatch(STOP, {}, { ...inProcess.deps, tickInProcess })).toEqual({
+      stdout: block,
+    });
+    expect(tickInProcess).toHaveBeenCalledWith(STOP, 30_000);
+    expect(inProcess.runTick).not.toHaveBeenCalled();
+    await stopDispatch(STOP, {}, { ...inProcess.deps, tickInProcess: async () => null });
+    expect(inProcess.runTick).toHaveBeenCalledWith(TICK, STOP, 30_000);
+    tickInProcess.mockClear();
+    await stopDispatch(
+      STOP,
+      { CLEO_GOAL_TICK_COMMAND: 'my-goal tick' },
+      { ...inProcess.deps, tickInProcess },
+    );
+    expect(tickInProcess).not.toHaveBeenCalled();
+    // An overrun tick is still running: the caller is told to exit after printing.
+    const late = await stopDispatch(
+      STOP,
+      {},
+      { ...inProcess.deps, tickInProcess: async () => ({ status: null, stdout: '' }) },
+    );
+    expect(late).toEqual({ stdout: expect.stringContaining('30s deadline'), tickAbandoned: true });
+    rmSync(join(stateDir, 's.count'));
     // An explicit CLEO_GOAL_TICK_COMMAND needs no bin.
     const custom = deps({ started: true, status: 0, stdout: '' }, async () => '', true, null);
     await stopDispatch(STOP, { CLEO_GOAL_TICK_COMMAND: 'my-goal tick' }, custom.deps);
