@@ -55,14 +55,41 @@ export function lessonRuleError(title: string | undefined): string | null {
   return null;
 }
 
+const CURRENT_LESSONS = `FROM main.brain_observations
+  WHERE type = 'lesson' AND invalid_at IS NULL
+  ORDER BY created_at DESC, id DESC LIMIT ?`;
+
+/**
+ * Read the newest current lesson on the open project connection. Leave incident
+ * narratives in BRAIN and withhold malformed legacy rules in their entirety.
+ *
+ * @param db - The project store used by this resume snapshot.
+ * @returns A bounded reference or undefined when the project has no lesson.
+ * @example
+ * ```ts
+ * const lesson = readProjectLessonPreview(db);
+ * ```
+ */
+export function readProjectLessonPreview(db: DatabaseSync) {
+  const row = db.prepare(`SELECT id, title ${CURRENT_LESSONS}`).get(1);
+  if (!row) return undefined;
+  const id = row.id;
+  // @sync-invariant none:input-shape a malformed imported reference cannot form a CLI command
+  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
+    throw new Error('Invalid project lesson identifier');
+  }
+  const title = typeof row.title === 'string' ? row.title.trim() : '';
+  return {
+    id,
+    rule: lessonRuleError(title) ? null : title,
+    _next: { fetch: `cleo memory fetch ${id}` },
+  };
+}
+
 /** Read current lessons from one store, newest first. */
 function readLessons(db: DatabaseSync, scope: 'project' | 'global', limit: number): LessonEntry[] {
   return db
-    .prepare(
-      `SELECT id, title, narrative, created_at FROM main.brain_observations
-       WHERE type = 'lesson' AND invalid_at IS NULL
-       ORDER BY created_at DESC, id DESC LIMIT ?`,
-    )
+    .prepare(`SELECT id, title, narrative, created_at ${CURRENT_LESSONS}`)
     .all(limit)
     .map((row) => ({
       id: String(row.id),

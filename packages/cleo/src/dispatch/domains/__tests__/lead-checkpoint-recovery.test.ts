@@ -6,6 +6,7 @@ import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
@@ -140,13 +141,37 @@ async function checkRecovery(kind: 'pr' | 'task') {
       sessionId: other.id,
       ended: true,
     });
+    await (await getBrainAccessor(root)).addObservation({
+      id: 'O-resume',
+      type: 'lesson',
+      title: 'Verify holds before resuming',
+      narrative: 'Private incident history',
+      sourceType: 'manual',
+      createdAt: updatedAt,
+    });
     const board = cli(['resume', '--no-mbx', '--no-prs', '--no-git-page']) as ResumeBoard;
+    expect(board.projectLesson).toEqual({
+      id: 'O-resume',
+      rule: 'Verify holds before resuming',
+      _next: { fetch: 'cleo memory fetch O-resume' },
+    });
     const route = board.summary.projectAnchors.continuation?.latestNote?.lead;
     if (!route) throw Error('Startup omitted the passive lead read');
     const direct = cli([...route.cli.split(' ').slice(1), '--no-mbx']);
     const gateway = createGatewayHandler({
       handlers: new Map([['session', new SessionHandler()]]),
     });
+    const initial = await callTool(gateway, 'cleo_session_board', {
+      mbx: false,
+      prs: false,
+      gitPage: false,
+      compact: true,
+    });
+    expect(JSON.parse(initial.content[0]!.text)).toMatchObject({
+      success: true,
+      data: { projectLesson: board.projectLesson },
+    });
+    expect(initial.content[0]!.text).not.toContain('Private incident history');
     const read = async (cursor?: string) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,
