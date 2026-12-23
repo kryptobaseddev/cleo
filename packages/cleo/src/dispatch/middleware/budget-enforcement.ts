@@ -253,7 +253,8 @@ async function noteWithheldRecovery(
     const offerHold = (candidate: object) =>
       offer({ authority, endedAt, ...candidate }) || offer(candidate);
     const step = (nextAction: string) =>
-      offerHold({ ...hold, nextAction, nextActionCount: nextActions.length });
+      offerHold({ ...hold, nextAction, nextActionCount: nextActions.length }) ||
+      offerHold({ ...hold, nextAction });
     if (
       !step(nextActions[0]) &&
       !(typeof hint === 'string' && hint && hint !== nextActions[0] && step(hint))

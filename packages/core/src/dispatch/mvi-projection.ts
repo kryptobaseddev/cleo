@@ -1276,7 +1276,7 @@ export function compactEmptyRootEvidence(resume: unknown) {
   };
 }
 
-/** Restore the latest author's whole change list only beside their complete ordered steps. */
+/** Restore the latest author's whole change list independently of the step preview. */
 export function writtenInstructions(original: unknown, projected: Record<string, unknown>) {
   if (!isRecord(original)) return;
   const source = isRecord(original['briefing']) ? original['briefing'] : original;
@@ -1289,15 +1289,8 @@ export function writtenInstructions(original: unknown, projected: Record<string,
   const full = saved['continuation'];
   const preview = shown['continuation'];
   if (!isRecord(full) || !isRecord(preview) || 'changedWork' in preview) return;
-  const { changedWork, nextActions } = full;
-  if (
-    !Array.isArray(changedWork) ||
-    !changedWork.length ||
-    !Array.isArray(nextActions) ||
-    !nextActions.length ||
-    JSON.stringify(nextActions) !== JSON.stringify(preview['nextActions'])
-  )
-    return;
+  const { changedWork } = full;
+  if (!Array.isArray(changedWork) || !changedWork.length) return;
   return { ...visible, handoff: { ...shown, continuation: { ...preview, changedWork } } };
 }
 
@@ -1365,16 +1358,23 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
     )
       continue;
     const steps = row['continuation'];
-    if (!isRecord(steps) || !Array.isArray(steps['nextActions']) || !steps['nextActions'].length)
-      continue;
+    const actions = isRecord(steps) ? steps['nextActions'] : undefined;
+    const hint = row['nextAction'];
+    const nextActions =
+      Array.isArray(actions) && actions.length
+        ? actions
+        : typeof hint === 'string' && hint.trim()
+          ? [hint]
+          : undefined;
+    if (!nextActions) continue;
     return {
       authority: 'historical',
       sessionId: row['sessionId'],
       endedAt: row['endedAt'],
       note: row['note'],
       actionPrStatus: row['actionPrStatus'] ?? 'unknown',
-      nextActions: steps['nextActions'],
-      changedWork: steps['changedWork'],
+      nextActions,
+      changedWork: isRecord(steps) ? steps['changedWork'] : undefined,
       blockers: [],
     };
   }

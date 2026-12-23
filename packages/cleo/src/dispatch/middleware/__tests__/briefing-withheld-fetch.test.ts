@@ -447,6 +447,23 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       historicalHandoff: { blockers: held.continuation.blockers, nextAction: held.nextAction },
     });
     expect(tightHold).not.toHaveProperty('historicalHandoff.endedAt');
+    const counted = await dispatch({
+      lastSession,
+      projectHandoff: {
+        workstreams: [
+          worker,
+          { ...tooLarge, note: held.note + 'x'.repeat(8192 - size(band.data) + 12) },
+        ],
+      },
+    });
+    const exact = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12 + 8192 - size(counted.data) + 1),
+    });
+    expect(exact).toMatchObject({
+      historicalHandoff: { blockers: held.continuation.blockers, nextAction: held.nextAction },
+    });
+    expect(exact).not.toHaveProperty('historicalHandoff.nextActionCount');
     const full = await dispatch({ lastSession, projectHandoff: { workstreams: [worker, held] } });
     const tight = await run({
       ...held,
@@ -505,6 +522,41 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     expect(both.view).toMatchObject({
       lastSession: latest,
       historicalHandoff: { blockers: prior.continuation.blockers },
+    });
+  });
+
+  it('T15585 keeps current changes with no steps and beyond the two-step preview', async () => {
+    for (const nextActions of [[], ['First', 'Second', 'Third']]) {
+      const changedWork = ['Updated the current board'];
+      const { view } = await dispatch({
+        lastSession: {
+          ...lastSession,
+          handoff: { ...lastSession.handoff, continuation: { changedWork, nextActions } },
+        },
+        projectHandoff: { workstreams: [worker, ordered] },
+      });
+      expect(view).toHaveProperty('lastSession.handoff.continuation.changedWork', changedWork);
+      if (!nextActions.length)
+        expect(view).toHaveProperty(
+          'historicalHandoff.nextActions',
+          ordered.continuation.nextActions,
+        );
+      else expect(view).not.toHaveProperty('historicalHandoff');
+    }
+  });
+
+  it('T15585 keeps a newer scalar step ahead of an older ordered plan', async () => {
+    const scalar = {
+      sessionId: 'recent',
+      endedAt: '2026-12-21T12:01:30Z',
+      nextAction: 'Check the build',
+    };
+    const { view } = await dispatch({
+      lastSession,
+      projectHandoff: { workstreams: [worker, scalar, ordered] },
+    });
+    expect(view).toMatchObject({
+      historicalHandoff: { sessionId: 'recent', nextActions: [scalar.nextAction] },
     });
   });
 
@@ -731,7 +783,10 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     const forceMinimal = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['h' + i, 1]));
     async function projectBriefing(padding: number, blocked: boolean) {
       const registeredJobs = { preview: [{ hold: 'x'.repeat(padding) }] };
-      const earlier = blocked ? prior : { ...prior, continuation: { blockers: [] } };
+      // No scalar action in the size control. It would now qualify as a historical plan.
+      const earlier = blocked
+        ? prior
+        : { ...prior, nextAction: undefined, continuation: { blockers: [] } };
       const result = await dispatch({
         ...forceMinimal,
         ...essential,
