@@ -1952,6 +1952,12 @@ describe('project anchors beyond recent sessions', () => {
     it('T15494 directs cold readers to checked evidence without promoting a truncated note', async () => {
       const action = 'Review the full hold. ' + 'Δ'.repeat(300);
       continuation({ savedNextAction: action });
+      const { projectAnchors } = await computeResumeSummary(root);
+      expect(projectAnchors.leadRead).toEqual({
+        ...projectAnchors.continuation?.latestNote?.lead,
+        transferAuthorized: false,
+        actionVerified: false,
+      });
       for (const latest of await previews()) {
         expect(latest?.lead).toEqual({
           cli: 'cleo session board --lead',
@@ -1984,6 +1990,36 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
     });
 
+    it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {
+      const memo = 'PR #430 first. ' + 'History '.repeat(40) + 'Review the release receipt.';
+      const hold = 'Keep shipment on hold until sign-off.';
+      note('T9001', stamp + memo);
+      note('T9002', 'Review #430 before #401.');
+      note('T9003', hold);
+      const { projectAnchors: a } = await computeResumeSummary(root);
+      expect(a.leadRead).toEqual({
+        cli: 'cleo session board --lead',
+        mcp: 'cleo_session_board',
+        params: { lead: true },
+        transferAuthorized: false,
+        actionVerified: false,
+      });
+      expect(a.continuation?.latestNote?.lead).toBeUndefined();
+      expect(a.continuation?.latestNote?.text).not.toContain('release receipt');
+      expect(JSON.stringify(a)).not.toContain(hold);
+      const board = await refused();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.handoff).toMatchObject({
+        success: false,
+        error: { message: 'No typed handoff.' },
+      });
+      expect(board.roots.map((row) => row.note)).toEqual([
+        stamp + memo,
+        'Review #430 before #401.',
+        hold,
+      ]);
+    });
+
     it('T15494 ignores prose, invalid typed notes and a different continuation', async () => {
       for (const raw of [
         'Read this ' + JSON.stringify({ leadHandoff: saved }),
@@ -1991,7 +2027,9 @@ describe('project anchors beyond recent sessions', () => {
         JSON.stringify({ leadHandoff: { ...saved, sourceTaskIds: ['T9003', 'T9002'] } }),
       ]) {
         note('T9001', stamp + raw);
-        const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+        const { projectAnchors } = await computeResumeSummary(root);
+        const latest = projectAnchors.continuation?.latestNote;
+        expect(projectAnchors.leadRead?.params).toEqual({ lead: true });
         expect(latest?.lead).toBeUndefined();
         expect(latest?.text).toBeTruthy();
         expect(latest?.fetch.total).toBe(1);
@@ -2320,8 +2358,9 @@ describe('project anchors beyond recent sessions', () => {
     const write = db.prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id = 'T9001'");
     for (const raw of ['[]', 'invalid', '[null,"  "]']) {
       write.run(raw);
-      const { continuation } = (await computeResumeSummary(root)).projectAnchors;
+      const { continuation, leadRead } = (await computeResumeSummary(root)).projectAnchors;
       expect(continuation?.status).toBe('resolved');
+      expect(leadRead?.transferAuthorized).toBe(false);
       expect(continuation?.latestNote).toBeUndefined();
     }
     write.run(JSON.stringify(['before', 'continued '.repeat(1000), '  ']));
@@ -2629,7 +2668,9 @@ describe('project anchors beyond recent sessions', () => {
 
   it('discloses a missing manifest without selecting recent handoffs as anchors', async () => {
     await rm(join(root, '.cleo', 'project.json'));
-    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+    const { projectAnchors } = await computeResumeSummary(root);
+    expect(projectAnchors.leadRead).toBeUndefined();
+    expect(projectAnchors).toMatchObject({
       status: 'absent',
       sha256: null,
       roots: [],
@@ -2648,7 +2689,9 @@ describe('project anchors beyond recent sessions', () => {
       resumeAnchors: declaration,
     });
     await writeFile(join(root, '.cleo', 'project.json'), raw);
-    expect((await computeResumeSummary(root)).projectAnchors).toMatchObject({
+    const { projectAnchors } = await computeResumeSummary(root);
+    expect(projectAnchors.leadRead).toBeUndefined();
+    expect(projectAnchors).toMatchObject({
       status,
       roots: [],
       sha256: createHash('sha256').update(raw).digest('hex'),

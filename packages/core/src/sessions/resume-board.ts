@@ -624,6 +624,17 @@ async function readProjectAnchors(
       return read ? [read] : [];
     });
     if (items.length) result.rootNotes = { mcp: 'cleo_tasks_show', items };
+    // Discovery depends on the project declaration alone. Keep latestNote.lead
+    // reserved for structured checkpoints whose local sources matched.
+    if (!leadPages && result.continuation?.task) {
+      result.leadRead = {
+        cli: 'cleo session board --lead',
+        mcp: 'cleo_session_board',
+        params: { lead: true },
+        transferAuthorized: false,
+        actionVerified: false,
+      };
+    }
     if (result.continuation?.task && preview) {
       const taskId = result.continuation.task.id;
       const read = reads.get(taskId);
