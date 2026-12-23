@@ -2118,23 +2118,29 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
     };
   }
   const ctx = new TableContext(db, scope);
-  const syncSet = new Set(syncSetTables(scope).filter((t) => hasTable(db, t)));
   const inBaseline = new Set<string>();
   const divergent = new Set<string>();
-  // A row with a live capture differs because of a captured edit the sealer
-  // will hash: neither in baseline nor an uncaptured divergence.
-  const liveCapture = hasTable(db, '_sync_capture')
-    ? db.prepare("SELECT 1 FROM _sync_capture WHERE state = 'live' AND tbl = ? AND uid = ? LIMIT 1")
-    : null;
-  for (const m of db
-    .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-    .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-    if (!syncSet.has(m.tbl)) continue;
-    if (liveCapture?.get(m.tbl, m.uid)) continue;
-    const def = ctx.tableDef(m.tbl);
+  // A live capture belongs to the sealer. The capture key is (tbl, rk, op),
+  // not (tbl, uid). Build the UID exclusion once per table, including when
+  // a restored outbox holds many inherited captures. A null UID must never
+  // exclude an unrelated row. Stream the (tbl, uid) primary key range.
+  const exclude = hasTable(db, '_sync_capture')
+    ? " AND uid NOT IN (SELECT uid FROM _sync_capture WHERE tbl = $tbl AND state = 'live' AND uid IS NOT NULL)"
+    : '';
+  const rows = db.prepare(
+    'SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0 AND tbl = $tbl' + exclude,
+  );
+  for (const tbl of syncSetTables(scope)) {
+    if (!hasTable(db, tbl)) continue;
+    const def = ctx.tableDef(tbl);
     if (!def) continue;
-    if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(m.tbl, m.uid));
-    else divergent.add(m.tbl);
+    for (const m of rows.iterate({ $tbl: tbl }) as Iterable<{
+      uid: string;
+      chash: string | null;
+    }>) {
+      if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(tbl, m.uid));
+      else divergent.add(tbl);
+    }
   }
   return { inBaseline, divergent, suspect: suspectTables(db), changes: totalChanges(db), version };
 }

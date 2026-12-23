@@ -94,16 +94,23 @@ export function syncMigrationHooks(
       // from BEFORE the snapshot while holding the bracket's writer lock.
       // A custom metadata trigger could turn a suspect marker or version
       // stamp into an application write. Never assume those are bookkeeping.
-      const indexOnly =
-        indexJournalInsert === true &&
+      const stable =
         Number.isSafeInteger(beforeVersion) &&
         syncDataVersion(d) === beforeVersion &&
         !d
-          .prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = '_sync_meta' COLLATE NOCASE
-          UNION ALL SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name = '_sync_meta' COLLATE NOCASE LIMIT 1`)
+          .prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name COLLATE NOCASE IN ('_sync_meta', '_sync_row_meta')
+          UNION ALL SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name COLLATE NOCASE IN ('_sync_meta', '_sync_row_meta') LIMIT 1`)
           .get();
-      snapshot = rebaselineChash(d, scope, snapshot, indexOnly).snapshot;
-      if (!indexOnly) beforeVersion = Number.NaN;
+      snapshot = rebaselineChash(
+        d,
+        scope,
+        snapshot,
+        stable && indexJournalInsert === true,
+      ).snapshot;
+      // Our own backfill refreshed the baseline inside this writer lock.
+      // Retain the original data_version fence across it. Never reset the
+      // fence to a later version observed after another writer committed.
+      if (!stable) beforeVersion = Number.NaN;
     },
   };
 }

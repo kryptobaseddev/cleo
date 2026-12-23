@@ -670,7 +670,16 @@ async function runMainWithLafsEnvelope(
         );
     }
     try {
-      await runCommand(cmd, { rawArgs });
+      // A warm daemon may serve a writer next on the same cached handle.
+      // Only the process that tears down after this fetch can defer indexes.
+      if (!warmRequest && rawArgs[0] === 'docs' && rawArgs[1] === 'fetch') {
+        const { withDeferredDocumentIndexes } = await import(
+          '@cleocode/core/store/migration-runner'
+        );
+        await withDeferredDocumentIndexes(() => runCommand(cmd, { rawArgs }));
+      } else {
+        await runCommand(cmd, { rawArgs });
+      }
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits
       // and bypasses the `finally` below. That is the intended error contract —
