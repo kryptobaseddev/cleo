@@ -93,18 +93,18 @@ describe('task/v1 local outbound store', () => {
     if (!native) throw new Error('test database is not open');
     native.exec('BEGIN IMMEDIATE');
     try {
-      await expect(
-        store.enqueue({
-          requestId: 'req-nested',
-          sender: 'cleo-rpc',
-          taskId: 'T100',
-          resultForSeq: (seq) => result('T100', seq),
-        }),
-      ).rejects.toThrow();
+      const entry = await store.enqueue({
+        requestId: 'req-nested',
+        sender: 'cleo-rpc',
+        taskId: 'T100',
+        resultForSeq: (seq) => result('T100', seq),
+      });
+      expect(entry.result.metadata.task.seq).toBe(1);
       expect(native.isTransaction).toBe(true);
     } finally {
       if (native.isTransaction) native.exec('ROLLBACK');
     }
+    expect(await store.pending('cleo-rpc')).toEqual([]);
   });
 
   it('preserves every sequence under concurrent enqueue calls', async () => {

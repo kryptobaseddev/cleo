@@ -885,7 +885,7 @@ describe('task/v1 claim mapping', () => {
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         stage: 'refused',
         code: 'E_TASK_RESULT_UNRECOVERABLE',
-        epoch: 1,
+        epoch: 2,
       });
       expect(restarted.calls).toHaveLength(0);
     } finally {
@@ -937,7 +937,7 @@ describe('task/v1 claim mapping', () => {
             auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
           })
         )?.metadata.task,
-      ).toMatchObject({ stage: 'applied', child_ids: ['T101'] });
+      ).toMatchObject({ stage: 'applied', epoch: 2, child_ids: ['T101'] });
       expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(2);
 
       const second = adapterFor(
@@ -2049,7 +2049,7 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
       data: { task: { id: 'T100', status: 'pending' } },
     },
     {
-      expected: { op: 'decompose', epoch: 2, children: 1, child_ids: ['T101'] },
+      expected: { op: 'decompose', epoch: 3, children: 1, child_ids: ['T101'] },
       req: request('tasks', 'add-batch', {
         defaultParent: 'T100',
         tasks: [{ title: 'child', acceptance: [] }],

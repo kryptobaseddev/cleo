@@ -65,9 +65,8 @@ export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
         try {
           return await withWriteRetry(async () =>
             runWithWriteActorOp('tasks.task-v1-outbox', () => {
-              let ownsTransaction = false;
-              native.exec('BEGIN IMMEDIATE');
-              ownsTransaction = true;
+              const nested = native.isTransaction;
+              native.exec(nested ? 'SAVEPOINT task_v1_outbox' : 'BEGIN IMMEDIATE');
               try {
                 return (() => {
                   const existing = native
@@ -78,7 +77,7 @@ export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
                   if (existing) {
                     const stored = parseTaskV1Result(existing.result_json);
                     input.commit?.(native, stored);
-                    native.exec('COMMIT');
+                    native.exec(nested ? 'RELEASE SAVEPOINT task_v1_outbox' : 'COMMIT');
                     return {
                       requestId: input.requestId,
                       result: stored,
@@ -111,11 +110,16 @@ export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
                     throw new Error('task/v1 outbox request changed concurrently');
                   }
                   input.commit?.(native, result);
-                  native.exec('COMMIT');
+                  native.exec(nested ? 'RELEASE SAVEPOINT task_v1_outbox' : 'COMMIT');
                   return { requestId: input.requestId, result, sentMessageId: null };
                 })();
               } catch (error) {
-                if (ownsTransaction && native.isTransaction) native.exec('ROLLBACK');
+                if (nested) {
+                  native.exec('ROLLBACK TO SAVEPOINT task_v1_outbox');
+                  native.exec('RELEASE SAVEPOINT task_v1_outbox');
+                } else if (native.isTransaction) {
+                  native.exec('ROLLBACK');
+                }
                 throw error;
               }
             }),
