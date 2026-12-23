@@ -218,7 +218,7 @@ const endCommand = defineCommand({
     'next-action': {
       type: 'string',
       description:
-        'Suggested next action; repeat it to record several, in order, in the structured continuation (T14959)',
+        'Suggested next action (500 characters per step). Repeat to record the steps in order. The first nonblank step is the handoff hint.',
     },
     changed: {
       type: 'string',
@@ -286,11 +286,13 @@ const endCommand = defineCommand({
       return;
     }
     const emitMarkdownPath = args['emit-markdown'] as string | undefined;
+    const continuation = await continuationFromArgv(rawArgs ?? []);
+    // Citty keeps the last flag. Follow the written order, preserving an explicit empty hint.
+    const firstAction = continuation.nextActions?.find((value) => value.trim())?.trim();
     const endParams = {
       note: args.note as string | undefined,
-      nextAction: args['next-action'] as string | undefined,
-      // T14959: every value of each repeatable continuation flag, in order.
-      continuation: await continuationFromArgv(rawArgs ?? []),
+      nextAction: firstAction ?? (args['next-action'] as string | undefined),
+      continuation,
       // T12500: an unbound terminal names its target explicitly.
       ...(args.session ? { sessionId: args.session as string } : {}),
     };
@@ -389,6 +391,7 @@ const handoffCommand = defineCommand({
       note: handoff.note ?? null,
       noteChars: handoff.noteChars ?? (typeof handoff.note === 'string' ? handoff.note.length : 0),
       nextAction: handoff.nextAction ?? null,
+      nextActionTruncation: handoff.nextActionTruncation,
       ...(handoff.nextAction ? { actionPrStatus: 'unknown' } : {}),
       nextActionChars:
         handoff.nextActionChars ??
@@ -441,7 +444,8 @@ const statusCommand = defineCommand({
 const boardCommand = defineCommand({
   meta: {
     name: 'board',
-    description: 'Read the project board without recovering sessions or releasing claims',
+    description:
+      'Resume or continue a project with --lead first. Omit --lead for a separate task list. Read only. No IDs required.',
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -463,7 +467,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.lead === true && { lead: true }),
         ...(args.compact === true &&
-          (args.jobs === true || args.lead === true || allowsCompactProjection()) && {
+          (args.lead === true || args.jobs === true || allowsCompactProjection()) && {
             compact: true,
           }),
       },
@@ -1209,7 +1213,7 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Inspect incumbent and root notes. No transfer. Add --prs for live open PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
+            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
         },
       },
     }),

@@ -1124,6 +1124,25 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
+      const compact = () => readResumeLead(root, false, false, true);
+      // The field order differs from the parsed value. Never normalize the source.
+      const raw = stamp + JSON.stringify({ leadHandoff: saved });
+      const checkpoint = await compact();
+      expect(checkpoint.handoff.success).toBe(true);
+      expect(checkpoint.roots[0]?.note).toBe(raw);
+      expect(checkpoint.roots[0]?.noteParts).toBeUndefined();
+      note('T9001', 'Check receipt Δ. Do not release.');
+      note('T9002', 'Wait for review 101. Review #511 before #320.');
+      const prose = await compact();
+      expect(prose.handoff.success).toBe(false);
+      expect(prose.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(prose).toEqual(await read());
+    });
+
     it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
       const first = await read();
       const revised =
@@ -1438,6 +1457,30 @@ describe('project anchors beyond recent sessions', () => {
           expect(conflict.handoff).not.toHaveProperty('data');
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
         }
+        // Leave room for the notes and hold IDs, but not a conflict cursor.
+        note('T9003', 'HOLD');
+        feed([row]);
+        const conflict = await live();
+        const withoutCursor = {
+          ...conflict,
+          roots: conflict.roots.map((item) => ({ ...item, title: undefined })),
+          openPrHeads: undefined,
+          prCheck: { ...conflict.prCheck, headsOmitted: true },
+          recheckCursor: null,
+        };
+        const hold = 'HOLD' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(withoutCursor)));
+        note('T9003', hold);
+        feed([row]);
+        const tight = await live();
+        expect(tight.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
+        expect(tight.roots[2]?.note).toBe(hold);
+        expect(tight.recheckCursor).toBeNull();
+        expect(tight.leadTransfer).toMatchObject({
+          authorized: false,
+          reviewHoldsOn: ['T9001', 'T9002', 'T9003'],
+        });
+        expect(Buffer.byteLength(JSON.stringify(tight))).toBeLessThanOrEqual(8192);
+        note('T9003');
         note('T9001', 'Merge #430 now');
         feed([]);
         const historical = await live();
@@ -2232,6 +2275,39 @@ describe('project anchors beyond recent sessions', () => {
       ]);
     });
 
+    it('T15595 keeps missing-checkpoint guidance passive for a returning reader', async () => {
+      note('T9001', stamp + 'Do not release without the receipt.');
+      note('T9002', 'Review #430 before #401.');
+      const board = await refused();
+      expect(board.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(board.handoff).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_VALIDATION',
+          message: 'No typed handoff.',
+          fix: expect.stringContaining('exact IDs from every root note'),
+        },
+      });
+      expect(JSON.stringify(board.handoff)).not.toMatch(
+        /cleo update|cleo review link|--checkpoint/,
+      );
+      expect(board.roots[1]?.note).toBe('Review #430 before #401.');
+      // Go just one byte over with the full diagnostic and no optional titles.
+      const bare = { ...board, roots: board.roots.map((item) => ({ ...item, title: undefined })) };
+      const longer =
+        board.roots[1]!.note! + 'x'.repeat(8193 - Buffer.byteLength(JSON.stringify(bare)));
+      note('T9002', longer);
+      const tight = await refused();
+      expect(tight.roots[1]?.note).toBe(longer);
+      expect(tight.handoff).toMatchObject({
+        error: { fix: expect.stringContaining('cleo show T9001 --recent-notes 1') },
+      });
+      expect(JSON.stringify(tight.handoff)).not.toMatch(/shorten|too large|cleo update/i);
+    });
+
     it.each([
       'document',
       'missing task',
@@ -2336,6 +2412,10 @@ describe('project anchors beyond recent sessions', () => {
       write.run(data, 'T9002');
       const board = await readResumeLead(root, false);
       expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
+      if (board.roots.some((r) => r.withheld))
+        expect(board.leadTransfer.reviewHoldsOn).toContain('T9002');
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     }
   });
@@ -2374,9 +2454,11 @@ describe('project anchors beyond recent sessions', () => {
     const shared = await readResumeLead(root);
     expect(shared.leadTransfer).toEqual({
       authorized: false,
-      reason: 'You cannot assume the role. The live incumbent continues.',
-      next: 'Brief on PRs, holds, task order.',
+      reason: expect.stringContaining('lead@local'),
+      next: 'Unverified. See roots[].note.',
+      reviewHoldsOn: ['T9001'],
     });
+    expect(shared.leadTransfer.reason).toContain('cannot assume');
     expect(shared.incumbent).not.toHaveProperty('readerIsIncumbent');
     expect(JSON.stringify(shared)).not.toContain(session.session_id);
     for (const role of ['lead', 'subagent', 'worker']) {
@@ -2391,6 +2473,7 @@ describe('project anchors beyond recent sessions', () => {
       const board = await readResumeLead(root);
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
+      if (!live) expect(board.leadTransfer.reason).not.toContain('@');
       expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
@@ -2421,6 +2504,23 @@ describe('project anchors beyond recent sessions', () => {
     expect(skipped.leadTransfer.reason).toContain('AgentMBX');
     expect(skipped.leadTransfer.reason).not.toContain('project');
     expect(skipped.recheckCursor).not.toBe(absent);
+
+    // A second copy of a long address must yield to the saved note and its recheck cursor.
+    const longHead = { ...head, agent: 'a'.repeat(128), host: 'b'.repeat(128) };
+    runner.mockReturnValue(async () => reply({ ...data, head: longHead }));
+    const named = await readResumeLead(root);
+    expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
+    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(named)) + 80);
+    getNativeTasksDb(root)!
+      .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
+      .run(JSON.stringify([hold]));
+    const full = await readResumeLead(root);
+    expect(full.incumbent).toMatchObject({ head: longHead });
+    expect(full.leadTransfer.reason).not.toContain('@');
+    expect(full.leadTransfer.authorized).toBe(false);
+    expect(full.roots[0]?.note).toBe(hold);
+    expect(full.recheckCursor).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
   });
 
   it('T15426 honors disabled MBX without launching the configured binary', async () => {

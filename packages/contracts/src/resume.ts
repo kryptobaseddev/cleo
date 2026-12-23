@@ -695,8 +695,8 @@ export interface ProjectHandoff {
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
  * checkpoint. These are local observations only. Recheck before use and
- * verify live authority, holds and PR status separately. When a linked
- * checkpoint would exceed the lead board budget, the continuation root
+ * verify live authority, holds and PR status separately. On a compact read
+ * or when a linked checkpoint exceeds the budget, the continuation root
  * can carry noteParts instead of a duplicate note. Its jsonPointer is
  * /handoff/data within the board. The exact note is the prefix followed
  * by JSON.stringify(board.handoff.data) and the suffix.

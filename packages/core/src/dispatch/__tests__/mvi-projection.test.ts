@@ -347,6 +347,7 @@ it('keeps the lead handoff ahead of historical coverage in both cold starts (T15
   const handoff = {
     note: 'Lead checkpoint',
     nextAction: 'Check queue',
+    nextActionTruncation: { step: 2, truncated: true, count: 2, originalChars: 600, limit: 500 },
     actionPrStatus: 'unknown',
     continuation,
   };

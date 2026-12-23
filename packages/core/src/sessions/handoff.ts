@@ -22,6 +22,7 @@ import type {
   ScoreTaskContext,
   Session,
   SessionContinuation,
+  SessionEndResult,
   SessionHandoffShowParams,
   Task,
 } from '@cleocode/contracts';
@@ -92,6 +93,8 @@ export interface HandoffData {
    * projection" without carrying the value.
    */
   nextActionChars: number;
+  /** Preserve the clipping disclosure alongside the saved action. */
+  nextActionTruncation?: SessionEndResult['nextActionTruncation'];
   /**
    * Structured continuation the agent gave at session end (T14959), `null`
    * when it gave none. Absent only on handoffs written before T14959.
@@ -207,6 +210,16 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
+  const continuation = normalizeContinuation(options.continuation);
+  const steps = options.continuation?.nextActions;
+  const clipped = Array.isArray(steps)
+    ? steps.flatMap((step, i) => {
+        const originalChars = typeof step === 'string' ? step.trim().length : 0;
+        return originalChars > CONTINUATION_MAX_CHARS ? [{ step: i + 1, originalChars }] : [];
+      })
+    : [];
+  const first = clipped[0];
+  const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
     // Compact, as every other caller stores it: the full report put 2.5 MB in
     // each handoff of a project with a large index (T15476).
@@ -226,10 +239,19 @@ export async function computeHandoff(
     // so the remainder reads as a complete handoff either way.
     note: options.note ?? null,
     noteChars: options.note?.length ?? 0,
-    nextAction: options.nextAction ?? null,
-    nextActionChars: options.nextAction?.length ?? 0,
+    nextAction,
+    nextActionChars: nextAction?.length ?? 0,
+    ...(first && {
+      nextActionTruncation: {
+        truncated: true,
+        ...first,
+        count: clipped.length,
+        limit: CONTINUATION_MAX_CHARS,
+        warning: `Shortened ${clipped.length} action(s). Step ${first.step} went from ${first.originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the originals before acting.`,
+      },
+    }),
     // T14959: emitted unconditionally, like `note`; null when none was given.
-    continuation: normalizeContinuation(options.continuation),
+    continuation,
   };
 
   return historicalAction(handoff);

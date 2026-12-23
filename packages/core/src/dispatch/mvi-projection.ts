@@ -945,6 +945,7 @@ function handoffPreview(handoff: Record<string, unknown>) {
     nextAction: clip(nextAction),
     actionPrStatus: handoff['actionPrStatus'],
     nextActionChars,
+    nextActionTruncation: handoff['nextActionTruncation'],
     continuation: isRecord(continuation)
       ? {
           nextActions: first(continuation['nextActions']),

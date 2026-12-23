@@ -251,10 +251,7 @@ export async function readLeadHandoff(
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
     return engineError('E_VALIDATION', 'No typed handoff.', {
-      fix:
-        'Verify the queue. Link the PR with `cleo review link <pr> --task <root>`. Save the action with `cleo update ' +
-        continuation +
-        ' --checkpoint-pr <pr> --note <action> [--blocker <hold>]`. With no PR use --checkpoint-task <id> instead.',
+      fix: 'Report the lead, actions, holds and PR order with exact IDs from every root note. Verify before acting.',
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
