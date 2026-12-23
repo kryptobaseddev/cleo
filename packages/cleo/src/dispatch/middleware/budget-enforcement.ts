@@ -30,6 +30,7 @@ import {
   compactEmptyRootEvidence,
   ENVELOPE_DATA_BYTE_CAP,
   historicalHandoffPreview,
+  MAX_TRIMMED_PATHS,
   writtenInstructions,
 } from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
@@ -184,7 +185,9 @@ async function noteWithheldRecovery(
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   const record = data as Record<string, unknown>;
   if (!record['_withheld'] && !record['_capped']) return;
-  const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
+  const { briefingRecoveryCommand, withheldRecoveryCommands } = await import(
+    '@cleocode/core/sessions/briefing-recovery'
+  );
   const scope = req.params?.['scope'];
   const source =
     req.operation === 'start' && original && typeof original === 'object' && 'briefing' in original
@@ -205,9 +208,7 @@ async function noteWithheldRecovery(
   const fits = () =>
     Buffer.byteLength(JSON.stringify(root)) <= ENVELOPE_DATA_BYTE_CAP &&
     (!policy || isWithinBudget({ meta: response.meta, data: root }, policy.budget));
-  const preview = commands['projectHandoff']
-    ? historicalHandoffPreview(original, record)
-    : undefined;
+  const full = commands['projectHandoff'] ? historicalHandoffPreview(original, record) : undefined;
   const restoreChanges = (): undefined => {
     const latest = writtenInstructions(original, record);
     if (latest) {
@@ -216,10 +217,42 @@ async function noteWithheldRecovery(
       if (!fits()) record['lastSession'] = previous;
     }
   };
-  if (!preview) return restoreChanges();
+  if (!full) return restoreChanges();
   const offer = (candidate: object) => {
     record['historicalHandoff'] = candidate;
     if (fits()) return true;
+    // A start can have an intact board and no withheld lesson. Charge the
+    // exact resume read and its disclosure before trading empty evidence for
+    // the writer's instructions. A failed offer leaves the receipt intact.
+    if (req.operation === 'start' && !commands['resume'] && 'nextActions' in candidate) {
+      const cap = record['_capped'];
+      const resume = record['resume'];
+      const compact = compactEmptyRootEvidence(resume);
+      if (
+        compact &&
+        cap &&
+        typeof cap === 'object' &&
+        'trimmed' in cap &&
+        Array.isArray(cap.trimmed) &&
+        cap.trimmed.length < MAX_TRIMMED_PATHS &&
+        'trimmedCount' in cap &&
+        typeof cap.trimmedCount === 'number'
+      ) {
+        record['resume'] = compact;
+        record['_capped'] = {
+          ...cap,
+          trimmed: [...cap.trimmed, '/resume'],
+          trimmedCount: cap.trimmedCount + 1,
+        };
+        commands['resume'] = briefingRecoveryCommand('resume', {
+          scope: typeof scope === 'string' ? scope : undefined,
+        });
+        if (fits()) return true;
+        Reflect.deleteProperty(commands, 'resume');
+        record['_capped'] = cap;
+        record['resume'] = resume;
+      }
+    }
     // Session start also carries a separate predecessor receipt. Prefer a complete
     // handoff and an exact lesson read over duplicating the lesson prose. Keep
     // owner guidance inline and revert if the trade still leaves too little room.
@@ -249,6 +282,9 @@ async function noteWithheldRecovery(
     Reflect.deleteProperty(record, 'historicalHandoff');
     return false;
   };
+  // Historical heads are optional. Keep the complete plan ahead of them.
+  const { prHeads, ...preview } = full;
+  if (prHeads?.length && offer(full)) return restoreChanges();
   if (offer(preview)) return restoreChanges();
   const short = historicalHandoffPreview(original, record, true);
   if (short?.nextActions?.some((step: string, i: number) => step !== preview.nextActions?.[i])) {

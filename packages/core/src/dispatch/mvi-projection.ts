@@ -709,7 +709,7 @@ export interface EnvelopeCapResult {
 /** A shortened string keeps at least this many characters; one under twice it is never cut. */
 const MIN_STRING_CHARS = 120;
 /** At most this many trimmed paths are listed in the marker. */
-const MAX_TRIMMED_PATHS = 20;
+export const MAX_TRIMMED_PATHS = 20;
 
 /** UTF-8 byte length of a value's JSON serialization. */
 function jsonBytes(value: unknown): number {
@@ -1012,6 +1012,58 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
     paths.push('/' + key);
     trimmed.push('/' + key);
   };
+  // Remove only anonymous copies of a queue already carried by a writer.
+  // Otherwise halving the workstream array can keep only empty recent sessions.
+  const project = root['projectHandoff'];
+  if (isRecord(project) && Array.isArray(project['workstreams'])) {
+    const rows = project['workstreams'];
+    const queues = new Set<string>();
+    for (const row of rows) {
+      if (
+        isRecord(row) &&
+        (row['nextAction'] || row['continuation']) &&
+        Array.isArray(row['openBlockers']) &&
+        row['openBlockers'].length === 0 &&
+        Array.isArray(row['nextSuggested'])
+      )
+        queues.add(JSON.stringify(row['nextSuggested']));
+    }
+    const kept = rows.filter((row) => {
+      if (!isRecord(row)) return true;
+      const {
+        key,
+        sessionId,
+        endedAt,
+        nextSuggested,
+        openBlockers,
+        tasksCompleted,
+        agent,
+        lastTask,
+        note,
+        nextAction,
+        ...extra
+      } = row;
+      return !(
+        typeof sessionId === 'string' &&
+        key === 'session:' + sessionId &&
+        typeof endedAt === 'string' &&
+        agent === null &&
+        lastTask === null &&
+        note === null &&
+        nextAction === null &&
+        Array.isArray(openBlockers) &&
+        openBlockers.length === 0 &&
+        Array.isArray(tasksCompleted) &&
+        tasksCompleted.length === 0 &&
+        Object.keys(extra).length === 0 &&
+        queues.has(JSON.stringify(nextSuggested))
+      );
+    });
+    if (kept.length < rows.length) {
+      root['projectHandoff'] = { ...project, workstreams: kept, truncated: true };
+      trimmed.push('/projectHandoff/workstreams');
+    }
+  }
   const unowned = root['unownedClaims'];
   if (isRecord(unowned) && Array.isArray(unowned['items'])) {
     protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
@@ -1439,7 +1491,15 @@ export function historicalHandoffPreview(
       actionPrStatus: prior['actionPrStatus'],
       blockers: [...continuation.blockers],
       ...(Array.isArray(nextActions) && nextActions.length
-        ? { authority: 'historical', endedAt: prior['endedAt'], nextActions, changedWork }
+        ? {
+            authority: 'historical',
+            endedAt: prior['endedAt'],
+            nextActions,
+            changedWork,
+            ...(!compact && Array.isArray(continuation.prHeads) && continuation.prHeads.length
+              ? { prHeads: continuation.prHeads }
+              : {}),
+          }
         : {}),
     };
   }
@@ -1478,6 +1538,9 @@ export function historicalHandoffPreview(
       actionPrStatus: row['actionPrStatus'] ?? 'unknown',
       nextActions,
       changedWork: isRecord(steps) ? steps['changedWork'] : undefined,
+      ...(!compact && isRecord(steps) && Array.isArray(steps['prHeads']) && steps['prHeads'].length
+        ? { prHeads: steps['prHeads'] }
+        : {}),
       blockers: [],
     };
   }

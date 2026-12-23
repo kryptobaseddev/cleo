@@ -383,6 +383,58 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     },
   };
 
+  it('T15585 gives a written plan space before repeated anonymous queue snapshots', async () => {
+    const snapshot = (id: string) => ({
+      key: 'session:' + id,
+      sessionId: id,
+      endedAt: lastSession.endedAt,
+      agent: null,
+      lastTask: null,
+      nextAction: null,
+      note: null,
+      nextSuggested: ['T1', 'T2'],
+      openBlockers: [],
+      tasksCompleted: [],
+    });
+    const author = {
+      ...snapshot('writer'),
+      ...ordered,
+      continuation: {
+        ...ordered.continuation,
+        blockers: ['Wait for CI'],
+        prHeads: ['#29@abc1234'],
+        refs: [],
+      },
+    };
+    const retained = [
+      { ...snapshot('reordered'), nextSuggested: ['T2', 'T1'] },
+      { ...snapshot('held'), openBlockers: ['T3'] },
+      { ...snapshot('done'), tasksCompleted: ['T4'] },
+      { ...snapshot('new'), evidence: 'Keep future evidence' },
+      { ...snapshot('review'), note: 'Updated review' },
+      author,
+    ];
+    const briefing = {
+      lastSession,
+      resume: {
+        projectAnchors: {},
+        open: {},
+        totals: {},
+        registeredJobs: { preview: [{ hold: '' }] },
+      },
+      projectHandoff: {
+        workstreams: [snapshot('a'), snapshot('b'), snapshot('c'), snapshot('d'), ...retained],
+        sessionsRead: retained.length + 4,
+        truncated: false,
+      },
+    };
+    briefing.resume.registeredJobs.preview[0]!.hold = 'x'.repeat(8192 - size(briefing) + 1);
+    const before = structuredClone(briefing);
+    const { view } = await dispatch(briefing);
+    expect(view).toMatchObject({ projectHandoff: { workstreams: retained, truncated: true } });
+    expect(briefing).toEqual(before);
+  });
+
   it('keeps a complete ordered continuation after a note-only worker, with historical PR evidence', async () => {
     const briefing = { lastSession, projectHandoff: { workstreams: [worker, ordered] } };
     const original = structuredClone(briefing);
@@ -932,6 +984,49 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       expect(huge.view).toMatchObject({ lessons: [lesson], resume: { projectAnchors: { roots } } });
     },
   );
+
+  it.runIf(start)('T15585 charges the scoped resume link when no lesson was withheld', async () => {
+    const active = { task: { id: 'T9', claim: 'live', lastEvidence: 'passed', linkedPrs: [31] } };
+    const roots = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        task: { id: 'T' + i, lastEvidence: null, linkedPrs: [] },
+      })),
+      active,
+    ];
+    const writer = {
+      ...ordered,
+      continuation: { ...ordered.continuation, prHeads: ['#29@abc1234'] },
+    };
+    const run = (hold: string, row = writer) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, row] },
+        resume: {
+          projectAnchors: { roots },
+          totals: { all: 9 },
+          open: { ready: 8 },
+          registeredJobs: { preview: [{ hold }] },
+        },
+      });
+    const full = await run('');
+    expect(full.view).not.toHaveProperty('_withheldFetch.resume');
+    expect(full.view).toHaveProperty('historicalHandoff.prHeads', writer.continuation.prHeads);
+    const hold = 'h'.repeat(8192 - size(full.data) + 112);
+    const { view } = await run(hold);
+    expect(view).toMatchObject({
+      _withheldFetch: { resume: 'cleo briefing inject --section resume --scope epic:T15409' },
+      _capped: { trimmed: expect.arrayContaining(['/resume']) },
+      historicalHandoff: {
+        nextActions: ordered.continuation.nextActions,
+        changedWork: ordered.continuation.changedWork,
+      },
+    });
+    expect(view).toHaveProperty('resume.projectAnchors.roots.8', active);
+    expect(view).toHaveProperty('resume.projectAnchors.roots.0.task', { id: 'T0' });
+    const tooLarge = await run(hold, { ...writer, note: 'x'.repeat(9000) });
+    expect(tooLarge.view).not.toHaveProperty('_withheldFetch.resume');
+    expect(tooLarge.view).toHaveProperty('resume.projectAnchors.roots', roots);
+  });
 
   it('T15420 uses one exact lesson reference only when that fits the complete previous blocker', async () => {
     const roots = Array.from({ length: 8 }, (_, i) => ({

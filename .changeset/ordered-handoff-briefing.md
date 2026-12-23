@@ -21,3 +21,9 @@ inline warning and a link to its saved evidence. Positions are recorded after
 normalization. Distinct instructions with a shared prefix keep their positions.
 Legacy input positions are mapped only when unambiguous. Keep the hold
 and the start of the plan ahead of later hints.
+
+When space is tight, the briefing omits empty anonymous snapshots that repeat
+a writer’s ordered task suggestions. It marks the cut and links to the project
+handoff. Sessions with new evidence, blockers or completions stay distinct.
+Historical PR heads appear alongside the plan when they fit. Verify current
+heads with the live board before acting.
