@@ -351,10 +351,12 @@ export interface ResumeTask {
   type: TaskType | null;
   /** Priority. */
   priority: TaskPriority;
-  /** Stored (derived) status. */
+  /** Lease-derived task status. Can remain active after its session ends. */
   status: TaskStatus;
-  /** Its state class. */
+  /** Board column, including holder state. Use this when reconciling summary.open. */
   stateClass: ResumeStateClass;
+  /** Same reason as the restart preview, including paused rows beyond its limit. */
+  pauseReason?: ResumeRespawn['reason'];
   /** Parent task. */
   parentId: string | null;
   /** Nearest epic ancestor. */
@@ -863,7 +865,7 @@ export interface ResumeSummary {
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
-  /** Every task in the store per stored status (archived included), uncapped. */
+  /** Every task by lease-derived status (archived included), uncapped. */
   totals: Partial<Record<TaskStatus, number>> & { all: number };
   /** Every open task per state class, uncapped. */
   open: ResumeStateCounts;

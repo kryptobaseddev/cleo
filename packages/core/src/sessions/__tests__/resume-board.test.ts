@@ -271,6 +271,15 @@ describe('T15342: verify ownership before offering a restart', () => {
     expect(board.tasks?.items.map((item) => item.id)).toEqual(
       expect.arrayContaining(['T9001', 'T9002']),
     );
+    const active = board.tasks?.items.find((item) => item.id === 'T9001');
+    expect(active).toMatchObject({ stateClass: 'active', status: 'active', spawn: null });
+    expect(active).not.toHaveProperty('pauseReason');
+    expect(board.tasks?.items.find((item) => item.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
+      status: 'pending',
+      pauseReason: 'lease-expired',
+      spawn: 'cleo orchestrate spawn T9002',
+    });
     expect(board.recovery).toBeUndefined();
     expect([writes(), version()]).toEqual(before);
   });
@@ -298,6 +307,7 @@ describe('T15342: verify ownership before offering a restart', () => {
     });
     expect(board.tasks?.items.find((t) => t.id === 'T9002')).toMatchObject({
       stateClass: 'paused',
+      pauseReason: 'holder-unverified',
       spawn: null,
       checkClaim: 'cleo claim show T9002',
     });
@@ -319,7 +329,10 @@ describe('T15342: verify ownership before offering a restart', () => {
         reconcileOptions: { callerSessionId: 'ses_live', keys: [] },
       });
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
-      expect(board.tasks.items.find((t) => t.id === 'T9002')?.spawn).toBeNull();
+      expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+        pauseReason: 'holder-unverified',
+        spawn: null,
+      });
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
       expect(board.respawn[0]).toMatchObject({
         reason: 'holder-unverified',
@@ -333,10 +346,24 @@ describe('T15342: verify ownership before offering a restart', () => {
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
   });
-  it('does not infer that a missing holder stopped when the lease lapsed', async () => {
+  it.each([
+    PAST,
+    FUTURE,
+  ])('pauses a missing holder regardless of lease expiry %s', async (lease) => {
     const db = getNativeTasksDb(root)!;
-    db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_missing' WHERE id='T9002'").run();
+    db.prepare(
+      "UPDATE tasks_tasks SET claimed_by_session='ses_missing', lease_expires_at=? WHERE id='T9002'",
+    ).run(lease);
     const board = await computeResumeBoard(root, options);
+    expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
+    expect(board.summary.totals).toMatchObject(
+      lease === FUTURE ? { active: 2, pending: FILLER + 2 } : { active: 1, pending: FILLER + 3 },
+    );
+    expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'paused',
+      pauseReason: 'holder-unverified',
+      spawn: null,
+    });
     expect(board.respawn[0]).toMatchObject({
       taskId: 'T9002',
       reason: 'holder-unverified',
@@ -351,8 +378,12 @@ describe('T15342: verify ownership before offering a restart', () => {
     for (const lease of [null, '2026-01-02', FUTURE]) {
       db.prepare("UPDATE tasks_tasks SET lease_expires_at=? WHERE id='T9002'").run(lease);
       const board = await computeResumeBoard(root, { ...options, state: 'paused', limit: 1 });
+      expect(board.summary.open).toMatchObject({ active: 1, paused: 1 });
       expect(board.tasks.items[0]).toMatchObject({
         id: 'T9002',
+        stateClass: 'paused',
+        pauseReason: 'session-ended',
+        ...(lease === FUTURE && { status: 'active', claim: { live: false } }),
         spawn: null,
         checkClaim: 'cleo claim show T9002',
       });

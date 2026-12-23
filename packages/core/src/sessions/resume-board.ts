@@ -2482,6 +2482,7 @@ async function readResumeBoardSnapshot(
   );
 
   const items: ResumeTask[] = page.rows.map((row) => {
+    const paused = row.state === 'paused' ? respawnOf(row, now, incomplete) : undefined;
     const isInFlight = inFlightSet.has(row.id);
     let intent: ResumeTask['intent'] = null;
     if (isInFlight || !checkoutsAvailable) {
@@ -2526,12 +2527,9 @@ async function readResumeBoardSnapshot(
       lastEvidence: lastEvidenceOf(parseVerification(row.verification_json)),
       branch: branches.get(row.id) ?? null,
       linkedPrs: linked.filter((pr) => pr.taskId === row.id),
-      spawn:
-        row.state === 'ready' || (row.state === 'paused' && canRestart(row, now, incomplete))
-          ? spawnCommand(row.id)
-          : null,
-      ...(row.state === 'paused' &&
-        !canRestart(row, now, incomplete) && { checkClaim: checkClaim(row.id) }),
+      spawn: row.state === 'ready' ? spawnCommand(row.id) : (paused?.spawn ?? null),
+      ...(paused && { pauseReason: paused.reason }),
+      ...(paused?.checkClaim && { checkClaim: paused.checkClaim }),
     };
   });
 
