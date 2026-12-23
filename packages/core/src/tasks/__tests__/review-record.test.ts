@@ -82,7 +82,7 @@ describe('cleo review add (T14925)', () => {
 
     const deps: ReviewDeps = {
       prHead: async () => HEAD,
-      prDiff: async () => '',
+      prDiff: async () => ({ diff: '', mergeBaseSha: 'e'.repeat(40) }),
       prCommitMessages: async () => [],
     };
     const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps, record: false });

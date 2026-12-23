@@ -72,7 +72,10 @@ writeFileSync(
     'case "$*" in',
     // T14718: the verdict reads the PR's commits for Cleo-Session/Cleo-Agent trailers.
     `  *"pr view"*"--json commits"*) echo '{"commits":[{"messageHeadline":"fix: T1 a","messageBody":""}]}' ;;`,
+    // T15609: the packet hashes the merge base GitHub's compare API names.
+    '  *"pr view"*baseRefOid*) echo "0123456789abcdef0123456789abcdef01234567 89abcdef0123456789abcdef0123456789abcdef main" ;;',
     '  *"pr view"*) echo 0123456789abcdef0123456789abcdef01234567 ;;',
+    '  "api repos/"*/compare/*) echo 89abcdef0123456789abcdef0123456789abcdef ;;',
     '  *"pr diff"*) printf "diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-a\\n+b\\n" ;;',
     '  *) echo "stub gh: unsupported: $*" >&2; exit 1 ;;',
     'esac',
