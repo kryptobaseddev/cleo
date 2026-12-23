@@ -285,6 +285,142 @@ describe('project handoff aggregated across sessions (T14958)', () => {
     expect(board.projectHandoff.openBlockers).toEqual(['T9']);
   });
 
+  describe('T15587 automatic activity and written instructions', () => {
+    const closed = (minute: number, patch: object = {}, extra: Partial<Session> = {}) => {
+      const at = new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString();
+      return ended(
+        'ses_event' + minute,
+        at,
+        { lastTask: null, note: '' },
+        {
+          handoffJson: JSON.stringify({
+            lastTask: null,
+            openBlockers: Array.from({ length: 92 }, (_, i) => 'T' + (5000 + i)),
+            nextSuggested: ['T1', 'T2'],
+            orphan: { reason: 'harness-gone', closedAt: at, claims: [] },
+            continuation: { changedWork: ['T4289: gate.set'] },
+            ...patch,
+          }),
+          name: 'implicit session',
+          ...extra,
+        },
+      );
+    };
+
+    it('recovers the written steps and hold after newer duplicate automatic closures', async () => {
+      const accessor = await getTaskAccessor(root);
+      const continuation = {
+        nextActions: ['Verify checks', 'Read review'],
+        blockers: ['Wait for sign-off'],
+      };
+      await accessor.upsertSingleSession(closed(0, { orphan: undefined, continuation }));
+      for (let i = 1; i <= 25; i++) await accessor.upsertSingleSession(closed(i));
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      const selected = board.projectHandoff.workstreams;
+      expect(selected.map((w) => w.sessionId)).toEqual([
+        'ses_event25',
+        'ses_event0',
+        'ses_worker',
+        'ses_epic',
+        'ses_lead',
+      ]);
+      expect(selected[0]).toMatchObject({
+        recoveredActivity: true,
+        continuation: { changedWork: ['T4289: gate.set'] },
+      });
+      expect(selected[1]).toMatchObject({ continuation, nextAction: 'Verify checks' });
+      expect(board.continuity.map((row) => row.id)).toEqual(selected.map((row) => row.sessionId));
+      expect(board.continuity[0]).toMatchObject({ recoveredActivity: true });
+      expect(board.sections.projectHandoff).toMatchObject({
+        total: 20,
+        returned: 5,
+        truncated: true,
+      });
+      const preview = await readBriefingRecoverySection(root, 'projectHandoff');
+      expect(preview.truncated).toBe(true);
+      expect(Buffer.byteLength(preview.content!)).toBeLessThanOrEqual(8000);
+      const rows = JSON.parse(preview.content!).workstreams;
+      expect(rows[0]).toMatchObject({ sessionId: 'ses_event25', recoveredActivity: true });
+      expect(rows[1]).toMatchObject({ sessionId: 'ses_event0', continuation });
+      const full = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
+      const history = JSON.parse(full.content!);
+      expect(history).toMatchObject({ sessionsRead: 29, truncated: true });
+      expect(history.workstreams).toHaveLength(20);
+      expect(history.workstreams[0].sessionId).toBe('ses_event25');
+      expect(history.workstreams[16]).toMatchObject({ sessionId: 'ses_event0', continuation });
+      expect(history.openBlockers).toEqual(board.projectHandoff.openBlockers);
+      expect((await computeBriefing(root)).projectHandoff).toEqual(history);
+    });
+
+    it('retains separate holds and actions even when newer changes are all distinct', async () => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession(
+        closed(0, { orphan: undefined, continuation: { blockers: ['Keep the hold'] } }),
+      );
+      await accessor.upsertSingleSession(
+        closed(1, { orphan: undefined, nextAction: 'Check the queue' }),
+      );
+      for (let i = 2; i <= 26; i++) {
+        await accessor.upsertSingleSession(
+          closed(i, { orphan: undefined, continuation: { changedWork: ['Change ' + i] } }),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      const rows = board.projectHandoff.workstreams;
+      expect(rows).toHaveLength(10);
+      expect(rows.every((row) => !row.recoveredActivity)).toBe(true);
+      expect(board.continuity.slice(-2).map((row) => row.id)).toEqual(['ses_event1', 'ses_event0']);
+      expect(board.continuity.at(-2)).toMatchObject({
+        nextAction: 'Check the queue',
+        actionPrStatus: 'unknown',
+      });
+      const preview = await readBriefingRecoverySection(root, 'projectHandoff');
+      const parsed = JSON.parse(preview.content!);
+      expect(parsed.openBlockers).toEqual(board.projectHandoff.openBlockers);
+      expect(parsed.nextSuggested).toEqual(['T1', 'T2']);
+      expect(parsed.workstreams.every((row: object) => !('openBlockers' in row))).toBe(true);
+      expect(Buffer.byteLength(preview.content!)).toBeLessThanOrEqual(8000);
+      expect(rows.slice(-2)).toMatchObject([
+        { sessionId: 'ses_event1', nextAction: 'Check the queue' },
+        { sessionId: 'ses_event0', continuation: { blockers: ['Keep the hold'] } },
+      ]);
+    });
+
+    it('does not fold authors, task orders, claims, refs, or manually recorded work', async () => {
+      const accessor = await getTaskAccessor(root);
+      const changes = { changedWork: ['T4289: gate.set'] };
+      const repeated = [
+        closed(0),
+        closed(1, { orphan: undefined }),
+        closed(2, { orphan: undefined }),
+        closed(3, { nextSuggested: ['T2', 'T1'] }),
+        closed(4, { openBlockers: ['T90'] }),
+        closed(5, { continuation: { changedWork: ['T4289: complete'] } }),
+        closed(6, { continuation: { ...changes, refs: ['D1'] } }),
+        closed(7, {}, { agentHandle: 'writer' }),
+        closed(8, {
+          orphan: { reason: 'harness-gone', closedAt: '2026-02-01T00:08:00.000Z', claims: ['T90'] },
+        }),
+        closed(9),
+      ];
+      for (const row of repeated) await accessor.upsertSingleSession(row);
+      const all = await getProjectHandoff(root);
+      expect(all.workstreams).toHaveLength(13);
+      expect(all.truncated).toBe(false);
+      const { selectHandoffWorkstreams } = await import('../handoff.js');
+      const selected = selectHandoffWorkstreams(all.workstreams, 20, 'resume');
+      expect(selected.map((w) => w.sessionId)).toEqual(
+        all.workstreams.filter((w) => w.sessionId !== 'ses_event0').map((w) => w.sessionId),
+      );
+      expect(selected.filter((w) => w.recoveredActivity).map((w) => w.sessionId)).toEqual([
+        'ses_event9',
+        'ses_event5',
+        'ses_event4',
+        'ses_event3',
+      ]);
+    });
+  });
+
   it('reads a bounded window of ended sessions and says when it truncated', async () => {
     const accessor = await getTaskAccessor(root);
     for (let i = 0; i < PROJECT_HANDOFF_SESSION_WINDOW; i++) {

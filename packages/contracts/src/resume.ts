@@ -526,6 +526,10 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** Legacy next action, only when there is no ordered list. */
+  nextAction?: string;
+  /** Anonymous, claim-free activity recovered from the audit log. */
+  recoveredActivity?: true;
   /** State of the PR named by the saved continuation, if checked. */
   actionPrStatus?: ActionPrStatus;
   /** Its structured continuation (T14959), when one was recorded. */
@@ -661,6 +665,8 @@ export interface ProjectHandoffWorkstream {
   actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
+  /** Anonymous, claim-free orphan activity inferred from the audit log. Repeated copies may share a preview. */
+  recoveredActivity?: true;
   /** Suggested next tasks at the time. */
   nextSuggested: string[];
   /** Tasks with blockers at the time. */

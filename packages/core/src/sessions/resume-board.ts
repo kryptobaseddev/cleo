@@ -69,7 +69,12 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
-import { aggregateProjectHandoff, readHandoffWindow, selectHandoffWorkstreams } from './handoff.js';
+import {
+  aggregateProjectHandoff,
+  handoffPriority,
+  readHandoffWindow,
+  selectHandoffWorkstreams,
+} from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
@@ -1894,15 +1899,29 @@ async function readContinuity(
     continuation: null,
   });
   const notes: ResumeSessionNote[] = [];
-  for (const { session, note, continuation } of rows) {
+  const activity = new Set<string>();
+  for (const { session, note, continuation, hint, recoveredActivity } of rows) {
+    if (!note && !continuation && !hint) continue;
+    if (recoveredActivity) {
+      const key = JSON.stringify([session.name, continuation?.changedWork]);
+      if (activity.has(key)) continue;
+      activity.add(key);
+    }
     const entry: ResumeSessionNote = {
       ...marker(session),
       note,
       continuation,
-      ...(continuation?.nextActions.length && { actionPrStatus: 'unknown' as const }),
+      ...(recoveredActivity && { recoveredActivity: true }),
+      ...(hint && !continuation?.nextActions.length && { nextAction: hint }),
+      ...((hint || continuation?.nextActions.length) && { actionPrStatus: 'unknown' as const }),
     };
-    if (entry.note || entry.continuation) notes.push(entry);
-    if (notes.length === 5) break;
+    notes.push(entry);
+  }
+  if (notes.length > 5) {
+    const kept = new Set(
+      [...notes].sort((a, b) => handoffPriority(b) - handoffPriority(a)).slice(0, 5),
+    );
+    return notes.filter((row) => kept.has(row));
   }
   if (notes.length) return notes;
   // The SDK can end a session without either handoff blob. Only a content-free

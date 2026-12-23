@@ -447,10 +447,21 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
   return `session:${session.id}`;
 }
 
+/** Compare instructions before background activity, retaining chronological ties. @internal */
+export function handoffPriority(row: {
+  continuation?: SessionContinuation | null;
+  nextAction?: string | null;
+  recoveredActivity?: true;
+}): number {
+  if (row.nextAction || row.continuation?.nextActions.length || row.continuation?.blockers.length)
+    return 2;
+  return row.recoveredActivity ? 0 : 1;
+}
+
 /**
  * Fill a bounded handoff from newest-first rows. Keep concrete work ahead of
- * anonymous snapshots of the same suggestions and blockers. Preserve time
- * order among the selected rows and never fold distinct tasks or authors' notes.
+ * anonymous snapshots of the same suggestions and blockers. Repeated automatic
+ * activity yields to independent work. Keep the selected rows in time order.
  *
  * @param rows - The newest handoff per workstream, newest first.
  * @param limit - Maximum rows to retain.
@@ -465,8 +476,14 @@ export function selectHandoffWorkstreams(
 ): ProjectHandoffWorkstream[] {
   if (view === 'full' && rows.length <= limit) return rows;
   const work: ProjectHandoffWorkstream[] = [];
+  const activity = new Map<string, ProjectHandoffWorkstream>();
   const snapshots: ProjectHandoffWorkstream[] = [];
   for (const row of rows) {
+    if (row.recoveredActivity) {
+      const key = JSON.stringify([row.continuation, row.nextSuggested, row.openBlockers]);
+      if (!activity.has(key)) activity.set(key, row);
+      continue;
+    }
     if (
       row.key.startsWith('session:') &&
       !row.note?.trim() &&
@@ -479,16 +496,18 @@ export function selectHandoffWorkstreams(
       work.push(row);
     }
   }
-  // A note-only row must not evict an older pending action at the window edge.
-  const actionable = (row: ProjectHandoffWorkstream) =>
-    Number(Boolean(row.nextAction || row.continuation));
-  if (work.length > limit) work.sort((a, b) => actionable(b) - actionable(a));
+  // A list of changes alone must not evict an older instruction or hold.
+  if (work.length > limit) work.sort((a, b) => handoffPriority(b) - handoffPriority(a));
   const selected = new Set(work.slice(0, limit));
+  for (const row of activity.values()) {
+    if (selected.size === limit) break;
+    selected.add(row);
+  }
   if (selected.size < limit && snapshots.length) {
     // Order matters: [T1, T2] and [T2, T1] suggest different starting points.
     const signature = (row: ProjectHandoffWorkstream) =>
       JSON.stringify([row.nextSuggested, row.openBlockers]);
-    const seen = new Set(work.map(signature));
+    const seen = new Set([...selected].map(signature));
     for (const row of snapshots) {
       const key = signature(row);
       if (seen.has(key)) continue;
@@ -496,11 +515,11 @@ export function selectHandoffWorkstreams(
       selected.add(row);
       if (selected.size === limit) break;
     }
-    if (view === 'full') {
-      for (const row of snapshots) {
-        if (selected.size === limit) break;
-        selected.add(row);
-      }
+  }
+  if (view === 'full' && selected.size < limit) {
+    for (const row of rows) {
+      if (selected.size === limit) break;
+      selected.add(row);
     }
   }
   return rows.filter((row) => selected.has(row));
@@ -564,14 +583,39 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       // A partial primary handoff can coexist with richer debrief fields.
       const fallback =
         session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
-      return {
-        session,
-        handoff,
-        note:
-          note ??
-          (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
-        continuation: continuation ?? normalizeContinuation(fallback?.continuation),
-      };
+      const written =
+        note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null);
+      const saved = continuation ?? normalizeContinuation(fallback?.continuation);
+      const hint =
+        typeof handoff?.nextAction === 'string' && handoff.nextAction.trim()
+          ? handoff.nextAction
+          : null;
+      // Never classify a writer's text by a task-like phrase in changedWork.
+      const marker =
+        handoff && typeof handoff === 'object' && 'orphan' in handoff ? handoff.orphan : null;
+      const recoveredActivity = Boolean(
+        marker &&
+          typeof marker === 'object' &&
+          'reason' in marker &&
+          marker.reason === 'harness-gone' &&
+          'closedAt' in marker &&
+          marker.closedAt === session.endedAt &&
+          'claims' in marker &&
+          Array.isArray(marker.claims) &&
+          !marker.claims.length &&
+          session.scope.type === 'global' &&
+          !session.agentIdentifier &&
+          !session.agentHandle &&
+          !handoff?.lastTask &&
+          !written &&
+          !hint &&
+          !handoff?.tasksCompleted?.length &&
+          !handoff?.tasksCreated?.length &&
+          !handoff?.decisionsRecorded &&
+          saved?.changedWork.length &&
+          CONTINUATION_KEYS.every((k) => k === 'changedWork' || !saved[k].length),
+      );
+      return { session, handoff, note: written, continuation: saved, hint, recoveredActivity };
     }),
   };
 }
@@ -601,14 +645,11 @@ export async function aggregateProjectHandoff(
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   const taskHeads = new Map<string, Session>();
   let sessionsRead = 0;
-  for (const { session, handoff, note, continuation } of rows) {
+  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     let key = workstreamKey(session, handoff);
-    const nextAction =
-      typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
-        ? handoff.nextAction
-        : (continuation?.nextActions[0] ?? null);
+    const nextAction = hint ?? continuation?.nextActions[0] ?? null;
     if (key.startsWith('task:')) {
       // Keep the newest task key. Labels and the scope's chronological chain
       // cannot establish that a different session superseded this one (T14961).
@@ -637,6 +678,7 @@ export async function aggregateProjectHandoff(
       nextAction,
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
       ...(continuation ? { continuation } : {}),
+      ...(recoveredActivity ? { recoveredActivity: true as const } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],

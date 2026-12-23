@@ -128,7 +128,7 @@ export interface BriefingRecoveryRead {
 }
 
 /** Give each active workstream a turn before long notes and repeated task lists. */
-function fitHandoff(
+async function fitHandoff(
   value: ProjectHandoff,
   capBytes: number,
   originalBytes: number,
@@ -141,10 +141,14 @@ function fitHandoff(
     trimmed: ['/'],
     trimmedCount: 1,
   };
-  const rows = value.workstreams.filter(
+  let rows = value.workstreams.filter(
     (w) => w.continuation || w.nextAction || w.note || w.lastTask || w.tasksCompleted?.length,
   );
   if (!rows.length) return;
+  if (rows.some((row) => row.recoveredActivity)) {
+    const { selectHandoffWorkstreams } = await import('./handoff.js');
+    rows = selectHandoffWorkstreams(rows, rows.length, 'resume');
+  }
   type Preview = Partial<Omit<ProjectHandoffWorkstream, 'continuation'>> & {
     continuation?: Partial<SessionContinuation>;
   };
@@ -172,6 +176,7 @@ function fitHandoff(
     offer(kept.length, {
       key: row.key,
       sessionId: row.sessionId,
+      recoveredActivity: row.recoveredActivity,
       actionPrStatus: row.actionPrStatus,
     });
     if (workstreams.length > kept.length) kept.push(row);
@@ -194,6 +199,24 @@ function fitHandoff(
     'nextSuggested',
     'openBlockers',
   ] as const) {
+    // A capped response can fit the project-wide IDs once. Only share a
+    // list if every original stream has exactly that list in that order.
+    if ((key === 'nextSuggested' || key === 'openBlockers') && kept.length > 1) {
+      const ids = value[key];
+      if (
+        ids?.length &&
+        value.workstreams.every(
+          (row) => row[key]?.length === ids.length && ids.every((id, i) => row[key][i] === id),
+        )
+      ) {
+        const delta = size({ [key]: ids }) - 1;
+        if (delta <= remaining) {
+          Object.assign(out, { [key]: ids });
+          remaining -= delta;
+          continue;
+        }
+      }
+    }
     kept.forEach((row, i) => {
       if (row[key] != null) offer(i, { [key]: row[key] });
     });
@@ -237,7 +260,7 @@ export async function readBriefingRecoverySection(
     bound === null
       ? { data: value, capped: false }
       : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
-          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
+          ? await fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
           : undefined) ??
         capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {
