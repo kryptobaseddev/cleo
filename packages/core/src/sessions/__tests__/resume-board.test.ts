@@ -1962,6 +1962,51 @@ describe('project anchors beyond recent sessions', () => {
       stderr: '',
     });
     const runner = vi.spyOn(mbx, 'runnerOf');
+    // The same signed owner head can be read by its own session or by an observer.
+    for (const source of (await import('../terminal-identity.js')).TERMINAL_KEY_SOURCES) {
+      if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+    }
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'private-reader-id');
+    const session = { cli: 'claude', session_id: 'private-reader-id' };
+    const holder = { ...data, liveness: { ...liveness, session } };
+    runner.mockReturnValue(async () => reply(holder));
+    const self = await readResumeLead(root);
+    expect(self.leadTransfer).toMatchObject({
+      authorized: false,
+      next: expect.stringContaining('Continue'),
+    });
+    expect(JSON.stringify(self)).not.toContain('private-reader-id');
+    expect(self.recheckCursor).toBeTruthy();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'another-reader');
+    const other = await readResumeLead(root);
+    expect(other.leadTransfer).toMatchObject({
+      authorized: false,
+      next: expect.stringContaining('Brief'),
+    });
+    expect(other.recheckCursor).not.toBe(self.recheckCursor);
+    vi.stubEnv('CODEX_THREAD_ID', 'private-reader-id');
+    expect((await readResumeLead(root)).leadTransfer).toEqual(other.leadTransfer);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    expect((await readResumeLead(root)).leadTransfer).toEqual(other.leadTransfer);
+    runner.mockReturnValue(async () =>
+      reply({ ...data, liveness: { ...liveness, session: { ...session, cli: 'codex' } } }),
+    );
+    expect((await readResumeLead(root)).leadTransfer).toEqual(self.leadTransfer);
+    runner.mockReturnValue(async () => reply(holder));
+    vi.stubEnv('CODEX_THREAD_ID', undefined);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'private-reader-id');
+    vi.stubEnv('CLEO_AGENT_ID', 'named-child');
+    expect((await readResumeLead(root)).leadTransfer).toEqual(other.leadTransfer);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+    expect((await readResumeLead(root)).leadTransfer).toEqual(other.leadTransfer);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    runner.mockReturnValue(async () =>
+      reply({ ...holder, liveness: { ...holder.liveness, scope: 'peer' } }),
+    );
+    expect((await readResumeLead(root)).leadTransfer.next).not.toContain('Continue');
     const check = async (value: object, live = false) => {
       runner.mockReturnValue(async () => reply(value));
       const board = await readResumeLead(root);

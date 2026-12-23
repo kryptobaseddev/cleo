@@ -570,19 +570,26 @@ const observation = z.object({
     .nullable(),
 });
 
+// Keep the selector out of the public observation and cursor. A missing or
+// legacy session shape must not invalidate an otherwise useful observation.
+const nativeHolder = z.object({
+  liveness: z.object({ session: z.object({ cli: name, session_id: nonblank }) }),
+});
+
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
 export async function observeLead(root: string, expected: string | null, runner?: MbxRunner) {
   const unknown = (reason: string) => ({ state: 'unknown' as const, reason });
   try {
     const project = readPortableProjectId(root);
     if (project.status !== 'valid' || project.projectId !== expected) return unknown('identity');
-    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const { runnerOf, harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
     const run = runnerOf(runner);
     const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
     const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
     if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
-    const parsed = observation.safeParse(JSON.parse(result.stdout));
+    const raw: unknown = JSON.parse(result.stdout);
+    const parsed = observation.safeParse(raw);
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
@@ -605,7 +612,42 @@ export async function observeLead(root: string, expected: string | null, runner?
         (liveness.heartbeat_age_s !== null && liveness.heartbeat_age_s >= liveness.stale_after_s))
     )
       return unknown('inconsistent');
-    return { state, epoch, head, liveness, evidence, observedAt: new Date().toISOString() };
+    const observed = {
+      state,
+      epoch,
+      head,
+      liveness,
+      evidence,
+      observedAt: new Date().toISOString(),
+    };
+    // A worker can inherit its parent's provider ID. Never infer self from
+    // a mailbox name, a project note, a CLEO session or an ambiguous harness.
+    if (
+      state === 'live' &&
+      liveness?.authoritative &&
+      liveness.scope === 'native' &&
+      liveness.heartbeat_age_s !== null &&
+      !process.env['CLEO_AGENT_ID'] &&
+      process.env['CLEO_AGENT_ROLE'] !== 'worker'
+    ) {
+      const held = nativeHolder.safeParse(raw);
+      if (held.success) {
+        const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
+        const providers = TERMINAL_KEY_SOURCES.filter(
+          (s) => s.kind === 'provider' && process.env[s.envVar],
+        );
+        const [provider] = providers;
+        const session = held.data.liveness.session;
+        if (
+          providers.length === 1 &&
+          provider &&
+          provider.origin === harnessOfMbxCli(session.cli) &&
+          process.env[provider.envVar] === session.session_id
+        )
+          return { ...observed, readerIsIncumbent: true as const };
+      }
+    }
+    return observed;
   } catch {
     return unknown('unavailable');
   }

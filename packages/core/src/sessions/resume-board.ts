@@ -770,6 +770,8 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     incumbent.liveness?.authoritative &&
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
+  const self =
+    verifiedLive && 'readerIsIncumbent' in incumbent && incumbent.readerIsIncumbent === true;
   const result = {
     // T15559: distinguish the reader's authority from the observed owner's
     // authority before exposing the incumbent or any historical instructions.
@@ -778,7 +780,9 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       reason: verifiedLive
         ? 'No takeover. A live incumbent still holds this project.'
         : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: 'Brief only. Include the PRs, workers, holds and ordered next tasks.',
+      next: self
+        ? 'You are the incumbent. Continue.'
+        : 'Brief only. Include PRs, workers, holds and task order.',
     },
     authority: 'evidence-only' as const,
     incumbent,
@@ -798,7 +802,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       fix: 'Refresh and verify all lead sources.',
     }),
     guidance:
-      'No transfer. Notes are historical. Recheck with the same flags and cursor=recheckCursor. Verify reviews, CI and deploy.',
+      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',

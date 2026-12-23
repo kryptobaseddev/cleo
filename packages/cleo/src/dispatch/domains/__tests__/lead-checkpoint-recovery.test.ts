@@ -183,20 +183,26 @@ async function checkRecovery(kind: 'pr' | 'task') {
       return envelope;
     };
     const first = await read();
+    const leadTransfer = { authorized: false, reason: expect.stringContaining('cannot assume') };
     expect(first).toMatchObject({
       success: true,
-      data: { authority: 'evidence-only', handoff: { success: true, data: expected } },
+      data: {
+        leadTransfer,
+        authority: 'evidence-only',
+        handoff: { success: true, data: expected },
+      },
     });
     const cursor = first.data.recheckCursor;
     expect(cursor).toMatch(/^lead\./);
     expect(direct).toMatchObject({
+      leadTransfer: first.data.leadTransfer,
       authority: 'evidence-only',
       handoff: first.data.handoff,
       recheckCursor: cursor,
     });
     expect(await read(cursor)).toMatchObject({
       success: true,
-      data: { unchanged: true, authority: 'evidence-only' },
+      data: { unchanged: true, leadTransfer: first.data.leadTransfer, authority: 'evidence-only' },
     });
     if (kind === 'task') {
       const editor = cli(['session', 'start', '--name', 'Later', '--agent', 'editor']) as Session;
