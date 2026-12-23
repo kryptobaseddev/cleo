@@ -161,6 +161,44 @@ fn never_sends_a_verb_the_daemon_does_not_serve() {
 }
 
 #[test]
+fn launcher_routes_only_passive_lead_reads_to_the_daemon() {
+    let f = Fixture::new();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_cleo-warm"),
+        f.root.join("bin/cleo-warm"),
+    )
+    .unwrap();
+    let mut frames = frame(1, b"lead");
+    frames.extend(frame(3, b"0"));
+    let daemon = f.daemon(Some(frames));
+    let cursor = format!("lead.{}", "a".repeat(43));
+    for args in [
+        &["session", "end"][..],
+        &["session", "board"],
+        &["session", "board", "--lead", "--prs"],
+        &["session", "board", "--lead", "--cursor", "lead.short"],
+        &["session", "board", "--lead", "--cursor", &cursor, "--help"],
+    ] {
+        assert_eq!(f.run(args).status.code(), Some(7), "{args:?}");
+    }
+    let args = [
+        "session", "board", "--lead", "--no-mbx", "--cursor", &cursor,
+    ];
+    let out = Command::new("/bin/sh")
+        .env("CLEO_HOME", f.root.join("home"))
+        .env("CLEO_PKG_DIR", &f.root)
+        .env("PATH", f.root.join("bin"))
+        .env("CLEO_WARM", "1")
+        .arg("../../packages/cleo/bin/launcher.sh")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"lead");
+    let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+    assert_eq!(request["argv"], serde_json::json!(args));
+}
+
+#[test]
 fn relays_the_daemons_bytes_and_exit_code() {
     let f = Fixture::new();
     let mut frames = frame(1, b"{\"success\":false}\n");
