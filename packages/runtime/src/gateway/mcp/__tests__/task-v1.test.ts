@@ -910,10 +910,40 @@ describe('task/v1 claim mapping', () => {
   it('allocates authority and local facts from one sender sequence across requesters', async () => {
     const outbox = memoryOutbox();
     const first = adapterFor(success, undefined, undefined, 'proj-a', undefined, outbox);
-    const second = adapterFor(success, undefined, undefined, 'proj-a', undefined, outbox);
+    const release = adapterFor(
+      withData({ released: true }),
+      undefined,
+      undefined,
+      'proj-a',
+      undefined,
+      outbox,
+    );
+    const second = adapterFor(
+      withData({
+        taskId: 'T100',
+        agentId: 'worker@host-b',
+        claim: {
+          agentId: 'worker@host-b',
+          sessionId: 'ses-b',
+          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+          epoch: 2,
+        },
+      }),
+      undefined,
+      undefined,
+      'proj-a',
+      undefined,
+      outbox,
+    );
     const firstReply = await first.adapter.handle({
       envelope: envelope(intent()),
       body: grantBody(intent()),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    const releaseTask = intent({ op: 'release', epoch: 1, seq: 2 });
+    const releaseReply = await release.adapter.handle({
+      envelope: envelope(releaseTask),
+      body: grantBody(releaseTask),
       auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
     });
     const secondReply = await second.adapter.handle({
@@ -922,9 +952,13 @@ describe('task/v1 claim mapping', () => {
       auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
     });
     expect(firstReply?.metadata.task).toMatchObject({ seq: 1, project: 'proj-a' });
-    expect(secondReply?.metadata.task).toMatchObject({ seq: 2, project: 'proj-a' });
-    expect(secondReply?.idempotencyKey).not.toBe(firstReply?.idempotencyKey);
+    expect(releaseReply?.metadata.task).toMatchObject({ seq: 2, project: 'proj-a' });
+    expect(secondReply?.metadata.task).toMatchObject({ seq: 3, project: 'proj-a', epoch: 2 });
+    expect(
+      new Set([firstReply, releaseReply, secondReply].map((reply) => reply?.idempotencyKey)).size,
+    ).toBe(3);
     await first.adapter.markSent?.(firstReply!, 'mbx-first');
+    await release.adapter.markSent?.(releaseReply!, 'mbx-release');
     await second.adapter.markSent?.(secondReply!, 'mbx-second');
     expect(await outbox.pending('cleo-rpc')).toEqual([]);
 
@@ -951,7 +985,28 @@ describe('task/v1 claim mapping', () => {
       project: 'proj-a',
     });
     await emit(req, success(req));
-    expect(localSeq).toBe(3);
+    expect(localSeq).toBe(4);
+
+    const authority = agentmbx.taskActor(
+      {
+        from: 'cleo-rpc@macbook',
+        sig: { host: 'macbook', key: 'authority-key', value: 'signed' },
+        meta: { sender_verification: 'leased' },
+      },
+      { senderVerified: true },
+    );
+    const observations = [firstReply, releaseReply, secondReply].map((reply, index) => ({
+      id: `reply-${index + 1}`,
+      ts: new Date(Date.parse('2026-12-22T00:00:00.000Z') + index * 1000).toISOString(),
+      actor: authority,
+      task: reply!.metadata.task,
+      reply_to: `intent-${index + 1}`,
+    }));
+    const view = agentmbx.reduceTaskEvents('T100', observations, {
+      isAuthority: (actor) => actor.host_key === 'authority-key',
+    });
+    expect(view.conflicts).toEqual([]);
+    expect(view.holder).toMatchObject({ agent: 'worker@host-b', epoch: 2 });
   });
 
   it('revalidates cached-result authority without dispatching', async () => {
