@@ -191,6 +191,78 @@ describe('nexus impact scoped coverage (T14365)', () => {
     relation.run('rel-caller-target', CALLER_ID, TARGET_ID);
   }
 
+  it('T11870 reuses a transaction held by the shared project connection and leaves it open', async () => {
+    await seed({ failed: [] });
+    const native = getNexusNativeDb(projectRoot);
+    if (!native) throw new Error('Missing fixture database');
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      native.prepare('DELETE FROM nexus_relations WHERE id = ?').run('rel-caller-target');
+      const impact = await getSymbolImpact(TARGET_ID, PROJECT_ID, projectRoot);
+      expect(impact.targetNodeId).toBe(TARGET_ID);
+      expect(impact.totalImpactedNodes).toBe(0);
+      expect(native.isTransaction).toBe(true);
+    } finally {
+      if (native.isTransaction) native.exec('ROLLBACK');
+    }
+    expect(
+      native.prepare('SELECT id FROM nexus_relations WHERE id = ?').get('rel-caller-target'),
+    ).toBeDefined();
+  });
+
+  it('T11870 matches the old reverse adjacency walk on a seeded random graph', async () => {
+    await seed({ failed: [] });
+    const native = getNexusNativeDb(projectRoot);
+    if (!native) throw new Error('Missing fixture database');
+    let state = 11870;
+    const pick = (size: number) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return Math.floor((state / 2 ** 32) * size);
+    };
+    const ids = Array.from({ length: 32 }, (_, n) => 'symbol-' + n);
+    const node = native.prepare(
+      "INSERT INTO nexus_nodes (id,kind,name,label,file_path) VALUES (?, 'function', ?, ?, ?)",
+    );
+    for (const id of ids) node.run(id, id, id, TARGET_FILE);
+    const edge = native.prepare(
+      'INSERT INTO nexus_relations (id,source_id,target_id,type,confidence) VALUES (?,?,?,?,1)',
+    );
+    const reverse = new Map<string, string[]>();
+    for (let i = 0; i < 160; i++) {
+      const source = ids[pick(ids.length)]!;
+      const target = ids[pick(ids.length)]!;
+      const type = ['calls', 'accesses', 'imports', 'defines'][pick(4)]!;
+      edge.run('edge-' + i, source, target, type);
+      if (type === 'defines') continue;
+      if (!reverse.has(target)) reverse.set(target, []);
+      reverse.get(target)!.push(source);
+    }
+    for (const maxDepth of [1, 3, 5]) {
+      const target = ids[pick(ids.length)]!;
+      const seen = new Set([target]);
+      const expected: string[][] = [];
+      let current = [target];
+      while (current.length && expected.length < maxDepth) {
+        const next: string[] = [];
+        for (const id of current) {
+          for (const source of reverse.get(id) ?? []) {
+            if (seen.has(source)) continue;
+            seen.add(source);
+            next.push(source);
+          }
+        }
+        if (next.length) expected.push(next);
+        current = next;
+      }
+      const impact = await getSymbolImpact(target, PROJECT_ID, projectRoot, { maxDepth });
+      expect(impact.coverage.status).toBe('current');
+      expect(impact.totalImpactedNodes).toBe(seen.size - 1);
+      expect(impact.impactByDepth.map((layer) => layer.nodes.map((n) => n.nodeId))).toEqual(
+        expected,
+      );
+    }
+  }, 20000);
+
   it('T11870 fetches indexed incoming edges instead of loading the graph', async () => {
     await seed({ failed: [] });
     const native = getNexusNativeDb(projectRoot);

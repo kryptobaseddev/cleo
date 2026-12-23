@@ -166,9 +166,8 @@ export async function getSymbolImpact(
   // @sync-invariant none:local-only a missing local graph handle stops this read before traversal
   if (!native) throw new Error('The graph database is unavailable.');
 
-  // Keep successive index probes on a single published graph generation.
-  const traversal = db.transaction((tx) => {
-    const byId = tx
+  const readGraph = () => {
+    const byId = db
       .select()
       .from(nexusSchema.nexusNodes)
       .where(eq(nexusSchema.nexusNodes.id, placeholder('id')))
@@ -254,7 +253,10 @@ export async function getSymbolImpact(
     }
 
     return { targetNode, impactByDepth, totalImpact: visited.size - 1 };
-  });
+  };
+  // Keep every probe on one snapshot. A task may already hold a transaction
+  // across an await on this connection. Only begin and end our own read.
+  const traversal = native.isTransaction ? readGraph() : db.transaction(readGraph);
   if (!traversal) {
     recordKnowledgeGap(projectCoverage, 'missing', `No indexed symbol matches '${symbolName}'.`);
     return emptyResult(projectCoverage);
