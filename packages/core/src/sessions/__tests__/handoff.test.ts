@@ -177,6 +177,13 @@ describe('computeHandoff scope resolution', () => {
     expect(handoff.continuation?.nextActions).toEqual([first.slice(0, 500), 'Second']);
     expect(handoff.nextAction).toBe(handoff.continuation?.nextActions[0]);
     expect(handoff.nextActionChars).toBe(500);
+    expect(handoff.nextActionTruncation).toMatchObject({
+      truncated: true,
+      step: 1,
+      originalChars: 600,
+      limit: 500,
+      warning: expect.stringContaining('600'),
+    });
   });
 
   it('scopes tasks to epicId and its descendants', async () => {

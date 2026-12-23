@@ -22,6 +22,7 @@ import type {
   ScoreTaskContext,
   Session,
   SessionContinuation,
+  SessionEndResult,
   SessionHandoffShowParams,
   Task,
 } from '@cleocode/contracts';
@@ -92,6 +93,8 @@ export interface HandoffData {
    * projection" without carrying the value.
    */
   nextActionChars: number;
+  /** Preserve the clipping disclosure alongside the saved action. */
+  nextActionTruncation?: SessionEndResult['nextActionTruncation'];
   /**
    * Structured continuation the agent gave at session end (T14959), `null`
    * when it gave none. Absent only on handoffs written before T14959.
@@ -208,6 +211,13 @@ export async function computeHandoff(
   const lastTaskId = session.taskWork?.taskId ?? null;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
   const continuation = normalizeContinuation(options.continuation);
+  const steps = options.continuation?.nextActions;
+  const clipped = Array.isArray(steps)
+    ? steps.findIndex(
+        (step) => typeof step === 'string' && step.trim().length > CONTINUATION_MAX_CHARS,
+      )
+    : -1;
+  const originalChars = clipped < 0 ? 0 : steps?.[clipped]?.trim().length;
   const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
     // Compact, as every other caller stores it: the full report put 2.5 MB in
@@ -230,6 +240,15 @@ export async function computeHandoff(
     noteChars: options.note?.length ?? 0,
     nextAction,
     nextActionChars: nextAction?.length ?? 0,
+    ...(originalChars && {
+      nextActionTruncation: {
+        truncated: true,
+        step: clipped + 1,
+        originalChars,
+        limit: CONTINUATION_MAX_CHARS,
+        warning: `Step ${clipped + 1} was shortened from ${originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the original before acting.`,
+      },
+    }),
     // T14959: emitted unconditionally, like `note`; null when none was given.
     continuation,
   };

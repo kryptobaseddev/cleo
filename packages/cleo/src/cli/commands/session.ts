@@ -218,7 +218,7 @@ const endCommand = defineCommand({
     'next-action': {
       type: 'string',
       description:
-        'Suggested next action. Repeat to record the steps in order. The first nonblank step is the handoff hint.',
+        'Suggested next action (500 characters per step). Repeat to record the steps in order. The first nonblank step is the handoff hint.',
     },
     changed: {
       type: 'string',

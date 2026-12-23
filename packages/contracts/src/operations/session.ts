@@ -702,6 +702,14 @@ export interface SessionEndStaleResult {
 }
 /** Result of `session.end`. */
 export interface SessionEndResult {
+  /** First action clipped in the ordered list, with its one-based input position. */
+  nextActionTruncation?: {
+    truncated: true;
+    step: number;
+    originalChars: number;
+    limit: number;
+    warning: string;
+  };
   sessionId: string;
   ended: boolean;
   /**

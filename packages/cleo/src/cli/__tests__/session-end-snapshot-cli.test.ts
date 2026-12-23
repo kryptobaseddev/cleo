@@ -234,6 +234,24 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 90_000);
 
+  it('T14963 discloses a truncated action in the session end receipt', () => {
+    const id = startSession('long-action');
+    const end = cli(['session', 'end', '--next-action', 'x'.repeat(600)], {
+      CLEO_SESSION_ID: id,
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    });
+    expect(end.json.data).toMatchObject({
+      ended: true,
+      nextActionTruncation: {
+        truncated: true,
+        step: 1,
+        originalChars: 600,
+        limit: 500,
+        warning: expect.stringContaining('600'),
+      },
+    });
+  }, 60_000);
+
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');
     // Someone else holds the snapshot lock: an in-process snapshot would
