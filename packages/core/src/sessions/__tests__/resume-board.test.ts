@@ -1174,7 +1174,7 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
-      it.each([42, 430])('T15589 validates only explicit references for PR %i', async (target) => {
+      it.each([42, 430])('T15589 refuses ambiguous numbers for PR %i', async (target) => {
         queue({ number: target, head });
         await linkTaskPr(
           root,
@@ -1204,9 +1204,9 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Run:gh pr merge 431'],
           [false, 'gh pr merge #430 then 431 or 432'],
           [false, 'gh pr -Rowner/repo view 430'],
-          [true, 'gh pr review --comment -b "Release 431" 430'],
+          [false, 'gh pr review --comment -b "Release 431" 430'],
           [false, 'gh pr close --comment "review 431" 430'],
-          [true, 'gh pr edit -t "Release 431" -b 431 430'],
+          [false, 'gh pr edit -t "Release 431" -b 431 430'],
           [false, 'Review PRs 430 and 431'],
           [false, 'Review pull request: 431'],
           [false, 'Review #430 or 431'],
@@ -1218,7 +1218,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'gh pr status then gh pr merge 431'],
           [false, 'gh pr review --comment 431'],
           [false, 'gh -R other/repo pr merge 431'],
-          [true, '#430 plus 431'],
+          [false, '#430 plus 431'],
           [false, 'gh pr merge 430 then gh pr review --approve 431'],
           [false, 'gh pr merge 430 && gh pr view 431'],
           [false, 'gh pr merge 430 | gh pr checks 431'],
@@ -1227,11 +1227,11 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'gh pr merge -s 431'],
           [false, 'gh pr merge --match-head-commit abc 431'],
           [false, 'gh pr update-branch 431'],
-          [true, 'gh pr checks 430 431'],
+          [false, 'gh pr checks 430 431'],
           [false, 'gh pr merge -R another/repo 430'],
           [false, 'Review #430, and 431'],
           [false, 'Review #430, 431'],
-          [true, '#430-431'],
+          [false, '#430-431'],
           [false, 'PR-431'],
           [false, 'PR no. 431'],
           [false, 'Review #430 and 431, then run tests'],
@@ -1240,7 +1240,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Compare #430 with #431'],
           [false, 'Review owner/repo#430'],
           [false, 'Read https://example.org/repo/pull/430'],
-          [true, 'Review #430 and 3 test shards'],
+          [false, 'Review #430 and 3 test shards'],
           [true, 'Run gh pr list and triage'],
           [true, 'gh pr status'],
           [true, 'gh pr create --fill'],
@@ -1249,37 +1249,50 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'gh pr merge #430'],
           [true, 'gh pr merge #430 if green'],
           [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
-          [true, 'Merge #430, 3 approvals recorded'],
+          [false, 'Merge #430, 3 approvals recorded'],
           [true, 'gh pr merge 430 -r'],
-          [true, 'gh pr merge 430 after 3 approvals'],
-          [true, 'gh pr checks 430 then wait 5 minutes'],
+          [false, 'gh pr merge 430 after 3 approvals'],
+          [false, 'gh pr checks 430 then wait 5 minutes'],
           [true, 'gh pr review --approve 430 and then gh pr checks 430'],
           [true, 'gh pr merge -s 430'],
           [true, '(gh pr merge 430)'],
           [true, 'Run "gh pr merge 430"'],
           [true, 'gh pr merge --match-head-commit abc 430'],
           [false, 'Review 430, 431 then 432'],
-          [true, 'Recheck #430, main has 3444 open items'],
+          [false, 'Recheck #430, main has 3444 open items'],
           [false, '#430 then 431'],
           [false, 'Merge 431'],
           [false, 'gh pr view 430, 431'],
           [true, 'Do not run gh pr merge until the review lands'],
           [true, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 430'],
           [false, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 431'],
-          [true, 'gh pr checks --interval 30 430'],
+          [false, 'gh pr checks --interval 30 430'],
           [false, 'gh pr checks -i 30 431'],
-          [true, 'gh pr edit --body="review 431" 430'],
+          [false, 'gh pr edit --body="review 431" 430'],
           [false, 'gh pr edit --title "review 430" 431'],
           [false, 'gh pr view --json number --jq .number 431'],
           [false, 'PR #430 or 1'],
           [true, 'Recheck PR #430 at 12:30'],
           [false, 'pull/431'],
           [true, 'gh pr merge --auto'],
+          [false, 'gh pr merge -r 431'],
+          [false, 'gh pr merge -m 431'],
+          [false, 'gh pr review -a 431'],
+          [false, 'gh pr merge "431"'],
+          [false, 'gh pr review --body-file x 431'],
+          [false, 'merge #430 and then 431'],
+          [false, 'PRs 430/431'],
+          [false, 'Recheck 431'],
+          [false, 'Review 3 comments'],
+          [true, 'Review three comments on #430 every thirty seconds'],
+          [true, 'Review T4009 PR #430 on 2026.12.19 or v0.14.3-rc1 at 18:41:24Z'],
+          [true, 'SG-32 and E77 at 18:41, check PR #430'],
+          [false, 'Review #430 against T4009 at 320/390 widths'],
         ];
         // Exercise the same statements at both ID lengths. Leave unrelated
         // quantities, dates and revisions unchanged.
         const render = (text: string) =>
-          text.replace(/43[01](?!\d)/g, (n) => String(target + Number(n) - 430));
+          text.replace(/43[01](?![\da-f])/gi, (n) => String(target + Number(n) - 430));
         for (const [allowed, text] of cases) {
           if (!allowed)
             await expect(save(target, render(text)), text).rejects.toThrow(
@@ -2022,7 +2035,7 @@ describe('project anchors beyond recent sessions', () => {
         for (const notes of [
           'Ship #430',
           'gh pr close 43',
-          'merge 431',
+          'merge PR431',
           'Run gh pr list then view 431',
           'Run "gh pr merge 431"',
           'gh pr review --comment 431',
@@ -2176,6 +2189,23 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).handoff.success).toBe(true);
       } finally {
         gh.mockRestore();
+      }
+    });
+
+    it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
+      const action = 'Review PR #430 at 320 and 390 pixels per T4009';
+      continuation({ savedNextAction: action });
+      const board = await refused();
+      expect(board.handoff).toMatchObject({
+        error: {
+          message: expect.stringContaining('Unexpected number 320'),
+          fix: expect.stringContaining('Name only PR #430'),
+        },
+      });
+      expect(board.roots[0]?.note).toContain(action);
+      for (const latest of await previews()) {
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.text).not.toContain(action);
       }
     });
 

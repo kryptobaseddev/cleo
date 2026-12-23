@@ -195,47 +195,25 @@ async function linkedSource(
   };
 }
 
-const targetFix =
-  'Name only the linked local PR. Move unrelated numbers or repository references into a separate note. Omit PR references for a task checkpoint.';
+function targetFix(pr?: number) {
+  return pr === undefined
+    ? 'Omit PR references for a task checkpoint.'
+    : `Name only PR #${pr}. Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
+}
 
-// This is a consistency check on prose, never a command parser or permission to execute.
-// A refusal preserves the original note and identifies the first conflicting number.
+// Prose and command flags cannot reliably distinguish a second PR from an
+// unrelated number. Reject ambiguity without rewriting the evidence.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
-  // Consume a flag and its value together, before omitting timestamps and
-  // revisions. Otherwise a numeric option or the following operand can move.
-  let external = false;
-  const text = action
-    .replace(
-      /(?<![\w-])(--(?:match-head-commit|interval|repo|body|title|subject|base|head|limit|json|jq|template|label|reviewer|assignee|milestone|author-email)(?:=|\s+)|-[iRbtBHLqTlram](?:=|\s+)?)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/g,
-      (_, flag) => {
-        if (flag.startsWith('-R') || flag.startsWith('--repo')) external = true;
-        return ' ';
-      },
-    )
-    .replace(
-      /\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
-      ' ',
-    )
-    .replace(/(?:^|\s)--?[\w-]+\b/g, ' ');
-  let previous: number | undefined;
-  for (const match of text.matchAll(
-    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|(?:#|\bpull\/)\s*(\d+)\b|\b(?:merge|close|reopen|review|checks|view|checkout|diff|edit|ready|comment|update-branch)\s+(\d+)\b|\b(\d+)\b/gi,
-  )) {
-    const digits = match[1] ?? match[2] ?? match[3] ?? match[4]!;
-    const end = match.index + match[0].length;
-    if (match[4]) {
-      if (
-        previous === undefined ||
-        !/^\s*(?:,|&|(?:,\s*)?(?:and|or|then|once))\s*$/i.test(text.slice(previous, match.index)) ||
-        /^\s+(?:approvals?|tests?|shards?|checks?|minutes?|hours?|days?)\b/i.test(text.slice(end))
-      )
-        continue;
-    }
+  const text = action.replace(
+    /\b(?:T|SG-?|E)\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[\w.-]+)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    ' ',
+  );
+  if (pr === undefined && !/\bprs?\b|\bpr(?=\d)|#|\bpull(?:\/| requests?\b)/i.test(text)) return;
+  for (const [digits] of text.matchAll(/\d+/g)) {
     if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
-    previous = end;
   }
-  if (external || /\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
+  if (/(?:^|[^\w-])(?:-R|--repo\b)|\/pull\/\d|[\w.-]+\/[\w.-]+#\d/.test(text))
     return prefix + ' Cannot verify the repository.';
   return undefined;
 }
@@ -269,7 +247,7 @@ export async function linkedCheckpointNote(
   const conflict = checkpointConflict(savedNextAction, checkpointPr);
   if (conflict) {
     // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
-    throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix });
+    throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix(checkpointPr) });
   }
   if (checkpointTask) {
     if (checkpointPr !== undefined) return;
@@ -308,7 +286,9 @@ export async function readLeadHandoff(
   );
   if (conflict)
     // @sync-invariant none:local-only Keep the historical note available for inspection.
-    return engineError('E_VALIDATION', conflict, { fix: targetFix });
+    return engineError('E_VALIDATION', conflict, {
+      fix: targetFix('kind' in saved ? undefined : saved.prNumber),
+    });
   return checked;
 }
 
