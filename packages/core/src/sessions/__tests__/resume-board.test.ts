@@ -2014,28 +2014,6 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).handoff).toMatchObject({ success: true, data: { blockers } });
     });
 
-    it('T15595 keeps missing-checkpoint guidance passive for a returning reader', async () => {
-      note('T9001', stamp + 'Do not release without the receipt.');
-      note('T9002', 'Review #430 before #401.');
-      const board = await refused();
-      expect(board.leadTransfer).toMatchObject({
-        authorized: false,
-        reviewHoldsOn: ['T9001', 'T9002'],
-      });
-      expect(board.handoff).toMatchObject({
-        success: false,
-        error: {
-          code: 'E_VALIDATION',
-          message: 'No typed handoff.',
-          fix: expect.stringContaining('every root note'),
-        },
-      });
-      expect(JSON.stringify(board.handoff)).not.toMatch(
-        /cleo update|cleo review link|--checkpoint/,
-      );
-      expect(board.roots[1]?.note).toBe('Review #430 before #401.');
-    });
-
     it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {
       const memo = 'PR #430 first. ' + 'History '.repeat(40) + 'Review the release receipt.';
       const hold = 'Keep shipment on hold until sign-off.';
@@ -2064,6 +2042,28 @@ describe('project anchors beyond recent sessions', () => {
         'Review #430 before #401.',
         hold,
       ]);
+    });
+
+    it('T15595 keeps missing-checkpoint guidance passive for a returning reader', async () => {
+      note('T9001', stamp + 'Do not release without the receipt.');
+      note('T9002', 'Review #430 before #401.');
+      const board = await refused();
+      expect(board.leadTransfer).toMatchObject({
+        authorized: false,
+        reviewHoldsOn: ['T9001', 'T9002'],
+      });
+      expect(board.handoff).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_VALIDATION',
+          message: 'No typed handoff.',
+          fix: expect.stringContaining('every root note'),
+        },
+      });
+      expect(JSON.stringify(board.handoff)).not.toMatch(
+        /cleo update|cleo review link|--checkpoint/,
+      );
+      expect(board.roots[1]?.note).toBe('Review #430 before #401.');
     });
 
     it.each([
