@@ -211,16 +211,16 @@ export interface MergeCloseDeps {
   /** Complete the task, as `cleo done --pr` does after recording. */
   complete(storeRoot: string, taskId: string, prNumber: number): Promise<StepResult>;
   /**
-   * The task's typed test gates the merge commit's green test jobs ran, by
-   * acceptance index with each proof (T14484); consulted only with
-   * `evidence.ciSatisfies` on. Unset: none is proven.
+   * The task's typed test gates the merge commit's green test jobs ran, keyed
+   * by task and requirement with each proof, and why CI could not be read
+   * (T14484); consulted only with `evidence.ciSatisfies` on. Unset: none is proven.
    */
   typedGateCiProof?(
     storeRoot: string,
     root: string,
     task: Task,
     mergeSha: string,
-  ): Promise<ReadonlyMap<string, string>>;
+  ): Promise<{ proven: ReadonlyMap<string, string>; problems: readonly string[] }>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -1741,10 +1741,13 @@ async function applyDirective(
   // T14484: with evidence.ciSatisfies on, a typed test gate whose test file the
   // merge commit's green CI ran stands on that run; no local run is owed.
   const { readCiSatisfies } = await import('../release/ci-evidence.js');
-  const typedGateCiProven =
+  const ciProof =
     pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
       ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
-      : new Map<string, string>();
+      : { proven: new Map<string, string>(), problems: [] };
+  const typedGateCiProven = ciProof.proven;
+  // A failed CI read leaves the gate waiting; the reason says why it was not proven.
+  const ciProblems = ciProof.problems.length > 0 ? ` (${ciProof.problems.join('; ')})` : '';
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: pr.mergeCommitSha ?? undefined,
@@ -1761,7 +1764,7 @@ async function applyDirective(
       return { ...base, action: 'refused', reason: `${wait.reason}: ${recorded.reason}` };
     if (wait !== null)
       return { ...base, action: 'waiting', reason: wait.reason, reran: wait.reran, ciWait: true };
-    return { ...base, action: 'waiting', reason: recorded.reason };
+    return { ...base, action: 'waiting', reason: `${recorded.reason}${ciProblems}` };
   }
   if (dryRun) {
     const note = advisoryTypedNote(task);

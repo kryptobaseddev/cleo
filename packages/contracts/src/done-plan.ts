@@ -316,7 +316,8 @@ export interface DonePlanTypedGate {
   /**
    * How the merge commit's green CI proved this `pass` (T14484): the merge
    * sweep, with `evidence.ciSatisfies` on, found the gate's test file passing
-   * in a test job's log. No local run is owed.
+   * in the vitest results artifact of a test job that succeeded on the merge
+   * commit. No local run is owed.
    */
   ci?: string;
 }

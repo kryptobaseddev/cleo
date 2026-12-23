@@ -5,7 +5,13 @@ import type { AcceptanceGate } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CommitCheck } from '../../release/ci-evidence.js';
 import { advisoryTypedNote } from '../merge-close.js';
-import { type CiTestResults, proveTypedGatesByCi, typedGateTestTarget } from '../typed-gate-ci.js';
+import {
+  type CiTestResults,
+  type CiTestResultsArtifact,
+  proveTypedGatesByCi,
+  readTestResultsArtifacts,
+  typedGateTestTarget,
+} from '../typed-gate-ci.js';
 
 const SHA = 'a'.repeat(40);
 
@@ -82,7 +88,7 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       expect(typedGateTestTarget(gate('a.test.ts', { command, args })), args.join(' ')).toBeNull();
   });
 
-  it('proves a gate from the results artifacts of a green test run, and nothing else', async () => {
+  it('proves a gate from the artifact of a shard whose own job succeeded, and nothing else', async () => {
     const acceptance: (string | AcceptanceGate)[] = [
       'text criterion',
       gate('packages/cleo/src/a.test.ts', { minCount: 5, req: 'A-1' }),
@@ -95,57 +101,109 @@ describe('typed test gate proven by merged CI (T14484)', () => {
         args: ['src/f.test.ts'],
         req: 'F-1',
       }),
+      gate('packages/cleo/src/g.test.ts', { req: 'G-1' }),
+      // Another evidence repository, or env overrides: not what this repo's CI ran.
+      gate('packages/cleo/src/a.test.ts', { req: 'REPO-1', repo: 'other' }),
+      gate('packages/cleo/src/a.test.ts', { req: 'ENV-1', env: { FOO: 'bar' } }),
     ];
-    const artifacts: Record<number, CiTestResults[]> = {
-      1: [
-        {
+    const artifacts: CiTestResultsArtifact[] = [
+      {
+        name: 'test-timings-ubuntu-latest-24.16.0-1',
+        results: {
           'packages/cleo/src/a.test.ts': pass(6),
           'packages/cleo/src/c.test.ts': pass(6),
           'packages/cleo/src/d.test.ts': pass(6),
           'packages/cleo/src/e.test.ts': { status: 'failed', passed: 4, failed: 1 },
         },
-        { 'packages/core/src/f.test.ts': pass(2) },
-      ],
-    };
-    const asked: number[] = [];
-    const proven = await proveTypedGatesByCi({ id: 'T1', acceptance }, store, root, SHA, {
-      fetchChecks: async () => ({
-        ok: true,
-        checks: [
-          job(1, 'Unit Tests (ubuntu-latest, shard 1)'),
-          job(2, 'Unit Tests (ubuntu-latest, shard 2)', 'failure'),
-          job(3, 'Lint'),
-        ],
-      }),
-      fetchTestResults: async (runId) => {
-        asked.push(runId);
-        return artifacts[runId] ?? null;
       },
-    });
-    // b has no record, c is advisory, d has too few passing tests, e failed.
-    // Keyed by task and requirement, so no other task's gate can read it.
-    expect(asked).toEqual([1]);
-    expect([...proven.keys()]).toEqual(['T1#A-1', 'T1#F-1']);
-    expect(proven.get('T1#A-1')).toBe(
-      'packages/cleo/src/a.test.ts: 6 passing in run 1 on aaaaaaaaaaaa',
-    );
-  });
-
-  it('proves nothing when the run has no results artifact', async () => {
-    const proven = await proveTypedGatesByCi(
-      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      {
+        name: 'test-timings-ubuntu-latest-24.16.0-3',
+        results: { 'packages/core/src/f.test.ts': pass(2) },
+      },
+      // Shard 2's job failed: its artifact's pass of g proves nothing.
+      {
+        name: 'test-timings-ubuntu-latest-24.16.0-2',
+        results: { 'packages/cleo/src/g.test.ts': pass(4) },
+      },
+      // No job uploaded this name.
+      {
+        name: 'test-timings-ubuntu-latest-24.16.0-9',
+        results: { 'packages/cleo/src/b.test.ts': pass(4) },
+      },
+    ];
+    const asked: number[] = [];
+    const { proven, problems } = await proveTypedGatesByCi(
+      { id: 'T1', acceptance },
       store,
       root,
       SHA,
       {
         fetchChecks: async () => ({
           ok: true,
-          checks: [job(1, 'Unit Tests (ubuntu-latest, shard 1)')],
+          checks: [
+            job(1, 'Unit Tests (ubuntu-latest, shard 1)'),
+            job(2, 'Unit Tests (ubuntu-latest, shard 2)', 'failure'),
+            job(4, 'Unit Tests (ubuntu-latest, shard 3)'),
+            job(3, 'Lint'),
+          ],
         }),
-        fetchTestResults: async () => null,
+        fetchTestResults: async (runId) => {
+          asked.push(runId);
+          return { ok: true, artifacts };
+        },
       },
     );
-    expect(proven.size).toBe(0);
+    // b has no record from a real job, c is advisory, d has too few passing tests,
+    // e failed, g passed only in a failed shard. Keyed by task and requirement.
+    expect(asked).toEqual([1]);
+    expect(problems).toEqual([]);
+    expect([...proven.keys()]).toEqual(['T1#A-1', 'T1#F-1']);
+    expect(proven.get('T1#A-1')).toBe(
+      'packages/cleo/src/a.test.ts: 6 passing in "Unit Tests (ubuntu-latest, shard 1)" on aaaaaaaaaaaa',
+    );
+  });
+
+  it('proves nothing when the run has no results artifact, and reports a failed download', async () => {
+    const checks = async () => ({
+      ok: true as const,
+      checks: [job(1, 'Unit Tests (ubuntu-latest, shard 1)')],
+    });
+    const none = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      { fetchChecks: checks, fetchTestResults: async () => ({ ok: true, artifacts: [] }) },
+    );
+    expect(none).toEqual({ proven: new Map(), problems: [] });
+    const failed = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      {
+        fetchChecks: checks,
+        fetchTestResults: async () => ({ ok: false, reason: 'HTTP 410: artifact expired' }),
+      },
+    );
+    expect(failed.proven.size).toBe(0);
+    expect(failed.problems).toEqual([
+      "typed gates not proven by CI: downloading run 1's test results failed (HTTP 410: artifact expired)",
+    ]);
+  });
+
+  it('reads one results artifact per downloaded directory, skipping one without results', () => {
+    const dir = join(root, 'download');
+    for (const [name, body] of [
+      ['test-timings-ubuntu-latest-24.16.0-1', { files: {}, results: { 'a.test.ts': pass(1) } }],
+      ['test-timings-ubuntu-latest-24.16.0-2', { files: {} }],
+    ] as const) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, 'test-timings.json'), JSON.stringify(body));
+    }
+    expect(readTestResultsArtifacts(dir)).toEqual([
+      { name: 'test-timings-ubuntu-latest-24.16.0-1', results: { 'a.test.ts': pass(1) } },
+    ]);
   });
 
   it('proves nothing when the project declares no test jobs', async () => {
@@ -164,7 +222,7 @@ describe('typed test gate proven by merged CI (T14484)', () => {
         },
       },
     );
-    expect(proven.size).toBe(0);
+    expect(proven.proven.size).toBe(0);
   });
 
   it('a closed sweep outcome reports advisory gates left without a pass', () => {
