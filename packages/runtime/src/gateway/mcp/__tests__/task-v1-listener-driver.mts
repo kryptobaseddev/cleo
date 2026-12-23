@@ -60,7 +60,7 @@ const required = (name: string): string => {
   if (!value) throw new Error(`${name} is required`);
   return value;
 };
-const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`); // stdout-write-allowed: JSONL protocol from an isolated test driver
 const hostKeyFingerprint = (publicKey: string): string => {
   const hex = createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex').slice(0, 16);
   return [0, 4, 8, 12].map((offset) => hex.slice(offset, offset + 4)).join('-');

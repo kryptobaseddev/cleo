@@ -101,7 +101,7 @@ const { openMailbox } = (await import(coreChoice.specifier)) as {
 };
 const coreTransport = createAgentMbxCoreTransport(openMailbox);
 const boundSession = harnessSession;
-const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`); // stdout-write-allowed: JSONL protocol from an isolated test driver
 emit({ type: 'ready', pid: process.pid, hostId, session: boundSession });
 
 for await (const line of createInterface({ input: process.stdin })) {
