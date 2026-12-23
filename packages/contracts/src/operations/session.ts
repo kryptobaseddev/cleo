@@ -702,9 +702,11 @@ export interface SessionEndStaleResult {
 }
 /** Result of `session.end`. */
 export interface SessionEndResult {
-  /** First action clipped in the ordered list, with its one-based input position. */
+  /** First action clipped in the ordered list, with its one-based position. */
   nextActionTruncation?: {
     truncated: true;
+    /** One-based positions in the stored, normalized list. Older writers recorded just the first. */
+    steps?: { step: number; originalChars: number }[];
     /** Total clipped steps. Absent from older receipts. */
     count?: number;
     step: number;

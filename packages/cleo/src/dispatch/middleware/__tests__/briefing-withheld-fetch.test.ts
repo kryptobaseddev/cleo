@@ -370,6 +370,466 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     return { data, view };
   }
 
+  const ordered = {
+    ...prior,
+    note: 'Check the current version',
+    nextAction: 'Keep the hold',
+    actionPrStatus: 'closed',
+    continuation: {
+      ...prior.continuation,
+      blockers: [],
+      nextActions: ['Read the queue', 'Keep the hold'],
+      changedWork: ['Added the review check'],
+    },
+  };
+
+  it('T15585 gives a written plan space before repeated anonymous queue snapshots', async () => {
+    const snapshot = (id: string) => ({
+      key: 'session:' + id,
+      sessionId: id,
+      endedAt: lastSession.endedAt,
+      agent: null,
+      lastTask: null,
+      nextAction: null,
+      note: null,
+      nextSuggested: ['T1', 'T2'],
+      openBlockers: [],
+      tasksCompleted: [],
+    });
+    const author = {
+      ...snapshot('writer'),
+      ...ordered,
+      continuation: {
+        ...ordered.continuation,
+        blockers: ['Wait for CI'],
+        prHeads: ['#29@abc1234'],
+        refs: [],
+      },
+    };
+    const retained = [
+      { ...snapshot('reordered'), nextSuggested: ['T2', 'T1'] },
+      { ...snapshot('held'), openBlockers: ['T3'] },
+      { ...snapshot('done'), tasksCompleted: ['T4'] },
+      { ...snapshot('new'), evidence: 'Keep future evidence' },
+      { ...snapshot('review'), note: 'Updated review' },
+      author,
+    ];
+    const briefing = {
+      lastSession,
+      resume: {
+        projectAnchors: {},
+        open: {},
+        totals: {},
+        registeredJobs: { preview: [{ hold: '' }] },
+      },
+      projectHandoff: {
+        workstreams: [snapshot('a'), snapshot('b'), snapshot('c'), snapshot('d'), ...retained],
+        sessionsRead: retained.length + 4,
+        truncated: false,
+      },
+    };
+    briefing.resume.registeredJobs.preview[0]!.hold = 'x'.repeat(8192 - size(briefing) + 1);
+    const before = structuredClone(briefing);
+    const { view } = await dispatch(briefing);
+    expect(view).toMatchObject({ projectHandoff: { workstreams: retained, truncated: true } });
+    expect(briefing).toEqual(before);
+  });
+
+  it('keeps a complete ordered continuation after a note-only worker, with historical PR evidence', async () => {
+    const briefing = { lastSession, projectHandoff: { workstreams: [worker, ordered] } };
+    const original = structuredClone(briefing);
+    const { view } = await dispatch(briefing);
+    expect(view).toMatchObject({
+      historicalHandoff: {
+        authority: 'historical',
+        sessionId: ordered.sessionId,
+        endedAt: ordered.endedAt,
+        note: ordered.note,
+        actionPrStatus: 'closed',
+        nextActions: ordered.continuation.nextActions,
+        changedWork: ordered.continuation.changedWork,
+      },
+    });
+    expect(briefing).toEqual(original);
+  });
+
+  it('T15585 never presents a clipped step as the whole instruction', async () => {
+    const { normalizeContinuation } = await import('@cleocode/core/sessions/handoff');
+    const instruction = 'a'.repeat(500) + ' only after owner approval';
+    const marker = {
+      truncated: true,
+      step: 1,
+      count: 1,
+      originalChars: instruction.length,
+      limit: 500,
+      warning: 'Verify the original before acting',
+    };
+    for (const blockers of [[], ['Wait for review']]) {
+      const continuation = normalizeContinuation({ nextActions: [instruction], blockers })!;
+      expect(continuation.nextActions[0]).toHaveLength(500);
+      const run = async (nextAction: string, marked: boolean, padding = 0) =>
+        dispatch({
+          lastSession,
+          resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+          projectHandoff: {
+            workstreams: [
+              worker,
+              {
+                ...prior,
+                nextAction,
+                ...(marked && { nextActionTruncation: marker }),
+                continuation: { ...continuation, refs: prior.continuation.refs },
+              },
+            ],
+          },
+        });
+      for (const marked of [false, true]) {
+        const full = await run(instruction, marked);
+        expect(full.view).toHaveProperty('historicalHandoff.nextActions', [instruction]);
+        const tight = await run(
+          instruction,
+          marked,
+          8192 - size(full.data) + (blockers.length ? (marked ? 880 : 720) : 200),
+        );
+        expect(tight.view).not.toHaveProperty('historicalHandoff.nextAction');
+        expect(tight.view).not.toHaveProperty('historicalHandoff.nextActions');
+        if (blockers.length)
+          expect(tight.view).toHaveProperty('historicalHandoff.blockers', blockers);
+      }
+      const clipped = await run(continuation.nextActions[0]!, true);
+      expect(clipped.view).toHaveProperty('historicalHandoff.nextActionTruncation', marker);
+      expect(clipped.view).toMatchObject({
+        historicalHandoff: {
+          authority: 'historical',
+          endedAt: prior.endedAt,
+          blockers,
+          nextActions: [
+            expect.stringContaining('[clipped: 500 of ' + instruction.length + ' characters.'),
+          ],
+        },
+      });
+      const old = await run('Report', false);
+      expect(old.view).toHaveProperty(
+        'historicalHandoff.nextActions.0',
+        expect.stringContaining('possibly clipped'),
+      );
+      const second = await dispatch({
+        lastSession,
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: 'Read first',
+              nextActionTruncation: { ...marker, step: 2 },
+              continuation: {
+                ...continuation,
+                refs: prior.continuation.refs,
+                changedWork: ['Updated the board'],
+                nextActions: ['Read first', continuation.nextActions[0]],
+              },
+            },
+          ],
+        },
+      });
+      expect(second.view).toMatchObject({
+        historicalHandoff: {
+          authority: 'historical',
+          endedAt: prior.endedAt,
+          note: prior.note,
+          blockers,
+          nextActions: [
+            'Read first',
+            expect.stringContaining('[clipped: 500 of ' + instruction.length + ' characters.'),
+          ],
+          changedWork: ['Updated the board'],
+        },
+      });
+    }
+  });
+
+  it('T15585 preserves a cutoff across trimming and never advances a later hint', async () => {
+    const { normalizeContinuation } = await import('@cleocode/core/sessions/handoff');
+    const instruction = 'x'.repeat(499) + ' only after approval';
+    const steps: { step: number; originalChars: number }[] = [];
+    const stored = normalizeContinuation(
+      { nextActions: [' ', 'Read', 'Read', 'Report', instruction] },
+      steps,
+    )!;
+    const reread = normalizeContinuation(stored)!;
+    expect(steps).toEqual([{ step: 3, originalChars: instruction.length }]);
+    expect(reread.nextActions[2]).toHaveLength(499);
+    const run = (padding = 0) =>
+      dispatch({
+        lastSession,
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: 'Report',
+              nextActionTruncation: { steps, ...steps[0], count: 1, limit: 500, truncated: true },
+              continuation: { ...prior.continuation, nextActions: reread.nextActions },
+            },
+          ],
+        },
+      });
+    const full = await run();
+    expect(full.view).toHaveProperty('historicalHandoff.nextActions', [
+      'Read',
+      'Report',
+      expect.stringContaining('[clipped: 499 of '),
+    ]);
+    for (const extra of [10, 100, 250, 400]) {
+      const { view } = await run(8192 - size(full.data) + extra);
+      expect(view).toHaveProperty('historicalHandoff.nextActions.0', 'Read');
+      expect(view).toHaveProperty(
+        'historicalHandoff.nextActions.2',
+        expect.stringContaining('step 3 clipped'),
+      );
+    }
+    for (const marked of [true, false]) {
+      const data = await dispatch({
+        lastSession,
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: stored.nextActions[2],
+              ...(marked && {
+                nextActionTruncation: { step: 1, count: 1, originalChars: instruction.length },
+              }),
+              continuation: { ...prior.continuation, nextActions: [reread.nextActions[2]] },
+            },
+          ],
+        },
+      });
+      expect(data.view).toHaveProperty(
+        'historicalHandoff.nextAction',
+        expect.stringContaining(
+          marked ? '[clipped: 499 of ' : '[possibly clipped: 499 characters.',
+        ),
+      );
+    }
+  });
+
+  it('T15585 keeps the earlier blocker when the first action costs 500 bytes', async () => {
+    const nextActions = ['a'.repeat(500), 'Report'];
+    const earlier = {
+      ...prior,
+      nextAction: 'Report',
+      continuation: { ...prior.continuation, nextActions },
+    };
+    const run = (padding: number) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, earlier] },
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+      });
+    const full = await run(0);
+    expect(full.view).toHaveProperty('historicalHandoff.nextActions', [
+      expect.stringContaining(nextActions[0] + ' [possibly clipped: 500 characters.'),
+      'Report',
+    ]);
+    const limit = 8192 - size(full.data);
+    for (let extra = 100; extra <= 450; extra += 50) {
+      const { view } = await run(limit + extra);
+      expect(view).toMatchObject({
+        historicalHandoff: {
+          sessionId: prior.sessionId,
+          blockers: prior.continuation.blockers,
+        },
+      });
+      const row = JSON.parse(JSON.stringify(view)).historicalHandoff;
+      if (row.nextActions) expect(row.nextActions[0]).toContain('step 1 possibly clipped');
+      else if (row.nextAction) {
+        expect(row.nextAction).toContain('step 1 possibly clipped');
+        expect(row.nextActionCount).toBe(2);
+      }
+    }
+  });
+
+  it('T15585 keeps a blocker even when the only scalar action exceeds the budget', async () => {
+    const run = (padding: number) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, { ...prior, nextAction: 'a'.repeat(500) }] },
+        resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
+      });
+    const full = await run(0);
+    expect(full.view).toHaveProperty('historicalHandoff.nextAction', 'a'.repeat(500));
+    const { view } = await run(8192 - size(full.data) + 300);
+    expect(view).toHaveProperty('historicalHandoff.blockers', prior.continuation.blockers);
+    expect(view).not.toHaveProperty('historicalHandoff.nextAction');
+  });
+
+  it('T15585 keeps the actions and changes belonging to the earlier hold together', async () => {
+    const held = {
+      ...ordered,
+      nextAction: ordered.continuation.nextActions[0],
+      continuation: { ...ordered.continuation, blockers: ['Wait for review', 'Do not deploy'] },
+    };
+    const run = async (row: object) =>
+      (await dispatch({ lastSession, projectHandoff: { workstreams: [worker, row] } })).view;
+    expect(await run(held)).toMatchObject({
+      historicalHandoff: {
+        authority: 'historical',
+        sessionId: held.sessionId,
+        endedAt: held.endedAt,
+        note: held.note,
+        actionPrStatus: held.actionPrStatus,
+        blockers: held.continuation.blockers,
+        nextActions: held.continuation.nextActions,
+        changedWork: held.continuation.changedWork,
+      },
+    });
+    const tooLarge = {
+      ...held,
+      continuation: { ...held.continuation, changedWork: ['界'.repeat(3100)] },
+    };
+    const fallback = await run({ ...tooLarge, nextAction: held.continuation.nextActions[1] });
+    expect(fallback).toMatchObject({
+      historicalHandoff: {
+        authority: 'historical',
+        endedAt: held.endedAt,
+        sessionId: held.sessionId,
+        blockers: held.continuation.blockers,
+        nextAction: held.nextAction,
+      },
+    });
+    expect(fallback).not.toHaveProperty('historicalHandoff.changedWork');
+    const band = await dispatch({
+      lastSession,
+      projectHandoff: { workstreams: [worker, tooLarge] },
+    });
+    const tightHold = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12),
+    });
+    expect(tightHold).toMatchObject({
+      historicalHandoff: { blockers: held.continuation.blockers, nextAction: held.nextAction },
+    });
+    expect(tightHold).not.toHaveProperty('historicalHandoff.endedAt');
+    const counted = await dispatch({
+      lastSession,
+      projectHandoff: {
+        workstreams: [
+          worker,
+          { ...tooLarge, note: held.note + 'x'.repeat(8192 - size(band.data) + 12) },
+        ],
+      },
+    });
+    const exact = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12 + 8192 - size(counted.data) + 1),
+    });
+    expect(exact).toHaveProperty('historicalHandoff.blockers', held.continuation.blockers);
+    expect(exact).not.toHaveProperty('historicalHandoff.nextAction');
+    const single = await run({
+      ...tooLarge,
+      note: held.note + 'x'.repeat(8192 - size(band.data) + 12 + 8192 - size(counted.data) + 1),
+      continuation: { ...tooLarge.continuation, nextActions: [held.nextAction] },
+    });
+    expect(single).toHaveProperty('historicalHandoff.nextAction', held.nextAction);
+    expect(single).not.toHaveProperty('historicalHandoff.nextActionCount');
+    const full = await dispatch({ lastSession, projectHandoff: { workstreams: [worker, held] } });
+    const tight = await run({
+      ...held,
+      note: held.note + 'x'.repeat(8192 - size(full.data) + 1),
+    });
+    expect(tight).toMatchObject({
+      historicalHandoff: {
+        nextActions: held.continuation.nextActions,
+        changedWork: held.continuation.changedWork,
+        blockers: held.continuation.blockers,
+      },
+    });
+    expect(tight).not.toHaveProperty('historicalHandoff.nextAction');
+  });
+
+  it('keeps an earlier blocker ahead of newer actions and never clips a qualifying instruction', async () => {
+    const older = { ...prior, sessionId: 'blocked', endedAt: '2026-12-21T11:59:00Z' };
+    const run = async (...rows: object[]) =>
+      (await dispatch({ lastSession, projectHandoff: { workstreams: [worker, ...rows] } })).view;
+    expect(await run(ordered, older)).toHaveProperty('historicalHandoff.sessionId', 'blocked');
+    const large = {
+      ...ordered,
+      continuation: {
+        ...ordered.continuation,
+        nextActions: ['Do the work', '界'.repeat(3500) + ' only after verification'],
+      },
+    };
+    expect(await run(large)).not.toHaveProperty('historicalHandoff');
+    expect(await run({ ...ordered, endedAt: lastSession.endedAt })).not.toHaveProperty(
+      'historicalHandoff',
+    );
+  });
+
+  it('keeps the latest writer’s changed work with the actions instead of presenting an older plan', async () => {
+    const latest = {
+      ...lastSession,
+      handoff: {
+        ...lastSession.handoff,
+        continuation: {
+          changedWork: ['Updated the board'],
+          nextActions: ['Verify the live head'],
+          blockers: [],
+        },
+      },
+    };
+    const { view } = await dispatch({
+      lastSession: latest,
+      projectHandoff: { workstreams: [worker, ordered] },
+    });
+    expect(view).toMatchObject({ lastSession: latest });
+    expect(view).not.toHaveProperty('historicalHandoff');
+    const both = await dispatch({
+      lastSession: latest,
+      projectHandoff: { workstreams: [worker, prior] },
+    });
+    expect(both.view).toMatchObject({
+      lastSession: latest,
+      historicalHandoff: { blockers: prior.continuation.blockers },
+    });
+  });
+
+  it('T15585 keeps current changes with no steps and beyond the two-step preview', async () => {
+    for (const nextActions of [[], ['First', 'Second', 'Third']]) {
+      const changedWork = ['Updated the current board'];
+      const { view } = await dispatch({
+        lastSession: {
+          ...lastSession,
+          handoff: { ...lastSession.handoff, continuation: { changedWork, nextActions } },
+        },
+        projectHandoff: { workstreams: [worker, ordered] },
+      });
+      expect(view).toHaveProperty('lastSession.handoff.continuation.changedWork', changedWork);
+      if (!nextActions.length)
+        expect(view).toHaveProperty(
+          'historicalHandoff.nextActions',
+          ordered.continuation.nextActions,
+        );
+      else expect(view).not.toHaveProperty('historicalHandoff');
+    }
+  });
+
+  it('T15585 keeps a newer scalar step ahead of an older ordered plan', async () => {
+    const scalar = {
+      sessionId: 'recent',
+      endedAt: '2026-12-21T12:01:30Z',
+      nextAction: 'Check the build',
+    };
+    const { view } = await dispatch({
+      lastSession,
+      projectHandoff: { workstreams: [worker, scalar, ordered] },
+    });
+    expect(view).toMatchObject({
+      historicalHandoff: { sessionId: 'recent', nextActions: [scalar.nextAction] },
+    });
+  });
+
   it('recovers the complete earlier blocker when only the newer workstream survives', async () => {
     const briefing = { lastSession, projectHandoff: { workstreams: [worker, prior] } };
     const { view } = await dispatch(briefing);
@@ -467,6 +927,107 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     });
   });
 
+  it.runIf(start)(
+    'T15585 makes room for the earlier plan without dropping live root evidence or holds',
+    async () => {
+      const active = { task: { id: 'T8', claim: 'live', lastEvidence: 'passed', linkedPrs: [31] } };
+      const roots = [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          task: { id: 'T' + i, claim: null, lastEvidence: null, linkedPrs: [] },
+        })),
+        active,
+      ];
+      const ref = { id: 'O-1', scope: 'project', _next: { fetch: 'cleo memory fetch O-1' } };
+      const lesson = { ...ref, rule: 'l'.repeat(135) };
+      const decision = { id: 'D1', title: 'No restart', _next: { fetch: 'cleo memory fetch D1' } };
+      const padding = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['extra' + i, 1]));
+      const run = (hold: string, row = ordered) =>
+        dispatch({
+          ...padding,
+          lastSession,
+          projectHandoff: { workstreams: [worker, row] },
+          lessons: [lesson],
+          currentGuidance: [decision],
+          resume: {
+            projectAnchors: { roots, continuation: roots[0] },
+            totals: { all: 4239 },
+            open: { ready: 2794 },
+            registeredJobs: { preview: [{ hold }] },
+          },
+        });
+      const full = await run('');
+      expect(full.view).toMatchObject({
+        lessons: [lesson],
+        historicalHandoff: { sessionId: ordered.sessionId },
+      });
+      const hold = 'h'.repeat(8192 - size(full.data) + 212);
+      const { view } = await run(hold);
+      expect(view).toMatchObject({
+        lessons: [ref],
+        currentGuidance: [decision],
+        resume: { registeredJobs: { preview: [{ hold }] } },
+        _withheldFetch: { resume: 'cleo briefing inject --section resume --scope epic:T15409' },
+        historicalHandoff: {
+          nextActions: ordered.continuation.nextActions,
+          changedWork: ordered.continuation.changedWork,
+        },
+      });
+      expect(view).toHaveProperty('resume.projectAnchors.roots.0.task', { id: 'T0', claim: null });
+      expect(view).toHaveProperty('resume.projectAnchors.continuation.task', {
+        id: 'T0',
+        claim: null,
+      });
+      expect(view).toHaveProperty('resume.projectAnchors.roots.7', active);
+      expect(roots[0]?.task).toMatchObject({ lastEvidence: null, linkedPrs: [] });
+      const huge = await run(hold, { ...ordered, note: 'x'.repeat(9000) });
+      expect(huge.view).not.toHaveProperty('historicalHandoff');
+      expect(huge.view).toMatchObject({ lessons: [lesson], resume: { projectAnchors: { roots } } });
+    },
+  );
+
+  it.runIf(start)('T15585 charges the scoped resume link when no lesson was withheld', async () => {
+    const active = { task: { id: 'T9', claim: 'live', lastEvidence: 'passed', linkedPrs: [31] } };
+    const roots = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        task: { id: 'T' + i, lastEvidence: null, linkedPrs: [] },
+      })),
+      active,
+    ];
+    const writer = {
+      ...ordered,
+      continuation: { ...ordered.continuation, prHeads: ['#29@abc1234'] },
+    };
+    const run = (hold: string, row = writer) =>
+      dispatch({
+        lastSession,
+        projectHandoff: { workstreams: [worker, row] },
+        resume: {
+          projectAnchors: { roots },
+          totals: { all: 9 },
+          open: { ready: 8 },
+          registeredJobs: { preview: [{ hold }] },
+        },
+      });
+    const full = await run('');
+    expect(full.view).not.toHaveProperty('_withheldFetch.resume');
+    expect(full.view).toHaveProperty('historicalHandoff.prHeads', writer.continuation.prHeads);
+    const hold = 'h'.repeat(8192 - size(full.data) + 112);
+    const { view } = await run(hold);
+    expect(view).toMatchObject({
+      _withheldFetch: { resume: 'cleo briefing inject --section resume --scope epic:T15409' },
+      _capped: { trimmed: expect.arrayContaining(['/resume']) },
+      historicalHandoff: {
+        nextActions: ordered.continuation.nextActions,
+        changedWork: ordered.continuation.changedWork,
+      },
+    });
+    expect(view).toHaveProperty('resume.projectAnchors.roots.8', active);
+    expect(view).toHaveProperty('resume.projectAnchors.roots.0.task', { id: 'T0' });
+    const tooLarge = await run(hold, { ...writer, note: 'x'.repeat(9000) });
+    expect(tooLarge.view).not.toHaveProperty('_withheldFetch.resume');
+    expect(tooLarge.view).toHaveProperty('resume.projectAnchors.roots', roots);
+  });
+
   it('T15420 uses one exact lesson reference only when that fits the complete previous blocker', async () => {
     const roots = Array.from({ length: 8 }, (_, i) => ({
       task: { id: 'T' + i, title: 'Area ' + i },
@@ -535,7 +1096,10 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     const forceMinimal = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['h' + i, 1]));
     async function projectBriefing(padding: number, blocked: boolean) {
       const registeredJobs = { preview: [{ hold: 'x'.repeat(padding) }] };
-      const earlier = blocked ? prior : { ...prior, continuation: { blockers: [] } };
+      // No scalar action in the size control. It would now qualify as a historical plan.
+      const earlier = blocked
+        ? prior
+        : { ...prior, nextAction: undefined, continuation: { blockers: [] } };
       const result = await dispatch({
         ...forceMinimal,
         ...essential,

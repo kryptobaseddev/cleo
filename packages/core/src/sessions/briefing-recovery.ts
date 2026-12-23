@@ -15,7 +15,11 @@ import type {
   ProjectHandoffWorkstream,
   SessionContinuation,
 } from '@cleocode/contracts';
-import { capEnvelopeData, type EnvelopeCapMarker } from '../dispatch/mvi-projection.js';
+import {
+  capEnvelopeData,
+  displayedSteps,
+  type EnvelopeCapMarker,
+} from '../dispatch/mvi-projection.js';
 
 /** Briefing fields that `cleo briefing inject --section` prints on its own. */
 export const BRIEFING_RECOVERY_SECTIONS = [
@@ -138,6 +142,31 @@ export interface BriefingRecoveryRead {
   full: string;
 }
 
+function displayHandoff(value: ProjectHandoff, warnings?: Map<string, string[]>) {
+  const display = (row: ProjectHandoffWorkstream) => {
+    const actions = row.continuation?.nextActions;
+    if (
+      !Array.isArray(actions) ||
+      (!row.nextActionTruncation && !actions.some((s) => s.length >= 490))
+    )
+      return row;
+    const { nextAction, nextActions, nextActionTruncation } = displayedSteps(row, actions);
+    warnings?.set(row.sessionId, displayedSteps(row, actions, true).nextActions!);
+    return {
+      ...row,
+      nextAction: nextAction ?? row.nextAction,
+      nextActionTruncation,
+      continuation: { ...row.continuation!, nextActions: nextActions! },
+    };
+  };
+  return {
+    ...value,
+    workstreams: value.workstreams.map(display),
+    ...('history' in value &&
+      Array.isArray(value.history) && { history: value.history.map(display) }),
+  };
+}
+
 /** Give each active workstream a turn before long notes and repeated task lists. */
 async function fitHandoff(
   value: ProjectHandoff,
@@ -145,6 +174,8 @@ async function fitHandoff(
   originalBytes: number,
   fullView: string,
 ) {
+  const warnings = new Map<string, string[]>();
+  value = displayHandoff(value, warnings);
   const marker: EnvelopeCapMarker = {
     capBytes,
     originalBytes,
@@ -207,7 +238,32 @@ async function fitHandoff(
       if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
     });
   }
+  // A large unrelated field must not displace the second instruction.
+  kept.forEach((row, i) => {
+    const actions = row.continuation?.nextActions;
+    if (!actions?.length) return;
+    for (let j = 0; j < actions.length; j++) {
+      const prior = workstreams[i]?.continuation?.nextActions ?? [];
+      if (prior.length > j) continue;
+      const step = actions[j]!;
+      const append = (value: string) =>
+        offer(i, {
+          continuation: { ...workstreams[i]?.continuation, nextActions: [...prior, value] },
+        });
+      append(step);
+      if ((workstreams[i]?.continuation?.nextActions?.length ?? 0) > j) continue;
+      const warning = warnings.get(row.sessionId)?.[j];
+      if (warning && warning !== step) append(warning);
+      if ((workstreams[i]?.continuation?.nextActions?.length ?? 0) <= j) break;
+    }
+  });
+  kept.forEach((row, i) => {
+    const changedWork = row.continuation?.changedWork;
+    if (changedWork?.length)
+      offer(i, { continuation: { ...workstreams[i]?.continuation, changedWork } });
+  });
   for (const key of [
+    'nextActionTruncation',
     'nextAction',
     'note',
     'lastTask',
@@ -283,16 +339,18 @@ export async function readBriefingRecoverySection(
       full: fullCommand,
     };
   }
-  const text = JSON.stringify(value);
+  const shown =
+    section === 'projectHandoff' && 'workstreams' in value ? displayHandoff(value) : value;
+  const text = JSON.stringify(shown);
   const originalBytes = Buffer.byteLength(text, 'utf8');
   const totalTokens = Math.ceil(originalBytes / BYTES_PER_TOKEN);
   const cut =
     bound === null
-      ? { data: value, capped: false }
+      ? { data: shown, capped: false }
       : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
           ? await fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
           : undefined) ??
-        capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
+        capEnvelopeData(shown, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {
     section,
     content: cut.capped ? JSON.stringify(cut.data) : text,
