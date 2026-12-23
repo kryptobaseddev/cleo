@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readResumeWorkers } from '../resume-workers.js';
 
 const records = vi.hoisted(() => vi.fn());
+const worktrees = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/worktree/worktree-locate.js', () => ({ readWorktreePorcelain: worktrees }));
 const identity = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/paths', () => ({ readDeclaredProjectIdentity: identity }));
 vi.mock('../../orchestrate/worker-records.js', () => ({
@@ -89,6 +91,7 @@ function cursorOf(result: Awaited<ReturnType<typeof read>>) {
 describe('T15592 local active Orca evidence', () => {
   beforeEach(() => {
     records.mockReset().mockResolvedValue([]);
+    worktrees.mockReset().mockReturnValue([{ path: root }]);
     identity.mockReset().mockReturnValue({ projectId: 'p1' });
   });
 
@@ -121,7 +124,54 @@ describe('T15592 local active Orca evidence', () => {
       },
     });
     expect(JSON.stringify(result)).not.toMatch(/private|T666|taskId|\/work/);
-    expect(records).toHaveBeenCalledExactlyOnceWith(root, true);
+    expect(records).toHaveBeenCalledExactlyOnceWith(root, expect.any(Function));
+  });
+
+  it('flags every unbound linked worktree and refuses a previously empty cursor', async () => {
+    const cursor = cursorOf(await read(page()));
+    const linked = Array.from({ length: 5 }, (_, i) => '/linked/worker-' + i);
+    worktrees.mockReturnValue([{ path: root }, ...linked.map((path) => ({ path }))]);
+    const snapshot = page(
+      ...linked.map((path, i) => row('ctx_' + i, path)),
+      row('private', '/other'),
+    );
+    const result = await read(snapshot);
+    expect(result).toMatchObject({
+      data: {
+        coverage: 'partial',
+        recheckCursor: null,
+        workers: linked.map((_, i) => ({ dispatchId: 'ctx_' + i, binding: 'unbound' })),
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private|T666|taskId|\/linked/);
+    expect(worktrees).toHaveBeenCalledExactlyOnceWith(root);
+    expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    worktrees.mockImplementationOnce(() => {
+      throw Error('private error');
+    });
+    expect(await read(snapshot)).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['worktrees-unavailable'],
+        workers: [],
+        recheckCursor: null,
+      },
+    });
+  });
+
+  it('reports unreadable record IDs without losing verified peers', async () => {
+    records.mockImplementationOnce(async (_root, gap) => {
+      gap('agt_bad');
+      return [record()];
+    });
+    expect(await read(page(row()))).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['unreadable-worker:agt_bad'],
+        recheckCursor: null,
+        workers: [{ binding: 'verified', taskId: 'T123' }],
+      },
+    });
   });
 
   it('shows a linked task worktree only on an exact current attempt', async () => {

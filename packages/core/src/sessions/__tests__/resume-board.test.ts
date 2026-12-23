@@ -1095,6 +1095,13 @@ describe('project anchors beyond recent sessions', () => {
 
     it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
       const before = await read();
+      expect(before).toMatchObject({
+        localOrca: {
+          cli: 'cleo session board --workers',
+          mcp: 'cleo_session_board',
+          params: { workers: true },
+        },
+      });
       expect(before.handoff.success).toBe(true);
       expect(before.leadTransfer.reviewHoldsOn).toBeUndefined();
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';

@@ -6,6 +6,7 @@ import { hash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { OrcaActiveWorkerPage } from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { engineError, engineSuccess } from '../engine-result.js';
 import { isCurrentOrcaWorker, listWorkerRecords } from '../orchestrate/worker-records.js';
 
@@ -30,12 +31,31 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   if (result.page.hasMore || result.page.nextCursor || result.page.total !== result.workers.length)
     gaps.add('incomplete-page');
 
-  // Only local worker records may authorize a linked task worktree outside root.
-  const records = await listWorkerRecords(root, true).catch(() => {
-    gaps.add('records-unavailable');
-    return [];
-  });
+  // Only a local record establishes task identity. A Git worktree can
+  // establish project membership, even if its task binding was lost.
+  const records = await listWorkerRecords(root, (id) => gaps.add('unreadable-worker:' + id)).catch(
+    () => {
+      gaps.add('records-unavailable');
+      return [];
+    },
+  );
   const current = records.filter(isCurrentOrcaWorker);
+  let linked: Set<string> | undefined;
+  function linkedWorkspace(path: string) {
+    if (!linked) {
+      linked = new Set();
+      try {
+        const entries = readWorktreePorcelain(root).filter((entry) => !entry.bare);
+        // A nested project must never inherit a parent repository's other worktrees.
+        if (entries.some((entry) => entry.path === root)) {
+          for (const entry of entries) linked.add(entry.path);
+        } else gaps.add('worktrees-unavailable');
+      } catch {
+        gaps.add('worktrees-unavailable');
+      }
+    }
+    return linked.has(path);
+  }
   const counts = new Map<string, number>();
   for (const row of result.workers) {
     if (row) counts.set(row.dispatchId, (counts.get(row.dispatchId) ?? 0) + 1);
@@ -71,7 +91,10 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       gaps.add('unknown-workspace');
       return;
     }
-    if (!match && path !== root) return;
+    if (!match && path !== root) {
+      if (!path || !linkedWorkspace(path)) return;
+      gaps.add('unbound-worktree');
+    }
     return {
       dispatchId,
       runId,

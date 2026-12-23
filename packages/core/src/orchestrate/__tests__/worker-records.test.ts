@@ -209,7 +209,11 @@ describe('durable worker records (T14359)', () => {
       },
       env.tempDir,
     );
-    expect(await listWorkerRecords(env.tempDir)).toHaveLength(1);
+    const legacy = await listWorkerRecords(env.tempDir);
+    expect(legacy).toHaveLength(1);
+    const gap = vi.fn();
+    expect(await listWorkerRecords(env.tempDir, gap)).toEqual([]);
+    expect(gap).toHaveBeenCalledExactlyOnceWith(legacy[0]?.recordId);
     await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(
       'Worker ownership unavailable',
     );

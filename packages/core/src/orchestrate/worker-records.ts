@@ -907,10 +907,14 @@ export async function settleOrcaWorkerResource(
  * List every persisted worker record, newest first.
  *
  * @param cwd - Project root.
- * @param strict - Refuse incomplete ownership metadata before destructive cleanup.
+ * @param strict - True refuses incomplete ownership before cleanup. A passive
+ *   reader may instead collect unreadable record IDs and skip only those rows.
  * @returns All worker records, open and stopped.
  */
-export async function listWorkerRecords(cwd?: string, strict = false): Promise<WorkerRecord[]> {
+export async function listWorkerRecords(
+  cwd?: string,
+  strict: boolean | ((recordId: string) => void) = false,
+): Promise<WorkerRecord[]> {
   const db = await getDb(cwd);
   const rows = await db
     .select()
@@ -925,6 +929,10 @@ export async function listWorkerRecords(cwd?: string, strict = false): Promise<W
       row.stoppedAt === null &&
       (!meta || typeof meta.worktree !== 'string' || !isAbsolute(meta.worktree))
     ) {
+      if (typeof strict === 'function') {
+        strict(row.id);
+        continue;
+      }
       // @sync-invariant none:local-only unreadable local worker ownership forbids worktree cleanup
       throw unreadableWorkerError(row, 'unreadable metadata or a non-absolute worktree path');
     }
