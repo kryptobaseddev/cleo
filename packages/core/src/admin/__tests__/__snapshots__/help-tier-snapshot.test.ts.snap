@@ -145,7 +145,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "heavy",
-    "description": "Read the current project board like cleo resume, without changing sessions or claims. No prior identifiers needed. Includes work, blockers, handoff, PRs and suggested restarts. Check sections, warnings and cursors for coverage.",
+    "description": "Resume this project. For a returning lead, call first with lead=true alone to check the incumbent, latest instructions, holds and review queue. Read only. No IDs required. Omit lead for the full work board.",
     "domain": "session",
     "gateway": "query",
     "operation": "board",
