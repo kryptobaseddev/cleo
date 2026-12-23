@@ -470,7 +470,7 @@ function evidenceClass(row: HandoffEvidence) {
 }
 
 /** Keep each scope's newest stop, then each newest instruction, before repeat holds. @internal */
-export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
+export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestPr?: T) {
   const holds = new Map<string, T>();
   const instructions = new Map<string, T>();
   for (const row of rows) {
@@ -488,6 +488,9 @@ export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[]) {
   for (const row of instructions.values()) priority.set(row, 1);
   for (const row of holds.values()) priority.set(row, 0);
   const rank = { holds: 2, instructions: 3, activity: 4 };
+  // In recent continuity, one explicitly saved PR head competes by recency
+  // with repeat notes. Never promote automatic snapshots or demote a hold.
+  if (latestPr && !written(latestPr)) priority.set(latestPr, rank.instructions);
   const order = (row: T) => priority.get(row) ?? rank[evidenceClass(row)];
   return rows.sort((a, b) => order(a) - order(b));
 }
