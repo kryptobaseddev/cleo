@@ -101,14 +101,8 @@ export async function runProjectHookCli(
       projectRoot: context.projectRoot,
       gitCommonDir: context.gitCommonDir,
     };
-    const { executeProjectHooks } = await import('@cleocode/core/hooks/project-runner');
-    const result = renderNativeProjectHook(
-      request,
-      await executeProjectHooks(invocation, undefined, undefined, controller.signal),
-    );
-    let stdout = result.stdout;
+    let additionalContext = refusal;
     if (leadStartup) {
-      let additionalContext = refusal;
       // Only the host may select the working directory. The payload is untrusted.
       if (request.cwd === io.cwd) {
         try {
@@ -131,6 +125,14 @@ export async function runProjectHookCli(
           // Keep both the refusal and any independent project-hook diagnostic.
         }
       }
+    }
+    const { executeProjectHooks } = await import('@cleocode/core/hooks/project-runner');
+    const result = renderNativeProjectHook(
+      request,
+      await executeProjectHooks(invocation, undefined, undefined, controller.signal),
+    );
+    let stdout = result.stdout;
+    if (leadStartup) {
       stdout =
         JSON.stringify({
           ...JSON.parse(stdout || '{}'),

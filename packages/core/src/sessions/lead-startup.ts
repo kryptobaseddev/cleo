@@ -121,6 +121,8 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('PR heads');
   if (data.prCheck.savedQueue === 'differs') incomplete.push('changed PR queue');
+  else if (data.prCheck.state === 'live' && data.prCheck.savedQueue !== 'matches')
+    incomplete.push('unknown PR queue');
   if (
     !data.roots.some((r) => r.id === data.continuation) ||
     data.roots.some(

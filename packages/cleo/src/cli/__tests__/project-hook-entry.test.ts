@@ -56,6 +56,7 @@ describe('native shared hook entry', () => {
       await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
     ).toBe(0);
     expect(lead).toHaveBeenCalledExactlyOnceWith(streams.cwd);
+    expect(lead.mock.invocationCallOrder[0]).toBeLessThan(execute.mock.invocationCallOrder[0]!);
     const output = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]);
     expect(output.systemMessage).toContain('PROJECT_BLOCK');
     expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart');

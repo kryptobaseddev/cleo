@@ -98,7 +98,8 @@ export interface LeadBinaries {
  * applies under `--setting-sources ""`):
  *
  * - `SessionStart` deletes the MCP config file: Claude Code has read it, and
- *   it may hold the mbx server's env secrets.
+ *   it may hold the mbx server's env secrets. It then requests passive lead
+ *   evidence from the resolved Cleo binary before the first response.
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
  *   session (releasing its epic claim) and releases the lead mailbox held
  *   for this session. A lead killed before its hooks run is reaped by the

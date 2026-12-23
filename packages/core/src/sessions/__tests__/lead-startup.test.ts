@@ -85,6 +85,13 @@ describe('lead startup host', () => {
     expect(result.transferAuthorized).toBe(false);
   });
 
+  it('names a missing queue comparison even with a complete live listing', async () => {
+    const data = { ...full, prCheck: { ...full.prCheck, savedQueue: 'unknown' } };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.incomplete).toEqual(['unknown PR queue']);
+    expect(result.transferAuthorized).toBe(false);
+  });
+
   it('distinguishes an unreadable note from a root with no notes', async () => {
     for (const unreadable of [true, false]) {
       const roots = [...full.roots, { id: 'T4', status: 'resolved', unreadable }];
