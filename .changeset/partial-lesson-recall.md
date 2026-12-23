@@ -12,3 +12,5 @@ Lesson-only searches reject agent, date and unrelated table filters with
 For questions and lesson-only requests with `--include-partial`, a failed
 memory store returns `E_BRAIN_SEARCH` so an incomplete search cannot pass
 for a verified result. Ordinary full-text callers keep their existing retry.
+When documents fill a truncated question page and hide a possible lesson,
+the notice gives the CLI and MCP options to search lessons directly.

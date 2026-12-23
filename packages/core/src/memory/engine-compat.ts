@@ -749,12 +749,19 @@ export function rankAndCapFindHits(
     }
   }
   if (ranked.length <= limit) return { results: ranked };
+  const results = ranked.slice(0, limit);
+  // Point to the narrower search without moving a partial lesson above
+  // literal matches or exposing any lesson fields before opt-in.
+  const retry =
+    lessonScores?.size && isMemoryQuestion(query) && results.every((row) => row.type === 'doc')
+      ? 'For lesson suggestions retry with --type lesson --include-partial (MCP lessons=true, includePartial=true).'
+      : `Narrow the query, add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`;
   return {
-    results: ranked.slice(0, limit),
+    results,
     truncated: {
       shown: limit,
       matched: ranked.length,
-      notice: `Showing the ${limit} best of at least ${ranked.length} matches. Narrow the query, add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`,
+      notice: `Showing the ${limit} best of at least ${ranked.length} matches. ${retry}`,
     },
   };
 }

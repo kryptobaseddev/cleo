@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrainCompactHit } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { memoryFind } from '../engine-compat.js';
+import { memoryFind, rankAndCapFindHits } from '../engine-compat.js';
 
 let root: string;
 
@@ -64,6 +64,36 @@ describe('memory find --limit 0 (T14320)', () => {
     expect(all.map((h) => h.id).sort()).toEqual(['O-wt1', 'O-wt2', 'O-wt3', 'O-wt4']);
     expect(await find({ query: 'worktree', limit: 3 })).toHaveLength(3);
   });
+});
+
+it('shows the scoped retry when documents fill a question page and hide a lesson (T15579)', () => {
+  const query = 'How can I verify lead recovery in a fresh session?';
+  const docs: BrainCompactHit[] = ['one', 'two'].map((id) => ({
+    id,
+    title: 'Project notes',
+    type: 'doc',
+    date: '2026-12-20',
+  }));
+  const lesson: BrainCompactHit = {
+    id: 'O-owner',
+    type: 'observation',
+    title: 'Verify lead recovery',
+    scope: 'global',
+    partial: true,
+    date: '2026-12-23',
+  };
+  const support = new Map([[lesson, 3]]);
+  // Strict mode has filtered the partial hit. Opt-in keeps it after both docs.
+  for (const pool of [docs, [...docs, lesson]]) {
+    const page = rankAndCapFindHits(pool, query, 1, support);
+    expect(page.results).toEqual(docs.slice(0, 1));
+    expect(page.truncated?.notice).toContain('--type lesson --include-partial');
+    expect(page.truncated?.notice).toContain('lessons=true');
+    expect(page.truncated?.notice).toContain('includePartial=true');
+    expect(JSON.stringify(page)).not.toContain(lesson.id);
+  }
+  expect(rankAndCapFindHits(docs, query, 1).truncated?.notice).not.toContain('--type lesson');
+  expect(rankAndCapFindHits([...docs, lesson], query, 3, support).truncated).toBeUndefined();
 });
 
 describe('lessons through memory find (T14321)', () => {
