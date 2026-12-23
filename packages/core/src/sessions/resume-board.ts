@@ -871,7 +871,7 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
   if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
-  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
+  const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots) => {
     const projected = { ...result, roots: visibleRoots, handoff };
     const snapshot = JSON.stringify([
       a.sha256,
@@ -880,12 +880,20 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
-    const board = { ...projected, recheckCursor };
-    // Expose complete lists only in spare bytes. Even when omitted, every
-    // number and revision participates in the cursor above.
+    return { ...projected, recheckCursor };
+  };
+  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
+    const board = bind(handoff, visibleRoots);
     if (live) {
       const listed = { ...board, openPrHeads: live.nodes };
       if (Buffer.byteLength(JSON.stringify(listed)) <= 8192) return listed;
+      // Prefer exact live revisions to optional titles. Keep the original
+      // titles if even that cannot fit the entire list. Never trim a note.
+      if (visibleRoots.some((row) => row.title !== undefined)) {
+        const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
+        const compact = { ...bind(handoff, terse), openPrHeads: live.nodes };
+        if (Buffer.byteLength(JSON.stringify(compact)) <= 8192) return compact;
+      }
     }
     return Buffer.byteLength(JSON.stringify(board)) <= 8192 ? board : null;
   };

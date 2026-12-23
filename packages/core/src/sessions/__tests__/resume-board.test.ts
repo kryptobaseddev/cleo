@@ -1413,6 +1413,47 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15557 keeps live PR heads ahead of optional titles on a crowded board', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const nodes = [401, 430].map((number) => ({ number, headRefOid: head }));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN' },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      try {
+        const live = () => readResumeLead(root, false, true);
+        note('T9003', 'x');
+        const baseline = await live();
+        expect(baseline).toMatchObject({ openPrHeads: nodes });
+        expect(baseline.roots.some((row) => row.title)).toBe(true);
+        // Go one byte past the cap with all titles. The notes and every head still fit.
+        const context = 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(baseline)) + 2);
+        note('T9003', context);
+        const board = await live();
+        expect(board).toMatchObject({ openPrHeads: nodes, handoff: baseline.handoff });
+        expect(board.roots.map((row) => row.note)).toEqual([
+          baseline.roots[0]?.note,
+          baseline.roots[1]?.note,
+          context,
+        ]);
+        expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        expect(board.recheckCursor).toBeTruthy();
+        expect((await live()).recheckCursor).toBe(board.recheckCursor);
+        nodes[0]!.headRefOid = 'b'.repeat(40);
+        expect((await live()).recheckCursor).not.toBe(board.recheckCursor);
+        expect(await read()).not.toHaveProperty('openPrHeads');
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
     it('T15477 binds all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
