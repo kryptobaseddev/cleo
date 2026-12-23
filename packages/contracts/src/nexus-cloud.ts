@@ -523,6 +523,19 @@ export interface CloudStatusSummary {
   lastPresenceAt: string | null;
   /** The replica's last journal sync. */
   lastSyncAt: string | null;
+  /**
+   * Persisted local configuration and separate account evidence. A flag
+   * does not prove a transfer. Null means unobserved or no recorded sync.
+   * Older clients may omit this block.
+   */
+  readonly sync?: {
+    /** Only for the local project being queried. */
+    readonly projectFlags: CloudSyncFlags | null;
+    readonly globalFlags: CloudSyncFlags | null;
+    /** This device on the account home stream, independent of the project replica. */
+    readonly globalAttached: boolean | null;
+    readonly globalLastSyncAt: string | null;
+  };
   /** The project stream's head. */
   headSeq: number | null;
   /** Open conflicts on the project stream. */
