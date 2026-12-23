@@ -26,7 +26,11 @@ import {
   readAllowCachedGates,
   sealGateCacheEntry,
 } from '../gate-result-cache.js';
-import { captureGateInputsHash, validateTaskGateCompletion } from '../gate-runner.js';
+import {
+  captureGateInputsHash,
+  typedGateProofKey,
+  validateTaskGateCompletion,
+} from '../gate-runner.js';
 import { parseGateJson, reqAdd, reqList, reqMigrate, reqReplace } from '../req.js';
 
 function gate(req = 'PARTNER-121'): AcceptanceGate {
@@ -162,10 +166,11 @@ describe('typed requirement persistence', () => {
         typedGateCiProven: proven,
       });
       await expect(
-        worktreeScope.run(sweep(new Map([[0, 'another gate']])), complete),
+        // A proof of the same requirement for another task (a child completing in this scope) is not this task's.
+        worktreeScope.run(sweep(new Map([['T122#PARTNER-121', 'child proof']])), complete),
       ).rejects.toThrow(/no unique verified result/);
       await expect(
-        worktreeScope.run(sweep(new Map([[2, 'a.test.ts: 3 passing']])), complete),
+        worktreeScope.run(sweep(new Map([['T121#PARTNER-121', 'a.test.ts: 3 passing']])), complete),
       ).resolves.toBeUndefined();
     } finally {
       execution.close();
@@ -1280,6 +1285,76 @@ describe('typed requirement persistence', () => {
           evidence: `note:explicit synthetic verification${typed}`,
         });
       };
+
+      it('T14484: in the merge sweep the real write records CI-proven and advisory gates uncached, and completion accepts them', async () => {
+        await cachedGateFixture('process.exit(0);');
+        await reqAdd(
+          root,
+          'T121',
+          {
+            kind: 'test',
+            command: process.execPath,
+            args: ['counted.mjs'],
+            expect: 'exit0',
+            req: 'ADVISORY-121',
+            description: 'Advisory harness',
+            advisory: true,
+          },
+          accessor,
+        );
+        const acceptance = (await accessor.loadSingleTask('T121'))?.acceptance ?? [];
+        const proofs = (taskId: string) =>
+          new Map(
+            acceptance.flatMap((item, index) =>
+              typeof item !== 'string' && !item.advisory
+                ? [[typedGateProofKey(taskId, item, index), 'proved by merged CI'] as const]
+                : [],
+            ),
+          );
+        // The sweep judges the merge commit: the fixture checkout's HEAD.
+        const merge = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+        const sweep = (proven: Map<string, string>) => ({
+          ...captureProjectScope(root, undefined),
+          typedGateCommit: merge,
+          typedGateCiProven: proven,
+        });
+        const none = await worktreeScope.run(sweep(new Map()), plain);
+        expect(none.success ? '' : none.error.code).toBe('E_GATE_NOT_CACHED');
+        // Outside the sweep, and with another task's proofs of the same requirements, the write refuses.
+        const outside = await plain();
+        expect(outside.success).toBe(false);
+        const other = await worktreeScope.run(sweep(proofs('T122')), plain);
+        expect(other.success ? '' : other.error.code).toBe('E_GATE_NOT_CACHED');
+        const ok = await worktreeScope.run(sweep(proofs('T121')), plain);
+        expect(ok.success, ok.success ? undefined : ok.error.message).toBe(true);
+        expect(runs()).toBe(0);
+        const recorded = (await accessor.loadSingleTask('T121'))!;
+        expect(recorded.verification?.passed).toBe(true);
+        const execution = createOperationExecutionContext(
+          {
+            projectId: 'requirement-verifier',
+            projectRoot: root,
+            actor: 'merge-close',
+            operation: 'tasks.complete',
+            idempotencyKey: 'complete-ci-proven-write',
+          },
+          { budgetMs: 10_000 },
+        );
+        try {
+          await expect(
+            worktreeScope.run(sweep(proofs('T121')), async () =>
+              validateTaskGateCompletion(
+                recorded,
+                await accessor.getAcRows('T121'),
+                { projectRoot: root, execution },
+                accessor,
+              ),
+            ),
+          ).resolves.toBeUndefined();
+        } finally {
+          execution.close();
+        }
+      });
 
       it('a cold cache refuses, executes nothing, and names the --run command', async () => {
         await cachedGateFixture('process.exit(0);');

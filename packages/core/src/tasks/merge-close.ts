@@ -220,7 +220,7 @@ export interface MergeCloseDeps {
     root: string,
     task: Task,
     mergeSha: string,
-  ): Promise<ReadonlyMap<number, string>>;
+  ): Promise<ReadonlyMap<string, string>>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -1744,7 +1744,7 @@ async function applyDirective(
   const typedGateCiProven =
     pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
       ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
-      : new Map<number, string>();
+      : new Map<string, string>();
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: pr.mergeCommitSha ?? undefined,
@@ -1763,7 +1763,10 @@ async function applyDirective(
       return { ...base, action: 'waiting', reason: wait.reason, reran: wait.reran, ciWait: true };
     return { ...base, action: 'waiting', reason: recorded.reason };
   }
-  if (dryRun) return { ...base, action: 'closed' };
+  if (dryRun) {
+    const note = advisoryTypedNote(task);
+    return { ...base, action: 'closed', ...(note ? { reason: note } : {}) };
+  }
   const completed = await worktreeScope.run(gateScope, () =>
     deps.complete(storeRoot, taskId, pr.number),
   );
@@ -1776,12 +1779,37 @@ async function applyDirective(
   }
   await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, {
     ...audit,
-    ...(typedGateCiProven.size > 0
-      ? { typedGateCi: Object.fromEntries([...typedGateCiProven].map(([i, p]) => [`${i}`, p])) }
-      : {}),
+    ...(typedGateCiProven.size > 0 ? { typedGateCi: Object.fromEntries(typedGateCiProven) } : {}),
   });
-  const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
-  return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
+  const closedTask = await accessor.loadSingleTask(taskId);
+  const reason = [flakeStandInReason(closedTask), advisoryTypedNote(closedTask)]
+    .filter((r): r is string => r !== null)
+    .join('; ');
+  return { ...base, action: 'closed', ...(reason ? { reason } : {}) };
+}
+
+/**
+ * The advisory typed gates a closed task left without a pass (T14484): they
+ * never block the sweep, and the closed outcome still reports them.
+ *
+ * @param task - The task as stored after completion.
+ * @returns The note, or null when every advisory gate passed (or there is none).
+ * @task T14484
+ */
+export function advisoryTypedNote(
+  task: Pick<Task, 'acceptance' | 'verification'> | null,
+): string | null {
+  const results = task?.verification?.gateResults ?? [];
+  const open = (task?.acceptance ?? []).flatMap((item, index) =>
+    typeof item !== 'string' &&
+    item.advisory &&
+    !results.some((r) => r.index === index && r.result === 'pass')
+      ? [item.req ?? `AC${index + 1}`]
+      : [],
+  );
+  return open.length > 0
+    ? `advisory typed gate${open.length === 1 ? '' : 's'} ${open.join(', ')} had no current pass and did not block`
+    : null;
 }
 
 /**

@@ -84,7 +84,7 @@ import {
 } from './evidence.js';
 import { PROFILE_WAIVED_GATES } from './gate-notes.js';
 import {
-  ciProvenTypedGates,
+  ciProofFor,
   extractTypedGates,
   mergedGateVerifyCommand,
   probeTypedGateCache,
@@ -588,9 +588,8 @@ async function planTypedGates(
   });
   const cached = await planTypedCache(task, typed, checked, projectRoot, projectId);
   // T14484: in the merge sweep, a gate the merge commit's green CI ran passes on that proof.
-  const ciProven = ciProvenTypedGates();
   return cached.map((entry, i): DonePlanTypedGate => {
-    const proof = ciProven.get(typed[i]!.originalIndex);
+    const proof = ciProofFor(task.id, typed[i]!.gate, typed[i]!.originalIndex);
     if (proof === undefined || entry.status === 'pass' || entry.status === 'fail') return entry;
     const { reason: _reason, fix: _fix, cacheMiss: _miss, cachedAt: _at, ...current } = entry;
     return { ...current, status: 'pass', ci: proof };

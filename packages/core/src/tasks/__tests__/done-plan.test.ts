@@ -971,8 +971,9 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     });
     const unproven = await worktreeScope.run(scope(), () => deriveTaskEvidence(id, options));
     expect(unproven.blockers.map((b) => b.code)).toEqual(['typed-gate-not-run']);
-    const proven = await worktreeScope.run(scope(new Map([[1, 'src/a.test.ts: 3 passing']])), () =>
-      deriveTaskEvidence(id, options),
+    const proven = await worktreeScope.run(
+      scope(new Map([[`${id}#CI-RAN`, 'src/a.test.ts: 3 passing']])),
+      () => deriveTaskEvidence(id, options),
     );
     expect(proven.typedGates).toEqual([
       expect.objectContaining({ status: 'pass', ci: 'src/a.test.ts: 3 passing' }),

@@ -22,6 +22,7 @@ import {
   matchingJobRuns,
   readCiChecks,
 } from '../release/ci-evidence.js';
+import { typedGateProofKey } from './gate-runner.js';
 
 /** A test file name vitest collects. */
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -29,12 +30,39 @@ const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 /** ANSI colour sequences in a GitHub job log. */
 const ANSI = /\u001b\[[0-9;]*m/g;
 
+/** The timestamp GitHub prefixes to every job-log line. */
+const LOG_TIMESTAMP = /^\d{4}-\d\d-\d\dT\S+Z ?/;
+
 /**
- * vitest's passing per-file line after the log timestamp:
- * `✓  @scope/pkg  path/to/x.test.ts (6 tests | 1 skipped) 18ms`.
+ * vitest's own passing per-file line, exactly as its default reporter prints
+ * it (after the log timestamp): `✓  @scope/pkg  path/to/x.test.ts (6 tests | 1 skipped) 18ms`.
+ * The two-space separators and the trailing duration are part of the anchor.
  */
 const PASS_LINE =
-  /^\S+\s+[✓√]\s+(?:(\S+)\s+)?(\S+)\s+\((\d+) tests?((?:\s*\|\s*\d+ (?:skipped|todo))*)\)/;
+  /^ {0,2}✓ {2}(?:(\S+) {2})?(\S+) \((\d+) tests?((?: \| \d+ (?:skipped|todo))*)\) \d+(?:\.\d+)?m?s$/;
+
+/** vitest's run summary line; per-file lines count only before the last one. */
+const SUMMARY_LINE = /^\s*Test Files {2}\d/;
+
+/** The header vitest prints before a test's captured console output. */
+const CAPTURED_HEADER = /^\s*(?:stdout|stderr) \|/;
+
+/**
+ * Command-line flags that change WHAT a vitest run reports without narrowing
+ * which tests of a named file run. Any other flag (`-t`, `--testNamePattern`,
+ * `--config`, `--project`, `--shard`, `--exclude`, …) may narrow or redirect the
+ * run, so a CI pass of the whole file does not prove the gate.
+ */
+const NEUTRAL_FLAGS = new Set([
+  '--reporter',
+  '--outputFile',
+  '--run',
+  '--silent',
+  '--color',
+  '--no-color',
+  '--filter',
+  '-F',
+]);
 
 /** The repo-relative test files a typed test gate runs, and the pnpm filter it names. */
 export interface TypedGateTestTarget {
@@ -48,7 +76,8 @@ export interface TypedGateTestTarget {
  * The test files a typed `test` gate names on its command line.
  *
  * @param gate - The typed gate.
- * @returns The files and filter, or null when the gate is not a test gate or names no test file.
+ * @returns The files and filter, or null when the gate is not a test gate, names no
+ *   test file, or passes a flag that may narrow the run (`-t`, `--config`, …).
  * @example
  * ```ts
  * typedGateTestTarget({ kind: 'test', command: 'pnpm', args: ['exec', 'vitest', 'run', 'a.test.ts'], expect: 'pass', description: '' });
@@ -59,6 +88,8 @@ export function typedGateTestTarget(gate: AcceptanceGate): TypedGateTestTarget |
   if (gate.kind !== 'test') return null;
   const argv = [...gate.command.split(/\s+/), ...(gate.args ?? [])].filter(Boolean);
   const cwd = gate.cwd ?? '.';
+  // A flag that may narrow the run (a name filter, another config) proves nothing here.
+  if (argv.some((a) => a.startsWith('-') && !NEUTRAL_FLAGS.has(a.split('=')[0]!))) return null;
   const files = argv
     .filter((a) => !a.startsWith('-') && TEST_FILE.test(a))
     .map((a) => normalize(join(cwd, a)).replace(/^\.\//, ''));
@@ -98,9 +129,26 @@ export function passingCountInLog(
   file: string,
   repoRoot: string,
 ): number | null {
+  // Only the run's own per-file lines count: outside a test's captured output,
+  // before the last summary line. A test that prints a pass line inside its
+  // captured output, or after the summary, cannot forge one.
+  const lines = log
+    .split('\n')
+    .map((raw) => raw.replace(ANSI, '').replace(LOG_TIMESTAMP, '').trimEnd());
+  const candidates: number[] = [];
+  let lastSummary = -1;
+  let captured = false;
+  for (const [i, text] of lines.entries()) {
+    if (CAPTURED_HEADER.test(text)) captured = true;
+    else if (text.trim() === '') captured = false;
+    if (captured) continue;
+    if (SUMMARY_LINE.test(text)) lastSummary = i;
+    else if (PASS_LINE.test(text)) candidates.push(i);
+  }
   let best: number | null = null;
-  for (const raw of log.split('\n')) {
-    const m = PASS_LINE.exec(raw.replace(ANSI, '').trimEnd());
+  for (const i of candidates) {
+    if (i > lastSummary) continue;
+    const m = PASS_LINE.exec(lines[i]!);
     if (!m) continue;
     const [, label, path, total, extras] = m;
     if (!path || !TEST_FILE.test(path)) continue;
@@ -146,20 +194,20 @@ export interface TypedGateCiDeps {
  * @param repoRoot - Repository work tree for `gh` and package names.
  * @param mergeSha - The merge commit the sweep judges.
  * @param deps - Injected GitHub readers.
- * @returns Proof text by acceptance index; empty when nothing is proven.
+ * @returns Proof text by {@link typedGateProofKey} (task and requirement); empty when nothing is proven.
  * @example
  * ```ts
  * const proven = await proveTypedGatesByCi(task, storeRoot, root, pr.mergeCommitSha);
  * ```
  */
 export async function proveTypedGatesByCi(
-  task: Pick<Task, 'acceptance'>,
+  task: Pick<Task, 'id' | 'acceptance'>,
   storeRoot: string,
   repoRoot: string,
   mergeSha: string,
   deps: TypedGateCiDeps = {},
-): Promise<Map<number, string>> {
-  const proven = new Map<number, string>();
+): Promise<Map<string, string>> {
+  const proven = new Map<string, string>();
   const open = (task.acceptance ?? []).flatMap((item, index) => {
     if (typeof item === 'string' || item.advisory) return [];
     const target = typedGateTestTarget(item);
@@ -199,7 +247,7 @@ export async function proveTypedGatesByCi(
     const hits = target.files.map((f) => ({ file: f, hit: counts.get(key(index, f)) }));
     if (hits.every(({ hit }) => hit !== undefined && hit.passed >= min))
       proven.set(
-        index,
+        typedGateProofKey(task.id, gate, index),
         hits
           .map(
             ({ file, hit }) =>

@@ -897,13 +897,39 @@ function gitOut(cwd: string, args: readonly string[]): string | null {
 }
 
 /**
- * The typed test gates the merge sweep proved by the merge commit's green CI
- * (T14484), by acceptance index; empty outside the sweep.
+ * The key a merged-CI proof of one typed gate is stored under (T14484): the
+ * task and the gate's requirement id (its acceptance index when it has none).
  *
- * @returns Proof text by acceptance index.
+ * @param taskId - Task that owns the gate.
+ * @param gate - The typed gate.
+ * @param index - Its acceptance index.
+ * @returns The proof key.
+ * @example
+ * ```ts
+ * typedGateProofKey('T1', gate, 2); // 'T1#REQ-1'
+ * ```
  */
-export function ciProvenTypedGates(): ReadonlyMap<number, string> {
-  return worktreeScope.getStore()?.typedGateCiProven ?? new Map();
+export function typedGateProofKey(taskId: string, gate: AcceptanceGate, index: number): string {
+  return `${taskId}#${gate.req ?? `index:${index}`}`;
+}
+
+/**
+ * The merge sweep's proof that the merge commit's green CI ran this task's
+ * typed gate (T14484); undefined outside the sweep, for an advisory gate, or
+ * for another task's gate.
+ *
+ * @param taskId - Task that owns the gate.
+ * @param gate - The typed gate.
+ * @param index - Its acceptance index.
+ * @returns The proof text, or undefined.
+ */
+export function ciProofFor(
+  taskId: string,
+  gate: AcceptanceGate,
+  index: number,
+): string | undefined {
+  if (gate.advisory) return undefined;
+  return worktreeScope.getStore()?.typedGateCiProven?.get(typedGateProofKey(taskId, gate, index));
 }
 
 /** Immutable commit only while the merge sweep is judging this project's own repository. */
@@ -1780,12 +1806,11 @@ export async function revalidateTaskGateResults(
     options,
     requirePassing,
   );
-  const ciProven = ciProvenTypedGates();
   await worktreeScope.run(project, async () => {
     for (const [index, gate] of (task.acceptance ?? []).entries()) {
       if (typeof gate === 'string' || (requirePassing && gate.advisory)) continue;
       // T14484: the merge commit's green CI ran this test gate; no stored result is owed.
-      if (requirePassing && ciProven.has(index)) continue;
+      if (requirePassing && ciProofFor(task.id, gate, index) !== undefined) continue;
       await revalidateTypedResult(scope, index, gate);
     }
   });
@@ -1882,10 +1907,12 @@ export async function validateTaskGateCompletion(
   }
   await revalidateTaskGateResults(task, criteria, results, options);
   // T14484: a gate the merge commit's green CI proved relies on no stored result or receipt.
-  const ciProven = ciProvenTypedGates();
   if (
     !(task.acceptance ?? []).some(
-      (item, index) => typeof item !== 'string' && !item.advisory && !ciProven.has(index),
+      (item, index) =>
+        typeof item !== 'string' &&
+        !item.advisory &&
+        ciProofFor(task.id, item, index) === undefined,
     )
   )
     return;
