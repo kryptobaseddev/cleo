@@ -322,7 +322,13 @@ function recoverTaskEffect(
     const audit = auditEffect(
       native,
       task.task,
-      ['task_claimed', 'task_claim_handoff', 'task_claim_takeover'],
+      [
+        'task_claimed',
+        'task_claim_handoff',
+        'task_claim_takeover',
+        'task_claim_force',
+        'task_claim_renew',
+      ],
       createdAt,
       actorAddress,
     );

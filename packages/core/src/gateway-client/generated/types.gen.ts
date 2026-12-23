@@ -5555,6 +5555,7 @@ export type MutateTasksAddBatchData = {
             autoDecompose?: boolean;
         }>;
         defaultParent?: string;
+        expectedEpoch?: number;
         dryRun?: boolean;
     };
     path?: never;

@@ -2769,6 +2769,7 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
       },
     },
     defaultParent: { type: 'string' },
+    expectedEpoch: { type: 'number', minimum: 0 },
     dryRun: { type: 'boolean' },
   },
 };

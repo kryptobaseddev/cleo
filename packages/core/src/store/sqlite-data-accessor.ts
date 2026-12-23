@@ -3779,11 +3779,11 @@ async function createOwnedSqliteDataAccessor(
               before: replaced,
               after: lease,
             });
-          } else if (!before) {
+          } else if (!before || request.mode === 'renew') {
             // T14213: a fresh claim names the task's author in the audit log, so
             // review independence survives the claim's later release or refocus.
             await accessor.appendLog({
-              action: 'task_claimed',
+              action: before ? 'task_claim_renew' : 'task_claimed',
               taskId,
               actor: request.agentId ?? request.sessionId,
               sessionId: request.sessionId,

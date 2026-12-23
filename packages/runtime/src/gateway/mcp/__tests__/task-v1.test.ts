@@ -5,7 +5,7 @@ import type {
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
-import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
+import { createTestDb, makeTasks } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { describe, expect, it } from 'vitest';
@@ -129,7 +129,9 @@ function grantBody(
   return `${summary}${summary ? '\n' : ''}~~~task-body/v1\n${JSON.stringify({ mutation_grant: token })}\n~~~`;
 }
 
-function gatewayWith(result: (req: DispatchRequest) => DispatchResponse) {
+function gatewayWith(
+  result: (req: DispatchRequest) => DispatchResponse | Promise<DispatchResponse>,
+) {
   const calls: DispatchRequest[] = [];
   return {
     calls,
@@ -200,7 +202,7 @@ function claimed(req: DispatchRequest): DispatchResponse {
 }
 
 function adapterFor(
-  result: (req: DispatchRequest) => DispatchResponse,
+  result: (req: DispatchRequest) => DispatchResponse | Promise<DispatchResponse>,
   replayStore?: TaskV1ReplayStore,
   authorized: () => boolean = () => true,
   expectedTaskProject = 'proj-a',
@@ -574,6 +576,77 @@ describe('task/v1 claim mapping', () => {
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         op: 'claim',
         stage: 'applied',
+      });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      await env.cleanup();
+    }
+  });
+
+  it.each([
+    { name: 'force claim', op: 'claim' as const, mode: 'force' as const, expectedEpoch: 2 },
+    { name: 'renewed progress', op: 'progress' as const, mode: 'renew' as const, expectedEpoch: 1 },
+  ])('recovers $name after a later holder and intent expiry without an injected audit result', async ({
+    op,
+    mode,
+    expectedEpoch,
+  }) => {
+    const env = await createTestDb();
+    try {
+      await env.accessor.upsertSingleTask(
+        makeTasks([{ id: 'T100', title: `${op} recovery`, status: 'pending' }])[0]!,
+      );
+      const original = await env.accessor.claimTask('T100', {
+        sessionId: mode === 'force' ? 'ses-old' : 'ses-worker',
+        agentId: mode === 'force' ? 'old@host-a' : 'worker@host-a',
+        mode: 'acquire',
+      });
+      expect(original?.epoch).toBe(1);
+      const store = createTaskV1ReplayStore(env.tempDir);
+      const originalPut = store.put;
+      let fail = true;
+      store.put = async (result) => {
+        if (fail) {
+          fail = false;
+          throw new Error('simulated crash before final put');
+        }
+        return originalPut(result);
+      };
+      const first = adapterFor(async (request) => {
+        const lease = await env.accessor.claimTask('T100', {
+          sessionId: 'ses-worker',
+          agentId: 'worker@host-a',
+          mode,
+        });
+        if (!lease) throw new Error(`${op} did not commit`);
+        return withData({ taskId: 'T100', agentId: lease.agentId, claim: lease })(request);
+      }, store);
+      const task = intent(
+        op === 'claim' ? { mode: 'force', epoch: 1 } : { op, epoch: 1, state: 'testing', pct: 50 },
+      );
+      const input = {
+        envelope: envelope(task),
+        body: grantBody(task),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      };
+      await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+      const later = await env.accessor.claimTask('T100', {
+        sessionId: 'ses-later',
+        agentId: 'later@host-b',
+        mode: 'force',
+      });
+      expect(later?.epoch).toBe(expectedEpoch + 1);
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse(task.expires_at ?? '') + 1000);
+
+      const restarted = adapterFor(success, store, undefined, 'proj-a', () => {
+        throw new Error('expired applied replay must not reverify the grant');
+      });
+      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+        op,
+        stage: 'applied',
+        ...(mode === 'force' ? { mode, holder: { agent: 'worker@host-a' } } : {}),
+        epoch: expectedEpoch,
       });
       expect(restarted.calls).toHaveLength(0);
     } finally {
