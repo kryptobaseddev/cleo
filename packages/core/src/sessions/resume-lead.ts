@@ -226,9 +226,9 @@ function targetFix(pr?: number) {
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
   const text = action.replace(
-    /\bT\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    /\bT\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
     // Explicit references keep their digits even when they look like
-    // a version, date or short revision (for example #431.0 or #4310000).
+    // an acceptance criterion, version, date or short revision.
     (token, index: number) =>
       /(?:#|\bprs?[\s:-]*|\bpulls?\/)\s*$/i.test(action.slice(0, index)) ? token : ' ',
   );

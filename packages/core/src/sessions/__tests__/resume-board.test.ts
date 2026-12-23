@@ -1442,6 +1442,11 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Review owner/repo#430'],
           [false, 'Verify /owner/repo#430'],
           [false, 'Verify /owner/repo PR #430'],
+          [false, 'Bind T4318 AC1 then merge #431'],
+          [false, 'Check #AC431'],
+          [false, 'Review PR AC431'],
+          [false, 'Verify /api/ready for AC1 then merge 431'],
+          [false, 'Check AC1 and other/repo#430'],
           [false, 'Check /other/repo #430'],
           [false, 'Get /repos/other/repo/pulls'],
           [false, 'Verify /api/ready/owner/repo #430'],
@@ -1535,9 +1540,11 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15619 keeps a local readiness check with the exact target and holds', async () => {
+      it.each([
+        '#430: bind T4333 verdicts, deploy, verify /api/ready.',
+        '#430: bind T4318 verdicts (AC1 met; AC2 and AC3 Refs) once PR CI is green at fe3ed439, merge, deploy, verify /api/ready.',
+      ])('T15619 keeps a local readiness check with the exact target and holds: %s', async (action) => {
         await link();
-        const action = '#430: bind T4333 verdicts, deploy, verify /api/ready.';
         await save(430, action);
         expect((await read()).handoff).toMatchObject({
           success: true,
