@@ -688,6 +688,8 @@ export interface ProjectHandoff {
   openBlockers: string[];
   /** Ended sessions with a handoff that were read. */
   sessionsRead: number;
+  /** Sessions replaced within their workstream before applying the return limit. Absent when zero. */
+  superseded?: number;
   /** True if older sessions exceed the read window or workstreams exceed the return limit. */
   truncated: boolean;
 }

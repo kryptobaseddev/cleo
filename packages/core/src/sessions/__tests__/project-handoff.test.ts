@@ -331,8 +331,77 @@ describe('project handoff aggregated across sessions (T14958)', () => {
         expect(data?.workstreams).toContainEqual(
           expect.objectContaining({ sessionId: 'ses_event1', note: hold }),
         );
-        expect(data?.truncated).toBe(true);
+        expect(data).toMatchObject({ superseded: 2, truncated: false });
       }
+    });
+
+    it('keeps deliberate completions and counts supersession separately from overflow', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;
+      const done = {
+        orphan: undefined,
+        tasksCompleted: ['T1'],
+        continuation: { prHeads: ['head'] },
+        openBlockers: [],
+      };
+      for (const row of [
+        closed(
+          0,
+          { note: 'Do T1', orphan: undefined, openBlockers: ['T999'], continuation: undefined },
+          { scope },
+        ),
+        closed(1, done, { scope }),
+        closed(
+          2,
+          { lastTask: 'T990', orphan: undefined, note: 'Written update' },
+          { agentIdentifier: 'worker-a' },
+        ),
+        closed(3, { ...done, lastTask: 'T990' }, { agentIdentifier: 'worker-b' }),
+      ])
+        await accessor.upsertSingleSession(row);
+      const board = await getProjectHandoff(root);
+      expect(board.workstreams[0]).toMatchObject({
+        key: 'task:T990',
+        sessionId: 'ses_event3',
+        tasksCompleted: ['T1'],
+      });
+      expect(board.workstreams[1]).toMatchObject({
+        sessionId: 'ses_event2',
+        note: 'Written update',
+      });
+      expect(board.workstreams[2]).toMatchObject({
+        key: 'epic:T900',
+        sessionId: 'ses_event1',
+        tasksCompleted: ['T1'],
+        continuation: { prHeads: ['head'] },
+      });
+      expect(board.openBlockers).not.toContain('T999');
+      expect(board).toMatchObject({ superseded: 1, truncated: false });
+    });
+
+    it('keeps earlier holds and blockers through a later note and distinct orphan heads', async () => {
+      const accessor = await getTaskAccessor(root);
+      const notes = ['HOLD for a maintainer', 'Blocked on approval', 'Written update'];
+      for (const [i, note] of notes.entries())
+        await accessor.upsertSingleSession(
+          closed(i, { note, orphan: undefined, continuation: undefined }),
+        );
+      for (let i = 3; i < 25; i++)
+        await accessor.upsertSingleSession(
+          closed(i, { lastTask: 'T' + (600 + i), continuation: { prHeads: [String(i)] } }),
+        );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      const section = await readBriefingRecoverySection(root, 'projectHandoff', {
+        tokenBound: 1500,
+      });
+      for (const note of notes) {
+        expect(board.continuity).toContainEqual(expect.objectContaining({ note }));
+        expect(board.projectHandoff.workstreams).toContainEqual(expect.objectContaining({ note }));
+        expect(JSON.parse(section.content!).workstreams).toContainEqual(
+          expect.objectContaining({ note }),
+        );
+      }
+      expect(board.projectHandoff.truncated).toBe(true);
     });
 
     it('reserves the newest written hold in a capped section before filling it with actions', async () => {

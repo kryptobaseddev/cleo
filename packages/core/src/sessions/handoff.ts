@@ -447,7 +447,7 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
   return `session:${session.id}`;
 }
 
-/** Reserve the latest written note, then rank instructions before background activity. @internal */
+/** Reserve holds and the newest written note ahead of activity. @internal */
 export function prioritizeHandoffs<
   T extends {
     note?: string | null;
@@ -458,9 +458,13 @@ export function prioritizeHandoffs<
 >(rows: T[]) {
   const latestNote = rows.find((row) => row.note?.trim());
   const priority = (row: T) => {
+    if (
+      row.continuation?.blockers.length ||
+      /\b(?:hold|blockers?|blocked|stop|do not)\b/i.test(row.note ?? '')
+    )
+      return 4;
     if (row === latestNote) return 3;
-    if (row.nextAction || row.continuation?.nextActions.length || row.continuation?.blockers.length)
-      return 2;
+    if (row.nextAction || row.continuation?.nextActions.length) return 2;
     return row.recoveredActivity ? 0 : 1;
   };
   return rows.sort((a, b) => priority(b) - priority(a));
@@ -601,7 +605,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       // Never classify a writer's text by a task-like phrase in changedWork.
       const marker =
         handoff && typeof handoff === 'object' && 'orphan' in handoff ? handoff.orphan : null;
-      const recoveredActivity = Boolean(
+      const automatic = Boolean(
         marker &&
           typeof marker === 'object' &&
           'reason' in marker &&
@@ -611,19 +615,32 @@ export async function readHandoffWindow(accessor: DataAccessor) {
           'claims' in marker &&
           Array.isArray(marker.claims) &&
           !marker.claims.length &&
-          session.scope.type === 'global' &&
           !session.agentIdentifier &&
           !session.agentHandle &&
-          !handoff?.lastTask &&
           !written &&
           !hint &&
           !handoff?.tasksCompleted?.length &&
           !handoff?.tasksCreated?.length &&
           !handoff?.decisionsRecorded &&
+          !saved?.nextActions.length &&
+          !saved?.blockers.length,
+      );
+      const recoveredActivity = Boolean(
+        automatic &&
+          session.scope.type === 'global' &&
+          !handoff?.lastTask &&
           saved?.changedWork.length &&
           CONTINUATION_KEYS.every((k) => k === 'changedWork' || !saved[k].length),
       );
-      return { session, handoff, note: written, continuation: saved, hint, recoveredActivity };
+      return {
+        session,
+        handoff,
+        note: written,
+        continuation: saved,
+        hint,
+        recoveredActivity,
+        automatic,
+      };
     }),
   };
 }
@@ -652,22 +669,17 @@ export async function aggregateProjectHandoff(
       : false;
   const byKey = new Map<string, ProjectHandoffWorkstream>();
   const taskHeads = new Map<string, Session>();
+  const automaticKeys = new Set<string>();
   let sessionsRead = 0;
-  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
+  for (const { session, handoff, note, continuation, hint, recoveredActivity, automatic } of rows) {
     if (!handoff) continue;
     sessionsRead++;
     let key = workstreamKey(session, handoff);
     const nextAction = hint ?? continuation?.nextActions[0] ?? null;
-    const current = byKey.get(key);
-    // Activity can be newer without superseding an instruction on this key.
-    // Reinsert at the older row's true chronological position.
-    if (
-      current &&
-      !current.note &&
-      !current.nextAction &&
-      !current.continuation?.blockers.length &&
-      (note || nextAction || continuation?.blockers.length)
-    ) {
+    // Only an unclaimed orphan may yield to an older instruction. A normal end
+    // with no prose can record completion and must keep its place.
+    if (automaticKeys.has(key) && (note || nextAction || continuation?.blockers.length)) {
+      automaticKeys.delete(key);
       byKey.delete(key);
       taskHeads.delete(key);
     }
@@ -689,6 +701,7 @@ export async function aggregateProjectHandoff(
       }
     }
     if (byKey.has(key)) continue;
+    if (automatic) automaticKeys.add(key);
     byKey.set(key, {
       key,
       sessionId: session.id,
@@ -718,7 +731,8 @@ export async function aggregateProjectHandoff(
     nextSuggested: union((w) => w.nextSuggested),
     openBlockers: union((w) => w.openBlockers),
     sessionsRead,
-    truncated: truncated || sessionsRead > workstreams.length,
+    ...(sessionsRead > byKey.size && { superseded: sessionsRead - byKey.size }),
+    truncated: truncated || byKey.size > workstreams.length,
   };
 }
 
