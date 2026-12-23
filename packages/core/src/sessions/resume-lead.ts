@@ -9,6 +9,7 @@ import {
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
@@ -19,6 +20,7 @@ import type {
 import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
+import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
@@ -193,6 +195,33 @@ async function linkedSource(
   };
 }
 
+function targetFix(pr?: number) {
+  return pr === undefined
+    ? 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.'
+    : `Name only PR #${pr}. Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
+}
+
+// Prose and command flags cannot reliably distinguish a second PR from an
+// unrelated number. Reject ambiguity without rewriting the evidence.
+function checkpointConflict(action: string, pr?: number): string | undefined {
+  const prefix = 'Checkpoint action conflicts with its target.';
+  const text = action.replace(
+    /\bT\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    // Explicit references keep their digits even when they look like
+    // a version, date or short revision (for example #431.0 or #4310000).
+    (token, index: number) =>
+      /(?:#|\bprs?[\s:-]*|\bpulls?\/)\s*$/i.test(action.slice(0, index)) ? token : ' ',
+  );
+  for (const [digits] of text.matchAll(/\d+/g)) {
+    if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
+  }
+  // No authenticated repository binding is available in a historical preview.
+  // Treat repository overrides and qualified targets as unverifiable.
+  if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(action))
+    return prefix + ' Cannot verify the repository.';
+  return undefined;
+}
+
 /** Prepare an ordinary task note from project evidence. No write or network. */
 export async function linkedCheckpointNote(
   projectRoot: string,
@@ -219,6 +248,11 @@ export async function linkedCheckpointNote(
     notes: savedNextAction,
     checkpointBlockers: blockers,
   } = parsed.data;
+  const conflict = checkpointConflict(savedNextAction, checkpointPr);
+  if (conflict) {
+    // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix(checkpointPr) });
+  }
   if (checkpointTask) {
     if (checkpointPr !== undefined) return;
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
@@ -240,8 +274,30 @@ function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
 
-/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+/** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  projectRoot: string,
+  manifest: string,
+): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+  const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
+  if (!checked.success) return checked;
+  const saved = checked.data;
+  const conflict = checkpointConflict(
+    saved.savedNextAction,
+    'kind' in saved ? undefined : saved.prNumber,
+  );
+  if (conflict)
+    // @sync-invariant none:local-only Keep the historical note available for inspection.
+    return engineError('E_VALIDATION', conflict, {
+      fix: targetFix('kind' in saved ? undefined : saved.prNumber),
+    });
+  return checked;
+}
+
+/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+async function readCheckpointSource(
   continuation: string,
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
@@ -359,7 +415,7 @@ export async function leadCheckpointPreview(
   const value = noteValue(note);
   if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
   if (!sources) return historical;
-  const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
+  const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   if (!checked.success) return historical;
   const { blockers, savedNextAction } = checked.data;
   const target =
@@ -375,15 +431,17 @@ export async function leadCheckpointPreview(
       params: { lead: true },
     },
   } as const;
-  // Include all holds or just the count. Never clip a hold mid-instruction.
+  // Charge the text and every hold together. The fixed CLI/MCP lookup
+  // belongs to the enclosing projection and never displaces a hold.
+  const fits = (text: string) =>
+    Buffer.byteLength(JSON.stringify({ text, reportedBlockers: blockers })) <= budget;
+  if (!fits(preview.text)) return preview;
   const withHolds = { ...preview, reportedBlockers: blockers };
-  if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
-  const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
-  return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
-    ('kind' in checked.data
-      ? !/#\d|\bPR\s*\d|\/pull\//i.test(savedNextAction)
-      : actionNumber(withAction.text) === checked.data.prNumber)
-    ? withAction
+  const text = preview.text + ' Saved action: ' + savedNextAction;
+  return fits(text) &&
+    !savedNextAction.endsWith('…') &&
+    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
+    ? { ...withHolds, text }
     : withHolds;
 }
 
