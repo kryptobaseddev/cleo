@@ -2,12 +2,7 @@ import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import {
-  type AgentMbxCoreOpener,
-  createAgentMbxClient,
-  createAgentMbxCoreTransport,
-} from '@cleocode/core/orchestrate/agentmbx';
-import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
+import { createAgentMbxClient } from '@cleocode/core/orchestrate/agentmbx';
 import { createAdapter as createClaudeAdapter } from '../../../../../adapters/dist/providers/claude-code/index.js';
 import { createAdapter as createCodexAdapter } from '../../../../../adapters/dist/providers/codex/index.js';
 import { createAdapter as createKimiAdapter } from '../../../../../adapters/dist/providers/kimi/index.js';
@@ -94,12 +89,6 @@ if (
   );
 }
 const client = createAgentMbxClient();
-const coreChoice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
-if (!coreChoice.ok) throw new Error(coreChoice.reason);
-const { openMailbox } = (await import(coreChoice.specifier)) as {
-  openMailbox: AgentMbxCoreOpener;
-};
-const coreTransport = createAgentMbxCoreTransport(openMailbox);
 const boundSession = harnessSession;
 const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`); // stdout-write-allowed: JSONL protocol from an isolated test driver
 emit({ type: 'ready', pid: process.pid, hostId, session: boundSession });
@@ -128,18 +117,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (command.action === 'send') {
       if (!command.task) throw new Error('send requires a task');
       const task = command.task;
-      const result = await coreTransport.send({
-        as: mailbox,
-        to: 'cleo-rpc',
+      const result = await callTool('mbx_send', {
+        to: ['cleo-rpc'],
         subject: `task/v1 ${task.task} ${task.op} intent`,
         body: `~~~task-body/v1\n${JSON.stringify(command.grant ? { mutation_grant: command.grant } : {})}\n~~~`,
         kind: 'request',
-        needsReply: true,
-        idempotencyKey: command.deliveryKey ?? `task-intent-${task.seq}`,
+        needs_reply: true,
+        idempotency_key: command.deliveryKey ?? `task-intent-${task.seq}`,
         metadata: { task },
-        session: { cli, session: boundSession },
       });
-      emit({ id: command.id, ok: result.ok, value: result.ok ? result.value : null, warning: result.ok ? null : result.warning });
+      const value = result.structuredContent as { id?: string; duplicate?: boolean } | undefined;
+      emit({
+        id: command.id,
+        ok: result.isError !== true && typeof value?.id === 'string',
+        value: value ?? null,
+        warning: result.isError === true ? JSON.stringify(result.content) : null,
+      });
       continue;
     }
     if (command.action === 'stop') {

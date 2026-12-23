@@ -4,8 +4,15 @@ import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import type { TaskV1HarnessConformanceReport, TaskV1Meta } from '@cleocode/contracts/task-v1.js';
+import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import {
+  TASK_V1_CONFORMANCE_SCENARIOS,
+  TASK_V1_CONFORMANCE_VERSION,
+  type TaskV1HarnessConformanceReport,
+  type TaskV1Meta,
+} from '@cleocode/contracts/task-v1.js';
 import { resolveAgentMbxBin } from '@cleocode/core/orchestrate/agentmbx';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import {
@@ -15,6 +22,7 @@ import {
 } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { createCleoRpcGrantStore } from '@cleocode/core/store/rpc-grant-usage.js';
 import { createSession } from '@cleocode/core/store/session-store';
+import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { verifyEnvelope } from 'agentmbx/relay';
@@ -26,6 +34,7 @@ import type { CleoRpcListenerMailbox, CleoRpcListenerStats } from '../cleo-rpc-l
 import { startCleoRpcHostListener } from '../cleo-rpc-listener.js';
 import type { AgentMbxTaskModule, TaskV1Codec } from '../task-v1.js';
 import { createTaskV1RpcAdapter, taskV1CodecFrom } from '../task-v1.js';
+import { createTaskV1ProjectionEmitter } from '../task-v1-emitter.js';
 
 const DRIVER = join(import.meta.dirname, 'task-v1-harness-driver.mts');
 const LISTENER_DRIVER = join(import.meta.dirname, 'task-v1-listener-driver.mts');
@@ -296,6 +305,7 @@ interface SignedNode {
     | { envelope: { id: string } }
     | Promise<{ id: string } | { envelope: { id: string } }>;
   ack(id: string, agent: string): unknown;
+  bindSession(session: { agent: string; cli: string; session_id: string; pid?: number }): string;
   close(): void;
 }
 
@@ -378,6 +388,7 @@ async function openSignedMailbox() {
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxTaskModule & {
     openNode(): SignedNode & { host: string; registerAgent(name: string): unknown };
+    taskAddress(task: string): string;
   };
   const node = module.openNode();
   node.registerAgent('cleo-rpc');
@@ -386,10 +397,11 @@ async function openSignedMailbox() {
 
 function latestTaskResult(
   signed: NonNullable<Awaited<ReturnType<typeof openSignedMailbox>>>,
+  mailbox = MAILBOX,
 ): TaskV1Meta {
-  const id = signed.node.inbox(MAILBOX, { all: true }).at(-1)?.id;
+  const id = signed.node.inbox(mailbox, { all: true }).at(-1)?.id;
   if (!id) throw new Error('task result is missing');
-  const message = signed.node.read(id, MAILBOX);
+  const message = signed.node.read(id, mailbox);
   const envelope = JSON.parse(message.envelope) as Parameters<typeof verifyEnvelope>[0];
   const host = envelope.sig?.host;
   if (
@@ -403,10 +415,21 @@ function latestTaskResult(
   return result.task;
 }
 
+function persistedTaskResult(env: TestDbEnv, taskId: string): TaskV1Meta {
+  const row = getNativeTasksDb(env.tempDir)
+    ?.prepare(
+      'SELECT result_json FROM tasks_task_v1_outbox WHERE task_id = ? ORDER BY seq DESC LIMIT 1',
+    )
+    .get(taskId) as { result_json: string } | undefined;
+  if (!row) throw new Error('durable task result is missing');
+  return (JSON.parse(row.result_json) as { metadata: { task: TaskV1Meta } }).metadata.task;
+}
+
 async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConformanceReport> {
   const env = await createTestDb();
   const report: TaskV1HarnessConformanceReport = {
     schema: 'cleo.task-v1-harness-conformance/v1',
+    version: TASK_V1_CONFORMANCE_VERSION,
     harness: hostId,
     scenarios: {},
     live: { status: 'not-run', reason: 'live model calls require a separate owner decision' },
@@ -565,6 +588,7 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       resolveSession: () => SES_REMOTE,
       isSessionLive: () => true,
     });
+    const outbox = createTaskV1Outbox(env.tempDir);
     const adapter = createTaskV1RpcAdapter({
       codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
       handler,
@@ -615,6 +639,89 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     });
     report.scenarios['authorized-completion'] = 'pass';
 
+    signed.node.registerAgent('orchestrator');
+    signed.node.bindSession({
+      agent: 'orchestrator',
+      cli: 'claude',
+      session_id: 'ses-orchestrator',
+      pid: process.pid,
+    });
+    const groupStore = new DatabaseSync(join(mbxHome, 'mbx.db'));
+    groupStore
+      .prepare("UPDATE sessions SET task = 'T100' WHERE session_id = 'ses-orchestrator'")
+      .run();
+    groupStore.close();
+    const reportRequest: DispatchRequest = {
+      gateway: 'mutate',
+      domain: 'tasks',
+      operation: 'claim',
+      params: { taskId: 'T100' },
+      source: 'cli',
+      requestId: 'orchestrator-report',
+    };
+    const reportResponse: DispatchResponse = {
+      meta: {
+        gateway: 'mutate',
+        domain: 'tasks',
+        operation: 'claim',
+        timestamp: new Date().toISOString(),
+        duration_ms: 1,
+        source: 'cli',
+        requestId: reportRequest.requestId,
+      },
+      success: true,
+      data: {
+        taskId: 'T100',
+        agentId: `${MAILBOX}@${HOST}`,
+        claim: {
+          agentId: `${MAILBOX}@${HOST}`,
+          sessionId: SES_REMOTE,
+          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+          epoch: 1,
+        },
+      },
+    };
+    const emit = createTaskV1ProjectionEmitter({
+      codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
+      taskAddress: (task) => signed!.module.taskAddress(task),
+      outbox,
+      project: PROJECT,
+      transport: {
+        send: async (input) => {
+          const sent = await signed!.node.send(
+            {
+              from: 'cleo-rpc',
+              to: [input.to],
+              subject: input.subject,
+              body: input.body,
+              kind: input.kind ?? 'status',
+              reply_to: input.replyTo ?? '',
+              needs_reply: input.needsReply ?? false,
+              metadata: input.metadata ?? {},
+            },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { key: input.idempotencyKey ?? 'orchestrator-report' },
+          );
+          return {
+            ok: true,
+            value: { id: 'id' in sent ? sent.id : sent.envelope.id, duplicate: false },
+          };
+        },
+        inbox: async () => ({ ok: true, value: [] }),
+      },
+    });
+    await emit(reportRequest, reportResponse);
+    expect(latestTaskResult(signed, 'orchestrator')).toMatchObject({
+      task: 'T100',
+      op: 'claim',
+      stage: 'applied',
+      epoch: 1,
+    });
+    report.scenarios['orchestrator-reporting'] = 'pass';
+
     await harness.release(firstSession);
     await peer.claim(`ses-${peerId}-handoff`);
     await peer.release(`ses-${peerId}-handoff`);
@@ -647,6 +754,10 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     ).toBe(true);
     const refusal = await drain();
     expect(refusal.replied).toBe(1);
+    expect(latestTaskResult(signed)).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_AUTHORIZATION_REQUIRED',
+    });
     expect((await env.accessor.loadSingleTask('T100'))?.claim?.epoch).toBe(1);
     report.scenarios['replay-protection'] = 'pass';
 
@@ -656,6 +767,12 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       mode: 'force',
       expectedEpoch: 1,
     });
+    await env.accessor.claimTask('T100', {
+      sessionId: SES_REMOTE,
+      agentId: 'remote-worker',
+      mode: 'force',
+      expectedEpoch: 2,
+    });
     const stale = signed.module.buildTaskMetadata({
       ...firstTask,
       seq: 3,
@@ -664,15 +781,62 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     }).task;
     expect((await harness.send(stale, grantFor(stale, taskParams(stale), 'owner'))).ok).toBe(true);
     expect((await drain()).replied).toBe(1);
-    expect((await env.accessor.loadSingleTask('T100'))?.claim?.epoch).toBe(2);
+    expect(latestTaskResult(signed)).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_CLAIMED',
+    });
+    expect((await env.accessor.loadSingleTask('T100'))?.claim).toMatchObject({
+      sessionId: SES_REMOTE,
+      epoch: 3,
+    });
     report.scenarios['stale-epoch'] = 'pass';
 
-    await env.accessor.claimTask('T100', {
-      sessionId: SES_REMOTE,
-      agentId: 'remote-worker',
-      mode: 'force',
-      expectedEpoch: 2,
+    const leadOverride = signed.module.buildTaskMetadata({
+      ...firstTask,
+      seq: 70,
+      epoch: 3,
+      mode: 'take-over',
+    }).task;
+    expect(
+      (await harness.send(leadOverride, grantFor(leadOverride, taskParams(leadOverride), 'lead')))
+        .ok,
+    ).toBe(true);
+    expect((await drain()).replied).toBe(1);
+    expect(latestTaskResult(signed)).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_LEAD_DELEGATION_UNAVAILABLE',
     });
+    expect(persistedTaskResult(env, 'T100')).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_LEAD_DELEGATION_UNAVAILABLE',
+    });
+    expect((await env.accessor.loadSingleTask('T100'))?.claim).toMatchObject({
+      sessionId: SES_REMOTE,
+      epoch: 3,
+    });
+
+    const overLimit = signed.module.buildTaskMetadata({
+      ...leadOverride,
+      seq: 71,
+    }).task;
+    expect((await harness.send(overLimit, grantFor(overLimit, taskParams(overLimit)))).ok).toBe(
+      true,
+    );
+    expect((await drain()).replied).toBe(1);
+    expect(latestTaskResult(signed)).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_AUTHORIZATION_REQUIRED',
+    });
+    expect(persistedTaskResult(env, 'T100')).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_AUTHORIZATION_REQUIRED',
+    });
+    expect((await env.accessor.loadSingleTask('T100'))?.claim).toMatchObject({
+      sessionId: SES_REMOTE,
+      epoch: 3,
+    });
+    report.scenarios['delegation-limits'] = 'pass';
+
     const handoff = signed.module.buildTaskMetadata({
       ...firstTask,
       op: 'handoff',
@@ -779,7 +943,6 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     const stored = signed.node.read(forgedId, 'cleo-rpc');
     const tampered = JSON.parse(stored.envelope) as { sig: { key: string } };
     tampered.sig.key = 'unauthenticated-key';
-    const { DatabaseSync } = await import('node:sqlite');
     const native = new DatabaseSync(join(mbxHome, 'mbx.db'));
     native
       .prepare('UPDATE messages SET envelope = ? WHERE id = ?')
@@ -817,24 +980,31 @@ async function session(env: TestDbEnv, id: string, agentHandle: string): Promise
 }
 
 describe('task/v1 offline harness conformance (T15475)', () => {
-  it.each<HarnessId>([
-    'claude-code',
-    'opencode',
-    'codex',
-    'kimi',
-  ])('%s shares the signed coordination scenarios', async (hostId) => {
-    const report = await runHarnessScenario(hostId);
-    expect(report.live.status).toBe('not-run');
-    expect(report.scenarios).toMatchObject({
-      'identity-continuity': 'pass',
-      'authorized-completion': 'pass',
-      'replay-protection': 'pass',
-      'stale-epoch': 'pass',
-      'crash-recovery': 'pass',
-      handoff: 'pass',
-      'unauthenticated-sender': 'pass',
-    });
-  }, 120_000);
+  it
+    .skipIf(!process.env.CLEO_TEST_AGENTMBX_BIN)
+    .each<HarnessId>(['claude-code', 'opencode', 'codex', 'kimi'])(
+    '%s shares the signed coordination scenarios (requires CLEO_TEST_AGENTMBX_BIN)',
+    async (hostId) => {
+      const report = await runHarnessScenario(hostId);
+      expect(report.live.status).toBe('not-run');
+      expect(report.version).toBe(TASK_V1_CONFORMANCE_VERSION);
+      expect(Object.keys(report.scenarios).sort()).toEqual(
+        [...TASK_V1_CONFORMANCE_SCENARIOS].sort(),
+      );
+      expect(report.scenarios).toMatchObject({
+        'identity-continuity': 'pass',
+        'authorized-completion': 'pass',
+        'replay-protection': 'pass',
+        'stale-epoch': 'pass',
+        'delegation-limits': 'pass',
+        'orchestrator-reporting': 'pass',
+        'crash-recovery': 'pass',
+        handoff: 'pass',
+        'unauthenticated-sender': 'pass',
+      });
+    },
+    120_000,
+  );
 });
 
 afterEach(() => {

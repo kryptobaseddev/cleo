@@ -151,6 +151,8 @@ export const TASK_V1_CONFORMANCE_SCENARIOS = [
   'authorized-completion',
   'replay-protection',
   'stale-epoch',
+  'delegation-limits',
+  'orchestrator-reporting',
   'crash-recovery',
   'handoff',
   'unauthenticated-sender',
@@ -163,6 +165,8 @@ export type TaskV1ConformanceScenario = (typeof TASK_V1_CONFORMANCE_SCENARIOS)[n
 export interface TaskV1HarnessConformanceReport {
   /** Report schema and version. */
   schema: 'cleo.task-v1-harness-conformance/v1';
+  /** Scenario contract version. */
+  version: typeof TASK_V1_CONFORMANCE_VERSION;
   /** Harness adapter implementation under test. */
   harness: 'claude-code' | 'opencode' | 'codex' | 'kimi';
   /** Outcome of each shared scenario. */
