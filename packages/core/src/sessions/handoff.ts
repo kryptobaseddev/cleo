@@ -207,6 +207,8 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
+  const continuation = normalizeContinuation(options.continuation);
+  const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
     // Compact, as every other caller stores it: the full report put 2.5 MB in
     // each handoff of a project with a large index (T15476).
@@ -226,10 +228,10 @@ export async function computeHandoff(
     // so the remainder reads as a complete handoff either way.
     note: options.note ?? null,
     noteChars: options.note?.length ?? 0,
-    nextAction: options.nextAction ?? null,
-    nextActionChars: options.nextAction?.length ?? 0,
+    nextAction,
+    nextActionChars: nextAction?.length ?? 0,
     // T14959: emitted unconditionally, like `note`; null when none was given.
-    continuation: normalizeContinuation(options.continuation),
+    continuation,
   };
 
   return historicalAction(handoff);

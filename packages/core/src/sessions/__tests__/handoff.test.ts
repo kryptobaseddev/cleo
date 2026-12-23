@@ -166,6 +166,19 @@ describe('computeHandoff scope resolution', () => {
     vi.clearAllMocks();
   });
 
+  it('keeps the action hint and its length aligned with the bounded first step', async () => {
+    setupMockAccessor([makeSession({ scope: { type: 'global' } })]);
+    const first = 'x'.repeat(600);
+    const handoff = await computeHandoff('/fake/project', {
+      sessionId: 'session-test-1',
+      nextAction: first,
+      continuation: { nextActions: [first, 'Second'] },
+    });
+    expect(handoff.continuation?.nextActions).toEqual([first.slice(0, 500), 'Second']);
+    expect(handoff.nextAction).toBe(handoff.continuation?.nextActions[0]);
+    expect(handoff.nextActionChars).toBe(500);
+  });
+
   it('scopes tasks to epicId and its descendants', async () => {
     const session = makeSession({
       scope: { type: 'epic', epicId: 'T100' },
