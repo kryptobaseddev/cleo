@@ -577,12 +577,15 @@ reviewers. Use a decision tool (`ct-council`, `ct-consensus-voter`, a non-author
 review or the goal engine, `cleo goal`), record the rationale
 (`cleo memory decision-store` or a task note) and proceed.
 
-Escalate to the owner only for this closed list:
+Ask the owner ONLY for this closed list:
 
 - money or spend;
-- irreversible external harm (deleting others' data, public posts as the owner);
+- irreversible harm or data loss on ANY data, the owner's own included (force or
+  destructive operations, deletions without a backup, public posts as the owner);
 - secrets or credentials;
-- items the owner explicitly reserved.
+- owner-reserved items: force/takeOver grants (never self-issued), branch-protection or
+  deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
+  explicitly reserved.
 
 Ask those through the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
 CAAMP's `PROVIDER_ASK_TOOLS`) with concrete, detailed, selectable options. Never
@@ -626,7 +629,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 **Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
-**Decide and record**: architecture, scope changes, cross-epic work, breaking changes. **Requires HITL**: only the closed list in Asking the Owner. Never push to main directly; open a PR.
+**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (force/takeOver grants, branch-protection or deploy bypasses). Never push to main directly; open a PR.
 
 > Full autonomous constraints and injection templates: `references/autonomous-operation.md`
 

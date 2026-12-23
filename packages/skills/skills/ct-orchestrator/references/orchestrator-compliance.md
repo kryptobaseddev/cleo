@@ -73,7 +73,7 @@ fi
 # 3. Verify link succeeded
 if ! cleo show "$task_id" | jq -e '.task.linkedResearch' &>/dev/null; then
     echo "ERROR: Failed to link research $research_id to task $task_id"
-    echo "ACTION: Manual intervention required"
+    echo "ACTION: Inspect both IDs, fix the cause and relink; record why with cleo update --note"
 fi
 ```
 
@@ -91,7 +91,7 @@ fi
 5.6. Extract handoff context ->  key_findings + file path for next spawn
 6. Verify research link   ->  cleo show <task> | check linkedResearch
 7. Link if missing        ->  cleo research link <task> <research-id>
-8. Continue or escalate   ->  Only spawn next if manifest AND link confirmed
+8. Continue or re-plan    ->  Only spawn next if manifest AND link confirmed
 ```
 
 ---
@@ -261,9 +261,9 @@ if (( $(echo "$compliance_pass_rate < $COMPLIANCE_THRESHOLD" | bc -l) )); then
 
     if [[ $retry_count -gt $MAX_RETRIES ]]; then
         echo "ERROR: Max retries ($MAX_RETRIES) exceeded for task $task_id"
-        echo "ACTION: Escalate to human review"
-        # Mark task as blocked
-        cleo update "$task_id" --status blocked --blocked-by "Compliance failure after $MAX_RETRIES retries"
+        echo "ACTION: Decide the next step: re-plan, split or reassign the task"
+        # Record the decision; ask the owner only when the cause is on the closed list
+        cleo update "$task_id" --note "Compliance failure after $MAX_RETRIES retries; next: <decision and why>"
         exit 1
     fi
 
@@ -276,5 +276,5 @@ fi
 | Condition | Action |
 |-----------|--------|
 | `compliance_pass_rate < 80%` | Log violation, re-spawn with explicit checklist |
-| `retry_count > 2` | Escalate to human, mark task blocked |
-| `critical` severity | Immediate escalation, no retry |
+| `retry_count > 2` | Stop retrying; decide (re-plan, split or reassign) and record why. Park with `cleo ask` only if the cause is on the closed list (SKILL.md, Asking the Owner) |
+| `critical` severity | No retry; decide the fix with a non-author review and record why. Same closed-list exception |

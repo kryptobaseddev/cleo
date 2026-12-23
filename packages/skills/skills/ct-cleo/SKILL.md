@@ -34,7 +34,7 @@ instruction checks do not establish live Codex, Claude, or Kimi behavior.
 ## Asking the owner (HITL ask tool)
 
 Decide routine choices yourself (merge order, fixes, scope splits, design, reviewers) with a decision tool: `ct-council`, `ct-consensus-voter`, a non-author review or the goal engine (`cleo goal`). Record the rationale (`cleo memory decision-store` or `cleo update <id> --note`) and proceed.
-Escalate only this closed list: money or spend; irreversible external harm (deleting others' data, public posts as the owner); secrets or credentials; items the owner reserved.
+Ask the owner ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; and owner-reserved items: force/takeOver grants (never self-issued), branch-protection or deploy bypasses, kind:human goal criteria that name the owner, and anything the owner explicitly reserved.
 For those, use the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent in CAAMP's `PROVIDER_ASK_TOOLS`)
 with 2-4 concrete, selectable options, recommended first, each stating what happens and its trade-offs. Never ask inside a response or bury a question in prose.
 Answer first in every reply: the first line is the result, answer or decision; then only the

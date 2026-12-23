@@ -213,8 +213,8 @@ describe('CLEO-INJECTION CLI-only template', () => {
       {
         rule: 'agents decide routine choices; closed-list owner questions use the ask tool (T12481, T15553)',
         clauses: [
-          /Decide routine choices yourself with a decision tool .*record the rationale and proceed/,
-          /Escalate only this closed list: money or spend; irreversible external harm \([^)]*\); secrets or credentials; owner-reserved items/,
+          /Decide routine choices yourself with a decision tool .*record why and proceed/,
+          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: force\/takeOver grants \(never self-issued\), branch-protection or deploy bypasses/,
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
