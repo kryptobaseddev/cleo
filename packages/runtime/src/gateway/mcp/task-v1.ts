@@ -175,8 +175,8 @@ export interface TaskV1ReplayStore {
   } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
-  /** Read the retained claim epoch for an unrecoverable applied result. */
-  getTaskEpoch?(taskId: string): Promise<number | null>;
+  /** Read the epoch persisted with an applied operation result. */
+  getTaskEpoch?(key: string): Promise<number | null>;
   /** Refresh one live listener's pending heartbeat. */
   heartbeat(key: string, ownerId: string, heartbeatAt: string): Promise<void>;
   /** Finalize a stale unapplied operation only if its owner and marker are unchanged. */
@@ -915,7 +915,7 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
         );
       const appliedEpoch = async (): Promise<number | undefined> =>
         replayStore?.getTaskEpoch
-          ? ((await replayStore.getTaskEpoch(task.task)) ?? task.epoch)
+          ? ((await replayStore.getTaskEpoch(key)) ?? task.epoch)
           : task.epoch;
       if (task.stage !== 'intent') return null;
       if (task.project !== undefined && task.project !== expectedTaskProject) {
@@ -935,7 +935,9 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           subject: codec.subject(result),
           kind: codec.envelopeKind(result).kind,
           needsReply: codec.envelopeKind(result).needs_reply,
-          idempotencyKey: codec.idempotencyKey(result),
+          idempotencyKey: `${input.auth.senderKeyId}:${createHash('sha256')
+            .update(codec.idempotencyKey(result))
+            .digest('hex')}`,
         };
       }
       const expiresAt = task.expires_at ?? '';

@@ -136,6 +136,31 @@ describe('task/v1 durable operation results', () => {
     expect((await store.get(terminal.key))?.result).toEqual(terminal.result);
   });
 
+  it('retains the epoch from application instead of a later claim holder', async () => {
+    const store = createTaskV1ReplayStore(env.tempDir);
+    await seedTasks(env.accessor, [
+      { id: 'T100', title: 'Parent', status: 'pending', priority: 'medium' },
+    ]);
+    await env.accessor.claimTask('T100', {
+      sessionId: 'ses-a',
+      agentId: 'worker@host-a',
+      mode: 'acquire',
+      expectedEpoch: 0,
+    });
+    const pending = pendingResult();
+    await store.begin(pending);
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    withTaskV1LedgerEffect(pending.key, () => markTaskV1LedgerApplied(native));
+    await env.accessor.claimTask('T100', {
+      sessionId: 'ses-b',
+      agentId: 'later@host-b',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    expect(await store.getTaskEpoch?.(pending.key)).toBe(1);
+  });
+
   it('heartbeats a pending owner and atomically refuses a stale unapplied operation', async () => {
     const store = createTaskV1ReplayStore(env.tempDir);
     const base = storedResult();
@@ -256,7 +281,7 @@ describe('task/v1 durable operation results', () => {
         effect('decompose', {
           defaultParent: 'T100',
           tasks: [{ title: 'Exact child', acceptance: [] }],
-          expectedEpoch: 1,
+          expectedEpoch: 2,
         }),
       ),
     ).toMatchObject({ success: true, data: { tasks: [{ task: { id: 'T101' } }] } });
@@ -270,7 +295,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 2,
+            expectedEpoch: 3,
           },
         },
       ),
@@ -282,7 +307,7 @@ describe('task/v1 durable operation results', () => {
       sessionId: 'ses-a',
       agentId: 'worker@host-a',
       mode: 'acquire',
-      expectedEpoch: 2,
+      expectedEpoch: 3,
     });
 
     await store.begin(pendingResult({ key: 'effect-block', grantJti: 'effect-block' }));
@@ -295,7 +320,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 3,
+            expectedEpoch: 4,
           },
         },
       ),
@@ -317,7 +342,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 3,
+            expectedEpoch: 4,
           },
         },
       ),

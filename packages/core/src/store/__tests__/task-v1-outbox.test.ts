@@ -1,5 +1,6 @@
 import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getNativeTasksDb } from '../sqlite.js';
 import { createTaskV1Outbox } from '../task-v1-outbox.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -84,6 +85,26 @@ describe('task/v1 local outbound store', () => {
     expect((await store.pending('cleo-rpc')).map((entry) => entry.requestId)).toEqual([
       'req-rollback',
     ]);
+  });
+
+  it('does not roll back a transaction owned by its caller', async () => {
+    const store = createTaskV1Outbox(env.tempDir);
+    const native = getNativeTasksDb(env.tempDir);
+    if (!native) throw new Error('test database is not open');
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      await expect(
+        store.enqueue({
+          requestId: 'req-nested',
+          sender: 'cleo-rpc',
+          taskId: 'T100',
+          resultForSeq: (seq) => result('T100', seq),
+        }),
+      ).rejects.toThrow();
+      expect(native.isTransaction).toBe(true);
+    } finally {
+      if (native.isTransaction) native.exec('ROLLBACK');
+    }
   });
 
   it('preserves every sequence under concurrent enqueue calls', async () => {

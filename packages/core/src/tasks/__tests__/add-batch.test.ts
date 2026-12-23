@@ -571,5 +571,38 @@ describe('addBatchTasks', () => {
       env.tempDir,
     );
     expect(current.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(3);
+    await expect(
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Retry under the old generation' }],
+          defaultParent: parentId,
+          expectedEpoch: 2,
+        },
+        accessor,
+        env.tempDir,
+      ),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(await accessor.getChildren(parentId)).toHaveLength(1);
+  });
+
+  it("allows ordinary add-batch under another session's claimed parent", async () => {
+    await bindTestSession(env, 'ses_a');
+    await bindTestSession(env, 'ses_b');
+    const parent = await addBatchTasks(
+      { tasks: [{ title: 'Legacy parent', type: 'epic', skipContainmentInvariant: true }] },
+      accessor,
+      env.tempDir,
+    );
+    const parentId = parent.tasks[0]!.task.id;
+    await accessor.claimTask(parentId, { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+    process.env['CLEO_SESSION_ID'] = 'ses_b';
+    const result = await addBatchTasks(
+      { tasks: [{ title: 'Legacy child' }], defaultParent: parentId },
+      accessor,
+      env.tempDir,
+    );
+    expect(result.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(1);
   });
 });

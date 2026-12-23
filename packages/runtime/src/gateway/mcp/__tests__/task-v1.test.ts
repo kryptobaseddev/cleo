@@ -6,10 +6,15 @@ import type {
   TaskV1StoredResult,
 } from '@cleocode/contracts/task-v1.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
-import { createTestDb, makeTasks } from '@cleocode/core/store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  makeTasks,
+} from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { bindTasksDomain, getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { createTaskV1Outbox, type TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
+import { addBatchTasks } from '@cleocode/core/tasks/add-batch.js';
 import { describe, expect, it } from 'vitest';
 import {
   type CleoRpcMutationGrant,
@@ -888,6 +893,92 @@ describe('task/v1 claim mapping', () => {
     }
   });
 
+  it('refuses a decompose retried with a new sequence under the old epoch', async () => {
+    const env = await createTestDb();
+    try {
+      await env.accessor.upsertSingleTask(
+        makeTasks([{ id: 'T100', title: 'parent', status: 'pending' }])[0]!,
+      );
+      await bindTestSession(env, 'ses-worker');
+      await env.accessor.claimTask('T100', {
+        sessionId: 'ses-worker',
+        agentId: 'worker@host-a',
+        mode: 'acquire',
+      });
+      process.env['CLEO_SESSION_ID'] = 'ses-worker';
+      const store = createTaskV1ReplayStore(env.tempDir);
+      const outbox = createTaskV1Outbox(env.tempDir);
+      const first = adapterFor(
+        async (request) => {
+          const created = await addBatchTasks(
+            {
+              tasks: [{ title: 'Only child', acceptance: [] }],
+              defaultParent: 'T100',
+              expectedEpoch: 1,
+            },
+            env.accessor,
+            env.tempDir,
+          );
+          return withData({ tasks: created.tasks })(request);
+        },
+        store,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
+      const firstTask = intent({ op: 'decompose', epoch: 1, children: 1 });
+      const body = `Split\n~~~task-body/v1\n${JSON.stringify({ children: [{ title: 'Only child', acceptance: [] }] })}\n~~~`;
+      expect(
+        (
+          await first.adapter.handle({
+            envelope: envelope(firstTask),
+            body: grantBody(firstTask, 'key-a', 'owner-grant', body),
+            auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+          })
+        )?.metadata.task,
+      ).toMatchObject({ stage: 'applied', child_ids: ['T101'] });
+      expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(2);
+
+      const second = adapterFor(
+        async (request) => {
+          try {
+            const created = await addBatchTasks(
+              {
+                tasks: [{ title: 'Duplicate child', acceptance: [] }],
+                defaultParent: 'T100',
+                expectedEpoch: 1,
+              },
+              env.accessor,
+              env.tempDir,
+            );
+            return withData({ tasks: created.tasks })(request);
+          } catch {
+            return claimed(request);
+          }
+        },
+        store,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
+      const retry = intent({ op: 'decompose', epoch: 1, children: 1, seq: 2 });
+      expect(
+        (
+          await second.adapter.handle({
+            envelope: envelope(retry),
+            body: grantBody(retry, 'key-a', 'owner-grant', body),
+            auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+          })
+        )?.metadata.task,
+      ).toMatchObject({ stage: 'refused', code: 'E_TASK_CLAIMED' });
+      expect(await env.accessor.getChildren('T100')).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   it('finalizes a stale unapplied owner without dispatching or blocking a later retry', async () => {
     const { rows, store } = memoryReplayStore(true);
     const outbox = memoryOutbox();
@@ -1347,6 +1438,26 @@ describe('task/v1 claim mapping', () => {
       code: 'E_TASK_AUTHORIZATION_REQUIRED',
     });
     expect(calls).toHaveLength(0);
+  });
+
+  it('scopes inline refusal idempotency keys to the verified sender', async () => {
+    const { adapter } = adapterFor(success);
+    const task = intent({ op: 'decompose', children: 1 });
+    const first = await adapter.handle({
+      envelope: envelope(task, 'key-a', 'worker@host-a'),
+      body: grantBody(task, 'key-a'),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    });
+    const second = await adapter.handle({
+      envelope: envelope(task, 'key-b', 'worker@host-b'),
+      body: grantBody(task, 'key-b'),
+      auth: { senderKeyId: 'key-b', senderAddress: 'worker@host-b' },
+    });
+    expect(first?.metadata.task.code).toBe('E_TASK_EPOCH_REQUIRED');
+    expect(second?.metadata.task.code).toBe('E_TASK_EPOCH_REQUIRED');
+    expect(first?.idempotencyKey).toMatch(/^key-a:/);
+    expect(second?.idempotencyKey).toMatch(/^key-b:/);
+    expect(first?.idempotencyKey).not.toBe(second?.idempotencyKey);
   });
 
   it('refuses project mismatch and over-horizon intents without dispatch', async () => {

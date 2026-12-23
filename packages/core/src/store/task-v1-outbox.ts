@@ -65,7 +65,9 @@ export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
         try {
           return await withWriteRetry(async () =>
             runWithWriteActorOp('tasks.task-v1-outbox', () => {
+              let ownsTransaction = false;
               native.exec('BEGIN IMMEDIATE');
+              ownsTransaction = true;
               try {
                 return (() => {
                   const existing = native
@@ -113,7 +115,7 @@ export function createTaskV1Outbox(projectRoot: string): TaskV1Outbox {
                   return { requestId: input.requestId, result, sentMessageId: null };
                 })();
               } catch (error) {
-                if (native.isTransaction) native.exec('ROLLBACK');
+                if (ownsTransaction && native.isTransaction) native.exec('ROLLBACK');
                 throw error;
               }
             }),

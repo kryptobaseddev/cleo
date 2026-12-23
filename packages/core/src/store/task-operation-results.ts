@@ -48,7 +48,14 @@ export function markTaskV1LedgerApplied(native: DatabaseSync): void {
   if (!key) return;
   const changed = native
     .prepare(
-      `UPDATE tasks_task_operation_results SET ledger_applied_at = ?
+      `UPDATE tasks_task_operation_results
+       SET ledger_applied_at = ?,
+           response_json = json_set(
+             response_json,
+             '$.metadata.task.epoch',
+             (SELECT claim_epoch FROM tasks_tasks
+              WHERE id = json_extract(response_json, '$.metadata.task.task'))
+           )
        WHERE key = ? AND ledger_applied_at IS NULL
          AND json_extract(response_json, '$.metadata.task.code') = 'E_TASK_IN_PROGRESS'`,
     )
@@ -76,8 +83,8 @@ export interface TaskV1ReplayStore {
   } | null>;
   /** Return whether a single-use grant has already been consumed. */
   getByGrantJti(jti: string): Promise<{ key: string; fingerprint: string } | null>;
-  /** Read the retained claim epoch for an unrecoverable applied result. */
-  getTaskEpoch?(taskId: string): Promise<number | null>;
+  /** Read the epoch persisted with an applied operation result. */
+  getTaskEpoch?(key: string): Promise<number | null>;
   /** Refresh one live listener's pending heartbeat. */
   heartbeat(key: string, ownerId: string, heartbeatAt: string): Promise<void>;
   /** Finalize a stale unapplied operation only if its owner and marker are unchanged. */
@@ -518,12 +525,15 @@ export function createTaskV1ReplayStore(projectRoot: string): TaskV1ReplayStore 
         .get(jti) as { key: string; fingerprint: string } | undefined;
       return row ?? null;
     },
-    async getTaskEpoch(taskId) {
+    async getTaskEpoch(key) {
       const { native } = await bindTasksDomain(projectRoot);
-      const row = native.prepare('SELECT claim_epoch FROM tasks_tasks WHERE id = ?').get(taskId) as
-        | { claim_epoch: number }
-        | undefined;
-      return row?.claim_epoch ?? null;
+      const row = native
+        .prepare(
+          `SELECT json_extract(response_json, '$.metadata.task.epoch') AS epoch
+           FROM tasks_task_operation_results WHERE key = ?`,
+        )
+        .get(key) as { epoch: number | null } | undefined;
+      return row?.epoch ?? null;
     },
     async heartbeat(key, ownerId, heartbeatAt) {
       const { native } = await bindTasksDomain(projectRoot);
