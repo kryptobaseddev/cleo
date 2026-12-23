@@ -21,6 +21,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -37,7 +38,7 @@ import {
   insertHandoffEntry,
   resolveTerminalBinding,
 } from '../../store/session-store.js';
-import { getDb } from '../../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { auditLog, sessions, tasks } from '../../store/tasks-schema.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import {
@@ -368,6 +369,112 @@ describe('crash-safe sessions (T14996)', () => {
     expect((await listOrphanSessions(env.tempDir)).map((o) => o.claims)).toEqual([
       ['T001', 'T002'],
     ]);
+  });
+
+  it('T15568: a full window of empty claims uses the index without loading large handoffs', async () => {
+    const db = await getDb(env.tempDir);
+    const endedAt = new Date(now).toISOString();
+    const handoffJson = JSON.stringify({ coverage: '🟢'.repeat(4096), orphan: { claims: [] } });
+    await db.insert(sessions).values(
+      Array.from({ length: 100 }, (_, i) => ({
+        id: `empty-${i}`,
+        name: 'empty',
+        status: 'ended' as const,
+        endedAt,
+        handoffJson,
+      })),
+    );
+    const native = getNativeTasksDb(env.tempDir)!;
+    const prepare = vi.spyOn(native, 'prepare');
+    let reads: string[];
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+      reads = prepare.mock.calls
+        .map(([statement]) => String(statement))
+        .filter((statement) => statement.includes('from "tasks_sessions"'));
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatch(/substr\(cast\(.+as blob\), -512\)/i);
+    const plan = native.prepare(`EXPLAIN QUERY PLAN ${reads[0]}`).all('ended', 100);
+    expect(JSON.stringify(plan)).toContain('idx_tasks_sessions_orphan_window');
+    expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
+  });
+
+  it('T15568: keeps the original window before filtering empty and already adopted rows', async () => {
+    const db = await getDb(env.tempDir);
+    await db.insert(sessions).values(
+      Array.from({ length: 101 }, (_, i) => ({
+        id: `row-${i}`,
+        name: 'row',
+        status: 'ended' as const,
+        endedAt: new Date(now - i * 1000).toISOString(),
+        notesJson: i === 0 ? '["[orphan-adopted-by:other]"]' : '[]',
+        handoffJson: JSON.stringify({
+          note: 'history',
+          [i === 1 ? 'ORPHAN' : 'orphan']: { claims: i === 0 || i >= 99 ? ['T001'] : [] },
+        }),
+      })),
+    );
+    expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toEqual(['row-99']);
+  });
+
+  it('T15568: ambiguous tails fall back to the full record, with or without the index', async () => {
+    const db = await getDb(env.tempDir);
+    const continuation = { nextActions: ['verify current PR head'] };
+    const marker = {
+      claims: ['T001'],
+      reason: 'harness-gone',
+      closedAt: new Date(now).toISOString(),
+    };
+    const bodies = [
+      JSON.stringify({
+        continuation,
+        orphan: marker,
+        nested: { note: 'n', orphan: { claims: [] } },
+      }),
+      JSON.stringify({
+        continuation,
+        orphan: { ...marker, signature: { worktree: 'x'.repeat(2048) } },
+      }),
+      JSON.stringify({ orphan: marker, continuation }),
+      '{"invalid":, "orphan":{"claims":["T001"]}}',
+    ];
+    await db.insert(sessions).values(
+      bodies.map((handoffJson, i) => ({
+        id: `case-${i}`,
+        name: 'case',
+        status: 'ended' as const,
+        endedAt: new Date(now - i * 1000).toISOString(),
+        handoffJson,
+      })),
+    );
+    const found = await listOrphanSessions(env.tempDir);
+    expect(found.map((o) => [o.sessionId, o.claims, o.continuation])).toEqual(
+      [0, 1, 2].map((i) => [`case-${i}`, ['T001'], continuation]),
+    );
+    await db.run(sql`DROP INDEX IF EXISTS idx_tasks_sessions_orphan_window`);
+    expect(await listOrphanSessions(env.tempDir)).toEqual(found);
+    const migration = readFileSync(
+      new URL(
+        '../../../migrations/drizzle-cleo-project/20261223030000_t15568-orphan-handoff-window/migration.sql',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const native = getNativeTasksDb(env.tempDir)!;
+    // Setting the legacy pragma even to OFF makes LIKE unsafe in a schema expression.
+    native.exec('PRAGMA case_sensitive_like = OFF');
+    native.exec(migration);
+    native.exec(migration);
+    expect(await listOrphanSessions(env.tempDir)).toEqual(found);
+    const stored = await db
+      .select({ body: sessions.handoffJson })
+      .from(sessions)
+      .orderBy(sessions.id)
+      .all();
+    expect(stored.map((row) => row.body)).toEqual(bodies);
   });
 
   it('AC6: resume releases claims of offline agents whose harness is gone, never a live one', async () => {
