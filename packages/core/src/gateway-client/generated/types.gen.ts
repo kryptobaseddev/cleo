@@ -2009,6 +2009,10 @@ export type QuerySessionBoardData = {
          */
         lead?: boolean;
         /**
+         * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
+         */
+        workers?: boolean;
+        /**
          * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
          */
         jobs?: boolean;
