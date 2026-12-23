@@ -28,7 +28,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, delimiter, dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { EngineResult, HeavyHookDeliveryOutcome } from '@cleocode/contracts';
+import type { EngineResult, HeavyHookDeliveryOutcome, TaskRecord } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
@@ -199,31 +199,90 @@ async function importGoalExport<T>(bin: string, name: string, env: Env): Promise
   }
 }
 
+/** The runtime's `cleo:` reads answered from core; see {@link coreCleoReads}. */
+interface CoreCleoReads {
+  /** Absent when `OCGOAL_CLEO_BIN` names the `cleo` to read through, as the bin does. */
+  readonly cleo?: CleoReader;
+  /** `unread` entries as the spawned bin words them. */
+  readonly asSpawned: (unread: readonly string[]) => string[];
+}
+
 /**
  * CLEO's own reads for the runtime's `cleo:` rollup, from core instead of a
  * spawned `cleo`. Each is the function behind the CLI verb the runtime would
- * run (`show`, `list --parent`, `saga members`, `saga rollup`), loaded on use.
- * None when `OCGOAL_CLEO_BIN` names the `cleo` to read through, as the bin does.
+ * run (`show`, `list --parent`, `saga members`, `saga rollup`), loaded on
+ * use, and is refused exactly when that verb exits non-zero: one missing id
+ * refuses a whole `show A B`, and an empty `list` exits 100 (T15534).
  */
-function coreCleoReader(projectRoot: string, env: Env): { readonly cleo?: CleoReader } {
-  if (env.OCGOAL_CLEO_BIN !== undefined) return {};
-  const data = <T>(result: EngineResult<T>): T => {
-    if (result.success) return result.data;
+function coreCleoReads(projectRoot: string, env: Env): CoreCleoReads {
+  const refusals = new Set<string>();
+  const asSpawned = (unread: readonly string[]): string[] =>
+    unread.map(
+      (entry) => [...refusals].find((line) => entry.endsWith(` failed: ${line}`)) ?? entry,
+    );
+  if (env.OCGOAL_CLEO_BIN !== undefined) return { asSpawned };
+
+  // The runtime wraps this message ("cleo <read> failed: …"); asSpawned unwraps it.
+  const refusal = (argv: string, exit: number, reply: string): Error => {
+    const line = `cleo ${argv} → exit ${exit}: ${reply}`;
+    refusals.add(line);
     // @sync-invariant none:input-shape a failed CLEO read inside goal status; nothing is written
-    throw new Error(result.error.message);
+    return new Error(line);
   };
+  const data = <T>(argv: string, result: EngineResult<T>): T => {
+    if (result.success) return result.data;
+    const { code, exitCode, message } = result.error;
+    const exit = exitCode ?? (code === 'E_NOT_FOUND' ? ExitCode.NOT_FOUND : ExitCode.GENERAL_ERROR);
+    // @sync-invariant none:input-shape a failed CLEO read inside goal status; nothing is written
+    throw refusal(argv, exit, message.trim());
+  };
+  // A non-zero exit without an error is reported by the first 500 characters of its envelope.
+  const envelope = async <T>(value: T, operation: string, message?: string): Promise<string> => {
+    const { drainWarnings, formatSuccess, pushWarning } = await import('../output.js');
+    const held = drainWarnings();
+    const text = formatSuccess(value, message, operation).slice(0, 500);
+    for (const warning of held ?? []) pushWarning(warning);
+    return text;
+  };
+  const show = async (id: string) => (await import('../tasks/show.js')).taskShow(projectRoot, id);
+
   return {
+    asSpawned,
     cleo: {
-      task: async (id) =>
-        data(await (await import('../tasks/show.js')).taskShow(projectRoot, id)).task,
-      children: async (parent) =>
-        data(await (await import('../tasks/list.js')).taskList(projectRoot, { parent, limit: 0 }))
-          .tasks,
-      sagaMembers: async (sagaId) =>
-        data(await (await import('../sagas/members.js')).sagaMembers(projectRoot, { sagaId }))
-          .members,
-      rollup: async (sagaId) =>
-        data(await (await import('../sagas/rollup.js')).sagaRollup(projectRoot, { sagaId })),
+      task: async (id) => data(`show ${id}`, await show(id)).task,
+      tasks: async (ids) => {
+        const argv = `show ${ids.join(' ')} --full`;
+        const unique = [...new Set(ids)];
+        const [only] = unique;
+        if (only !== undefined && unique.length === 1) return [data(argv, await show(only)).task];
+        const tasks: TaskRecord[] = [];
+        const notFound: Array<{ taskId: string; reason: string }> = [];
+        for (const taskId of unique) {
+          const result = await show(taskId);
+          if (result.success) tasks.push(result.data.task);
+          else notFound.push({ taskId, reason: result.error.message });
+        }
+        if (notFound.length === 0) return tasks;
+        const reply = { tasks, count: tasks.length, requested: unique.length, notFound };
+        // @sync-invariant none:input-shape a failed CLEO read inside goal status; nothing is written
+        throw refusal(argv, ExitCode.GENERAL_ERROR, await envelope(reply, 'tasks.show.batch'));
+      },
+      children: async (parent) => {
+        const argv = `list --parent ${parent} --full --limit 0`;
+        const { taskList } = await import('../tasks/list.js');
+        const page = data(argv, await taskList(projectRoot, { parent, limit: 0 }));
+        if (page.tasks.length > 0) return page.tasks;
+        // @sync-invariant none:input-shape an empty CLEO read inside goal status; nothing is written
+        throw refusal(argv, ExitCode.NO_DATA, await envelope(page, 'tasks.list', 'No tasks found'));
+      },
+      sagaMembers: async (sagaId) => {
+        const { sagaMembers } = await import('../sagas/members.js');
+        return data(`saga members ${sagaId}`, await sagaMembers(projectRoot, { sagaId })).members;
+      },
+      rollup: async (sagaId) => {
+        const { sagaRollup } = await import('../sagas/rollup.js');
+        return data(`saga rollup ${sagaId}`, await sagaRollup(projectRoot, { sagaId }));
+      },
     },
   };
 }
@@ -300,6 +359,7 @@ export async function runGoalTick(
       : await importGoalExport<typeof import('@cleocode/goal/tick')>(bin, 'tick', env);
   if (goal === null) return null;
   const projectRoot = realpathSync(opts.projectRoot);
+  const { cleo } = coreCleoReads(projectRoot, env);
   const run = goal
     .tick(input, {
       projectRoot,
@@ -308,7 +368,7 @@ export async function runGoalTick(
         ...(opts.provider === undefined ? {} : { [GOAL_TICK_PROVIDER_ENV]: opts.provider }),
         CLEO_GOAL_TICK_DEADLINE_MS: String(deadline),
       },
-      ...coreCleoReader(projectRoot, env),
+      ...(cleo === undefined ? {} : { cleo }),
     })
     .then(
       (stdout): GoalTickRun => ({ status: 0, stdout }),
@@ -458,20 +518,50 @@ function goalRuntimeMissing<T>(): EngineResult<T> {
   );
 }
 
+/** What `<bin> status --json <slug>` answers, in-process when the runtime exports it. */
+async function probeGoalState(
+  bin: string,
+  projectRoot: string,
+  slug: string,
+): Promise<Pick<GoalReply, 'status' | 'stdout'>> {
+  const { env } = process;
+  const timeout = 15_000;
+  const goal = await importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env);
+  if (goal === null) {
+    return spawnSync(bin, ['status', '--json', slug], {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      timeout,
+    });
+  }
+  const read = goal.readStatus(realpathSync(projectRoot), { slug, env }).then(
+    (state) => ({ status: 0, stdout: JSON.stringify(state) }),
+    (err) => ({
+      status: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        code: err instanceof goal.GoalStateError ? err.code : 'E_INTERNAL',
+        reason: err instanceof Error ? err.message : String(err),
+      }),
+    }),
+  );
+  return (await within(read, timeout)) ?? { status: null, stdout: '' };
+}
+
 /**
  * Resolve a runtime with the JSON start protocol (open-goal 0.13.3). The
  * read-only per-slug `status --json <slug>` (open-goal.status/v1: slug and
  * state live|finished|missing) shipped with it. Older bins ignore extra arguments, so
- * probing a real start with --json could launch an unreviewable run.
+ * probing a real start with --json could launch an unreviewable run. The status
+ * is read in-process when the runtime exports it (T15534), else from the bin.
  */
-export function resolveGoalStartBin(projectRoot: string, slug: string): EngineResult<string> {
+export async function resolveGoalStartBin(
+  projectRoot: string,
+  slug: string,
+): Promise<EngineResult<string>> {
   const bin = resolveGoalBin();
   if (bin === null) return goalRuntimeMissing();
-  const probe = spawnSync(bin, ['status', '--json', slug], {
-    cwd: projectRoot,
-    encoding: 'utf8',
-    timeout: 15_000,
-  });
+  const probe = await probeGoalState(bin, projectRoot, slug);
   const state = safeParseJson<JsonLike>(probe.stdout);
   if (
     state &&
@@ -532,8 +622,12 @@ export async function readGoalStatus(
   }
   // The reply goes through the bin's own JSON contract, so both paths answer and fail alike.
   const root = realpathSync(projectRoot);
-  const read = goal.readStatus(root, { env, ...coreCleoReader(root, env) }).then(
-    (status): GoalReply => ({ status: 0, stdout: JSON.stringify(status) }),
+  const { cleo, asSpawned } = coreCleoReads(root, env);
+  const read = goal.readStatus(root, { env, ...(cleo === undefined ? {} : { cleo }) }).then(
+    (status): GoalReply => {
+      const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };
+      return { status: 0, stdout: JSON.stringify(rollup ? { ...status, cleo: rollup } : status) };
+    },
     (err): GoalReply => ({
       status: 1,
       stdout: JSON.stringify({

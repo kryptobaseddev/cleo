@@ -24,12 +24,18 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { taskList } from '../../tasks/list.js';
 import { taskShow } from '../../tasks/show.js';
-import { goalTickCommand, killDescendants, readGoalStatus, runGoalTick } from '../runtime.js';
+import {
+  goalTickCommand,
+  killDescendants,
+  readGoalStatus,
+  resolveGoalStartBin,
+  runGoalTick,
+} from '../runtime.js';
 import { goalStatus } from '../status.js';
 
 const DIST = dirname(createRequire(import.meta.url).resolve('@cleocode/goal/status'));
@@ -49,6 +55,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   delete process.env['CLEO_DIR'];
   resetDbState();
   await env.cleanup();
@@ -172,6 +179,34 @@ process.stdout.write(JSON.stringify(r[process.argv.slice(2).join(' ')] ?? { succ
       return JSON.stringify(r.error).replaceAll(join(aux, kind), '');
     };
     expect(await code('exports')).toBe(await code('older'));
+  });
+
+  it('probes a goal start in-process with the answer of the spawned bin', async () => {
+    liveGoal();
+    const probe = async (kind: 'exports' | 'older', slug: string) => {
+      const r = await resolveGoalStartBin(root, slug);
+      return JSON.stringify(r).replaceAll(join(aux, kind), '');
+    };
+    const answers: Record<string, string[]> = {};
+    for (const kind of ['exports', 'older'] as const) {
+      vi.stubEnv('PATH', runtime(kind).PATH);
+      const run = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+      const saved = readFileSync(run, 'utf8');
+      const live = await probe(kind, 'ship-a');
+      const missing = await probe(kind, 'no-such-goal');
+      const bad = await probe(kind, 'Not A Slug');
+      writeFileSync(run, '{');
+      const corrupt = await probe(kind, 'ship-a');
+      writeFileSync(run, saved);
+      answers[kind] = [live, missing, bad, corrupt];
+    }
+    expect(answers['exports']).toEqual(answers['older']);
+    expect(answers['exports']).toEqual([
+      expect.stringContaining('"success":true'),
+      expect.stringContaining('"success":true'),
+      expect.stringContaining('"E_STATUS"'),
+      expect.stringContaining('"E_STATE_CORRUPT"'),
+    ]);
   });
 
   it('looks through a mise shim to the runtime it runs', async () => {
