@@ -5,7 +5,8 @@ kind: fix
 summary: "Retain an ending session’s assignment history and recover lead checkpoints with a local readiness check."
 ---
 
-A session end releases its claims as before. The next briefing can show
+A session end releases its claims as before. History includes lapsed leases
+still assigned when the session ended, including on lead exit or reaping. The next briefing can show
 up to eight prior task IDs in a compact preview. Read the full last session
 or project handoff to recover the rest. Check the current board before
 acting on any historical task. Its dependencies and holder can change.

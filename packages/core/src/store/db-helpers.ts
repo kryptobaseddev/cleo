@@ -15,6 +15,7 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { rethrowDependencyCycle } from './dependency-cycles.js';
+import { safeParseJson } from './parsers.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
 import type { NewTaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
@@ -492,9 +493,55 @@ export async function updateTaskLabels(
 }
 
 /**
+ * Read under the ending write's transaction, before the release trigger runs.
+ * Match its predicate exactly. A lapsed claim still records prior work until
+ * another session takes it. The snapshot grants no ownership.
+ */
+export function sessionStatsAtEnd(
+  db: Pick<DrizzleDb, 'select'>,
+  session: Session,
+): Session['stats'] {
+  const { id, endedAt, stats } = session;
+  if (session.status !== 'ended' || !endedAt || stats?.claimsAtEnd?.endedAt === endedAt)
+    return stats;
+  const t = schema.tasks;
+  const held = db
+    .select({ id: t.id })
+    .from(t)
+    .where(eq(t.claimedBySession, id))
+    .orderBy(t.id)
+    .all();
+  if (held.length) {
+    return {
+      tasksCompleted: session.tasksCompleted?.length ?? 0,
+      tasksCreated: session.tasksCreated?.length ?? 0,
+      tasksUpdated: 0,
+      focusChanges: 0,
+      totalActiveMinutes: 0,
+      suspendCount: 0,
+      ...stats,
+      claimsAtEnd: { endedAt, taskIds: held.map((row) => row.id) },
+    };
+  }
+  // A retry may still carry the pre-end record. Never carry a prior end
+  // forward when a resumed session ends again.
+  const s = schema.sessions;
+  const prior = db
+    .select({ stats: s.statsJson })
+    .from(s)
+    .where(and(eq(s.id, id), eq(s.endedAt, endedAt)))
+    .get();
+  const saved = safeParseJson<Session['stats']>(prior?.stats);
+  return saved?.claimsAtEnd?.endedAt === endedAt
+    ? { ...saved, ...stats, claimsAtEnd: saved.claimsAtEnd }
+    : stats;
+}
+
+/**
  * Upsert a single session row into the sessions table.
  */
 export async function upsertSession(db: DrizzleDb, session: Session): Promise<void> {
+  const stats = sessionStatsAtEnd(db, session);
   const sessionName = session.name || `session-${session.id}`;
   const values = {
     id: session.id,
@@ -524,7 +571,7 @@ export async function upsertSession(db: DrizzleDb, session: Session): Promise<vo
     handoffConsumedBy: session.handoffConsumedBy ?? null,
     debriefJson: session.debriefJson ?? null,
     // Session stats fields
-    statsJson: session.stats ? JSON.stringify(session.stats) : null,
+    statsJson: stats ? JSON.stringify(stats) : null,
     resumeCount: session.resumeCount ?? null,
     // T11578 · AC1: the consolidated `tasks_sessions.grade_mode` column is
     // `integer({ mode: 'boolean' })`, so the writer passes a boolean (drizzle

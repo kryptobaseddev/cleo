@@ -69,7 +69,7 @@ export interface SessionScope {
 
 /** Session statistics. */
 export interface SessionStats {
-  /** Live claims observed in the transaction that ended this session. Historical only. */
+  /** Assignments (including lapsed leases) observed in the transaction that ended this session. Historical only. */
   claimsAtEnd?: { endedAt: string; taskIds: string[] };
   /** Number of tasks completed during this session. */
   tasksCompleted: number;

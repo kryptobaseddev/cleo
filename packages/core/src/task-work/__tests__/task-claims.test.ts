@@ -263,19 +263,40 @@ describe('leased task claims (T12502)', () => {
     expect(await renewClaimsForSession(env.accessor, SES_B)).toBe(0);
   });
 
-  it('T15617 records only the ending session’s live claims before release, even without a note', async () => {
+  it('T15617 exposes a lead exit in the shared briefing even after a lease lapses', async () => {
+    const { endLeadSession } = await import('../../orchestrate/lead-records.js');
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await env.accessor.claimTask('T002', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await expireLease();
+    const ended = await endLeadSession(SES_A, 'lead exited', env.tempDir);
+    expect(ended?.stats?.claimsAtEnd).toEqual({
+      endedAt: ended?.endedAt,
+      taskIds: ['T001', 'T002'],
+    });
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeFalsy();
+    expect((await computeBriefing(env.tempDir)).lastSession?.handoff).toMatchObject({
+      claimedTaskIdsAtEnd: ['T001', 'T002'],
+    });
+    const again = await endLeadSession(SES_A, 'lead died; reaped', env.tempDir);
+    expect(again?.endedAt).toEqual(ended?.endedAt);
+    expect(again?.notes).toEqual(['lead exited']);
+  });
+
+  it('T15617 preserves every claim released by the end trigger, even without a note', async () => {
     const { computeHandoff, getProjectHandoff, persistHandoff } = await import(
       '../../sessions/handoff.js'
     );
     const { computeBriefing } = await import('../../sessions/briefing.js');
     const { readBriefingRecoverySection } = await import('../../sessions/briefing-recovery.js');
     const { capEnvelopeData } = await import('../../dispatch/mvi-projection.js');
-    const ids = Array.from({ length: 12 }, (_, i) => 'T' + (101 + i));
+    const live = Array.from({ length: 12 }, (_, i) => 'T' + (101 + i));
     await seedTasks(
       env.accessor,
-      ids.map((id, i) => ({ id, ...(i === 1 && { depends: [ids[0]!] }) })),
+      live.map((id, i) => ({ id, ...(i === 1 && { depends: [live[0]!] }) })),
     );
-    for (const id of ['T001', ...ids]) {
+    const ids = ['T001', ...live];
+    for (const id of ids) {
       await env.accessor.claimTask(id, { sessionId: SES_A, agentId: null, mode: 'acquire' });
     }
     await env.accessor.claimTask('T002', { sessionId: SES_B, agentId: null, mode: 'acquire' });
@@ -288,8 +309,10 @@ describe('leased task claims (T12502)', () => {
       const handoff = await computeHandoff(env.tempDir, { sessionId: id });
       await persistHandoff(env.tempDir, id, handoff);
     };
+    // T001 lapsed but the end trigger still clears this session's assignment.
     await finish(SES_A, new Date().toISOString());
-    expect((await env.accessor.loadSingleTask(ids[0]!))?.claim).toBeFalsy();
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    expect((await env.accessor.loadSingleTask(live[0]!))?.claim).toBeFalsy();
     expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(SES_B);
     const briefing = await computeBriefing(env.tempDir);
     expect(briefing.lastSession?.handoff).toMatchObject({ claimedTaskIdsAtEnd: ids, note: null });
@@ -315,7 +338,7 @@ describe('leased task claims (T12502)', () => {
     expect(JSON.parse(section.content!).history).toContainEqual(
       expect.objectContaining({ sessionId: SES_A, claimedTaskIdsAtEnd: ids }),
     );
-    expect((await env.accessor.loadSingleTask(ids[1]!))?.depends).toEqual([ids[0]]);
+    expect((await env.accessor.loadSingleTask(live[1]!))?.depends).toEqual([live[0]]);
   });
 
   it('explicit renew works only for the holder', async () => {

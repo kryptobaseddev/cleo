@@ -237,11 +237,10 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
   }
   // No authenticated repository binding is available in a historical preview.
   // Treat repository overrides and qualified targets as unverifiable.
-  // A local readiness check can look like owner/repo. Exclude only a
-  // standalone, root-relative path after a check verb. Keep URLs, qualified
-  // targets, flags and numbers in scope. Never change the saved action.
+  // Recognize the standalone readiness probe only. A generic path after
+  // a check verb could also name /owner/repo or a remote API target.
   const references = action.replace(
-    /(?:^|\s)(?:check|verify|probe|get|head)\s+\/[a-z][a-z_-]*(?:\/[a-z][a-z_-]*)+(?=[.,]?(?:\s|$))/gi,
+    /(?:^|\s)(?:check|verify|probe|get|head)\s+\/api\/ready(?=[.,]?(?:\s|$))/gi,
     ' ',
   );
   if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(references))
