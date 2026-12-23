@@ -1186,6 +1186,12 @@ describe('project anchors beyond recent sessions', () => {
           'Review pull request: 431',
           'Review #430 or 431',
           'Run gh pr merge 431 --squash',
+          'gh pr merge -s 431',
+          'gh pr merge --match-head-commit abc 431',
+          'gh pr update-branch 431',
+          'gh pr checks 430 431',
+          'gh pr merge -R another/repo 430',
+          'Review #430, and 431',
           'Review #430, 431',
           '#430 & 431',
           '#430-431',
@@ -1203,8 +1209,16 @@ describe('project anchors beyond recent sessions', () => {
         const after = await read();
         expect(after.handoff).toEqual(original.handoff);
         expect(after.roots[0]).toEqual(original.roots[0]);
-        await save(430, 'Review #430 and 3 test shards');
-        expect((await read()).handoff.success).toBe(true);
+        for (const action of [
+          'Review #430 and 3 test shards',
+          'Merge #430, 3 approvals recorded',
+          'gh pr merge 430 -r',
+          'gh pr merge --match-head-commit abc 430',
+          'gh pr edit -t "Release 431" -b 431 430',
+        ]) {
+          await save(430, action);
+          expect((await read()).handoff.success).toBe(true);
+        }
       });
 
       it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
@@ -1927,7 +1941,14 @@ describe('project anchors beyond recent sessions', () => {
 
       it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
         const { updateTask } = await import('../../tasks/update.js');
-        for (const notes of ['Ship #430', 'gh pr merge 431']) {
+        for (const notes of [
+          'Ship #430',
+          'gh pr merge 431',
+          'gh pr merge -s 431',
+          'gh pr merge --match-head-commit abc 431',
+          'gh pr update-branch 431',
+          'gh pr checks 430 431',
+        ]) {
           await expect(
             updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes }, root),
           ).rejects.toThrow(/checkpoint action conflicts/i);

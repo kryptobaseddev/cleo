@@ -199,26 +199,83 @@ const targetConflict = 'Checkpoint action conflicts with its target.';
 const targetFix =
   'Check the original note and save an action naming only the linked local PR. Omit PR references for a task checkpoint.';
 
-// Allow reference-free actions. Every explicit PR must identify the same
-// local target, even if the receipt and original note are both still valid.
+// Only inspect text. Never run the supplied command. Short options are case-sensitive.
+const prValueFlags = new Set([
+  '--match-head-commit',
+  '--title',
+  '-t',
+  '--body',
+  '-b',
+  '--body-file',
+  '-F',
+  '--subject',
+  '--author-email',
+  '-A',
+  '--template',
+  '--json',
+  '--jq',
+  '-q',
+  '--interval',
+  '--comment',
+  '--add-label',
+  '--remove-label',
+  '--base',
+  '-B',
+]);
+
+function commandTargetsMatch(action: string, target: string | undefined) {
+  for (const command of action.split(/[\n;|&\x60]/)) {
+    const words = command.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+    const start = words.findIndex((word, index) => word === 'gh' && words[index + 1] === 'pr');
+    if (start === -1) continue;
+    const verb = words[start + 2];
+    if (!verb || ['list', 'create', 'status'].includes(verb)) continue;
+    for (let i = start + 3; i < words.length; i++) {
+      const token = words[i] ?? '';
+      if (token.startsWith('-R') || token === '--repo' || token.startsWith('--repo=')) return false;
+      if (prValueFlags.has(token)) {
+        i++;
+        continue;
+      }
+      if (token.startsWith('-')) continue;
+      const positional = token.replace(/^['"]|['".,]$/g, '');
+      if (/^\d+$/.test(positional) && positional !== target) return false;
+    }
+  }
+  return true;
+}
+
+// Lists may elide the PR prefix. Quantities such as "3 approvals" are not targets.
 function matchesCheckpointAction(action: string, pr?: number) {
-  if (/\/pull\/\d|\b(?:PRs|pull\s+requests):?\s*\d|\bgh\s+pr\b.*(?:--repo\b|-R\b)/i.test(action))
-    return false;
-  const references = action.matchAll(
-    /\b(?:PR|pull\s+request)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|\bgh\s+pr\s+(?!list\b|create\b|status\b)\w+\s+(?:--[\w-]+\s+)*(\d+)\b/gi,
+  const target = pr?.toString();
+  if (/\/pull\/\d/i.test(action) || !commandTargetsMatch(action, target)) return false;
+  const tokens = action.matchAll(
+    /\b(?:PRs?|pull\s+requests?)\s*(?:[:-]|no\.?|number)?\s*#?\s*(\d+)\b|#\s*(\d+)\b|[,&/–—-]|\b\w+\b|[^\s]/gi,
   );
-  for (const ref of references) {
-    if (ref[2] && /[\w./-]/.test(action[ref.index - 1] ?? '')) return false;
-    if (pr === undefined || (ref[1] ?? ref[2] ?? ref[3]) !== String(pr)) return false;
-    // A numeric list or range after a PR is ambiguous. Ordinary quantities
-    // such as "and 3 test shards" and commit prefixes aren't PR references.
-    const rest = action.slice(ref.index + ref[0].length);
-    if (
-      /^\s*(?:[,/&–—-]|and\b|or\b)\s*\d+\b(?!\s+(?:tests?|shards?|checks?|files?|jobs?|runs?|minutes?|hours?|days?)\b)/i.test(
-        rest,
-      )
-    )
-      return false;
+  let list = false;
+  let separator = false;
+  for (const token of tokens) {
+    const [text, named, numbered] = token;
+    if (named || numbered) {
+      if (numbered && /[\w./-]/.test(action[token.index - 1] ?? '')) return false;
+      if ((named ?? numbered) !== target) return false;
+      list = true;
+      separator = false;
+    } else if (list && /^(?:[,&/–—-]|and|or|to)$/i.test(text)) {
+      separator = true;
+    } else if (list && separator && /^\d+$/.test(text)) {
+      const rest = action.slice(token.index + text.length);
+      if (
+        /^\s+(?:approvals?|tests?|shards?|checks?|files?|jobs?|runs?|minutes?|hours?|days?)\b/i.test(
+          rest,
+        )
+      ) {
+        list = false;
+      } else if (text !== target) return false;
+      separator = false;
+    } else {
+      list = false;
+    }
   }
   return true;
 }
