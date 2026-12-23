@@ -1263,13 +1263,17 @@ export function compactEmptyRootEvidence(resume: unknown) {
   if (!isRecord(resume)) return;
   const anchors = resume['projectAnchors'];
   if (!isRecord(anchors) || !Array.isArray(anchors['roots'])) return;
-  const roots = anchors['roots'].map((entry: unknown) => {
+  const compact = (entry: unknown) => {
     if (!isRecord(entry) || !isRecord(entry['task'])) return entry;
     const { lastEvidence, linkedPrs, ...task } = entry['task'];
     if (lastEvidence !== null || !Array.isArray(linkedPrs) || linkedPrs.length) return entry;
     return { ...entry, task };
-  });
-  return { ...resume, projectAnchors: { ...anchors, roots } };
+  };
+  const roots = anchors['roots'].map(compact);
+  return {
+    ...resume,
+    projectAnchors: { ...anchors, roots, continuation: compact(anchors['continuation']) },
+  };
 }
 
 /** Restore the latest author's whole change list only beside their complete ordered steps. */
@@ -1330,12 +1334,16 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   );
   if (prior) {
     const { sessionId, note, nextAction, continuation } = prior;
+    const { nextActions, changedWork } = continuation;
     return {
       sessionId,
       note,
       nextAction,
       actionPrStatus: prior['actionPrStatus'],
       blockers: [...continuation.blockers],
+      ...(Array.isArray(nextActions) && nextActions.length
+        ? { authority: 'historical', endedAt: prior['endedAt'], nextActions, changedWork }
+        : {}),
     };
   }
   const latest = source['lastSession'];

@@ -209,37 +209,46 @@ async function noteWithheldRecovery(
     }
     return;
   }
-  // Try the complete receipt with scoped fetch commands before spending spare bytes.
-  record['historicalHandoff'] = preview;
-  if (fits()) return undefined;
-  // Session start also carries a separate predecessor receipt. Prefer a complete
-  // handoff and an exact lesson read over duplicating the lesson prose. Keep
-  // owner guidance inline and revert if the trade still leaves too little room.
-  const lessons = record['lessons'];
-  if (
-    req.operation === 'start' &&
-    commands['lessons'] &&
-    Array.isArray(lessons) &&
-    lessons.length === 1
-  ) {
-    const { id, scope, _next } = lessons[0] ?? {};
-    if (typeof id === 'string' && id && _next?.fetch === `cleo memory fetch ${id}`) {
-      record['lessons'] = [{ id, scope, _next }];
-      if (fits()) return undefined;
-      if (!preview.blockers.length && commands['resume']) {
-        const resume = record['resume'];
-        const compact = compactEmptyRootEvidence(resume);
-        if (compact) {
-          record['resume'] = compact;
-          if (fits()) return undefined;
-          record['resume'] = resume;
+  const offer = (candidate: object) => {
+    record['historicalHandoff'] = candidate;
+    if (fits()) return true;
+    // Session start also carries a separate predecessor receipt. Prefer a complete
+    // handoff and an exact lesson read over duplicating the lesson prose. Keep
+    // owner guidance inline and revert if the trade still leaves too little room.
+    const lessons = record['lessons'];
+    if (
+      req.operation === 'start' &&
+      commands['lessons'] &&
+      Array.isArray(lessons) &&
+      lessons.length === 1
+    ) {
+      const { id, scope, _next } = lessons[0] ?? {};
+      if (typeof id === 'string' && id && _next?.fetch === `cleo memory fetch ${id}`) {
+        record['lessons'] = [{ id, scope, _next }];
+        if (fits()) return true;
+        if (commands['resume']) {
+          const resume = record['resume'];
+          const compact = compactEmptyRootEvidence(resume);
+          if (compact) {
+            record['resume'] = compact;
+            if (fits()) return true;
+            record['resume'] = resume;
+          }
         }
+        record['lessons'] = lessons;
       }
-      record['lessons'] = lessons;
     }
+    Reflect.deleteProperty(record, 'historicalHandoff');
+    return false;
+  };
+  if (offer(preview)) return;
+  // Never lose the earlier hold just because its associated plan is large.
+  if ('nextAction' in preview && preview.nextActions?.length) {
+    const { nextAction, ...plan } = preview;
+    if (nextAction === preview.nextActions[0] && offer(plan)) return;
+    const { sessionId, note, actionPrStatus, blockers } = preview;
+    offer({ sessionId, note, actionPrStatus, nextAction, blockers });
   }
-  Reflect.deleteProperty(record, 'historicalHandoff');
-  return undefined;
 }
 
 /**

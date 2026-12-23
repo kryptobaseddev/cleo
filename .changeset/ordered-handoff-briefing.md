@@ -11,5 +11,7 @@ historical context. If there is too little room, follow the project handoff
 command included in the briefing.
 
 In a tight session start receipt, an exact lesson link can replace its
-text. The root summaries may omit paired null lastEvidence and empty
-linkedPrs fields when the resume command is available.
+text. The root and continuation summaries may omit paired null lastEvidence
+and empty linkedPrs fields when the resume command is available. A hold
+keeps its ordered actions and changes when they fit. An identical first
+step need only appear once. An oversized plan still yields to its hold.

@@ -371,6 +371,41 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     expect(briefing).toEqual(original);
   });
 
+  it('T15585 keeps the actions and changes belonging to the earlier hold together', async () => {
+    const held = {
+      ...ordered,
+      nextAction: ordered.continuation.nextActions[0],
+      continuation: { ...ordered.continuation, blockers: ['Wait for review', 'Do not deploy'] },
+    };
+    const run = async (row: object) =>
+      (await dispatch({ lastSession, projectHandoff: { workstreams: [worker, row] } })).view;
+    expect(await run(held)).toMatchObject({
+      historicalHandoff: {
+        authority: 'historical',
+        sessionId: held.sessionId,
+        endedAt: held.endedAt,
+        note: held.note,
+        actionPrStatus: held.actionPrStatus,
+        blockers: held.continuation.blockers,
+        nextActions: held.continuation.nextActions,
+        changedWork: held.continuation.changedWork,
+      },
+    });
+    const tooLarge = {
+      ...held,
+      continuation: { ...held.continuation, changedWork: ['界'.repeat(3100)] },
+    };
+    const fallback = await run(tooLarge);
+    expect(fallback).toMatchObject({
+      historicalHandoff: {
+        sessionId: held.sessionId,
+        blockers: held.continuation.blockers,
+        nextAction: held.nextAction,
+      },
+    });
+    expect(fallback).not.toHaveProperty('historicalHandoff.changedWork');
+  });
+
   it('keeps an earlier blocker ahead of newer actions and never clips a qualifying instruction', async () => {
     const older = { ...prior, sessionId: 'blocked', endedAt: '2026-12-21T11:59:00Z' };
     const run = async (...rows: object[]) =>
