@@ -770,19 +770,15 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
     incumbent.liveness?.authoritative &&
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
-  const self =
-    verifiedLive && 'readerIsIncumbent' in incumbent && incumbent.readerIsIncumbent === true;
   const result = {
     // T15559: distinguish the reader's authority from the observed owner's
     // authority before exposing the incumbent or any historical instructions.
     leadTransfer: {
       authorized: false as const,
       reason: verifiedLive
-        ? 'No takeover. A live incumbent still holds this project.'
+        ? 'No transfer. The live incumbent continues.'
         : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: self
-        ? 'You are the incumbent. Continue.'
-        : 'Brief only. Include PRs, workers, holds and task order.',
+      next: 'Other readers brief on PRs, holds and task order.',
     },
     authority: 'evidence-only' as const,
     incumbent,

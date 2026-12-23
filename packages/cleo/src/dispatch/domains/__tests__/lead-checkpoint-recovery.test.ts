@@ -200,10 +200,15 @@ async function checkRecovery(kind: 'pr' | 'task') {
       handoff: first.data.handoff,
       recheckCursor: cursor,
     });
-    expect(await read(cursor)).toMatchObject({
-      success: true,
-      data: { unchanged: true, leadTransfer: first.data.leadTransfer, authority: 'evidence-only' },
-    });
+    const unchanged = {
+      unchanged: true,
+      leadTransfer: first.data.leadTransfer,
+      authority: 'evidence-only',
+    };
+    expect(await read(cursor)).toMatchObject({ success: true, data: unchanged });
+    expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--cursor', cursor])).toMatchObject(
+      unchanged,
+    );
     if (kind === 'task') {
       const editor = cli(['session', 'start', '--name', 'Later', '--agent', 'editor']) as Session;
       cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
