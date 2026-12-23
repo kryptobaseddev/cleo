@@ -923,7 +923,16 @@ export async function listWorkerRecords(
     .all();
   const records: WorkerRecord[] = [];
   for (const row of rows) {
-    const meta = parseWorkerMetadata(row);
+    let meta: WorkerMetadata | null;
+    try {
+      meta = parseWorkerMetadata(row);
+    } catch (error) {
+      // Only a passive census can skip a corrupt row. Cleanup and custody reads
+      // must still refuse the entire operation, including for stopped records.
+      if (typeof strict !== 'function') throw error;
+      strict(row.id);
+      continue;
+    }
     if (
       strict &&
       row.stoppedAt === null &&

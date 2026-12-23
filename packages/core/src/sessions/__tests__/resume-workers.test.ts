@@ -4,7 +4,9 @@ import { readResumeWorkers } from '../resume-workers.js';
 
 const records = vi.hoisted(() => vi.fn());
 const worktrees = vi.hoisted(() => vi.fn());
-vi.mock('@cleocode/worktree/worktree-locate.js', () => ({ readWorktreePorcelain: worktrees }));
+vi.mock('../resume-git.js', () => ({
+  readResumeCheckouts: async (root: string) => ({ checkouts: worktrees(root) }),
+}));
 const identity = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/paths', () => ({ readDeclaredProjectIdentity: identity }));
 vi.mock('../../orchestrate/worker-records.js', () => ({
@@ -138,14 +140,22 @@ describe('T15592 local active Orca evidence', () => {
     const result = await read(snapshot);
     expect(result).toMatchObject({
       data: {
-        coverage: 'partial',
-        recheckCursor: null,
+        coverage: 'complete',
         workers: linked.map((_, i) => ({ dispatchId: 'ctx_' + i, binding: 'unbound' })),
       },
     });
     expect(JSON.stringify(result)).not.toMatch(/private|T666|taskId|\/linked/);
     expect(worktrees).toHaveBeenCalledExactlyOnceWith(root);
     expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    const retained = cursorOf(result);
+    expect(await read(snapshot, retained)).toMatchObject({ data: { unchanged: true } });
+    expect(await read(page(row('ctx_0', linked[0])), retained)).toMatchObject({
+      error: { code: 'E_CURSOR_STALE' },
+    });
+    const changed = page(...linked.map((_, i) => row('ctx_' + i, linked[(i + 1) % linked.length])));
+    expect(await read(changed, retained)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    worktrees.mockReturnValueOnce([{ path: '/parent' }, { path: '/other' }]);
+    expect(await read(snapshot)).toMatchObject({ data: { coverage: 'complete', workers: [] } });
     worktrees.mockImplementationOnce(() => {
       throw Error('private error');
     });

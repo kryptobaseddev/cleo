@@ -6,7 +6,6 @@ import { hash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { OrcaActiveWorkerPage } from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { engineError, engineSuccess } from '../engine-result.js';
 import { isCurrentOrcaWorker, listWorkerRecords } from '../orchestrate/worker-records.js';
 
@@ -41,15 +40,16 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   );
   const current = records.filter(isCurrentOrcaWorker);
   let linked: Set<string> | undefined;
-  function linkedWorkspace(path: string) {
+  async function linkedWorkspace(path: string) {
     if (!linked) {
       linked = new Set();
       try {
-        const entries = readWorktreePorcelain(root).filter((entry) => !entry.bare);
+        const { readResumeCheckouts } = await import('./resume-git.js');
+        const { checkouts: entries } = await readResumeCheckouts(root);
         // A nested project must never inherit a parent repository's other worktrees.
         if (entries.some((entry) => entry.path === root)) {
           for (const entry of entries) linked.add(entry.path);
-        } else gaps.add('worktrees-unavailable');
+        }
       } catch {
         gaps.add('worktrees-unavailable');
       }
@@ -60,7 +60,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   for (const row of result.workers) {
     if (row) counts.set(row.dispatchId, (counts.get(row.dispatchId) ?? 0) + 1);
   }
-  function project(row: Row) {
+  async function project(row: Row) {
     const { projection: p, dispatchId, runId, taskId: orcaTaskId } = row;
     if (p.host.kind !== 'local') {
       gaps.add('unexpected-host');
@@ -91,10 +91,9 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       gaps.add('unknown-workspace');
       return;
     }
-    if (!match && path !== root) {
-      if (!path || !linkedWorkspace(path)) return;
-      gaps.add('unbound-worktree');
-    }
+    // A known workspace with no task binding is still a fully observed
+    // dispatch. Its binding and workspace both participate in the cursor.
+    if (!match && path !== root && (!path || !(await linkedWorkspace(path)))) return;
     return {
       dispatchId,
       runId,
@@ -118,7 +117,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       gaps.add('invalid-or-duplicate-dispatch');
       continue;
     }
-    const item = project(row);
+    const item = await project(row);
     if (item) scoped.push({ worker: item, workspace: row.projection.workspace });
   }
   scoped.sort(({ worker: a }, { worker: b }) =>
