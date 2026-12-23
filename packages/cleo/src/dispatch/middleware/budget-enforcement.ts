@@ -186,7 +186,15 @@ async function noteWithheldRecovery(
   if (!record['_withheld'] && !record['_capped']) return;
   const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
   const scope = req.params?.['scope'];
-  const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
+  const source =
+    req.operation === 'start' && original && typeof original === 'object' && 'briefing' in original
+      ? original.briefing
+      : original;
+  const commands = withheldRecoveryCommands(
+    record,
+    typeof scope === 'string' ? scope : undefined,
+    source,
+  );
   if (commands) record['_withheldFetch'] = commands;
   if (!commands || !original || original === root) return;
   // Refit only for required fetch commands. The next cut may add a

@@ -220,7 +220,7 @@ const findCommand = defineCommand({
     'include-partial': {
       type: 'boolean',
       description:
-        'Include partial project full-text matches after stronger hits when a table matches only some words. Each fallback is marked partial.',
+        'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
     },
     compact: {
       type: 'boolean',
@@ -283,6 +283,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
+          ...(args['include-partial'] === true && { includePartial: true }),
           compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },

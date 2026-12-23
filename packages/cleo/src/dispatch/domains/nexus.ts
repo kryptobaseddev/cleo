@@ -989,16 +989,14 @@ function withFreshness(
   };
 }
 
-/** The answer found no target: a not-found error, or a lookup with zero matches. */
-function targetMissing(response: DispatchResponse): boolean {
+/** Impact identifies misses with a null target. Other lookups return a match count. */
+function targetMissing(response: DispatchResponse, operation: string): boolean {
   if (!response.success) return response.error?.code === 'E_NOT_FOUND';
   const data = response.data;
-  return (
-    !!data &&
-    typeof data === 'object' &&
-    !Array.isArray(data) &&
-    (data as Record<string, unknown>)['matchCount'] === 0
-  );
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return operation === 'impact'
+    ? 'targetNodeId' in data && data.targetNodeId === null
+    : 'matchCount' in data && data.matchCount === 0;
 }
 
 /** A graph answer refused because the index is too stale to answer from (T14008). */
@@ -1087,6 +1085,28 @@ export class NexusHandler implements DomainHandler {
     // T12316: every answer from the published graph says how current it is.
     if (answersFromGraph(operation)) {
       const graphRoot = getProjectRoot();
+      // Resolve once before a refresh can run. Both attempts must use the
+      // canonical project, including when the request supplied a legacy alias.
+      if (operation === 'impact') {
+        const requested = params?.projectId;
+        if (requested !== undefined && typeof requested !== 'string') {
+          return errorResult(
+            'query',
+            'nexus',
+            operation,
+            // @sync-invariant none:input-shape a malformed project selector is rejected before a graph read
+            'E_INVALID_INPUT',
+            'projectId must be a string',
+            startTime,
+          );
+        }
+        try {
+          const projectId = await resolveNexusQueryProjectId(graphRoot, requested);
+          params = { ...params, projectId };
+        } catch (error) {
+          return handleErrorResult('query', 'nexus', operation, error, startTime);
+        }
+      }
       // T14868: a stale index is refreshed (inline, else in the background)
       // and answered with a warning; only `requireFresh` refuses (T14008).
       const outcome = await answerFromNexusIndex<DispatchResponse>({
@@ -1097,7 +1117,7 @@ export class NexusHandler implements DomainHandler {
         refresh: params?.['noRefresh'] !== true,
         requireFresh: params?.['requireFresh'] === true,
         query: () => this.answer(operation, params, startTime),
-        isMissing: targetMissing,
+        isMissing: (response) => targetMissing(response, operation),
         assess: assessNexusFreshnessForQuery,
         startBackground: startBackgroundNexusRefresh,
       });
@@ -1510,6 +1530,7 @@ async function handleImpact(
     projectId,
     why: params.why === true,
     depth,
+    coverageDetail: params.coverageDetail === true,
   });
   return wrapResult(result, 'query', 'nexus', operation, startTime);
 }

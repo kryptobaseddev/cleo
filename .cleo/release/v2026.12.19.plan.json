@@ -1,0 +1,816 @@
+{
+  "$schema": "https://cleocode.io/schemas/release-plan/v1.json",
+  "version": "v2026.12.19",
+  "resolvedVersion": "v2026.12.19",
+  "suffixApplied": false,
+  "scheme": "calver",
+  "channel": "latest",
+  "epicId": null,
+  "releaseKind": "regular",
+  "hooksV1Promotion": false,
+  "createdAt": "2026-12-23T08:03:11.152Z",
+  "createdBy": "keatonhoskins",
+  "previousVersion": "v2026.12.18",
+  "previousTag": "v2026.12.18",
+  "previousShippedAt": "2026-12-22T08:54:47.227Z",
+  "tasks": [
+    {
+      "id": "T15385",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Heavy-run queue: reservations far above measured use, and head-of-line blocking of small jobs",
+      "evidenceAtoms": [
+        "pr:3435",
+        "files:packages/cleo/src/cli/commands/run.ts,packages/core/src/resources/__tests__/admission-ledger.test.ts,packages/core/src/resources/admission-ledger.ts",
+        "ci:3435"
+      ],
+      "epicAncestor": "T11316",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15448",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "cleo goal start <slug>: the owner surface that launches a goal through the runtime (open-goal T213 item 5)",
+      "evidenceAtoms": [
+        "pr:3440",
+        "files:packages/cleo/src/cli/commands/goal.ts,packages/core/src/goal/__tests__/start.test.ts,packages/core/src/goal/runtime.ts,packages/core/src/goal/start.ts",
+        "ci:3440"
+      ],
+      "epicAncestor": "T13791",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15477",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recheck live open PR heads on passive lead recovery and distinguish local-only cursor matches",
+      "evidenceAtoms": [
+        "pr:3433",
+        "files:.changeset/t15477-lead-pr-evidence.md,packages/cleo/src/cli/commands/briefing.ts,packages/cleo/src/cli/commands/session.ts,packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/operations/session.ts,packages/contracts/src/resume.ts,packages/core/src/dispatch/__tests__/mvi-projection.test.ts,packages/core/src/dispatch/mvi-projection.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/session/engine-ops.ts,packages/core/src/sessions/__tests__/briefing-recovery.test.ts,packages/core/src/sessions/__tests__/briefing-stale-focus-T12660.test.ts,packages/core/src/sessions/__tests__/handoff.test.ts,packages/core/src/sessions/__tests__/orphan-recovery.test.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/__tests__/session-show-bounded-reads-T14681.test.ts,packages/core/src/sessions/__tests__/session-start-bounded-reads-T14453.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/briefing.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/tasks/merge-train.ts,packages/core/templates/CLEO-INJECTION.md,packages/core/templates/CLEO-REFERENCE.md,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/ct-dev-workflow/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3433"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15478",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Resume and briefing next-action recommends merging a PR that already merged; mark live-unverified actions",
+      "evidenceAtoms": [
+        "pr:3433",
+        "files:.changeset/t15477-lead-pr-evidence.md,packages/cleo/src/cli/commands/briefing.ts,packages/cleo/src/cli/commands/session.ts,packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/operations/session.ts,packages/contracts/src/resume.ts,packages/core/src/dispatch/__tests__/mvi-projection.test.ts,packages/core/src/dispatch/mvi-projection.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/session/engine-ops.ts,packages/core/src/sessions/__tests__/briefing-recovery.test.ts,packages/core/src/sessions/__tests__/briefing-stale-focus-T12660.test.ts,packages/core/src/sessions/__tests__/handoff.test.ts,packages/core/src/sessions/__tests__/orphan-recovery.test.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/__tests__/session-show-bounded-reads-T14681.test.ts,packages/core/src/sessions/__tests__/session-start-bounded-reads-T14453.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/briefing.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/tasks/merge-train.ts,packages/core/templates/CLEO-INJECTION.md,packages/core/templates/CLEO-REFERENCE.md,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/ct-dev-workflow/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3433"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15479",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "session find --status ended: sort by endedAt descending and include endedAt in the projection",
+      "evidenceAtoms": [
+        "pr:3432",
+        "files:.changeset/t15479-session-find-ended.md,packages/contracts/src/data-accessor.ts,packages/contracts/src/operations/session.ts,packages/core/src/sessions/__tests__/session-find.test.ts,packages/core/src/sessions/__tests__/session-show.test.ts,packages/core/src/sessions/find.ts,packages/core/src/store/sqlite-data-accessor.ts",
+        "ci:3432"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15480",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose the host capability report on local MCP and offer compact structured output on CLI and MCP",
+      "evidenceAtoms": [
+        "pr:3437",
+        "files:packages/cleo/src/cli/commands/adapter.ts,packages/cleo/src/dispatch/domains/tools.ts,packages/contracts/src/dispatch/operations-registry.ts",
+        "ci:3437"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15481",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Protect host capability discovery and compact replies with local MCP and CLI regression checks",
+      "evidenceAtoms": [
+        "pr:3437",
+        "files:packages/cleo/src/dispatch/domains/__tests__/adapter-capabilities.test.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/runtime/src/gateway/mcp/__tests__/cleo-rpc.test.ts,packages/runtime/src/gateway/mcp/__tests__/mcp-adapter.test.ts",
+        "ci:3437"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15482",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Refresh the gateway SDK and release note for compact host capability discovery",
+      "evidenceAtoms": [
+        "pr:3437",
+        "files:.changeset/t15480-host-capabilities.md,packages/core/src/gateway-client/generated/types.gen.ts",
+        "ci:3437"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15483",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Distinguish the scope predecessor from the actionable project workstream on session start",
+      "evidenceAtoms": [
+        "pr:3438",
+        "files:.changeset/t15483-workstream-read.md,packages/cleo/src/dispatch/middleware/__tests__/envelope-byte-cap.test.ts,packages/cleo/src/dispatch/middleware/budget-enforcement.ts,packages/core/src/dispatch/__tests__/mvi-projection.test.ts,packages/core/src/dispatch/mvi-projection.ts",
+        "ci:3438"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15485",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Capture a source-bound lead checkpoint from ordinary project work without hand-authored JSON",
+      "evidenceAtoms": [
+        "pr:3439",
+        "files:packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/tasks/update.ts",
+        "ci:3439"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15486",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose source-bound PR checkpoints in the existing update command on CLI and MCP",
+      "evidenceAtoms": [
+        "pr:3439",
+        "files:packages/cleo/src/cli/commands/__tests__/update-acceptance-repeat.test.ts,packages/cleo/src/cli/commands/update.ts,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/operations/tasks.ts,packages/core/src/dispatch/__tests__/input-contracts.test.ts",
+        "ci:3439"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15487",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Publish the PR checkpoint contract and regenerate the update client and registry",
+      "evidenceAtoms": [
+        "pr:3439",
+        "files:.changeset/t15485-pr-checkpoint.md,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/resume.ts,packages/core/src/gateway-client/generated/types.gen.ts",
+        "ci:3439"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15488",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Advertise real array inputs in local MCP instead of stringifying every array parameter",
+      "evidenceAtoms": [
+        "pr:3439",
+        "files:packages/runtime/src/gateway/mcp/__tests__/mcp-adapter.test.ts,packages/runtime/src/gateway/mcp/tools-list.ts,packages/runtime/src/gateway/mcp/types.ts",
+        "ci:3439"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15494",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Make typed lead checkpoints discoverable on default resume and briefing without a known task or reader",
+      "evidenceAtoms": [
+        "pr:3442",
+        "files:.changeset/t15494-lead-discovery.md,packages/contracts/src/resume.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts",
+        "ci:3442"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15498",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Restrict shared lead note parts to the exact stamped linked checkpoint encoding",
+      "evidenceAtoms": [
+        "pr:3443",
+        "files:.changeset/t15498-checkpoint-encoding.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3443"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15505",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Prevent a merge sweep from recreating a removed worktree and leaving a separate Cleo store",
+      "evidenceAtoms": [
+        "pr:3447",
+        "files:packages/cleo/src/cli/merge-sweep-spawn.ts,packages/core/src/tasks/merge-close.ts",
+        "ci:3447"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15509",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose a task checkpoint on the existing update command and test CLI and MCP recovery",
+      "evidenceAtoms": [
+        "pr:3446",
+        "files:packages/cleo/src/cli/commands/__tests__/update-acceptance-repeat.test.ts,packages/cleo/src/cli/commands/update.ts,packages/core/src/dispatch/__tests__/input-contracts.test.ts",
+        "ci:3446"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15510",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Declare checkpointTask and the task handoff variant and refresh the registry and client",
+      "evidenceAtoms": [
+        "pr:3446",
+        "files:packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/operations/tasks.ts,packages/contracts/src/resume.ts",
+        "ci:3446"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15511",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Regenerate task checkpoint client, operation snapshot and release entry for T15506",
+      "evidenceAtoms": [
+        "pr:3446",
+        "files:.changeset/t15506-task-checkpoint.md,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/core/src/gateway-client/generated/types.gen.ts",
+        "ci:3446"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15512",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Prove non-PR cold recovery through the CLI and local MCP handler after another worker exits",
+      "evidenceAtoms": [
+        "pr:3446",
+        "files:packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts",
+        "ci:3446"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15514",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep peer and time filters on decision evidence across project readers",
+      "evidenceAtoms": [
+        "pr:3448",
+        "files:packages/contracts/src/facade.ts,packages/core/src/memory/global-brain.ts,packages/core/src/memory/session-memory.ts",
+        "ci:3448"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15515",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Share decision evidence pooling with CLI and retain a cold project reader regression",
+      "evidenceAtoms": [
+        "pr:3448",
+        "files:.changeset/t15461-project-decision-recall.md,packages/core/src/memory/__tests__/engine-compat.test.ts,packages/core/src/memory/engine-compat.ts",
+        "ci:3448"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15517",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Bind the project containment query to WorkGraph and track its source",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/core/src/selfimprove/op-source-map.ts,packages/core/src/tasks/engine-wrap.ts,packages/core/src/workgraph/containment.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15518",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Project real WorkGraph data shapes into OpenAPI and reject duplicate operation triples",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/contracts/src/__tests__/operations-registry.test.ts,packages/core/src/dispatch/contracts/derive-output-contract.ts,packages/core/src/runtime/openapi/__tests__/generate-openapi.test.ts,packages/core/src/runtime/openapi/generate-openapi.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15519",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Make the generated gateway URLs routable through the production HTTP parser",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/runtime/src/gateway/http/__tests__/v1-facade.test.ts,packages/runtime/src/gateway/http/listen.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15520",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose the paged containment reader on the CLI without changing generic tree output",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/cleo/src/cli/__tests__/deps-registry.test.ts,packages/cleo/src/cli/commands/deps.ts,packages/cleo/src/cli/generated/command-dispatches.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15521",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Regenerate the gateway bindings for one canonical tasks.tree",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/core/src/gateway-client/generated/namespaces.gen.ts,packages/core/src/gateway-client/generated/sdk.gen.ts,packages/core/src/gateway-client/generated/types.gen.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15522",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep the generated tree2 caller name as a deprecated public client alias",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:.changeset/t15134-tree-recovery.md,packages/core/src/gateway-client/client.ts,packages/core/src/gateway-client/index.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15523",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Reconcile the generated SDK export index and discovery snapshots for one tasks.tree",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/core/src/admin/__tests__/__snapshots__/help-tier-snapshot.test.ts.snap,packages/core/src/gateway-client/generated/index.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15524",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Render containment pages in cleo tree human mode and fail conflicting switches",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:packages/cleo/src/cli/__tests__/deps-registry.test.ts,packages/core/src/render/orchestration/tree.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15525",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Avoid importing the daily worktree census on lead reads that cannot run it",
+      "evidenceAtoms": [
+        "pr:3449",
+        "files:.changeset/t15134-tree-recovery.md,packages/cleo/src/cli/index.ts",
+        "ci:3449"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15526",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep task checkpoint lineage reads in the SQLite hierarchy owner",
+      "evidenceAtoms": [
+        "pr:3446",
+        "files:packages/core/src/sessions/resume-lead.ts,packages/core/src/store/tasks-sqlite.ts",
+        "ci:3446"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15530",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Serve read-only epic continuations on session.board and CLI resume (T14971 AC2)",
+      "evidenceAtoms": [
+        "pr:3451",
+        "files:packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts",
+        "ci:3451"
+      ],
+      "epicAncestor": "T14918",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15531",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Describe the epic continuation cursor in board discovery and consumers (T14971 AC2)",
+      "evidenceAtoms": [
+        "pr:3451",
+        "files:packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/core/src/gateway-client/generated/types.gen.ts",
+        "ci:3451"
+      ],
+      "epicAncestor": "T14918",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15532",
+      "kind": "fix",
+      "impact": "patch",
+      "userFacingSummary": "Bound repeated filesystem scans in multi-task merged PR dry runs",
+      "evidenceAtoms": [
+        "pr:3453",
+        "files:.changeset/t15532-merged-cleanup.md,packages/core/src/tasks/__tests__/merge-close.test.ts,packages/core/src/tasks/merge-close.ts,packages/core/src/worktree/__tests__/merged-cleanup.test.ts,packages/core/src/worktree/merged-cleanup.ts",
+        "ci:3453"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15551",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose current project lesson evidence on the first resume page without a remembered BRAIN ID",
+      "evidenceAtoms": [
+        "pr:3457",
+        "files:packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/contracts/src/resume.ts,packages/core/src/memory/lessons.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3457"
+      ],
+      "epicAncestor": "T14918",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15553",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Rewrite the CLEO owner-ask rule: agents decide routine choices, ask tool only for a closed escalation list",
+      "evidenceAtoms": [
+        "pr:3458",
+        "files:packages/core/templates/CLEO-INJECTION.md,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/ct-orchestrator/SKILL.md",
+        "ci:3458"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15557",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep full live PR heads on a crowded lead board before optional titles",
+      "evidenceAtoms": [
+        "pr:3459",
+        "files:packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3459"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15559",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Make a passive lead read explicitly refuse transfer before reporting the incumbent",
+      "evidenceAtoms": [
+        "pr:3460",
+        "files:packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3460"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15560",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Lead board recheck cursor must not change with heartbeat digit count at the 8192-byte boundary",
+      "evidenceAtoms": [
+        "pr:3461",
+        "files:packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/templates/CLEO-REFERENCE.md",
+        "ci:3461"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15565",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Expose project and global sync configuration separately from connection success in the agent cloud summary",
+      "evidenceAtoms": [
+        "pr:3462",
+        "files:packages/contracts/src/nexus-cloud.ts,packages/core/src/cloud/__tests__/nexus-cloud.test.ts,packages/core/src/cloud/nexus-cloud-status.ts",
+        "ci:3462"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15567",
+      "kind": "fix",
+      "impact": "patch",
+      "userFacingSummary": "Limit report and nested-copy discovery to named tasks when applying a merge sweep",
+      "evidenceAtoms": [
+        "pr:3463",
+        "files:.changeset/t15567-named-merge-apply.md,packages/core/src/tasks/__tests__/merge-close.test.ts,packages/core/src/tasks/merge-close.ts,packages/core/src/worktree/__tests__/merged-cleanup.test.ts,packages/core/src/worktree/merged-cleanup.ts",
+        "ci:3463"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15568",
+      "kind": "fix",
+      "impact": "patch",
+      "userFacingSummary": "Bound orphan handoff reads so empty claims cannot starve Git during large-project recovery",
+      "evidenceAtoms": [
+        "pr:3464",
+        "files:packages/core/migrations/drizzle-cleo-project/20261223030000_t15568-orphan-handoff-window/migration.sql,packages/core/src/sessions/__tests__/orphan-recovery.test.ts,packages/core/src/sessions/orphan-recovery.ts,packages/core/src/store/schema/cleo-project/tasks-core.ts",
+        "ci:3464"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15569",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Orphan recovery: 100 newer empty orphan sessions hide an older session's real claims",
+      "evidenceAtoms": [
+        "pr:3466",
+        "files:.changeset/t15569-orphan-window.md,packages/core/src/sessions/__tests__/orphan-recovery.test.ts,packages/core/src/sessions/orphan-recovery.ts",
+        "ci:3466"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15576",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Flaky Rust test: supervisor registry_explicit_parent_session_overrides_root failed on main 3865a2dbb4 with no supervisor change",
+      "evidenceAtoms": [
+        "pr:3473",
+        "files:.changeset/supervisor-complete-env-dump.md,crates/cleo-supervisor/src/supervisor.rs",
+        "ci:3473"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15577",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Fix flaky nexus-presence-refresh 'sends to every origin at once' test (gh#3472) to bring the quarantine under budget",
+      "evidenceAtoms": [
+        "pr:3474",
+        "files:packages/core/src/cloud/__tests__/nexus-presence-refresh.test.ts",
+        "ci:3474"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    }
+  ],
+  "changelog": {
+    "features": [
+      "T15385",
+      "T15448",
+      "T15477",
+      "T15478",
+      "T15479",
+      "T15480",
+      "T15481",
+      "T15482",
+      "T15483",
+      "T15485",
+      "T15486",
+      "T15487",
+      "T15488",
+      "T15494",
+      "T15498",
+      "T15505",
+      "T15509",
+      "T15510",
+      "T15511",
+      "T15512",
+      "T15514",
+      "T15515",
+      "T15517",
+      "T15518",
+      "T15519",
+      "T15520",
+      "T15521",
+      "T15522",
+      "T15523",
+      "T15524",
+      "T15525",
+      "T15526",
+      "T15530",
+      "T15531",
+      "T15551",
+      "T15553",
+      "T15557",
+      "T15559",
+      "T15560",
+      "T15565",
+      "T15569",
+      "T15576",
+      "T15577"
+    ],
+    "fixes": [
+      "T15532",
+      "T15567",
+      "T15568"
+    ],
+    "chores": [],
+    "breaking": []
+  },
+  "gates": [
+    {
+      "name": "test",
+      "atom": "tool:test",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "pnpm run test",
+      "resolvedSource": "project-context"
+    },
+    {
+      "name": "build",
+      "atom": "tool:build",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "pnpm run build",
+      "resolvedSource": "project-context"
+    },
+    {
+      "name": "lint",
+      "atom": "tool:lint",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "pnpm run lint",
+      "resolvedSource": "package-script"
+    },
+    {
+      "name": "typecheck",
+      "atom": "tool:typecheck",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "pnpm run typecheck",
+      "resolvedSource": "package-script"
+    },
+    {
+      "name": "audit",
+      "atom": "tool:audit",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "npm audit",
+      "resolvedSource": "language-default"
+    },
+    {
+      "name": "security-scan",
+      "atom": "tool:security-scan",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-23T08:03:11.152Z",
+      "resolvedCommand": "npm audit",
+      "resolvedSource": "language-default"
+    }
+  ],
+  "platformMatrix": [
+    {
+      "platform": "any",
+      "publisher": "npm",
+      "package": "@cleocode/cleo"
+    }
+  ],
+  "preflightSummary": {
+    "esbuildExternalsDrift": false,
+    "lockfileDrift": false,
+    "epicCompletenessClean": true,
+    "doubleListingClean": true,
+    "preflightWarnings": [
+      "Skipped 1652 out-of-scope changeset entries whose task anchors are not part of this release plan"
+    ]
+  },
+  "workflowRunUrl": null,
+  "prUrl": null,
+  "mergeCommitSha": null,
+  "status": "planned",
+  "meta": {
+    "firstEverRelease": false,
+    "archetype": "node",
+    "releaseNotes": "## v2026.12.19 — 2026-12-23\n\n### Added\n\n- cleo goal start <slug> reviews a goal and starts it through CLEO Goal, for the owner, an orchestrator or a lead _(provenance: [T15448](https://github.com/kryptobaseddev/cleo/search?q=T15448&type=commits))_\n\n### Changed\n\n- The presence refresh concurrency test waits for both requests to be open instead of a 30 ms overlap _(provenance: [T15577](https://github.com/kryptobaseddev/cleo/search?q=T15577&type=commits))_\n- Merged PR previews limit nested repository searches to the named tasks and share dependency checks within a single dry run. Cleanup still checks current files and links before removing anything. _(provenance: [T15532](https://github.com/kryptobaseddev/cleo/search?q=T15532&type=commits))_\n- Agents now decide routine choices with a decision tool and record why. They ask the owner only about spend, irreversible harm or data loss, secrets or credentials, and items the owner reserved. _(provenance: [T15553](https://github.com/kryptobaseddev/cleo/search?q=T15553&type=commits))_\n- Merge cleanup searches for nested repositories only in the named task worktrees. It still checks all worktrees for dependency links before removing anything. Standalone cleanup keeps its full inventory. _(provenance: [T15567](https://github.com/kryptobaseddev/cleo/search?q=T15567&type=commits))_\n\n### Fixed\n\n- Wait for all three child session fields before checking supervisor inheritance in tests. _(provenance: [T15576](https://github.com/kryptobaseddev/cleo/search?q=T15576&type=commits))_\n- Follow epics.coverage.nextCursor in Cleo resume and session board to read the remaining epic summaries without reloading tasks or changing claims. _(provenance: [T14971](https://github.com/kryptobaseddev/cleo/search?q=T14971&type=commits), [T15530](https://github.com/kryptobaseddev/cleo/search?q=T15530&type=commits), [T15531](https://github.com/kryptobaseddev/cleo/search?q=T15531&type=commits))_\n- Read one project branch with tasks.tree and a required rootId. Use cleo tree ID --containment for paged descendants. The default tree view and direct taskTree API are unchanged. The deprecated client.tasks.tree2 now forwards to tasks.tree. _(provenance: [T15134](https://github.com/kryptobaseddev/cleo/search?q=T15134&type=commits), [T15517](https://github.com/kryptobaseddev/cleo/search?q=T15517&type=commits), [T15518](https://github.com/kryptobaseddev/cleo/search?q=T15518&type=commits), [T15519](https://github.com/kryptobaseddev/cleo/search?q=T15519&type=commits), [T15520](https://github.com/kryptobaseddev/cleo/search?q=T15520&type=commits), [T15521](https://github.com/kryptobaseddev/cleo/search?q=T15521&type=commits), [T15522](https://github.com/kryptobaseddev/cleo/search?q=T15522&type=commits), [T15523](https://github.com/kryptobaseddev/cleo/search?q=T15523&type=commits), [T15524](https://github.com/kryptobaseddev/cleo/search?q=T15524&type=commits), [T15525](https://github.com/kryptobaseddev/cleo/search?q=T15525&type=commits))_\n- Adjust cleo run reservations to measured memory, let smaller jobs pass blocked builds with aging, and show the queue with cleo run status. _(provenance: [T15385](https://github.com/kryptobaseddev/cleo/search?q=T15385&type=commits))_\n- Recover decision observations in the project SDK and search tool with their original ID and verification status while preserving formal decision priority and peer filters _(provenance: [T15461](https://github.com/kryptobaseddev/cleo/search?q=T15461&type=commits), [T15514](https://github.com/kryptobaseddev/cleo/search?q=T15514&type=commits), [T15515](https://github.com/kryptobaseddev/cleo/search?q=T15515&type=commits))_\n- Mark historical PR instructions as unverified and let lead recovery recheck live open heads through CLI and MCP _(provenance: [T15477](https://github.com/kryptobaseddev/cleo/search?q=T15477&type=commits), [T15478](https://github.com/kryptobaseddev/cleo/search?q=T15478&type=commits))_\n- List ended sessions newest-ended first in session find and include when each ended _(provenance: [T15479](https://github.com/kryptobaseddev/cleo/search?q=T15479&type=commits))_\n- Expose read-only host capabilities on local MCP and support compact reports on CLI and MCP while preserving the default output _(provenance: [T15480](https://github.com/kryptobaseddev/cleo/search?q=T15480&type=commits), [T15481](https://github.com/kryptobaseddev/cleo/search?q=T15481&type=commits), [T15482](https://github.com/kryptobaseddev/cleo/search?q=T15482&type=commits))_\n- Link capped session starts to the actionable project handoff when an unrelated worker ended more recently _(provenance: [T15483](https://github.com/kryptobaseddev/cleo/search?q=T15483&type=commits))_\n- Save an explicit next action and blockers with a linked PR receipt, recheck it on lead recovery, and describe list inputs as arrays on local MCP _(provenance: [T15485](https://github.com/kryptobaseddev/cleo/search?q=T15485&type=commits), [T15486](https://github.com/kryptobaseddev/cleo/search?q=T15486&type=commits), [T15487](https://github.com/kryptobaseddev/cleo/search?q=T15487&type=commits), [T15488](https://github.com/kryptobaseddev/cleo/search?q=T15488&type=commits))_\n- Point returning agents from resume and briefing to the checked lead board and keep short blocker lists visible _(provenance: [T15494](https://github.com/kryptobaseddev/cleo/search?q=T15494&type=commits))_\n- Share lead checkpoint data only when the entire note matches the saved format _(provenance: [T15498](https://github.com/kryptobaseddev/cleo/search?q=T15498&type=commits))_\n- A merge sweep started from a worktree no longer recreates that worktree after it is disposed _(provenance: [T15505](https://github.com/kryptobaseddev/cleo/search?q=T15505&type=commits))_\n- Save and recheck a lead action and holds against a distinct open task when no PR is in flight _(provenance: [T15506](https://github.com/kryptobaseddev/cleo/search?q=T15506&type=commits), [T15509](https://github.com/kryptobaseddev/cleo/search?q=T15509&type=commits), [T15510](https://github.com/kryptobaseddev/cleo/search?q=T15510&type=commits), [T15511](https://github.com/kryptobaseddev/cleo/search?q=T15511&type=commits), [T15512](https://github.com/kryptobaseddev/cleo/search?q=T15512&type=commits), [T15526](https://github.com/kryptobaseddev/cleo/search?q=T15526&type=commits))_\n- Recover older claims even when hundreds of newer orphan sessions have empty claim lists _(provenance: [T15569](https://github.com/kryptobaseddev/cleo/search?q=T15569&type=commits))_\n",
+    "changesetEntryCount": 20,
+    "changesetIds": [
+      "presence-refresh-flake",
+      "supervisor-complete-env-dump",
+      "t14971-epic-recovery",
+      "t15134-tree-recovery",
+      "t15385-run-admission",
+      "t15448-goal-start",
+      "t15461-project-decision-recall",
+      "t15477-lead-pr-evidence",
+      "t15479-session-find-ended",
+      "t15480-host-capabilities",
+      "t15483-workstream-read",
+      "t15485-pr-checkpoint",
+      "t15494-lead-discovery",
+      "t15498-checkpoint-encoding",
+      "t15505-sweep-retired-worktree",
+      "t15506-task-checkpoint",
+      "t15532-merged-cleanup",
+      "t15553-agents-decide-closed-ask-list",
+      "t15567-named-merge-apply",
+      "t15569-orphan-window"
+    ],
+    "taskIds": [
+      "T15385",
+      "T15448",
+      "T15477",
+      "T15478",
+      "T15479",
+      "T15480",
+      "T15481",
+      "T15482",
+      "T15483",
+      "T15485",
+      "T15486",
+      "T15487",
+      "T15488",
+      "T15494",
+      "T15498",
+      "T15505",
+      "T15509",
+      "T15510",
+      "T15511",
+      "T15512",
+      "T15514",
+      "T15515",
+      "T15517",
+      "T15518",
+      "T15519",
+      "T15520",
+      "T15521",
+      "T15522",
+      "T15523",
+      "T15524",
+      "T15525",
+      "T15526",
+      "T15530",
+      "T15531",
+      "T15532",
+      "T15551",
+      "T15553",
+      "T15557",
+      "T15559",
+      "T15560",
+      "T15565",
+      "T15567",
+      "T15568",
+      "T15569",
+      "T15576",
+      "T15577"
+    ]
+  }
+}

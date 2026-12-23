@@ -191,6 +191,18 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
   });
 
+  it('T15595 directs returning leads to the passive board before asking for an ID', () => {
+    const board = buildToolsList().find((tool) => tool.name === 'cleo_session_board');
+    expect(board?.description).toContain('First call with only lead=true');
+    expect(board?.description).toContain('separate task list');
+    expect(board?.description).toContain('No IDs required');
+    expect(board?.inputSchema.properties.compact?.description).toContain('noteParts');
+    expect(board?.inputSchema.properties.lead).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('No transfer'),
+    });
+  });
+
   it('T15363: advertises local job controls without registering remote mutations', async () => {
     const tools = new Map(buildToolsList().map((t) => [t.name, t]));
     const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
@@ -219,6 +231,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...T14879_TOOL_NAMES,
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
+        'cleo_nexus_impact',
         'cleo_session_board',
         'cleo_tools_adapter_capabilities',
         'cleo_session_job_list',
@@ -226,7 +239,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_session_job_release',
       ].sort(),
     );
-    expect(names).toHaveLength(81);
+    expect(names).toHaveLength(82);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -345,6 +358,46 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('T15575 exposes only local Nexus impact and forwards CLI options to the query', async () => {
+    const name = 'cleo_nexus_impact';
+    const tools = buildToolsList().filter((tool) => tool.name.startsWith('cleo_nexus_'));
+    expect(tools.map((tool) => tool.name)).toEqual([name]);
+    expect(tools[0]?.inputSchema.required).toEqual(['symbol']);
+    expect(tools[0]?.inputSchema.properties).toMatchObject({
+      symbol: { type: 'string' },
+      projectId: { type: 'string' },
+      why: { type: 'boolean' },
+      depth: { type: 'number' },
+      coverageDetail: { type: 'boolean' },
+      noRefresh: { type: 'boolean' },
+      allowStale: { type: 'boolean' },
+      requireFresh: { type: 'boolean' },
+    });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('nexus.impact');
+    const { handler, calls } = fakeHandler();
+    const params = {
+      symbol: 'src/work.ts::deliver',
+      projectId: 'fixture',
+      why: true,
+      depth: 2,
+      coverageDetail: true,
+      noRefresh: true,
+      allowStale: false,
+      requireFresh: true,
+    };
+    expect((await callTool(handler, name, params)).isError).toBeFalsy();
+    expect(calls).toEqual([
+      expect.objectContaining({
+        source: 'mcp',
+        gateway: 'query',
+        domain: 'nexus',
+        operation: 'impact',
+        params,
+      }),
+    ]);
+  });
 
   it('T15480 exposes host capability reads only on local MCP and forwards compact mode', async () => {
     const name = 'cleo_tools_adapter_capabilities';

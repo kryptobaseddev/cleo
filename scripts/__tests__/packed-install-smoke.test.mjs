@@ -23,6 +23,7 @@ import {
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
+  runPackedEmbedding,
   verifyPackedSchemas,
   verifyPackedSpawnAdapter,
 } from '../packed-install-smoke.mjs';
@@ -59,6 +60,76 @@ importers:
         specifier: ^3.25.2
         version: 3.25.2(zod@4.3.6)
 `;
+
+describe('T15591 packed embedding deadline', () => {
+  const timeout = {
+    stderr:
+      'Error: Gateway timeout error occurred while trying to load file: "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model.onnx".\n',
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('retries the probe once with only the unused part of its original budget', async () => {
+    const probe = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        vi.advanceTimersByTime(110_000);
+        throw timeout;
+      })
+      .mockReturnValue('native output');
+    const result = runPackedEmbedding(probe, Date.now() + 300_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await result).toBe('native output');
+    expect(probe.mock.calls).toEqual([[240_000], [125_000]]);
+  });
+
+  it('honors the shorter enclosing deadline and propagates a second timeout', async () => {
+    const probe = vi.fn().mockRejectedValue(timeout);
+    const check = expect(runPackedEmbedding(probe, Date.now() + 12_000)).rejects.toBe(timeout);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await check;
+    expect(probe.mock.calls).toEqual([[12_000], [7_000]]);
+  });
+
+  it('does not schedule a retry when backoff would consume the remaining time', async () => {
+    const probe = vi.fn().mockRejectedValue(timeout);
+    await expect(runPackedEmbedding(probe, Date.now() + 5_000)).rejects.toBe(timeout);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('never starts an expired probe', async () => {
+    const probe = vi.fn();
+    await expect(runPackedEmbedding(probe, Date.now())).rejects.toThrow(/deadline/i);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('preserves the original failure when the deadline passes during backoff', async () => {
+    const probe = vi.fn().mockRejectedValue(timeout);
+    const check = expect(runPackedEmbedding(probe, Date.now() + 6_000)).rejects.toBe(timeout);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await check;
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { stderr: 'Native inference failed' },
+    { stderr: timeout.stderr.replace('Gateway timeout', 'Unauthorized') },
+    { stderr: timeout.stderr.replace('huggingface.co/', 'huggingface.co.invalid/') },
+    { stderr: timeout.stderr, signal: 'SIGTERM' },
+  ])('preserves non-retryable failures verbatim %#', async (error) => {
+    const probe = vi.fn().mockRejectedValue(error);
+    await expect(runPackedEmbedding(probe, Date.now() + 60_000)).rejects.toBe(error);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('lockfile comparison (T14062)', () => {
   it('reads the tested versions, dropping workspace links and peer suffixes', () => {

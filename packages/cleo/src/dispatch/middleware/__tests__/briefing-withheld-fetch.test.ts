@@ -9,6 +9,36 @@ import { describe, expect, it } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createBudgetEnforcement } from '../budget-enforcement.js';
 
+it.each([
+  false,
+  true,
+])('T14956 points back to actual hidden alerts on a capped briefing, start=%s', async (start) => {
+  const request = { ...briefingRequest(), params: { scope: 'epic:T41' } };
+  if (start) Object.assign(request, { gateway: 'mutate', operation: 'start' });
+  const run = async (alerts: object[]) => {
+    const briefing = {
+      lastSession: null,
+      resume: { ready: ['T1'], projectAnchors: { roots: [{ reference: { id: 'T1' } }] } },
+      stuckAgents: alerts,
+      ...Object.fromEntries(Array.from({ length: 1500 }, (_, i) => ['z' + i, i])),
+    };
+    const response = await createBudgetEnforcement()(request, async () => ({
+      success: true,
+      meta: { ...meta, gateway: request.gateway, operation: request.operation },
+      data: start ? { id: 's', briefing } : briefing,
+    }));
+    expect(response.success).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(response.data))).toBeLessThanOrEqual(8192);
+    const data = response.data as Record<string, unknown>;
+    return start ? data['briefing'] : data;
+  };
+  expect(await run([{ name: 'worker', failedWakes: 2 }])).toHaveProperty(
+    '_withheldFetch.stuckAgents',
+    'cleo briefing --field /data/stuckAgents --scope=epic:T41',
+  );
+  expect(await run([])).not.toHaveProperty('_withheldFetch.stuckAgents');
+});
+
 function briefingRequest(scope?: string): DispatchRequest {
   return {
     gateway: 'query',
