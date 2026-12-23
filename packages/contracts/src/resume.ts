@@ -950,6 +950,13 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
 export interface ResumeBoard {
   /** When it was computed. */
   generatedAt: string;
+  /** First page only. Latest current project lesson, for review alongside the cited evidence. */
+  projectLesson?: {
+    id: string;
+    /** A legacy title that cannot be shown intact requires a fetch. */
+    rule: string | null;
+    _next: { fetch: string };
+  };
   /** Whole-board counts. */
   summary: ResumeSummary;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */

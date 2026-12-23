@@ -61,6 +61,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import { readProjectLessonPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -2058,6 +2059,14 @@ async function readResumeBoardSnapshot(
     import('./resume-intent.js'),
   ]);
   const db = nativeDb(projectRoot);
+  let projectLesson: ResumeBoard['projectLesson'];
+  if (!after && !gitAfter) {
+    try {
+      projectLesson = readProjectLessonPreview(db);
+    } catch {
+      warnings.push('Project lesson unavailable');
+    }
+  }
 
   const readLinkedPrs = (targetIds: readonly string[]) =>
     guarded<LinkedPr[]>(
@@ -2485,6 +2494,7 @@ async function readResumeBoardSnapshot(
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,
+    ...(projectLesson && { projectLesson }),
     summary,
     ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },

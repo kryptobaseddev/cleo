@@ -884,6 +884,58 @@ it('T15304 shows an SDK end without a stored handoff and preserves real history'
   expect(recent().map((r) => r.rows)).toEqual([1]);
 });
 
+describe('T15551 project lesson on cold resume', () => {
+  const options = { prs: false, mbx: false, gitPage: false, limit: 1 };
+  async function add(id: string, title: string, type: 'lesson' | 'discovery' = 'lesson') {
+    await (await getBrainAccessor(root)).addObservation({
+      id,
+      type,
+      title,
+      narrative: 'Incident details stay in BRAIN',
+      sourceType: 'manual',
+      createdAt: AT,
+    });
+  }
+
+  it('offers one current project rule and an exact fetch only on the initial page', async () => {
+    await add('O-1', 'Older lesson');
+    await add('O-2', 'Check the hold before release');
+    await add('O-3', 'Superseded rule');
+    await add('O-4', 'Stray observation', 'discovery');
+    getNativeTasksDb(root)!
+      .prepare("UPDATE brain_observations SET invalid_at = ? WHERE id = 'O-3'")
+      .run(AT);
+    const { board } = await computeFittedResumeBoard(root, options);
+    expect(board.projectLesson).toEqual({
+      id: 'O-2',
+      rule: 'Check the hold before release',
+      _next: { fetch: 'cleo memory fetch O-2' },
+    });
+    expect(JSON.stringify(board)).not.toContain('Incident details stay in BRAIN');
+    const cursor = board.tasks?.coverage.nextCursor;
+    expect(cursor).toBeTruthy();
+    expect((await computeResumeBoard(root, { ...options, cursor })).projectLesson).toBeUndefined();
+  });
+
+  it('omits absent lessons and never clips legacy rules into misleading directives', async () => {
+    expect((await computeResumeBoard(root, options)).projectLesson).toBeUndefined();
+    await add('O-legacy', 'Release ' + 'x'.repeat(200) + ' only when approved');
+    expect((await computeResumeBoard(root, options)).projectLesson).toEqual({
+      id: 'O-legacy',
+      rule: null,
+      _next: { fetch: 'cleo memory fetch O-legacy' },
+    });
+  });
+
+  it('warns without constructing a command from an untrusted imported identifier', async () => {
+    await add('O-3 && false', 'Never run this');
+    const board = await computeResumeBoard(root, options);
+    expect(board.projectLesson).toBeUndefined();
+    expect(board.warnings).toContain('Project lesson unavailable');
+    expect(JSON.stringify(board)).not.toContain('&& false');
+  });
+});
+
 describe('T15336 task cursor consistency', () => {
   const options = { state: 'proposed' as const, limit: 12, prs: false, mbx: false, gitPage: false };
   const stale = { code: 'E_CURSOR_STALE', fix: expect.stringMatching(/restart.*without.*cursor/i) };
