@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.47.0
+  version: 2.48.0
   tier: core
   install: harness
   covers:
@@ -33,15 +33,15 @@ instruction checks do not establish live Codex, Claude, or Kimi behavior.
 
 ## Asking the owner (HITL ask tool)
 
-Whenever you need the owner to answer, decide, approve or choose ANYTHING, use the ask
-tool (`AskUserQuestion` in Claude Code, or the provider equivalent listed in CAAMP's
-`PROVIDER_ASK_TOOLS`) with 2-4 concrete, selectable options, recommended first, each stating
-what happens and its trade-offs. Never ask inside a response or bury a question in prose.
+Decide routine choices yourself (merge order, fixes, scope splits, design, reviewers) with a decision tool: `ct-council`, `ct-consensus-voter`, a non-author review or the goal engine (`cleo goal`). Record the rationale (`cleo memory decision-store` or `cleo update <id> --note`) and proceed.
+Ask the owner ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; and owner-reserved items: force/takeOver grants (never self-issued), branch-protection or deploy bypasses, kind:human goal criteria that name the owner, and anything the owner explicitly reserved.
+For those, use the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent in CAAMP's `PROVIDER_ASK_TOOLS`)
+with 2-4 concrete, selectable options, recommended first, each stating what happens and its trade-offs. Never ask inside a response or bury a question in prose.
 Answer first in every reply: the first line is the result, answer or decision; then only the
 evidence the reader needs and what was skipped or unverified. No preamble, recap or routine
-status chatter: report only when done or when a decision is needed.
+status chatter: report only when done or when a closed-list decision is needed.
 
-- **Subagents never ask the human.** Return the question with its options to your
+- **Subagents never ask the human.** Return a closed-list question with its options to your
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
 - **No ask tool, or no answer yet:** park it with `cleo ask <taskId> --request '<that JSON>'` and

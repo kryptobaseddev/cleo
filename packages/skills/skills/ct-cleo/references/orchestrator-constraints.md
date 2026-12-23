@@ -11,7 +11,7 @@
 | ORC-005 | Context budget | Stay under 10K tokens |
 | ORC-006 | Max 3 files per agent | Scope limit per spawn |
 | ORC-007 | All work traced to Epic | No orphaned work |
-| ORC-008 | Zero architectural decisions | Must be pre-decided by HITL |
+| ORC-008 | Zero architectural decisions | Must be pre-decided in the plan or by a recorded decision (council, non-author review) |
 
 ## Spawn Pipeline
 

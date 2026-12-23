@@ -8,7 +8,7 @@ Executable workflows for typical orchestrator scenarios.
 ## Pattern: Starting Fresh Epic
 
 ```bash
-# 1. HITL creates epic
+# 1. Create the epic
 cleo add "Implement auth system" --type epic --size large --phase core
 
 # 2. Start orchestrator session

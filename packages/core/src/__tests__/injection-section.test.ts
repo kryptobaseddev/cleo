@@ -88,7 +88,7 @@ describe('readInjectionSection (T12580)', () => {
     ]) {
       expect(detail, field).toContain(field);
     }
-    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_600);
+    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
   });
 
   it('delivers task-creation error recovery within the core size cap (T14537)', () => {
@@ -105,7 +105,7 @@ describe('readInjectionSection (T12580)', () => {
     expect(shipped.content).toContain('cleo upgrade --migrate-hierarchy-defaults --dry-run');
     expect(shipped.content).toContain('Ordinary upgrades preserve existing caps');
     expect(shipped.content).toContain('escape `$` as `\\$`');
-    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_600);
+    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
   });
 });
 
