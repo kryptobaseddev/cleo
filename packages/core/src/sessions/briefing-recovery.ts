@@ -157,6 +157,7 @@ async function fitHandoff(
     workstreams,
     sessionsRead: value.sessionsRead,
     ...(value.superseded && { superseded: value.superseded }),
+    ...(value.cut && { cut: value.cut, full: fullView }),
     truncated: true,
     _truncated: true,
     _capped: marker,
@@ -245,7 +246,10 @@ export async function readBriefingRecoverySection(
   options: { full?: boolean; tokenBound?: number; scope?: string } = {},
 ): Promise<BriefingRecoveryRead> {
   const { computeBriefingRecoverySection } = await import('./briefing.js');
-  const value = await computeBriefingRecoverySection(projectRoot, section, options.scope);
+  const value =
+    options.full && section === 'projectHandoff'
+      ? await (await import('./handoff.js')).getProjectHandoff(projectRoot, undefined, true)
+      : await computeBriefingRecoverySection(projectRoot, section, options.scope);
   const fullCommand = briefingRecoveryCommand(section, { full: true, scope: options.scope });
   const bound = options.full ? null : (options.tokenBound ?? BRIEFING_RECOVERY_TOKEN_BOUND);
   if (value === null || value === undefined) {

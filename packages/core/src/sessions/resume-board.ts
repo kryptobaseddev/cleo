@@ -71,6 +71,7 @@ import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
+  handoffCuts,
   prioritizeHandoffs,
   readHandoffWindow,
   selectHandoffWorkstreams,
@@ -1899,14 +1900,9 @@ async function readContinuity(
     continuation: null,
   });
   const notes: ResumeSessionNote[] = [];
-  const activity = new Set<string>();
-  for (const { session, note, continuation, hint, recoveredActivity } of rows) {
+  const activity = new Map<string, ResumeSessionNote>();
+  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
     if (!note && !continuation && !hint) continue;
-    if (recoveredActivity) {
-      const key = JSON.stringify([session.name, continuation?.changedWork]);
-      if (activity.has(key)) continue;
-      activity.add(key);
-    }
     const entry: ResumeSessionNote = {
       ...marker(session),
       note,
@@ -1915,6 +1911,20 @@ async function readContinuity(
       ...(hint && !continuation?.nextActions.length && { nextAction: hint }),
       ...((hint || continuation?.nextActions.length) && { actionPrStatus: 'unknown' as const }),
     };
+    if (recoveredActivity) {
+      const key = JSON.stringify([
+        session.name,
+        continuation,
+        handoff?.nextSuggested,
+        handoff?.openBlockers,
+      ]);
+      const first = activity.get(key);
+      if (first) {
+        first.copies = (first.copies ?? 1) + 1;
+        continue;
+      }
+      activity.set(key, entry);
+    }
     notes.push(entry);
   }
   if (notes.length > 5) {
@@ -2532,6 +2542,7 @@ async function readResumeBoardSnapshot(
     RESUME_SECTION_LIMIT,
     'resume',
   );
+  const cut = handoffCuts(projectHandoff.workstreams, workstreams, projectHandoff.cut);
   const sections: ResumeBoard['sections'] = {
     ...(jobPreview?.total
       ? {
@@ -2592,6 +2603,7 @@ async function readResumeBoardSnapshot(
     continuity,
     projectHandoff: {
       ...projectHandoff,
+      ...(cut && { cut, truncated: true, full: sections.projectHandoff.full }),
       workstreams,
     },
     warnings,

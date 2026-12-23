@@ -404,6 +404,64 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(board.projectHandoff.truncated).toBe(true);
     });
 
+    it('protects the newest instruction from older holds without treating status prose as a hold', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 21; i++)
+        await accessor.upsertSingleSession(
+          closed(i, {
+            orphan: undefined,
+            continuation: { blockers: ['Wait ' + i] },
+          }),
+        );
+      await accessor.upsertSingleSession(
+        closed(21, { note: 'Done, no blockers', orphan: undefined }),
+      );
+      await accessor.upsertSingleSession(
+        closed(22, { note: 'Rerun the checks', orphan: undefined }),
+      );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      expect(board.continuity[0]?.note).toBe('Rerun the checks');
+      expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
+      expect(board.projectHandoff.full).toContain('--full');
+      expect(board.continuity.some((row) => row.note === 'Done, no blockers')).toBe(false);
+    });
+
+    it('keeps named epic activity and every earlier instruction available on a full read', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;
+      await accessor.upsertSingleSession(
+        closed(0, { note: 'HOLD: do not merge', orphan: undefined }, { scope }),
+      );
+      await accessor.upsertSingleSession(
+        closed(
+          1,
+          { continuation: { prHeads: ['unique head'] } },
+          { scope, agentIdentifier: 'worker' },
+        ),
+      );
+      await accessor.upsertSingleSession(
+        closed(2, { note: 'Rebase T5, rerun CI', orphan: undefined }),
+      );
+      for (let i = 3; i < 26; i++)
+        await accessor.upsertSingleSession(closed(i, { continuation: { prHeads: [String(i)] } }));
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const note of ['HOLD: do not merge', 'Rebase T5, rerun CI'])
+        expect(board.projectHandoff.workstreams).toContainEqual(expect.objectContaining({ note }));
+      const full = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
+      const all = JSON.parse(full.content!);
+      expect(all.history).toHaveLength(all.sessionsRead);
+      expect(all.history).toContainEqual(
+        expect.objectContaining({
+          sessionId: 'ses_event1',
+          continuation: expect.objectContaining({ prHeads: ['unique head'] }),
+        }),
+      );
+      expect(all.history).toContainEqual(
+        expect.objectContaining({ sessionId: 'ses_event0', note: 'HOLD: do not merge' }),
+      );
+    });
+
     it('reserves the newest written hold in a capped section before filling it with actions', async () => {
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 19; i++) {
@@ -496,7 +554,9 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(rows[0]).toMatchObject({ sessionId: 'ses_event25', recoveredActivity: true });
       expect(rows[1]).toMatchObject({ sessionId: 'ses_event0', continuation });
       const full = await readBriefingRecoverySection(root, 'projectHandoff', { full: true });
-      const history = JSON.parse(full.content!);
+      const { history: allRows, ...history } = JSON.parse(full.content!);
+      expect(allRows).toHaveLength(29);
+      expect(allRows[0].sessionId).toBe('ses_event25');
       expect(history).toMatchObject({ sessionsRead: 29, truncated: true });
       expect(history.workstreams).toHaveLength(20);
       expect(history.workstreams[0].sessionId).toBe('ses_event25');
@@ -507,6 +567,13 @@ describe('project handoff aggregated across sessions (T14958)', () => {
 
     it('retains separate holds and actions even when newer changes are all distinct', async () => {
       const accessor = await getTaskAccessor(root);
+      // The three shared setup notes are authored instructions. Isolate this
+      // case so the two remaining slots actually exercise distinct activity.
+      for (const id of ['ses_lead', 'ses_worker', 'ses_epic'])
+        await accessor.upsertSingleSession({
+          ...ended(id, '2026-01-01T00:01:00.000Z', { lastTask: null, note: '' }),
+          handoffJson: undefined,
+        });
       await accessor.upsertSingleSession(
         closed(0, { orphan: undefined, continuation: { blockers: ['Keep the hold'] } }),
       );

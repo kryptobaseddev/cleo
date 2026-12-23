@@ -528,6 +528,8 @@ export interface ResumeSessionNote {
   note: string | null;
   /** Legacy next action, only when there is no ordered list. */
   nextAction?: string;
+  /** Number of matching activity rows represented in this preview. */
+  copies?: number;
   /** Anonymous, claim-free activity recovered from the audit log. */
   recoveredActivity?: true;
   /** State of the PR named by the saved continuation, if checked. */
@@ -665,6 +667,8 @@ export interface ProjectHandoffWorkstream {
   actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
+  /** Number of matching activity rows represented in the compact preview. */
+  copies?: number;
   /** Anonymous, claim-free orphan activity inferred from the audit log. Repeated copies may share a preview. */
   recoveredActivity?: true;
   /** Suggested next tasks at the time. */
@@ -688,6 +692,12 @@ export interface ProjectHandoff {
   openBlockers: string[];
   /** Ended sessions with a handoff that were read. */
   sessionsRead: number;
+  /** Every original row in the inspected window, on explicit full reads only. */
+  history?: ProjectHandoffWorkstream[];
+  /** Omitted rows by evidence type within the inspected window. */
+  cut?: { holds: number; instructions: number; activity: number };
+  /** Fetch the unranked history of this window. */
+  full?: string;
   /** Sessions replaced within their workstream before applying the return limit. Absent when zero. */
   superseded?: number;
   /** True if older sessions exceed the read window or workstreams exceed the return limit. */
