@@ -285,6 +285,7 @@ describe('task/v1 durable operation results', () => {
         }),
       ),
     ).toMatchObject({ success: true, data: { tasks: [{ task: { id: 'T101' } }] } });
+    expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(2);
     await store.begin(pendingResult({ key: 'effect-done', grantJti: 'effect-done' }));
     await withTaskV1LedgerEffect('effect-done', () =>
       env.accessor.updateTaskFields(
@@ -295,7 +296,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 3,
+            expectedEpoch: 2,
           },
         },
       ),
@@ -307,8 +308,9 @@ describe('task/v1 durable operation results', () => {
       sessionId: 'ses-a',
       agentId: 'worker@host-a',
       mode: 'acquire',
-      expectedEpoch: 3,
+      expectedEpoch: 2,
     });
+    expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(3);
 
     await store.begin(pendingResult({ key: 'effect-block', grantJti: 'effect-block' }));
     await withTaskV1LedgerEffect('effect-block', () =>
@@ -320,7 +322,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 4,
+            expectedEpoch: 3,
           },
         },
       ),
@@ -342,7 +344,7 @@ describe('task/v1 durable operation results', () => {
             sessionId: 'ses-a',
             mode: 'release',
             now: new Date().toISOString(),
-            expectedEpoch: 4,
+            expectedEpoch: 3,
           },
         },
       ),
