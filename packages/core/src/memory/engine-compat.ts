@@ -701,6 +701,8 @@ export function rankAndCapFindHits(
   );
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const score = (hit: BrainCompactHit): number => {
+    if (hit.type === 'doc' && (hit.id === query.trim() || hit.replaces === query.trim()))
+      return words.length + 2;
     const title = hit.title.toLowerCase();
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
