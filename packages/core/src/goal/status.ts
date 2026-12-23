@@ -2,8 +2,9 @@
  * `cleo goal status` — the project's drafted goals, the CLEO tasks they serve,
  * and the live run (T13821).
  *
- * The live run comes only from `cleo-goal status --json` (versioned; an
- * unknown schema version is refused), never from the runtime's internal files.
+ * The live run comes only from what `cleo-goal status --json` reports, read
+ * in-process when the runtime exports it (versioned; an unknown schema version
+ * is refused), never from the runtime's internal files.
  * The drafted goals come from their `goal.yaml`, the contract CLEO writes.
  * Read-only.
  *
@@ -78,20 +79,20 @@ export function draftedGoals(projectRoot: string): GoalDraftEntry[] {
  * @returns The report, or the runtime's refusal.
  * @example
  * ```ts
- * const r = goalStatus({ taskId: 'T123' });
+ * const r = await goalStatus({ taskId: 'T123' });
  * if (r.success) r.data.live?.status; // the live run, when there is one
  * ```
  */
-export function goalStatus(
+export async function goalStatus(
   opts: {
     projectRoot?: string;
     taskId?: string;
     env?: Readonly<Record<string, string | undefined>>;
   } = {},
-): EngineResult<GoalStatusReport> {
+): Promise<EngineResult<GoalStatusReport>> {
   const root = opts.projectRoot ?? getProjectRoot();
   const goals = draftedGoals(root).filter((g) => !opts.taskId || g.tasks.includes(opts.taskId));
-  const live = readGoalStatus(root, opts.env);
+  const live = await readGoalStatus(root, opts.env);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
     return engineSuccess({

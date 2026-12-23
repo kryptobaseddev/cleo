@@ -693,9 +693,29 @@ async function hasLocalCredential(
   }
 }
 
-/** A summary with no remote facts. */
-function emptySummary(local: CloudStatusLocal): CloudStatusSummary {
+/** Preserve local settings even when the server cannot confirm either replica. */
+function syncSummary(
+  sync: CloudStatusSync | undefined,
+  global?: CloudStatusGlobalStore,
+  deviceId?: string | null,
+): NonNullable<CloudStatusSummary['sync']> {
+  const attached = global?.supported ? global.attached : null;
+  const mine = attached ? global?.deviceSync?.filter((r) => r.deviceId === deviceId) : undefined;
   return {
+    projectFlags: sync?.streams.find((s) => s.scope === 'project')?.flags ?? null,
+    globalFlags: sync?.streams.find((s) => s.scope === 'global')?.flags ?? null,
+    globalAttached: attached,
+    globalLastSyncAt: mine?.length === 1 ? mine[0]!.lastSyncAt : null,
+  };
+}
+
+/** A summary with no remote facts. */
+function emptySummary(
+  local: CloudStatusLocal,
+  sync: CloudStatusSync | undefined,
+): CloudStatusSummary {
+  return {
+    sync: syncSummary(sync),
     signedIn: local.signedIn,
     registered: false,
     profile: local.profile,
@@ -928,6 +948,8 @@ function summaryOf(
   local: CloudStatusLocal,
   project: NexusCloudProject | null,
   isLocal: boolean,
+  sync: CloudStatusSync | undefined,
+  global: CloudStatusGlobalStore,
 ): CloudStatusSummary {
   const ok = (id: NexusCloudStatusCheck['id']): boolean =>
     remote.checks.some((c) => c.id === id && c.ok);
@@ -941,6 +963,7 @@ function summaryOf(
     devices: remote.stream?.devices.active ?? 0,
     lastPresenceAt: remote.replica?.presenceAt ?? null,
     lastSyncAt: remote.replica?.lastSyncAt ?? null,
+    sync: syncSummary(sync, global, local.nexusDeviceId),
     headSeq: remote.stream?.headSeq ?? null,
     openConflicts: remote.stream?.openConflicts ?? null,
   };
@@ -1014,7 +1037,7 @@ export async function getNexusCloudStatus(
   };
   const notSignedIn = (): CloudStatusResult => ({
     verdict: 'not-signed-in',
-    summary: emptySummary(local),
+    summary: emptySummary(local, sync),
     local,
     remote: null,
     ...withSync,
@@ -1075,7 +1098,7 @@ export async function getNexusCloudStatus(
     }
     return {
       verdict,
-      summary: summaryOf(remote, local, project, isLocal),
+      summary: summaryOf(remote, local, project, isLocal, sync, global),
       local,
       remote,
       global,
@@ -1094,7 +1117,7 @@ export async function getNexusCloudStatus(
     if (err instanceof NexusAccountError && err.code === 'E_NEXUS_UNREACHABLE') {
       throw new NexusCloudOfflineError(
         err.message,
-        { local, summary: emptySummary(local), warnings, ...withSync },
+        { local, summary: emptySummary(local, sync), warnings, ...withSync },
         err.fix,
       );
     }

@@ -351,10 +351,12 @@ export interface ResumeTask {
   type: TaskType | null;
   /** Priority. */
   priority: TaskPriority;
-  /** Stored (derived) status. */
+  /** Lease-derived task status. Can remain active after its session ends. */
   status: TaskStatus;
-  /** Its state class. */
+  /** Board column, including holder state. Use this when reconciling summary.open. */
   stateClass: ResumeStateClass;
+  /** Same reason as the restart preview, including paused rows beyond its limit. */
+  pauseReason?: ResumeRespawn['reason'];
   /** Parent task. */
   parentId: string | null;
   /** Nearest epic ancestor. */
@@ -516,6 +518,10 @@ export type ActionPrStatus = 'unknown' | 'verified-open' | 'merged' | 'closed';
 
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
+  /** Source scope, independent of the session's display key. */
+  epicId?: string;
+  /** Last focused task, if known. */
+  lastTask?: string;
   /** Session id. */
   id: string;
   /** Session name. */
@@ -526,6 +532,12 @@ export interface ResumeSessionNote {
   endedAt: string | null;
   /** Its handoff note, when one was written. */
   note: string | null;
+  /** Legacy next action, only when there is no ordered list. */
+  nextAction?: string;
+  /** Number of matching activity rows represented in this preview. */
+  copies?: number;
+  /** Anonymous, claim-free activity recovered from the audit log. */
+  recoveredActivity?: true;
   /** State of the PR named by the saved continuation, if checked. */
   actionPrStatus?: ActionPrStatus;
   /** Its structured continuation (T14959), when one was recorded. */
@@ -640,6 +652,8 @@ export interface ImplicitSessionStart {
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
+  /** Retained even when another session holds the epic display key. */
+  epicId?: string;
   /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
   key: string;
   /** Session that wrote this handoff. */
@@ -661,6 +675,10 @@ export interface ProjectHandoffWorkstream {
   actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */
   continuation?: SessionContinuation;
+  /** Number of matching activity rows represented in the compact preview. */
+  copies?: number;
+  /** Anonymous, claim-free orphan activity inferred from the audit log. Repeated copies may share a preview. */
+  recoveredActivity?: true;
   /** Suggested next tasks at the time. */
   nextSuggested: string[];
   /** Tasks with blockers at the time. */
@@ -682,6 +700,14 @@ export interface ProjectHandoff {
   openBlockers: string[];
   /** Ended sessions with a handoff that were read. */
   sessionsRead: number;
+  /** Every original row in the inspected window, on explicit full reads only. */
+  history?: ProjectHandoffWorkstream[];
+  /** Omitted rows by evidence type within the inspected window. */
+  cut?: { holds: number; instructions: number; activity: number };
+  /** Fetch the unranked history of this window. */
+  full?: string;
+  /** Sessions replaced within their workstream before applying the return limit. Absent when zero. */
+  superseded?: number;
   /** True if older sessions exceed the read window or workstreams exceed the return limit. */
   truncated: boolean;
 }
@@ -693,8 +719,8 @@ export interface ProjectHandoff {
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
  * checkpoint. These are local observations only. Recheck before use and
- * verify live authority, holds and PR status separately. When a linked
- * checkpoint would exceed the lead board budget, the continuation root
+ * verify live authority, holds and PR status separately. On a compact read
+ * or when a linked checkpoint exceeds the budget, the continuation root
  * can carry noteParts instead of a duplicate note. Its jsonPointer is
  * /handoff/data within the board. The exact note is the prefix followed
  * by JSON.stringify(board.handoff.data) and the suffix.
@@ -784,6 +810,13 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
+/** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
+export interface ResumeLeadRead {
+  cli: 'cleo session board --lead';
+  mcp: 'cleo_session_board';
+  params: { lead: true };
+}
+
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
   /** Optional declaration diagnostics, separate from reference diagnostics. */
@@ -803,6 +836,12 @@ export interface ResumeProjectAnchors {
   conflicts: 'unassessed';
   /** At most eight roots, read independently of the selected task page. */
   roots: ResumeProjectAnchorResolution[];
+  /** Passive project read, including when the continuation contains only historical prose. */
+  leadRead?: ResumeLeadRead & {
+    /** Discovery alone never delegates the role or verifies a proposed action. */
+    transferAuthorized: false;
+    actionVerified: false;
+  };
   /** Pinned latest nonblank notes on other task roots, in declaration order. No note bodies. */
   rootNotes?: {
     /** Pass each params object directly to this tool. The continuation has its own fetch. */
@@ -821,16 +860,16 @@ export interface ResumeProjectAnchors {
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
     latestNote?: ResumeIntentEntry & {
+      /** Declared roots with strictly later stamped notes, in declaration order.
+       * Review them before acting. This is not a supersession or authority decision.
+       * For an unstructured continuation, text then points to the passive read. */
+      newerRootTaskIds?: readonly string[];
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
-      lead?: {
-        cli: 'cleo session board --lead';
-        mcp: 'cleo_session_board';
-        params: { lead: true };
-      };
+      lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
       fetch: {
         /** History length when the preview was read, including blank entries. */
@@ -854,7 +893,7 @@ export interface ResumeSummary {
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
-  /** Every task in the store per stored status (archived included), uncapped. */
+  /** Every task by lease-derived status (archived included), uncapped. */
   totals: Partial<Record<TaskStatus, number>> & { all: number };
   /** Every open task per state class, uncapped. */
   open: ResumeStateCounts;
@@ -950,8 +989,47 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
 export interface ResumeBoard {
   /** When it was computed. */
   generatedAt: string;
+  /** First page only. Latest current project lesson, for review alongside the cited evidence. */
+  projectLesson?: {
+    id: string;
+    /** A legacy title that cannot be shown intact requires a fetch. */
+    rule: string | null;
+    _next: { fetch: string };
+  };
   /** Whole-board counts. */
   summary: ResumeSummary;
+  /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
+  mail?: {
+    /** Project member work, with separate private counts when available. */
+    backlog:
+      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'available';
+          deliveries: number;
+          messages: number;
+          urgent: number;
+          unknownScope: number;
+          /** Pending digest watermark coverage, visible only to a held lead. */
+          digestCovered: number | null;
+          /** Null for an older AgentMBX or a caller outside the held lead scope. */
+          lead: {
+            /** Unopened original office mail. */
+            officeUnread: number;
+            /** Unopened forwarded or transferred office copies. */
+            forwardedUnread: number;
+            /** Unresolved member deliveries to confirmed offline recipients, including opened mail. */
+            stranded: number;
+            /** Urgent subset of stranded deliveries. */
+            strandedUrgent: number;
+            /** Deliveries with uncertain or unchecked holders. Stranded counts are lower bounds. */
+            unknownHolder: number;
+          } | null;
+        };
+    /** Read-only next steps for the current identity. */
+    cli: string;
+    mcp: string;
+    order: readonly string[];
+  };
   /** Open tasks, grouped by state class in this order, paged. */
   tasks: { coverage: ResumeCoverage; items: ResumeTask[] };
   /** Epic rollups, most open work first. Follow coverage.nextCursor independently of tasks. */

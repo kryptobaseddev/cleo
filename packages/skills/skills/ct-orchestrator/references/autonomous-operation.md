@@ -44,7 +44,7 @@ Use this protocol block when operating autonomously:
 - Skipping manifest verification between spawns
 - Continuing past 80% context
 - Spawning out of dependency wave order
-- Making architectural decisions without HITL
+- Making architectural decisions without a decision tool and a recorded rationale
 ```
 
 ## Common Corrections
@@ -63,33 +63,17 @@ Use this protocol block when operating autonomously:
 ### Should I Continue Autonomously?
 
 ```
-┌─────────────────────────────────────────────┐
-│ Is this an architectural decision?          │
-└─────────────────────┬───────────────────────┘
-                      │
-          ┌───────────┴───────────┐
-          │ YES                   │ NO
-          ▼                       ▼
-    ┌───────────┐         ┌─────────────────────────┐
-    │ STOP      │         │ Is context >= 80%?      │
-    │ HITL Gate │         └───────────┬─────────────┘
-    └───────────┘                     │
-                          ┌───────────┴───────────┐
-                          │ YES                   │ NO
-                          ▼                       ▼
-                    ┌───────────┐         ┌─────────────────────┐
-                    │ Generate  │         │ Are all dependencies│
-                    │ Handoff   │         │ in wave resolved?   │
-                    └───────────┘         └───────────┬─────────┘
-                                                      │
-                                          ┌───────────┴───────────┐
-                                          │ YES                   │ NO
-                                          ▼                       ▼
-                                    ┌───────────┐         ┌───────────┐
-                                    │ CONTINUE  │         │ WAIT for  │
-                                    │ Spawn next│         │ blocking  │
-                                    └───────────┘         │ tasks     │
-                                                          └───────────┘
+Is this on the closed list (see Requires HITL)?
+├─ YES → HITL gate: ask through the ask tool, or park it with `cleo ask`;
+│        continue other ready tasks
+└─ NO  → Decide it yourself, architecture included: use a decision tool
+         (council, consensus vote, non-author review, goal engine),
+         record the rationale, then:
+         Is context >= 80%?
+         ├─ YES → Stop at a commit (no handoff doc)
+         └─ NO  → Are all dependencies in the wave resolved?
+                  ├─ YES → CONTINUE: spawn next
+                  └─ NO  → Wait for the blocking tasks
 ```
 
 ### When to Stop?
@@ -98,7 +82,7 @@ Use this protocol block when operating autonomously:
 STOP CONDITIONS (stop at a commit if ANY):
 ├─ Context usage >= 80%
 ├─ User requests stop
-├─ HITL gate reached (architectural decision)
+├─ HITL gate reached (closed-list item) and no other task is ready
 ├─ Wave boundary AND user requested pause
 ├─ Unrecoverable error
 └─ Scope complete (all tasks done)
@@ -122,7 +106,7 @@ cleo orchestrate next <epic_id>
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| 64 | EXIT_AUTONOMOUS_BOUNDARY | HITL gate reached | Wait for human decision |
+| 64 | EXIT_AUTONOMOUS_BOUNDARY | HITL gate reached (closed-list item) | Park it with `cleo ask`; continue other ready tasks |
 | 65 | EXIT_HANDOFF_REQUIRED | Must stop (context limit) | Stop at a commit; no handoff doc (`cleo resume` derives intent) |
 | 66 | EXIT_RESUME_FAILED | Resume failed | Run `cleo resume` and check its warnings |
 | 67 | EXIT_CONCURRENT_SESSION | Scope conflict | Wait or use different scope |
@@ -136,17 +120,25 @@ cleo orchestrate next <epic_id>
 - Manifest writing and status updates
 - Spawning subagents in wave order
 - Creating followup tasks for partial/blocked
+- Retries and blocked work: decide, re-plan or park, and record why
 - Small scope adjustments within epic
+- Architectural decisions, breaking changes, scope expansion, cross-epic work and new
+  epics, once decided with a decision tool (`ct-council`, `ct-consensus-voter`,
+  non-author review, goal engine) and the rationale is recorded
 
 ### Requires HITL
 
-- Architectural decisions
-- Scope expansion beyond epic
-- Force/destructive operations
-- Breaking changes
-- Cross-epic work
-- New epic creation
-- Git push to main/master
+Ask the owner ONLY for this closed list, through the ask tool:
+
+- money or spend;
+- irreversible harm or data loss on ANY data, the owner's own included (force or
+  destructive operations, deletions without a backup, public posts as the owner);
+- secrets or credentials;
+- owner-reserved items: force/takeOver grants (never self-issued), branch-protection or
+  deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
+  explicitly reserved.
+
+Never push to main/master directly, with or without HITL: open a PR.
 
 ## Stopping Mid-Epic
 

@@ -98,7 +98,8 @@ export interface LeadBinaries {
  * applies under `--setting-sources ""`):
  *
  * - `SessionStart` deletes the MCP config file: Claude Code has read it, and
- *   it may hold the mbx server's env secrets.
+ *   it may hold the mbx server's env secrets. It then requests passive lead
+ *   evidence from the resolved Cleo binary before the first response.
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
  *   session (releasing its epic claim) and releases the lead mailbox held
  *   for this session. A lead killed before its hooks run is reaped by the
@@ -114,8 +115,14 @@ export function leadSessionSettings(input: {
   readonly sessionId?: string;
   readonly binaries: LeadBinaries;
 }): string {
+  const start = [`rm -f ${shellQuote(input.mcpFile)}`];
   const end = [`rm -rf ${shellQuote(input.dir)}`];
   if (input.binaries.cleo) {
+    // No project settings are loaded by the restricted lead. Explicitly
+    // request the native advisory read after removing the temporary MCP file.
+    start.push(
+      `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook run --source agent --provider claude-code --event SessionStart`,
+    );
     end.push(`${shellQuote(input.binaries.cleo)} session end --note 'lead exited'`);
   }
   if (input.binaries.agentmbx && input.sessionId !== undefined) {
@@ -126,7 +133,7 @@ export function leadSessionSettings(input: {
   const hook = (command: string) => [{ hooks: [{ type: 'command', command }] }];
   return JSON.stringify({
     hooks: {
-      SessionStart: hook(`rm -f ${shellQuote(input.mcpFile)}`),
+      SessionStart: hook(start.join(' && ')),
       SessionEnd: hook(`${end.join('; ')}; true`),
     },
   });

@@ -6,6 +6,7 @@ import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
@@ -14,7 +15,7 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
@@ -30,6 +31,9 @@ async function checkRecovery(kind: 'pr' | 'task') {
           CLEO_SESSION_ID: sessionId,
           CLEO_HOME: home,
           CLEO_WARM: '0',
+          // The isolated CLI has no Vitest environment. Finish the real
+          // snapshot before releasing the project it writes to.
+          CLEO_SESSION_END_SNAPSHOT: 'inline',
           CLEO_DISABLE_AUTO_SYNC: '1',
           CLEO_STEWARD_UNIT_DISABLE: '1',
           CLEO_DAEMON_DISABLE: '1',
@@ -101,7 +105,7 @@ async function checkRecovery(kind: 'pr' | 'task') {
       JSON.stringify({ openPRs: kind === 'pr' ? [{ number, head, receiptId }] : [] }),
     );
     await save('T801', kind === 'pr' ? JSON.stringify({ leadHandoff }) : 'Earlier continuation');
-    if (kind === 'task') await save('T803', 'Independent work');
+    if (kind !== 'pr') await save('T803', 'Independent work');
     await awaitBackgroundOps();
     await closeAllDatabases();
 
@@ -116,7 +120,7 @@ async function checkRecovery(kind: 'pr' | 'task') {
             savedNextAction: leadHandoff.savedNextAction,
             blockers: leadHandoff.blockers,
           };
-    if (kind === 'task') {
+    if (kind !== 'pr') {
       const writer = cli(['session', 'start', '--name', 'Writer', '--agent', 'writer']) as Session;
       cli(
         [
@@ -140,17 +144,42 @@ async function checkRecovery(kind: 'pr' | 'task') {
       sessionId: other.id,
       ended: true,
     });
+    await (await getBrainAccessor(root)).addObservation({
+      id: 'O-resume',
+      type: 'lesson',
+      title: 'Verify holds before resuming',
+      narrative: 'Private incident history',
+      sourceType: 'manual',
+      createdAt: updatedAt,
+    });
     const board = cli(['resume', '--no-mbx', '--no-prs', '--no-git-page']) as ResumeBoard;
+    expect(board.projectLesson).toEqual({
+      id: 'O-resume',
+      rule: 'Verify holds before resuming',
+      _next: { fetch: 'cleo memory fetch O-resume' },
+    });
     const route = board.summary.projectAnchors.continuation?.latestNote?.lead;
     if (!route) throw Error('Startup omitted the passive lead read');
     const direct = cli([...route.cli.split(' ').slice(1), '--no-mbx']);
     const gateway = createGatewayHandler({
       handlers: new Map([['session', new SessionHandler()]]),
     });
-    const read = async (cursor?: string) => {
+    const initial = await callTool(gateway, 'cleo_session_board', {
+      mbx: false,
+      prs: false,
+      gitPage: false,
+      compact: true,
+    });
+    expect(JSON.parse(initial.content[0]!.text)).toMatchObject({
+      success: true,
+      data: { projectLesson: board.projectLesson },
+    });
+    expect(initial.content[0]!.text).not.toContain('Private incident history');
+    const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,
         mbx: false,
+        ...(compact && { compact: true }),
         ...(cursor && { cursor }),
       });
       const envelope = JSON.parse(reply.content[0]!.text);
@@ -158,36 +187,104 @@ async function checkRecovery(kind: 'pr' | 'task') {
       return envelope;
     };
     const first = await read();
+    const leadTransfer = { authorized: false, reason: expect.stringContaining('cannot assume') };
     expect(first).toMatchObject({
       success: true,
-      data: { authority: 'evidence-only', handoff: { success: true, data: expected } },
+      data: {
+        leadTransfer,
+        authority: 'evidence-only',
+        handoff: { success: true, data: expected },
+      },
     });
     const cursor = first.data.recheckCursor;
     expect(cursor).toMatch(/^lead\./);
     expect(direct).toMatchObject({
+      leadTransfer: first.data.leadTransfer,
       authority: 'evidence-only',
       handoff: first.data.handoff,
       recheckCursor: cursor,
     });
-    expect(await read(cursor)).toMatchObject({
+    const unchanged = {
+      unchanged: true,
+      leadTransfer: first.data.leadTransfer,
+      authority: 'evidence-only',
+    };
+    expect(await read(cursor)).toMatchObject({ success: true, data: unchanged });
+    const compact = await read(undefined, true);
+    expect(compact).toMatchObject({
       success: true,
-      data: { unchanged: true, authority: 'evidence-only' },
+      data: { leadTransfer, handoff: first.data.handoff, authority: 'evidence-only' },
     });
-    if (kind === 'task') {
+    const [shared, ...others] = compact.data.roots;
+    expect(shared.note).toBeUndefined();
+    expect(shared.noteParts.jsonPointer).toBe('/handoff/data');
+    const { prefix, suffix } = shared.noteParts;
+    expect(prefix + JSON.stringify(compact.data.handoff.data) + suffix).toBe(
+      first.data.roots[0].note,
+    );
+    expect(others).toEqual(first.data.roots.slice(1));
+    expect(Buffer.byteLength(JSON.stringify(compact.data))).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(first.data)),
+    );
+    const compactCli = [...route.cli.split(' ').slice(1), '--no-mbx', '--compact'];
+    expect(cli(compactCli)).toMatchObject(compact.data);
+    const compactCursor = compact.data.recheckCursor;
+    expect(compactCursor).toMatch(/^lead\./);
+    expect(compactCursor).not.toBe(cursor);
+    expect(await read(compactCursor, true)).toMatchObject({ success: true, data: unchanged });
+    expect(await read(cursor, true)).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--compact') },
+    });
+    expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--cursor', cursor])).toMatchObject(
+      unchanged,
+    );
+    const hold = 'Pause release until a second reviewer confirms the receipt.';
+    if (kind !== 'pr') {
       const editor = cli(['session', 'start', '--name', 'Later', '--agent', 'editor']) as Session;
-      cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
+      if (kind === 'prose') cli(['update', 'T801', '--note', hold], editor.id);
+      else cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
       cli(['session', 'end', '--session', editor.id]);
-      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
-        handoff: { success: false },
-      });
     } else await save('T802', JSON.stringify({ openPRs: [] }));
     expect(await read(cursor)).toMatchObject({
       success: false,
       error: { code: 'E_CURSOR_STALE' },
     });
     const changed = await read();
+    expect(await read(compactCursor, true)).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE' },
+    });
+    expect((await read(undefined, true)).data).toEqual(changed.data);
     expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
     expect(changed.data.handoff).not.toHaveProperty('data');
+    if (kind !== 'pr') {
+      expect(changed.data.leadTransfer.authorized).toBe(false);
+      if (kind === 'prose') {
+        // A later objection invalidates the action. Only the historical evidence survives.
+        expect(changed.data.recheckCursor).toBeNull();
+        expect(changed.data.handoff.error.message).toContain('Invalidated by newer notes');
+        expect(changed.data.roots[0]).toMatchObject({
+          id: 'T801',
+          note: expect.stringContaining(hold),
+          history: {
+            historicalCheckpoint: first.data.roots[0].note,
+            interveningNotes: [],
+            params: { taskId: 'T801', recentNotes: 2, beforeNote: 3 },
+          },
+        });
+      } else {
+        expect(changed.data.recheckCursor).toMatch(/^lead\./);
+        expect(changed.data.recheckCursor).not.toBe(cursor);
+      }
+      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
+        leadTransfer: changed.data.leadTransfer,
+        authority: 'evidence-only',
+        handoff: changed.data.handoff,
+        roots: changed.data.roots,
+        recheckCursor: changed.data.recheckCursor,
+      });
+    }
   } finally {
     await awaitBackgroundOps();
     await closeAllDatabases();
@@ -204,5 +301,10 @@ it(
 it(
   'T15512 rechecks a task checkpoint after the writer and another worker exit',
   () => checkRecovery('task'),
+  90000,
+);
+it(
+  'T15571 preserves a newer plain-text hold and refuses the older checkpoint in CLI and MCP',
+  () => checkRecovery('prose'),
   90000,
 );

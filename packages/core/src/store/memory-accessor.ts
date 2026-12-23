@@ -1744,6 +1744,10 @@ export interface GlobalDecisionInsert {
   confirmationState: string;
   decidedBy: string;
   createdAt: string;
+  /** Bound CLEO session of the recording call, or null (T15597). */
+  recorderSessionId: string | null;
+  /** `CLEO_AGENT_ID` of the recording call, or null (T15597). */
+  recorderAgentId: string | null;
 }
 
 /**
@@ -1882,10 +1886,11 @@ export async function addGlobalDecision(row: GlobalDecisionInsert): Promise<stri
       .prepare(
         `INSERT INTO main.brain_decisions
            (id, type, decision, rationale, confidence, outcome, alternatives_json,
-            adr_path, confirmation_state, decided_by, created_at)
+            adr_path, confirmation_state, decided_by, created_at,
+            recorder_session_id, recorder_agent_id)
          VALUES ('D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(id, 2) AS INTEGER))
                    FROM main.brain_decisions WHERE id GLOB 'D[0-9]*'), 0) + 1),
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
       )
       .get(
@@ -1899,6 +1904,8 @@ export async function addGlobalDecision(row: GlobalDecisionInsert): Promise<stri
         row.confirmationState,
         row.decidedBy,
         row.createdAt,
+        row.recorderSessionId,
+        row.recorderAgentId,
       ) as { id: string };
     return inserted.id;
   });

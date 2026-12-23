@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/monorepo",
-  "version": "2026.12.18",
+  "version": "2026.12.19",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.30.0",
@@ -101,6 +101,10 @@
       "tree-sitter-typescript"
     ],
     "overrides": {
+      "@cleocode/goal>@cleocode/core": "-",
+      "@cleocode/goal>@opentui/solid": "-",
+      "@cleocode/goal>solid-js": "-",
+      "@cleocode/goal>yaml": "-",
       "path-to-regexp": ">=8.4.2",
       "brace-expansion": ">=2.0.3",
       "picomatch": ">=4.0.4",

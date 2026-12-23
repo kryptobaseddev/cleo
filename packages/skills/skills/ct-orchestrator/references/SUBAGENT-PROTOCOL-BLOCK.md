@@ -26,7 +26,7 @@ OUTPUT:
    blocker: none when complete; required when partial/blocked. One proof: line per item; with none, `cleo done --report` refuses the report.
    Append or readback failed → `<Type> blocked. manifest:none` + `blocker: manifest append failed`. Never claim an entry you did not read back.
 
-HITL: never ask the human. Return `<Type> blocked. manifest:<entryId>` + blocker: with {question, options[{label,description}], recommended} in the manifest; the orchestrator asks via the ask tool.
+HITL: never ask the human. Decide routine choices yourself and record why. ONLY for money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; or owner-reserved items (force/takeOver grants, never self-issued; branch-protection or deploy bypasses; kind:human goal criteria that name the owner; anything the owner explicitly reserved): return `<Type> blocked. manifest:<entryId>` + blocker: with {question, options[{label,description}], recommended} in the manifest; the orchestrator asks via the ask tool.
 ````
 
 ## Usage

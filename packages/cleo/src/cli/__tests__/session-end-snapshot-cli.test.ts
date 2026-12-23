@@ -234,6 +234,31 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 90_000);
 
+  it('T14963 discloses a truncated action in the session end receipt', () => {
+    const id = startSession('long-action');
+    const end = cli(['session', 'end', '--next-action', 'x'.repeat(600)], {
+      CLEO_SESSION_ID: id,
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    });
+    expect(end.json.data).toMatchObject({
+      ended: true,
+      nextActionTruncation: {
+        truncated: true,
+        step: 1,
+        originalChars: 600,
+        limit: 500,
+        count: 1,
+        warning: expect.stringContaining('600'),
+      },
+    });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: {
+        nextActionChars: 500,
+        nextActionTruncation: { truncated: true, count: 1, originalChars: 600 },
+      },
+    });
+  }, 60_000);
+
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');
     // Someone else holds the snapshot lock: an in-process snapshot would
@@ -326,10 +351,23 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(seeded.success, JSON.stringify(seeded)).toBe(true);
     const note = 'Review the published change. ' + '历史记录。'.repeat(440);
     const next = 'Check queue';
+    const later = 'Report queue state';
     const wait = 'Wait for independent review';
-    const end = cli(['session', 'end', '--note', note, '--next-action', next, '--blocker', wait], {
-      CLEO_SESSION_ID: owner,
-    });
+    const end = cli(
+      [
+        'session',
+        'end',
+        '--note',
+        note,
+        '--next-action',
+        next,
+        '--next-action',
+        later,
+        '--blocker',
+        wait,
+      ],
+      { CLEO_SESSION_ID: owner },
+    );
     expect(end.json.data?.ended).toBe(true);
     const fresh = join(sandbox, 'new-home');
     mkdirSync(fresh);
@@ -339,13 +377,17 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(incoming.json.data?.id).not.toBe(owner);
     const handoff = {
       note: expect.stringMatching(/^Review the published change/),
-      continuation: { nextActions: [next], blockers: [wait] },
+      nextAction: next,
+      continuation: { nextActions: [next, later], blockers: [wait] },
     };
     expect(incoming.json.data).toMatchObject({ briefing: { lastSession: { handoff } } });
     const brief = cli(['briefing']).json.data;
     expect(brief).toMatchObject({ lastSession: { handoff }, _truncated: true });
     expect(Object.keys(brief ?? {}).slice(0, 2)).toEqual(['resume', 'lastSession']);
     const full = cli(['briefing', '--full']).json.data as Record<string, unknown>;
+    expect(full['lastSession']).toMatchObject({
+      handoff: { ...handoff, nextActionChars: next.length },
+    });
     expect(full['resume']).toMatchObject({ totals: { all: tasks.length + 1 } });
     expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(8192);
     const commands = withheldRecoveryCommands({ _withheld: { currentGuidance: 1024 } }, 'global');

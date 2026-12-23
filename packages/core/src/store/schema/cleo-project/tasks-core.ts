@@ -675,6 +675,14 @@ export const tasksSessions = sqliteTable(
     index('idx_tasks_sessions_started_at').on(table.startedAt),
     index('idx_tasks_sessions_status_started_at').on(table.status, table.startedAt),
     index('idx_tasks_sessions_status_ended_at').on(table.status, table.endedAt, table.id),
+    index('idx_tasks_sessions_orphan_window')
+      .on(
+        table.status,
+        table.endedAt,
+        table.id,
+        sql`substr(cast(${table.handoffJson} as blob), -512)`,
+      )
+      .where(sql`${table.handoffJson} glob '*"[oO][rR][pP][hH][aA][nN]":{*'`),
     index('idx_tasks_sessions_agent_handle').on(table.agentHandle),
     index('idx_tasks_sessions_scope_kind_id').on(table.scopeKind, table.scopeId),
     uniqueIndex('uq_tasks_sessions_uid').on(table.uid),

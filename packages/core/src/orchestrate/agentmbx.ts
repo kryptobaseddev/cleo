@@ -298,6 +298,7 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
         killSignal:
           args[0] === 'search' ||
           args[0] === 'status' ||
+          (args[0] === 'inbox' && args[1] === '--backlog') ||
           (args[0] === 'lead' && args[1] === 'state')
             ? 'SIGKILL'
             : 'SIGTERM',
@@ -749,6 +750,8 @@ export const STUCK_AGENT_QUIET_MINUTES = 30;
 
 /** A live agent that looks stuck: its session holds the mailbox but does not act (T14924). */
 export interface MbxStuckAgent {
+  /** Reported idle by the identity inventory. Only explicit wake evidence qualifies. */
+  idle?: true;
   /** Mailbox name. */
   name: string;
   /** Harness of the holder, e.g. `claude-code`, `codex`. */
@@ -800,25 +803,25 @@ function quietMinutesOf(row: Record<string, unknown> | null, now: Date): number 
 /**
  * Failed wakes per local live agent from the `agentmbx agents` roster
  * (tab-separated; 0.5.66+ appends "N woken work message(s) untaken" to the
- * reason column of a live row whose session was woken but never read its mail).
+ * reason column when a live or idle session was woken but never read its mail).
  */
 function failedWakesByName(stdout: string, host: string): Map<string, number> {
   const out = new Map<string, number>();
   for (const line of stdout.split('\n')) {
     const cols = line.split('\t');
-    if (cols.length < 7 || cols[1] !== 'live') continue;
+    if (cols.length < 7 || (cols[1] !== 'live' && cols[1] !== 'idle')) continue;
     const [name, at] = (cols[0] ?? '').split('@');
     if (!name || at !== host) continue;
-    const m = /(\d+) woken work message\(s\) untaken/.exec(cols.slice(6).join('\t'));
-    if (m) out.set(name, Number(m[1]));
+    const m = /(?:^|; )(\d+) woken work message\(s\) untaken\b/.exec(cols.at(-1) ?? '');
+    if (m && Number.isSafeInteger(Number(m[1]))) out.set(name, Number(m[1]));
   }
   return out;
 }
 
 /**
- * Live agents of a project that look stuck (T14924): the mailbox is held by a
+ * Agents of a project that look stuck (T14924): the mailbox is held by a
  * live session (state `held`) that has unacked mail and no activity for
- * `quietMinutes`, or whose session was woken for work mail it never took up.
+ * `quietMinutes`, or a live or idle holder was woken for work it never took up.
  * A failed wake counts on its own: the process lives, the session does not
  * act. Read-only (`identity list --all --json` and `agents`); never throws.
  *
@@ -829,7 +832,7 @@ function failedWakesByName(stdout: string, host: string): Map<string, number> {
 export async function listStuckAgents(
   projectRoot: string,
   options: StuckAgentOptions = {},
-): Promise<MbxOutcome<MbxStuckAgent[]>> {
+): Promise<MbxOutcome<MbxStuckAgent[]> & { partial?: true }> {
   const run = runnerOf(options.runner);
   const threshold = options.quietMinutes ?? STUCK_AGENT_QUIET_MINUTES;
   const now = options.now ?? new Date();
@@ -850,7 +853,12 @@ export async function listStuckAgents(
   const wakes = roster.exitCode === 0 ? failedWakesByName(roster.stdout, str(root, 'host')) : null;
   const value: MbxStuckAgent[] = [];
   for (const row of rows.map(asRecord)) {
-    if (row?.['state'] !== 'held' || row?.['registered'] !== true || row?.['retired'] === true) {
+    const idle = row?.['state'] === 'idle';
+    if (
+      (!idle && row?.['state'] !== 'held') ||
+      row?.['registered'] !== true ||
+      row?.['retired'] === true
+    ) {
       continue;
     }
     const name = str(row, 'name');
@@ -860,11 +868,18 @@ export async function listStuckAgents(
     const unackedMail = typeof unread === 'number' ? unread : 0;
     const quietMinutes = quietMinutesOf(row, now);
     const failedWakes = wakes ? (wakes.get(name) ?? 0) : null;
-    const quiet = unackedMail > 0 && quietMinutes !== null && quietMinutes >= threshold;
+    const quiet = !idle && unackedMail > 0 && quietMinutes !== null && quietMinutes >= threshold;
     if (!quiet && !(failedWakes && failedWakes > 0)) continue;
-    value.push({ name, harness: harnessOfMbxCli(cli), quietMinutes, unackedMail, failedWakes });
+    value.push({
+      name,
+      harness: harnessOfMbxCli(cli),
+      quietMinutes,
+      unackedMail,
+      failedWakes,
+      ...(idle && { idle: true as const }),
+    });
   }
-  return { ok: true, value };
+  return wakes ? { ok: true, value } : { ok: true, value, partial: true };
 }
 
 /**
@@ -878,13 +893,15 @@ export function stuckAgentsLine(agents: readonly MbxStuckAgent[]): string | null
   if (agents.length === 0) return null;
   const parts = agents.map((a) => {
     const facts = [
+      ...(a.idle ? ['idle'] : []),
       a.quietMinutes !== null ? `no activity for ${a.quietMinutes} min` : 'activity unknown',
       `${a.unackedMail} unacked message(s)`,
       ...(a.failedWakes ? [`wake FAILED for ${a.failedWakes} work message(s)`] : []),
     ];
     return `${a.name} (${a.harness}: ${facts.join(', ')})`;
   });
-  return `W_STUCK_AGENTS: ${agents.length} agent(s) show live but look stuck: ${parts.join('; ')}. Check each session (agentmbx diagnostics --mailbox <name>) or reassign its work.`;
+  const state = agents.some((a) => a.idle) ? 'live or idle' : 'live';
+  return `W_STUCK_AGENTS: ${agents.length} agent(s) show ${state} but look stuck: ${parts.join('; ')}. Snapshot up to 10 s old. Check each session (agentmbx diagnostics --mailbox <name>) before acting.`;
 }
 
 /**

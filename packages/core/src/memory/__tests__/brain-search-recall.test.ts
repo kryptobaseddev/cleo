@@ -58,6 +58,19 @@ describe('buildFts5Queries (T12073)', () => {
   it('keeps escapeFts5Query as the disjunctive form for existing callers', () => {
     expect(escapeFts5Query('nexus orphan')).toBe('"nexus"* OR "orphan"*');
   });
+
+  it('drops question framing only on the project fallback and retains quoted identifiers', () => {
+    const query = 'How do I use T4057 for pre-flight checks?';
+    const strict = buildFts5Queries(query);
+    const q = buildFts5Queries(query, { questionFallback: true });
+    expect(q.and).toBe(strict.and);
+    expect(q.or).toBe('"T4057"* OR "pre-flight"* OR "checks"*');
+    expect(escapeFts5Query(query)).toBe(strict.or);
+    expect(buildFts5Queries('How do I use it?', { questionFallback: true }).or).toBe('""');
+    expect(buildFts5Queries('in OR out', { questionFallback: true })).toEqual(
+      buildFts5Queries('in OR out'),
+    );
+  });
 });
 
 describe('matchConjunctiveFirst (T12073)', () => {

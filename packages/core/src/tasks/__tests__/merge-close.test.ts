@@ -34,6 +34,7 @@ import type {
   ReviewVerdict,
   Session,
   TaskVerification,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1621,6 +1622,33 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     calls.length = 0;
     await sweepMergedClosures(root, { force: true }, sweepDeps);
     expect(calls).toEqual([]);
+  });
+
+  it('shares one link scan across a dry sweep and never across sweeps or writes (T15532)', async () => {
+    const a = await seedTask(['first criterion']);
+    const b = await seedTask(['second criterion']);
+    const { deps } = fakeDeps([pr(27, 'Closes: ' + a + ' AC1'), pr(28, 'Closes: ' + b + ' AC1')]);
+    const seen: Array<WorktreeDependentsScan | undefined> = [];
+    const hooks = retiring(deps, []);
+    const sweep: MergeCloseDeps = {
+      ...hooks,
+      cleanupMerged: async (store, ids, dryRun, scan) => {
+        seen.push(scan);
+        if (!hooks.cleanupMerged) throw new Error('missing cleanup hook');
+        return hooks.cleanupMerged(store, ids, dryRun);
+      },
+    };
+    for (const dryRun of [true, true, false]) {
+      const result = await sweepMergedClosures(root, { force: true, dryRun }, sweep);
+      expect(result.hooks?.lifecycle?.map((r) => r.taskId)).toEqual([a, b]);
+    }
+    expect(seen).toHaveLength(6);
+    expect(seen[0]).toBeDefined();
+    expect(seen[0]).toBe(seen[1]);
+    expect(seen[2]).toBeDefined();
+    expect(seen[2]).toBe(seen[3]);
+    expect(seen[2]).not.toBe(seen[0]);
+    expect(seen.slice(4)).toEqual([undefined, undefined]);
   });
 
   it('stores no receipt while a step fails or the worktree is kept, and retries it (T15063 review)', async () => {
@@ -3556,6 +3584,16 @@ describe('default retirement deps (T15063 review)', () => {
       await cleanupMerged(root, ['T1'], true);
       expect(cleanup).toHaveBeenCalledWith(
         expect.objectContaining({ projectRoot: root, taskIds: ['T1'], dryRun: true, rescue: true }),
+      );
+      await cleanupMerged(root, ['T1'], false);
+      expect(cleanup).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectRoot: root,
+          taskIds: ['T1'],
+          dryRun: false,
+          rescue: true,
+        }),
+        { mergeApply: true },
       );
       stop.mockRejectedValueOnce(new Error('ps failed'));
       await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');

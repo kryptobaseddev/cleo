@@ -7,7 +7,7 @@
  * @task T14997
  */
 
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LinkedPr, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
@@ -18,7 +18,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskUpdate } from '../../tasks/update.js';
-import { computeResumeBoard } from '../resume-board.js';
+import { computeFittedResumeBoard, computeResumeBoard } from '../resume-board.js';
 import {
   buildIntent,
   mbxIntentFromSearch,
@@ -201,6 +201,162 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+describe('project mail on first resume (T14983)', () => {
+  const counts = { deliveries: 4, messages: 3, urgent: 1, unknownScope: 2, digestCovered: null };
+  const options = { prs: false, gitPage: false, limit: 1 };
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns only project counts and the same catch-up order in a new reader', async () => {
+    const project = await realpath(root);
+    const run = vi.fn<mbx.MbxRunner>().mockResolvedValue({
+      exitCode: 0,
+      missing: false,
+      stdout: JSON.stringify({ project, ...counts, body: 'private' }),
+      stderr: '',
+    });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const accessor = await getTaskAccessor(root);
+    for (const id of ['T100', 'T101']) {
+      await accessor.upsertSingleTask({
+        id,
+        title: id,
+        description: id,
+        status: 'pending',
+        priority: 'medium',
+        createdAt: AT,
+      });
+    }
+    const board = await computeResumeBoard(root, options);
+    expect(board.mail?.backlog).toEqual({ state: 'available', ...counts, lead: null });
+    expect(board.mail?.order).toEqual([
+      'identity and lead',
+      'focus, claims and PRs',
+      'decisions and docs',
+      'digest',
+      'open threads',
+      'receipts',
+      'handoff',
+    ]);
+    expect(board.mail?.cli).toContain('lead context --no-cleo');
+    expect(board.mail?.mcp).toContain(
+      'mbx_project {"view":"context"} if listed, else {"view":"office"} for held leads',
+    );
+    expect(JSON.stringify(board.mail)).not.toContain('private');
+    expect(run).toHaveBeenCalledWith(['inbox', '--backlog', '--json', '--project', project], {
+      timeoutMs: 1500,
+    });
+    const cursor = board.tasks.coverage.nextCursor;
+    expect(cursor).toBeTruthy();
+    expect((await computeResumeBoard(root, { ...options, cursor: cursor! })).mail).toBeUndefined();
+    const gitCursor = Buffer.from('1refs/heads/main').toString('base64url');
+    expect((await computeResumeBoard(root, { prs: false, gitCursor })).mail).toBeUndefined();
+    expect((await computeResumeBoard(root, { ...options, mbx: false })).mail).toBeUndefined();
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(1);
+    const fit = await computeFittedResumeBoard(root, { ...options, limit: 2 }, 128);
+    expect(fit.withinBudget).toBe(false);
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(2);
+    vi.stubEnv('CLEO_AGENT_ID', 'new-reader');
+    expect((await computeResumeBoard(root, options)).mail).toEqual(board.mail);
+  });
+
+  it('shows the current lead private counts once and drops them immediately after replacement', async () => {
+    const project = await realpath(root);
+    const lead = {
+      officeUnread: 12,
+      forwardedUnread: 3,
+      stranded: 2,
+      strandedUrgent: 1,
+      unknownHolder: 1,
+    };
+    const run = vi.fn<mbx.MbxRunner>();
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const read = async (fields: object) => {
+      run.mockResolvedValue({
+        exitCode: 0,
+        missing: false,
+        stdout: JSON.stringify({ project, ...counts, ...fields }),
+        stderr: '',
+      });
+      return (await computeResumeBoard(root, options)).mail?.backlog;
+    };
+    expect(await read({ digestCovered: 2, lead: { ...lead, mailbox: 'private' } })).toEqual({
+      state: 'available',
+      ...counts,
+      digestCovered: 2,
+      lead,
+    });
+    expect(await read({})).toEqual({ state: 'available', ...counts, lead: null });
+    expect(await read({ digestCovered: 0 })).toEqual({
+      state: 'available',
+      ...counts,
+      digestCovered: 0,
+      lead: null,
+    });
+    expect(run.mock.calls.filter(([args]) => args.includes('--backlog'))).toHaveLength(3);
+    for (const fields of [
+      { lead },
+      { digestCovered: 0, lead: { ...lead, officeUnread: -1 } },
+      { digestCovered: 0, lead: { ...lead, forwardedUnread: 0.5 } },
+      { digestCovered: 0, lead: { ...lead, stranded: 0 } },
+      { digestCovered: 0, lead: { ...lead, strandedUrgent: 2 } },
+      { digestCovered: 0, urgent: 4, lead },
+      { digestCovered: 0, lead: { ...lead, unknownHolder: 3 } },
+      { digestCovered: 0, lead: { ...lead, unknownHolder: undefined } },
+    ]) {
+      expect(await read(fields)).toEqual({ state: 'unknown', reason: 'invalid' });
+    }
+  });
+
+  it('keeps unknown, unsupported and foreign counts distinct from an empty project', async () => {
+    const project = await realpath(root);
+    const run = vi.fn<mbx.MbxRunner>();
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const reply = { exitCode: 0, missing: false, stdout: '', stderr: 'private' };
+    for (const [reason, result] of [
+      ['unavailable', { ...reply, missing: true }],
+      ['timeout', { ...reply, exitCode: null }],
+      ['unavailable', { ...reply, exitCode: 1 }],
+      [
+        'project-mismatch',
+        { ...reply, stdout: JSON.stringify({ project: project + '-foreign', ...counts }) },
+      ],
+      ['invalid', { ...reply, stdout: '[]' }],
+      ['invalid', { ...reply, stdout: 'bad JSON' }],
+      ...[{ messages: 5 }, { urgent: -1 }, { digestCovered: 7 }, { unknownScope: 0.5 }].map(
+        (change) =>
+          [
+            'invalid',
+            { ...reply, stdout: JSON.stringify({ project, ...counts, ...change }) },
+          ] as const,
+      ),
+    ] as const) {
+      run.mockResolvedValue(result);
+      const board = await computeResumeBoard(root, options);
+      expect(board.mail?.backlog).toEqual({ state: 'unknown', reason });
+      expect(board.mail?.mcp).toBe('mbx_whoami then mbx_project {"view":"office"} for held leads');
+      expect(JSON.stringify(board.mail)).not.toContain('private');
+    }
+    run.mockResolvedValue({
+      ...reply,
+      stdout: JSON.stringify({
+        project,
+        deliveries: 0,
+        messages: 0,
+        urgent: 0,
+        unknownScope: 0,
+        digestCovered: 0,
+      }),
+    });
+    expect((await computeResumeBoard(root, options)).mail?.backlog).toMatchObject({
+      state: 'available',
+      deliveries: 0,
+      digestCovered: 0,
+    });
+  });
 });
 
 describe('project task search on resume (T15267)', () => {

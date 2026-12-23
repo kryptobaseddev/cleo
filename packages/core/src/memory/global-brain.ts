@@ -25,10 +25,28 @@ import type {
 } from '@cleocode/contracts';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
+import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
 import { ISO_UTC_SQL_FORMAT, toIsoUtc } from './brain-dates.js';
+import { resolveDecisionRecorder } from './decision-recorder.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { classifyObservationTypeByKeywords } from './observation-type-decision.js';
 import { computeObservationQuality } from './quality-scoring.js';
+
+/** The `brain_decisions` columns `memory decision-get` reports, in either store (T15597). */
+export type DecisionGetRow = Pick<
+  BrainDecisionRow,
+  | 'id'
+  | 'decision'
+  | 'rationale'
+  | 'decidedBy'
+  | 'confirmationState'
+  | 'contextTaskId'
+  | 'createdAt'
+  | 'supersededBy'
+  | 'invalidAt'
+  | 'recorderSessionId'
+  | 'recorderAgentId'
+>;
 
 /** SQLite `datetime('now')` shape, the format the project brain writers use. */
 const nowSql = (): string => new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -124,21 +142,26 @@ export async function observeGlobalBrain(
  * A colliding id from another device is re-minted by sync's collision settle.
  *
  * @param params - Decision, rationale and optional lifecycle fields.
+ * @param projectRoot - Project whose bound session recorded it (T15597).
  * @returns The new decision's id and creation time, tagged `scope: 'global'`.
  * @example
  * ```ts
  * const { id } = await storeGlobalDecision({ decision: 'Use pnpm', rationale: 'workspaces' });
  * ```
  */
-export async function storeGlobalDecision(params: {
-  decision: string;
-  rationale: string;
-  alternatives?: string[];
-  adrPath?: string | null;
-  confirmationState?: 'proposed' | 'accepted' | 'superseded';
-  decidedBy?: 'owner' | 'council' | 'agent';
-}): Promise<{ id: string; type: string; decision: string; createdAt: string; scope: 'global' }> {
+export async function storeGlobalDecision(
+  params: {
+    decision: string;
+    rationale: string;
+    alternatives?: string[];
+    adrPath?: string | null;
+    confirmationState?: 'proposed' | 'accepted' | 'superseded';
+    decidedBy?: 'owner' | 'council' | 'agent';
+  },
+  projectRoot?: string,
+): Promise<{ id: string; type: string; decision: string; createdAt: string; scope: 'global' }> {
   const createdAt = nowSql();
+  const recorder = await resolveDecisionRecorder(projectRoot);
   const id = await addGlobalDecision({
     type: 'technical',
     decision: params.decision.trim(),
@@ -150,8 +173,30 @@ export async function storeGlobalDecision(params: {
     confirmationState: params.confirmationState ?? 'proposed',
     decidedBy: params.decidedBy ?? 'agent',
     createdAt,
+    recorderSessionId: recorder.sessionId,
+    recorderAgentId: recorder.agentId,
   });
   return { id, type: 'technical', decision: params.decision.trim(), createdAt, scope: 'global' };
+}
+
+/**
+ * Read one main-brain decision by its exact id (T15597).
+ *
+ * @param id - Decision id in the global store.
+ * @returns The columns `memory decision-get` reports, or null when absent.
+ */
+export async function getGlobalDecision(id: string): Promise<DecisionGetRow | null> {
+  const row = (await globalNativeDb())
+    .prepare(
+      `SELECT id, decision, rationale, decided_by AS decidedBy,
+              confirmation_state AS confirmationState, context_task_id AS contextTaskId,
+              created_at AS createdAt, superseded_by AS supersededBy,
+              invalid_at AS invalidAt,
+              recorder_session_id AS recorderSessionId, recorder_agent_id AS recorderAgentId
+       FROM main.brain_decisions WHERE id = ?`,
+    )
+    .get(id) as DecisionGetRow | undefined;
+  return row ?? null;
 }
 
 /**

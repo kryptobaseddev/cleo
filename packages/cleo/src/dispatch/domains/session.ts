@@ -20,6 +20,7 @@
 import type {
   SessionOps as SessionContracts,
   SessionEndParams,
+  SessionEndResult,
   SessionGcParams,
   SessionHandoffShowParams,
   SessionLintParams,
@@ -157,6 +158,7 @@ async function sessionBoardOp(
     'state' | 'limit' | 'cursor' | 'gitCursor' | 'gitPage' | 'prs' | 'mbx'
   > & {
     jobs?: boolean;
+    workers?: boolean;
     lead?: boolean;
     compact?: boolean;
   },
@@ -185,6 +187,7 @@ async function sessionBoardOp(
         'prs',
         'mbx',
         'jobs',
+        'workers',
         'lead',
         'compact',
       ].includes(key),
@@ -208,22 +211,53 @@ async function sessionBoardOp(
     return invalid('compact must be a boolean');
   if (params.lead !== undefined && typeof params.lead !== 'boolean')
     return invalid('lead must be a boolean');
+  if (params.workers !== undefined && typeof params.workers !== 'boolean')
+    return invalid('workers must be a boolean');
+  if (params.workers) {
+    if (
+      params.lead ||
+      params.jobs ||
+      params.compact ||
+      state !== undefined ||
+      limit !== undefined ||
+      gitPage ||
+      gitCursor !== undefined ||
+      prs ||
+      mbx
+    )
+      return invalid('Use workers alone or with its recheck cursor');
+    if (cursor !== undefined && !/^workers\.[A-Za-z0-9_-]{43}$/.test(cursor))
+      return invalid('Pass recheckCursor from the retained worker list or omit cursor');
+    const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
+      import('@cleocode/core/sessions/resume-workers.js'),
+      import('@cleocode/adapters/orca-execution'),
+    ]);
+    return readResumeWorkers(
+      getProjectRoot(),
+      (root) => new OrcaExecutionBackend().activeWorkers(root),
+      cursor,
+    );
+  }
   if (params.lead) {
     if (
       params.jobs ||
-      params.compact ||
       state !== undefined ||
       gitCursor !== undefined ||
       limit !== undefined ||
       gitPage
     )
-      return invalid('Use lead with only an optional recheck cursor, prs and mbx settings');
+      return invalid(
+        'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
+      );
     if (cursor !== undefined && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
       return invalid('Pass recheckCursor from the retained lead board or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
-    const board = prs
-      ? await readResumeLead(getProjectRoot(), mbx !== false, true)
-      : await readResumeLead(getProjectRoot(), mbx !== false);
+    const board = await readResumeLead(
+      getProjectRoot(),
+      mbx !== false,
+      prs === true,
+      params.compact === true,
+    );
     if (cursor === undefined) return { success: true as const, data: board };
     if (board.recheckCursor !== cursor) {
       return {
@@ -233,13 +267,14 @@ async function sessionBoardOp(
           code: 'E_CURSOR_STALE',
           exitCode: 6,
           message: 'Lead evidence changed or cannot be rechecked. Discard the retained board.',
-          fix: `Run cleo session board --lead${mbx === false ? ' --no-mbx' : ''}${prs ? ' --prs' : ''} or cleo_session_board with lead=true${mbx === false ? ', mbx=false' : ''}${prs ? ', prs=true' : ''} and no cursor.`,
+          fix: `Run cleo session board --lead${mbx === false ? ' --no-mbx' : ''}${prs ? ' --prs' : ''}${params.compact ? ' --compact' : ''} or cleo_session_board with lead=true${mbx === false ? ', mbx=false' : ''}${prs ? ', prs=true' : ''}${params.compact ? ', compact=true' : ''} and no cursor.`,
         },
       };
     }
     return {
       success: true as const,
       data: {
+        leadTransfer: board.leadTransfer,
         unchanged: true,
         authority: board.authority,
         projectId: board.projectId,
@@ -661,6 +696,7 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       );
     }
 
+    let nextActionTruncation: SessionEndResult['nextActionTruncation'];
     // If session ended successfully, compute and persist debrief + handoff data
     if (endResult.data) {
       const sessionId = endResult.data.sessionId;
@@ -676,14 +712,16 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
             nextAction: params.nextAction,
             continuation: params.continuation,
           });
+          nextActionTruncation = debriefResult?.data?.handoff?.nextActionTruncation;
         } catch {
           // Debrief failure — fall back to handoff only
           try {
-            await sessionComputeHandoff(projectRoot, sessionId, {
+            const fallback = await sessionComputeHandoff(projectRoot, sessionId, {
               note: params.note,
               nextAction: params.nextAction,
               continuation: params.continuation,
             });
+            if (fallback.success) nextActionTruncation = fallback.data?.nextActionTruncation;
           } catch {
             // Handoff computation failure should not fail the end operation
           }
@@ -720,7 +758,10 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     if (!endResult.data) {
       return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
     }
-    return lafsSuccess(endResult.data, 'end');
+    return lafsSuccess(
+      nextActionTruncation ? { ...endResult.data, nextActionTruncation } : endResult.data,
+      'end',
+    );
   },
 
   resume: async (params: SessionOps['resume'][0]) => {

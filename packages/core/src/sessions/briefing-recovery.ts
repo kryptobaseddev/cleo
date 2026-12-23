@@ -69,11 +69,13 @@ export function briefingRecoveryCommand(
  *
  * @param data - The budget-enforced briefing payload.
  * @param scope - The briefing's `--scope`, repeated in each command.
+ * @param original - Source briefing when a root-only byte cap omits the field names.
  * @returns Section → command, or null when no recovery section was cut.
  */
 export function withheldRecoveryCommands(
   data: Record<string, unknown>,
   scope?: string,
+  original?: unknown,
 ): Record<string, string> | null {
   const withheld = data['_withheld'];
   const capped = data['_capped'];
@@ -91,8 +93,12 @@ export function withheldRecoveryCommands(
     const cut = trimmed.some((path) => path === '/' || path.split('/')[1] === section);
     if (dropped(section) || cut) commands[section] = briefingRecoveryCommand(section, { scope });
   }
-  // Ranked lists belong to the original briefing scope.
-  for (const key of ['lessons', 'currentGuidance']) {
+  // A cap on the whole briefing need not leave any part of the alert in the view.
+  const alerts =
+    original && typeof original === 'object' && 'stuckAgents' in original
+      ? original.stuckAgents
+      : undefined;
+  for (const key of ['lessons', 'currentGuidance', 'stuckAgents']) {
     const rows = data[key];
     const cut = trimmed.some(
       (path) =>
@@ -100,7 +106,12 @@ export function withheldRecoveryCommands(
     );
     // The token budget records an empty array as two JSON bytes.
     const withheldBytes = dropped(key) ? (withheld as Record<string, number>)[key] : 0;
-    if (withheldBytes > 2 || cut)
+    const missingAlerts =
+      key === 'stuckAgents' &&
+      Array.isArray(alerts) &&
+      alerts.length > 0 &&
+      JSON.stringify(rows) !== JSON.stringify(alerts);
+    if (withheldBytes > 2 || cut || missingAlerts)
       // The parent command also has subcommands. A separate value is parsed as a verb.
       commands[key] = `cleo briefing --field /data/${key}${scope ? ' --scope=' + scope : ''}`;
   }
@@ -128,7 +139,7 @@ export interface BriefingRecoveryRead {
 }
 
 /** Give each active workstream a turn before long notes and repeated task lists. */
-function fitHandoff(
+async function fitHandoff(
   value: ProjectHandoff,
   capBytes: number,
   originalBytes: number,
@@ -141,10 +152,14 @@ function fitHandoff(
     trimmed: ['/'],
     trimmedCount: 1,
   };
-  const rows = value.workstreams.filter(
+  let rows = value.workstreams.filter(
     (w) => w.continuation || w.nextAction || w.note || w.lastTask || w.tasksCompleted?.length,
   );
   if (!rows.length) return;
+  if (rows.some((row) => row.recoveredActivity)) {
+    const { selectHandoffWorkstreams } = await import('./handoff.js');
+    rows = selectHandoffWorkstreams(rows, rows.length, 'resume');
+  }
   type Preview = Partial<Omit<ProjectHandoffWorkstream, 'continuation'>> & {
     continuation?: Partial<SessionContinuation>;
   };
@@ -152,6 +167,8 @@ function fitHandoff(
   const out = {
     workstreams,
     sessionsRead: value.sessionsRead,
+    ...(value.superseded && { superseded: value.superseded }),
+    ...(value.cut && { cut: value.cut, full: fullView }),
     truncated: true,
     _truncated: true,
     _capped: marker,
@@ -172,12 +189,19 @@ function fitHandoff(
     offer(kept.length, {
       key: row.key,
       sessionId: row.sessionId,
+      epicId: row.epicId,
+      lastTask: row.lastTask,
+      recoveredActivity: row.recoveredActivity,
       actionPrStatus: row.actionPrStatus,
     });
     if (workstreams.length > kept.length) kept.push(row);
   }
   // Never split an instruction, even when a single value exceeds the entire cap.
   for (const key of ['blockers', 'nextActions', 'refs', 'prHeads'] as const) {
+    if (key === 'nextActions')
+      kept.forEach((row, i) => {
+        if (row.note?.trim()) offer(i, { note: row.note });
+      });
     kept.forEach((row, i) => {
       const first = row.continuation?.[key]?.[0];
       if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
@@ -194,6 +218,24 @@ function fitHandoff(
     'nextSuggested',
     'openBlockers',
   ] as const) {
+    // A capped response can fit the project-wide IDs once. Only share a
+    // list if every original stream has exactly that list in that order.
+    if ((key === 'nextSuggested' || key === 'openBlockers') && kept.length > 1) {
+      const ids = value[key];
+      if (
+        ids?.length &&
+        value.workstreams.every(
+          (row) => row[key]?.length === ids.length && ids.every((id, i) => row[key][i] === id),
+        )
+      ) {
+        const delta = size({ [key]: ids }) - 1;
+        if (delta <= remaining) {
+          Object.assign(out, { [key]: ids });
+          remaining -= delta;
+          continue;
+        }
+      }
+    }
     kept.forEach((row, i) => {
       if (row[key] != null) offer(i, { [key]: row[key] });
     });
@@ -217,7 +259,18 @@ export async function readBriefingRecoverySection(
   options: { full?: boolean; tokenBound?: number; scope?: string } = {},
 ): Promise<BriefingRecoveryRead> {
   const { computeBriefingRecoverySection } = await import('./briefing.js');
-  const value = await computeBriefingRecoverySection(projectRoot, section, options.scope);
+  const readFull = async () => {
+    const handoff = await (await import('./handoff.js')).getProjectHandoff(
+      projectRoot,
+      undefined,
+      true,
+    );
+    return handoff.sessionsRead ? handoff : null;
+  };
+  const value =
+    options.full && section === 'projectHandoff'
+      ? await readFull()
+      : await computeBriefingRecoverySection(projectRoot, section, options.scope);
   const fullCommand = briefingRecoveryCommand(section, { full: true, scope: options.scope });
   const bound = options.full ? null : (options.tokenBound ?? BRIEFING_RECOVERY_TOKEN_BOUND);
   if (value === null || value === undefined) {
@@ -237,7 +290,7 @@ export async function readBriefingRecoverySection(
     bound === null
       ? { data: value, capped: false }
       : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
-          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
+          ? await fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
           : undefined) ??
         capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {

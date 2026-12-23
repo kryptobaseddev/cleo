@@ -92,6 +92,26 @@ const runner =
       : { missing: false, exitCode: 0, stdout: LIST, stderr: '' };
 
 describe('listStuckAgents (T14924)', () => {
+  it('flags idle holders only for explicit local untaken work (T14956)', async () => {
+    const idle =
+      'idle-box@mac\tidle\tworker\tclaude\tstamp\tdesc\tidle; 2 woken work message(s) untaken for over 15 min';
+    const read = (line: string) =>
+      listStuckAgents(ROOT, { runner: runner({ exitCode: 0, stdout: line }), now: NOW });
+    const result = await read(idle);
+    expect(result.ok && result.value).toContainEqual(
+      expect.objectContaining({ name: 'idle-box', idle: true, failedWakes: 2 }),
+    );
+    if (result.ok) expect(stuckAgentsLine(result.value)).toContain('idle-box (claude-code: idle');
+    for (const row of [
+      idle.replace('@mac', '@other'),
+      idle.replace('\tidle\t', '\toffline\t'),
+      idle.replace('2 woken', '0 woken'),
+    ]) {
+      const got = await read(row);
+      expect(got.ok && got.value.some((a) => a.name === 'idle-box')).toBe(false);
+    }
+  });
+
   it('lists a stalled live agent with unacked mail and a failed wake, nothing else', async () => {
     const r = await listStuckAgents(ROOT, {
       runner: runner({ exitCode: 0, stdout: ROSTER }),

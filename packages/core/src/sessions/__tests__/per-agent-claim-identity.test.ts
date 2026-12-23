@@ -399,8 +399,8 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     const deps: ReviewDeps = {
       prHead: async () => head,
       prCommitMessages: async () => [],
-      prDiff: async () =>
-        [
+      prDiff: async () => ({
+        diff: [
           'diff --git a/src/list.ts b/src/list.ts',
           '--- a/src/list.ts',
           '+++ b/src/list.ts',
@@ -409,6 +409,8 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
           '+export const list = (xs: string[], n?: number) => (n === undefined ? xs : xs.slice(0, n));',
           '',
         ].join('\n'),
+        mergeBaseSha: 'e'.repeat(40),
+      }),
     };
     const packet = await buildReviewPacket(env.tempDir, 7, 'T001', deps);
     const verdict = await recordReviewVerdict(

@@ -17,6 +17,12 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const activeWorkers = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/adapters/orca-execution', () => ({
+  OrcaExecutionBackend: class {
+    activeWorkers = activeWorkers;
+  },
+}));
 const epicRead = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/project-scope', async (original) => ({
   ...(await original<typeof import('@cleocode/core/project-scope')>()),
@@ -88,6 +94,52 @@ describe('session.board is a read-only project query (T15277)', () => {
     process.exitCode = undefined;
   });
 
+  it('T15592 shares the optional workers probe and cursor validation between CLI and MCP', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    activeWorkers.mockResolvedValue(null);
+    try {
+      await handler.query('board', {});
+      await handler.query('board', { lead: true });
+      for (const extra of [
+        { workers: 'true' },
+        { lead: true },
+        { state: 'blocked' },
+        { compact: true },
+        { jobs: true },
+        { gitPage: true },
+        { limit: 2 },
+        { prs: true },
+        { mbx: true },
+        { cursor: 'other' },
+      ]) {
+        expect(await handler.query('board', { workers: true, ...extra })).toMatchObject({
+          success: false,
+          error: { code: 'E_VALIDATION' },
+        });
+      }
+      expect(activeWorkers).not.toHaveBeenCalled();
+      await runCommand(sessionCommand, { rawArgs: ['board', '--workers'] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ workers: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: true,
+        data: { coverage: 'unavailable', workers: null },
+      });
+      expect(activeWorkers).toHaveBeenCalledExactlyOnceWith('/local-project');
+      const cursor = 'workers.' + 'a'.repeat(43);
+      await runCommand(sessionCommand, { rawArgs: ['board', '--workers', '--cursor', cursor] });
+      const check = dispatch.mock.calls[1]![3];
+      expect(check).toEqual({ workers: true, cursor });
+      expect(await handler.query('board', check)).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      });
+      expect(activeWorkers).toHaveBeenCalledTimes(2);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('T15426 keeps passive lead reads opt-in and routes CLI and MCP to the same operation', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
@@ -97,27 +149,48 @@ describe('session.board is a read-only project query (T15277)', () => {
         success: true,
         data: { authority: 'evidence-only' },
       });
-      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
-      setFieldContext(resolveFieldContext({ field: '/data/authority' }));
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false, false, false);
       await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
       const params = dispatch.mock.calls[1]![3];
       expect(params).toEqual({ lead: true, compact: true });
       expect(await handler.query('board', params)).toMatchObject({
-        success: false,
-        error: { code: 'E_VALIDATION' },
+        success: true,
+        data: { authority: 'evidence-only' },
+      });
+      expect(leadRead).toHaveBeenLastCalledWith('/local-project', true, false, true);
+      setFieldContext(resolveFieldContext({ field: '/data/roots' }));
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
+      expect(dispatch.mock.calls[2]?.[3]).toEqual({ lead: true, compact: true });
+      const cursor = 'lead.' + 'a'.repeat(43);
+      setFieldContext(resolveFieldContext({ field: '/data/unchanged' }));
+      await runCommand(sessionCommand, {
+        rawArgs: ['board', '--lead', '--compact', '--cursor', cursor],
+      });
+      const recheck = dispatch.mock.calls[3]![3];
+      expect(recheck).toEqual({ lead: true, compact: true, cursor });
+      expect(await handler.query('board', recheck)).toMatchObject({
+        error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--compact') },
+      });
+      leadRead.mockResolvedValueOnce({ authority: 'evidence-only', recheckCursor: cursor });
+      expect(await handler.query('board', recheck)).toMatchObject({
+        success: true,
+        data: { unchanged: true },
       });
       setFieldContext(resolveFieldContext({}));
       for (const bad of [
         { lead: 'yes' },
         { lead: true, jobs: true },
         { lead: true, cursor: 'next' },
-        { lead: true, compact: true },
+        { lead: true, compact: true, jobs: true },
+        { lead: true, compact: true, limit: 1 },
+        { lead: true, compact: true, state: 'ready' },
+        { lead: true, compact: true, gitPage: true },
       ]) {
         expect((await handler.query('board', bad)).success).toBe(false);
       }
       expect(read).not.toHaveBeenCalled();
       await handler.query('board', {});
-      expect(leadRead).toHaveBeenCalledTimes(1);
+      expect(leadRead).toHaveBeenCalledTimes(4);
       expect(read).toHaveBeenCalledTimes(1);
     } finally {
       dispatch.mockRestore();
@@ -154,7 +227,7 @@ describe('session.board is a read-only project query (T15277)', () => {
         const checked = await handler.query('board', params);
         expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck } });
         expect(JSON.stringify(checked)).not.toContain('PRIVATE');
-        if (active) expect(leadRead).toHaveBeenCalledWith('/local-project', false, true);
+        expect(leadRead).toHaveBeenCalledWith('/local-project', false, active, false);
         leadRead.mockResolvedValueOnce({ recheckCursor: null });
         const stale = await handler.query('board', params);
         expect(stale).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
@@ -170,7 +243,12 @@ describe('session.board is a read-only project query (T15277)', () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     const cursor = 'lead.' + 'a'.repeat(43);
     const incumbent = { state: 'skipped' };
+    const leadTransfer = {
+      authorized: false,
+      reason: 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+    };
     const retained = {
+      leadTransfer,
       authority: 'evidence-only',
       projectId: 'p',
       incumbent,
@@ -187,10 +265,16 @@ describe('session.board is a read-only project query (T15277)', () => {
       const result = await handler.query('board', params);
       expect(result).toMatchObject({
         success: true,
-        data: { unchanged: true, authority: 'evidence-only', projectId: 'p', incumbent },
+        data: {
+          unchanged: true,
+          leadTransfer,
+          authority: 'evidence-only',
+          projectId: 'p',
+          incumbent,
+        },
       });
       expect(JSON.stringify(result)).not.toContain('PRIVATE');
-      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false, false, false);
       for (const recheckCursor of [null, 'lead.' + 'b'.repeat(43)]) {
         leadRead.mockResolvedValueOnce({ ...retained, recheckCursor });
         const stale = await handler.query('board', params);

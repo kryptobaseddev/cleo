@@ -20,6 +20,7 @@ import { applyPerfPragmas } from '../store/sqlite-pragmas.js';
 import { acquireWriterLease, type LeaseHandle } from '../store/writer-lease.js';
 import type { BrainIdCheckRow } from './brain-row-types.js';
 import { ensureFts5Tables, rebuildFts5Index } from './brain-search.js';
+import { resolveDecisionRecorder } from './decision-recorder.js';
 
 /** Type-safe wrapper for StatementSync.all(). */
 function typedAll<T>(
@@ -190,6 +191,9 @@ export async function migrateClaudeMem(
       );
     }
 
+    // The importing call records the rows (T15597); resolved before any transaction opens.
+    const recorder = await resolveDecisionRecorder(projectRoot);
+
     // Seam 3 (T11627): this one-shot migration writes brain rows directly via the
     // raw `nativeDb` handle (project-tier consolidated cleo.db), bypassing the
     // brain writer-thread chokepoint AND the tasks lease. Hold the project `bulk`
@@ -283,8 +287,9 @@ export async function migrateClaudeMem(
               nativeDb
                 .prepare(`
                 INSERT INTO brain_decisions (
-                  id, type, decision, rationale, confidence, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                  id, type, decision, rationale, confidence, created_at,
+                  recorder_session_id, recorder_agent_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
               `)
                 .run(
                   decId,
@@ -293,6 +298,8 @@ export async function migrateClaudeMem(
                   row.narrative ?? 'Imported from claude-mem',
                   'medium',
                   row.created_at ?? null,
+                  recorder.sessionId,
+                  recorder.agentId,
                 );
               result.decisionsImported++;
             }

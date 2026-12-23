@@ -2005,15 +2005,19 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * Read incumbent and latest root notes. No transfer. Set prs=true for live open PR heads, mbx=false offline. Retain the result and recheck with the same settings and cursor=recheckCursor. Omit paging, jobs and compact.
+         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.
          */
         lead?: boolean;
+        /**
+         * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
+         */
+        workers?: boolean;
         /**
          * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
          */
         jobs?: boolean;
         /**
-         * Share repeated handoff notes, blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.
+         * Share repeated handoff text using $ref on the board or noteParts on lead checkpoints. Retain the entire result. Incompatible with jobs.
          */
         compact?: boolean;
         /**
@@ -2577,7 +2581,7 @@ export type QueryMemoryFindData = {
          */
         lessons?: boolean;
         /**
-         * Include project full-text fallback matches after stronger matches, marked partial
+         * Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.
          */
         includePartial?: boolean;
         /**
@@ -2725,6 +2729,43 @@ export type QueryMemoryDecisionFindResponses = {
 };
 
 export type QueryMemoryDecisionFindResponse = QueryMemoryDecisionFindResponses[keyof QueryMemoryDecisionFindResponses];
+
+export type QueryMemoryDecisionGetData = {
+    body: {
+        /**
+         * Decision id (D###)
+         */
+        id: string;
+        /**
+         * Store to read: project (default) or global, the synced main brain
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/decision.get';
+};
+
+export type QueryMemoryDecisionGetResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryMemoryDecisionGetResponse = QueryMemoryDecisionGetResponses[keyof QueryMemoryDecisionGetResponses];
 
 export type QueryMemoryPatternFindData = {
     body?: {
@@ -12053,7 +12094,7 @@ export type QueryNexusTopEntriesResponse = QueryNexusTopEntriesResponses[keyof Q
 export type QueryNexusImpactData = {
     body: {
         /**
-         * Symbol name to analyze (case-insensitive substring match)
+         * Qualified symbol ID, exact name or case-insensitive substring
          */
         symbol: string;
         /**
@@ -12068,6 +12109,22 @@ export type QueryNexusImpactData = {
          * Override project ID (default: auto-detected from cwd)
          */
         projectId?: string;
+        /**
+         * Return all coverage reasons instead of a sample
+         */
+        coverageDetail?: boolean;
+        /**
+         * Read the existing graph without refreshing it
+         */
+        noRefresh?: boolean;
+        /**
+         * Allow an answer from a stale graph
+         */
+        allowStale?: boolean;
+        /**
+         * Refuse stale results with E_NEXUS_INDEX_STALE
+         */
+        requireFresh?: boolean;
     };
     path?: never;
     query?: never;

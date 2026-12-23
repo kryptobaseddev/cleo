@@ -62,6 +62,7 @@ import type {
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
@@ -244,6 +245,7 @@ export interface MergeCloseDeps {
     storeRoot: string,
     taskIds: string[],
     dryRun?: boolean,
+    mergePreview?: WorktreeDependentsScan,
   ): Promise<MergedCleanupResult>;
   /**
    * Stop the worker processes of the tasks a merged PR closed (T14805), with the
@@ -1842,6 +1844,12 @@ async function applyMergedPrs(
 ): Promise<MergeSweepHooks> {
   const hooks: MergeSweepHooks = {};
   const silent = new Set<MergeTaskOutcome>();
+  // A preview reports only the named tasks' lifecycle. Read other checkouts'
+  // dependency links once for the sweep. No snapshot crosses into a write.
+  const mergePreview =
+    dryRun && deps.cleanupMerged && prs.some((pr) => pr.mergedAt !== '')
+      ? (await import('@cleocode/worktree')).createWorktreeDependentsScan()
+      : undefined;
   let attributed = 0;
   for (const pr of [...prs].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt))) {
     if (clock() > deadline) {
@@ -1964,7 +1972,14 @@ async function applyMergedPrs(
     // T14142/T14803/T14805/T15063: retire what each task this PR finished left
     // behind, once per (PR, task), with a stored receipt. A `Refs:` (bound) task is
     // still in progress: its worker, sessions, worktree and branch stay.
-    for (const receipt of await retireMergedTasks(storeRoot, pr, entry.outcomes, deps, dryRun)) {
+    for (const receipt of await retireMergedTasks(
+      storeRoot,
+      pr,
+      entry.outcomes,
+      deps,
+      dryRun,
+      mergePreview,
+    )) {
       hooks.lifecycle = [...(hooks.lifecycle ?? []), receipt.lifecycle];
       if (!dryRun && receipt.lifecycle.workersSignalled.length > 0)
         hooks.workersEnded = [...(hooks.workersEnded ?? []), ...receipt.lifecycle.workersSignalled];
@@ -1998,6 +2013,7 @@ async function retireMergedTasks(
   outcomes: readonly MergeTaskOutcome[],
   deps: MergeCloseDeps,
   dryRun: boolean,
+  mergePreview?: WorktreeDependentsScan,
 ): Promise<Array<{ lifecycle: MergeLifecycleReceipt; cleanup: MergedCleanupResult | null }>> {
   if (pr.mergedAt === '') return [];
   const { getTaskAccessor } = await import('../store/data-accessor.js');
@@ -2051,11 +2067,13 @@ async function retireMergedTasks(
     let cleanup: MergedCleanupResult | null = null;
     let cleanupSkipped: string | undefined;
     if (cleanupOn && deps.cleanupMerged) {
-      cleanup = await deps.cleanupMerged(storeRoot, [taskId], dryRun).catch((err: Error) => {
-        cleanupSkipped = `cleanup failed: ${err.message}`;
-        pending.push(cleanupSkipped);
-        return null;
-      });
+      cleanup = await deps
+        .cleanupMerged(storeRoot, [taskId], dryRun, mergePreview)
+        .catch((err: Error) => {
+          cleanupSkipped = `cleanup failed: ${err.message}`;
+          pending.push(cleanupSkipped);
+          return null;
+        });
       if (cleanup?.skippedReason) {
         cleanupSkipped = cleanup.skippedReason;
         pending.push(`cleanup: ${cleanup.skippedReason}`);
@@ -3325,15 +3343,17 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     }
     return signalled;
   },
-  async cleanupMerged(storeRoot, taskIds, dryRun) {
+  async cleanupMerged(storeRoot, taskIds, dryRun, mergePreview) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
     // T14803: rescue unsaved work to rescue/<lane>/<task> before removal.
-    return cleanupMergedWork({
+    const opts = {
       projectRoot: storeRoot,
       taskIds,
       dryRun: dryRun === true,
       rescue: true,
-    });
+    };
+    if (!opts.dryRun) return cleanupMergedWork(opts, { mergeApply: true });
+    return mergePreview ? cleanupMergedWork(opts, { mergePreview }) : cleanupMergedWork(opts);
   },
   canCleanup() {
     // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
