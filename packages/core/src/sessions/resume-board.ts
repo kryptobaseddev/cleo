@@ -664,7 +664,9 @@ async function readProjectAnchors(
             INTENT_TEXT_MAX,
           );
           if (checkpoint) {
-            structured = true;
+            // A withheld page can only produce the large-note warning.
+            // Its opening brace provides no evidence of a typed checkpoint.
+            structured = pages.get(taskId) != null;
             preview = { ...preview, ...checkpoint };
           }
         }

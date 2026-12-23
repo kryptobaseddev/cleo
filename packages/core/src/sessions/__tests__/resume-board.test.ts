@@ -2045,6 +2045,17 @@ describe('project anchors beyond recent sessions', () => {
       );
     });
 
+    it('T15593 treats an oversized opening brace as unverified prose when another root is newer', async () => {
+      note('T9001', stamp + '{"old":"' + 'x'.repeat(9000) + '"}');
+      note('T9003', '2026-12-22 05:37:11 UTC: New hold.');
+      for (const latest of await previews()) {
+        expect(latest?.newerRootTaskIds).toEqual(['T9003']);
+        expect(latest?.text.endsWith('\ncleo session board --lead')).toBe(true);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1 --before-note 1');
+        expect(latest?.actionPrStatus).toBe('unknown');
+      }
+    });
+
     it('T15593 retains the declared order and original selectors without importing sibling prose', async () => {
       const later = '2026-12-22 04:32:02 UTC: ';
       note('T9001', stamp + 'Promote candidate.');
