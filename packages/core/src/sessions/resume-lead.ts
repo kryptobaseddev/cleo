@@ -9,6 +9,7 @@ import {
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
@@ -19,6 +20,7 @@ import type {
 import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
+import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
@@ -193,6 +195,26 @@ async function linkedSource(
   };
 }
 
+const targetConflict = 'Checkpoint action conflicts with its target.';
+const targetFix =
+  'Check the original note and save an action naming only the linked local PR. Omit PR references for a task checkpoint.';
+
+// Allow reference-free actions. Every explicit PR must identify the same
+// local target, even if the receipt and original note are both still valid.
+function matchesCheckpointAction(action: string, pr?: number) {
+  if (/\/pull\/\d|\b(?:PRs|pull\s+requests):?\s*\d/i.test(action)) return false;
+  const references = action.matchAll(
+    /\b(?:PR|pull\s+request)(?:\s*:)?\s*(?:#\s*)?(\d+)\b|#\s*(\d+)\b/gi,
+  );
+  for (const ref of references) {
+    if (ref[2] && /[\w./-]/.test(action[ref.index - 1] ?? '')) return false;
+    if (pr === undefined || (ref[1] ?? ref[2]) !== String(pr)) return false;
+    if (/^\s*(?:\/|and\b|or\b)\s*\d+\b/i.test(action.slice(ref.index + ref[0].length)))
+      return false;
+  }
+  return true;
+}
+
 /** Prepare an ordinary task note from project evidence. No write or network. */
 export async function linkedCheckpointNote(
   projectRoot: string,
@@ -219,6 +241,10 @@ export async function linkedCheckpointNote(
     notes: savedNextAction,
     checkpointBlockers: blockers,
   } = parsed.data;
+  if (!matchesCheckpointAction(savedNextAction, checkpointPr)) {
+    // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, targetConflict, { fix: targetFix });
+  }
   if (checkpointTask) {
     if (checkpointPr !== undefined) return;
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
@@ -240,8 +266,24 @@ function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
 
-/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+/** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  projectRoot: string,
+  manifest: string,
+): Promise<EngineResult<ResumeLeadCheckpoint>> {
+  const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
+  if (!checked.success) return checked;
+  const saved = checked.data;
+  if (!matchesCheckpointAction(saved.savedNextAction, 'kind' in saved ? undefined : saved.prNumber))
+    // @sync-invariant none:local-only Keep the historical note available for inspection.
+    return engineError('E_VALIDATION', targetConflict, { fix: targetFix });
+  return checked;
+}
+
+/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+async function readCheckpointSource(
   continuation: string,
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
@@ -360,7 +402,7 @@ export async function leadCheckpointPreview(
   const value = noteValue(note);
   if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
   if (!sources) return historical;
-  const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
+  const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   if (!checked.success) return historical;
   const { blockers, savedNextAction } = checked.data;
   const target =
@@ -376,15 +418,20 @@ export async function leadCheckpointPreview(
       params: { lead: true },
     },
   } as const;
-  // Include all holds or just the count. Never clip a hold mid-instruction.
+  // Charge the text and every hold together. The fixed CLI/MCP lookup
+  // belongs to the enclosing projection and never displaces a hold.
+  const fits = (text: string) =>
+    Buffer.byteLength(JSON.stringify({ text, reportedBlockers: blockers })) <= budget;
+  if (!fits(preview.text)) return preview;
   const withHolds = { ...preview, reportedBlockers: blockers };
-  if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
-  const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
-  return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
-    ('kind' in checked.data
-      ? !/#\d|\bPR\s*\d|\/pull\//i.test(savedNextAction)
-      : actionNumber(withAction.text) === checked.data.prNumber)
-    ? withAction
+  const text = preview.text + ' Saved action: ' + savedNextAction;
+  return fits(text) &&
+    !savedNextAction.endsWith('…') &&
+    matchesCheckpointAction(
+      savedNextAction,
+      'kind' in checked.data ? undefined : checked.data.prNumber,
+    )
+    ? { ...withHolds, text }
     : withHolds;
 }
 

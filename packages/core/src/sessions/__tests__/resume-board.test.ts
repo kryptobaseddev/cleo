@@ -1135,6 +1135,51 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
+      it('T15589 refuses conflicting or ambiguous instructions without appending a note', async () => {
+        await link();
+        await save(430, 'Check PR #430 before proceeding');
+        const original = await read();
+        expect(original.handoff.success).toBe(true);
+        for (const action of [
+          'Recheck #3305 at 1dbfe8866 before considering any action.',
+          'Review PR 431',
+          'Review PRs 430 and 431',
+          'Review pull request: 431',
+          'Review #430 or 431',
+          'Review #430, then PR431',
+          'Compare #430 with #431',
+          'Review owner/repo#430',
+          'Read https://example.org/repo/pull/430',
+        ]) {
+          await expect(save(430, action)).rejects.toThrow(/checkpoint action conflicts/i);
+        }
+        const after = await read();
+        expect(after.handoff).toEqual(original.handoff);
+        expect(after.roots[0]).toEqual(original.roots[0]);
+      });
+
+      it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
+        await link('T9002', head, 'failure');
+        const action = 'Recheck #430 at 12ab12ab1 before considering any action.';
+        const holds = ['Hold pending independent review', 'Keep the incumbent running'];
+        const { updateTask } = await import('../../tasks/update.js');
+        await updateTask(
+          { taskId: 'T9001', checkpointPr: 430, notes: action, checkpointBlockers: holds },
+          root,
+        );
+        const expected = [...holds, 'PR #430 CI: failure'];
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: expected },
+        });
+        for (const latest of await previews()) {
+          expect(latest?.text).toContain('Unverified PR #430');
+          expect(latest?.text).toContain(action);
+          expect(latest?.reportedBlockers).toEqual(expected);
+          expect(latest?.lead?.params.lead).toBe(true);
+        }
+      });
+
       it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
         await link();
         await save();
@@ -1813,6 +1858,14 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
       });
 
+      it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        await expect(
+          updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes: 'Ship #430' }, root),
+        ).rejects.toThrow(/checkpoint action conflicts/i);
+        expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
+      });
+
       it('rejects missing, terminal, related and live claimed targets with no note write', async () => {
         const db = getNativeTasksDb(root)!;
         db.prepare(
@@ -1950,6 +2003,18 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).handoff.success).toBe(true);
       } finally {
         gh.mockRestore();
+      }
+    });
+
+    it('T15589 rejects a conflicting historical action and retains the evidence and holds', async () => {
+      continuation({ savedNextAction: 'Merge #431' });
+      const board = await refused();
+      expect(board.roots[0]?.note).toContain('Merge #431');
+      expect(board.leadTransfer.authorized).toBe(false);
+      for (const latest of await previews()) {
+        expect(latest?.text).not.toContain('Merge #431');
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
       }
     });
 
