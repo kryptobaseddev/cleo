@@ -875,6 +875,13 @@ const CAPABILITY_MATRIX: OperationCapability[] = [
   },
   {
     domain: 'memory',
+    operation: 'decision.get',
+    gateway: 'query',
+    mode: 'native',
+    preferredChannel: 'cli',
+  },
+  {
+    domain: 'memory',
     operation: 'pattern.find',
     gateway: 'query',
     mode: 'native',

@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.48.0
+  version: 2.49.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-22
+  lastReviewed: 2026-12-23
   stability: stable
 ---
 
@@ -45,7 +45,7 @@ status chatter: report only when done or when a closed-list decision is needed.
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
 - **No ask tool, or no answer yet:** park it with `cleo ask <taskId> --request '<that JSON>'` and
-  continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` resumes the task.
+  continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` resumes the task; `cleo ask show <decisionId>` reads the answer back.
 
 ## Project identity and moving between devices
 
@@ -449,7 +449,7 @@ cite decisions by durable BRAIN decision IDs.
 | Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
 | Fetch full record | `cleo memory fetch <decisionId>` |
 | Find by epic | `cleo memory decision-find "<epicId>"` (no epic filter — query text, then verify `source_table`/`source_rowid`) |
-| Check status | `cleo memory fetch <id>` → check `confirmation_state` field |
+| Check status and recorder | `cleo memory decision-get <id>` → `confirmationState`, `supersededBy`, `recorder` (`agentId` is a same-user convention, not an attestation, T15383) |
 
 **Why BRAIN decisions over markdown ledgers:**
 - Decisions are durable, queryable, and have source provenance (`source_table`, `source_rowid`)

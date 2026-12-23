@@ -58,6 +58,9 @@ const listLessons = lazyOperation(
 const memoryDecisionFind = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionFind,
 );
+const memoryDecisionGet = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionGet,
+);
 const memoryDecisionStore = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionStore,
 );
@@ -238,6 +241,28 @@ export class MemoryHandler implements DomainHandler {
             projectRoot,
           );
           return wrapResult(result, 'query', 'memory', operation, startTime);
+        }
+
+        case 'decision.get': {
+          const id = paramStringRequired(params, 'id');
+          const scope = paramString(params, 'scope');
+          if (!id || (scope !== undefined && scope !== 'project' && scope !== 'global')) {
+            return errorResult(
+              'query',
+              'memory',
+              operation,
+              'E_INVALID_INPUT',
+              id ? `scope must be "project" or "global", got "${scope}"` : 'id is required',
+              startTime,
+            );
+          }
+          return wrapResult(
+            await memoryDecisionGet({ id, scope }, projectRoot),
+            'query',
+            'memory',
+            operation,
+            startTime,
+          );
         }
 
         case 'pattern.find': {
@@ -2238,6 +2263,7 @@ export class MemoryHandler implements DomainHandler {
         'timeline',
         'fetch',
         'decision.find',
+        'decision.get',
         'pattern.find',
         'learning.find',
         'graph.show',

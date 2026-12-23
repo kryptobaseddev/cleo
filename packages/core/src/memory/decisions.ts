@@ -25,6 +25,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
+import { resolveDecisionRecorder } from './decision-recorder.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from './graph-auto-populate.js';
 import { computeDecisionQuality } from './quality-scoring.js';
@@ -80,6 +81,8 @@ export interface StoreDecisionParams {
    * no generative model call, never rejects.
    */
   validateWithLlm?: boolean;
+  /** Environment naming the recording call (T15597); defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Parameters for searching decisions. */
@@ -699,6 +702,7 @@ export async function storeDecision(
     // Gate approved — fall through to native storage below (no recursion needed).
   }
 
+  const recorder = await resolveDecisionRecorder(projectRoot, params.env);
   const accessor = await getBrainAccessor(projectRoot);
 
   // Check for duplicate (same decision text, case-insensitive)
@@ -727,6 +731,10 @@ export async function storeDecision(
         : duplicate.alternativesJson,
       updatedAt: now,
       qualityScore: updatedQuality,
+      // This call rewrote the rationale, so the row is now its record (T15597):
+      // keeping the first recorder would credit it with text it never wrote.
+      recorderSessionId: recorder.sessionId,
+      recorderAgentId: recorder.agentId,
       ...(params.decidedBy === undefined
         ? {}
         : { decidedBy: params.decidedBy, sourceConfidence, verified }),
@@ -820,6 +828,8 @@ export async function storeDecision(
     supersedes: params.supersedes,
     confirmationState: params.confirmationState,
     decidedBy: params.decidedBy ?? 'agent',
+    recorderSessionId: recorder.sessionId,
+    recorderAgentId: recorder.agentId,
   };
 
   // T11552: Insert with the sequential id allocated ATOMICALLY inside the
