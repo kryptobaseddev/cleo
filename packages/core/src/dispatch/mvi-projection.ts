@@ -1295,6 +1295,47 @@ export function writtenInstructions(original: unknown, projected: Record<string,
   return { ...visible, handoff: { ...shown, continuation: { ...preview, changedWork } } };
 }
 
+/** Keep a shortening warning inseparable from its historical step, even
+ * when the caller projects only the step list. A fetch returns the stored
+ * evidence, which may itself have been clipped by the original writer.
+ * @internal
+ */
+export function displayedSteps(
+  row: { sessionId?: unknown; nextAction?: unknown; nextActionTruncation?: unknown },
+  steps: unknown,
+  compact = false,
+) {
+  const marker = isRecord(row.nextActionTruncation) ? row.nextActionTruncation : undefined;
+  const hint = typeof row.nextAction === 'string' ? row.nextAction : undefined;
+  const source =
+    typeof row.sessionId === 'string' && /^[\w-]+$/.test(row.sessionId)
+      ? 'cleo session status --session ' + row.sessionId + ' --full'
+      : 'cleo briefing inject --section projectHandoff --full';
+  const actions = Array.isArray(steps) && steps.length ? steps : undefined;
+  const nextActions = actions?.map((step: string, index: number) => {
+    if (typeof step !== 'string' || step.length !== 500) return step;
+    const n = index + 1;
+    const original =
+      marker?.['step'] === n && typeof marker['originalChars'] === 'number'
+        ? marker['originalChars']
+        : undefined;
+    if (
+      !index &&
+      hint &&
+      hint.length > step.length &&
+      hint.startsWith(step) &&
+      (!original || original === hint.length)
+    )
+      return hint;
+    const status = original ? 'clipped' : 'possibly clipped';
+    return compact
+      ? `[step ${n} ${status}. Check ${source}]`
+      : step + ` [${status}: 500${original ? ' of ' + original : ''} characters. Check ${source}]`;
+  });
+  const nextAction = hint && actions?.includes(hint) ? nextActions?.[actions.indexOf(hint)] : hint;
+  return { nextAction, nextActions };
+}
+
 /**
  * Prefer an earlier blocker. When the last writer left no steps, also
  * consider the newest earlier ordered plan. Neither is present authority.
@@ -1303,7 +1344,11 @@ export function writtenInstructions(original: unknown, projected: Record<string,
  * @returns The earlier writer's whole instructions, if available.
  * @task T15409
  */
-export function historicalHandoffPreview(original: unknown, projected: Record<string, unknown>) {
+export function historicalHandoffPreview(
+  original: unknown,
+  projected: Record<string, unknown>,
+  compact = false,
+) {
   if (!isRecord(original)) return;
   const source = isRecord(original['briefing']) ? original['briefing'] : original;
   const project = source['projectHandoff'];
@@ -1316,28 +1361,6 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
   )
     return;
   const end = Date.parse(last['endedAt']);
-  // Older writers could retain the complete first instruction only in
-  // the scalar. A marked list must travel with its disclosure or stay hidden.
-  const planFor = (row: Record<string, unknown>, actions: unknown) => {
-    const hint = row['nextAction'];
-    const marker = row['nextActionTruncation'];
-    const first = Array.isArray(actions) ? actions[0] : undefined;
-    const complete =
-      typeof hint === 'string' &&
-      typeof first === 'string' &&
-      first.length === 500 &&
-      hint.length > first.length &&
-      hint.startsWith(first) &&
-      (!marker ||
-        (isRecord(marker) &&
-          marker['step'] === 1 &&
-          marker['count'] === 1 &&
-          marker['originalChars'] === hint.length));
-    if (complete)
-      return { nextActions: [hint, ...(Array.isArray(actions) ? actions.slice(1) : [])] };
-    if (marker) return { nextActionTruncation: marker };
-    return { nextActions: Array.isArray(actions) && actions.length ? actions : undefined };
-  };
   const prior = project['workstreams'].find(
     (row) =>
       isRecord(row) &&
@@ -1349,13 +1372,13 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
       row['continuation']['blockers'].length > 0,
   );
   if (prior) {
-    const { sessionId, note, nextAction, continuation } = prior;
+    const { sessionId, note, continuation, nextActionTruncation } = prior;
     const { changedWork } = continuation;
-    const { nextActions, nextActionTruncation } = planFor(prior, continuation.nextActions);
+    const { nextActions, nextAction } = displayedSteps(prior, continuation.nextActions, compact);
     return {
       sessionId,
       note,
-      nextAction: nextActionTruncation ? undefined : nextAction,
+      nextAction,
       ...(nextActionTruncation && { nextActionTruncation }),
       actionPrStatus: prior['actionPrStatus'],
       blockers: [...continuation.blockers],
@@ -1383,24 +1406,19 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
     )
       continue;
     const steps = row['continuation'];
-    const plan = planFor(row, isRecord(steps) ? steps['nextActions'] : undefined);
-    if (plan.nextActionTruncation)
-      return {
-        authority: 'historical',
-        sessionId: row['sessionId'],
-        endedAt: row['endedAt'],
-        nextActionTruncation: plan.nextActionTruncation,
-        blockers: [],
-      };
-    const hint = row['nextAction'];
-    const nextActions =
-      plan.nextActions ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
+    const { nextActions: plan, nextAction: hint } = displayedSteps(
+      row,
+      isRecord(steps) ? steps['nextActions'] : undefined,
+      compact,
+    );
+    const nextActions = plan ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
     if (!nextActions) continue;
     return {
       authority: 'historical',
       sessionId: row['sessionId'],
       endedAt: row['endedAt'],
       note: row['note'],
+      ...(row['nextActionTruncation'] ? { nextActionTruncation: row['nextActionTruncation'] } : {}),
       actionPrStatus: row['actionPrStatus'] ?? 'unknown',
       nextActions,
       changedWork: isRecord(steps) ? steps['changedWork'] : undefined,

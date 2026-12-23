@@ -16,5 +16,6 @@ and empty linkedPrs fields when the resume command is available. A hold
 keeps its ordered actions and changes when they fit. An identical first
 step need only appear once. Under pressure a saved hint can stand in for
 the first step with a count for a multi-step plan. A clipped first step uses
-its original scalar when available. Otherwise the warning and the recovery
-link replace the partial plan. The hold takes priority.
+its original scalar when available. Otherwise each clipped step carries an
+inline warning and a link to its saved evidence. A possible legacy cutoff
+also gets a warning. The hold takes priority.

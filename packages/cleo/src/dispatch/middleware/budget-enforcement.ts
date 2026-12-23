@@ -250,6 +250,25 @@ async function noteWithheldRecovery(
     return false;
   };
   if (offer(preview)) return restoreChanges();
+  const short = historicalHandoffPreview(original, record, true);
+  if (short?.nextActions?.some((step: string, i: number) => step !== preview.nextActions?.[i])) {
+    // Prefer an intact alternative hint with its step count to a clipped first step.
+    if (
+      'nextAction' in short &&
+      short.nextAction &&
+      short.nextActions.includes(short.nextAction) &&
+      short.nextAction !== short.nextActions[0] &&
+      offer({ ...short, nextActions: undefined, nextActionCount: short.nextActions.length })
+    )
+      return restoreChanges();
+    if (offer(short)) return restoreChanges();
+    if (
+      'nextAction' in short &&
+      short.nextAction === short.nextActions[0] &&
+      offer({ ...short, nextAction: undefined })
+    )
+      return restoreChanges();
+  }
   // Never lose the earlier hold just because its associated plan is large.
   if ('nextAction' in preview) {
     const { nextAction: hint, ...plan } = preview;

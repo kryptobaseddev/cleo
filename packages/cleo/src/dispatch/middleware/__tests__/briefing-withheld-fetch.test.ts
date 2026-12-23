@@ -437,7 +437,7 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
         const tight = await run(
           instruction,
           marked,
-          8192 - size(full.data) + (blockers.length ? 720 : 200),
+          8192 - size(full.data) + (blockers.length ? (marked ? 880 : 720) : 200),
         );
         expect(tight.view).not.toHaveProperty('historicalHandoff.nextAction');
         expect(tight.view).not.toHaveProperty('historicalHandoff.nextActions');
@@ -446,10 +446,53 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       }
       const clipped = await run(continuation.nextActions[0]!, true);
       expect(clipped.view).toHaveProperty('historicalHandoff.nextActionTruncation', marker);
-      // Check the exact response sent over the wire, where undefined fields are absent.
-      const wire = JSON.parse(JSON.stringify(clipped.view));
-      expect(wire).not.toHaveProperty('historicalHandoff.nextAction');
-      expect(wire).not.toHaveProperty('historicalHandoff.nextActions');
+      expect(clipped.view).toMatchObject({
+        historicalHandoff: {
+          authority: 'historical',
+          endedAt: prior.endedAt,
+          blockers,
+          nextActions: [
+            expect.stringContaining('[clipped: 500 of ' + instruction.length + ' characters.'),
+          ],
+        },
+      });
+      const old = await run('Report', false);
+      expect(old.view).toHaveProperty(
+        'historicalHandoff.nextActions.0',
+        expect.stringContaining('possibly clipped'),
+      );
+      const second = await dispatch({
+        lastSession,
+        projectHandoff: {
+          workstreams: [
+            worker,
+            {
+              ...prior,
+              nextAction: 'Read first',
+              nextActionTruncation: { ...marker, step: 2 },
+              continuation: {
+                ...continuation,
+                refs: prior.continuation.refs,
+                changedWork: ['Updated the board'],
+                nextActions: ['Read first', continuation.nextActions[0]],
+              },
+            },
+          ],
+        },
+      });
+      expect(second.view).toMatchObject({
+        historicalHandoff: {
+          authority: 'historical',
+          endedAt: prior.endedAt,
+          note: prior.note,
+          blockers,
+          nextActions: [
+            'Read first',
+            expect.stringContaining('[clipped: 500 of ' + instruction.length + ' characters.'),
+          ],
+          changedWork: ['Updated the board'],
+        },
+      });
     }
   });
 
@@ -467,7 +510,10 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
         resume: { registeredJobs: { preview: [{ hold: 'x'.repeat(padding) }] } },
       });
     const full = await run(0);
-    expect(full.view).toHaveProperty('historicalHandoff.nextActions', nextActions);
+    expect(full.view).toHaveProperty('historicalHandoff.nextActions', [
+      expect.stringContaining(nextActions[0] + ' [possibly clipped: 500 characters.'),
+      'Report',
+    ]);
     const limit = 8192 - size(full.data);
     for (let extra = 100; extra <= 450; extra += 50) {
       const { view } = await run(limit + extra);

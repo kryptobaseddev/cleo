@@ -15,7 +15,11 @@ import type {
   ProjectHandoffWorkstream,
   SessionContinuation,
 } from '@cleocode/contracts';
-import { capEnvelopeData, type EnvelopeCapMarker } from '../dispatch/mvi-projection.js';
+import {
+  capEnvelopeData,
+  displayedSteps,
+  type EnvelopeCapMarker,
+} from '../dispatch/mvi-projection.js';
 
 /** Briefing fields that `cleo briefing inject --section` prints on its own. */
 export const BRIEFING_RECOVERY_SECTIONS = [
@@ -144,6 +148,7 @@ function fitHandoff(
   capBytes: number,
   originalBytes: number,
   fullView: string,
+  warnings: ReadonlyMap<string, string[]>,
 ) {
   const marker: EnvelopeCapMarker = {
     capBytes,
@@ -194,7 +199,32 @@ function fitHandoff(
       if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
     });
   }
+  // A large unrelated field must not displace the second instruction.
+  kept.forEach((row, i) => {
+    const actions = row.continuation?.nextActions;
+    if (!actions?.length) return;
+    for (let j = 0; j < actions.length; j++) {
+      const prior = workstreams[i]?.continuation?.nextActions ?? [];
+      if (prior.length > j) continue;
+      const step = actions[j]!;
+      const append = (value: string) =>
+        offer(i, {
+          continuation: { ...workstreams[i]?.continuation, nextActions: [...prior, value] },
+        });
+      append(step);
+      if ((workstreams[i]?.continuation?.nextActions?.length ?? 0) > j) continue;
+      const warning = warnings.get(row.sessionId)?.[j];
+      if (warning && warning !== step) append(warning);
+      if ((workstreams[i]?.continuation?.nextActions?.length ?? 0) <= j) break;
+    }
+  });
+  kept.forEach((row, i) => {
+    const changedWork = row.continuation?.changedWork;
+    if (changedWork?.length)
+      offer(i, { continuation: { ...workstreams[i]?.continuation, changedWork } });
+  });
   for (const key of [
+    'nextActionTruncation',
     'nextAction',
     'note',
     'lastTask',
@@ -228,7 +258,23 @@ export async function readBriefingRecoverySection(
   options: { full?: boolean; tokenBound?: number; scope?: string } = {},
 ): Promise<BriefingRecoveryRead> {
   const { computeBriefingRecoverySection } = await import('./briefing.js');
-  const value = await computeBriefingRecoverySection(projectRoot, section, options.scope);
+  const raw = await computeBriefingRecoverySection(projectRoot, section, options.scope);
+  const warnings = new Map<string, string[]>();
+  const display = (row: ProjectHandoffWorkstream) => {
+    const actions = row.continuation?.nextActions;
+    if (!Array.isArray(actions) || !actions.some((s) => s.length === 500)) return row;
+    const { nextAction, nextActions } = displayedSteps(row, actions);
+    warnings.set(row.sessionId, displayedSteps(row, actions, true).nextActions!);
+    return {
+      ...row,
+      nextAction: nextAction ?? row.nextAction,
+      continuation: { ...row.continuation!, nextActions: nextActions! },
+    };
+  };
+  const value =
+    section === 'projectHandoff' && raw && 'workstreams' in raw
+      ? { ...raw, workstreams: raw.workstreams.map(display) }
+      : raw;
   const fullCommand = briefingRecoveryCommand(section, { full: true, scope: options.scope });
   const bound = options.full ? null : (options.tokenBound ?? BRIEFING_RECOVERY_TOKEN_BOUND);
   if (value === null || value === undefined) {
@@ -248,7 +294,7 @@ export async function readBriefingRecoverySection(
     bound === null
       ? { data: value, capped: false }
       : ((totalTokens > bound && section === 'projectHandoff' && 'workstreams' in value
-          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand)
+          ? fitHandoff(value, bound * BYTES_PER_TOKEN, originalBytes, fullCommand, warnings)
           : undefined) ??
         capEnvelopeData(value, { fullView: fullCommand, capBytes: bound * BYTES_PER_TOKEN }));
   return {
