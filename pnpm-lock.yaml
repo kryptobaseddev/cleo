@@ -5,6 +5,10 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@cleocode/goal>@cleocode/core': '-'
+  '@cleocode/goal>@opentui/solid': '-'
+  '@cleocode/goal>solid-js': '-'
+  '@cleocode/goal>yaml': '-'
   path-to-regexp: '>=8.4.2'
   brace-expansion: '>=2.0.3'
   picomatch: '>=4.0.4'
@@ -551,6 +555,9 @@ importers:
         specifier: 4.3.6
         version: 4.3.6
     devDependencies:
+      '@cleocode/goal':
+        specifier: ^0.14.3
+        version: 0.14.3
       '@cleocode/utils':
         specifier: workspace:*
         version: link:../utils
@@ -1423,6 +1430,16 @@ packages:
 
   '@clack/prompts@1.2.0':
     resolution: {integrity: sha512-4jmztR9fMqPMjz6H/UZXj0zEmE43ha1euENwkckKKel4XpSfokExPo5AiVStdHSAlHekz4d0CA/r45Ok1E4D3w==}
+
+  '@cleocode/goal@0.14.3':
+    resolution: {integrity: sha512-65pOIMTzY7wxiXMFP3J4dEnckivMHm5yVyZBB+aBdsfK/ClIg4SSQvIZmGeBy0Re/hDdYtGvxp3lgQ1DdGvnFg==}
+    engines: {node: '>=22.14.0', opencode: '>=2.0.22'}
+    hasBin: true
+    peerDependencies:
+      '@cleocode/core': '*'
+    peerDependenciesMeta:
+      '@cleocode/core':
+        optional: true
 
   '@cleocode/lafs-protocol@1.8.0':
     resolution: {integrity: sha512-rIZgtQvG9Odom0oeP4ng/pmCcpZ0J3W0pt1lMj3qgudCLV/yeRUOpShBjoReA3YJPmm27fbm4XAVel2jnWG0FQ==}
@@ -7114,6 +7131,8 @@ snapshots:
       fast-string-width: 1.1.0
       fast-wrap-ansi: 0.1.6
       sisteransi: 1.0.5
+
+  '@cleocode/goal@0.14.3': {}
 
   '@cleocode/lafs-protocol@1.8.0':
     dependencies:
