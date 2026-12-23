@@ -8,8 +8,9 @@
  * (`tbl`, `uid`, `hlc`, `deleted = 1`), so a receiver can still tell a
  * deleted uid from a never-seen one and a late op never resurrects the row.
  * It is found by its WITHOUT ROWID key and has no entry in the tombstone
- * index (which holds only full tombstones): about 155 B per row as measured,
- * within the spec's ~190 B.
+ * index (which holds only full tombstones). It does have one in the clock
+ * heal's `_sync_row_meta_hlc` index, which must see every HLC (T15613): about
+ * 265 B per row in all, as measured.
  *
  * Append-only tables get no per-row tombstone at all (the sealer removes
  * their meta on D); the horizon fold into `_sync_tomb_fold` needs checkpoint

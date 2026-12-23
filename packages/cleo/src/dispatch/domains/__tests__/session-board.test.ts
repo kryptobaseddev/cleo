@@ -17,6 +17,12 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const activeWorkers = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/adapters/orca-execution', () => ({
+  OrcaExecutionBackend: class {
+    activeWorkers = activeWorkers;
+  },
+}));
 const epicRead = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/project-scope', async (original) => ({
   ...(await original<typeof import('@cleocode/core/project-scope')>()),
@@ -86,6 +92,52 @@ describe('session.board is a read-only project query (T15277)', () => {
     setFieldContext(resolveFieldContext({}));
     setProjectionOptOut(false);
     process.exitCode = undefined;
+  });
+
+  it('T15592 shares the optional workers probe and cursor validation between CLI and MCP', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    activeWorkers.mockResolvedValue(null);
+    try {
+      await handler.query('board', {});
+      await handler.query('board', { lead: true });
+      for (const extra of [
+        { workers: 'true' },
+        { lead: true },
+        { state: 'blocked' },
+        { compact: true },
+        { jobs: true },
+        { gitPage: true },
+        { limit: 2 },
+        { prs: true },
+        { mbx: true },
+        { cursor: 'other' },
+      ]) {
+        expect(await handler.query('board', { workers: true, ...extra })).toMatchObject({
+          success: false,
+          error: { code: 'E_VALIDATION' },
+        });
+      }
+      expect(activeWorkers).not.toHaveBeenCalled();
+      await runCommand(sessionCommand, { rawArgs: ['board', '--workers'] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ workers: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: true,
+        data: { coverage: 'unavailable', workers: null },
+      });
+      expect(activeWorkers).toHaveBeenCalledExactlyOnceWith('/local-project');
+      const cursor = 'workers.' + 'a'.repeat(43);
+      await runCommand(sessionCommand, { rawArgs: ['board', '--workers', '--cursor', cursor] });
+      const check = dispatch.mock.calls[1]![3];
+      expect(check).toEqual({ workers: true, cursor });
+      expect(await handler.query('board', check)).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      });
+      expect(activeWorkers).toHaveBeenCalledTimes(2);
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('T15426 keeps passive lead reads opt-in and routes CLI and MCP to the same operation', async () => {

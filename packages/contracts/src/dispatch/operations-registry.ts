@@ -1263,6 +1263,13 @@ export const OPERATIONS: OperationDef[] = [
           'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
       },
       {
+        name: 'workers',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.',
+      },
+      {
         name: 'jobs',
         type: 'boolean',
         required: false,

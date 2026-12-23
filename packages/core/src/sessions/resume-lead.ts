@@ -9,6 +9,7 @@ import {
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
@@ -19,6 +20,7 @@ import type {
 import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
+import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
@@ -142,31 +144,49 @@ async function linkedSource(
   notes: ReadonlyMap<string, string>,
   pr: number,
   manifest: string,
+  refuse?: (reason: string) => never,
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
-  if (!ids.length) return;
+  if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
   const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
   const [link] = links;
+  if (!link) {
+    // Only a rejected write needs this diagnostic. Never authorize from a child
+    // link or expand the passive reader's bounded root set.
+    if (!refuse) return;
+    const other = (await latestPrLinks(projectRoot, undefined, 100)).find(
+      (row) => row.prNumber === pr,
+    );
+    return refuse(
+      other
+        ? `The link on ${other.taskId} is outside the eligible roots. A child task or continuation cannot supply the queue receipt.`
+        : 'No receipt for this PR on an eligible root.',
+    );
+  }
+  if (links.length !== 1)
+    return refuse?.(
+      `Multiple roots have links for this PR: ${links.map((row) => row.taskId).join(', ')}.`,
+    );
+  if (link.state !== 'OPEN') return refuse?.(`The link on ${link.taskId} is ${link.state}.`);
   if (
-    links.length !== 1 ||
-    !link ||
-    link.state !== 'OPEN' ||
     !link.headSha ||
     !revision.safeParse(link.headSha).success ||
     !z.string().uuid().safeParse(link.id).success ||
     !['success', 'failure', 'pending', 'none'].includes(link.ciState)
   )
-    return;
+    return refuse?.(`The receipt on ${link.taskId} has an invalid head, identifier or CI state.`);
 
   // A declared queue, including an empty one, has veto power. A stale or
   // ambiguous snapshot cannot be replaced with the first matching PR.
   for (const id of ids) {
     const value = noteValue(notes.get(id));
     if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
-    if (id !== link.taskId) return;
+    if (id !== link.taskId)
+      return refuse?.(`The queue is on ${id} but the link is on ${link.taskId}.`);
     const queue = queueNote.safeParse(value);
-    const rows = queue.success ? queue.data.openPRs.filter((row) => row.number === pr) : [];
+    if (!queue.success) return refuse?.(`The saved queue on ${id} is malformed.`);
+    const rows = queue.data.openPRs.filter((row) => row.number === pr);
     const [row] = rows;
     if (
       !row ||
@@ -174,7 +194,9 @@ async function linkedSource(
       row.head !== link.headSha ||
       (row.receiptId !== undefined && row.receiptId !== link.id)
     )
-      return;
+      return refuse?.(
+        `The saved queue on ${id} is stale or ambiguous for this PR. Check the number, head and receipt.`,
+      );
   }
   const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
   const revisionSha = link.headSha;
@@ -193,6 +215,33 @@ async function linkedSource(
   };
 }
 
+function targetFix(pr?: number) {
+  return pr === undefined
+    ? 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.'
+    : `Name only PR #${pr}. Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
+}
+
+// Prose and command flags cannot reliably distinguish a second PR from an
+// unrelated number. Reject ambiguity without rewriting the evidence.
+function checkpointConflict(action: string, pr?: number): string | undefined {
+  const prefix = 'Checkpoint action conflicts with its target.';
+  const text = action.replace(
+    /\bT\d+\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    // Explicit references keep their digits even when they look like
+    // a version, date or short revision (for example #431.0 or #4310000).
+    (token, index: number) =>
+      /(?:#|\bprs?[\s:-]*|\bpulls?\/)\s*$/i.test(action.slice(0, index)) ? token : ' ',
+  );
+  for (const [digits] of text.matchAll(/\d+/g)) {
+    if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
+  }
+  // No authenticated repository binding is available in a historical preview.
+  // Treat repository overrides and qualified targets as unverifiable.
+  if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(action))
+    return prefix + ' Cannot verify the repository.';
+  return undefined;
+}
+
 /** Prepare an ordinary task note from project evidence. No write or network. */
 export async function linkedCheckpointNote(
   projectRoot: string,
@@ -203,6 +252,7 @@ export async function linkedCheckpointNote(
     TasksUpdateQueryParams,
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
+  refuse?: (reason: string) => never,
 ) {
   const parsed = z
     .object({
@@ -212,26 +262,46 @@ export async function linkedCheckpointNote(
       checkpointBlockers: z.array(nonblank).default([]),
     })
     .safeParse(input);
-  if (!parsed.success) return;
+  if (!parsed.success)
+    return refuse?.(
+      `Invalid or blank checkpoint field: ${parsed.error.issues[0]?.path.join('.')}.`,
+    );
   const {
     checkpointPr,
     checkpointTask,
     notes: savedNextAction,
     checkpointBlockers: blockers,
   } = parsed.data;
+  const conflict = checkpointConflict(savedNextAction, checkpointPr);
+  if (conflict) {
+    // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix(checkpointPr) });
+  }
   if (checkpointTask) {
-    if (checkpointPr !== undefined) return;
+    if (checkpointPr !== undefined) return refuse?.('Choose a PR or a task, never both.');
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
     return encodeCheckpoint(action, source.digest(action));
   }
   if (!checkpointPr) return;
-  const source = await linkedSource(projectRoot, continuation, notes, checkpointPr, manifest);
+  const source = await linkedSource(
+    projectRoot,
+    continuation,
+    notes,
+    checkpointPr,
+    manifest,
+    refuse,
+  );
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
-  return encodeCheckpoint(leadHandoff, source.digest(leadHandoff));
+  return (
+    encodeCheckpoint(leadHandoff, source.digest(leadHandoff)) ??
+    refuse?.(
+      `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
+    )
+  );
 }
 
 function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string) {
@@ -240,8 +310,30 @@ function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
 
-/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+/** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  projectRoot: string,
+  manifest: string,
+): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+  const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
+  if (!checked.success) return checked;
+  const saved = checked.data;
+  const conflict = checkpointConflict(
+    saved.savedNextAction,
+    'kind' in saved ? undefined : saved.prNumber,
+  );
+  if (conflict)
+    // @sync-invariant none:local-only Keep the historical note available for inspection.
+    return engineError('E_VALIDATION', conflict, {
+      fix: targetFix('kind' in saved ? undefined : saved.prNumber),
+    });
+  return checked;
+}
+
+/** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
+async function readCheckpointSource(
   continuation: string,
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
@@ -359,7 +451,7 @@ export async function leadCheckpointPreview(
   const value = noteValue(note);
   if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
   if (!sources) return historical;
-  const checked = await readLeadHandoff(taskId, sources.notes, projectRoot, sources.manifest);
+  const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   if (!checked.success) return historical;
   const { blockers, savedNextAction } = checked.data;
   const target =
@@ -375,15 +467,17 @@ export async function leadCheckpointPreview(
       params: { lead: true },
     },
   } as const;
-  // Include all holds or just the count. Never clip a hold mid-instruction.
+  // Charge the text and every hold together. The fixed CLI/MCP lookup
+  // belongs to the enclosing projection and never displaces a hold.
+  const fits = (text: string) =>
+    Buffer.byteLength(JSON.stringify({ text, reportedBlockers: blockers })) <= budget;
+  if (!fits(preview.text)) return preview;
   const withHolds = { ...preview, reportedBlockers: blockers };
-  if (Buffer.byteLength(JSON.stringify(withHolds)) > budget) return preview;
-  const withAction = { ...withHolds, text: preview.text + ' Saved action: ' + savedNextAction };
-  return Buffer.byteLength(JSON.stringify(withAction)) <= budget &&
-    ('kind' in checked.data
-      ? !/#\d|\bPR\s*\d|\/pull\//i.test(savedNextAction)
-      : actionNumber(withAction.text) === checked.data.prNumber)
-    ? withAction
+  const text = preview.text + ' Saved action: ' + savedNextAction;
+  return fits(text) &&
+    !savedNextAction.endsWith('…') &&
+    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
+    ? { ...withHolds, text }
     : withHolds;
 }
 

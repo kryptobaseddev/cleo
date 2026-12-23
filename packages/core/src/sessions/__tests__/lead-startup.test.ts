@@ -1,0 +1,285 @@
+/** Cold lead context must survive zero tool calls and late changes (T15596). */
+
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { formatProjectManifest } from '@cleocode/paths';
+import { describe, expect, it, vi } from 'vitest';
+import { createLeadStartup, readLeadStartup } from '../lead-startup.js';
+
+const project = { projectRoot: '/fixture', projectId: 'one' };
+const cursor = 'lead.' + 'x'.repeat(43);
+const query = { lead: true, prs: true };
+const status = {
+  authority: 'evidence-only',
+  projectId: project.projectId,
+  leadTransfer: { authorized: false },
+  incumbent: {
+    state: 'live',
+    head: { agent: 'lead', host: 'box' },
+    liveness: { scope: 'native', authoritative: true, heartbeat_age_s: 4 },
+  },
+  prCheck: { state: 'live', open: 1, savedQueue: 'matches' },
+  actionPrStatus: 'open',
+};
+const full = {
+  ...status,
+  anchors: 'valid',
+  source: 'resolved',
+  index: 'resolved',
+  withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote.',
+  continuation: 'T1',
+  open: { ready: 4, blocked: 1 },
+  handoff: {
+    success: true,
+    data: {
+      savedNextAction: 'Review #81',
+      blockers: ['Hold receipt Δ-337'],
+      sourceTaskIds: ['T1', 'T2'],
+    },
+  },
+  roots: [
+    { id: 'T1', status: 'resolved', beforeNote: 1, total: 1, note: 'Check the owner record' },
+    { id: 'T2', status: 'resolved', beforeNote: 1, total: 1, note: 'Review #81 before #33' },
+    {
+      id: 'T3',
+      status: 'resolved',
+      beforeNote: 1,
+      total: 1,
+      note: 'STOP. Newer hold "F42".\nDo not promote.',
+    },
+  ],
+  openPrHeads: [{ number: 81, headRefOid: 'c'.repeat(40) }],
+  recheckCursor: cursor,
+};
+
+const ok = (data: object) => ({ success: true, data });
+const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
+
+describe('lead startup host', () => {
+  it('names only a declared unresolved index as a gap', async () => {
+    for (const index of [undefined, 'resolved', 'missing']) {
+      const result = await createLeadStartup(async () => ok({ ...full, index }))(project);
+      expect(result.incomplete).toEqual(index === 'missing' ? ['index'] : []);
+    }
+  });
+
+  it('keeps a live incumbent and the failure reason when there are no declared anchors', async () => {
+    const partial = {
+      ...status,
+      anchors: 'absent',
+      open: { ready: 1 },
+      continuation: null,
+      roots: [],
+      handoff: { success: false, error: { message: 'Incomplete evidence.' } },
+      recheckCursor: null,
+      withheldRead: full.withheldRead,
+    };
+    const result = await createLeadStartup(async () => ok(partial))(project);
+    const { recheckCursor: _, ...evidence } = partial;
+    expect(result.board).toEqual(evidence);
+    expect(result.incomplete).toContain('cursor');
+    expect(result.incomplete).toEqual(
+      expect.arrayContaining(['anchors', 'source', 'roots', 'continuation', 'handoff']),
+    );
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('names a missing queue comparison even with a complete live listing', async () => {
+    const data = { ...full, prCheck: { ...full.prCheck, savedQueue: 'unknown' } };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.incomplete).toEqual(['unknown PR queue']);
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('distinguishes an unreadable note from a root with no notes', async () => {
+    for (const unreadable of [true, false]) {
+      const roots = [...full.roots, { id: 'T4', status: 'resolved', unreadable }];
+      const result = await createLeadStartup(async () => ok({ ...full, roots }))(project);
+      expect(result.incomplete.includes('notes')).toBe(unreadable);
+    }
+  });
+
+  it('reads the actual store from a linked worktree and a host-selected CLEO_ROOT', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'cleo-linked-start-'));
+    const main = join(base, 'main');
+    const linked = join(base, 'linked');
+    const meta = join(main, '.git', 'worktrees', 'linked');
+    const id = 'startup-anchor-project';
+    try {
+      for (const key of [
+        'CLEO_DIR',
+        'CLEO_ROOT',
+        'CLEO_PROJECT_ROOT',
+        'CLEO_SESSION_ID',
+        'CLEO_AGENT_ID',
+      ])
+        vi.stubEnv(key, undefined);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const external = await import('../resume-lead.js');
+      vi.spyOn(external, 'readLeadPrHeads').mockResolvedValue(null);
+      await mkdir(join(main, '.cleo', 'backups', 'operational'), { recursive: true });
+      await mkdir(meta, { recursive: true });
+      await mkdir(linked);
+      await writeFile(join(meta, 'commondir'), '../..\n');
+      await writeFile(join(meta, 'gitdir'), join(linked, '.git') + '\n');
+      await writeFile(join(linked, '.git'), 'gitdir: ' + meta + '\n');
+      await writeFile(
+        join(main, '.cleo', 'project.json'),
+        formatProjectManifest({ schemaVersion: 1, id, name: 'Startup' }),
+      );
+      await writeFile(join(main, '.cleo', 'project-info.json'), JSON.stringify({ projectId: id }));
+      const first = await readLeadStartup(linked);
+      vi.stubEnv('CLEO_ROOT', main);
+      const second = await readLeadStartup(base);
+      for (const result of [first, second]) {
+        expect(result?.board).toMatchObject({
+          projectId: id,
+          anchors: 'absent',
+          roots: [],
+          handoff: { success: false },
+        });
+        expect(result?.board?.withheldRead).toContain('cleo_tasks_show');
+        expect(result?.incomplete).not.toContain('index');
+        expect(result?.transferAuthorized).toBe(false);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      await closeAllDatabases();
+      await rm(base, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  it('preserves exact records, refreshes the observation and sends one scoped cursor on reuse', async () => {
+    const fresh = {
+      ...status.incumbent,
+      liveness: { ...status.incumbent.liveness, heartbeat_age_s: 12 },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true, incumbent: fresh }));
+    const startup = createLeadStartup(read);
+    for (const incumbent of [status.incumbent, fresh]) {
+      const result = await startup(project);
+      expect(result).toMatchObject({
+        transferAuthorized: false,
+        board: {
+          incumbent,
+          roots: full.roots,
+          index: full.index,
+          withheldRead: full.withheldRead,
+          open: full.open,
+          handoff: full.handoff,
+          openPrHeads: full.openPrHeads,
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain(cursor);
+    }
+    expect(read.mock.calls).toEqual([
+      [project.projectRoot, query],
+      [project.projectRoot, { ...query, cursor }],
+    ]);
+  });
+
+  it('discards a stale hold before one full reread and never revives evidence on an outage', async () => {
+    const later = {
+      ...full,
+      roots: [...full.roots.slice(0, 2), { ...full.roots[2], note: 'New STOP 233' }],
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(later))
+      .mockRejectedValueOnce(new Error('private diagnostics'))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    const second = await startup(project);
+    expect(second.board?.roots).toEqual(later.roots);
+    expect(JSON.stringify(second)).not.toContain('F42');
+    for (let i = 0; i < 2; i++) {
+      const result = await startup(project);
+      expect(result.board).toBeNull();
+      expect(result.transferAuthorized).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('private diagnostics');
+    }
+    expect(read.mock.calls.map((x) => x[1])).toEqual([
+      query,
+      { ...query, cursor },
+      query,
+      { ...query, cursor },
+      query,
+    ]);
+  });
+
+  it('never crosses a project or accepts a reply that grants authority', async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(ok({ ...full, leadTransfer: { authorized: true } }));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    expect((await startup({ ...project, projectId: 'two' })).board).toBeNull();
+    expect((await startup(project)).board).toBeNull();
+    expect(read.mock.calls.map((x) => x[1])).toEqual([query, query, query]);
+  });
+
+  it('round-trips a split checkpoint without changing JSON key order or retaining caller edits', async () => {
+    const noteParts = { prefix: '{"leadHandoff":', jsonPointer: '/handoff/data', suffix: '}' };
+    const parts = {
+      ...full,
+      roots: [{ ...full.roots[0], note: undefined, noteParts }, ...full.roots.slice(1)],
+    };
+    const startup = createLeadStartup(
+      vi
+        .fn()
+        .mockResolvedValueOnce(ok(parts))
+        .mockResolvedValueOnce(ok({ ...status, unchanged: true })),
+    );
+    const first = await startup(project);
+    first.board?.roots.splice(0);
+    const second = await startup(project);
+    expect(second.board?.roots).toEqual(parts.roots);
+    expect(second.incomplete).toEqual([]);
+    expect(JSON.stringify(second.board?.handoff)).toBe(JSON.stringify(full.handoff));
+  });
+
+  it('drops a late reply after switching workspaces', async () => {
+    const first = Promise.withResolvers<object>();
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(ok({ ...full, projectId: 'two' }));
+    const startup = createLeadStartup(read);
+    const pending = startup(project);
+    expect((await startup({ projectRoot: '/other', projectId: 'two' })).board?.projectId).toBe(
+      'two',
+    );
+    first.resolve(ok(full));
+    expect((await pending).board).toBeNull();
+  });
+
+  it.each([
+    {
+      incumbent: {
+        ...status.incumbent,
+        liveness: { ...status.incumbent.liveness, authoritative: false },
+      },
+    },
+    { prCheck: { state: 'live', open: 1, savedQueue: 'differs' } },
+    { incumbent: { state: 'unknown' }, recheckCursor: null },
+    { handoff: { success: false }, leadTransfer: undefined },
+    { prCheck: { state: 'unavailable' }, openPrHeads: undefined, recheckCursor: null },
+    { prCheck: { state: 'live', open: 1, headsOmitted: true }, openPrHeads: undefined },
+    { roots: [{ id: 'T1', status: 'resolved', withheld: true }], recheckCursor: null },
+  ])('surfaces incomplete evidence and never transfers on %o', async (fields) => {
+    const result = await createLeadStartup(async () => ok({ ...full, ...fields }))(project);
+    expect(result.transferAuthorized).toBe(false);
+    expect(result.incomplete.length).toBeGreaterThan(0);
+    expect(result.board?.roots).toEqual('roots' in fields ? fields.roots : full.roots);
+  });
+});

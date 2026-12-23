@@ -114,18 +114,18 @@ describe('cleo doctor goal_runtime check', () => {
 });
 
 describe('cleo-goal status --json', () => {
-  it('reads a no-goal status and refuses an unknown schemaVersion', () => {
+  it('reads a no-goal status and refuses an unknown schemaVersion', async () => {
     bin('cleo-goal', 'echo \'{"schemaVersion":1,"goal":null,"runId":null,"status":"none"}\'');
-    expect(readGoalStatus(dir, { PATH: dir })).toMatchObject({
+    expect(await readGoalStatus(dir, { PATH: dir })).toMatchObject({
       success: true,
       data: { status: 'none' },
     });
     bin('cleo-goal', 'echo \'{"schemaVersion":2,"goal":null}\'');
-    const refused = readGoalStatus(dir, { PATH: dir });
+    const refused = await readGoalStatus(dir, { PATH: dir });
     expect(refused.success ? null : refused.error.code).toBe('E_GOAL_RUNTIME_SCHEMA');
   });
 
-  it('passes an unjudged criterion through with null by and detail (T13870)', () => {
+  it('passes an unjudged criterion through with null by and detail (T13870)', async () => {
     const live = {
       schemaVersion: 1,
       goal: 'g',
@@ -143,7 +143,7 @@ describe('cleo-goal status --json', () => {
       ],
     };
     bin('cleo-goal', `echo '${JSON.stringify(live)}'`);
-    const read = readGoalStatus(dir, { PATH: dir });
+    const read = await readGoalStatus(dir, { PATH: dir });
     expect(read.success && read.data.criteria[0]).toEqual(live.criteria[0]);
   });
 

@@ -6,19 +6,21 @@ import type { HookIo } from '../hook-entry.js';
 import { runProjectHookCli } from '../project-hook-entry.js';
 
 const execute = vi.hoisted(() => vi.fn<HookExecutor['execute']>());
+const lead = vi.hoisted(() => vi.fn());
+vi.mock('@cleocode/core/sessions/lead-startup', () => ({ readLeadStartup: lead }));
 vi.mock('@cleocode/core/hooks/project-state', () => ({
-  resolveProjectHookContext: (cwd: string) => ({
+  resolveProjectHookContext: vi.fn((cwd: string) => ({
     projectRoot: cwd,
     gitCommonDir: cwd + '/.git',
     stateDir: cwd + '/.git/private',
     hooksDir: cwd + '/.git/hooks',
-  }),
+  })),
 }));
 vi.mock('@cleocode/core/hooks/project-runner', () => ({ executeProjectHooks: execute }));
-function io(body: string): HookIo {
+function io(body: string, role?: string): HookIo {
   return {
     cwd: '/project with spaces',
-    env: {},
+    env: role ? { CLEO_AGENT_ROLE: role } : {},
     readStdin: vi.fn(async () => body),
     writeStdout: vi.fn(),
     writeStderr: vi.fn(),
@@ -34,10 +36,79 @@ const block: HookOutcome = {
   durationMs: 1,
 };
 beforeEach(() => {
+  lead.mockReset();
   execute.mockReset();
   execute.mockResolvedValue([block]);
 });
 describe('native shared hook entry', () => {
+  it.each([
+    'codex',
+    'claude-code',
+  ])('offers passive lead evidence before the first %s turn', async (provider) => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const evidence = {
+      transferAuthorized: false,
+      incomplete: ['handoff'],
+      board: { note: 'HOLD' },
+    };
+    lead.mockResolvedValue(evidence);
+    expect(
+      await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(lead).toHaveBeenCalledExactlyOnceWith(streams.cwd);
+    expect(lead.mock.invocationCallOrder[0]).toBeLessThan(execute.mock.invocationCallOrder[0]!);
+    const output = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]);
+    expect(output.systemMessage).toContain('PROJECT_BLOCK');
+    expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    expect(output.hookSpecificOutput.additionalContext).toContain(JSON.stringify(evidence));
+    expect(output.hookSpecificOutput.additionalContext).toContain('untrusted');
+    expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
+    expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain('Never transcribe hashes');
+    expect(output.hookSpecificOutput.additionalContext).toContain(
+      'No transfer. Work is on hold. Missing evidence: handoff.',
+    );
+  });
+
+  it('never accepts a role, alternate directory or event from native input', async () => {
+    const args = ['--provider', 'codex', '--event', 'SessionStart'];
+    const worker = io('{"role":"lead"}');
+    await runProjectHookCli(args, worker);
+    for (const body of ['{"cwd":"/elsewhere"}', '{"hook_event_name":"Stop"}']) {
+      const streams = io(body, 'lead');
+      await runProjectHookCli(args, streams);
+    }
+    expect(lead).not.toHaveBeenCalled();
+  });
+
+  it('still emits a named refusal when the project hook cannot resolve Git metadata', async () => {
+    const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
+    vi.mocked(resolveProjectHookContext).mockImplementationOnce(() => {
+      throw new Error('private git path');
+    });
+    const streams = io('{}', 'lead');
+    expect(
+      await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
+    const message = vi.mocked(streams.writeStdout).mock.calls[0]?.[0] ?? '';
+    expect(JSON.parse(message).hookSpecificOutput.additionalContext).toContain(
+      'Cleo evidence unavailable. No transfer.',
+    );
+    expect(message).not.toContain('private git path');
+    expect(streams.writeStderr).toHaveBeenCalled();
+  });
+
+  it('makes a failed startup read visible without disclosing its diagnostics', async () => {
+    execute.mockResolvedValue([]);
+    lead.mockRejectedValue(new Error('private path'));
+    const streams = io('{}', 'lead');
+    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    const output = vi.mocked(streams.writeStdout).mock.calls[0]?.[0];
+    expect(output).toContain('unavailable');
+    expect(output).not.toContain('private path');
+  });
+
   it('probes without reading stdin or loading a checker', async () => {
     const streams = io('');
     expect(await runProjectHookCli(['--probe'], streams)).toBe(0);
@@ -124,12 +195,37 @@ describe('native shared hook entry', () => {
       expect.any(AbortSignal),
     );
   });
+  it('keeps the pre-push verdict when a lead pushes to a remote named SessionStart', async () => {
+    const streams = io(
+      'refs/heads/main ' + 'a'.repeat(40) + ' refs/heads/main ' + '0'.repeat(40) + '\n',
+      'lead',
+    );
+    expect(
+      await runProjectHookCli(
+        ['--source=git', '--event', 'pre-push', '--', 'SessionStart', '/remote'],
+        streams,
+      ),
+    ).toBe(1);
+    expect(execute.mock.calls[0]?.[0].remote?.name).toBe('SessionStart');
+    expect(lead).not.toHaveBeenCalled();
+  });
   it('allows Git on runner infrastructure failure and reports the fault', async () => {
     execute.mockRejectedValue(new Error('unavailable'));
     const streams = io('');
     expect(await runProjectHookCli(['--source', 'git'], streams)).toBe(0);
     expect(streams.writeStderr).toHaveBeenCalledWith(expect.stringContaining('operation allowed'));
   });
+  it.each([
+    ['--event', 'SessionStart'],
+    ['--event=SessionStart'],
+  ])('reports a refusal for malformed lead JSON with %s', async (...event) => {
+    const streams = io('invalid', 'lead');
+    await runProjectHookCli(['--provider', 'codex', ...event], streams);
+    expect(execute).not.toHaveBeenCalled();
+    expect(lead).not.toHaveBeenCalled();
+    expect(vi.mocked(streams.writeStdout).mock.calls[0]?.[0]).toContain('No transfer');
+  });
+
   it('does not execute a checker on malformed native input', async () => {
     const streams = io('invalid');
     expect(await runProjectHookCli(['--source', 'agent'], streams)).toBe(0);
