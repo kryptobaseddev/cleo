@@ -10,9 +10,10 @@
  * `cleo hook session-end` ({@link sessionEndHook}; Claude Code `SessionEnd`).
  *
  * 1. When a goal workspace exists (`.opencode/goals/` at or above the project),
- *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else `<bin> tick` with the CLEO
- *    Goal bin resolved as `cleo-goal`, then its alias `ocg`) with the
- *    harness's Stop JSON on stdin. With no workspace, or no bin, there is no
+ *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else the installed CLEO Goal's
+ *    `@cleocode/goal/tick` in this process (T15563), else `<bin> tick` with the
+ *    bin resolved as `cleo-goal`, then its alias `ocg`) with the harness's
+ *    Stop JSON. With no workspace, or no bin, there is no
  *    tick: the no-goal path costs nothing, and an unrelated binary never sees
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
@@ -26,9 +27,10 @@
  *    as do absent, failed and malformed ticks. Ask-enforce errors fail open.
  *
  * `CLEO_GOAL_TICK=off` skips the tick. Claude Code and Codex answer a Stop
- * hook in the same `{"decision":"block","reason"}` shape. The tick runs in its
- * own process group. At the stated deadline (`CLEO_GOAL_TICK_DEADLINE_MS`),
- * the group gets SIGTERM followed by SIGKILL after a short cleanup grace.
+ * hook in the same `{"decision":"block","reason"}` shape. A spawned tick runs in
+ * its own process group. At the stated deadline (`CLEO_GOAL_TICK_DEADLINE_MS`),
+ * the group gets SIGTERM followed by SIGKILL after a short cleanup grace. An
+ * in-process tick past it is abandoned: the hook answers, then exits.
  *
  * @epic T13791
  * @task T13796
@@ -41,6 +43,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
+import type { GoalTickRun } from '@cleocode/core/goal/runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { atomicWrite } from '@cleocode/core/store/atomic.js';
 import { getCleoStateDir } from '@cleocode/paths';
@@ -99,6 +102,8 @@ export interface TickRun {
   readonly status: number | null;
   /** Its stdout. */
   readonly stdout: string;
+  /** An in-process tick that overran its deadline and is still running. */
+  readonly abandoned?: boolean;
 }
 
 /** Side effects of the dispatcher, injectable for tests. */
@@ -111,6 +116,8 @@ export interface StopDispatchDeps {
   readonly goalTick: () => Promise<string | null>;
   /** Whether a goal workspace exists for this Stop (no workspace, no tick). */
   readonly hasGoalWorkspace: (input: string) => boolean;
+  /** Run the tick in this process; null when the installed runtime must be spawned (T15563). */
+  readonly tickInProcess?: (input: string, timeoutMs: number) => Promise<GoalTickRun | null>;
   /** Run the tick command with the Stop JSON on stdin, killed at the deadline. */
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
@@ -235,31 +242,32 @@ function withDeadline<T>(
  * @param stdin - The harness's Stop JSON.
  * @param env - Environment (`CLEO_GOAL_TICK*`; ask-enforce reads `CLEO_ASK_ENFORCE`).
  * @param deps - Tick runner and ask-enforce.
- * @returns What to print to the harness.
+ * @returns What to print to the harness; `tickAbandoned` when an in-process
+ *   tick is still running, so the caller must exit once it has printed.
  */
 export async function stopDispatch(
   stdin: string,
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
-): Promise<{ readonly stdout: string }> {
+): Promise<{ readonly stdout: string; readonly tickAbandoned?: true }> {
   const requested = Number(env.CLEO_GOAL_TICK_TIMEOUT_MS);
   const timeout =
     Number.isFinite(requested) && requested > 0
       ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
       : DEFAULT_TICK_TIMEOUT_MS;
-  const command =
+  const run =
     env.CLEO_GOAL_TICK?.trim().toLowerCase() === 'off' || !deps.hasGoalWorkspace(stdin)
       ? null
-      : env.CLEO_GOAL_TICK_COMMAND?.trim() || (await deps.goalTick());
+      : await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
+  const abandoned = run?.abandoned ? { tickAbandoned: true as const } : {};
   let notice = '';
-  if (command !== null) {
-    const run = await deps.runTick(command, stdin, timeout);
+  if (run !== null) {
     const decision = parseTick(run, deps.provider);
     const retry =
       run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
     if (decision.kind === 'interrupted') {
       const reason = `Goal tick interrupted at the ${timeout / 1000}s deadline. Check cleo-goal status before continuing.`;
-      if (retry) return { stdout: blockAnswer(reason, deps.provider) };
+      if (retry) return { stdout: blockAnswer(reason, deps.provider), ...abandoned };
       deps.warn?.(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
@@ -272,7 +280,22 @@ export async function stopDispatch(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   );
-  return { stdout: asked || notice };
+  return { stdout: asked || notice, ...abandoned };
+}
+
+/** The tick for this Stop: the configured command, else in-process, else the resolved bin. */
+async function runGoal(
+  input: string,
+  custom: string | undefined,
+  timeoutMs: number,
+  deps: StopDispatchDeps,
+): Promise<TickRun | null> {
+  if (!custom) {
+    const run = await deps.tickInProcess?.(input, timeoutMs);
+    if (run) return { started: true, ...run, ...(run.status === null ? { abandoned: true } : {}) };
+  }
+  const command = custom || (await deps.goalTick());
+  return command === null ? null : deps.runTick(command, input, timeoutMs);
 }
 
 /**
@@ -358,6 +381,15 @@ export function processStopDispatchDeps(
     goalTick: async () => {
       const { goalTickCommand } = await import('@cleocode/core/goal/runtime.js');
       return goalTickCommand({ ...process.env, ...env });
+    },
+    tickInProcess: async (input, timeoutMs) => {
+      const { runGoalTick } = await import('@cleocode/core/goal/runtime.js');
+      return runGoalTick(input, {
+        projectRoot: process.cwd(),
+        timeoutMs,
+        provider,
+        env: { ...process.env, ...env },
+      });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
     runTick: (command, input, timeoutMs) => runTickKillable(command, input, timeoutMs, provider),
