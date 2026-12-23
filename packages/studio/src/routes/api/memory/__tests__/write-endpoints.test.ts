@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import type { ProjectContext } from '$lib/server/project-context.js';
 import { POST as decisionPOST } from '../decision-store/+server.js';
@@ -321,25 +321,43 @@ describe('POST /api/memory/decision-store', () => {
     }
   });
 
-  it('never records the agent that started Studio as the recorder (T15597)', async () => {
+  /** Replace the recorder columns, POST a decision, and return the stored row. */
+  async function storeWithRecorderColumns(ddl: string) {
     const { ctx, dir } = makeTmpCtx();
-    vi.stubEnv('CLEO_AGENT_ID', 'studio-starter');
     try {
+      const db = new SqliteCtor(ctx.brainDbPath);
+      db.exec(
+        `ALTER TABLE brain_decisions DROP COLUMN recorder_session_id;
+         ALTER TABLE brain_decisions DROP COLUMN recorder_agent_id;
+         ${ddl}`,
+      );
       const ev = event(ctx, 'http://localhost/api/memory/decision-store', 'POST', {
         decision: 'Use SQLite',
         rationale: 'Simplicity',
+        alternatives: ['Postgres'],
       });
-      expect((await decisionPOST(asEv<typeof decisionPOST>(ev))).status).toBe(200);
-      const db = new SqliteCtor(ctx.brainDbPath);
-      const row = db
-        .prepare('SELECT recorder_session_id AS s, recorder_agent_id AS a FROM brain_decisions')
-        .get();
+      const { status } = await decisionPOST(asEv<typeof decisionPOST>(ev));
+      const row = db.prepare('SELECT * FROM brain_decisions').get();
       db.close();
-      expect(row).toEqual({ s: null, a: null });
+      return { status, row };
     } finally {
-      vi.unstubAllEnvs();
       cleanupCtx(dir);
     }
+  }
+
+  it('writes the recorder as null explicitly, whatever the column default (T15597)', async () => {
+    const { status, row } = await storeWithRecorderColumns(
+      `ALTER TABLE brain_decisions ADD COLUMN recorder_session_id TEXT DEFAULT 'unwritten';
+       ALTER TABLE brain_decisions ADD COLUMN recorder_agent_id TEXT DEFAULT 'unwritten';`,
+    );
+    expect(status).toBe(200);
+    expect(row).toMatchObject({ recorder_session_id: null, recorder_agent_id: null });
+  });
+
+  it('stores into a store that has no recorder columns yet (T15597)', async () => {
+    const { status, row } = await storeWithRecorderColumns('');
+    expect(status).toBe(200);
+    expect(row).toMatchObject({ decision: 'Use SQLite', alternatives: '["Postgres"]' });
   });
 
   it('rejects when rationale is missing', async () => {

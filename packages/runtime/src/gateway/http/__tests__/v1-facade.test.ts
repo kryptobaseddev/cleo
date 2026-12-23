@@ -27,7 +27,7 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import { tasksTreeResultSchema } from '@cleocode/contracts/workgraph.js';
 import { generateOpenApi } from '@cleocode/core';
 import { createCleoClient } from '@cleocode/core/gateway-client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGatewayHandler, type GatewayHandler } from '../../index.js';
 import { parseHttpRoute, startHttpServer } from '../listen.js';
 
@@ -192,6 +192,61 @@ it('tasks.tree production HTTP roundtrip reads a scoped page through both client
         rootId: 'T100',
         nodes: [{ id: 'T102', depth: 1 }],
         pageInfo: { hasMore: false },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+it('a decision POSTed to the daemon never records the session or agent that started it (T15597)', async () => {
+  const { MemoryHandler } = await import('../../../../../cleo/src/dispatch/domains/memory.js');
+  const { withContainmentFixture } = await import(
+    '../../../../../cleo/src/dispatch/domains/__tests__/helpers/containment-fixture.js'
+  );
+  const { memoryDecisionGet, memoryDecisionStore } = await import(
+    '@cleocode/core/memory/engine-compat'
+  );
+  const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor');
+  await withContainmentFixture(async (root) => {
+    const sessionId = 'ses_20261223000000_a1b2c3';
+    const now = new Date().toISOString();
+    await (await getTaskAccessor(root)).upsertSingleSession({
+      id: sessionId,
+      name: 'daemon-starter',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: now,
+      lastActivity: now,
+    });
+    vi.stubEnv('CLEO_SESSION_ID', sessionId);
+    vi.stubEnv('CLEO_AGENT_ID', 'open-goal-decider');
+    const recorderOf = async (id: string) => {
+      const got = await memoryDecisionGet({ id }, root);
+      return got.success ? got.data.recorder : got.error;
+    };
+    // The daemon's own call is credited to it, so the environment is live here.
+    const own = await memoryDecisionStore({ decision: 'Use pnpm', rationale: 'One tool' }, root);
+    if (!own.success) throw new Error(own.error.message);
+    expect(await recorderOf((own.data as { id: string }).id)).toEqual({
+      sessionId,
+      agentId: 'open-goal-decider',
+    });
+
+    const gateway = createGatewayHandler({ handlers: new Map([['memory', new MemoryHandler()]]) });
+    const server = await startHttpServer(gateway, { port: 0 });
+    try {
+      const { status, body } = await httpRoundTrip(
+        server.port,
+        'POST',
+        '/v1/memory/decision.store',
+        { decision: 'Use SQLite', rationale: 'One file' },
+      );
+      expect(status).toBe(200);
+      expect(await recorderOf((body.data as { id: string }).id)).toEqual({
+        sessionId: null,
+        agentId: null,
       });
     } finally {
       await server.close();
