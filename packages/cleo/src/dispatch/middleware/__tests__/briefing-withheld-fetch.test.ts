@@ -395,15 +395,30 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
       ...held,
       continuation: { ...held.continuation, changedWork: ['界'.repeat(3100)] },
     };
-    const fallback = await run(tooLarge);
+    const fallback = await run({ ...tooLarge, nextAction: held.continuation.nextActions[1] });
     expect(fallback).toMatchObject({
       historicalHandoff: {
+        authority: 'historical',
+        endedAt: held.endedAt,
         sessionId: held.sessionId,
         blockers: held.continuation.blockers,
         nextAction: held.nextAction,
       },
     });
     expect(fallback).not.toHaveProperty('historicalHandoff.changedWork');
+    const full = await dispatch({ lastSession, projectHandoff: { workstreams: [worker, held] } });
+    const tight = await run({
+      ...held,
+      note: held.note + 'x'.repeat(8192 - size(full.data) + 1),
+    });
+    expect(tight).toMatchObject({
+      historicalHandoff: {
+        nextActions: held.continuation.nextActions,
+        changedWork: held.continuation.changedWork,
+        blockers: held.continuation.blockers,
+      },
+    });
+    expect(tight).not.toHaveProperty('historicalHandoff.nextAction');
   });
 
   it('keeps an earlier blocker ahead of newer actions and never clips a qualifying instruction', async () => {
@@ -563,7 +578,7 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
           lessons: [lesson],
           currentGuidance: [decision],
           resume: {
-            projectAnchors: { roots },
+            projectAnchors: { roots, continuation: roots[0] },
             totals: { all: 4239 },
             open: { ready: 2794 },
             registeredJobs: { preview: [{ hold }] },
@@ -587,6 +602,10 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
         },
       });
       expect(view).toHaveProperty('resume.projectAnchors.roots.0.task', { id: 'T0', claim: null });
+      expect(view).toHaveProperty('resume.projectAnchors.continuation.task', {
+        id: 'T0',
+        claim: null,
+      });
       expect(view).toHaveProperty('resume.projectAnchors.roots.7', active);
       expect(roots[0]?.task).toMatchObject({ lastEvidence: null, linkedPrs: [] });
       const huge = await run(hold, { ...ordered, note: 'x'.repeat(9000) });
