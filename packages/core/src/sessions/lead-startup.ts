@@ -99,7 +99,7 @@ function projectEvidence(value: Board) {
   const incomplete: string[] = [];
   if (data.anchors !== 'valid') incomplete.push('anchors');
   if (data.source !== 'resolved') incomplete.push('source');
-  if (data.index !== 'resolved') incomplete.push('index');
+  if (data.index != null && data.index !== 'resolved') incomplete.push('index');
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (!recheckCursor) incomplete.push('cursor');

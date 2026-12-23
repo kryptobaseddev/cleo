@@ -64,6 +64,15 @@ export async function runProjectHookCli(
     const { normalizeNativeProjectHook, renderNativeProjectHook } = await import(
       '@cleocode/adapters/project-hook-native'
     );
+    // If stdin is malformed, only native invocation flags may select an
+    // advisory refusal. Never run a checker or consult any project on failure.
+    if (io.env.CLEO_AGENT_ROLE === 'lead' && argv.includes('SessionStart')) {
+      const host = normalizeNativeProjectHook(argv, '{}', io.cwd);
+      leadStartup =
+        host.input.source === 'agent' &&
+        host.input.event === 'SessionStart' &&
+        (host.provider === 'codex' || host.provider === 'claude-code');
+    }
     const request = normalizeNativeProjectHook(
       argv,
       await Promise.race([

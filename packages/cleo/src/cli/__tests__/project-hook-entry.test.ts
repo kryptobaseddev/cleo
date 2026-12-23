@@ -200,6 +200,14 @@ describe('native shared hook entry', () => {
     expect(await runProjectHookCli(['--source', 'git'], streams)).toBe(0);
     expect(streams.writeStderr).toHaveBeenCalledWith(expect.stringContaining('operation allowed'));
   });
+  it('reports an explicit refusal for malformed lead startup JSON without reading the project', async () => {
+    const streams = io('invalid', 'lead');
+    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    expect(execute).not.toHaveBeenCalled();
+    expect(lead).not.toHaveBeenCalled();
+    expect(vi.mocked(streams.writeStdout).mock.calls[0]?.[0]).toContain('No transfer');
+  });
+
   it('does not execute a checker on malformed native input', async () => {
     const streams = io('invalid');
     expect(await runProjectHookCli(['--source', 'agent'], streams)).toBe(0);

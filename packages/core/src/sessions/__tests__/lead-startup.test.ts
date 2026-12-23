@@ -57,6 +57,13 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('names only a declared unresolved index as a gap', async () => {
+    for (const index of [undefined, 'resolved', 'missing']) {
+      const result = await createLeadStartup(async () => ok({ ...full, index }))(project);
+      expect(result.incomplete).toEqual(index === 'missing' ? ['index'] : []);
+    }
+  });
+
   it('keeps a live incumbent and the failure reason when there are no declared anchors', async () => {
     const partial = {
       ...status,
@@ -73,7 +80,7 @@ describe('lead startup host', () => {
     expect(result.board).toEqual(evidence);
     expect(result.incomplete).toContain('cursor');
     expect(result.incomplete).toEqual(
-      expect.arrayContaining(['anchors', 'source', 'index', 'roots', 'continuation', 'handoff']),
+      expect.arrayContaining(['anchors', 'source', 'roots', 'continuation', 'handoff']),
     );
     expect(result.transferAuthorized).toBe(false);
   });
@@ -118,7 +125,7 @@ describe('lead startup host', () => {
           handoff: { success: false },
         });
         expect(result?.board?.withheldRead).toContain('cleo_tasks_show');
-        expect(result?.incomplete).toContain('index');
+        expect(result?.incomplete).not.toContain('index');
         expect(result?.transferAuthorized).toBe(false);
       }
     } finally {
