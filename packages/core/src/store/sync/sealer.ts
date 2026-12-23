@@ -177,6 +177,12 @@ const TXN_KINDS = new Set(['write', 'remint', 'rekey', 'repair', 'exodus', 'impo
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 
+/**
+ * Most image text one batch reads. A row budget alone let one batch hold 80 MB
+ * of session images, all parsed under the write lock on every pass (T15548).
+ */
+const BATCH_IMAGE_CHARS = 8 * 1024 * 1024;
+
 /** Options for {@link sealPending}. */
 export interface SealOptions {
   readonly scope: TableScope;
@@ -185,15 +191,20 @@ export interface SealOptions {
    * @defaultValue the store's active replica (`_sync_replica`)
    */
   readonly replica?: string;
-  /** Most captures to consume; the batch still ends on a group boundary. @defaultValue 5000 */
+  /**
+   * Most captures to consume; the batch still ends on a group boundary, and
+   * earlier once its images reach {@link BATCH_IMAGE_CHARS}. @defaultValue 5000
+   */
   readonly budget?: number;
   /** Wall clock in ms. @defaultValue Date.now */
   readonly now?: () => number;
   /** Environment for the kill switch. @defaultValue process.env */
   readonly env?: NodeJS.ProcessEnv;
   /**
-   * Stop starting new groups after this long in one transaction, so a batch
-   * never holds the write lock for long (T13032). @defaultValue 200
+   * Stop starting new groups after this long spent sealing in one transaction,
+   * so a batch never holds the write lock for long (T13032). Reading and parsing
+   * the batch does not count: it is bounded by size, and charging it here left
+   * time for one group per pass (T15548). @defaultValue 200
    */
   readonly maxMs?: number;
   /**
@@ -1428,7 +1439,6 @@ function sealInTransaction(
   now: () => number,
 ): SealReport {
   const ctx = new TableContext(db, opts.scope);
-  const started = performance.now();
   const maxMs = opts.maxMs ?? 200;
   const replica = opts.replica;
   // §1.3: a capture stamped while this clock ran ahead seals no later than
@@ -1439,14 +1449,22 @@ function sealInTransaction(
   // 1. Read a batch. A frame cut by the budget is completed only when it is
   //    the batch's first group (it must seal whole); otherwise it is left for
   //    the next batch, so the extension stays bounded (T13032).
-  let batch = db
+  let batch: CaptureRow[] = [];
+  let chars = 0;
+  for (const row of db
     .prepare(`SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE state = 'live' ORDER BY seq LIMIT ?`)
-    .all(budget) as unknown as CaptureRow[];
+    .iterate(budget)) {
+    const c = row as unknown as CaptureRow;
+    batch.push(c);
+    chars += c.img.length;
+    if (chars >= BATCH_IMAGE_CHARS) break;
+  }
+  const cut = batch.length === budget || chars >= BATCH_IMAGE_CHARS;
   // T13233: ops sealed from pre-T13222 captures become group-whole, once.
   completeLegacySealedGroups(ctx, new Date(now()).toISOString());
   if (batch.length === 0) return emptyReport(null);
   const lastFrame = batch[batch.length - 1]?.frame ?? null;
-  if (lastFrame !== null && batch.length === budget) {
+  if (lastFrame !== null && cut) {
     if (batch[0]?.frame === lastFrame) {
       const maxSeq = batch[batch.length - 1]?.seq ?? 0;
       batch.push(
@@ -1462,6 +1480,7 @@ function sealInTransaction(
   }
   batch = completeLegacyCaptureGroups(ctx, batch);
   const births = batchBirths(batch);
+  const started = performance.now();
 
   // 2. Group: a validated frame is one transaction; anything else a singleton.
   const frames = new Map<string, { kind: string; actor: string | null }>();

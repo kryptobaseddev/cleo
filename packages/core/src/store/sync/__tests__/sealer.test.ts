@@ -432,6 +432,48 @@ describe('sealPending', () => {
     const r = seal(db, 1);
     expect(r).toMatchObject({ txns: 1, captures: 3 }); // the whole frame, not 1 capture
   });
+
+  it('a batch of large images stops at the image bound, on a group boundary (T15548)', async () => {
+    const db = await store();
+    const big = 'x'.repeat(3 * 1024 * 1024);
+    const setBig = (id: string) =>
+      db.prepare('UPDATE tasks_tasks SET description = ? WHERE id = ?').run(big, id);
+    framed(db, () => {
+      for (const id of ['T1', 'T2', 'T3', 'T4']) addTask(db, id);
+    });
+    seal(db);
+    // The first frame alone passes the bound: it still seals whole.
+    framed(db, () => {
+      for (const id of ['T1', 'T2', 'T3', 'T4']) setBig(id);
+    });
+    framed(db, () => addTask(db, 'T5'));
+    expect(seal(db)).toMatchObject({ txns: 1, captures: 4 });
+    expect(seal(db)).toMatchObject({ txns: 1, captures: 1 });
+    expect(liveCaptures(db)).toBe(0);
+  });
+
+  it('parsing the batch does not use up the sealing time, so a backlog drains in few passes (T15548)', async () => {
+    const db = await store();
+    for (let i = 1; i <= 60; i++) framed(db, () => addTask(db, `T${i}`));
+    // A clock that moves only when JSON is parsed: 10 ms each, so parsing the
+    // 60-capture batch alone takes longer than the 200 ms sealing time.
+    let ms = 0;
+    const parse = JSON.parse;
+    vi.spyOn(performance, 'now').mockImplementation(() => ms);
+    vi.spyOn(JSON, 'parse').mockImplementation((...args) => {
+      ms += 10;
+      return parse(...args);
+    });
+    let passes = 0;
+    try {
+      while (seal(db).captures > 0) passes += 1;
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(liveCaptures(db)).toBe(0);
+    expect(txns(db)).toHaveLength(60);
+    expect(passes).toBeLessThan(15); // one group per pass before the fix
+  });
 });
 
 describe('#1779 review fixes (T13029–T13033)', () => {
