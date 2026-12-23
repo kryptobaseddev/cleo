@@ -512,7 +512,6 @@ function appliedResult(
     if (ids.some((id) => id === null)) return null;
     return {
       ...commonResult(task, 'applied'),
-      epoch: (task.epoch ?? 0) + 1,
       child_ids: ids as string[],
     };
   }
@@ -656,15 +655,12 @@ export function projectTaskV1Result(
         : null,
     );
     if (childIds.some((id) => id === null)) return null;
-    return {
-      ...withEpoch({
-        ...base,
-        op: 'decompose',
-        children: childIds.length,
-        child_ids: childIds as string[],
-      }),
-      ...(epoch === undefined ? {} : { epoch: epoch + 1 }),
-    };
+    return withEpoch({
+      ...base,
+      op: 'decompose',
+      children: childIds.length,
+      child_ids: childIds as string[],
+    });
   }
 
   if (request.domain === 'check' && request.operation === 'review.packet') {

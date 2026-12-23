@@ -885,7 +885,7 @@ describe('task/v1 claim mapping', () => {
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         stage: 'refused',
         code: 'E_TASK_RESULT_UNRECOVERABLE',
-        epoch: 2,
+        epoch: 1,
       });
       expect(restarted.calls).toHaveLength(0);
     } finally {
@@ -893,7 +893,7 @@ describe('task/v1 claim mapping', () => {
     }
   });
 
-  it('refuses a decompose retried with a new sequence under the old epoch', async () => {
+  it('dedupes a decompose retried with the same sequence without changing the claim epoch', async () => {
     const env = await createTestDb();
     try {
       await env.accessor.upsertSingleTask(
@@ -937,8 +937,8 @@ describe('task/v1 claim mapping', () => {
             auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
           })
         )?.metadata.task,
-      ).toMatchObject({ stage: 'applied', epoch: 2, child_ids: ['T101'] });
-      expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(2);
+      ).toMatchObject({ stage: 'applied', epoch: 1, child_ids: ['T101'] });
+      expect((await env.accessor.loadSingleTask('T100'))?.claimEpoch).toBe(1);
 
       const second = adapterFor(
         async (request) => {
@@ -963,7 +963,7 @@ describe('task/v1 claim mapping', () => {
         undefined,
         outbox,
       );
-      const retry = intent({ op: 'decompose', epoch: 1, children: 1, seq: 2 });
+      const retry = firstTask;
       expect(
         (
           await second.adapter.handle({
@@ -972,7 +972,8 @@ describe('task/v1 claim mapping', () => {
             auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
           })
         )?.metadata.task,
-      ).toMatchObject({ stage: 'refused', code: 'E_TASK_CLAIMED' });
+      ).toMatchObject({ stage: 'applied', epoch: 1, child_ids: ['T101'] });
+      expect(second.calls).toHaveLength(0);
       expect(await env.accessor.getChildren('T100')).toHaveLength(1);
     } finally {
       await env.cleanup();
@@ -2049,7 +2050,7 @@ describe('local CLEO to task/v1 reverse projection (T14981 AC1)', () => {
       data: { task: { id: 'T100', status: 'pending' } },
     },
     {
-      expected: { op: 'decompose', epoch: 3, children: 1, child_ids: ['T101'] },
+      expected: { op: 'decompose', epoch: 2, children: 1, child_ids: ['T101'] },
       req: request('tasks', 'add-batch', {
         defaultParent: 'T100',
         tasks: [{ title: 'child', acceptance: [] }],

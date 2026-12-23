@@ -209,10 +209,10 @@ export async function addBatchTasks(
             expectedEpoch: opts.expectedEpoch,
           }
         : undefined;
-      // @sync-side-effect task.claim.stale-epoch the parent generation is checked and advanced before any child is created
+      // @sync-side-effect task.claim.stale-epoch the parent generation is checked before any child is created
       await dataAccessor.updateTaskFields(
         defaultParent,
-        { claimEpoch: (parent?.claimEpoch ?? 0) + 1 },
+        {},
         {
           expectedEpoch: opts.expectedEpoch,
           ...(claim ? { claim } : {}),

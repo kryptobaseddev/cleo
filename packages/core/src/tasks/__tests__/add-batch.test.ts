@@ -571,19 +571,19 @@ describe('addBatchTasks', () => {
       env.tempDir,
     );
     expect(current.created).toBe(1);
-    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(3);
-    await expect(
-      addBatchTasks(
-        {
-          tasks: [{ title: 'Retry under the old generation' }],
-          defaultParent: parentId,
-          expectedEpoch: 2,
-        },
-        accessor,
-        env.tempDir,
-      ),
-    ).rejects.toMatchObject({ code: 35 });
-    expect(await accessor.getChildren(parentId)).toHaveLength(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(2);
+    const sameGeneration = await addBatchTasks(
+      {
+        tasks: [{ title: 'Another child under the unchanged generation' }],
+        defaultParent: parentId,
+        expectedEpoch: 2,
+      },
+      accessor,
+      env.tempDir,
+    );
+    expect(sameGeneration.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(2);
+    expect(await accessor.getChildren(parentId)).toHaveLength(2);
   });
 
   it("allows ordinary add-batch under another session's claimed parent", async () => {
