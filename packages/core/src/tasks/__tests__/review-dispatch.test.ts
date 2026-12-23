@@ -79,8 +79,7 @@ function stub(pr: { head: string; files?: PrFileList; counted?: boolean }): Revi
     prFiles: async () => pr.files ?? ROUTINE,
     review: {
       prHead: async () => pr.head,
-      prDiff: async () => DIFF,
-      prMergeBase: async () => 'e'.repeat(40),
+      prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
       prCommitMessages: async () => [],
     },
     countedEnabled: async () => pr.counted === true,
@@ -89,8 +88,7 @@ function stub(pr: { head: string; files?: PrFileList; counted?: boolean }): Revi
 
 const review = {
   prHead: async () => HEAD,
-  prDiff: async () => DIFF,
-  prMergeBase: async () => 'e'.repeat(40),
+  prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
   prCommitMessages: async () => [],
 };
 

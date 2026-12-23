@@ -72,8 +72,7 @@ function commit(message: string): string {
 function depsAt(head: string, ids?: ReviewDeps['prPatchIds']): ReviewDeps {
   return {
     prHead: async () => head,
-    prDiff: async () => DIFF,
-    prMergeBase: async () => 'e'.repeat(40),
+    prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
     prCommitMessages: async () => [],
     prPatchIds:
       ids ??
@@ -286,8 +285,7 @@ describe('verdict carry-forward (T14908)', () => {
     // No dep at all, as before this fix: stale.
     const none = await check(headB, {
       prHead: async () => headB,
-      prDiff: async () => DIFF,
-      prMergeBase: async () => 'e'.repeat(40),
+      prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
       prCommitMessages: async () => [],
     });
     expect(none?.gaps.map((g) => g.kind)).toEqual(['stale']);

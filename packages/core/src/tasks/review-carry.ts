@@ -311,17 +311,12 @@ export interface PrRefs {
  * @param cwd - A work tree of the repository.
  * @param prNumber - The PR.
  * @param pr - The PR's base and head.
- * @param run - The `git` runner (tests inject one).
+ * @param run - The `git` runner.
  * @returns The merge base sha.
  * @throws When git lacks a commit after the fetch, or finds no merge base.
  * @task T15609
  */
-export function prMergeBase(
-  cwd: string,
-  prNumber: number,
-  pr: PrRefs,
-  run: GitRunner = gitSync,
-): string {
+function prMergeBase(cwd: string, prNumber: number, pr: PrRefs, run: GitRunner): string {
   const mergeBase = (): string => run(['merge-base', pr.baseSha, pr.headSha], cwd).trim();
   let sha: string;
   try {
@@ -335,12 +330,20 @@ export function prMergeBase(
   return sha;
 }
 
+/** A PR's three-dot diff and the commit it was taken from (T15609). */
+export interface PrDiff {
+  /** The unified diff at the PR head. */
+  diff: string;
+  /** The merge base of the PR's base and head. */
+  mergeBaseSha: string;
+}
+
 /** A PR's diff as local git reads it ({@link localPrDiff}). */
 export interface LocalPrDiff {
   /** What `origin`'s `refs/pull/<n>/head` points at. */
   localHead: string;
-  /** The three-dot diff, or null when `localHead` is not the head asked for. */
-  diff: string | null;
+  /** The diff, or null when `localHead` is not the head asked for. */
+  read: PrDiff | null;
 }
 
 /** Git's defaults, which GitHub diffs with, whatever this clone configures. */
@@ -394,7 +397,7 @@ export function localPrDiff(
 ): LocalPrDiff {
   const ref = 'refs/pull/' + prNumber + '/head';
   const localHead = run(['ls-remote', 'origin', ref], cwd).split(/\s/)[0] ?? '';
-  if (localHead !== pr.headSha) return { localHead, diff: null };
+  if (localHead !== pr.headSha) return { localHead, read: null };
   const from = prMergeBase(cwd, prNumber, pr, run);
   const files = (...flags: string[]): string[] =>
     run([...GH_DIFF_ARGS, ...flags, from, pr.headSha], cwd).split(/(?<=\n)(?=diff --git )/);
@@ -416,7 +419,8 @@ export function localPrDiff(
     return text;
   });
   // The runner reads bytes as latin1; gh's diff is read as UTF-8.
-  return { localHead, diff: Buffer.from(shown.join(''), 'latin1').toString('utf-8') };
+  const diff = Buffer.from(shown.join(''), 'latin1').toString('utf-8');
+  return { localHead, read: { diff, mergeBaseSha: from } };
 }
 
 /**
