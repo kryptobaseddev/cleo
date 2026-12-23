@@ -12,6 +12,7 @@
  */
 
 import type { DocAttachmentObservationPayload, ObserveBrainResult } from '@cleocode/contracts';
+import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
 import {
   OAUTH_STATUS_PROVIDERS,
   resolveCredentials,
@@ -208,18 +209,18 @@ export class MemoryHandler implements DomainHandler {
         }
 
         case 'fetch': {
-          const ids = paramStringArray(params, 'ids');
-          if (!ids || ids.length === 0)
+          const ids = memoryFetchIdsSchema.safeParse(params?.['ids']);
+          if (!ids.success)
             return errorResult(
               'query',
               'memory',
               operation,
               'E_INVALID_INPUT',
-              'ids is required (non-empty array)',
+              'ids must be a non-empty array of memory IDs, one per item',
               startTime,
             );
           return wrapResult(
-            await memoryFetch({ ids }, projectRoot),
+            await memoryFetch({ ids: ids.data }, projectRoot),
             'query',
             'memory',
             operation,

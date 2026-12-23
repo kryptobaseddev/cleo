@@ -20,9 +20,11 @@ import type {
   MemoryScope,
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
-import type {
-  MemoryDecisionGetParams,
-  MemoryDecisionGetResult,
+import {
+  type MemoryDecisionGetParams,
+  type MemoryDecisionGetResult,
+  type MemoryFetchParams,
+  memoryFetchIdsSchema,
 } from '@cleocode/contracts/operations/memory.js';
 import type { EngineResult } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
@@ -1269,15 +1271,26 @@ export async function memoryTimeline(
  * ```
  */
 export async function memoryFetch(
-  params: { ids: string[] },
+  params: MemoryFetchParams,
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const ids = memoryFetchIdsSchema.safeParse(params?.ids);
+  if (!ids.success) {
+    // @sync-invariant none:input-shape A read-only fetch rejects the batch before opening either store.
+    return {
+      success: false,
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: 'ids must be a non-empty array of memory IDs, one per item',
+      },
+    };
+  }
   try {
     const root = resolveRoot(projectRoot);
-    const result = await fetchBrainEntries(root, { ids: params.ids });
+    const result = await fetchBrainEntries(root, { ids: ids.data });
     // T13720: ids also resolve in the main brain; a project and a global row
     // may share an id (D001), so both are returned, each with its scope.
-    const global = await readGlobalBrain(() => fetchGlobalBrain(params.ids));
+    const global = await readGlobalBrain(() => fetchGlobalBrain(ids.data));
     if (!global) {
       result.unavailableScopes = ['global'];
       const unresolved = result.notFound.filter(globalEntryType);

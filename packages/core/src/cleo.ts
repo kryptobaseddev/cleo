@@ -33,6 +33,7 @@ import type {
   SyncAPI,
   TasksAPI,
 } from '@cleocode/contracts';
+import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
 // Admin
 import { exportTasks } from './admin/export.js';
 import { importTasks } from './admin/import.js';
@@ -331,7 +332,7 @@ export class Cleo {
           peerId: p.peerId,
           includeGlobal: p.includeGlobal,
         }),
-      fetch: (p) => fetchBrainEntries(root, { ids: p.ids }),
+      fetch: async (p) => fetchBrainEntries(root, { ids: memoryFetchIdsSchema.parse(p?.ids) }),
       timeline: (p) =>
         timelineBrain(root, {
           anchor: p.anchor,

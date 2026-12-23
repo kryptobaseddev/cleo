@@ -206,11 +206,15 @@ describe('memory-agent-tools — schema validation (AC3)', () => {
     if (!res.ok) expect(res.kind).toBe('invalid-args');
   });
 
-  it('rejects memory_fetch with an empty ids array as invalid-args', async () => {
+  it.each([
+    { ids: [] },
+    { ids: ['O-1', '  '] },
+    { ids: ['O-1', 2] },
+  ])('rejects invalid memory_fetch batch $ids', async ({ ids }) => {
     const res = await (await engine()).dispatch({
       id: 'c2',
       name: 'memory_fetch',
-      arguments: { ids: [] },
+      arguments: { ids },
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.kind).toBe('invalid-args');

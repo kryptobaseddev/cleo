@@ -24,6 +24,7 @@ import type {
 } from './index.js';
 import type { SearchBrainCompactParams } from './memory/search.js';
 import type { AdminExportParams, AdminImportParams } from './operations/admin.js';
+import type { MemoryFetchParams } from './operations/memory.js';
 import type { SessionStatusParams } from './operations/session.js';
 
 // ============================================================================
@@ -421,7 +422,7 @@ export interface MemoryAPI {
     >,
   ): Promise<unknown>;
   /** Fetch brain entries by IDs. */
-  fetch(params: { ids: string[] }): Promise<unknown>;
+  fetch(params: MemoryFetchParams): Promise<unknown>;
   /** Get temporal context around an anchor entry. */
   timeline(params: { anchor: string; depthBefore?: number; depthAfter?: number }): Promise<unknown>;
   /** Search brain entries. */
