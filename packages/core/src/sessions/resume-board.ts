@@ -970,6 +970,19 @@ export async function readResumeLead(projectRoot: string, mbx = true, prs = fals
       );
       return result;
     }
+    // The target can still be open after another PR merged or changed.
+    // Preserve the live heads and pinned sources for reconciliation.
+    if (prCheck.state === 'live' && prCheck.savedQueue === 'differs') {
+      // @sync-invariant none:local-only A passive comparison leaves the saved notes intact.
+      const conflict = engineError<ResumeLeadCheckpoint>(
+        'E_VALIDATION',
+        'Saved PR queue changed.',
+        {
+          fix: 'Reconcile the live PR queue and holds before saving a new action.',
+        },
+      );
+      return fit(conflict) ?? result;
+    }
   }
   const complete = fit(typed);
   if (complete) return complete;
