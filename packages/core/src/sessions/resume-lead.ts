@@ -197,50 +197,75 @@ async function linkedSource(
 
 const targetConflict = 'Checkpoint action conflicts with its target.';
 const targetFix =
-  'Check the original note and save an action naming only the linked local PR. Omit PR references for a task checkpoint.';
+  'Use an explicit PR number for each gh pr command and name only the linked local PR. Omit PR references for a task checkpoint.';
 
 // Only inspect text. Never run the supplied command. Short options are case-sensitive.
-const prValueFlags = new Set([
-  '--match-head-commit',
-  '--title',
-  '-t',
-  '--body',
-  '-b',
-  '--body-file',
-  '-F',
-  '--subject',
-  '--author-email',
-  '-A',
-  '--template',
-  '--json',
-  '--jq',
-  '-q',
-  '--interval',
-  '--comment',
-  '--add-label',
-  '--remove-label',
-  '--base',
-  '-B',
-]);
+// Value flags vary by verb. In particular, -s is boolean on merge, and
+// --comment takes text on close/reopen but is boolean on review.
+const body = '-b --body -F --body-file';
+const format = '--json --jq -q --template -t';
+const prValueFlags: Record<string, string> = {
+  merge: body + ' -A --author-email -t --subject --match-head-commit',
+  review: body,
+  comment: body + ' --attach',
+  close: '-c --comment',
+  reopen: '-c --comment',
+  checks: format + ' -i --interval',
+  view: format,
+  diff: '--color -e --exclude',
+  checkout: '-b --branch --worktree',
+  list:
+    format +
+    ' -s --state -L --limit -B --base -H --head -A --author -a --assignee -l --label -S --search --app',
+  edit:
+    body +
+    ' -t --title -B --base -m --milestone --add-label --remove-label --add-assignee --remove-assignee --add-reviewer --remove-reviewer --add-project --remove-project',
+  create:
+    body +
+    ' -B --base -H --head -t --title --attach --recover -T --template -r --reviewer -a --assignee -p --project -l --label -m --milestone',
+  status: format,
+  'update-branch': '',
+  ready: '',
+  lock: '-r --reason',
+  unlock: '',
+};
 
 function commandTargetsMatch(action: string, target: string | undefined) {
-  for (const command of action.split(/[\n;|&\x60]/)) {
-    const words = command.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
-    const start = words.findIndex((word, index) => word === 'gh' && words[index + 1] === 'pr');
-    if (start === -1) continue;
-    const verb = words[start + 2];
-    if (!verb || ['list', 'create', 'status'].includes(verb)) continue;
-    for (let i = start + 3; i < words.length; i++) {
-      const token = words[i] ?? '';
+  // Scan each invocation independently, including commands quoted in prose.
+  // Do not infer a repository or branch from the verifier's own checkout.
+  const commands = /(?:^|[\s"'(\x60;|&])(?:[^\s"'()\x60;|&]*[/\\])?gh(?=[ \t])/gi;
+  for (const match of action.matchAll(commands)) {
+    const suffix = action.slice(match.index + match[0].length);
+    const words = suffix.match(/"[^"\n]*"|'[^'\n]*'|[^\s"'()\x60;|&]+|[()'"\x60;|&\n]/g) ?? [];
+    const pr = words.findIndex((token) => token.toLowerCase() === 'pr');
+    if (pr < 0) continue;
+    const prefix = words.slice(0, pr);
+    if (prefix.length && !prefix[0]?.startsWith('-')) continue;
+    if (prefix.length || !target) return false;
+    const verb = words[pr + 1]?.toLowerCase();
+    if (!verb || !Object.hasOwn(prValueFlags, verb)) return false;
+    const values = prValueFlags[verb]!.split(' ');
+    let seen = false;
+    for (let i = pr + 2; i < words.length; i++) {
+      const token = words[i]!;
+      if (/^(?:[;|&)\x60'"\n]|then)$/i.test(token)) break;
+      if (/^and$/i.test(token) && words[i + 1]?.toLowerCase() === 'then') break;
       if (token.startsWith('-R') || token === '--repo' || token.startsWith('--repo=')) return false;
-      if (prValueFlags.has(token)) {
-        i++;
+      if (values.includes(token)) {
+        const value = words[++i];
+        if (!value || /^(?:[;|&)\x60\n]|then)$/i.test(value) || value.startsWith('-')) return false;
         continue;
       }
       if (token.startsWith('-')) continue;
       const positional = token.replace(/^['"]|['".,]$/g, '');
-      if (/^\d+$/.test(positional) && positional !== target) return false;
+      if (/^\d+$/.test(positional)) {
+        if (positional !== target) return false;
+        seen = true;
+      } else if (seen && /^(?:after|before|with|once|when)$/i.test(positional)) {
+        break;
+      } else return false;
     }
+    if (!seen) return false;
   }
   return true;
 }
@@ -261,7 +286,7 @@ function matchesCheckpointAction(action: string, pr?: number) {
       if ((named ?? numbered) !== target) return false;
       list = true;
       separator = false;
-    } else if (list && /^(?:[,&/–—-]|and|or|to)$/i.test(text)) {
+    } else if (list && /^(?:[,&/–—-]|and|or|to|plus)$/i.test(text)) {
       separator = true;
     } else if (list && separator && /^\d+$/.test(text)) {
       const rest = action.slice(token.index + text.length);
