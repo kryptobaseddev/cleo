@@ -54,17 +54,11 @@ import { getTierStats, scanDuplicateEntries, setEntryTier } from '@cleocode/core
 import { streamMemoryWatchEvents } from '@cleocode/core/memory/watch-stream.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getBrainDb } from '@cleocode/core/store/memory-sqlite';
-import { defineCommand, parseArgs, showUsage } from 'citty';
+import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
-import { extractIdempotencyKeyArg } from '../idempotency-context.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import {
-  assertKnownFlags,
-  CLI_GLOBAL_VALUE_FLAGS,
-  normalizeGlobalValueFlags,
-  UnknownFlagError,
-} from '../lib/strict-args.js';
+import { assertKnownFlags, CLI_GLOBAL_VALUE_FLAGS, UnknownFlagError } from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -555,22 +549,22 @@ const timelineCommand = defineCommand({
 const fetchCommand = defineCommand({
   meta: { name: 'fetch', description: 'Fetch full details for specific observation IDs' },
   args: {
-    // Output format is controlled by the global --json/--human flags (format-context).
+    // Citty treats undeclared options as booleans, making their values IDs.
+    // Bind them once, including when a direct caller skips the root parser.
+    ...Object.fromEntries(
+      [...CLI_GLOBAL_VALUE_FLAGS, '--session', '--idempotency-key'].map((flag) => [
+        flag.slice(2),
+        { type: 'string' as const },
+      ]),
+    ),
     ids: {
       type: 'positional',
       description: 'Comma- or space-separated observation IDs',
       required: true,
     },
   },
-  async run({ args, rawArgs }) {
-    // Direct command callers can bypass the root parser. Bind separate global
-    // flag values before collecting IDs, preserving empty comma fields for validation.
-    const positionals = rawArgs.some(
-      (arg) => arg === '--idempotency-key' || CLI_GLOBAL_VALUE_FLAGS.includes(arg),
-    )
-      ? parseArgs(normalizeGlobalValueFlags(extractIdempotencyKeyArg(rawArgs).argv), {})._
-      : args._;
-    const ids = positionals.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
+  async run({ args }) {
+    const ids = args._.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
     await dispatchFromCli(
       'query',
       'memory',

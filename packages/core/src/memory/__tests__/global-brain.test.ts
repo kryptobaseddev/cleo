@@ -407,6 +407,17 @@ describe('main brain (global store) memory (T13720)', () => {
     ]);
   });
 
+  it('validates SDK fetch IDs before retrieval and preserves unknown IDs (T15606)', async () => {
+    const { Cleo } = await import('../../cleo.js');
+    const memory = Cleo.forProject(project).memory;
+    for (const ids of [[], ['O-1', ' '], ['O-1,O-2']]) {
+      await expect(memory.fetch({ ids })).rejects.toThrow();
+    }
+    await expect(memory.fetch({ ids: ['first', 'second'] })).resolves.toMatchObject({
+      notFound: ['first', 'second'],
+    });
+  });
+
   it('rejects a malformed fetch before reading either scope (T15606)', async () => {
     expect(await memoryFetch({ ids: ['O-1', ' '] }, project)).toMatchObject({
       success: false,
