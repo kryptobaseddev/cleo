@@ -604,6 +604,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "timeline",
       "fetch",
       "decision.find",
+      "decision.get",
       "pattern.find",
       "learning.find",
       "quality",
@@ -913,7 +914,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `350`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `351`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1121,6 +1122,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "timeline",
       "fetch",
       "decision.find",
+      "decision.get",
       "pattern.find",
       "learning.find",
       "graph.show",
@@ -1561,4 +1563,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `476`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `477`;

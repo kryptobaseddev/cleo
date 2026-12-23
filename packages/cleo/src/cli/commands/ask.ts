@@ -8,8 +8,10 @@
  * - `cleo ask answer <decisionId> --option <label>`: store the owner's answer
  *   and return the task to pending. From an agent that relayed the answer, add
  *   `--via ask-tool`, or `--via mbx-owner --source <message id>` (D11232).
+ * - `cleo ask show <decisionId>`: read a question, its answer and how the
+ *   answer arrived (T15597).
  *
- * `answer` is a positional verb, not a citty sub-command: a task id must also
+ * `answer` and `show` are positional verbs, not citty sub-commands: a task id must also
  * work in that position. Thin glue over `@cleocode/core/tasks/owner-ask.js`.
  *
  * @task T14302
@@ -21,6 +23,7 @@ import {
   askOwner,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
+  showOwnerQuestion,
 } from '@cleocode/core/tasks/owner-ask.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -57,17 +60,18 @@ export const askCommand = defineCommand({
     name: 'ask',
     description:
       'Park a task on an owner question and continue with other work (ask <taskId> --request), ' +
-      'or record the owner answer and resume it (ask answer <decisionId> --option)',
+      'record the owner answer and resume it (ask answer <decisionId> --option), ' +
+      'or read a question and its answer (ask show <decisionId>)',
   },
   args: {
     target: {
       type: 'positional',
-      description: 'Task id to park, or `answer`',
+      description: 'Task id to park, or `answer` or `show`',
       required: true,
     },
     decision: {
       type: 'positional',
-      description: 'With `answer`: the question D-record id',
+      description: 'With `answer` or `show`: the question D-record id',
       required: false,
     },
     request: {
@@ -86,6 +90,14 @@ export const askCommand = defineCommand({
   },
   async run({ args }) {
     const target = String(args.target);
+    if (target === 'show') {
+      if (typeof args.decision !== 'string') return invalid('cleo ask show needs <decisionId>');
+      cliOutput(await showOwnerQuestion(getProjectRoot(), args.decision), {
+        command: 'ask',
+        operation: 'ask.show',
+      });
+      return;
+    }
     if (target !== 'answer') {
       const request = parseRequest(String(args.request ?? ''));
       if (request === null) return invalid('cleo ask <taskId> needs --request <json question>');

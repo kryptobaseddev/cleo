@@ -158,6 +158,7 @@ async function sessionBoardOp(
     'state' | 'limit' | 'cursor' | 'gitCursor' | 'gitPage' | 'prs' | 'mbx'
   > & {
     jobs?: boolean;
+    workers?: boolean;
     lead?: boolean;
     compact?: boolean;
   },
@@ -186,6 +187,7 @@ async function sessionBoardOp(
         'prs',
         'mbx',
         'jobs',
+        'workers',
         'lead',
         'compact',
       ].includes(key),
@@ -209,6 +211,33 @@ async function sessionBoardOp(
     return invalid('compact must be a boolean');
   if (params.lead !== undefined && typeof params.lead !== 'boolean')
     return invalid('lead must be a boolean');
+  if (params.workers !== undefined && typeof params.workers !== 'boolean')
+    return invalid('workers must be a boolean');
+  if (params.workers) {
+    if (
+      params.lead ||
+      params.jobs ||
+      params.compact ||
+      state !== undefined ||
+      limit !== undefined ||
+      gitPage ||
+      gitCursor !== undefined ||
+      prs ||
+      mbx
+    )
+      return invalid('Use workers alone or with its recheck cursor');
+    if (cursor !== undefined && !/^workers\.[A-Za-z0-9_-]{43}$/.test(cursor))
+      return invalid('Pass recheckCursor from the retained worker list or omit cursor');
+    const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
+      import('@cleocode/core/sessions/resume-workers.js'),
+      import('@cleocode/adapters/orca-execution'),
+    ]);
+    return readResumeWorkers(
+      getProjectRoot(),
+      (root) => new OrcaExecutionBackend().activeWorkers(root),
+      cursor,
+    );
+  }
   if (params.lead) {
     if (
       params.jobs ||

@@ -173,6 +173,10 @@ export function receiveClock(
  * stored clock, or the maximum of {@link CLOCK_HEAL_SOURCES}. Caller holds
  * the transaction.
  *
+ * Only an HLC above the clock can move it, and encoded HLCs sort in clock
+ * order, so each source is read as an index range above the best so far: this
+ * runs under the write lock on every store open (T15613).
+ *
  * @returns The healed clock.
  */
 export function healClock(
@@ -189,8 +193,10 @@ export function healClock(
     }
     if (!hasTable(db, table)) continue;
     const row = db
-      .prepare(`SELECT MAX(${column}) AS h FROM ${table} WHERE substr(${column}, ?) = ?`)
-      .get(REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
+      .prepare(
+        `SELECT MAX(${column}) AS h FROM ${table} WHERE ${column} > ? AND substr(${column}, ?) = ?`,
+      )
+      .get(encodeHlc(best), REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
     if (row?.h) best = maxHlc(best, { ...parseHlc(row.h), replica });
   }
   const stored = loadClock(db, replica);

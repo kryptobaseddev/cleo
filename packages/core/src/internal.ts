@@ -710,6 +710,7 @@ export {
   memoryBrainStats,
   memoryContradictions,
   memoryDecisionFind,
+  memoryDecisionGet,
   memoryDecisionStore,
   memoryFetch,
   memoryFind,

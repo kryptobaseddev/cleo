@@ -1263,6 +1263,13 @@ export const OPERATIONS: OperationDef[] = [
           'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
       },
       {
+        name: 'workers',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.',
+      },
+      {
         name: 'jobs',
         type: 'boolean',
         required: false,
@@ -1694,6 +1701,32 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
+  },
+  {
+    gateway: 'query',
+    domain: 'memory',
+    operation: 'decision.get',
+    description:
+      'memory.decision.get (query) — one decision by id, with the session and agent that recorded it (the agent id is a convention, not an attestation)',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['id'],
+    params: [
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Decision id (D###)',
+        cli: { positional: true },
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to read: project (default) or global, the synced main brain',
+      },
+    ] satisfies ParamDef[],
   },
   {
     gateway: 'query',

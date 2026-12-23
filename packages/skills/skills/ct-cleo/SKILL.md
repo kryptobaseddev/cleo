@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.49.0
+  version: 2.51.0
   tier: core
   install: harness
   covers:
@@ -45,7 +45,7 @@ status chatter: report only when done or when a closed-list decision is needed.
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
 - **No ask tool, or no answer yet:** park it with `cleo ask <taskId> --request '<that JSON>'` and
-  continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` resumes the task.
+  continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` resumes the task; `cleo ask show <decisionId>` reads the answer back.
 
 ## Project identity and moving between devices
 
@@ -151,7 +151,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 | Need | Command |
 |------|---------|
 | Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Only `cleo resume` runs project recovery and may release claims. |
-| End or return | Save decisions and actions before `cleo session end --session <id>`. For fresh PR heads use `cleo session board --lead --prs`. Retain the read. Repeat the same flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Use `cleo briefing --prs` to check saved actions. Without a live check PR status is unknown. Verify authority separately. |
+| End or return | Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Retain each read and repeat its flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Use `cleo briefing --prs` to check saved actions. Verify authority separately. |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |
@@ -450,7 +450,7 @@ cite decisions by durable BRAIN decision IDs.
 | Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
 | Fetch full record | `cleo memory fetch <decisionId>` |
 | Find by epic | `cleo memory decision-find "<epicId>"` (no epic filter — query text, then verify `source_table`/`source_rowid`) |
-| Check status | `cleo memory fetch <id>` → check `confirmation_state` field |
+| Check status and recorder | `cleo memory decision-get <id>` → `confirmationState`, `supersededBy`, `recorder` (`agentId` is a same-user convention, not an attestation, T15383) |
 
 **Why BRAIN decisions over markdown ledgers:**
 - Decisions are durable, queryable, and have source provenance (`source_table`, `source_rowid`)

@@ -846,6 +846,31 @@ it('recovers useful continuity beyond blank sessions from the same bounded hando
       )
       .map((r) => r.rows),
   ).toEqual([50, 1]);
+
+  const { getProjectHandoff } = await import('../handoff.js');
+  const briefing = await getProjectHandoff(root);
+  const head = expect.objectContaining({
+    sessionId: 'ses_window_43',
+    continuation: expect.objectContaining({ prHeads: ['#29@abc1234'] }),
+  });
+  expect(briefing.workstreams).toHaveLength(20);
+  expect(briefing.workstreams).toContainEqual(head);
+  expect(board.projectHandoff.workstreams).toHaveLength(10);
+  expect(board.projectHandoff.workstreams).toContainEqual(head);
+
+  // The same reference on an automatic closure cannot displace written work.
+  await accessor.upsertSingleSession({
+    ...session('ses_window_43', 'ended'),
+    endedAt,
+    handoffJson: JSON.stringify({
+      orphan: { reason: 'harness-gone', closedAt: endedAt, claims: [] },
+      continuation: { prHeads: ['#29@abc1234'] },
+    }),
+  });
+  const automatic = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(automatic.continuity.map((row) => row.id)).not.toContain('ses_window_43');
+  expect(automatic.projectHandoff.workstreams).not.toContainEqual(head);
+  expect((await getProjectHandoff(root)).workstreams).not.toContainEqual(head);
 });
 
 it('keeps just the most recent end marker if no session left a note or continuation (T15302)', async () => {
@@ -1184,6 +1209,13 @@ describe('project anchors beyond recent sessions', () => {
 
     it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
       const before = await read();
+      expect(before).toMatchObject({
+        localOrca: {
+          cli: 'cleo session board --workers',
+          mcp: 'cleo_session_board',
+          params: { workers: true },
+        },
+      });
       expect(before.handoff.success).toBe(true);
       expect(before.leadTransfer.reviewHoldsOn).toEqual(['T9002']);
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
@@ -1222,6 +1254,295 @@ describe('project anchors beyond recent sessions', () => {
       beforeEach(() => {
         note('T9001', 'Historical lead note. Zero open PRs.');
         queue({ number: 430, head });
+      });
+
+      it('T15605 recovers a displaced checkpoint and all later objections without authorizing it', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        const { endSession } = await import('../index.js');
+        const { closeAllDatabases } = await import('../../store/sqlite.js');
+        await link();
+        vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+        const { task } = await save();
+        const previous = await read();
+        expect(previous.handoff.success).toBe(true);
+        expect((await endSession(root, { sessionId: 'ses_live' })).status).toBe('ended');
+        vi.stubEnv('CLEO_SESSION_ID', undefined);
+        await closeAllDatabases();
+        const newer = ['HOLD from a second author', 'Update without an instruction'];
+        for (const notes of newer) await updateTask({ taskId: 'T9001', notes }, root);
+        for (const compact of [false, true]) {
+          await closeAllDatabases();
+          const board = await readResumeLead(root, false, false, compact);
+          expect(board.recheckCursor).toBeNull();
+          expect(board.leadTransfer.authorized).toBe(false);
+          expect(board.handoff).toMatchObject({
+            success: false,
+            error: {
+              message: expect.stringContaining('historical'),
+              fix: expect.stringContaining(
+                'cleo show T9001 --recent-notes 3 --before-note 4 --field /data/task/notePage',
+              ),
+            },
+          });
+          expect(board.handoff).not.toHaveProperty('data');
+          expect(board.handoff).toMatchObject({
+            error: { message: expect.stringContaining('Invalidated by newer notes') },
+          });
+          const row = board.roots[0];
+          expect(row?.note).toContain(newer[1]);
+          expect(row?.history).toEqual({
+            historicalCheckpoint: task.notes?.[1],
+            interveningNotes: [expect.stringContaining(newer[0])],
+            checkpointBeforeNote: 2,
+            params: { taskId: 'T9001', beforeNote: 4, recentNotes: 3 },
+          });
+          if (!row?.history) throw Error('missing recovery page');
+          const page = await taskShowOperation(root, row.history.params);
+          if (!page.success) throw Error(page.error.message);
+          expect(page.data.task.notePage?.items).toEqual([
+            task.notes?.[1],
+            expect.stringContaining(newer[0]),
+            expect.stringContaining(newer[1]),
+          ]);
+          expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        }
+      });
+
+      it('T15608 names the actual eligible roots when only a child has a valid link', async () => {
+        await link('T9005');
+        await expect(save()).rejects.toThrow(/Cannot bind.*430.*T9002, T9003.*T9005.*child task/);
+        expect((await read()).roots[0]?.total).toBe(1);
+      });
+
+      it('T15608 reports the actual refusal on eligible roots without appending a note', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        await expect(save()).rejects.toThrow(/T9002, T9003.*No receipt/);
+        await link();
+        await expect(save(430, ' ')).rejects.toThrow(/T9002, T9003.*blank.*notes/);
+        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/T9002, T9003.*T9002.*8192/);
+        await expect(
+          updateTask({ taskId: 'T9005', checkpointPr: 430, notes: 'Review' }, root),
+        ).rejects.toThrow(/T9005.*T9002, T9003.*continuation is T9001/);
+        queue({ number: 430, head: 'b'.repeat(40) === head ? 'c'.repeat(40) : 'b'.repeat(40) });
+        await expect(save()).rejects.toThrow(/T9002, T9003.*queue on T9002.*stale/);
+        await linkTaskPr(
+          root,
+          { taskId: 'T9002', prNumber: 430 },
+          {
+            readPr: async () => ({ headSha: head, state: 'CLOSED', ciState: 'success' }),
+          },
+        );
+        await expect(save()).rejects.toThrow(/T9002, T9003.*link on T9002 is CLOSED/);
+        expect((await read()).roots[0]?.total).toBe(1);
+      });
+
+      it('T15608 retains the 18:39 checkpoint as history after a plain 18:41 objection', async () => {
+        const checkpoint = '2026-12-23 18:39:49 UTC: ' + JSON.stringify({ leadHandoff: saved });
+        const objection = '2026-12-23 18:41:24 UTC: OBJECTION. Hold all actions.';
+        note('T9001', checkpoint, objection);
+        const board = await refused();
+        expect(board.roots[0]).toMatchObject({
+          note: objection,
+          history: { historicalCheckpoint: checkpoint },
+        });
+        expect(board.handoff).toMatchObject({
+          error: { message: expect.stringContaining('Invalidated by') },
+        });
+        expect(board.recheckCursor).toBeNull();
+      });
+
+      it('T15605 caps history at 20 and finds the last exact marker across multiple pages', async () => {
+        const checkpoint = stamp + JSON.stringify({ leadHandoff: saved });
+        const later = Array.from({ length: 21 }, (_, i) => 'Hold ' + i);
+        note('T9001', checkpoint, 'Prior', checkpoint, ...later, 'prose ' + checkpoint);
+        const board = await refused();
+        expect(board.roots[0]?.history).toEqual({
+          checkpointBeforeNote: 3,
+          params: { taskId: 'T9001', beforeNote: 25, recentNotes: 20 },
+        });
+        expect(board.recheckCursor).toBeNull();
+        expect(board.handoff).toMatchObject({
+          error: { fix: expect.stringContaining('nextBeforeNote') },
+        });
+        note('T9001', checkpoint, 'x'.repeat(20000));
+        const large = await refused();
+        expect(large.roots[0]).toMatchObject({
+          withheld: true,
+          history: { checkpointBeforeNote: 1 },
+        });
+        expect(large.recheckCursor).toBeNull();
+        note('T9001', 'prose ' + checkpoint, 'ordinary update');
+        expect((await refused()).roots[0]?.history).toBeUndefined();
+      });
+
+      it.each([42, 430])('T15589 refuses ambiguous numbers for PR %i', async (target) => {
+        queue({ number: target, head });
+        await linkTaskPr(
+          root,
+          { taskId: 'T9002', prNumber: target },
+          {
+            readPr: async () => ({ headSha: head, state: 'OPEN', ciState: 'success' }),
+          },
+        );
+        await save(target, 'Check PR #' + target + ' before proceeding');
+        const original = await read();
+        expect(original.handoff.success).toBe(true);
+        const cases: [boolean, string][] = [
+          [false, 'gh pr merge 431'],
+          [false, 'Review #430 and 431'],
+          [false, 'PR-430 or 431'],
+          [false, 'PR no. 430, 431'],
+          [false, '#430 & 431'],
+          [false, 'gh pr view 430 then gh pr close 431'],
+          [false, 'Recheck #3305 at 1dbfe8866 before considering any action.'],
+          [true, 'gh pr merge --squash'],
+          [true, 'gh pr merge --match-head-commit 430'],
+          [true, 'gh pr merge 430; gh pr merge'],
+          [false, 'Review PR 431'],
+          [false, 'gh pr merge 430 then merge 431'],
+          [false, 'gh pr merge 430 once 431 lands'],
+          [false, '**gh pr merge 431**'],
+          [false, 'Run:gh pr merge 431'],
+          [false, 'gh pr merge #430 then 431 or 432'],
+          [false, 'gh pr -Rowner/repo view 430'],
+          [false, 'gh pr review --comment -b "Release 431" 430'],
+          [false, 'gh pr close --comment "review 431" 430'],
+          [false, 'gh pr edit -t "Release 431" -b 431 430'],
+          [false, 'Review PRs 430 and 431'],
+          [false, 'Review pull request: 431'],
+          [false, 'Review #430 or 431'],
+          [false, 'Run gh pr merge 431 --squash'],
+          [false, 'Run "gh pr merge 431"'],
+          [false, '(gh pr merge 431)'],
+          [false, '/opt/homebrew/bin/gh pr merge 431'],
+          [false, 'GH PR merge 431'],
+          [false, 'gh pr status then gh pr merge 431'],
+          [false, 'gh pr review --comment 431'],
+          [false, 'gh -R other/repo pr merge 431'],
+          [false, '#430 plus 431'],
+          [false, 'gh pr merge 430 then gh pr review --approve 431'],
+          [false, 'gh pr merge 430 && gh pr view 431'],
+          [false, 'gh pr merge 430 | gh pr checks 431'],
+          [false, 'gh pr close --comment 431'],
+          [false, 'gh pr view --repo=owner/repo 430'],
+          [false, 'gh pr merge -s 431'],
+          [false, 'gh pr merge --match-head-commit abc 431'],
+          [false, 'gh pr update-branch 431'],
+          [false, 'gh pr checks 430 431'],
+          [false, 'gh pr merge -R another/repo 430'],
+          [false, 'Review #430, and 431'],
+          [false, 'Review #430, 431'],
+          [false, '#430-431'],
+          [false, 'PR-431'],
+          [false, 'PR no. 431'],
+          [false, 'Review #430 and 431, then run tests'],
+          [false, 'Review #430, 430, 431'],
+          [false, 'Review #430, then PR431'],
+          [false, 'Compare #430 with #431'],
+          [false, 'Review owner/repo#430'],
+          [false, 'Read https://example.org/repo/pull/430'],
+          [false, 'Review #430 and 3 test shards'],
+          [true, 'Run gh pr list and triage'],
+          [true, 'gh pr status'],
+          [true, 'gh pr create --fill'],
+          [true, 'gh pr merge 430 if green'],
+          [true, 'gh pr checks 430 until green'],
+          [true, 'gh pr merge #430'],
+          [true, 'gh pr merge #430 if green'],
+          [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
+          [false, 'Merge #430, 3 approvals recorded'],
+          [true, 'gh pr merge 430 -r'],
+          [false, 'gh pr merge 430 after 3 approvals'],
+          [false, 'gh pr checks 430 then wait 5 minutes'],
+          [true, 'gh pr review --approve 430 and then gh pr checks 430'],
+          [true, 'gh pr merge -s 430'],
+          [true, '(gh pr merge 430)'],
+          [true, 'Run "gh pr merge 430"'],
+          [true, 'gh pr merge --match-head-commit abc 430'],
+          [false, 'Review 430, 431 then 432'],
+          [false, 'Recheck #430, main has 3444 open items'],
+          [false, '#430 then 431'],
+          [false, 'Merge 431'],
+          [false, 'gh pr view 430, 431'],
+          [true, 'Do not run gh pr merge until the review lands'],
+          [true, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 430'],
+          [false, 'gh pr merge --match-head-commit 24e9bc9dc4898cef2a0dd70be6a16d1a91c2c0a7 431'],
+          [false, 'gh pr checks --interval 30 430'],
+          [false, 'gh pr checks -i 30 431'],
+          [false, 'gh pr edit --body="review 431" 430'],
+          [false, 'gh pr edit --title "review 430" 431'],
+          [false, 'gh pr view --json number --jq .number 431'],
+          [false, 'PR #430 or 1'],
+          [true, 'Recheck PR #430 at 12:30'],
+          [false, 'pull/431'],
+          [true, 'gh pr merge --auto'],
+          [false, 'gh pr merge -r 431'],
+          [false, 'gh pr merge -m 431'],
+          [false, 'gh pr review -a 431'],
+          [false, 'gh pr merge "431"'],
+          [false, 'gh pr review --body-file x 431'],
+          [false, 'merge #430 and then 431'],
+          [false, 'PRs 430/431'],
+          [false, 'Recheck 431'],
+          [false, 'Review 3 comments'],
+          [true, 'Review three comments on #430 every thirty seconds'],
+          [true, 'Review T4009 PR #430 on 2026.12.19 or v0.14.3-rc1 at 18:41:24Z'],
+          [true, 'T32 and T77 at 18:41, check PR #430'],
+          [false, 'SG-32 and E77 at 18:41, check PR #430'],
+          [false, 'gh api repos/other/repo/pulls/430/merge'],
+          [false, 'GH_REPO=other/repo gh pr merge 430'],
+          [false, 'Merge other/repo PR 430'],
+          [false, 'Merge #431.0'],
+          [false, 'Merge #4310000'],
+          [false, 'PR E431'],
+          [false, 'PR 431.0'],
+          [false, 'Already in laneX431'],
+          [false, 'gh pr merge --repo other/repo 430'],
+          [false, 'Review #430 against T4009 at 320/390 widths'],
+        ];
+        // Exercise the same statements at both ID lengths. Leave unrelated
+        // quantities, dates and revisions unchanged.
+        const render = (text: string) =>
+          text.replace(/43[01](?![\da-f])/gi, (n) => String(target + Number(n) - 430));
+        for (const [allowed, text] of cases) {
+          if (!allowed)
+            await expect(save(target, render(text)), text).rejects.toThrow(
+              /checkpoint action conflicts/i,
+            );
+        }
+        await expect(save(target, 'Review ' + target + ', 43 then 432')).rejects.toThrow(
+          /conflicts.*43/,
+        );
+        const after = await read();
+        expect(after.handoff).toEqual(original.handoff);
+        expect(after.roots[0]).toEqual(original.roots[0]);
+        for (const [allowed, text] of cases) {
+          if (!allowed) continue;
+          await save(target, render(text));
+          expect((await read()).handoff.success, text).toBe(true);
+        }
+      });
+
+      it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
+        await link('T9002', head, 'failure');
+        const action = 'Recheck #430 at 12ab12ab1 before considering any action.';
+        const holds = ['Hold pending independent review', 'Keep the incumbent running'];
+        const { updateTask } = await import('../../tasks/update.js');
+        await updateTask(
+          { taskId: 'T9001', checkpointPr: 430, notes: action, checkpointBlockers: holds },
+          root,
+        );
+        const expected = [...holds, 'PR #430 CI: failure'];
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: expected },
+        });
+        for (const latest of await previews()) {
+          expect(latest?.text).toContain('Unverified PR #430');
+          expect(latest?.text).toContain(action);
+          expect(latest?.reportedBlockers).toEqual(expected);
+          expect(latest?.lead?.params.lead).toBe(true);
+        }
       });
 
       it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
@@ -1500,6 +1821,18 @@ describe('project anchors beyond recent sessions', () => {
         feed([]);
         expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
         note('T9003', 'Other work');
+        note('T9001', stamp + JSON.stringify({ leadHandoff: saved }), 'New objection');
+        for (const nodes of [[], [row]]) {
+          feed(nodes);
+          const displaced = await live();
+          expect(displaced.prCheck).toMatchObject({
+            savedQueue: nodes.length ? 'differs' : 'matches',
+          });
+          expect(displaced.handoff.success).toBe(false);
+          expect(displaced.recheckCursor).toBeNull();
+          expect(displaced.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
+          expect(Buffer.byteLength(JSON.stringify(displaced))).toBeLessThanOrEqual(8192);
+        }
         queue(pr, pr);
         feed([row]);
         expect((await live()).prCheck).toMatchObject({ savedQueue: 'unknown' });
@@ -1944,6 +2277,30 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
       });
 
+      it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        for (const notes of [
+          'Ship #430',
+          'gh pr close 43',
+          'merge PR431',
+          'merge 431',
+          'view 431',
+          'Run gh pr list then view 431',
+          'Run "gh pr merge 431"',
+          'gh pr review --comment 431',
+          'gh pr merge 431',
+          'gh pr merge -s 431',
+          'gh pr merge --match-head-commit abc 431',
+          'gh pr update-branch 431',
+          'gh pr checks 430 431',
+        ]) {
+          await expect(
+            updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes }, root),
+          ).rejects.toThrow(/checkpoint action conflicts/i);
+        }
+        expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
+      });
+
       it('rejects missing, terminal, related and live claimed targets with no note write', async () => {
         const db = getNativeTasksDb(root)!;
         db.prepare(
@@ -2081,6 +2438,35 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).handoff.success).toBe(true);
       } finally {
         gh.mockRestore();
+      }
+    });
+
+    it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
+      const action = 'Review PR #430 at 320 and 390 pixels per T4009';
+      continuation({ savedNextAction: action });
+      const board = await refused();
+      expect(board.handoff).toMatchObject({
+        error: {
+          message: expect.stringContaining('Unexpected number 320'),
+          fix: expect.stringContaining('Name only PR #430'),
+        },
+      });
+      expect(board.roots[0]?.note).toContain(action);
+      for (const latest of await previews()) {
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.text).not.toContain(action);
+      }
+    });
+
+    it('T15589 rejects a conflicting historical action and retains the evidence and holds', async () => {
+      continuation({ savedNextAction: 'Merge #431' });
+      const board = await refused();
+      expect(board.roots[0]?.note).toContain('Merge #431');
+      expect(board.leadTransfer.authorized).toBe(false);
+      for (const latest of await previews()) {
+        expect(latest?.text).not.toContain('Merge #431');
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
       }
     });
 
@@ -2296,12 +2682,18 @@ describe('project anchors beyond recent sessions', () => {
       );
       expect(board.roots[1]?.note).toBe('Review #430 before #401.');
       // Go just one byte over with the full diagnostic and no optional titles.
-      const bare = { ...board, roots: board.roots.map((item) => ({ ...item, title: undefined })) };
+      // The worker lookup is optional and gives way before any diagnostic.
+      const bare = {
+        ...board,
+        localOrca: undefined,
+        roots: board.roots.map((item) => ({ ...item, title: undefined })),
+      };
       const longer =
         board.roots[1]!.note! + 'x'.repeat(8193 - Buffer.byteLength(JSON.stringify(bare)));
       note('T9002', longer);
       const tight = await refused();
       expect(tight.roots[1]?.note).toBe(longer);
+      expect(tight).not.toHaveProperty('localOrca');
       expect(tight.handoff).toMatchObject({
         error: { fix: expect.stringContaining('cleo show T9001 --recent-notes 1') },
       });
@@ -2411,6 +2803,8 @@ describe('project anchors beyond recent sessions', () => {
     for (const data of ['{}', '["PR #19", " "]', JSON.stringify(['💡'.repeat(3300)])]) {
       write.run(data, 'T9002');
       const board = await readResumeLead(root, false);
+      if (data === '{}')
+        expect(board.roots.find((row) => row.id === 'T9002')?.unreadable).toBe(true);
       expect(board.recheckCursor).toBeNull();
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
@@ -2510,7 +2904,10 @@ describe('project anchors beyond recent sessions', () => {
     runner.mockReturnValue(async () => reply({ ...data, head: longHead }));
     const named = await readResumeLead(root);
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
-    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(named)) + 80);
+    // Measure from the incumbent and evidence alone. The optional worker
+    // lookup would otherwise absorb the padding before the repeated name.
+    const required = { ...named, localOrca: undefined };
+    const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
       .run(JSON.stringify([hold]));

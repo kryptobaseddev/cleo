@@ -100,7 +100,8 @@ export function shouldBump(depName, depValue) {
   // canonical CalVer — release-publish drops the ^).
   const stripped =
     depValue.startsWith('^') || depValue.startsWith('~') ? depValue.slice(1) : depValue;
-  return /^[0-9]/.test(stripped);
+  // CalVer only: @cleocode/goal is released from its own repo on semver (T15534).
+  return /^\d{4}\./.test(stripped);
 }
 
 /**

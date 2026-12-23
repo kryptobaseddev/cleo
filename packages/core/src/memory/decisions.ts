@@ -25,6 +25,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
+import { resolveDecisionRecorder } from './decision-recorder.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from './graph-auto-populate.js';
 import { computeDecisionQuality } from './quality-scoring.js';
@@ -80,6 +81,8 @@ export interface StoreDecisionParams {
    * no generative model call, never rejects.
    */
   validateWithLlm?: boolean;
+  /** Environment naming the recording call (T15597); defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Parameters for searching decisions. */
@@ -699,7 +702,21 @@ export async function storeDecision(
     // Gate approved — fall through to native storage below (no recursion needed).
   }
 
+  const recorder = await resolveDecisionRecorder(projectRoot, params.env);
   const accessor = await getBrainAccessor(projectRoot);
+
+  // Write-guard: validate cross-db task references before writing
+  let validEpicId = params.contextEpicId;
+  let validTaskId = params.contextTaskId;
+  if (validEpicId || validTaskId) {
+    const tasksDb = await getDb(projectRoot);
+    if (validEpicId && !(await taskExistsInTasksDb(validEpicId, tasksDb))) {
+      validEpicId = undefined;
+    }
+    if (validTaskId && !(await taskExistsInTasksDb(validTaskId, tasksDb))) {
+      validTaskId = undefined;
+    }
+  }
 
   // Check for duplicate (same decision text, case-insensitive)
   const existing = await accessor.findDecisions({ type: params.type });
@@ -710,12 +727,24 @@ export async function storeDecision(
   if (duplicate) {
     // Update the existing decision
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    // T15597: the recorder vouches for the row's state, task and decider, so
+    // they only change together. A call that states a confirmation state
+    // re-records the decision: all of them are its own. A call that states none
+    // leaves them; if it is another caller and rewrites the rationale, no single
+    // call wrote the row, so the recorder becomes unknown (null).
+    const restates = params.confirmationState !== undefined;
+    const decidedBy = params.decidedBy ?? (restates ? 'agent' : undefined);
+    const sameRecord =
+      params.rationale.trim() === duplicate.rationale ||
+      (recorder.sessionId === duplicate.recorderSessionId &&
+        recorder.agentId === duplicate.recorderAgentId);
+    const taskId = restates ? (validTaskId ?? null) : duplicate.contextTaskId;
     const updatedQuality = computeDecisionQuality({
       confidence: params.confidence,
       rationale: params.rationale.trim(),
-      contextTaskId: duplicate.contextTaskId,
+      contextTaskId: taskId,
       sourceConfidence:
-        params.decidedBy === undefined ? (duplicate.sourceConfidence ?? 'agent') : sourceConfidence,
+        decidedBy === undefined ? (duplicate.sourceConfidence ?? 'agent') : sourceConfidence,
       memoryTier: duplicate.memoryTier ?? 'medium',
     });
     await accessor.updateDecision(duplicate.id, {
@@ -727,9 +756,17 @@ export async function storeDecision(
         : duplicate.alternativesJson,
       updatedAt: now,
       qualityScore: updatedQuality,
-      ...(params.decidedBy === undefined
-        ? {}
-        : { decidedBy: params.decidedBy, sourceConfidence, verified }),
+      ...(restates
+        ? {
+            confirmationState: params.confirmationState,
+            contextTaskId: taskId,
+            recorderSessionId: recorder.sessionId,
+            recorderAgentId: recorder.agentId,
+          }
+        : sameRecord && params.decidedBy === undefined
+          ? {}
+          : { recorderSessionId: null, recorderAgentId: null }),
+      ...(decidedBy === undefined ? {} : { decidedBy, sourceConfidence, verified }),
     });
     const updated = await accessor.getDecision(duplicate.id);
     // The rationale changed, so the stored vector is stale (T13740).
@@ -753,19 +790,6 @@ export async function storeDecision(
     });
 
     return updated!;
-  }
-
-  // Write-guard: validate cross-db task references before inserting
-  let validEpicId = params.contextEpicId;
-  let validTaskId = params.contextTaskId;
-  if (validEpicId || validTaskId) {
-    const tasksDb = await getDb(projectRoot);
-    if (validEpicId && !(await taskExistsInTasksDb(validEpicId, tasksDb))) {
-      validEpicId = undefined;
-    }
-    if (validTaskId && !(await taskExistsInTasksDb(validTaskId, tasksDb))) {
-      validTaskId = undefined;
-    }
   }
 
   // T549 Wave 1-A: Tier routing for decisions.
@@ -820,6 +844,8 @@ export async function storeDecision(
     supersedes: params.supersedes,
     confirmationState: params.confirmationState,
     decidedBy: params.decidedBy ?? 'agent',
+    recorderSessionId: recorder.sessionId,
+    recorderAgentId: recorder.agentId,
   };
 
   // T11552: Insert with the sequential id allocated ATOMICALLY inside the

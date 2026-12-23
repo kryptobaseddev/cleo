@@ -69,6 +69,53 @@ describe('Orca execution process boundary', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
+  it('T15592 observes local active workers in one bounded read without a run selector', async () => {
+    const backend = new OrcaExecutionBackend(fixtureRunner, 'orca');
+    const receipt = fixtureReply({
+      scope: { source: 'all' },
+      workers: [],
+      page: { total: 0, hasMore: false, nextCursor: null },
+      warnings: ['private detail'],
+      command: 'private prompt',
+    });
+    fixtureRunner.mockResolvedValueOnce(receipt);
+    const page = await backend.activeWorkers('/project');
+    expect(page?.result).toEqual({
+      scope: { source: 'all' },
+      workers: [],
+      page: { total: 0, hasMore: false, nextCursor: false },
+      warnings: true,
+    });
+    expect(fixtureRunner).toHaveBeenCalledExactlyOnceWith(
+      'orca',
+      [
+        'orchestration',
+        'worker-list',
+        '--environment',
+        'local',
+        '--terminal-state',
+        'active',
+        '--limit',
+        '100',
+        '--full',
+        '--json',
+      ],
+      '/project',
+      undefined,
+      undefined,
+      3000,
+    );
+    for (const bad of [
+      { ...receipt, exitCode: null },
+      { ...receipt, exitCode: 1 },
+      { ...receipt, stdout: 'broken' },
+      fixtureReply({ workers: [] }),
+    ]) {
+      fixtureRunner.mockResolvedValueOnce(bad);
+      expect(await backend.activeWorkers('/project')).toBeNull();
+    }
+  });
+
   it('ignores TERM_PROGRAM alone and proves the exact local caller before exposing account availability', async () => {
     for (const key of [
       'ORCA_TERMINAL_HANDLE',

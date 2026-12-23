@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.49.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.51.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -31,6 +31,8 @@ Returning leads should make this read first, with no prior ID. If a typed handof
 Use `--lead --compact` or `lead=true, compact=true` to share duplicate checkpoint text when it can be reconstructed exactly. Keep the same compact setting for cursor rechecks. Plain notes stay inline when they fit.
 
 Keep the full tool result separate from the model's summary. When it contains a nonempty `recheckCursor`, repeat the same read with `--cursor <recheckCursor>` or MCP `cursor`, keeping the same MBX and PR settings. Only `unchanged=true` permits reuse of the retained evidence. Use the new incumbent observation. A missing cursor, error or lost original requires a full read. The comparison covers the declaration, displayed root pages, open counts and incumbent state. It ignores sampling time and ticking heartbeat age.
+
+For active local Orca dispatches use `cleo session board --workers` or `cleo_session_board` with `workers=true`. Recheck with the worker cursor separately. Check coverage before relying on an empty list. Only verified bindings identify a Cleo task. Check liveness and outcome before restarting work.
 
 When `newerRootTaskIds` replaces older prose with a board lookup, `briefing --prs` leaves that note's `actionPrStatus` unknown. Read the newer sources first and verify any earlier PR against the live queue.
 
@@ -177,6 +179,9 @@ Store architectural decisions in BRAIN (`.cleo/brain.db` → `brain_decisions`),
 1. `cleo memory decision-find --query <term>` — keyword search of decision records
 2. `cleo memory find <term> --type decision` — broader, decision-scoped
 3. `cleo memory fetch <id>` — full record
+4. `cleo memory decision-get <id>` — status, `supersededBy` and `recorder {sessionId, agentId}` (`--scope global` for the main brain); `cleo ask show <id>` — an owner question, its answer and how it arrived
+
+`recorder.sessionId` is the bound session of the storing call (null when unbound); `recorder.agentId` is its `CLEO_AGENT_ID` (null when unset). The agent id is a same-user convention, not an attestation, until per-agent keys exist (T15383). Older rows return null for both.
 
 **Decision IDs (D0xx, AGT-*) are NOT globally unique.** Verify BRAIN `source_table`/`source_rowid` when citing; documents can reuse IDs.
 

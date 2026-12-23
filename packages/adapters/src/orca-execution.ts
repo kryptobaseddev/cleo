@@ -8,6 +8,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { WorkerMcpReport } from '@cleocode/contracts/operations/orchestrate.js';
 import type {
+  OrcaActiveWorkerPage,
   OrcaAttempt,
   OrcaCommandReply,
   OrcaCommandResult,
@@ -26,6 +27,7 @@ import type {
 import {
   ORCA_LEAD_LAUNCH_REFUSAL,
   orcaAccountReplySchema,
+  orcaActiveWorkerPageSchema,
   orcaCommandRegistrySchema,
   orcaContextSchema,
   orcaLaunchSchema,
@@ -216,7 +218,14 @@ export class OrcaExecutionError extends Error {
 }
 
 /** Bounded argv-only process runner; stdin carries the prepared prompt unchanged. */
-export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input, extraEnv) =>
+export const runOrcaCommand: OrcaCommandRunner = (
+  executable,
+  args,
+  cwd,
+  input,
+  extraEnv,
+  timeoutMs,
+) =>
   new Promise((resolve) => {
     const baseEnv = stripSigningSecrets(process.env);
     const child = execFile(
@@ -225,7 +234,7 @@ export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input, 
       {
         cwd,
         encoding: 'utf8',
-        timeout: 90_000,
+        timeout: timeoutMs ?? 90_000,
         maxBuffer: 4 * 1024 * 1024,
         // T15383: never leak parent or admin signing tokens into Orca CLI subprocesses;
         // forward non-secret signing broker address when supplied for the launched worker.
@@ -263,6 +272,36 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
           : 'orca'),
   ) {
     this.executable = executable;
+  }
+
+  /** Read a bounded local roster without choosing a coordinator or consuming mail. */
+  async activeWorkers(cwd: string): Promise<OrcaActiveWorkerPage | null> {
+    const reply = await this.runner(
+      this.executable,
+      [
+        'orchestration',
+        'worker-list',
+        '--environment',
+        'local',
+        '--terminal-state',
+        'active',
+        '--limit',
+        '100',
+        '--full',
+        '--json',
+      ],
+      cwd,
+      undefined,
+      undefined,
+      3_000,
+    );
+    if (reply.exitCode !== 0) return null;
+    try {
+      const parsed = orcaActiveWorkerPageSchema.safeParse(JSON.parse(reply.stdout));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Inspect hints without spawning a process; this cannot select an execution backend. */

@@ -2009,6 +2009,10 @@ export type QuerySessionBoardData = {
          */
         lead?: boolean;
         /**
+         * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
+         */
+        workers?: boolean;
+        /**
          * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
          */
         jobs?: boolean;
@@ -2725,6 +2729,43 @@ export type QueryMemoryDecisionFindResponses = {
 };
 
 export type QueryMemoryDecisionFindResponse = QueryMemoryDecisionFindResponses[keyof QueryMemoryDecisionFindResponses];
+
+export type QueryMemoryDecisionGetData = {
+    body: {
+        /**
+         * Decision id (D###)
+         */
+        id: string;
+        /**
+         * Store to read: project (default) or global, the synced main brain
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/decision.get';
+};
+
+export type QueryMemoryDecisionGetResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryMemoryDecisionGetResponse = QueryMemoryDecisionGetResponses[keyof QueryMemoryDecisionGetResponses];
 
 export type QueryMemoryPatternFindData = {
     body?: {

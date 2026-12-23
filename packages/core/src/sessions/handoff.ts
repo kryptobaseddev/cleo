@@ -485,14 +485,76 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
   return `session:${session.id}`;
 }
 
+type HandoffEvidence = {
+  epicId?: string;
+  lastTask?: string | null;
+  note?: string | null;
+  continuation?: SessionContinuation | null;
+  nextAction?: string | null;
+};
+
+function written(row: HandoffEvidence) {
+  return !!(
+    row.note?.trim() ||
+    row.nextAction?.trim() ||
+    row.continuation?.nextActions.length ||
+    row.continuation?.blockers.length
+  );
+}
+
+function evidenceClass(row: HandoffEvidence) {
+  if (row.continuation?.blockers.length || /^\s*HOLD(?:\b|:)/i.test(row.note ?? '')) return 'holds';
+  return written(row) ? 'instructions' : 'activity';
+}
+
+/** Keep each scope's newest stop, then each newest instruction, before repeat holds. @internal */
+export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestPr?: T) {
+  const holds = new Map<string, T>();
+  const instructions = new Map<string, T>();
+  for (const row of rows) {
+    if (!written(row)) continue;
+    const key = row.epicId
+      ? 'epic:' + row.epicId
+      : row.lastTask
+        ? 'task:' + row.lastTask
+        : 'global';
+    const latest = evidenceClass(row) === 'holds' ? holds : instructions;
+    if (!latest.has(key)) latest.set(key, row);
+  }
+  // Cover each affected scope before a burst of repeated holds from any one.
+  const priority = new Map<T, number>();
+  for (const row of instructions.values()) priority.set(row, 1);
+  for (const row of holds.values()) priority.set(row, 0);
+  const rank = { holds: 2, instructions: 3, activity: 4 };
+  // In recent continuity, one explicitly saved PR head competes by recency
+  // with repeat notes. Never promote automatic snapshots or demote a hold.
+  if (latestPr && !written(latestPr)) priority.set(latestPr, rank.instructions);
+  const order = (row: T) => priority.get(row) ?? rank[evidenceClass(row)];
+  return rows.sort((a, b) => order(a) - order(b));
+}
+
+/** Record exactly which part of the bounded handoff was withheld. @internal */
+export function handoffCuts(
+  rows: ProjectHandoffWorkstream[],
+  selected: ProjectHandoffWorkstream[],
+  prior?: ProjectHandoff['cut'],
+) {
+  if (rows.length === selected.length) return prior;
+  const kept = new Set(selected.map((row) => row.sessionId));
+  const cut = { holds: 0, instructions: 0, activity: 0, ...prior };
+  for (const row of rows) if (!kept.has(row.sessionId)) cut[evidenceClass(row)]++;
+  return cut;
+}
+
 /**
  * Fill a bounded handoff from newest-first rows. Keep concrete work ahead of
- * anonymous snapshots of the same suggestions and blockers. Preserve time
- * order among the selected rows and never fold distinct tasks or authors' notes.
+ * anonymous snapshots of the same suggestions and blockers. Repeated automatic
+ * activity yields to independent work. Keep the selected rows in time order.
  *
  * @param rows - The newest handoff per workstream, newest first.
  * @param limit - Maximum rows to retain.
  * @param view - The full section fills spare slots with original snapshots.
+ * @param latestPrSessionId - Most recent explicit PR evidence from the shared window.
  * @returns Original, unmodified rows in chronological order, newest first.
  * @internal
  */
@@ -500,11 +562,21 @@ export function selectHandoffWorkstreams(
   rows: ProjectHandoffWorkstream[],
   limit: number,
   view: 'full' | 'resume',
+  latestPrSessionId?: string,
 ): ProjectHandoffWorkstream[] {
   if (view === 'full' && rows.length <= limit) return rows;
   const work: ProjectHandoffWorkstream[] = [];
+  const activity = new Map<string, ProjectHandoffWorkstream>();
+  const counts = new Map<ProjectHandoffWorkstream, number>();
   const snapshots: ProjectHandoffWorkstream[] = [];
   for (const row of rows) {
+    if (row.recoveredActivity) {
+      const key = JSON.stringify([row.continuation, row.nextSuggested, row.openBlockers]);
+      const first = activity.get(key);
+      if (first) counts.set(first, (counts.get(first) ?? 1) + 1);
+      else activity.set(key, row);
+      continue;
+    }
     if (
       row.key.startsWith('session:') &&
       !row.note?.trim() &&
@@ -517,16 +589,29 @@ export function selectHandoffWorkstreams(
       work.push(row);
     }
   }
-  // A note-only row must not evict an older pending action at the window edge.
-  const actionable = (row: ProjectHandoffWorkstream) =>
-    Number(Boolean(row.nextAction || row.continuation));
-  if (work.length > limit) work.sort((a, b) => actionable(b) - actionable(a));
+  // A list of changes alone must not evict an older instruction or hold.
+  if (work.length > limit) {
+    prioritizeHandoffs(
+      work,
+      work.find((row) => row.sessionId === latestPrSessionId),
+    );
+    // The single-slot preview must still disclose a structured stop.
+    if (limit === 1)
+      work.sort(
+        (a, b) =>
+          Number(!!b.continuation?.blockers.length) - Number(!!a.continuation?.blockers.length),
+      );
+  }
   const selected = new Set(work.slice(0, limit));
+  for (const row of activity.values()) {
+    if (selected.size === limit) break;
+    selected.add(row);
+  }
   if (selected.size < limit && snapshots.length) {
     // Order matters: [T1, T2] and [T2, T1] suggest different starting points.
     const signature = (row: ProjectHandoffWorkstream) =>
       JSON.stringify([row.nextSuggested, row.openBlockers]);
-    const seen = new Set(work.map(signature));
+    const seen = new Set([...selected].map(signature));
     for (const row of snapshots) {
       const key = signature(row);
       if (seen.has(key)) continue;
@@ -534,14 +619,19 @@ export function selectHandoffWorkstreams(
       selected.add(row);
       if (selected.size === limit) break;
     }
-    if (view === 'full') {
-      for (const row of snapshots) {
-        if (selected.size === limit) break;
-        selected.add(row);
-      }
+  }
+  if (view === 'full' && selected.size < limit) {
+    for (const row of rows) {
+      if (selected.size === limit) break;
+      selected.add(row);
     }
   }
-  return rows.filter((row) => selected.has(row));
+  return rows
+    .filter((row) => selected.has(row))
+    .map((row) => {
+      const copies = counts.get(row);
+      return view === 'resume' && copies ? { ...row, copies } : row;
+    });
 }
 
 /**
@@ -555,6 +645,7 @@ export function selectHandoffWorkstreams(
  * No session id, agent name or scope is needed to read it.
  *
  * @param projectRoot - Project root.
+ * @param includeHistory - Preserve every unranked row of the inspected window for an explicit full read.
  * @param window - An already-read {@link readHandoffWindow}, so one briefing reads it once.
  * @returns Workstreams newest first, with merged next tasks and blockers.
  * @example
@@ -565,9 +656,14 @@ export function selectHandoffWorkstreams(
 export async function getProjectHandoff(
   projectRoot: string,
   window?: HandoffWindow,
+  includeHistory = false,
 ): Promise<ProjectHandoff> {
   const accessor = await getTaskAccessor(projectRoot);
-  return aggregateProjectHandoff(accessor, window ?? (await readHandoffWindow(accessor)));
+  return aggregateProjectHandoff(
+    accessor,
+    window ?? (await readHandoffWindow(accessor)),
+    includeHistory,
+  );
 }
 
 /**
@@ -599,7 +695,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
         new Date(b.endedAt!).getTime() - new Date(a.endedAt!).getTime() ||
         (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
-  return {
+  const window = {
     full: page.length >= PROJECT_HANDOFF_SESSION_WINDOW,
     rows: sessions.map((session) => {
       const handoff = readWindowHandoff(session);
@@ -608,23 +704,67 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       // A partial primary handoff can coexist with richer debrief fields.
       const fallback =
         session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
+      const written =
+        note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null);
       const saved = continuation ?? storedContinuation(fallback);
       // Receipt positions refer only to the stored list that supplied the actions.
       const nextActionTruncation =
         !continuation && saved?.nextActions.length
           ? fallback?.nextActionTruncation
           : handoff?.nextActionTruncation;
+      const hint =
+        typeof handoff?.nextAction === 'string' && handoff.nextAction.trim()
+          ? handoff.nextAction
+          : null;
+      // Never classify a writer's text by a task-like phrase in changedWork.
+      const marker =
+        handoff && typeof handoff === 'object' && 'orphan' in handoff ? handoff.orphan : null;
+      const automatic = Boolean(
+        marker &&
+          typeof marker === 'object' &&
+          'reason' in marker &&
+          marker.reason === 'harness-gone' &&
+          'closedAt' in marker &&
+          marker.closedAt === session.endedAt &&
+          'claims' in marker &&
+          Array.isArray(marker.claims) &&
+          !marker.claims.length &&
+          !session.agentIdentifier &&
+          !session.agentHandle &&
+          !written &&
+          !hint &&
+          !handoff?.tasksCompleted?.length &&
+          !handoff?.tasksCreated?.length &&
+          !handoff?.decisionsRecorded &&
+          !saved?.nextActions.length &&
+          !saved?.blockers.length,
+      );
+      const recoveredActivity = Boolean(
+        automatic &&
+          session.scope.type === 'global' &&
+          !handoff?.lastTask &&
+          saved?.changedWork.length &&
+          CONTINUATION_KEYS.every((k) => k === 'changedWork' || !saved[k].length),
+      );
       return {
         session,
         handoff,
         nextActionTruncation,
-        note:
-          note ??
-          (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null),
+        note: written,
         continuation: saved,
+        hint,
+        recoveredActivity,
       };
     }),
   };
+  // All three previews rank the same explicit PR evidence, even after
+  // grouping sessions into workstreams. Automatic closures are not writers.
+  const latestPr = window.rows.find(
+    ({ continuation, handoff }) =>
+      continuation?.prHeads.length &&
+      !(handoff && typeof handoff === 'object' && 'orphan' in handoff),
+  );
+  return { ...window, latestPrSessionId: latestPr?.session.id };
 }
 
 /**
@@ -634,7 +774,8 @@ export async function readHandoffWindow(accessor: DataAccessor) {
  */
 export async function aggregateProjectHandoff(
   accessor: DataAccessor,
-  { full, rows }: HandoffWindow,
+  { full, rows, latestPrSessionId }: HandoffWindow,
+  includeHistory = false,
 ): Promise<ProjectHandoff> {
   // A full window probes one row past it (keyset), so no read exceeds the
   // window (T14453 bounded slices) and truncation is still exact.
@@ -649,37 +790,16 @@ export async function aggregateProjectHandoff(
           })
         ).length > 0
       : false;
-  const byKey = new Map<string, ProjectHandoffWorkstream>();
-  const taskHeads = new Map<string, Session>();
-  let sessionsRead = 0;
-  for (const { session, handoff, note, continuation, nextActionTruncation } of rows) {
+  const history: ProjectHandoffWorkstream[] = [];
+  const agents = new Map<string, boolean>();
+  for (const { session, handoff, note, continuation, hint, recoveredActivity, nextActionTruncation } of rows) {
     if (!handoff) continue;
-    sessionsRead++;
-    let key = workstreamKey(session, handoff);
-    const nextAction =
-      typeof handoff.nextAction === 'string' && handoff.nextAction.trim()
-        ? handoff.nextAction
-        : (continuation?.nextActions[0] ?? null);
-    if (key.startsWith('task:')) {
-      // Keep the newest task key. Labels and the scope's chronological chain
-      // cannot establish that a different session superseded this one (T14961).
-      const head = taskHeads.get(key);
-      if (!head) {
-        taskHeads.set(key, session);
-      } else {
-        if (head.id === session.id) continue;
-        // If attribution is incomplete, preserve explicit instructions but
-        // retain legacy replacement for plain snapshots. Only the head counts.
-        const attributed =
-          (head.agentIdentifier || head.agentHandle) &&
-          (session.agentIdentifier || session.agentHandle);
-        if (!attributed && !continuation && !nextAction) continue;
-        key = `session:${session.id}`;
-      }
-    }
-    if (byKey.has(key)) continue;
-    byKey.set(key, {
+    const key = workstreamKey(session, handoff);
+    const nextAction = hint ?? continuation?.nextActions[0] ?? null;
+    agents.set(session.id, Boolean(session.agentIdentifier || session.agentHandle));
+    history.push({
       key,
+      ...(key.startsWith('epic:') && { epicId: key.slice(5) }),
       sessionId: session.id,
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
@@ -689,16 +809,48 @@ export async function aggregateProjectHandoff(
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
       ...(nextActionTruncation && { nextActionTruncation }),
       ...(continuation ? { continuation } : {}),
+      ...(recoveredActivity ? { recoveredActivity: true as const } : {}),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],
     });
   }
+  // Keep the original history in time order. Choose the representative of each
+  // key independently, so an activity-only end cannot displace an instruction.
+  // A deliberate completion is a state change even when it contains no prose.
+  const byKey = new Map<string, ProjectHandoffWorkstream>();
+  const activityOnly = (row: ProjectHandoffWorkstream) =>
+    Number(!row.tasksCompleted.length && evidenceClass(row) === 'activity');
+  for (const row of [...history].sort((a, b) => activityOnly(a) - activityOnly(b))) {
+    const head = byKey.get(row.key);
+    if (!head) byKey.set(row.key, row);
+    else if (
+      head.sessionId !== row.sessionId &&
+      (row.continuation ||
+        row.endedAt > head.endedAt ||
+        (evidenceClass(head) === 'holds' && evidenceClass(row) === 'instructions') ||
+        row.nextAction ||
+        evidenceClass(row) === 'holds' ||
+        (row.key.startsWith('task:') && agents.get(head.sessionId) && agents.get(row.sessionId)))
+    ) {
+      const key = 'session:' + row.sessionId;
+      // Keep the first (newest) revision if the accessor replays this session.
+      if (!byKey.has(key)) byKey.set(key, { ...row, key });
+    }
+  }
+  const ordered = [...byKey.values()].sort(
+    (a, b) =>
+      Date.parse(b.endedAt) - Date.parse(a.endedAt) ||
+      (a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0),
+  );
   const workstreams = selectHandoffWorkstreams(
-    [...byKey.values()],
+    ordered,
     PROJECT_HANDOFF_MAX_WORKSTREAMS,
     'full',
+    latestPrSessionId,
   );
+  const cut = handoffCuts(ordered, workstreams);
+  const sessionsRead = history.length;
   const union = (pick: (w: ProjectHandoffWorkstream) => string[]): string[] => [
     ...new Set(workstreams.flatMap(pick)),
   ];
@@ -707,7 +859,10 @@ export async function aggregateProjectHandoff(
     nextSuggested: union((w) => w.nextSuggested),
     openBlockers: union((w) => w.openBlockers),
     sessionsRead,
-    truncated: truncated || byKey.size > workstreams.length,
+    ...(sessionsRead > byKey.size && { superseded: sessionsRead - byKey.size }),
+    ...(includeHistory && { history }),
+    ...(cut && { cut, full: 'cleo briefing inject --section projectHandoff --full' }),
+    truncated: truncated || !!cut,
   };
 }
 

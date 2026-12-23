@@ -39,7 +39,7 @@ import {
   setSyncFlag,
   UNRELEASED_FLAGS,
 } from '../flags.js';
-import { encodeHlc, MAX_DRIFT_MS, parseHlc } from '../hlc.js';
+import { encodeHlc, type Hlc, MAX_COUNTER, MAX_DRIFT_MS, maxHlc, parseHlc } from '../hlc.js';
 import {
   activeReplica,
   defaultStat,
@@ -388,6 +388,104 @@ describe('persisted clock', () => {
     expect(withImmediateTransaction(db, () => tickClock(db, r, T0))).toBe(
       encodeHlc({ phys: T0 + 50, ctr: 8, replica: r }),
     );
+  });
+
+  describe('heal through the hlc index (T15613)', () => {
+    const LOW = '00000000-0000-7000-8000-000000000001';
+    const ME = '0192f1c2-0000-7000-8000-00000000000a';
+    const HIGH = 'ffffffff-ffff-7fff-bfff-ffffffffffff';
+    const at = (phys: number, ctr: number, replica = ME) => encodeHlc({ phys, ctr, replica });
+
+    /** A journal store holding `clock` for ME and the given row HLCs. */
+    function journal(clock: [number, number] | null, ops: string[], metas: string[]): DatabaseSync {
+      const { db } = freshStore();
+      ensureSyncSchema(db, { root: SCHEMA_ROOT });
+      if (clock) {
+        db.prepare('INSERT INTO _sync_clock (replica_id, phys, ctr) VALUES (?, ?, ?)').run(
+          ME,
+          ...clock,
+        );
+      }
+      const op = db.prepare(
+        "INSERT INTO _sync_op (txn, idx, tbl, uid, o, hlc, body) VALUES ('t:1', ?, 'x', 'u', 'I', ?, '{}')",
+      );
+      ops.forEach((h, i) => {
+        op.run(i, h);
+      });
+      const meta = db.prepare(
+        "INSERT INTO _sync_row_meta (tbl, uid, hlc, origin, version) VALUES ('x', ?, ?, 'o', 1)",
+      );
+      metas.forEach((h, i) => {
+        meta.run(`u${i}`, h);
+      });
+      return db;
+    }
+
+    /** The heal as it was before T15613: a full scan of both tables. */
+    function fullScanHeal(db: DatabaseSync): Hlc {
+      let best = loadClock(db, ME);
+      for (const table of ['_sync_op', '_sync_row_meta']) {
+        const row = db
+          .prepare(`SELECT MAX(hlc) AS h FROM ${table} WHERE substr(hlc, 22) = ?`)
+          .get(ME) as { h: string | null };
+        if (row.h) best = maxHlc(best, parseHlc(row.h));
+      }
+      return best;
+    }
+
+    const clock: [number, number] = [T0, 5];
+    const cases: Array<[string, [number, number] | null, string[], string[], [number, number]]> = [
+      ['empty tables', clock, [], [], clock],
+      ['empty tables and no stored clock', null, [], [], [0, 0]],
+      ['no stored clock', null, [at(T0, 1)], [at(3, 2)], [T0, 1]],
+      ['clock behind by phys, op newest', clock, [at(T0 + 9, 0)], [at(T0 + 1, 7)], [T0 + 9, 0]],
+      ['clock behind by phys, meta newest', clock, [at(T0 + 1, 7)], [at(T0 + 9, 0)], [T0 + 9, 0]],
+      ['clock behind by the counter only', clock, [at(T0, 6)], [at(T0, 10)], [T0, 10]],
+      ['clock behind by one counter tick', clock, [at(T0, 6)], [], [T0, 6]],
+      ['the largest counter', clock, [at(T0, MAX_COUNTER)], [], [T0, MAX_COUNTER]],
+      ['a phys with fewer digits', [999, 0], [at(1_000, 0)], [at(998, 9)], [1_000, 0]],
+      ['clock equal', clock, [at(T0, 5)], [at(T0, 5)], clock],
+      ['clock ahead', clock, [at(T0, 4)], [at(T0 - 1, 900)], clock],
+      ['only other replicas above', clock, [at(T0 + 9, 0, HIGH)], [at(T0 + 9, 0, LOW)], clock],
+      ['others at the same tick', clock, [at(T0, 5, HIGH)], [at(T0, 5, LOW)], clock],
+      [
+        'own row below larger foreign ones',
+        clock,
+        [at(T0 + 9, 0, HIGH), at(T0 + 2, 1), at(T0 + 8, 0, LOW)],
+        [at(T0 + 7, 0, HIGH), at(T0 + 2, 0)],
+        [T0 + 2, 1],
+      ],
+    ];
+
+    it.each(cases)('equals the full scan: %s', (_name, stored, ops, metas, [phys, ctr]) => {
+      const db = journal(stored, ops, metas);
+      const expected = fullScanHeal(db);
+      expect(expected).toEqual({ phys, ctr, replica: ME });
+      expect(withImmediateTransaction(db, () => healClock(db, ME))).toEqual(expected);
+      expect(loadClock(db, ME)).toEqual(expected);
+    });
+
+    it('searches an index in both tables, never scans', () => {
+      const db = journal(clock, [at(T0 + 1, 0)], [at(T0 + 2, 0)]);
+      const ran: string[] = [];
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql: string) => {
+        ran.push(sql);
+        return prepare(sql);
+      };
+      withImmediateTransaction(db, () => healClock(db, ME));
+      const plans = ran
+        .filter((sql) => sql.includes('MAX('))
+        .map((sql) => {
+          const params = Array.from(sql.matchAll(/\?/g), () => '');
+          const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+          return rows.map((r) => String(r.detail)).join('; ');
+        });
+      expect(plans).toEqual([
+        'SEARCH _sync_op USING COVERING INDEX _sync_op_hlc (hlc>?)',
+        'SEARCH _sync_row_meta USING COVERING INDEX _sync_row_meta_hlc (hlc>?)',
+      ]);
+    });
   });
 });
 

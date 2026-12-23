@@ -392,6 +392,10 @@ export const brainDecisions = sqliteTable(
     uid: text('uid').$defaultFn(defaultRowUid),
     /** Birth fingerprint (T12894): creation facts hashed once with the uid; never updated. */
     birthFp: text('birth_fp'),
+    /** CLEO session bound to the recording call (T15597); NULL when unbound. */
+    recorderSessionId: text('recorder_session_id'),
+    /** `CLEO_AGENT_ID` of the recording call (T15597): a convention, not an attestation (T15383). */
+    recorderAgentId: text('recorder_agent_id'),
   },
   (table) => [
     uniqueIndex('uq_brain_decisions_uid').on(table.uid),
