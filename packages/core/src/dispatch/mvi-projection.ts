@@ -953,6 +953,10 @@ function handoffPreview(handoff: Record<string, unknown>) {
         }
       : continuation,
     openBlockers: first(openBlockers),
+    ...(Array.isArray(handoff['claimedTaskIdsAtEnd']) && {
+      claimedTaskIdsAtEnd: handoff['claimedTaskIdsAtEnd'].slice(0, 8),
+      claimCountAtEnd: handoff['claimedTaskIdsAtEnd'].length,
+    }),
   };
 }
 

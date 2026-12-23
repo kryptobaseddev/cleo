@@ -263,6 +263,61 @@ describe('leased task claims (T12502)', () => {
     expect(await renewClaimsForSession(env.accessor, SES_B)).toBe(0);
   });
 
+  it('T15617 records only the ending session’s live claims before release, even without a note', async () => {
+    const { computeHandoff, getProjectHandoff, persistHandoff } = await import(
+      '../../sessions/handoff.js'
+    );
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { readBriefingRecoverySection } = await import('../../sessions/briefing-recovery.js');
+    const { capEnvelopeData } = await import('../../dispatch/mvi-projection.js');
+    const ids = Array.from({ length: 12 }, (_, i) => 'T' + (101 + i));
+    await seedTasks(
+      env.accessor,
+      ids.map((id, i) => ({ id, ...(i === 1 && { depends: [ids[0]!] }) })),
+    );
+    for (const id of ['T001', ...ids]) {
+      await env.accessor.claimTask(id, { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    }
+    await env.accessor.claimTask('T002', { sessionId: SES_B, agentId: null, mode: 'acquire' });
+    await expireLease();
+    const finish = async (id: string, at: string) => {
+      const ending: Session = { ...session(id), status: 'ended', endedAt: at };
+      await env.accessor.upsertSingleSession(ending);
+      // A retry can carry the original record from before the release.
+      await env.accessor.upsertSingleSession(ending);
+      const handoff = await computeHandoff(env.tempDir, { sessionId: id });
+      await persistHandoff(env.tempDir, id, handoff);
+    };
+    await finish(SES_A, new Date().toISOString());
+    expect((await env.accessor.loadSingleTask(ids[0]!))?.claim).toBeFalsy();
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(SES_B);
+    const briefing = await computeBriefing(env.tempDir);
+    expect(briefing.lastSession?.handoff).toMatchObject({ claimedTaskIdsAtEnd: ids, note: null });
+    const capped = capEnvelopeData(
+      { ...briefing, extra: 'x'.repeat(10000) },
+      { fullView: 'cleo briefing --full' },
+    );
+    expect(capped.bytes).toBeLessThanOrEqual(8192);
+    expect(capped.data).toMatchObject({
+      lastSession: {
+        handoff: { claimedTaskIdsAtEnd: ids.slice(0, 8), claimCountAtEnd: ids.length },
+      },
+    });
+    await finish(SES_B, new Date(Date.now() + 1000).toISOString());
+    const rows = (await getProjectHandoff(env.tempDir)).workstreams;
+    expect(rows.find((r) => r.sessionId === SES_B)).toMatchObject({
+      claimedTaskIdsAtEnd: ['T002'],
+    });
+    expect(rows.find((r) => r.sessionId === SES_A)).toMatchObject({ claimedTaskIdsAtEnd: ids });
+    const section = await readBriefingRecoverySection(env.tempDir, 'projectHandoff', {
+      full: true,
+    });
+    expect(JSON.parse(section.content!).history).toContainEqual(
+      expect.objectContaining({ sessionId: SES_A, claimedTaskIdsAtEnd: ids }),
+    );
+    expect((await env.accessor.loadSingleTask(ids[1]!))?.depends).toEqual([ids[0]]);
+  });
+
   it('explicit renew works only for the holder', async () => {
     await start(SES_A);
     const err = await rejection(

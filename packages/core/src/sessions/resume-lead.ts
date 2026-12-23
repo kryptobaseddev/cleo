@@ -237,7 +237,14 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
   }
   // No authenticated repository binding is available in a historical preview.
   // Treat repository overrides and qualified targets as unverifiable.
-  if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(action))
+  // A local readiness check can look like owner/repo. Exclude only a
+  // standalone, root-relative path after a check verb. Keep URLs, qualified
+  // targets, flags and numbers in scope. Never change the saved action.
+  const references = action.replace(
+    /(?:^|\s)(?:check|verify|probe|get|head)\s+\/[a-z][a-z_-]*(?:\/[a-z][a-z_-]*)+(?=[.,]?(?:\s|$))/gi,
+    ' ',
+  );
+  if (/(?:^|[^\w-])(?:-R|--repo\b|GH_REPO\s*=)|[\w.-]+\/[\w.-]+/.test(references))
     return prefix + ' Cannot verify the repository.';
   return undefined;
 }

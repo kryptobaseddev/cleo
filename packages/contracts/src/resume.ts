@@ -652,6 +652,8 @@ export interface ImplicitSessionStart {
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
+  /** Historical assignments. Check each task's current status before taking work. */
+  claimedTaskIdsAtEnd?: string[];
   /** Retained even when another session holds the epic display key. */
   epicId?: string;
   /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */

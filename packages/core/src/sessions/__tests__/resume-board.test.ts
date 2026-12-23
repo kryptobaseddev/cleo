@@ -1440,6 +1440,14 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Review #430, then PR431'],
           [false, 'Compare #430 with #431'],
           [false, 'Review owner/repo#430'],
+          [false, 'Verify /owner/repo#430'],
+          [false, 'Verify /owner/repo/pull/430'],
+          [false, 'Verify //other/repo'],
+          [false, 'Check https://github.com/owner/repo/pull/430'],
+          [false, 'Verify /api/ready. Then merge owner/repo#430'],
+          [false, 'Verify /api/ready. Then merge #431'],
+          [false, 'Check /api/ready --repo other/repo'],
+          [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
           [false, 'Review #430 and 3 test shards'],
           [true, 'Run gh pr list and triage'],
@@ -1520,6 +1528,20 @@ describe('project anchors beyond recent sessions', () => {
           if (!allowed) continue;
           await save(target, render(text));
           expect((await read()).handoff.success, text).toBe(true);
+        }
+      });
+
+      it('T15619 keeps a local readiness check with the exact target and holds', async () => {
+        await link();
+        const action = '#430: bind T4333 verdicts, deploy, verify /api/ready.';
+        await save(430, action);
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: saved.blockers },
+        });
+        for (const latest of await previews()) {
+          expect(latest?.text).toContain(action);
+          expect(latest?.reportedBlockers).toEqual(saved.blockers);
         }
       });
 

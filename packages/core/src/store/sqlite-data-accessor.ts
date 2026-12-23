@@ -103,6 +103,7 @@ import {
   upsertTask,
 } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { safeParseJson } from './parsers.js';
 import {
   fillRowUids,
   parseStoreTimestamp,
@@ -2426,7 +2427,55 @@ async function createOwnedSqliteDataAccessor(
     async upsertSingleSession(session: Session): Promise<void> {
       return accessor.transaction(async () => {
         const db = await getDb(cwd);
-        await upsertSession(db, session);
+        // The end trigger releases every lease. Capture only live ones under
+        // this transaction's lock, before the debrief runs. A second write of
+        // the ended row must not replace the snapshot with an empty list.
+        let saved = session;
+        if (
+          session.status === 'ended' &&
+          session.endedAt &&
+          session.stats?.claimsAtEnd?.endedAt !== session.endedAt
+        ) {
+          const t = schema.tasks;
+          const held = await db
+            .select({ id: t.id })
+            .from(t)
+            .where(and(eq(t.claimedBySession, session.id), gt(t.leaseExpiresAt, claimClockNow())))
+            .orderBy(t.id)
+            .all();
+          if (held.length) {
+            saved = {
+              ...session,
+              stats: {
+                tasksCompleted: session.tasksCompleted?.length ?? 0,
+                tasksCreated: session.tasksCreated?.length ?? 0,
+                tasksUpdated: 0,
+                focusChanges: 0,
+                totalActiveMinutes: 0,
+                suspendCount: 0,
+                ...session.stats,
+                claimsAtEnd: { endedAt: session.endedAt, taskIds: held.map(({ id }) => id) },
+              },
+            };
+          } else {
+            // A retry may still have the pre-end record. Never copy a snapshot
+            // across two different ends of a resumed session.
+            const s = schema.sessions;
+            const [prior] = await db
+              .select({ stats: s.statsJson })
+              .from(s)
+              .where(and(eq(s.id, session.id), eq(s.endedAt, session.endedAt)))
+              .all();
+            const stats = safeParseJson<Session['stats']>(prior?.stats);
+            if (stats?.claimsAtEnd?.endedAt === session.endedAt) {
+              saved = {
+                ...session,
+                stats: { ...stats, ...session.stats, claimsAtEnd: stats.claimsAtEnd },
+              };
+            }
+          }
+        }
+        await upsertSession(db, saved);
         // T14133/T14151: an ended session's leases are given back after COMMIT.
         await noteSessionStatusWritten(getNativeTasksDb(cwd), session.id, session.status);
       });

@@ -153,7 +153,13 @@ async function fitHandoff(
     trimmedCount: 1,
   };
   let rows = value.workstreams.filter(
-    (w) => w.continuation || w.nextAction || w.note || w.lastTask || w.tasksCompleted?.length,
+    (w) =>
+      w.continuation ||
+      w.nextAction ||
+      w.note ||
+      w.lastTask ||
+      w.tasksCompleted?.length ||
+      w.claimedTaskIdsAtEnd?.length,
   );
   if (!rows.length) return;
   if (rows.some((row) => row.recoveredActivity)) {
@@ -215,6 +221,7 @@ async function fitHandoff(
     'agent',
     'continuation',
     'tasksCompleted',
+    'claimedTaskIdsAtEnd',
     'nextSuggested',
     'openBlockers',
   ] as const) {
