@@ -1918,9 +1918,11 @@ async function readContinuity(
     notes.push(entry);
   }
   if (notes.length > 5) {
-    const kept = new Set(
-      [...notes].sort((a, b) => handoffPriority(b) - handoffPriority(a)).slice(0, 5),
-    );
+    // A newer plain note can put every earlier plan on hold.
+    const latestNote = notes.find((row) => row.note?.trim());
+    const priority = (row: ResumeSessionNote) =>
+      row === latestNote ? Number.MAX_SAFE_INTEGER : handoffPriority(row);
+    const kept = new Set([...notes].sort((a, b) => priority(b) - priority(a)).slice(0, 5));
     return notes.filter((row) => kept.has(row));
   }
   if (notes.length) return notes;

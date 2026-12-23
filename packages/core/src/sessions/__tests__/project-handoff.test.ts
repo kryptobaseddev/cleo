@@ -307,6 +307,28 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       );
     };
 
+    it('retains the latest plain note ahead of older actions even after automatic closures', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 11; i++) {
+        await accessor.upsertSingleSession(
+          closed(i, { continuation: { nextActions: ['Continue T' + i] } }),
+        );
+      }
+      await accessor.upsertSingleSession(
+        closed(11, { orphan: undefined, continuation: undefined, note: 'HOLD: do not merge' }),
+      );
+      await accessor.upsertSingleSession(closed(12));
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      expect(board.continuity).toHaveLength(5);
+      expect(board.continuity[0]).toMatchObject({ id: 'ses_event11', note: 'HOLD: do not merge' });
+      expect(board.continuity.slice(1).map((row) => row.id)).toEqual([
+        'ses_event10',
+        'ses_event9',
+        'ses_event8',
+        'ses_event7',
+      ]);
+    });
+
     it('recovers the written steps and hold after newer duplicate automatic closures', async () => {
       const accessor = await getTaskAccessor(root);
       const continuation = {
@@ -369,8 +391,16 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const rows = board.projectHandoff.workstreams;
       expect(rows).toHaveLength(10);
       expect(rows.every((row) => !row.recoveredActivity)).toBe(true);
-      expect(board.continuity.slice(-2).map((row) => row.id)).toEqual(['ses_event1', 'ses_event0']);
-      expect(board.continuity.at(-2)).toMatchObject({
+      expect(board.continuity.map((row) => row.id)).toEqual([
+        'ses_event26',
+        'ses_event25',
+        'ses_event1',
+        'ses_event0',
+        'ses_worker',
+      ]);
+      expect(board.continuity.at(-1)?.note).toBe('small worker done');
+      expect(board.continuity.at(-2)?.continuation?.blockers).toEqual(['Keep the hold']);
+      expect(board.continuity.at(-3)).toMatchObject({
         nextAction: 'Check the queue',
         actionPrStatus: 'unknown',
       });
