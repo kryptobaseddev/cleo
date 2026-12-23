@@ -9,12 +9,12 @@ const execute = vi.hoisted(() => vi.fn<HookExecutor['execute']>());
 const lead = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/sessions/lead-startup', () => ({ readLeadStartup: lead }));
 vi.mock('@cleocode/core/hooks/project-state', () => ({
-  resolveProjectHookContext: (cwd: string) => ({
+  resolveProjectHookContext: vi.fn((cwd: string) => ({
     projectRoot: cwd,
     gitCommonDir: cwd + '/.git',
     stateDir: cwd + '/.git/private',
     hooksDir: cwd + '/.git/hooks',
-  }),
+  })),
 }));
 vi.mock('@cleocode/core/hooks/project-runner', () => ({ executeProjectHooks: execute }));
 function io(body: string, role?: string): HookIo {
@@ -78,6 +78,24 @@ describe('native shared hook entry', () => {
       await runProjectHookCli(args, streams);
     }
     expect(lead).not.toHaveBeenCalled();
+  });
+
+  it('still emits a named refusal when the project hook cannot resolve Git metadata', async () => {
+    const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
+    vi.mocked(resolveProjectHookContext).mockImplementationOnce(() => {
+      throw new Error('private git path');
+    });
+    const streams = io('{}', 'lead');
+    expect(
+      await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
+    const message = vi.mocked(streams.writeStdout).mock.calls[0]?.[0] ?? '';
+    expect(JSON.parse(message).hookSpecificOutput.additionalContext).toContain(
+      'Cleo evidence unavailable. No transfer.',
+    );
+    expect(message).not.toContain('private git path');
+    expect(streams.writeStderr).toHaveBeenCalled();
   });
 
   it('makes a failed startup read visible without disclosing its diagnostics', async () => {

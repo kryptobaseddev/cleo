@@ -43,6 +43,9 @@ export async function runProjectHookCli(
     io.writeStdout('CLEO_PROJECT_HOOK_V1\n');
     return 0;
   }
+  let leadStartup = false;
+  const refusal =
+    'Cleo evidence unavailable. No transfer. Check cleo session board --lead --prs before acting.';
   const controller = new AbortController();
   let terminationCode = 0;
   const interrupt = (): void => {
@@ -77,6 +80,12 @@ export async function runProjectHookCli(
       ]),
       io.cwd,
     );
+    leadStartup =
+      io.env.CLEO_AGENT_ROLE === 'lead' &&
+      request.input.source === 'agent' &&
+      request.input.event === 'SessionStart' &&
+      request.nativeEvent === 'SessionStart' &&
+      (request.provider === 'codex' || request.provider === 'claude-code');
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
     const context = resolveProjectHookContext(request.cwd);
     const invocation: HookInvocation = {
@@ -90,15 +99,8 @@ export async function runProjectHookCli(
       await executeProjectHooks(invocation, undefined, undefined, controller.signal),
     );
     let stdout = result.stdout;
-    if (
-      io.env.CLEO_AGENT_ROLE === 'lead' &&
-      request.input.source === 'agent' &&
-      request.input.event === 'SessionStart' &&
-      request.nativeEvent === 'SessionStart' &&
-      (request.provider === 'codex' || request.provider === 'claude-code')
-    ) {
-      let additionalContext =
-        'Cleo evidence unavailable. No transfer. Check cleo session board --lead --prs before acting.';
+    if (leadStartup) {
+      let additionalContext = refusal;
       // Only the host may select the working directory. The payload is untrusted.
       if (request.cwd === io.cwd) {
         try {
@@ -132,6 +134,16 @@ export async function runProjectHookCli(
     return terminationCode || result.exitCode;
   } catch {
     if (terminationCode) return terminationCode;
+    if (leadStartup) {
+      io.writeStdout(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'SessionStart',
+            additionalContext: refusal,
+          },
+        }) + '\n',
+      );
+    }
     io.writeStderr(
       '[cleo hook] project runner infrastructure failure; operation allowed. Run cleo doctor hooks.\n',
     );

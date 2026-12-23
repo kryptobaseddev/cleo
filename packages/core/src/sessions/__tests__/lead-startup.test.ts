@@ -1,6 +1,11 @@
 /** Cold lead context must survive zero tool calls and late changes (T15596). */
+
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { formatProjectManifest } from '@cleocode/paths';
 import { describe, expect, it, vi } from 'vitest';
-import { createLeadStartup } from '../lead-startup.js';
+import { createLeadStartup, readLeadStartup } from '../lead-startup.js';
 
 const project = { projectRoot: '/fixture', projectId: 'one' };
 const cursor = 'lead.' + 'x'.repeat(43);
@@ -21,6 +26,8 @@ const full = {
   ...status,
   anchors: 'valid',
   source: 'resolved',
+  index: 'resolved',
+  withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote.',
   continuation: 'T1',
   open: { ready: 4, blocked: 1 },
   handoff: {
@@ -50,6 +57,78 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('keeps a live incumbent and the failure reason when there are no declared anchors', async () => {
+    const partial = {
+      ...status,
+      anchors: 'absent',
+      open: { ready: 1 },
+      continuation: null,
+      roots: [],
+      handoff: { success: false, error: { message: 'Incomplete evidence.' } },
+      recheckCursor: null,
+      withheldRead: full.withheldRead,
+    };
+    const result = await createLeadStartup(async () => ok(partial))(project);
+    const { recheckCursor: _, ...evidence } = partial;
+    expect(result.board).toEqual(evidence);
+    expect(result.incomplete).toContain('cursor');
+    expect(result.incomplete).toEqual(
+      expect.arrayContaining(['anchors', 'source', 'index', 'roots', 'continuation', 'handoff']),
+    );
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('reads the actual store from a linked worktree and a host-selected CLEO_ROOT', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'cleo-linked-start-'));
+    const main = join(base, 'main');
+    const linked = join(base, 'linked');
+    const meta = join(main, '.git', 'worktrees', 'linked');
+    const id = 'startup-anchor-project';
+    try {
+      for (const key of [
+        'CLEO_DIR',
+        'CLEO_ROOT',
+        'CLEO_PROJECT_ROOT',
+        'CLEO_SESSION_ID',
+        'CLEO_AGENT_ID',
+      ])
+        vi.stubEnv(key, undefined);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const external = await import('../resume-lead.js');
+      vi.spyOn(external, 'readLeadPrHeads').mockResolvedValue(null);
+      await mkdir(join(main, '.cleo', 'backups', 'operational'), { recursive: true });
+      await mkdir(meta, { recursive: true });
+      await mkdir(linked);
+      await writeFile(join(meta, 'commondir'), '../..\n');
+      await writeFile(join(meta, 'gitdir'), join(linked, '.git') + '\n');
+      await writeFile(join(linked, '.git'), 'gitdir: ' + meta + '\n');
+      await writeFile(
+        join(main, '.cleo', 'project.json'),
+        formatProjectManifest({ schemaVersion: 1, id, name: 'Startup' }),
+      );
+      await writeFile(join(main, '.cleo', 'project-info.json'), JSON.stringify({ projectId: id }));
+      const first = await readLeadStartup(linked);
+      vi.stubEnv('CLEO_ROOT', main);
+      const second = await readLeadStartup(base);
+      for (const result of [first, second]) {
+        expect(result?.board).toMatchObject({
+          projectId: id,
+          anchors: 'absent',
+          roots: [],
+          handoff: { success: false },
+        });
+        expect(result?.board?.withheldRead).toContain('cleo_tasks_show');
+        expect(result?.incomplete).toContain('index');
+        expect(result?.transferAuthorized).toBe(false);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      await closeAllDatabases();
+      await rm(base, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
   it('preserves exact records, refreshes the observation and sends one scoped cursor on reuse', async () => {
     const fresh = {
       ...status.incumbent,
@@ -67,6 +146,8 @@ describe('lead startup host', () => {
         board: {
           incumbent,
           roots: full.roots,
+          index: full.index,
+          withheldRead: full.withheldRead,
           open: full.open,
           handoff: full.handoff,
           openPrHeads: full.openPrHeads,

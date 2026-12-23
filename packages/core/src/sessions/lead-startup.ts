@@ -4,8 +4,9 @@
  */
 import type { ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
-import { resolveProjectByCwd } from '@cleocode/paths';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
+import { getProjectRoot } from '../project-scope.js';
 
 type LeadQuery = ResumeLeadRead['params'] & { readonly prs: true; readonly cursor?: string };
 type ReadBoard = (projectRoot: string, params: LeadQuery) => Promise<unknown>;
@@ -36,9 +37,11 @@ const checkpoint = z.looseObject({
   blockers: z.array(z.string()),
 });
 const board = observation.extend({
-  anchors: z.literal('valid'),
-  source: z.literal('resolved'),
-  continuation: z.string().min(1),
+  anchors: z.string(),
+  source: z.string().nullish(),
+  index: z.string().nullish(),
+  withheldRead: z.string().optional(),
+  continuation: z.string().min(1).nullable(),
   open: z.record(z.string(), z.number().int().nonnegative()),
   handoff: z.discriminatedUnion('success', [
     z.looseObject({ success: z.literal(false) }),
@@ -48,7 +51,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
-  roots: z.array(z.looseObject({ id: z.string(), status: z.string() })).min(1),
+  roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   openPrHeads: z
     .array(
       z.object({
@@ -80,19 +83,25 @@ type Board = z.infer<typeof board>;
  * @internal
  */
 export async function readLeadStartup(cwd: string) {
-  const project = resolveProjectByCwd(cwd);
-  if (!project) return null;
+  const projectRoot = getProjectRoot(cwd);
+  const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
+  if (!projectId) return null;
   const { readResumeLead } = await import('./resume-board.js');
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return read(project);
+  return read({ projectRoot, projectId });
 }
 
 function projectEvidence(value: Board) {
   const { recheckCursor, ...data } = value;
   const incomplete: string[] = [];
+  if (data.anchors !== 'valid') incomplete.push('anchors');
+  if (data.source !== 'resolved') incomplete.push('source');
+  if (data.index !== 'resolved') incomplete.push('index');
+  if (!data.continuation) incomplete.push('continuation');
+  if (!data.roots.length) incomplete.push('roots');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (
