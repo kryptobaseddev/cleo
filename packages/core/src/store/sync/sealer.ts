@@ -394,12 +394,18 @@ class TableContext {
     return row?.f ?? undefined;
   }
 
-  def(table: string): CaptureTableDef {
+  /** The table's definition, read once per pass, or null when it is not in the sync set. */
+  tableDef(table: string): CaptureTableDef | null {
     let d = this.defs.get(table);
     if (d === undefined) {
       d = captureTableDef(this.db, this.scope, table) ?? null;
       this.defs.set(table, d);
     }
+    return d;
+  }
+
+  def(table: string): CaptureTableDef {
+    const d = this.tableDef(table);
     // §2.10: every op's table is in the sync set. A capture of any other table
     // holds its group (reported), never aborts the batch (T13029).
     // @sync-invariant none:input-shape a capture of a table outside the sync set is quarantined, never sealed
@@ -2058,7 +2064,7 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
     .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
     if (!syncSet.has(m.tbl)) continue;
     if (liveCapture?.get(m.tbl, m.uid)) continue;
-    const def = captureTableDef(db, scope, m.tbl);
+    const def = ctx.tableDef(m.tbl);
     if (!def) continue;
     if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(m.tbl, m.uid));
     else divergent.add(m.tbl);
@@ -2125,7 +2131,7 @@ export function rebaselineChash(
       .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
       if (!snapshot.inBaseline.has(metaKey(m.tbl, m.uid)) || skip.has(m.tbl)) continue;
       if (liveCapture?.get(m.tbl, m.uid)) continue;
-      const def = captureTableDef(db, scope, m.tbl);
+      const def = ctx.tableDef(m.tbl);
       if (!def) continue;
       const next = chashOf(ctx, def, m.uid);
       if (next === m.chash) continue;
