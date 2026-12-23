@@ -144,31 +144,49 @@ async function linkedSource(
   notes: ReadonlyMap<string, string>,
   pr: number,
   manifest: string,
+  refuse?: (reason: string) => never,
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
-  if (!ids.length) return;
+  if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
   const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
   const [link] = links;
+  if (!link) {
+    // Only a rejected write needs this diagnostic. Never authorize from a child
+    // link or expand the passive reader's bounded root set.
+    if (!refuse) return;
+    const other = (await latestPrLinks(projectRoot, undefined, 100)).find(
+      (row) => row.prNumber === pr,
+    );
+    return refuse(
+      other
+        ? `The link on ${other.taskId} is outside the eligible roots. A child task or continuation cannot supply the queue receipt.`
+        : 'No receipt for this PR on an eligible root.',
+    );
+  }
+  if (links.length !== 1)
+    return refuse?.(
+      `Multiple roots have links for this PR: ${links.map((row) => row.taskId).join(', ')}.`,
+    );
+  if (link.state !== 'OPEN') return refuse?.(`The link on ${link.taskId} is ${link.state}.`);
   if (
-    links.length !== 1 ||
-    !link ||
-    link.state !== 'OPEN' ||
     !link.headSha ||
     !revision.safeParse(link.headSha).success ||
     !z.string().uuid().safeParse(link.id).success ||
     !['success', 'failure', 'pending', 'none'].includes(link.ciState)
   )
-    return;
+    return refuse?.(`The receipt on ${link.taskId} has an invalid head, identifier or CI state.`);
 
   // A declared queue, including an empty one, has veto power. A stale or
   // ambiguous snapshot cannot be replaced with the first matching PR.
   for (const id of ids) {
     const value = noteValue(notes.get(id));
     if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
-    if (id !== link.taskId) return;
+    if (id !== link.taskId)
+      return refuse?.(`The queue is on ${id} but the link is on ${link.taskId}.`);
     const queue = queueNote.safeParse(value);
-    const rows = queue.success ? queue.data.openPRs.filter((row) => row.number === pr) : [];
+    if (!queue.success) return refuse?.(`The saved queue on ${id} is malformed.`);
+    const rows = queue.data.openPRs.filter((row) => row.number === pr);
     const [row] = rows;
     if (
       !row ||
@@ -176,7 +194,9 @@ async function linkedSource(
       row.head !== link.headSha ||
       (row.receiptId !== undefined && row.receiptId !== link.id)
     )
-      return;
+      return refuse?.(
+        `The saved queue on ${id} is stale or ambiguous for this PR. Check the number, head and receipt.`,
+      );
   }
   const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
   const revisionSha = link.headSha;
@@ -232,6 +252,7 @@ export async function linkedCheckpointNote(
     TasksUpdateQueryParams,
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
+  refuse?: (reason: string) => never,
 ) {
   const parsed = z
     .object({
@@ -241,7 +262,10 @@ export async function linkedCheckpointNote(
       checkpointBlockers: z.array(nonblank).default([]),
     })
     .safeParse(input);
-  if (!parsed.success) return;
+  if (!parsed.success)
+    return refuse?.(
+      `Invalid or blank checkpoint field: ${parsed.error.issues[0]?.path.join('.')}.`,
+    );
   const {
     checkpointPr,
     checkpointTask,
@@ -254,18 +278,30 @@ export async function linkedCheckpointNote(
     throw new CleoError(ExitCode.VALIDATION_ERROR, conflict, { fix: targetFix(checkpointPr) });
   }
   if (checkpointTask) {
-    if (checkpointPr !== undefined) return;
+    if (checkpointPr !== undefined) return refuse?.('Choose a PR or a task, never both.');
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
     return encodeCheckpoint(action, source.digest(action));
   }
   if (!checkpointPr) return;
-  const source = await linkedSource(projectRoot, continuation, notes, checkpointPr, manifest);
+  const source = await linkedSource(
+    projectRoot,
+    continuation,
+    notes,
+    checkpointPr,
+    manifest,
+    refuse,
+  );
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
-  return encodeCheckpoint(leadHandoff, source.digest(leadHandoff));
+  return (
+    encodeCheckpoint(leadHandoff, source.digest(leadHandoff)) ??
+    refuse?.(
+      `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
+    )
+  );
 }
 
 function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string) {

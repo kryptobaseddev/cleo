@@ -21,6 +21,8 @@ import type {
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import {
+  type MemoryDecisionGetParams,
+  type MemoryDecisionGetResult,
   type MemoryFetchParams,
   memoryFetchIdsSchema,
 } from '@cleocode/contracts/operations/memory.js';
@@ -34,6 +36,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BoundSessionResolution } from '../store/session-store.js';
+import { toIsoUtc } from './brain-dates.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
@@ -50,6 +53,7 @@ import {
   fetchGlobalBrain,
   findDecisionObservations,
   findGlobalBrain,
+  getGlobalDecision,
   globalEntryType,
   observeGlobalBrain,
   storeGlobalDecision,
@@ -510,6 +514,76 @@ export async function memoryDecisionFind(
 }
 
 /**
+ * Read one decision by id, with the call that recorded it (T15597).
+ *
+ * Reads exactly one store: project and global decisions are numbered
+ * separately, so a miss never falls through to the other store's same id.
+ * A retired row (replaced, or invalidated by a sweep) reads as `superseded`;
+ * `supersededBy` is null when nothing replaced it.
+ * `recorder.agentId` is a same-user convention, not an attestation (T15383).
+ *
+ * @param params - Decision id and the store to read (default `project`).
+ * @param projectRoot - Optional project root path; defaults to resolved root
+ * @returns The decision, or `E_NOT_FOUND`.
+ *
+ * @example
+ * ```typescript
+ * const result = await memoryDecisionGet({ id: 'D042' }, '/project');
+ * ```
+ */
+export async function memoryDecisionGet(
+  params: MemoryDecisionGetParams,
+  projectRoot?: string,
+): Promise<EngineResult<MemoryDecisionGetResult>> {
+  const scope = params.scope ?? 'project';
+  try {
+    const row =
+      scope === 'global'
+        ? await getGlobalDecision(params.id)
+        : await (await getBrainAccessor(resolveRoot(projectRoot))).getDecision(params.id);
+    if (row === null) {
+      // @sync-invariant none:input-shape a read refuses an unknown decision id; nothing is written
+      return {
+        success: false,
+        error: {
+          code: 'E_NOT_FOUND',
+          message: `Decision not found in the ${scope} store: ${params.id}`,
+          fix:
+            scope === 'global'
+              ? `cleo memory decision-get ${params.id}`
+              : `cleo memory decision-get ${params.id} --scope global`,
+        },
+      };
+    }
+    return {
+      success: true,
+      data: {
+        id: row.id,
+        decision: row.decision,
+        rationale: row.rationale,
+        decidedBy: row.decidedBy,
+        // A replaced or swept row keeps its stored state; it no longer counts as accepted.
+        confirmationState: row.supersededBy || row.invalidAt ? 'superseded' : row.confirmationState,
+        linkedTask: row.contextTaskId,
+        scope,
+        createdAt: toIsoUtc(row.createdAt),
+        supersededBy: row.supersededBy,
+        recorder: { sessionId: row.recorderSessionId, agentId: row.recorderAgentId },
+      },
+    };
+  } catch (error) {
+    // @sync-invariant none:input-shape a failed read is reported; nothing is written
+    return {
+      success: false,
+      error: {
+        code: 'E_DECISION_GET',
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
+/**
  * Store a decision to brain.db.
  *
  * @param params - Decision data including title, rationale, and alternatives
@@ -566,7 +640,7 @@ export async function memoryDecisionStore(
 
   try {
     if (params.scope === 'global') {
-      return { success: true, data: await storeGlobalDecision(params) };
+      return { success: true, data: await storeGlobalDecision(params, projectRoot) };
     }
     const root = resolveRoot(projectRoot);
     // Route through storeDecision() so quality scoring and graph auto-population

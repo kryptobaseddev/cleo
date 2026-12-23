@@ -31,6 +31,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import type { GatewayHandler } from '../index.js';
 import type { HttpUnaryRequest, HttpUnaryResult } from './types.js';
 
@@ -73,6 +74,10 @@ export function statusForResponse(response: DispatchResponse): number {
  * `500` LAFS error envelope — never propagated as an unhandled rejection or
  * `process.exit`. The `source` is always forced to `'http'`.
  *
+ * The dispatch runs inside a connection handle, as an RPC frame does, so core
+ * never takes the environment of the process that started the server for the
+ * caller's identity (T15597).
+ *
  * @param handler - The injected transport-neutral gateway handler.
  * @param req - The embedder-resolved unary request coordinates + body params.
  * @returns The HTTP status + LAFS response body for the embedder to serialize.
@@ -94,7 +99,12 @@ export async function routeUnary(
   };
 
   try {
-    const body = await handler.handle(request);
+    const body = await runWithConnectionHandle(
+      // Not the request id: a caller may choose that, and it could name a bound connection.
+      randomUUID(),
+      () => handler.handle(request),
+      req.sessionId,
+    );
     return { status: statusForResponse(body), body };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

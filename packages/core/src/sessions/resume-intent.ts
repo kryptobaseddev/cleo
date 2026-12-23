@@ -155,9 +155,10 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
 /**
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
+ * @param locateCheckpoint - Include the last displaced checkpoint boundary for a lead read.
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
-export function latestTaskNote(notesJson: string | null) {
+export function latestTaskNote(notesJson: string | null, locateCheckpoint = false) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -175,7 +176,39 @@ export function latestTaskNote(notesJson: string | null) {
     text: line(stamped ? (stamped[2] ?? '') : last),
     ref: null,
   };
-  return { entry, beforeNote: index + 1, total: notes.length, last };
+  // Only locate a written wrapper. Never extract actions or infer authority from
+  // older text. Use the same snapshot and positions as the current note.
+  const checkpoint = locateCheckpoint
+    ? notes.findLastIndex((raw) => {
+        if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) return false;
+        const json = raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+        try {
+          const value: unknown = JSON.parse(json);
+          return (
+            !!value &&
+            typeof value === 'object' &&
+            'leadHandoff' in value &&
+            !!value.leadHandoff &&
+            typeof value.leadHandoff === 'object' &&
+            !Array.isArray(value.leadHandoff)
+          );
+        } catch {
+          return false;
+        }
+      })
+    : -1;
+  return {
+    entry,
+    beforeNote: index + 1,
+    total: notes.length,
+    last,
+    ...(checkpoint >= 0 &&
+      checkpoint < index && {
+        checkpointBeforeNote: checkpoint + 1,
+        // Bound extra allocation independently of the size of the entire note history.
+        prior: index - checkpoint < 20 ? (notes.slice(checkpoint, index) as unknown[]) : undefined,
+      }),
+  };
 }
 
 /** PR body lines that are machinery, not intent. */

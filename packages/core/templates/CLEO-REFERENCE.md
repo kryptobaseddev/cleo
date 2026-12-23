@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.50.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.51.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -179,6 +179,9 @@ Store architectural decisions in BRAIN (`.cleo/brain.db` → `brain_decisions`),
 1. `cleo memory decision-find --query <term>` — keyword search of decision records
 2. `cleo memory find <term> --type decision` — broader, decision-scoped
 3. `cleo memory fetch <id>` — full record
+4. `cleo memory decision-get <id>` — status, `supersededBy` and `recorder {sessionId, agentId}` (`--scope global` for the main brain); `cleo ask show <id>` — an owner question, its answer and how it arrived
+
+`recorder.sessionId` is the bound session of the storing call (null when unbound); `recorder.agentId` is its `CLEO_AGENT_ID` (null when unset). The agent id is a same-user convention, not an attestation, until per-agent keys exist (T15383). Older rows return null for both.
 
 **Decision IDs (D0xx, AGT-*) are NOT globally unique.** Verify BRAIN `source_table`/`source_rowid` when citing; documents can reuse IDs.
 

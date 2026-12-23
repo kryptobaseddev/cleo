@@ -10,6 +10,7 @@
  *   cleo memory timeline    — chronological context around anchor
  *   cleo memory fetch       — full details for observation IDs
  *   cleo memory decision-find   — search architectural decisions (primary lookup)
+ *   cleo memory decision-get    — one decision by id, with the call that recorded it
  *   cleo memory decision-store  — store an architectural decision
  *   cleo memory link        — connect a decision/observation to a task
  *   cleo memory trace       — BFS graph traversal
@@ -53,11 +54,17 @@ import { getTierStats, scanDuplicateEntries, setEntryTier } from '@cleocode/core
 import { streamMemoryWatchEvents } from '@cleocode/core/memory/watch-stream.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getBrainDb } from '@cleocode/core/store/memory-sqlite';
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand, parseArgs, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
+import { extractIdempotencyKeyArg } from '../idempotency-context.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
+import {
+  assertKnownFlags,
+  CLI_GLOBAL_VALUE_FLAGS,
+  normalizeGlobalValueFlags,
+  UnknownFlagError,
+} from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -555,10 +562,15 @@ const fetchCommand = defineCommand({
       required: true,
     },
   },
-  async run({ args }) {
-    // Citty includes the named first ID in _. Keep every positional exactly once
-    // and preserve empty comma fields for the handler's whole-batch validation.
-    const ids = args._.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
+  async run({ args, rawArgs }) {
+    // Direct command callers can bypass the root parser. Bind separate global
+    // flag values before collecting IDs, preserving empty comma fields for validation.
+    const positionals = rawArgs.some(
+      (arg) => arg === '--idempotency-key' || CLI_GLOBAL_VALUE_FLAGS.includes(arg),
+    )
+      ? parseArgs(normalizeGlobalValueFlags(extractIdempotencyKeyArg(rawArgs).argv), {})._
+      : args._;
+    const ids = positionals.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
     await dispatchFromCli(
       'query',
       'memory',
@@ -619,6 +631,40 @@ const decisionFindCommand = defineCommand({
         ...(args.epic !== undefined && { epicId: args.epic }),
       },
       { command: 'memory', operation: 'memory.decision.find' },
+    );
+  },
+});
+
+/** cleo memory decision-get — one decision by id, with the call that recorded it (T15597). */
+const decisionGetCommand = defineCommand({
+  meta: {
+    name: 'decision-get',
+    description:
+      'Read one decision by id with the session and agent that recorded it. recorder.agentId is the caller-set CLEO_AGENT_ID: a same-user convention, not an attestation, until per-agent keys exist (T15383)',
+  },
+  args: {
+    id: {
+      type: 'positional',
+      description: 'Decision ID (e.g. D042)',
+      required: true,
+    },
+    scope: {
+      type: 'string',
+      description:
+        'Store to read: project (default) or global (the main brain); each numbers its own decisions',
+    },
+    json: {
+      type: 'boolean',
+      description: 'Output as JSON',
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'memory',
+      'decision.get',
+      { id: args.id, ...(args.scope !== undefined && { scope: args.scope }) },
+      { command: 'memory', operation: 'memory.decision.get' },
     );
   },
 });
@@ -2862,6 +2908,7 @@ export const memoryCommand = defineCommand({
     timeline: timelineCommand,
     fetch: fetchCommand,
     'decision-find': decisionFindCommand,
+    'decision-get': decisionGetCommand,
     'decision-store': decisionStoreCommand,
     link: linkCommand,
     trace: traceCommand,

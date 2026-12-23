@@ -259,13 +259,23 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
     expect(changed.data.handoff).not.toHaveProperty('data');
     if (kind !== 'pr') {
-      expect(changed.data.recheckCursor).toBeTruthy();
-      expect(changed.data.recheckCursor).not.toBe(cursor);
       expect(changed.data.leadTransfer.authorized).toBe(false);
       if (kind === 'prose') {
-        expect(changed.data.roots).toContainEqual(
-          expect.objectContaining({ id: 'T801', note: expect.stringContaining(hold) }),
-        );
+        // A later objection invalidates the action. Only the historical evidence survives.
+        expect(changed.data.recheckCursor).toBeNull();
+        expect(changed.data.handoff.error.message).toContain('Invalidated by newer notes');
+        expect(changed.data.roots[0]).toMatchObject({
+          id: 'T801',
+          note: expect.stringContaining(hold),
+          history: {
+            historicalCheckpoint: first.data.roots[0].note,
+            interveningNotes: [],
+            params: { taskId: 'T801', recentNotes: 2, beforeNote: 3 },
+          },
+        });
+      } else {
+        expect(changed.data.recheckCursor).toMatch(/^lead\./);
+        expect(changed.data.recheckCursor).not.toBe(cursor);
       }
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
         leadTransfer: changed.data.leadTransfer,

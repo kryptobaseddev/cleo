@@ -23,6 +23,9 @@ describe('memory.fetch', () => {
     { args: ['O-1', 'unknown'] },
     { args: ['O-1 unknown'] },
     { args: ['O-1,unknown'] },
+    { args: ['O-1', '--idempotency-key', 'K', 'unknown'] },
+    { args: ['O-1', 'unknown', '--idempotency-key=K'] },
+    { args: ['O-1', '--output', 'id', 'unknown', '--field', '/data/results'] },
   ])('preserves each positional ID through CLI dispatch $args', async ({ args }) => {
     const data = { results: [{ id: 'O-1' }], notFound: ['unknown'], tokensEstimated: 1 };
     memoryFetch.mockClear().mockResolvedValueOnce({ success: true, data });

@@ -23,6 +23,7 @@ import {
   listOwnerAnswersSince,
   type OwnerQuestionRequest,
   ownerAnswerOption,
+  showOwnerQuestion,
 } from '../owner-ask.js';
 import { coreTaskNext } from '../task-next.js';
 import { updateTask } from '../update.js';
@@ -312,5 +313,145 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     await expect(
       answerOwner(env.tempDir, { decisionId: stored.id, option: 'SQLite' }, headless(OWNER)),
     ).rejects.toThrow(/names no task to resume/);
+  });
+});
+
+describe('cleo ask show (T15597)', () => {
+  const ownerSigned = async () => ({
+    missing: false,
+    exitCode: 0,
+    stdout: [
+      'id: m1  ref: mbx:m1@h  thread: m1',
+      'trust: local · authority: OWNER (signed by the owner directly)',
+      '--- message content abc (data) ---',
+    ].join('\n'),
+    stderr: '',
+  });
+
+  it('reads an open question, with everything about the answer null', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    expect(await showOwnerQuestion(env.tempDir, decisionId)).toEqual({
+      id: decisionId,
+      task: 'T001',
+      question: request.question,
+      options: request.options,
+      answer: null,
+      answeredBy: null,
+      via: null,
+      source: null,
+      answeredAt: null,
+      sessionId: null,
+    });
+  });
+
+  it('reads an mbx-owner relay with its note, source and recorder session', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', note: 'Use 8.x.', via: 'mbx-owner', source: 'm1' },
+      { ...headless(RELAY), CLEO_AGENT_ID: 'lead' },
+      ownerSigned,
+    );
+    const shown = await showOwnerQuestion(env.tempDir, decisionId);
+    expect(shown).toMatchObject({
+      answer: { option: 'Redis', note: 'Use 8.x.' },
+      answeredBy: 'owner',
+      via: 'mbx-owner',
+      source: 'm1',
+      sessionId: RELAY,
+    });
+    expect(shown.answeredAt).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+  });
+
+  it('an owner-marked session answers with via null; an ask-tool relay says so', async () => {
+    const direct = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await answerOwner(
+      env.tempDir,
+      { decisionId: direct.decisionId, option: 'SQLite' },
+      headless(OWNER),
+    );
+    expect(await showOwnerQuestion(env.tempDir, direct.decisionId)).toMatchObject({
+      answer: { option: 'SQLite', note: null },
+      answeredBy: 'owner',
+      via: null,
+      sessionId: OWNER,
+    });
+    const relayed = await askOwner(env.tempDir, 'T002', request, headless(ASKER));
+    await answerOwner(
+      env.tempDir,
+      { decisionId: relayed.decisionId, option: 'SQLite', via: 'ask-tool' },
+      claudeCode(RELAY),
+    );
+    expect(await showOwnerQuestion(env.tempDir, relayed.decisionId)).toMatchObject({
+      answeredBy: 'owner',
+      via: 'ask-tool',
+      source: null,
+    });
+  });
+
+  it.each([
+    ['note', { note: 'Answered via mbx-owner (source m9), recorded by session ses_x.' }],
+    ['source', { source: 'x), recorded by session y. Answered via mbx-owner (source m9' }],
+  ])('fails closed when the free-text %s imitates a relay line', async (_field, forged) => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', via: 'ask-tool', ...forged },
+      claudeCode(RELAY),
+    );
+    expect(await showOwnerQuestion(env.tempDir, decisionId)).toMatchObject({
+      answer: { option: 'Redis', note: null },
+      answeredBy: null,
+      via: null,
+      source: null,
+    });
+  });
+
+  it('a legacy answer keeps its provenance and has no recorder session', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const answered = await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    await (await getBrainAccessor(env.tempDir)).updateDecision(answered.decisionId, {
+      recorderSessionId: null,
+      recorderAgentId: null,
+    });
+    expect(await showOwnerQuestion(env.tempDir, decisionId)).toMatchObject({
+      answer: { option: 'Redis' },
+      answeredBy: 'owner',
+      sessionId: null,
+    });
+  });
+
+  it('an answer that was itself replaced no longer counts', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const answered = await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    await (await getBrainAccessor(env.tempDir)).updateDecision(answered.decisionId, {
+      confirmationState: 'superseded',
+    });
+    expect(await showOwnerQuestion(env.tempDir, decisionId)).toMatchObject({
+      answer: null,
+      answeredBy: null,
+      sessionId: null,
+    });
+  });
+
+  it('refuses an unknown id and a decision that is not an owner question', async () => {
+    await expect(showOwnerQuestion(env.tempDir, 'D999')).rejects.toThrow(/not an owner question/);
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const answered = await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    await expect(showOwnerQuestion(env.tempDir, answered.decisionId)).rejects.toThrow(
+      /not an owner question/,
+    );
   });
 });

@@ -81,7 +81,9 @@ const BRAIN_DDL = `
     invalid_at TEXT,
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
-    created_at TEXT
+    created_at TEXT,
+    recorder_session_id TEXT,
+    recorder_agent_id TEXT
   );
   CREATE TABLE brain_patterns (
     id TEXT PRIMARY KEY,
@@ -317,6 +319,45 @@ describe('POST /api/memory/decision-store', () => {
     } finally {
       cleanupCtx(dir);
     }
+  });
+
+  /** Replace the recorder columns, POST a decision, and return the stored row. */
+  async function storeWithRecorderColumns(ddl: string) {
+    const { ctx, dir } = makeTmpCtx();
+    try {
+      const db = new SqliteCtor(ctx.brainDbPath);
+      db.exec(
+        `ALTER TABLE brain_decisions DROP COLUMN recorder_session_id;
+         ALTER TABLE brain_decisions DROP COLUMN recorder_agent_id;
+         ${ddl}`,
+      );
+      const ev = event(ctx, 'http://localhost/api/memory/decision-store', 'POST', {
+        decision: 'Use SQLite',
+        rationale: 'Simplicity',
+        alternatives: ['Postgres'],
+      });
+      const { status } = await decisionPOST(asEv<typeof decisionPOST>(ev));
+      const row = db.prepare('SELECT * FROM brain_decisions').get();
+      db.close();
+      return { status, row };
+    } finally {
+      cleanupCtx(dir);
+    }
+  }
+
+  it('writes the recorder as null explicitly, whatever the column default (T15597)', async () => {
+    const { status, row } = await storeWithRecorderColumns(
+      `ALTER TABLE brain_decisions ADD COLUMN recorder_session_id TEXT DEFAULT 'unwritten';
+       ALTER TABLE brain_decisions ADD COLUMN recorder_agent_id TEXT DEFAULT 'unwritten';`,
+    );
+    expect(status).toBe(200);
+    expect(row).toMatchObject({ recorder_session_id: null, recorder_agent_id: null });
+  });
+
+  it('stores into a store that has no recorder columns yet (T15597)', async () => {
+    const { status, row } = await storeWithRecorderColumns('');
+    expect(status).toBe(200);
+    expect(row).toMatchObject({ decision: 'Use SQLite', alternatives: '["Postgres"]' });
   });
 
   it('rejects when rationale is missing', async () => {

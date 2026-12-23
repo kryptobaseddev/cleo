@@ -11,10 +11,10 @@
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AcceptanceItem, Task } from '@cleocode/contracts';
+import type { AcceptanceItem, OperationExecutionContext, Task } from '@cleocode/contracts';
 import { afterAll, beforeAll, vi } from 'vitest';
 import { canonicalProjectId } from '../../nexus/identity.js';
-import { registerProjectOnEncounter } from '../../paths.js';
+import { registerProjectOnEncounter, worktreeScope } from '../../paths.js';
 import { applyAcPlan, planAcUpdate } from '../../tasks/ac-table.js';
 import { awaitBackgroundOps } from '../background-ops.js';
 import type { DataAccessor } from '../data-accessor.js';
@@ -54,6 +54,32 @@ function cleanupTempDirBestEffort(tempDir: string): void {
       warnWindowsCleanupFailure('rm and quarantine', tempDir, quarantineError);
     }
   }
+}
+
+/**
+ * The fixture's own operation lifetime, with no wall-clock deadline.
+ * Without a caller lifetime, project registration (git probes plus a registry
+ * write) starts a real 2 s budget, which a loaded CI runner can outlast (T15612).
+ */
+function fixtureExecution(projectRoot: string, projectId: string): OperationExecutionContext {
+  const controller = new AbortController();
+  return {
+    identity: {
+      projectId,
+      projectRoot,
+      actor: 'test-db-helper',
+      operation: 'nexus.register-encounter',
+      idempotencyKey: projectRoot,
+    },
+    deadlineAt: Number.MAX_SAFE_INTEGER,
+    signal: controller.signal,
+    resources: {},
+    // Git probes pass this to a Node timer, whose largest delay is 2^31 - 1.
+    remainingMs: () => 2_147_483_647,
+    assertActive: () => controller.signal.throwIfAborted(),
+    consume: () => {},
+    close: () => controller.abort(),
+  };
 }
 
 /** Result of creating a test database environment. */
@@ -142,7 +168,10 @@ export async function createTestDb(): Promise<TestDbEnv> {
   process.env['CLEO_HOME'] = cleoHome;
   let accessor: DataAccessor;
   try {
-    await registerProjectOnEncounter(tempDir, projectId);
+    const execution = fixtureExecution(tempDir, projectId);
+    await worktreeScope.run({ worktreeRoot: tempDir, projectHash: projectId, execution }, () =>
+      registerProjectOnEncounter(tempDir, projectId),
+    );
     accessor = await createSqliteDataAccessor(tempDir);
   } catch (error) {
     if (previousCleoDir === undefined) delete process.env['CLEO_DIR'];
