@@ -23,8 +23,10 @@
  *      idempotency cache returns the original result for a retried mutation.
  *      A response over {@link CLEO_RPC_LISTENER_MAX_BODY_BYTES} is replaced by
  *      a small `response-too-large` error, and a reply the transport refuses
- *      for good (body validation) is logged `rpc.reply-dropped` and acked, so
- *      one poison request never head-of-line blocks the inbox (T14886).
+ *      for good (an error code in {@link CLEO_RPC_NON_RETRYABLE_REPLY_CODES})
+ *      or that failed {@link CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS} times is
+ *      logged `rpc.reply-dropped` and acked, so one poison request never
+ *      head-of-line blocks the inbox (T14886, T14899).
  *
  * Unauthenticated or unparseable mail (a response with no `rpc_id`) is acked
  * and dropped WITHOUT a reply: answering would reflect forged mail at whatever
@@ -79,6 +81,24 @@ export const CLEO_RPC_LISTENER_DEFAULT_BATCH = 20;
  * by a {@link CleoRpcResponseTooLarge} (T14886).
  */
 export const CLEO_RPC_LISTENER_MAX_BODY_BYTES = 256 * 1024;
+
+/**
+ * Reply attempts per request mail before the listener gives up on it. A reply
+ * that fails transiently leaves the request unacked for a later poll; after
+ * this many failed attempts it is logged `rpc.reply-dropped` (reason
+ * `retry-cap`) and acked, so a reply that never goes through cannot stall the
+ * inbox forever. The count is per process (in memory): a restart starts over.
+ */
+export const CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS = 5;
+
+/**
+ * Error codes a relay client puts on a reply failure that resending can never
+ * fix (matched on `error.code`, never on message text).
+ */
+export const CLEO_RPC_NON_RETRYABLE_REPLY_CODES: ReadonlySet<string> = new Set([
+  'E_REPLY_BODY_TOO_LARGE',
+  'E_RESPONSE_TOO_LARGE',
+]);
 
 /** The mailbox Cleo Nexus sends from: `cleo-rpc@nexus-<org slug>` (lowercase). */
 export const CLEO_RPC_NEXUS_SENDER: RegExp = /^cleo-rpc@nexus-[a-z0-9][a-z0-9-]{0,62}$/;
@@ -168,7 +188,7 @@ export type CleoRpcMessageOutcome =
   | 'replied' // handled, replied, acked
   | 'dropped' // unauthenticated / unparseable: acked, no reply
   | 'reply-failed' // handled, reply failed transiently: left unacked for retry
-  | 'reply-dropped' // handled, reply refused for good (non-retryable): acked, no reply
+  | 'reply-dropped' // handled, reply refused for good or over the attempt cap: acked, no reply
   | 'ack-failed' // replied (or dropped), ack failed: retried as ack-only
   | 'open-failed' // could not be opened: left unacked for retry
   | 'deferred' // key set temporarily unavailable: left unacked, no reply, backoff
@@ -356,15 +376,26 @@ export function cleoRpcResponseTooLarge(
 }
 
 /**
- * True when a reply failure is permanent: the transport refused the body
- * itself (agentmbx "body must be a string of at most N bytes" / "body is over
- * N KB"), so resending the same reply can never succeed. Anything else is
- * treated as transient and retried on a later poll.
+ * True when a reply failure is permanent, so resending the same reply can
+ * never succeed. Anything else is treated as transient and retried on a later
+ * poll (up to {@link CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS}).
+ *
+ * The error CODE decides: a string `code` in
+ * {@link CLEO_RPC_NON_RETRYABLE_REPLY_CODES} is permanent, and any other
+ * string `code` is transient whatever the message says. Only an error with no
+ * code falls back to the message text: agentmbx core throws a plain `Error`
+ * with no code when it refuses a body ("body must be a string of at most N
+ * bytes" in relay-stateless.js, "body is over N KB" in envelope.js), so that
+ * client cannot expose one.
  *
  * @param err - What `mailbox.reply` threw.
  * @returns Whether the reply should be dropped (and the request acked).
  */
 export function isNonRetryableReplyError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === 'string') return CLEO_RPC_NON_RETRYABLE_REPLY_CODES.has(code);
+  // Fallback for code-less agentmbx core errors only (see above).
   const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   return /\bbody (?:must be a string of at most|is over|over) \d+/i.test(msg);
 }
@@ -471,6 +502,8 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
   const ackPending = new Set<string>();
   /** Non-rpc ids already counted (bounded). */
   const skippedIds = new Set<string>();
+  /** Failed reply attempts per request id (bounded; see CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS). */
+  const replyAttempts = new Map<string, number>();
 
   const ackOnly = async (id: string): Promise<CleoRpcMessageOutcome> => {
     try {
@@ -590,13 +623,18 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         idempotencyKey: 'cleo-rpc-reply:' + row.id,
       });
     } catch (err) {
-      if (isNonRetryableReplyError(err)) {
-        // Resending cannot succeed: ack so the request never stalls the inbox.
+      const nonRetryable = isNonRetryableReplyError(err);
+      const attempts = (replyAttempts.get(row.id) ?? 0) + 1;
+      if (nonRetryable || attempts >= CLEO_RPC_LISTENER_MAX_REPLY_ATTEMPTS) {
+        // Resending cannot succeed (or has failed too often): ack so the
+        // request never stalls the inbox.
+        replyAttempts.delete(row.id);
         stats.replyDropped += 1;
         log({
           level: 'error',
           event: 'rpc.reply-dropped',
           ...base,
+          ...(nonRetryable ? {} : { reason: 'retry-cap' }),
           error: describeListenerError(err),
         });
         try {
@@ -614,10 +652,13 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         }
         return 'reply-dropped';
       }
+      if (!replyAttempts.has(row.id) && replyAttempts.size >= 1_000) replyAttempts.clear();
+      replyAttempts.set(row.id, attempts);
       stats.replyFailures += 1;
       log({ level: 'warn', event: 'rpc.reply-failed', ...base, error: describeListenerError(err) });
       return 'reply-failed';
     }
+    replyAttempts.delete(row.id);
     try {
       await mailbox.ack(row.id);
     } catch (err) {
