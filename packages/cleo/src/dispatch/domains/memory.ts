@@ -251,6 +251,7 @@ export class MemoryHandler implements DomainHandler {
               'query',
               'memory',
               operation,
+              // @sync-invariant none:input-shape a missing id or unknown scope is refused; a read writes nothing
               'E_INVALID_INPUT',
               id ? `scope must be "project" or "global", got "${scope}"` : 'id is required',
               startTime,

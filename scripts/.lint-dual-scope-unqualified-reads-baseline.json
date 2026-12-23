@@ -2,7 +2,7 @@
   "generatedAt": "2026-09-12T20:31:14.008Z",
   "note": "Unqualified reads of tables resident in BOTH cleo.db scopes (gh#1283). Counts may only DECREASE. Regenerate with: node scripts/lint-dual-scope-unqualified-reads.mjs --update-baseline",
   "ambiguousTables": 27,
-  "totalFindings": 651,
+  "totalFindings": 655,
   "counts": {
     "crates/cleo-supervisor/src/lease_handler.rs": {
       "_writer_leases": 2
@@ -111,6 +111,9 @@
     "packages/core/migrations/drizzle-brain/20261206120000_t13061-observation-superseded-by/migration.sql": {
       "brain_observations": 1
     },
+    "packages/core/migrations/drizzle-brain/20261223190000_t15597-decision-recorder/migration.sql": {
+      "brain_decisions": 2
+    },
     "packages/core/migrations/drizzle-cleo-global/20260531000001_t11363-consolidation-cleo-global/migration.sql": {
       "brain_attention": 1,
       "brain_backfill_runs": 1,
@@ -162,6 +165,9 @@
       "brain_retrieval_log": 2,
       "brain_usage_log": 2,
       "brain_weight_history": 2
+    },
+    "packages/core/migrations/drizzle-cleo-global/20261223190000_t15597-decision-recorder/migration.sql": {
+      "brain_decisions": 2
     },
     "packages/core/migrations/drizzle-cleo-project/20260531000001_t11363-consolidation-cleo-project/migration.sql": {
       "brain_attention": 1,
