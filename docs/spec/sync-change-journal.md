@@ -397,6 +397,7 @@ CREATE TABLE _sync_row_meta (         -- local-only; carried in checkpoint bundl
   PRIMARY KEY (tbl, uid)
 ) WITHOUT ROWID;
 CREATE INDEX _sync_row_meta_tomb ON _sync_row_meta(deleted, hlc) WHERE deleted = 1;
+CREATE INDEX _sync_row_meta_hlc ON _sync_row_meta(hlc);  -- the clock heal on open (§1.4); _sync_op has the same
 ```
 
 Why a side table:
@@ -415,7 +416,7 @@ The existing T12503 CAS token (`updatedAt`, `task-version.ts`) is untouched. It 
 - Resurrection guard (a rule for T12344, recorded here): an incoming insert or update of a uid whose tombstone has a greater HLC does not resurrect it. An update concurrent with a delete is a conflict under T12344's typed rules.
 - GC: retired replicas (§1.5) are ignored. A tombstone is compacted once every live replica in the latest verified checkpoint's `ReplicaHeads` has a `lastReplicaSeq` covering a segment whose `hlcMax` is at least the tombstone HLC, and 30 days have passed. The grace period covers replicas offline since before the checkpoint. A replica that comes back after its tombstones were GC'd must restore from a checkpoint (T12338).
 - **GC never forgets that a uid was deleted (NEW-2, T12782; sizes corrected by R5-5, T12797).**
-  - Compaction keeps a minimal tombstone (`tbl`, `uid`, `hlc`, `deleted = 1`). With the WITHOUT ROWID key and the index, that is about **190 B per row**, not the 60 B v6 stated.
+  - Compaction keeps a minimal tombstone (`tbl`, `uid`, `hlc`, `deleted = 1`). With the WITHOUT ROWID key and its entry in the clock heal's index (`_sync_row_meta_hlc`, §1.4), that is about **265 B per row** (measured), not the 60 B v6 stated.
   - A receiver can therefore always tell a deleted uid from a never-seen one, and a late op can never resurrect a row.
   - A full tombstone is never compacted while any `pending` or `void` inbox transaction references its uid.
 - **Bounding tombstones (R5-5).** Minimal tombstones grow without bound, and every checkpoint bundle carries them. So:

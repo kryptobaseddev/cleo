@@ -5,8 +5,8 @@
  *   - compaction shrinks only covered, old, unreferenced full tombstones;
  *     it never deletes one and never touches a live row's meta
  *   - a second pass compacts nothing
- *   - a minimal tombstone costs about 190 B on disk (measured), plus its entry
- *     in the clock heal's index (T15613)
+ *   - a minimal tombstone costs about 265 B on disk (measured), its entry in
+ *     the clock heal's index included (T15613)
  *
  * @task T12986
  */
@@ -107,7 +107,7 @@ describe('compactTombstones', () => {
     });
   });
 
-  it('a minimal tombstone costs about 190 B on disk (measured: key included, no tombstone-index entry)', () => {
+  it('a minimal tombstone costs about 265 B on disk (measured: key and heal-index entry included, no tombstone-index entry)', () => {
     const N = 4000;
     const size = () => {
       db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -133,15 +133,10 @@ describe('compactTombstones', () => {
       }).compacted,
     ).toBe(N);
     db.exec('VACUUM');
-    // The clock heal must see a minimal tombstone's HLC too, so it has an entry
-    // in that index (T15613); its cost is bounded on its own.
-    const { heal } = db
-      .prepare("SELECT sum(pgsize) AS heal FROM dbstat WHERE name = '_sync_row_meta_hlc'")
-      .get() as { heal: number };
-    expect(heal / N).toBeLessThan(150);
-    const minimal = (size() - before - heal) / N;
-    // §1.7: "about 190 B". Measured ~137 B packed for a 23-char table name.
-    expect(minimal).toBeLessThan(200);
+    const minimal = (size() - before) / N;
+    // §1.7: "about 265 B". Measured ~263 B packed for a 23-char table name: ~137 B
+    // for the row, ~126 B for its `_sync_row_meta_hlc` entry (T15613).
+    expect(minimal).toBeLessThan(290);
     expect(minimal).toBeLessThan(full / 2);
     expect(
       db
