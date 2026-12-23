@@ -846,6 +846,11 @@ describe('recording a verdict (T14122)', () => {
       agentId: 'cleocode-lead',
       mode: 'take-over',
     });
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'renew',
+    });
     await claimSpawnedTask(
       env.tempDir,
       'T001',

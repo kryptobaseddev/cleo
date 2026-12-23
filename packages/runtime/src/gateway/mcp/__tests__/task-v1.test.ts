@@ -6,7 +6,7 @@ import type {
 } from '@cleocode/contracts/task-v1.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { createTestDb, makeTasks } from '@cleocode/core/store/__tests__/test-db-helper.js';
-import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
+import { bindTasksDomain, getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import type { TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
 import { describe, expect, it } from 'vitest';
@@ -621,9 +621,11 @@ describe('task/v1 claim mapping', () => {
   });
 
   it.each([
+    { name: 'acquire', op: 'claim' as const, mode: 'acquire' as const, expectedEpoch: 2 },
+    { name: 'take-over', op: 'claim' as const, mode: 'take-over' as const, expectedEpoch: 2 },
     { name: 'force claim', op: 'claim' as const, mode: 'force' as const, expectedEpoch: 2 },
     { name: 'renewed progress', op: 'progress' as const, mode: 'renew' as const, expectedEpoch: 1 },
-  ])('recovers $name after a later holder and intent expiry without an injected audit result', async ({
+  ])('recovers $name after its claim changes and intent expiry without an injected audit result', async ({
     op,
     mode,
     expectedEpoch,
@@ -639,6 +641,15 @@ describe('task/v1 claim mapping', () => {
         mode: 'acquire',
       });
       expect(original?.epoch).toBe(1);
+      if (mode === 'take-over') {
+        const native = getNativeTasksDb(env.tempDir);
+        if (!native) throw new Error('test database is not open');
+        native
+          .prepare(
+            "UPDATE tasks_tasks SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = 'T100'",
+          )
+          .run();
+      }
       const store = createTaskV1ReplayStore(env.tempDir);
       const originalPut = store.put;
       let fail = true;
@@ -659,7 +670,7 @@ describe('task/v1 claim mapping', () => {
         return withData({ taskId: 'T100', agentId: lease.agentId, claim: lease })(request);
       }, store);
       const task = intent(
-        op === 'claim' ? { mode: 'force', epoch: 1 } : { op, epoch: 1, state: 'testing', pct: 50 },
+        op === 'claim' ? { mode, epoch: 1 } : { op, epoch: 1, state: 'testing', pct: 50 },
       );
       const input = {
         envelope: envelope(task),
@@ -667,12 +678,18 @@ describe('task/v1 claim mapping', () => {
         auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
       };
       await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
-      const later = await env.accessor.claimTask('T100', {
-        sessionId: 'ses-later',
-        agentId: 'later@host-b',
-        mode: 'force',
-      });
-      expect(later?.epoch).toBe(expectedEpoch + 1);
+      if (mode === 'acquire') {
+        expect(
+          await env.accessor.unclaimTask('T100', { sessionId: 'ses-worker', force: true }),
+        ).toBe(true);
+      } else {
+        const later = await env.accessor.claimTask('T100', {
+          sessionId: 'ses-later',
+          agentId: 'later@host-b',
+          mode: 'force',
+        });
+        expect(later?.epoch).toBe(expectedEpoch + 1);
+      }
       vi.spyOn(Date, 'now').mockReturnValue(Date.parse(task.expires_at ?? '') + 1000);
 
       const restarted = adapterFor(success, store, undefined, 'proj-a', () => {
@@ -681,12 +698,93 @@ describe('task/v1 claim mapping', () => {
       expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
         op,
         stage: 'applied',
-        ...(mode === 'force' ? { mode, holder: { agent: 'worker@host-a' } } : {}),
+        ...(op === 'claim' ? { mode, holder: { agent: 'worker@host-a' } } : {}),
         epoch: expectedEpoch,
       });
       expect(restarted.calls).toHaveLength(0);
     } finally {
       vi.restoreAllMocks();
+      await env.cleanup();
+    }
+  });
+
+  it('terminates an applied operation when no receipt can be recovered', async () => {
+    const { store } = memoryReplayStore(true);
+    const first = adapterFor(success, store);
+    const task = intent({ epoch: 1 });
+    const input = {
+      envelope: envelope(task),
+      body: grantBody(task),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+    const get = store.get;
+    store.get = async (key) => {
+      const cached = await get(key);
+      return cached ? { ...cached, ledgerApplied: true } : null;
+    };
+    const restarted = adapterFor(success, store);
+    expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+      stage: 'refused',
+      code: 'E_TASK_RESULT_UNRECOVERABLE',
+      epoch: 1,
+    });
+    expect(restarted.calls).toHaveLength(0);
+  });
+
+  it('terminates a recovered decompose when its child was renamed', async () => {
+    const env = await createTestDb();
+    try {
+      await env.accessor.upsertSingleTask(
+        makeTasks([{ id: 'T100', title: 'parent', status: 'pending' }])[0]!,
+      );
+      await env.accessor.claimTask('T100', {
+        sessionId: 'ses-worker',
+        agentId: 'worker@host-a',
+        mode: 'acquire',
+      });
+      const store = createTaskV1ReplayStore(env.tempDir);
+      const originalPut = store.put;
+      let fail = true;
+      store.put = async (result) => {
+        if (fail) {
+          fail = false;
+          throw new Error('simulated crash before final put');
+        }
+        return originalPut(result);
+      };
+      const first = adapterFor(async (request) => {
+        const child = makeTasks([
+          { id: 'T101', title: 'Original child', parentId: 'T100', status: 'pending' },
+        ])[0]!;
+        await env.accessor.upsertSingleTask(child);
+        return withData({ tasks: [{ task: child }] })(request);
+      }, store);
+      const task = intent({ op: 'decompose', epoch: 1, children: 1 });
+      const body = `Split\n~~~task-body/v1\n${JSON.stringify({ children: [{ title: 'Original child', acceptance: ['Done'] }] })}\n~~~`;
+      const input = {
+        envelope: envelope(task),
+        body: grantBody(task, 'key-a', 'owner-grant', body),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      };
+      await expect(first.adapter.handle(input)).rejects.toThrow('simulated crash before final put');
+      expect(first.calls).toHaveLength(1);
+      const { native } = await bindTasksDomain(env.tempDir);
+      native
+        .prepare(
+          "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z'",
+        )
+        .run();
+      native.prepare('UPDATE tasks_tasks SET title = ? WHERE id = ?').run('Renamed child', 'T101');
+
+      const restarted = adapterFor(success, store);
+      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
+        stage: 'refused',
+        code: 'E_TASK_RESULT_UNRECOVERABLE',
+        epoch: 1,
+      });
+      expect(restarted.calls).toHaveLength(0);
+    } finally {
       await env.cleanup();
     }
   });

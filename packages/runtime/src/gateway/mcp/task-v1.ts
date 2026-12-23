@@ -273,7 +273,7 @@ function resultCode(response: CleoRpcResponse): string {
   if (response.response.success) {
     return isRecord(response.response.data) && response.response.data.released === false
       ? 'E_TASK_CLAIMED'
-      : 'E_TASK_RESULT_INVALID';
+      : 'E_TASK_RESULT_UNRECOVERABLE';
   }
   return response.response.error?.code ?? 'E_TASK_DISPATCH_FAILED';
 }
@@ -281,7 +281,7 @@ function resultCode(response: CleoRpcResponse): string {
 function resultMessage(response: CleoRpcResponse): string {
   if (response.status === 'ok') {
     return response.response.success
-      ? 'CLEO result invalid'
+      ? 'CLEO applied the operation, but its result is unrecoverable; inspect the ledger before retrying'
       : (response.response.error?.message ?? 'CLEO operation failed');
   }
   if (response.status === 'ask') return 'CLEO requires a delegated mutation grant';
@@ -999,6 +999,15 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
             );
             if (finalized) return refusal;
           }
+          if (cached.ledgerApplied) {
+            return persistFinal(
+              await respond(
+                'refused',
+                'E_TASK_RESULT_UNRECOVERABLE',
+                'CLEO applied the operation, but its result is unrecoverable; inspect the ledger before retrying',
+              ),
+            );
+          }
           throw new TaskV1PendingError();
         }
         const response: CleoRpcResponse = {
@@ -1023,7 +1032,6 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
           },
         };
         const reply = await finalize(response);
-        if (reply.metadata.task.code === 'E_TASK_RESULT_INVALID') throw new TaskV1PendingError();
         return persistFinal(reply);
       };
       if (replayStore) {
