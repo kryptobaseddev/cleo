@@ -1730,6 +1730,10 @@ describe('project anchors beyond recent sessions', () => {
           },
         });
         expect(board.authority).toBe('evidence-only');
+        expect(board.leadTransfer).toMatchObject({
+          authorized: false,
+          next: 'Quote action and every blocker.',
+        });
         expect(board.prCheck.state).toBe('unchecked');
         expect(board.recheckCursor).toBeTruthy();
         expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
@@ -2095,8 +2099,8 @@ describe('project anchors beyond recent sessions', () => {
     const shared = await readResumeLead(root);
     expect(shared.leadTransfer).toEqual({
       authorized: false,
-      reason: 'No transfer. The live incumbent continues.',
-      next: 'Other readers brief on PRs, holds and task order.',
+      reason: 'You cannot assume the role. The live incumbent continues.',
+      next: 'Brief on PRs, holds, task order.',
     });
     expect(shared.incumbent).not.toHaveProperty('readerIsIncumbent');
     expect(JSON.stringify(shared)).not.toContain(session.session_id);
@@ -2112,7 +2116,7 @@ describe('project anchors beyond recent sessions', () => {
       const board = await readResumeLead(root);
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
-      expect(Object.keys(board)[0]).toBe('leadTransfer');
+      expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
     };
@@ -2132,10 +2136,15 @@ describe('project anchors beyond recent sessions', () => {
     expect(absent).toBeTruthy();
     expect(absent).not.toBe(current);
     const skipped = await readResumeLead(root, false);
+    expect(skipped.incumbent).toMatchObject({ check: 'AgentMBX', state: 'skipped' });
+    expect(Object.keys(skipped).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
+    expect(skipped.open).toEqual(shared.open);
     expect(skipped.leadTransfer).toMatchObject({
       authorized: false,
       reason: expect.stringContaining('cannot assume'),
     });
+    expect(skipped.leadTransfer.reason).toContain('AgentMBX');
+    expect(skipped.leadTransfer.reason).not.toContain('project');
     expect(skipped.recheckCursor).not.toBe(absent);
   });
 
