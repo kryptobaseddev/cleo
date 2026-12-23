@@ -225,21 +225,27 @@ describe('refreshProjectPresence (T13289)', () => {
     const { otherDevice } = linkTwoOrigins();
     // Each send probes git (child processes) before its request, so the two
     // requests start any time apart. Hold every answer until both are open:
-    // sends made one after the other never get an answer and the test times out.
+    // sends made one after the other leave one open, and the wait below fails.
+    // Never reject in the stub: the next serial send would open and pass.
     let release = (): void => {};
-    const bothOpen = new Promise<void>((resolve) => {
+    const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     let open = 0;
     const ok = okFetch();
     const fetch = vi.fn(async (input: string, init?: RequestInit) => {
-      if (++open === 2) release();
-      await bothOpen;
+      open++;
+      await held;
       return ok(input, init);
     });
-    expect(await run({ fetch, deviceStore: { list: async () => [otherDevice, device()] } })).toBe(
-      'sent',
-    );
+    const refresh = run({ fetch, deviceStore: { list: async () => [otherDevice, device()] } });
+    try {
+      await vi.waitFor(() => expect(open).toBe(2), { timeout: 20_000 });
+    } finally {
+      release();
+      await refresh;
+    }
+    expect(await refresh).toBe('sent');
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
