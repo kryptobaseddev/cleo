@@ -96,8 +96,9 @@ const STORE_FAILURE =
  */
 export const SMOKE_STEPS = Object.freeze([
   { argv: ['--version'], save: { cliVersion: 'data.version' } },
-  // The first store open: it snapshots, seals and migrates the multi-GB copy.
-  { argv: ['session', 'status'], timeoutMs: 600_000 },
+  // The first store open snapshots, seals and migrates the whole copy: 60 s
+  // measured on the 2.9 GB store at load average 18 (T15548), so 3x that.
+  { argv: ['session', 'status'], timeoutMs: 180_000 },
   { argv: ['briefing'] },
   { argv: ['current'] },
   { argv: ['next'] },

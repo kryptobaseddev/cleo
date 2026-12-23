@@ -597,6 +597,113 @@ describe('#1779 review fixes (T13029–T13033)', () => {
     expect(u).toMatchObject({ u: 'uid-T1', bfp: 'fp-T1', a: { title: 'x' } });
   });
 
+  it('where a batch is cut never changes a sealed op: same stream, same bytes, every minted op with bfp (T15548)', async () => {
+    const db = await store();
+    const set = (sql: string) => framed(db, () => db.exec(sql));
+    // S rows are sealed first, so row meta knows them; P rows predate the
+    // journal, so no meta and no I capture records their birth_fp.
+    framed(db, () => {
+      for (const id of ['S1', 'S2', 'S3']) addTask(db, id);
+    });
+    seal(db);
+    db.exec('BEGIN IMMEDIATE');
+    capture(db);
+    for (const id of ['P1', 'P2', 'P3', 'BIG']) addTask(db, id);
+    uncapture(db);
+    db.exec('COMMIT');
+
+    for (const id of ['S1', 'S2', 'S3', 'P1', 'P2', 'P3']) {
+      set(`UPDATE tasks_tasks SET title = 'x' WHERE id = '${id}'`);
+    }
+    // More than 8 MB of images, then more than 5,000 captures.
+    for (const c of ['a', 'b', 'c']) {
+      const big = c.repeat(3 * 1024 * 1024);
+      framed(db, () =>
+        db.prepare("UPDATE tasks_tasks SET description = ? WHERE id = 'BIG'").run(big),
+      );
+    }
+    db.exec(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5100)
+       INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       SELECT 'F' || i, 'filler', 'task', 'pending', 'medium', 'uid-F' || i, 'fp-F' || i FROM n`,
+    );
+    // Past both cuts: a delete, a re-key and a new birth_fp on the same uid.
+    for (const p of ['S', 'P']) {
+      set(`DELETE FROM tasks_tasks WHERE id = '${p}1'`);
+      db.exec('BEGIN IMMEDIATE');
+      rekeyRowUid(db, 'tasks_tasks', `uid-${p}2`, {
+        loserBirthFp: `fp-${p}2`,
+        winnerBirthFp: `fp-${p}0`,
+      });
+      db.exec('COMMIT');
+      set(`UPDATE tasks_tasks SET title = 'y' WHERE id = '${p}2'`);
+      set(`UPDATE tasks_tasks SET birth_fp = 'fp-${p}3-new' WHERE id = '${p}3'`);
+    }
+
+    /** Seal a copy of the stream to the end; the whole journal it leaves. */
+    const sealCopy = (name: string, opts: Partial<Parameters<typeof sealPending>[1]>) => {
+      const path = join(dir, `${name}.db`);
+      db.exec(`VACUUM INTO '${path}'`);
+      const copy = new DatabaseSync(path);
+      try {
+        let passes = 0;
+        for (;;) {
+          const r = sealPending(copy, {
+            scope: 'project',
+            replica: REPLICA,
+            now: () => T0,
+            env: {},
+            allowUnreleased: true,
+            maxMs: Number.POSITIVE_INFINITY,
+            ...opts,
+          });
+          expect(r.pending).toEqual([]);
+          if (r.captures === 0) break;
+          passes += 1;
+        }
+        expect(liveCaptures(copy)).toBe(0);
+        const rows = (sql: string) => copy.prepare(sql).all();
+        return {
+          passes,
+          ops: rows('SELECT * FROM _sync_op ORDER BY txn, idx'),
+          rest: [
+            rows('SELECT * FROM _sync_txn ORDER BY local_seq'),
+            rows('SELECT * FROM _sync_row_meta ORDER BY tbl, uid'),
+            rows('SELECT * FROM _sync_ledger ORDER BY tbl'),
+          ],
+        };
+      } finally {
+        copy.close();
+      }
+    };
+    const whole = { budget: 1_000_000, imageChars: Number.POSITIVE_INFINITY };
+    const uncut = sealCopy('uncut', whole);
+    expect(uncut.passes).toBe(1);
+    const sealedOps = uncut.ops.map((r) => JSON.parse(String(r['body'])) as SealedOp);
+    const cuts = {
+      images: { ...whole, imageChars: undefined },
+      count: { ...whole, budget: undefined },
+      both: {},
+    };
+    for (const [name, opts] of Object.entries(cuts)) {
+      const r = sealCopy(name, opts);
+      expect(r.passes, name).toBeGreaterThan(1);
+      const without = r.ops
+        .map((o) => JSON.parse(String(o['body'])) as SealedOp)
+        .filter((o) => o.t === 'tasks_tasks' && o.o !== 'K' && !o.bfp);
+      expect(without, `${name}: minted ops without bfp`).toEqual([]);
+      // Not toEqual on the rows: a mismatch would print megabytes.
+      const differs = r.ops.flatMap((o, i) =>
+        JSON.stringify(o) === JSON.stringify(uncut.ops[i])
+          ? []
+          : [{ got: { ...JSON.parse(String(o['body'])), a: 0, b: 0 }, want: sealedOps[i]?.bfp }],
+      );
+      expect(differs, name).toEqual([]);
+      expect(r.ops.length, name).toBe(uncut.ops.length);
+      expect(JSON.stringify(r.rest) === JSON.stringify(uncut.rest), `${name}: journal`).toBe(true);
+    }
+  });
+
   it('chash hashes the wire image: the same row under another display id hashes alike (T13031)', async () => {
     const db = await store();
     addTask(db, 'T1');

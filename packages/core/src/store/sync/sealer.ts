@@ -193,9 +193,12 @@ export interface SealOptions {
   readonly replica?: string;
   /**
    * Most captures to consume; the batch still ends on a group boundary, and
-   * earlier once its images reach {@link BATCH_IMAGE_CHARS}. @defaultValue 5000
+   * earlier once its images reach `imageChars`. Where a batch is cut never
+   * changes a sealed op. @defaultValue 5000
    */
   readonly budget?: number;
+  /** Most image text one batch reads. @defaultValue 8 MB ({@link BATCH_IMAGE_CHARS}) */
+  readonly imageChars?: number;
   /** Wall clock in ms. @defaultValue Date.now */
   readonly now?: () => number;
   /** Environment for the kill switch. @defaultValue process.env */
@@ -305,6 +308,8 @@ class TableContext {
   private readonly stmts = new Map<string, StatementSync>();
   private readonly sources = new Map<string, ReadonlySet<string>>();
   private readonly stamps = new Map<string, ReadonlySet<string>>();
+  /** The last live D capture's seq per `tbl\0uid`, listed on first use ({@link deletedBirthFp}). */
+  private deletes: Map<string, number> | undefined;
   constructor(
     readonly db: DatabaseSync,
     readonly scope: TableScope,
@@ -458,6 +463,34 @@ class TableContext {
   }
 
   /**
+   * The birth_fp a live D capture of the row records, wherever it sits in the
+   * backlog (T15548): the only source left for a row that was never sealed and
+   * is already gone. The deletes are listed once per pass, without their
+   * images; only a wanted one is read.
+   */
+  deletedBirthFp(table: string, uid: string): string | undefined {
+    if (this.deletes === undefined) {
+      this.deletes = new Map();
+      for (const d of this.db
+        .prepare(
+          `SELECT seq, tbl, uid, CASE WHEN uid IS NULL AND json_valid(img)
+             THEN json_extract(img, '$.${UID_COLUMN}') END AS iu
+           FROM _sync_capture WHERE state = 'live' AND op = 'D' ORDER BY seq`,
+        )
+        .iterate() as Iterable<{ seq: number; tbl: string; uid: string | null; iu: unknown }>) {
+        const u = d.uid ?? (typeof d.iu === 'string' ? str(decodeEnc(d.iu)) : undefined);
+        if (u) this.deletes.set(rowKey(d.tbl, u), d.seq);
+      }
+    }
+    const seq = this.deletes.get(rowKey(table, uid));
+    if (seq === undefined) return undefined;
+    const c = this.stmt(`SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE seq = ?`).get(
+      seq,
+    ) as unknown as CaptureRow;
+    return batchBirths([c]).get(rowKey(table, uid));
+  }
+
+  /**
    * The first live delete of (table, rk) after `seq`, if any (T13041). The
    * live row under that local key is then a later incarnation, so it must
    * not lend its uid to an earlier capture.
@@ -556,13 +589,13 @@ function str(v: WireValue | undefined): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-/** birth_fp per `tbl\0uid`, as the batch's own images record it (T13030). */
+/** birth_fp per `tbl\0uid`, as capture images record it (T13030). */
 type BatchBirths = Map<string, string>;
 
 const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
 
 /**
- * The birth_fp every capture of the batch records: I and D images, and both
+ * The birth_fp each of these captures records: I and D images, and both
  * sides of a K. A later op on a row that was since deleted or re-keyed then
  * still carries `bfp` (T13030). Unreadable captures are skipped here; their
  * group reports them.
@@ -605,8 +638,8 @@ function batchBirths(batch: readonly CaptureRow[]): BatchBirths {
 
 /**
  * A minted row's birth_fp when its own image lacks it (T13029, T13030): the
- * batch first, then row meta (kept across a delete or re-key), then the live
- * row.
+ * batch and later re-keys first, then row meta (kept across a delete or
+ * re-key), then the live row, then a delete past the batch (T15548).
  */
 function resolveBirthFp(
   ctx: TableContext,
@@ -616,7 +649,10 @@ function resolveBirthFp(
 ): string | undefined {
   if (uid === null) return undefined;
   return (
-    births.get(rowKey(table, uid)) ?? ctx.metaBirthFp(table, uid) ?? ctx.liveBirthFp(table, uid)
+    births.get(rowKey(table, uid)) ??
+    ctx.metaBirthFp(table, uid) ??
+    ctx.liveBirthFp(table, uid) ??
+    ctx.deletedBirthFp(table, uid)
   );
 }
 
@@ -1455,6 +1491,7 @@ function sealInTransaction(
   // 1. Read a batch. A frame cut by the budget is completed only when it is
   //    the batch's first group (it must seal whole); otherwise it is left for
   //    the next batch, so the extension stays bounded (T13032).
+  const imageChars = opts.imageChars ?? BATCH_IMAGE_CHARS;
   let batch: CaptureRow[] = [];
   let chars = 0;
   for (const row of db
@@ -1463,9 +1500,9 @@ function sealInTransaction(
     const c = row as unknown as CaptureRow;
     batch.push(c);
     chars += c.img.length;
-    if (chars >= BATCH_IMAGE_CHARS) break;
+    if (chars >= imageChars) break;
   }
-  const cut = batch.length === budget || chars >= BATCH_IMAGE_CHARS;
+  const cut = batch.length === budget || chars >= imageChars;
   // T13233: ops sealed from pre-T13222 captures become group-whole, once.
   completeLegacySealedGroups(ctx, new Date(now()).toISOString());
   if (batch.length === 0) return emptyReport(null);
@@ -1485,7 +1522,16 @@ function sealInTransaction(
     }
   }
   batch = completeLegacyCaptureGroups(ctx, batch);
-  const births = batchBirths(batch);
+  // Re-keys past the batch count too, so an op's bfp never depends on where the
+  // batch was cut (T15548). They are few, and their images hold only identity.
+  const rekeys = cut
+    ? (db
+        .prepare(
+          `SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE state = 'live' AND op = 'K' AND seq > ? ORDER BY seq`,
+        )
+        .all(batch[batch.length - 1]?.seq ?? 0) as unknown as CaptureRow[])
+    : [];
+  const births = batchBirths([...batch, ...rekeys]);
   const started = performance.now();
 
   // 2. Group: a validated frame is one transaction; anything else a singleton.
