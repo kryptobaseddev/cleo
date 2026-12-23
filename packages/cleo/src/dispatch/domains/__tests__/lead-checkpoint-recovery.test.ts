@@ -15,7 +15,7 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
@@ -31,6 +31,9 @@ async function checkRecovery(kind: 'pr' | 'task') {
           CLEO_SESSION_ID: sessionId,
           CLEO_HOME: home,
           CLEO_WARM: '0',
+          // The isolated CLI has no Vitest environment. Finish the real
+          // snapshot before releasing the project it writes to.
+          CLEO_SESSION_END_SNAPSHOT: 'inline',
           CLEO_DISABLE_AUTO_SYNC: '1',
           CLEO_STEWARD_UNIT_DISABLE: '1',
           CLEO_DAEMON_DISABLE: '1',
@@ -102,7 +105,7 @@ async function checkRecovery(kind: 'pr' | 'task') {
       JSON.stringify({ openPRs: kind === 'pr' ? [{ number, head, receiptId }] : [] }),
     );
     await save('T801', kind === 'pr' ? JSON.stringify({ leadHandoff }) : 'Earlier continuation');
-    if (kind === 'task') await save('T803', 'Independent work');
+    if (kind !== 'pr') await save('T803', 'Independent work');
     await awaitBackgroundOps();
     await closeAllDatabases();
 
@@ -117,7 +120,7 @@ async function checkRecovery(kind: 'pr' | 'task') {
             savedNextAction: leadHandoff.savedNextAction,
             blockers: leadHandoff.blockers,
           };
-    if (kind === 'task') {
+    if (kind !== 'pr') {
       const writer = cli(['session', 'start', '--name', 'Writer', '--agent', 'writer']) as Session;
       cli(
         [
@@ -209,13 +212,12 @@ async function checkRecovery(kind: 'pr' | 'task') {
     expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--cursor', cursor])).toMatchObject(
       unchanged,
     );
-    if (kind === 'task') {
+    const hold = 'Pause release until a second reviewer confirms the receipt.';
+    if (kind !== 'pr') {
       const editor = cli(['session', 'start', '--name', 'Later', '--agent', 'editor']) as Session;
-      cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
+      if (kind === 'prose') cli(['update', 'T801', '--note', hold], editor.id);
+      else cli(['update', 'T803', '--note', 'Target revised.'], editor.id);
       cli(['session', 'end', '--session', editor.id]);
-      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
-        handoff: { success: false },
-      });
     } else await save('T802', JSON.stringify({ openPRs: [] }));
     expect(await read(cursor)).toMatchObject({
       success: false,
@@ -224,6 +226,23 @@ async function checkRecovery(kind: 'pr' | 'task') {
     const changed = await read();
     expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
     expect(changed.data.handoff).not.toHaveProperty('data');
+    if (kind !== 'pr') {
+      expect(changed.data.recheckCursor).toBeTruthy();
+      expect(changed.data.recheckCursor).not.toBe(cursor);
+      expect(changed.data.leadTransfer.authorized).toBe(false);
+      if (kind === 'prose') {
+        expect(changed.data.roots).toContainEqual(
+          expect.objectContaining({ id: 'T801', note: expect.stringContaining(hold) }),
+        );
+      }
+      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx'])).toMatchObject({
+        leadTransfer: changed.data.leadTransfer,
+        authority: 'evidence-only',
+        handoff: changed.data.handoff,
+        roots: changed.data.roots,
+        recheckCursor: changed.data.recheckCursor,
+      });
+    }
   } finally {
     await awaitBackgroundOps();
     await closeAllDatabases();
@@ -240,5 +259,10 @@ it(
 it(
   'T15512 rechecks a task checkpoint after the writer and another worker exit',
   () => checkRecovery('task'),
+  90000,
+);
+it(
+  'T15571 preserves a newer plain-text hold and refuses the older checkpoint in CLI and MCP',
+  () => checkRecovery('prose'),
   90000,
 );
