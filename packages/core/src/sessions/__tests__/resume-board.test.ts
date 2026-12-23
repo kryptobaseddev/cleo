@@ -1325,6 +1325,8 @@ describe('project anchors beyond recent sessions', () => {
         for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
           feed(nodes);
           const conflict = await live();
+          expect(conflict.prCheck).toMatchObject({ state: 'live', headsOmitted: true });
+          expect(conflict).not.toHaveProperty('openPrHeads');
           expect(conflict.handoff).toMatchObject({ success: false });
           expect(conflict.handoff).not.toHaveProperty('data');
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
@@ -1454,6 +1456,80 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15560 keeps the same evidence across ticking ages at the live list boundary', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+      const nodes = [401, 430].map((number) => ({ number, headRefOid: head }));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN' },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      const runner = vi.spyOn(mbx, 'runnerOf');
+      const atAge = (age: number, authoritative = true) => {
+        runner.mockReturnValue(async () => ({
+          missing: false,
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            key: ANCHOR_PROJECT,
+            state: 'live',
+            epoch: 3,
+            evidence: null,
+            head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
+            liveness: {
+              state: 'active',
+              authoritative,
+              scope: 'native',
+              heartbeat_age_s: age,
+              stale_after_s: 600,
+            },
+          }),
+        }));
+        return readResumeLead(root, true, true);
+      };
+      try {
+        note('T9003', 'x');
+        const size = Buffer.byteLength(JSON.stringify(await atAge(9)));
+        const context = 'x'.repeat(8192 - size + 1);
+        note('T9003', context);
+        const first = await atAge(9);
+        expect(first.recheckCursor).toBeTruthy();
+        for (const age of [10, 100, 0.0000012345678901234567, 599.99]) {
+          const board = await atAge(age);
+          expect(board.recheckCursor).toBe(first.recheckCursor);
+          expect(board).toMatchObject({
+            incumbent: { liveness: { heartbeat_age_s: age } },
+            openPrHeads: nodes,
+            handoff: { success: true, data: saved },
+          });
+          expect(board.roots[2]?.note).toBe(context);
+          expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+        }
+        for (const board of [await atAge(600), await atAge(3, false)]) {
+          expect(board.recheckCursor).toBeNull();
+          expect(board.prCheck).toMatchObject({ state: 'live', open: 2, headsOmitted: true });
+          expect(board).not.toHaveProperty('openPrHeads');
+        }
+        note('T9003', '界'.repeat(4000));
+        const withheld = await atAge(3);
+        expect(withheld.roots[2]?.withheld).toBe(true);
+        expect(withheld.prCheck).toMatchObject({ state: 'live', open: 2, headsOmitted: true });
+        expect(withheld).not.toHaveProperty('openPrHeads');
+        expect(withheld.recheckCursor).toBeNull();
+      } finally {
+        runner.mockRestore();
+        gh.mockRestore();
+      }
+    });
+
     it('T15477 binds all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
@@ -1470,7 +1546,12 @@ describe('project anchors beyond recent sessions', () => {
       );
       try {
         const first = await readResumeLead(root, false, true);
-        expect(first.prCheck).toEqual({ state: 'live', open: 100, savedQueue: 'differs' });
+        expect(first.prCheck).toEqual({
+          state: 'live',
+          open: 100,
+          savedQueue: 'differs',
+          headsOmitted: true,
+        });
         expect(first.recheckCursor).toBeTruthy();
         expect(first).not.toHaveProperty('openPrHeads');
         expect(first.roots[0]?.note).toHaveLength(3500);
