@@ -104,12 +104,7 @@ async function leadFullView(
       req.params = { ...req.params, allNotes: true };
     return;
   }
-  if (
-    !allowsCompactProjection() ||
-    getOutputMode() !== 'envelope' ||
-    getSummaryMode()
-  )
-    return;
+  if (!allowsCompactProjection() || getOutputMode() !== 'envelope' || getSummaryMode()) return;
 
   // Other commands (labels, update, batch show) consume these same operations.
   const { argv } = extractIdempotencyKeyArg(process.argv.slice(2));

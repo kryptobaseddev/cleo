@@ -56,8 +56,7 @@ const prohibitions = [
 export function isLeadHoldNote(note: string): boolean {
   const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
   return (
-    isSessionHold(text) ||
-    [...prohibitions, ...looseHolds, blocker].some((rule) => rule.test(text))
+    isSessionHold(text) || [...prohibitions, ...looseHolds, blocker].some((rule) => rule.test(text))
   );
 }
 

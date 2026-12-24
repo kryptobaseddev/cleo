@@ -12,7 +12,6 @@ import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { startTask } from '../../task-work/index.js';
 import {
   createAgentMbxClient,
   type MbxIdentityStatus,
@@ -25,6 +24,7 @@ import { observeLead } from '../../sessions/resume-lead.js';
 import { holdsLeadSeat, resetLeadSeats } from '../../sessions/terminal-identity.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
+import { startTask } from '../../task-work/index.js';
 import {
   checkLeadCommand,
   runLeadCommand,
