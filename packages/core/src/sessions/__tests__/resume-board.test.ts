@@ -1256,6 +1256,179 @@ describe('project anchors beyond recent sessions', () => {
         queue({ number: 430, head });
       });
 
+      it.each([
+        false,
+        true,
+      ])('T15631 compares the declared remainder after merge, refreshed=%s', async (refresh) => {
+        const train = await import('../../tasks/merge-train.js');
+        const { refreshPrLinks } = await import('../../tasks/pr-link.js');
+        const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+        const other = 'b'.repeat(40);
+        const next = { number: 431, headRefOid: other };
+        const inspect = async (state = 'MERGED', nodes = [next]) => {
+          gh.mockResolvedValueOnce(
+            JSON.stringify({
+              data: {
+                repository: {
+                  id: 'repo',
+                  p430: { number: 430, state },
+                  pullRequests: {
+                    totalCount: nodes.length,
+                    nodes,
+                    pageInfo: { hasNextPage: false },
+                  },
+                },
+              },
+            }),
+          );
+          const board = await readResumeLead(root, false, true);
+          expect(board.leadTransfer.authorized).toBe(false);
+          expect(board.handoff.success).toBe(false);
+          expect(board.handoff).not.toHaveProperty('data');
+          return board;
+        };
+        const updateLinks = (revision: string) =>
+          refreshPrLinks(root, ['T9002'], {
+            readPr: async (_root, number) =>
+              number === 430
+                ? { headSha: revision, state: 'MERGED', ciState: 'success' }
+                : { headSha: other, state: 'OPEN', ciState: 'success' },
+          });
+        try {
+          const first = await link();
+          const second = await linkTaskPr(
+            root,
+            { taskId: 'T9002', prNumber: 431 },
+            {
+              readPr: async () => ({ headSha: other, state: 'OPEN', ciState: 'success' }),
+            },
+          );
+          queue(
+            { number: 430, head, receiptId: first.id },
+            { number: 431, head: other, receiptId: second.id },
+          );
+          await save();
+          if (refresh) {
+            const [updated] = await updateLinks(head);
+            expect(updated?.changed).toBe(true);
+            expect(updated?.link.id).not.toBe(first.id);
+            expect((await read()).handoff.success).toBe(false);
+            await expect(save()).rejects.toThrow('MERGED');
+          }
+          const board = await inspect();
+          expect(board).toMatchObject({
+            actionPrStatus: 'merged',
+            recheckCursor: null,
+            prCheck: { savedQueue: 'differs' },
+            historicalBlockers: saved.blockers,
+            openPrHeads: [{ ...next, linkedRoot: 'T9002' }],
+            leadTransfer: { next: expect.stringContaining('inspect #431 on T9002') },
+          });
+          expect((await inspect('CLOSED')).leadTransfer.next).not.toContain('inspect #');
+          // Queue drift must not be excused by removing the confirmed target.
+          const extra = await inspect('MERGED', [next, { number: 432, headRefOid: head }]);
+          expect(extra).toMatchObject({ openPrHeads: [next, { number: 432, headRefOid: head }] });
+          expect(JSON.stringify(extra)).not.toContain('"linkedRoot"');
+          expect(
+            (await inspect('MERGED', [{ ...next, headRefOid: head }])).leadTransfer.next,
+          ).not.toContain('inspect #');
+          await updateLinks('d'.repeat(40));
+          const stale = await inspect();
+          expect(stale.leadTransfer.next).not.toContain('inspect #');
+          expect(stale).not.toHaveProperty('historicalBlockers');
+          expect(stale.recheckCursor).toBeTruthy();
+        } finally {
+          gh.mockRestore();
+        }
+      });
+
+      it('T15631 shows remaining live links and every hold after the target merges, never an action', async () => {
+        const { endSession } = await import('../index.js');
+        const { closeAllDatabases } = await import('../../store/sqlite.js');
+        const train = await import('../../tasks/merge-train.js');
+        const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+        const other = 'b'.repeat(40);
+        const nodes = [{ number: 431, headRefOid: other }];
+        const inspect = async (more = false) => {
+          gh.mockResolvedValueOnce(
+            JSON.stringify({
+              data: {
+                repository: {
+                  id: 'repo',
+                  p430: { number: 430, state: 'MERGED' },
+                  pullRequests: {
+                    totalCount: nodes.length,
+                    nodes,
+                    pageInfo: { hasNextPage: more },
+                  },
+                },
+              },
+            }),
+          );
+          const board = await readResumeLead(root, false, true);
+          expect(board.leadTransfer.authorized).toBe(false);
+          expect(board.handoff.success).toBe(false);
+          expect(board.handoff).not.toHaveProperty('data');
+          expect(board.recheckCursor).toBeNull();
+          expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+          return board;
+        };
+        const receipt = (taskId: string) =>
+          linkTaskPr(
+            root,
+            { taskId, prNumber: 431 },
+            { readPr: async () => ({ headSha: other, state: 'OPEN', ciState: 'success' }) },
+          );
+        try {
+          vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+          note('T9002', 'Separate owner hold');
+          await link();
+          await receipt('T9002');
+          await save();
+          expect((await endSession(root, { sessionId: 'ses_live' })).status).toBe('ended');
+          vi.stubEnv('CLEO_SESSION_ID', undefined);
+          await closeAllDatabases();
+          const one = await inspect();
+          expect(one).toMatchObject({
+            actionPrStatus: 'merged',
+            openPrHeads: [{ ...nodes[0], linkedRoot: 'T9002' }],
+            historicalBlockers: saved.blockers,
+            leadTransfer: {
+              next: expect.stringContaining('inspect #431 on T9002'),
+              reviewHoldsOn: ['T9001', 'T9002'],
+            },
+          });
+          expect(one.roots[1]?.note).toBe('Separate owner hold');
+          expect((await inspect(true)).prCheck.state).toBe('unavailable');
+          nodes.push({ number: 432, headRefOid: head });
+          const several = await inspect();
+          expect(several).toMatchObject({
+            openPrHeads: [{ ...nodes[0], linkedRoot: 'T9002' }, nodes[1]],
+          });
+          expect(several.leadTransfer.next).not.toContain('inspect #');
+          nodes.pop();
+          nodes[0]!.headRefOid = head;
+          expect((await inspect()).leadTransfer.next).not.toContain('inspect #');
+          nodes[0]!.headRefOid = other;
+          await receipt('T9003');
+          expect((await inspect()).leadTransfer.next).not.toContain('inspect #');
+          nodes.splice(
+            0,
+            1,
+            ...Array.from({ length: 100 }, (_, i) => ({ number: 500 + i, headRefOid: head })),
+          );
+          const large = await inspect();
+          expect(large).toMatchObject({
+            prCheck: { headsOmitted: true, open: 100 },
+            next: 'cleo session board',
+          });
+          expect(large).not.toHaveProperty('openPrHeads');
+          expect(large.roots[0]?.note).toContain(saved.blockers[1]);
+        } finally {
+          gh.mockRestore();
+        }
+      });
+
       it('T15605 recovers a displaced checkpoint and all later objections without authorizing it', async () => {
         const { updateTask } = await import('../../tasks/update.js');
         const { endSession } = await import('../index.js');

@@ -137,6 +137,32 @@ function isLink(v: unknown): v is TaskPrLink {
   );
 }
 
+/** The immutable PR receipts, before selecting only the newest per task. */
+export async function prLinkHistory(
+  projectRoot: string,
+  taskIds?: readonly string[],
+  limit = Number.MAX_SAFE_INTEGER,
+): Promise<Iterable<TaskPrLink>> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
+    ...(taskIds !== undefined ? { taskIds } : {}),
+    actions: [PR_LINK_ACTION],
+    limit,
+  });
+  function* receipts() {
+    for (const row of rows) {
+      let v: unknown;
+      try {
+        v = JSON.parse(row.detailsJson ?? 'null');
+      } catch {
+        continue;
+      }
+      if (isLink(v) && v.taskId === row.taskId) yield v;
+    }
+  }
+  return receipts();
+}
+
 /**
  * The newest stored snapshot of each PR linked to the tasks, by `taskId` then PR number.
  *
@@ -150,21 +176,8 @@ export async function latestPrLinks(
   taskIds?: readonly string[],
   limit = Number.MAX_SAFE_INTEGER,
 ): Promise<TaskPrLink[]> {
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
-    ...(taskIds !== undefined ? { taskIds } : {}),
-    actions: [PR_LINK_ACTION],
-    limit,
-  });
   const newest = new Map<string, TaskPrLink>();
-  for (const row of rows) {
-    let v: unknown;
-    try {
-      v = JSON.parse(row.detailsJson ?? 'null');
-    } catch {
-      continue;
-    }
-    if (!isLink(v) || v.taskId !== row.taskId) continue;
+  for (const v of await prLinkHistory(projectRoot, taskIds, limit)) {
     const key = `${v.taskId}#${v.prNumber}`;
     const seen = newest.get(key);
     if (seen === undefined || v.recordedAt >= seen.recordedAt) newest.set(key, v);

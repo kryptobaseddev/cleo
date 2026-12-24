@@ -3,7 +3,7 @@
  * @task T15426
  */
 import { hash } from 'node:crypto';
-import type { TasksUpdateQueryParams } from '@cleocode/contracts';
+import type { TaskPrLink, TasksUpdateQueryParams } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -144,13 +144,17 @@ async function linkedSource(
   pr: number,
   manifest: string,
   refuse?: (reason: string) => never,
+  receipts?: readonly TaskPrLink[],
+  mergedReceiptId?: string,
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
   if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
-  const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
-  const [link] = links;
-  if (!link) {
+  const links = (receipts ?? (await latestPrLinks(projectRoot, ids))).filter(
+    (row) => row.prNumber === pr,
+  );
+  const [latest] = links;
+  if (!latest) {
     // Only a rejected write needs this diagnostic. Never authorize from a child
     // link or expand the passive reader's bounded root set.
     if (!refuse) return;
@@ -167,6 +171,21 @@ async function linkedSource(
     return refuse?.(
       `Multiple roots have links for this PR: ${links.map((row) => row.taskId).join(', ')}.`,
     );
+  // A refresh appends a new UUID. Only a live-confirmed merge may recover
+  // the original OPEN evidence, on the same unique root and exact revision.
+  // The saved digest below still binds its original CI state and receipt.
+  let link = latest;
+  if (latest.state === 'MERGED' && mergedReceiptId) {
+    const { prLinkHistory } = await import('../tasks/pr-link.js');
+    let original: TaskPrLink | undefined;
+    for (const row of await prLinkHistory(projectRoot, [latest.taskId])) {
+      if (row.id !== mergedReceiptId) continue;
+      if (original || row.prNumber !== pr || row.headSha !== latest.headSha) return;
+      original = row;
+    }
+    if (!original) return;
+    link = original;
+  }
   if (link.state !== 'OPEN') return refuse?.(`The link on ${link.taskId} is ${link.state}.`);
   if (
     !link.headSha ||
@@ -215,6 +234,48 @@ async function linkedSource(
     ciState: link.ciState,
     declaredQueue,
   };
+}
+
+/**
+ * Annotate the complete live set after a merge. A link is evidence for inspection
+ * only. Reuse the checkpoint's root and receipt checks with one shared read.
+ */
+export async function remainingLeadHeads(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  manifest: string,
+  live: LiveHeads,
+  mergedTarget: number,
+) {
+  const ids = [...notes.keys()].filter((id) => id !== continuation);
+  if (
+    !ids.length ||
+    !live.nodes.length ||
+    live.states[mergedTarget] !== 'merged' ||
+    compareLeadQueue(notes, live, undefined, mergedTarget) === 'differs'
+  )
+    return live.nodes;
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const receipts = await latestPrLinks(projectRoot, ids);
+  return Promise.all(
+    live.nodes.map(async (head) => {
+      const source = await linkedSource(
+        projectRoot,
+        continuation,
+        notes,
+        head.number,
+        manifest,
+        undefined,
+        receipts,
+      );
+      const linkedRoot =
+        source?.identity.revisionSha === head.headRefOid
+          ? source.identity.sourceTaskIds[1]
+          : undefined;
+      return { ...head, linkedRoot };
+    }),
+  );
 }
 
 function targetFix(pr?: number) {
@@ -350,8 +411,15 @@ export async function readLeadHandoff(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
+  confirmedMerged?: number,
 ): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
-  const checked = await readCheckpointSource(continuation, notes, projectRoot, manifest);
+  const checked = await readCheckpointSource(
+    continuation,
+    notes,
+    projectRoot,
+    manifest,
+    confirmedMerged,
+  );
   if (!checked.success) return checked;
   const saved = checked.data;
   const conflict = checkpointConflict(
@@ -372,6 +440,7 @@ async function readCheckpointSource(
   notes: ReadonlyMap<string, string>,
   projectRoot: string,
   manifest: string,
+  confirmedMerged?: number,
 ): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
@@ -397,7 +466,16 @@ async function readCheckpointSource(
     });
   }
   if (parsed.data.queueDigest) {
-    const source = await linkedSource(projectRoot, continuation, notes, saved.prNumber, manifest);
+    const source = await linkedSource(
+      projectRoot,
+      continuation,
+      notes,
+      saved.prNumber,
+      manifest,
+      undefined,
+      undefined,
+      saved.prNumber === confirmedMerged ? saved.receiptId : undefined,
+    );
     if (
       lead === continuation &&
       source &&
@@ -661,6 +739,7 @@ export function compareLeadQueue(
   notes: ReadonlyMap<string, string>,
   live: LiveHeads,
   verifiedContinuation?: string,
+  mergedTarget?: number,
 ): 'unknown' | 'differs' | 'matches' {
   let saved: z.infer<typeof queueNote> | undefined;
   for (const note of notes.values()) {
@@ -680,7 +759,10 @@ export function compareLeadQueue(
       : 'differs';
   }
   const heads = new Map(saved.openPRs.map((pr) => [pr.number, pr.head]));
-  if (heads.size !== saved.openPRs.length) return 'unknown';
+  if (heads.size !== saved.openPRs.length) return mergedTarget ? 'differs' : 'unknown';
+  // Compare the remainder only for a passive inspection hint. The board
+  // still reports drift against the full saved queue.
+  if (mergedTarget !== undefined && !heads.delete(mergedTarget)) return 'differs';
   return heads.size === live.nodes.length &&
     live.nodes.every((pr) => heads.get(pr.number) === pr.headRefOid)
     ? 'matches'
