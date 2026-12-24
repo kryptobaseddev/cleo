@@ -499,11 +499,13 @@ export async function bindGlobalDomain<TDb>(
  * @param domain - Stable domain id.
  * @param dbPath - Absolute path to a global-scope `cleo.db`.
  * @param establish - See {@link bindProjectDomain}.
+ * @param atHead - See {@link bindProjectDomain}.
  */
 export async function bindGlobalDomainAtPath<TDb>(
   domain: string,
   dbPath: string,
   establish: (native: DatabaseSync, store: GlobalStore) => TDb | Promise<TDb>,
+  atHead?: DomainSchemaAtHead,
 ): Promise<DomainBinding<TDb, GlobalStore>> {
   const normalized = resolve(dbPath);
   const row = await bindLive(
@@ -512,6 +514,7 @@ export async function bindGlobalDomainAtPath<TDb>(
     normalized,
     () => getCleoRuntime().openGlobalAt(normalized),
     establish,
+    atHead,
   );
   return row as DomainBinding<TDb, GlobalStore>;
 }
