@@ -57,6 +57,7 @@ import type {
 import type {
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
+  ResumeLeadHolds,
   ResumeLeadOmission,
   ResumeLeadView,
   ResumeProjectAnchorReference,
@@ -432,6 +433,7 @@ async function readProjectAnchors(
   db: DatabaseSync,
   now: string,
   leadPages?: Map<string, LeadPage | null>,
+  found?: { holds?: ResumeLeadHolds },
 ): Promise<ResumeProjectAnchors> {
   const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
@@ -490,7 +492,8 @@ async function readProjectAnchors(
     if (anchors.source.kind === 'task') linkIds.add(anchors.source.id);
     let links: Promise<LinkedPr[]> | undefined;
     let preview: ResumeIntentEntry | undefined;
-    const { latestTaskNote, INTENT_TEXT_MAX } = await import('./resume-intent.js');
+    const histories = new Map<string, string>();
+    const { latestTaskNote, isoOf, INTENT_TEXT_MAX } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
       reference: ResumeProjectAnchorReference,
@@ -523,32 +526,48 @@ async function readProjectAnchors(
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
             const history = textOrNull(row, 'anchor_notes');
-            const note = latestTaskNote(history, Boolean(leadPages) && taskId === continuationId);
+            // A closed root's notes are history, never a hold on the next action.
+            if (history && (taskId === continuationId || textOrNull(row, 'state')))
+              histories.set(taskId, history);
+            const saved = taskId === continuationId ? await savedHandoff(taskId, history) : null;
+            const note = latestTaskNote(history, saved?.noteNumber);
+            // Later notes never displace a saved handoff, even blank or oversized ones.
+            const checkpoint = note?.checkpoint;
             // A root with no history is normal. A nonempty history that cannot
             // supply a readable page must never look like a complete snapshot.
-            if (history !== null && !note?.entry.text && !/^\s*\[\s*\]\s*$/.test(history))
+            if (
+              history !== null &&
+              !note?.entry.text &&
+              !checkpoint &&
+              !/^\s*\[\s*\]\s*$/.test(history)
+            )
               pages.set(taskId, null);
-            if (note?.entry.text) {
+            if (note && (note.entry.text || checkpoint)) {
               const { beforeNote, total } = note;
               // Only compare exact UTC stamps from the same pinned pages. Date.parse
               // can normalize impossible calendar dates into a different month.
-              const at = note.entry.at;
+              // A saved handoff keeps its own time, so later notes on other roots still show.
+              const source = checkpoint ?? note.last;
+              const at = checkpoint
+                ? isoOf(/^(\S+ \S+) UTC: /.exec(checkpoint)?.[1])
+                : note.entry.at;
               if (
                 !leadPages &&
                 at &&
-                note.last.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
+                source.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
               )
                 noteTimes.set(taskId, at);
               // Reuse the row that produced the selector. A preview must never
               // join a clipped note to another root or requery a newer note.
               pages.set(
                 taskId,
-                !leadPages && Buffer.byteLength(note.last) > 8192
+                !leadPages && Buffer.byteLength(source) > 8192
                   ? null
                   : {
                       beforeNote,
                       total,
                       note: note.last,
+                      checkpoint,
                       checkpointBeforeNote: note.checkpointBeforeNote,
                       prior: note.prior,
                     },
@@ -658,6 +677,8 @@ async function readProjectAnchors(
       ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
       source: await resolveReference(anchors.source),
     };
+    const holds = continuationId ? await handoffHolds(histories, continuationId) : undefined;
+    if (found) found.holds = holds;
     const items = result.roots.flatMap(({ task }) => {
       const read = task && task.id !== continuationId && reads.get(task.id);
       return read ? [read] : [];
@@ -683,20 +704,30 @@ async function readProjectAnchors(
           ? items.map(({ params }) => params.taskId).filter((id) => (noteTimes.get(id) ?? '') > at)
           : [];
         let structured = false;
-        if (!leadPages && preview.text.startsWith('{')) {
+        const page = pages.get(taskId);
+        if (!leadPages && (page?.checkpoint || preview.text.startsWith('{'))) {
           const { leadCheckpointPreview } = await import('./resume-lead.js');
           const checkpoint = await leadCheckpointPreview(
             projectRoot,
             taskId,
-            pages.get(taskId)?.note,
+            page?.checkpoint ?? page?.note,
             openLeadSources(result, pages),
             INTENT_TEXT_MAX,
+            holds,
           );
           if (checkpoint) {
             // A withheld page can only produce the large-note warning.
             // Its opening brace provides no evidence of a typed checkpoint.
-            structured = pages.get(taskId) != null;
-            preview = { ...preview, ...checkpoint };
+            structured = page != null;
+            const later = page?.checkpointBeforeNote && {
+              at: at ?? null,
+              laterNote: {
+                count: page.beforeNote - page.checkpointBeforeNote,
+                at: preview.at,
+                text: preview.text,
+              },
+            };
+            preview = { ...preview, ...checkpoint, ...later };
           }
         }
         let latestNote = {
@@ -735,6 +766,8 @@ type LeadPage = {
   beforeNote: number;
   total: number;
   note: string;
+  /** The saved handoff's note when later notes follow it. */
+  checkpoint?: string;
   checkpointBeforeNote?: number;
   prior?: unknown[];
 };
@@ -752,14 +785,18 @@ function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, Lea
   )
     return;
   const notes = new Map<string, string>();
+  /** How many notes each open root held in this read: the order of a later note on it. */
+  const totals: Record<string, number> = {};
   for (const root of [...a.roots, a.continuation]) {
     const task = root.task;
     if (root.status !== 'resolved' || !task) return;
     const page = pages.get(task.id);
     if (page === null || page?.beforeNote !== page?.total) return;
-    if (task.stateClass) notes.set(task.id, page?.note ?? '');
+    if (!task.stateClass) continue;
+    notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
+    if (task.id !== a.continuation.task.id) totals[task.id] = page?.total ?? 0;
   }
-  return { notes, manifest: a.sha256 };
+  return { notes, manifest: a.sha256, totals };
 }
 
 /** Capture a checkpoint on the declared continuation, bound to separate project evidence. */
@@ -804,6 +841,7 @@ export async function prepareLeadCheckpoint(
     sources.notes,
     sources.manifest,
     input,
+    sources.totals,
     input.checkpointPr === undefined ? undefined : refuse,
   );
 }
@@ -846,7 +884,9 @@ export async function readResumeLead(
   }
   // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
   const limit = ceiling - 144;
-  for (const entry of [checkpointAge, { ...age, recovery: { read: recovery.read } }]) {
+  const pointer = { ...age, recovery: { read: recovery.read } };
+  // A held action is never followed, so the preview does not repeat it.
+  for (const entry of board.handoffState === 'held' ? [pointer] : [checkpointAge, pointer]) {
     const placed = { ...board, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
   }
@@ -990,10 +1030,13 @@ async function projectLeadSnapshot(
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
     await import('./resume-lead.js');
-  const a = await readProjectAnchors(projectRoot, db, now, pages);
+  const found: { holds?: ResumeLeadHolds } = {};
+  const a = await readProjectAnchors(projectRoot, db, now, pages, found);
+  const { holds } = found;
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
-  const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
+  const lead = continuation ? pages.get(continuation) : undefined;
+  const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
   const [observation, live] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
@@ -1068,18 +1111,14 @@ async function projectLeadSnapshot(
     ];
   });
   const history = roots[0]?.history;
-  if (history && live && prCheck.state === 'live') {
-    // Newer instructions invalidate the action, independently of queue drift.
-    // Compare before fitting the result so the true status is budgeted.
-    const sources = openLeadSources(a, pages);
-    if (sources) prCheck.savedQueue = compareLeadQueue(sources.notes, live);
-  }
   const verifiedLive =
     incumbent.state === 'live' &&
     incumbent.liveness?.authoritative &&
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
   const result = {
+    // A HOLD or STOP outranks the saved action, whatever its evidence says.
+    ...(holds && { holds: { ...holds } }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -1089,22 +1128,26 @@ async function projectLeadSnapshot(
         : unchecked
           ? 'You cannot assume the lead role. AgentMBX was unchecked.'
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
-      next: 'Unverified. See roots[].note.',
+      next: holds
+        ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
+        : 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     authority: 'evidence-only' as const,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadCheckpoint>(
       'E_VALIDATION',
-      history
-        ? `Checkpoint is historical. Invalidated by newer notes on ${history.params.taskId} after note ${history.checkpointBeforeNote}. Review all later instructions and holds.`
-        : 'Incomplete evidence.',
+      holds ? 'Held by a STOP or HOLD note.' : 'Incomplete evidence.',
       {
-        fix: history
-          ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
-          : 'Refresh and verify all lead sources.',
+        fix: holds
+          ? 'Resolve every hold, then save a new checkpoint or use --retire-handoff.'
+          : history
+            ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
+            : 'Refresh and verify all lead sources.',
       },
     ),
+    // The saved action still shows when its evidence changed. Verify it before acting.
+    handoffState: (holds && 'held') as 'current' | 'drifted' | 'held' | undefined,
     projectId,
     anchors: a.status,
     source: a.source?.status,
@@ -1138,9 +1181,48 @@ async function projectLeadSnapshot(
     for (const row of roots) row.title = undefined;
     return true;
   };
+  // The total stays exact when an older quote does not fit.
+  while (result.holds && result.holds.notes.length > 1 && !fits(result))
+    result.holds.notes = result.holds.notes.slice(0, -1);
+  // Later notes on the continuation never displace its handoff. Show them all when they
+  // fit, else the newest, else only their page. A refused handoff keeps its source note.
+  const laterViews = (refused: boolean): (typeof roots)[] => {
+    const [first, ...rest] = roots;
+    const page = history && pages.get(history.params.taskId);
+    if (!first || !history || !page || page.note.length > limit) return [roots];
+    const newest = { ...first, withheld: undefined, note: page.note };
+    const prior = page.prior;
+    const whole = prior?.every(
+      (item): item is string =>
+        typeof item === 'string' && item.length <= limit && item.trim().length > 0,
+    )
+      ? {
+          ...newest,
+          history: {
+            ...history,
+            historicalCheckpoint: refused ? prior[0] : undefined,
+            interveningNotes: prior.slice(1),
+          },
+        }
+      : newest;
+    // A refused action outranks later notes that do not fit beside it.
+    const source = refused
+      ? [newest, first].map((row) => ({
+          ...row,
+          history: { ...history, historicalCheckpoint: page.checkpoint },
+        }))
+      : [];
+    return [whole, ...source, newest, first].map((row) => [row, ...rest]);
+  };
+  const showLater = () => {
+    for (const view of history ? laterViews(true) : []) {
+      roots.splice(0, roots.length, ...view);
+      if (fitNotes()) return;
+    }
+  };
   fitNotes();
   for (const row of roots) {
-    if (!row.withheld) continue;
+    if (!row.withheld || (history && row === roots[0])) continue;
     const page = pages.get(row.id);
     if (!page || page.note.length > limit) continue;
     row.note = page.note;
@@ -1153,12 +1235,13 @@ async function projectLeadSnapshot(
   // Without a usable checkpoint any visible or withheld source can carry a hold.
   // Preserve every note and selector before repeating IDs in the guidance.
   const incomplete = () => {
+    showLater();
     const review = roots.filter((row) => row.note || row.withheld || pages.get(row.id) === null);
     if (review.length) {
       result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
       if (!fitNotes()) {
         result.leadTransfer.reviewHoldsOn = undefined;
-        result.leadTransfer.next = 'Review all roots for holds.';
+        if (!holds) result.leadTransfer.next = 'Review all roots for holds.';
       }
     }
     return result;
@@ -1176,30 +1259,6 @@ async function projectLeadSnapshot(
     }
     return refused;
   };
-  // A displaced checkpoint can never seed a cursor or action. Still report
-  // exact live heads when they fit, even when the newest note was withheld.
-  if (history) {
-    const refused = incomplete();
-    // The latest instruction is already on the root. All preceding entries fit
-    // as one unit or remain available through the pinned page. No partial holds.
-    const prior = pages.get(history.params.taskId)?.prior;
-    if (
-      roots[0]?.note &&
-      prior?.length &&
-      prior.every(
-        (item): item is string =>
-          typeof item === 'string' && item.length <= limit && item.trim().length > 0,
-      )
-    ) {
-      history.historicalCheckpoint = prior[0];
-      history.interveningNotes = prior.slice(1);
-      if (!fitNotes()) {
-        history.historicalCheckpoint = undefined;
-        history.interveningNotes = undefined;
-      }
-    }
-    return listIfFits(refused);
-  }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
@@ -1216,7 +1275,7 @@ async function projectLeadSnapshot(
     roots.some(
       (row) =>
         row.status !== 'resolved' ||
-        row.withheld ||
+        (row.withheld && !(history && row === roots[0])) ||
         pages.get(row.id) === null ||
         row.beforeNote !== row.total,
     )
@@ -1253,15 +1312,17 @@ async function projectLeadSnapshot(
   for (const { task } of items) {
     if (!task?.stateClass) continue;
     const page = pages.get(task.id);
-    notes.set(task.id, page?.note ?? '');
+    notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
   }
-  const { unboundQueue, ...typed } = await readLeadHandoff(
+  const { unboundQueue, drifted, ...typed } = await readLeadHandoff(
     continuation,
     notes,
     projectRoot,
     a.sha256,
     result.actionPrStatus === 'merged' && prCheck.state === 'live' ? target : undefined,
   );
+  if (!holds && (typed.success || drifted))
+    result.handoffState = typed.success ? 'current' : 'drifted';
   if (live && prCheck.state === 'live') {
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
@@ -1275,14 +1336,19 @@ async function projectLeadSnapshot(
     const covered: readonly string[] = handoff.success ? handoff.data.sourceTaskIds : [];
     const reviewHoldsOn = visibleRoots
       .filter(
-        ({ id, note }) =>
-          note &&
-          (id === unboundQueue || (separateSource && id === sourceId) || !covered.includes(id)),
+        ({ id, note, history: later }) =>
+          later ||
+          (note &&
+            (id === unboundQueue || (separateSource && id === sourceId) || !covered.includes(id))),
       )
       .map(({ id }) => id);
     projected.leadTransfer = {
       ...result.leadTransfer,
-      next: handoff.success ? 'Quote action and every blocker.' : result.leadTransfer.next,
+      next: !handoff.success
+        ? result.leadTransfer.next
+        : history
+          ? `Quote action and every blocker. Then review ${history.params.beforeNote - history.checkpointBeforeNote} later note(s) on ${history.params.taskId} for holds (roots[0].history.params pages them).`
+          : 'Quote action and every blocker.',
       reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
     };
     if (listed && prCheck.state === 'live')
@@ -1311,7 +1377,11 @@ async function projectLeadSnapshot(
       visible.map((r) => r.task?.status),
       { ...projected, incumbent: role },
     ]);
-    const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
+    // Never let a reader reuse a board that left a later note out.
+    const partial = visibleRoots.some(
+      (row) => row.withheld || (row.history && !row.history.interveningNotes),
+    );
+    const recheckCursor = partial ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
@@ -1341,6 +1411,10 @@ async function projectLeadSnapshot(
     const board = bind(handoff, visibleRoots);
     return fits(board) ? hint(board) : null;
   };
+  if (holds) {
+    showLater();
+    return fit(result.handoff) ?? incomplete();
+  }
   if (live && typed.success) {
     const saved = typed.data;
     const task = 'kind' in saved;
@@ -1351,6 +1425,7 @@ async function projectLeadSnapshot(
             (pr) => pr.number === saved.prNumber && pr.headRefOid === saved.revisionSha,
           )
     ) {
+      result.handoffState = 'drifted';
       // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
       result.handoff = engineError(
         'E_VALIDATION',
@@ -1409,8 +1484,22 @@ async function projectLeadSnapshot(
           fix: 'Reconcile the live PR queue and holds before saving a new action.',
         },
       );
+      result.handoffState = 'drifted';
+      showLater();
       return fit(conflict) ?? incomplete();
     }
+  }
+  if (history) {
+    for (const view of typed.success ? laterViews(false) : []) {
+      const board =
+        fit(typed, view) ??
+        fit(
+          typed,
+          view.map((row) => ({ ...row, title: undefined })),
+        );
+      if (board) return board;
+    }
+    showLater();
   }
   const complete = fit(typed);
   // Prefer an exact reference for compact reads. On ordinary reads use
@@ -1429,7 +1518,9 @@ async function projectLeadSnapshot(
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
       ((compact && suffix === '}') ||
-        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?\}$/.test(suffix)) &&
+        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?(?:,"rootNotes":\{[^{}]*\})?\}$/.test(
+          suffix,
+        )) &&
       !more.length
     ) {
       const shared = [
@@ -1463,6 +1554,59 @@ async function projectLeadSnapshot(
   );
 }
 
+/** A stored note list, or null when it cannot be read. */
+function parseNotes(json: string | null | undefined): unknown[] | null {
+  try {
+    const notes: unknown = JSON.parse(json ?? '[]');
+    return Array.isArray(notes) ? notes : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The typed handoff in force on a task. Loads the lead reader only when one may exist. */
+async function savedHandoff(taskId: string, history: string | null | undefined) {
+  if (!history?.includes('leadHandoff')) return null;
+  const { newestLeadHandoff } = await import('./resume-lead.js');
+  return newestLeadHandoff(taskId, parseNotes(history) ?? []);
+}
+
+/** Quoted holds per read. The total is always reported, so an unquoted one is never silent. */
+const HOLDS_MAX = 3;
+
+/**
+ * The {@link rootHolds} that outrank the saved handoff: saved in it, or written after it on
+ * any open root. Plain notes never clear one. A new handoff or a retirement does (T15639).
+ */
+async function handoffHolds(
+  histories: ReadonlyMap<string, string>,
+  continuation: string,
+): Promise<ResumeLeadHolds | undefined> {
+  const found = await savedHandoff(continuation, histories.get(continuation));
+  if (!found) return;
+  const { isoOf, holdQuote } = await import('./resume-intent.js');
+  const savedAt = splitNote(found.note, isoOf).at;
+  const notes = new Map([...histories].map(([id, json]) => [id, parseNotes(json) ?? []]));
+  const holds = (await rootHolds(notes)).holds.filter(({ taskId, noteNumber, at }) => {
+    if (taskId === continuation) return true;
+    // Notes are append-only, so the count recorded at the save orders another root exactly.
+    const seen = found.rootNotes?.[taskId];
+    if (seen !== undefined && seen <= (notes.get(taskId)?.length ?? 0)) return noteNumber > seen;
+    // Without a count only stamps order the roots. The same second may be later, so it holds.
+    return !!at && !!savedAt && at >= savedAt;
+  });
+  if (!holds.length) return;
+  return {
+    total: holds.length,
+    notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold }) => ({
+      taskId,
+      at,
+      beforeNote: noteNumber,
+      text: holdQuote(hold),
+    })),
+  };
+}
+
 /** Every stored note of these tasks, oldest first. An unreadable list is absent: the view names that root. */
 function storedNotes(db: DatabaseSync, ids: readonly string[]): Map<string, unknown[]> {
   const found = new Map<string, unknown[]>();
@@ -1470,12 +1614,8 @@ function storedNotes(db: DatabaseSync, ids: readonly string[]): Map<string, unkn
     .prepare(`SELECT id, notes_json FROM tasks_tasks WHERE id IN (${marks(ids.length)})`)
     .all(...ids);
   for (const row of rows) {
-    try {
-      const notes: unknown = JSON.parse(textOrNull(row, 'notes_json') ?? '[]');
-      if (Array.isArray(notes)) found.set(text(row, 'id'), notes);
-    } catch {
-      // Left absent.
-    }
+    const notes = parseNotes(textOrNull(row, 'notes_json'));
+    if (notes) found.set(text(row, 'id'), notes);
   }
   return found;
 }
@@ -1489,7 +1629,8 @@ function splitNote(note: string, isoOf: (stamp?: string) => string | null) {
 /**
  * Every STOP or HOLD on the declared roots, newest first (T15646). A valid typed
  * checkpoint replaces the holds before it on its own root: those are `retired`, as note
- * numbers, never dropped. Nothing else retires a task note yet, so an older hold on any
+ * numbers, never dropped. A hold saved in the checkpoint itself, as its action or a
+ * blocker, stands (T15639). Nothing else retires a task note yet, so an older hold on any
  * other root still stands.
  */
 async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
@@ -1500,15 +1641,22 @@ async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
   const holds: (LeadHoldSource & { taskId: string; noteNumber: number })[] = [];
   const retired = new Map<string, number[]>();
   for (const [taskId, all] of notes) {
-    const checkpoint = newestLeadHandoff(taskId, all)?.noteNumber ?? 0;
+    const found = newestLeadHandoff(taskId, all);
+    const checkpoint = found?.noteNumber ?? 0;
     const replaced: number[] = [];
     for (const [index, note] of all.entries()) {
       if (typeof note !== 'string') continue;
       const { at, text: body } = splitNote(note, isoOf);
-      if (!isSessionHold(body)) continue;
       const noteNumber = index + 1;
-      if (noteNumber < checkpoint) replaced.push(noteNumber);
-      else holds.push({ taskId, noteNumber, at, text: body });
+      // Read the checkpoint's own fields, never its JSON as prose.
+      const texts =
+        found && noteNumber === checkpoint
+          ? [found.saved.savedNextAction, ...found.saved.blockers]
+          : [body];
+      for (const hold of texts.filter(isSessionHold)) {
+        if (noteNumber < checkpoint) replaced.push(noteNumber);
+        else holds.push({ taskId, noteNumber, at, text: hold });
+      }
     }
     retired.set(taskId, replaced);
   }
@@ -1709,10 +1857,8 @@ async function leadResumeView(
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
         !superseded && withheld.length && `Notes too long to check: ${withheld.join(', ')}.`,
-        // The board stops at the newest note shaped like a handoff, valid or not.
-        ...(superseded && newest?.checkpointBeforeNote !== savedAt
-          ? [`Newer notes follow the last valid handoff, note ${savedAt} on ${continuation}.`]
-          : [handoff.error.message, handoff.error.fix]),
+        handoff.error.message,
+        handoff.error.fix,
       ]
         .filter(Boolean)
         .join(' ');
@@ -1742,8 +1888,7 @@ async function leadResumeView(
             pr: {
               number: saved.prNumber,
               head: saved.revisionSha,
-              // The board reads the live state of the newest note's target only.
-              state: superseded ? ('unknown' as const) : board.actionPrStatus,
+              state: board.actionPrStatus,
             },
           }),
     },

@@ -1660,6 +1660,8 @@ export interface TasksUpdateQueryParams {
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
   checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note always keeps it. */
+  retireHandoff?: boolean;
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -2846,6 +2848,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     checkpointPr: { type: 'integer', minimum: 1 },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
+    retireHandoff: { type: 'boolean' },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },

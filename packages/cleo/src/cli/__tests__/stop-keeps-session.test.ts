@@ -46,6 +46,11 @@ describe('a turn end keeps the bound session (T13962)', () => {
 
   beforeEach(async () => {
     for (const name of IDENTITY_ENV_VARS) vi.stubEnv(name, undefined);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    // No ancestry: the harness that runs this suite must not decide whose id
+    // the fixture carries (T15661).
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     project = await mkdtemp(join(tmpdir(), 'cleo-t13962-'));
@@ -62,6 +67,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     try {
       const { closeAllDatabases } = await import('@cleocode/core/store/sqlite.js');
       await closeAllDatabases();
@@ -124,7 +130,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
       state: 'live',
       evidence: null,
       head: {
-        agent: 'the-lead',
+        agent: 't15649-terminal-lead',
         host: 'box',
         kind: 'owner',
         authority: 'owner',

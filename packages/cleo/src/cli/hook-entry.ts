@@ -1406,7 +1406,8 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
 
 /**
  * `cleo hook session-end` (T13913): the provider's real session-end event
- * ends the CLEO session, bounded and detached. Always exits 0.
+ * ends the CLEO session, bounded and detached. Exits 2 when the end is not
+ * confirmed: Claude Code shows a SessionEnd hook's stderr to the user then.
  */
 async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./stop-dispatch-entry.js');
@@ -1414,8 +1415,7 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
-  await entry.sessionEndHook((line) => io.writeStderr(line));
-  return 0;
+  return (await entry.sessionEndHook((line) => io.writeStderr(line))) ? 0 : 2;
 }
 
 /**

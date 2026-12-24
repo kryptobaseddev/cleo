@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.16.0
+  version: 1.17.0
   tier: core
   install: harness
   covers:
@@ -32,6 +32,10 @@ and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
+When you end your own session, `cleo session end` must return `ended: true`.
+An error names the `failedStep` and leaves you the active lead with your claims;
+follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
+
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
@@ -42,7 +46,9 @@ Only the verified project lead (the `board --lead` incumbent) writes the checkpo
 lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
 session ended or its process is proven dead: `transfer` records from, to, reason and time,
 and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
-or unproven holder refuses, and the refused note stays in your own session's notes.
+or unproven holder keeps the seat. A checkpoint note is always saved on its task; one from
+an unverified author carries `unverified: true` and warns `W_LEAD_SEAT_UNVERIFIED`. A session
+started inside another live session's harness is its child, so an Agent-tool worker is never the lead.
 `dirty: true` means a later change is not saved yet; the next turn end saves it.
 
 Orca lead admission records the verified owner terminal and guarded shell PID

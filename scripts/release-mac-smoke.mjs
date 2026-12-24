@@ -56,7 +56,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, loadavg, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -75,7 +75,8 @@ const STORE_FAILURE =
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
- * returns a failure message or null; `okExits` defaults to `[0]`.
+ * returns a failure message or null; `okExits` defaults to `[0]`. A step that
+ * succeeds but takes longer than `budgetMs` fails, with its real time recorded.
  *
  * @typedef {{
  *   argv: string[],
@@ -83,6 +84,7 @@ const STORE_FAILURE =
  *   check?: (envelope: {data?: object}) => string|null,
  *   okExits?: number[],
  *   timeoutMs?: number,
+ *   budgetMs?: number,
  * }} SmokeStep
  */
 
@@ -96,9 +98,11 @@ const STORE_FAILURE =
  */
 export const SMOKE_STEPS = Object.freeze([
   { argv: ['--version'], save: { cliVersion: 'data.version' } },
-  // The first store open snapshots, seals and migrates the whole copy: 60 s
-  // measured on the 2.9 GB store at load average 18 (T15548), so 3x that.
-  { argv: ['session', 'status'], timeoutMs: 180_000 },
+  // The first store open snapshots the copy, seals its backlog and migrates it.
+  // The budget is the regression check of T15691 (196 s before it, 14 s after),
+  // with room for a loaded Mac; the longer timeout only lets a slow open
+  // finish, so the receipt shows its time and the load it ran under.
+  { argv: ['session', 'status'], timeoutMs: 180_000, budgetMs: 60_000 },
   { argv: ['briefing'] },
   { argv: ['current'] },
   { argv: ['next'] },
@@ -342,7 +346,8 @@ function parseEnvelope(stdout) {
  * stderr under `out`.
  *
  * @param {{cli: string, env: NodeJS.ProcessEnv, cwd: string, out: string, steps?: readonly SmokeStep[]}} opts
- * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number}>}}
+ * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number}>}}
+ *   `load` is the one-minute load average when the step started.
  */
 export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
   mkdirSync(out, { recursive: true });
@@ -363,6 +368,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       console.error(`FAIL cleo ${argv.join(' ')} (no ${unbound.join(', ')})`);
       continue;
     }
+    const load = Number(loadavg()[0].toFixed(1));
     const started = Date.now();
     const r = spawnSync(process.execPath, [cli, ...argv], {
       cwd,
@@ -374,6 +380,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const stem = String(i + 1).padStart(2, '0');
     writeFileSync(join(out, `${stem}.stdout`), r.stdout ?? '');
     writeFileSync(join(out, `${stem}.stderr`), r.stderr ?? '');
+    const ms = Date.now() - started;
     const exit = r.status ?? (r.signal ? `signal ${r.signal}` : 'error');
     const envelope = parseEnvelope(r.stdout ?? '');
     let error = null;
@@ -385,6 +392,9 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     else if (envelope?.success === false)
       error = envelope.error?.message ?? 'envelope success:false';
     else if (step.check) error = step.check(envelope ?? {});
+    if (error === null && ms > (step.budgetMs ?? Number.POSITIVE_INFINITY)) {
+      error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget`;
+    }
     if (error === null && envelope) {
       for (const [name, path] of Object.entries(step.save ?? {})) {
         const value = pick(envelope, path);
@@ -397,7 +407,8 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       exit,
       ok: error === null,
       error,
-      ms: Date.now() - started,
+      ms,
+      load,
     });
     console.error(
       `${error === null ? 'ok  ' : 'FAIL'} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,

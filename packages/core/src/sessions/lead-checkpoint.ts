@@ -4,6 +4,7 @@
  * Intent is written in the task mutation's transaction. The first ordinary lead
  * mutation seeds local facts; later refreshes preserve intent. Only the verified
  * project lead takes the seat: when it is empty, or once its holder ended or is proven dead.
+ * Anyone else's checkpoint note is still saved on the task, marked unverified.
  * A transfer is recorded in the checkpoint and keeps the old holder's last one.
  */
 
@@ -16,15 +17,15 @@ import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
+  findHarnessParentSession,
   getSession,
+  isChildSession,
   isSessionProvenGone,
   resolveBoundSessionId,
-  updateSession,
 } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
-import { isChildSession } from './retire-worker-session.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
 export const LEAD_CHECKPOINT_KEY = 'lead_checkpoint';
@@ -389,28 +390,35 @@ export async function readLeadCrashCheckpoint(
   };
 }
 
-/** What {@link leadStanding} proved. `unverifiable`: this machine has no AgentMBX to ask. */
-type LeadStanding = 'lead' | 'not-lead' | 'unverifiable';
-
-async function leadStanding(projectRoot: string, session: Session): Promise<LeadStanding> {
+/** Why the calling session is not the verified project lead, or `null` when it is. */
+async function whyNotLead(projectRoot: string, session: Session): Promise<string | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
-  if (isChildSession(session)) return 'not-lead';
+  if (isChildSession(session))
+    return `it is a child of session ${session.parentSessionId || session.spawnedBySessionId}`;
   const { observeLeadSeat } = await import('./resume-lead.js');
   const { incumbent, held } = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
-  if (held) return 'lead';
-  return incumbent.state === 'unknown' && ['disabled', 'unavailable'].includes(incumbent.reason)
-    ? 'unverifiable'
-    : 'not-lead';
+  if (!held)
+    return incumbent.state === 'unknown'
+      ? `AgentMBX verified no lead (${incumbent.reason})`
+      : 'AgentMBX does not name it as the live lead';
+  // The harness id is proven, but every Agent-tool worker inherits it.
+  const name = session.agentHandle || session.agentIdentifier;
+  const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
+  if (name && name !== lead) return `it runs as ${name}, and the live lead is ${lead}`;
+  // A session started before parents were recorded.
+  const owner = await findHarnessParentSession(projectRoot, session);
+  return owner ? `it shares the harness session of session ${owner.id}` : null;
 }
 
 /**
  * Whether the calling session is the project's lead: the live incumbent that
  * `cleo session board --lead` reports, in its own session. `CLEO_AGENT_ROLE=lead` and a
- * lead record prove nothing here, because an epic lead has both. A worker, a spawned
- * session and a session with a parent are never the project lead.
+ * lead record prove nothing here, because an epic lead has both. A child session, a session
+ * started under another agent's name and one that shares an older live session's harness
+ * are never the project lead, although each carries the lead's harness session id.
  *
  * The one shared project-lead check: reuse it instead of testing the role again.
  *
@@ -421,7 +429,7 @@ async function leadStanding(projectRoot: string, session: Session): Promise<Lead
  * @task T15649
  */
 export async function isLeadSession(projectRoot: string, session: Session): Promise<boolean> {
-  return (await leadStanding(projectRoot, session)) === 'lead';
+  return (await whyNotLead(projectRoot, session)) === null;
 }
 
 /** Decide whether a session may write the checkpoint, and whether that transfers the seat. */
@@ -432,18 +440,22 @@ async function resolveSeat(
   nowMs: number,
 ): Promise<
   | { allowed: true; transfer?: SeatTransfer }
-  | { allowed: false; reason: 'not-lead' | 'unverifiable' | 'seat-held' }
+  | { allowed: false; reason: 'not-lead' | 'seat-held'; why: string }
 > {
   if (stored?.sessionId === session.id) return { allowed: true };
-  const standing = await leadStanding(projectRoot, session);
-  if (standing !== 'lead') return { allowed: false, reason: standing };
+  const why = await whyNotLead(projectRoot, session);
+  if (why) return { allowed: false, reason: 'not-lead', why };
   if (!stored) return { allowed: true };
   const ended =
     stored.phase === 'ended' ||
     (await getSession(stored.sessionId, projectRoot))?.status !== 'active';
   // Unknown liveness keeps the seat: only an ended session or a proven-dead process frees it.
   if (!ended && !(await isSessionProvenGone(stored.sessionId, projectRoot)))
-    return { allowed: false, reason: 'seat-held' };
+    return {
+      allowed: false,
+      reason: 'seat-held',
+      why: `session ${stored.sessionId} still holds the seat, and nothing proves it ended`,
+    };
   return {
     allowed: true,
     transfer: {
@@ -455,39 +467,24 @@ async function resolveSeat(
   };
 }
 
-/** Keep a refused checkpoint note on the caller's own session; `false` when it could not be saved. */
-async function keepRefusedNote(
-  projectRoot: string,
-  session: Session,
-  taskId: string,
-  note: string,
-): Promise<boolean> {
-  try {
-    const entry = `Refused lead checkpoint for ${taskId}: ${note}`;
-    const notes = session.notes ?? [];
-    if (notes.includes(entry)) return true;
-    return (await updateSession(session.id, { notes: [...notes, entry] }, projectRoot)) !== null;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Prepare the intent checkpoint committed by the enclosing task transaction.
+ * Prepare the intent checkpoint committed by the enclosing task transaction. It never
+ * refuses the task note: only the seat needs a verified lead.
  *
  * @param projectRoot - Project root.
  * @param taskId - Continuation task receiving the note.
  * @param note - Typed lead checkpoint note.
  * @param nowMs - Clock.
- * @returns The prepared checkpoint, or `null` without an active session or a typed note.
- * @throws {CleoError} When the seat or the size refuses it; the note stays on the caller's session.
+ * @returns The prepared checkpoint; `'unverified'` when the caller may not hold the seat, so
+ *   the note is saved with that mark and the seat stays as it is; `null` when there is no
+ *   active session or typed note, or the checkpoint could not be built.
  */
 export async function prepareLeadCrashCheckpoint(
   projectRoot: string,
   taskId: string,
   note: string,
   nowMs = Date.now(),
-): Promise<PreparedLeadCheckpoint | null> {
+): Promise<PreparedLeadCheckpoint | 'unverified' | null> {
   const sessionId = await resolveBoundSessionId(projectRoot);
   const session = sessionId ? await getSession(sessionId, projectRoot) : null;
   if (!sessionId || session?.status !== 'active') return null;
@@ -498,38 +495,13 @@ export async function prepareLeadCrashCheckpoint(
   const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
   try {
     const seat = await resolveSeat(projectRoot, stored, session, nowMs);
-    // Without AgentMBX nobody can prove the lead. The task note still saves, as it did
-    // before checkpoints, and the empty seat stays empty.
-    if (!seat.allowed && seat.reason === 'unverifiable' && !stored) {
+    if (!seat.allowed) {
       pushWarning({
         // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message:
-          'No crash checkpoint was saved: AgentMBX is unavailable, so the project lead cannot be verified. Your note is saved on the task.',
+        message: `Your note is saved on ${taskId}, marked unverified. Session ${sessionId} did not take the lead checkpoint seat: ${seat.why}. Run cleo session board --lead to see the incumbent.`,
       });
-      return null;
-    }
-    if (!seat.allowed) {
-      const holder = stored?.sessionId ?? null;
-      // @sync-invariant none:local-only Only a lead session writes the checkpoint, and never over a live holder.
-      throw new CleoError(
-        ExitCode.SESSION_UNBOUND,
-        seat.reason === 'seat-held'
-          ? `Session ${holder} still holds the lead checkpoint seat, and nothing proves it ended.`
-          : `Session ${sessionId} is not the verified project lead, so it cannot take the lead checkpoint seat.`,
-        {
-          codeName: 'E_LEAD_SEAT_REQUIRED',
-          fix:
-            seat.reason === 'seat-held'
-              ? `Run cleo session board --lead to verify the incumbent. The next lead can save once session ${holder} has ended or its process is gone.`
-              : 'Run cleo session board --lead to verify the incumbent, and save the checkpoint from that lead session.',
-          details: {
-            field: 'lead_checkpoint',
-            holderSessionId: holder,
-            callerSessionId: sessionId,
-          },
-        },
-      );
+      return 'unverified';
     }
     const local = await localFacts(projectRoot, stored ?? NO_FACTS);
     const transfer = seat.transfer ?? stored?.transfer;
@@ -561,20 +533,13 @@ export async function prepareLeadCrashCheckpoint(
       }),
     };
   } catch (error) {
-    if (!(error instanceof CleoError)) throw error;
-    const kept = await keepRefusedNote(projectRoot, session, taskId, note);
-    // @sync-invariant none:local-only The same refusal, now naming where the refused note was kept.
-    throw new CleoError(error.code, error.message, {
-      ...(error.codeName && { codeName: error.codeName }),
-      fix: kept
-        ? `${error.fix} Your note is kept: cleo session show ${sessionId} --field /data/notes`
-        : `${error.fix} Your note is in this error's details.`,
-      details: {
-        field: 'lead_checkpoint',
-        ...error.details,
-        ...(kept ? { noteKeptIn: sessionId } : { note }),
-      },
+    // The crash copy is an extra: whatever stops it must not cost the task note.
+    pushWarning({
+      // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
+      code: 'W_LEAD_CHECKPOINT_SKIPPED',
+      message: `Your note is saved on ${taskId}, but no crash checkpoint: ${error instanceof Error ? error.message : String(error)}`,
     });
+    return null;
   }
 }
 
