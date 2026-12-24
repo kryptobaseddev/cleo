@@ -71,7 +71,12 @@ if (snapshot) {
     }
   }, 60_000);
 
-  it('reaps the active CLI and store when only the rehearsal parent is killed', async () => {
+  it.each([
+    'parent',
+    'guard',
+    'worker',
+    'guard and parent',
+  ])('reaps the active CLI and store after killing the %s', async (target) => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'lead-parent-kill-')));
     const parent = fork(
       new URL('../lead-recovery-rehearsal.mjs', import.meta.url),
@@ -114,8 +119,17 @@ if (snapshot) {
       expect(copy).toBeTruthy();
       const root = join(base, copy, '..');
       expect(existsSync(join(root, 'clean', 'copy', '.cleo', 'cleo.db'))).toBe(true);
-      parent.kill('SIGKILL');
-      expect((await exited)[1]).toBe('SIGKILL');
+      if (target !== 'parent') {
+        const pid = Number(chain[target === 'worker' ? 1 : 0]);
+        expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+        process.kill(pid, 'SIGKILL');
+      }
+      if (target.includes('parent')) {
+        parent.kill('SIGKILL');
+        expect((await exited)[1]).toBe('SIGKILL');
+      } else {
+        expect((await exited)[0]).toBe(1);
+      }
       await expect
         .poll(() => processes().some((row) => chain.includes(row[0])), { timeout: 30_000 })
         .toBe(false);
