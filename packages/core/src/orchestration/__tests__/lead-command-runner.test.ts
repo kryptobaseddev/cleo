@@ -308,7 +308,9 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       expect(await read()).toEqual({
         held: false,
         calls: 1,
-        warnings: label(`If this is the lead, run 'cleo session end --session ${parentSessionId}'.`),
+        warnings: label(
+          `If this is the lead, run 'cleo session end --session ${parentSessionId}'.`,
+        ),
       });
       await db.accessor.upsertSingleSession({ ...child, agentHandle: 'worker-1' });
       expect(await read()).toEqual({ held: false, calls: 1, warnings: undefined });

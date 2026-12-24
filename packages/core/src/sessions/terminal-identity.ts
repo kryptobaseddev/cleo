@@ -56,11 +56,7 @@ import { uptime } from 'node:os';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
-import {
-  boundedExecOptions,
-  getCleoStateDir,
-  readDeclaredProjectIdentity,
-} from '@cleocode/paths';
+import { boundedExecOptions, getCleoStateDir, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 
