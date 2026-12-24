@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.53.0
+  version: 2.55.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-23
+  lastReviewed: 2026-12-24
   stability: stable
 ---
 
@@ -125,7 +125,7 @@ Code-graph answers (`cleo nexus impact`, `context`, `full-context`, `why`, `sear
 
 Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
 
-Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save steps in order. Keep steps within 500 characters and check `nextActionTruncation` on the receipt. On resume, read `continuation.nextActions` for the sequence. New handoffs use the first nonblank step as the `nextAction` hint. Older hints may show the last step.
+Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save ordered steps. Check `nextActionTruncation` for cuts over 500 characters. Read `continuation.nextActions` and `continuation.blockers` in `cleo session handoff` for the latest end or `cleo session show <id> --include debrief --full` for a specific writer. The `nextAction` hint may show only one step. Use up to 50 distinct items per list. Other fields over 500 characters fail before end. Keep `--stale` separate. For task notes, repeat `--note` on `cleo update` or pass a JSON `notes` array to append a batch in order. A linked checkpoint takes one action. On `E_EXPORT_FAILED`, the end already succeeded. Read the recorded session instead of repeating the end.
 
 `cleo session start` binds the calling agent process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …), pane (`TMUX_PANE`, …), tab (`TERM_SESSION_ID`, …), CI job (`GITHUB_RUN_ID`+`GITHUB_RUN_ATTEMPT`+`GITHUB_JOB`, `CI_JOB_ID`) or ssh login tty (`SSH_TTY`+`SSH_CONNECTION`).
 With no provider key it also walks the process tree (T12864): a known single-agent harness (Kimi, aider, amp, cursor-agent, … — past its per-call `bash -c` shells) or an interactive / script shell becomes the identity, so `session start` then `cleo start` in separate `bash -c` calls share one session; a harness below a human's tab / pane, an ssh login or a CI job gets its own, more specific key, so it must run `cleo session start` itself.
@@ -151,7 +151,7 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 | Need | Command |
 |------|---------|
 | Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Only `cleo resume` runs project recovery and may release claims. |
-| End or return | Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Retain each read and repeat its flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Use `cleo briefing --prs` to check saved actions. Verify authority separately. |
+| End or return | Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Reuse only on `unchanged=true`. Repeat the same project and flags with `--cursor <recheckCursor>` to reject changes. With `--prs`, prefer `--cursor <refreshCursor>` if offered. Replace the whole board on change and discard it on error. Use `cleo briefing --prs` to check saved actions. Verify authority separately. |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |

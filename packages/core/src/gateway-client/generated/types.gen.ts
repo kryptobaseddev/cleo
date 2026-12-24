@@ -2005,7 +2005,7 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.
+         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.
          */
         lead?: boolean;
         /**
@@ -5677,7 +5677,7 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;

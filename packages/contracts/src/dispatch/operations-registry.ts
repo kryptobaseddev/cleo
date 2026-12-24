@@ -1260,7 +1260,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
+          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
       },
       {
         name: 'workers',
@@ -3470,7 +3470,12 @@ export const OPERATIONS: OperationDef[] = [
         enum: ['low', 'medium', 'high', 'critical'] as const,
         cli: { flag: 'priority', short: '-p' },
       },
-      { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Append a note or an ordered JSON array of notes. Checkpoints take one note.',
+      },
       {
         name: 'checkpointPr',
         type: 'number',
