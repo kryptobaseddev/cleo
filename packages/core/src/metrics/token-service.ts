@@ -295,7 +295,8 @@ function readOtelTokenUsage(
   };
 }
 
-async function tokenizerCount(
+/** Count text without reading telemetry or storing the payload. Returns null if the tokenizer is unavailable. */
+export async function tokenizerCount(
   text: string,
   provider: string,
   model?: string,

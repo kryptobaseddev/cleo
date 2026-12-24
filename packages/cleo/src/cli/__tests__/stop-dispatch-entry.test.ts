@@ -9,10 +9,19 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
@@ -102,6 +111,7 @@ describe('long goal continuations (T15711)', () => {
     verdict?: string[];
     blocker?: string;
     claim?: boolean;
+    turns?: number;
   };
 
   // Exercise the released tick's own clipping on a disposable goal only.
@@ -113,6 +123,7 @@ describe('long goal continuations (T15711)', () => {
     verdict = ['Review required', 'STOP. Fix the build.'],
     blocker = 'STOP. No release.',
     claim = false,
+    turns = 80,
   }: TickFixture): TickRun {
     const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
     const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
@@ -135,7 +146,7 @@ describe('long goal continuations (T15711)', () => {
       ),
       'plan:',
       ...Array.from({ length: steps }, (_, i) => `  - {id: S${i + 1}, title: Step ${i + 1}}`),
-      'budget: {turns: 80}',
+      `budget: {turns: ${turns}}`,
     ].join('\n');
     writeFileSync(join(dir, 'goal.yaml'), yaml);
     writeFileSync(
@@ -185,28 +196,52 @@ describe('long goal continuations (T15711)', () => {
     return { started: true, status: 0, stdout };
   }
 
+  // Read exactly the path presented to the agent, including any spaces.
+  function readFullGoal(reason: string, original: string) {
+    const paths = [...reason.matchAll(/^Full goal text: (.+)$/gm)];
+    expect(paths).toHaveLength(1);
+    const file = paths[0]![1]!;
+    expect(isAbsolute(file)).toBe(true);
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+    const content = readFileSync(file);
+    expect(content.equals(Buffer.from(original))).toBe(true);
+    return content.toString('utf8');
+  }
+
   async function dispatchTick(fixture: TickFixture) {
-    const { passed, total = 329 } = fixture;
+    const { passed, total = 329, turns = 80 } = fixture;
     const run = realTick(fixture);
     const original: string = JSON.parse(run.stdout).reason;
     expect(original).toContain(`(${passed}/${total} proven)`);
     expect(original).toContain('Criteria omitted: ');
     if (passed < total) expect(original).not.toContain('Criteria omitted: 0 ');
     const holds = original.split('\n').filter((line) => /\b(?:STOP|HOLD)\b/.test(line));
+    const holdText = holds.join('\n');
     const reasons: string[] = [];
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
-      const hooks = { ...d.deps, provider };
+      const hooks = { ...d.deps, provider, stateDir: join(stateDir, 'hook state', provider) };
       const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
-      expect(reason).toContain('Budget: turns 23/80');
+      expect(reason).toContain(`Budget: turns 23/${turns}`);
       expect(reason).toContain(`${passed}/${total} proven`);
       expect(reason).toContain('cleo-goal status --json');
-      expect(reason.endsWith('</goal_status>')).toBe(true);
-      const lines = reason.split('\n');
+      const external = provider === 'codex' && Buffer.byteLength(holdText) > MAX_REASON_CHARS;
+      const omitted = /Omitted: .*(?:Plan|Last progress|HOST VERDICT)/.test(reason);
+      const saved = external || omitted ? readFullGoal(reason, original) : '';
+      if (external) {
+        expect(reply.decision).toBe('block');
+        expect(reason).toContain('STOP');
+        expect(reason).toMatch(/\bS2\b/);
+        expect(reason).not.toContain(fixture.note.slice(0, 100));
+      } else {
+        const inline = reason.replace(/^Full goal text: .+$/m, '').trimEnd();
+        expect(inline.endsWith('</goal_status>')).toBe(true);
+      }
+      const lines = (external ? saved : reason).split('\n');
       for (const hold of holds) expect(lines, provider).toContain(hold);
-      if (holds.join('\n').length <= MAX_REASON_CHARS)
+      if (external || holdText.length <= MAX_REASON_CHARS)
         expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
       reasons.push(reason);
       d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
@@ -223,6 +258,7 @@ describe('long goal continuations (T15711)', () => {
   ])('dispatches the real clipped tick with $passed/329 proven', async ({ passed, note }) => {
     const { reasons } = await dispatchTick({ passed, note });
     for (const reason of reasons) {
+      expect(reason).not.toContain('Full goal text:');
       expect(reason).toContain('Plan: S1 done · S2 active');
       expect(reason).toContain(
         'HOST VERDICT (turn 22):\n  Review required\n  STOP. Fix the build.',
@@ -273,6 +309,14 @@ describe('long goal continuations (T15711)', () => {
     expect(holds).toHaveLength(3);
   });
 
+  it('saves a dense STOP that fits the character cap but exceeds the Codex token cap', async () => {
+    // 2486 UTF-16 units, 6206 UTF-8 bytes and 4962 o200k_base tokens in the note alone.
+    const note = 'STOP. ' + '🧭鏡䷇'.repeat(620);
+    const { original, holds } = await dispatchTick({ passed: 131, note });
+    expect(original.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+    expect(holds).toContain(`Last progress (turn 22): ${note}`);
+  });
+
   it('shortens a 150-step plan before the verdict or any of four distinct holds', async () => {
     const { original, reasons, holds } = await dispatchTick({
       passed: 200,
@@ -297,17 +341,66 @@ describe('long goal continuations (T15711)', () => {
 
   it('retains the entire progress line when only its final word is STOP', async () => {
     const note = 'deploy '.repeat(800) + 'STOP.';
-    const { reasons } = await dispatchTick({ passed: 131, note });
-    for (const reason of reasons) expect(reason).toContain(`Last progress (turn 22): ${note}`);
+    const { holds } = await dispatchTick({ passed: 131, note });
+    expect(holds).toContain(`Last progress (turn 22): ${note}`);
   });
 
-  it('omits oversized progress without a hold instead of issuing a partial action', async () => {
-    const { reasons } = await dispatchTick({ passed: 131, note: 'deploy '.repeat(800) + 'now.' });
+  it.each([80, 23])('restores instructions after saving progress (budget %i)', async (turns) => {
+    const { original, reasons } = await dispatchTick({
+      passed: 131,
+      note: 'deploy '.repeat(800) + 'now.',
+      turns,
+    });
+    const instructions = original.split('\n')[1]!;
+    if (turns === 23) expect(instructions).toContain('Do not start new substantive work');
     for (const reason of reasons) {
       expect(reason).not.toContain('deploy');
       expect(reason).toMatch(/Omitted: .*Last progress/);
       expect(reason).toContain('Plan: S1 done · S2 active');
+      expect(reason.split('\n')).toContain(instructions);
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
     }
+  });
+
+  it.each(['now.', 'STOP.'])('blocks if progress ending in %s cannot be saved', async (ending) => {
+    const run = realTick({ passed: 131, note: 'deploy '.repeat(800) + ending });
+    const file = join(stateDir, 'not a directory');
+    writeFileSync(file, 'existing data');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      // Only Codex needs the file to carry the oversized STOP itself.
+      if (ending === 'STOP.' && provider !== 'codex') continue;
+      const d = deps(run);
+      const hooks = { ...d.deps, provider, stateDir: file };
+      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      if (provider === 'kimi') expect(reply.hookSpecificOutput.permissionDecision).toBe('deny');
+      else expect(reply.decision).toBe('block');
+      expect(reason).toContain('STOP');
+      expect(reason).toMatch(/failed|could not|cannot|unable|unavailable|not saved/i);
+      expect(reason).not.toContain('Full goal text:');
+      expect(reason).not.toContain('deploy');
+      expect(reason).not.toContain('Continue the goal');
+      expect(d.askEnforce).not.toHaveBeenCalled();
+    }
+    expect(readFileSync(file, 'utf8')).toBe('existing data');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a linked full-text destination', async () => {
+    const target = join(stateDir, 'existing');
+    writeFileSync(target, 'unchanged');
+    mkdirSync(join(stateDir, 'goals'));
+    symlinkSync(target, join(stateDir, 'goals', '2a63e611a001.txt'));
+    const d = deps(
+      block(
+        `${header}\nCriteria: · C1\nLast progress (turn 22): ${'read '.repeat(900)}\n</goal_status>`,
+      ),
+    );
+    const reply = JSON.parse((await stopDispatch(STOP, {}, d.deps)).stdout);
+    expect(reply.decision).toBe('block');
+    expect(reply.reason).toContain('not saved');
+    expect(reply.reason).not.toContain('Full goal text:');
+    expect(readFileSync(target, 'utf8')).toBe('unchanged');
   });
 
   it('warns on the legacy hard clip without guessing a tail or caching prefix counts', () => {
@@ -527,6 +620,7 @@ describe('stopDispatch (T13796)', () => {
     });
     await stopDispatch(STOP, {}, d.deps);
     const [name] = readdirSync(stateDir);
+    expect(readdirSync(stateDir)).toEqual([name]);
     const cached = readFileSync(join(stateDir, name!), 'utf8');
     expect(cached).toEqual('run 2a63e611a001, turn 23, 2/5 proven, active stage S2');
     const interrupted = await stopDispatch(STOP, {}, d.deps);

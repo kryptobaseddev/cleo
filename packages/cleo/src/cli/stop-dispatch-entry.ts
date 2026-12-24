@@ -96,6 +96,9 @@ export const SESSION_END_WAIT_MS = 20_000;
 /** Display budget for block reasons. Never truncate a goal STOP or HOLD to meet it. */
 export const MAX_REASON_CHARS = 4000;
 
+// Leave room in Codex's ~2,500-token hook message for its own wrapper.
+const CODEX_REASON_TOKENS = 2200;
+
 /** Longest tick stdout read. */
 const MAX_TICK_OUTPUT_BYTES = 1024 * 1024;
 
@@ -119,7 +122,7 @@ export interface TickRun {
 
 /** Side effects of the dispatcher, injectable for tests. */
 export interface StopDispatchDeps {
-  /** Directory for per-session interruption counts (defaults to CLEO state). */
+  /** Directory for interruption counts and private overflow text (defaults to CLEO state). */
   readonly stateDir?: string;
   /** Kimi uses a different protocol for a Stop block. */
   readonly provider?: StopDispatchProvider;
@@ -139,7 +142,12 @@ export interface StopDispatchDeps {
 
 /** The goal runtime's verdict on one stop. */
 export type TickDecision =
-  | { readonly kind: 'block'; readonly answer: string; readonly progress?: string }
+  | {
+      readonly kind: 'block';
+      readonly answer: string;
+      readonly progress?: string;
+      readonly recovery?: { original: string; display: string; runId: string; omitted: boolean };
+    }
   | { readonly kind: 'interrupted' }
   | { readonly kind: 'hold'; readonly answer: string }
   | { readonly kind: 'final'; readonly answer?: string };
@@ -168,7 +176,18 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
     const continuation = goalContinuation(answer.reason);
     const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
     const progress = continuation?.progress;
-    return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
+    const omitted = continuation?.omitted ?? false;
+    const recovery =
+      continuation?.runId &&
+      (omitted || (provider === 'codex' && Buffer.byteLength(reason) > CODEX_REASON_TOKENS))
+        ? { original: answer.reason, display: reason, runId: continuation.runId, omitted }
+        : undefined;
+    return {
+      kind: 'block',
+      answer: blockAnswer(reason, provider),
+      ...(progress && { progress }),
+      ...(recovery && { recovery }),
+    };
   }
   const systemMessage =
     typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
@@ -211,7 +230,7 @@ function compactMarks(marks: readonly string[]): string {
 // Only session code decides whether a line creates a standing directive.
 const protectedText = /(?:^|[^\p{L}\p{N}])(?:STOP|HOLD)(?![\p{L}\p{N}])/iu;
 
-function overflowGoal(reason: string, totals: string, read: string, stage?: string): string {
+function overflowGoal(reason: string, totals: string, read: string, stage?: string) {
   const [header, ...body] = reason.trimEnd().split(/\r?\n/);
   body.pop(); // closing tag
   const omitted = new Set<string>(['Individual marks']);
@@ -239,6 +258,7 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
   // Offer space to the verdict before the restorable plan. Never cut an
   // action mid-sentence. Mandatory text alone may exceed the display budget.
   for (const name of [
+    'Instructions',
     'HOST VERDICT',
     'Reported blocker',
     'Last progress',
@@ -258,14 +278,19 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
       }
     }
   }
-  return render();
+  // Never persist a long preamble or a marks-only overflow. Store a copy
+  // only when replacing actionable fields the old status command lacks.
+  const needsCopy = ['Plan', 'Last progress', 'HOST VERDICT', 'Reported blocker'].some((name) =>
+    omitted.has(name),
+  );
+  return { reason: render(), omitted: needsCopy };
 }
 
 // Count the original marks. Only the counters go into the timeout cache.
-function goalContinuation(reason: string) {
+function goalContinuation(reason: string, pointer = '') {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
   if (!header) return;
-  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.${pointer}`;
   if (!reason.includes('</goal_status>')) {
     // Older ticks cut the rendered text at exactly 4000 characters. Neither
     // the unseen instructions nor the counters can be inferred from a prefix.
@@ -322,12 +347,79 @@ function goalContinuation(reason: string) {
         : summary;
     reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
     if (reason.length > MAX_REASON_CHARS) {
-      reason = overflowGoal(reason, `${passed}/${total}`, read, stage);
+      return {
+        ...overflowGoal(reason, `${passed}/${total}`, read, stage),
+        progress,
+        runId: header[2],
+      };
     }
-  } else {
-    reason = reason.slice(0, MAX_REASON_CHARS);
+    return { reason, progress, runId: header[2] };
   }
-  return { reason, progress };
+  return { reason: reason.slice(0, MAX_REASON_CHARS), progress };
+}
+
+async function fitsCodex(reason: string): Promise<boolean> {
+  if (reason.length > MAX_REASON_CHARS) return false;
+  if (Buffer.byteLength(reason) <= CODEX_REASON_TOKENS) return true;
+  try {
+    const { tokenizerCount } = await import('@cleocode/core/metrics/token-service');
+    // Select the o200k_base vocabulary locally. No provider request.
+    const tokens = await tokenizerCount(reason, 'openai', 'gpt-4o');
+    return tokens !== null && tokens <= CODEX_REASON_TOKENS;
+  } catch {
+    return false;
+  }
+}
+
+// Goal 0.14.5 status lacks the plan and last progress. Keep the exact tick
+// privately, separate from the timeout counter, with at most one copy per run.
+async function goalBlock(
+  decision: Extract<TickDecision, { kind: 'block' }>,
+  { provider, stateDir }: StopDispatchDeps,
+): Promise<string> {
+  const recovery = decision.recovery;
+  if (!recovery) return decision.answer;
+  const { original, display, runId, omitted } = recovery;
+  const header = original.split('\n', 1)[0];
+  const budget = /^Budget: [^\r\n]{1,160}$/m.exec(original)?.[0];
+  const stop = (message: string) =>
+    blockAnswer(
+      [
+        header,
+        'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        decision.progress,
+        budget,
+        message,
+        '</goal_status>',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      provider,
+    );
+  try {
+    const dir = resolve(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), 'goals');
+    const file = join(dir, runId + '.txt');
+    const pointer = `Read the matching turn before acting.\nFull goal text: ${file}`;
+    if (/[\r\n]/.test(file) || Buffer.byteLength(pointer) > 1500)
+      return stop(
+        'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
+      );
+    const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
+    const fits = inline && (provider !== 'codex' || (await fitsCodex(inline)));
+    if (!omitted && fits) return decision.answer;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (
+      !lstatSync(dir).isDirectory() ||
+      lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+    )
+      return stop('Full text not saved. The recovery path must not be a symbolic link.');
+    await atomicWrite(file, original, { mode: 0o600 });
+    return inline && fits ? blockAnswer(inline, provider) : stop(pointer);
+  } catch {
+    return stop(
+      'Full text could not be saved. Check the matching .opencode/goals/<slug>/run.json before acting.',
+    );
+  }
 }
 
 function tickStatePath(input: string, stateDir?: string): string | undefined {
@@ -475,7 +567,8 @@ export async function stopDispatch(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
     }
-    if (decision.kind === 'block' || decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'block') return { stdout: await goalBlock(decision, deps) };
+    if (decision.kind === 'hold') return { stdout: decision.answer };
     if (decision.kind === 'final') notice = decision.answer ?? '';
   }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
