@@ -397,7 +397,7 @@ export async function readLeadCrashCheckpoint(
 }
 
 /** Why the calling session is not the verified project lead, or `null` when it is. */
-async function whyNotLead(projectRoot: string, session: Session): Promise<string | null> {
+async function whyNotLead(projectRoot: string, session: Session) {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session))
     return `it is a child of session ${session.parentSessionId || session.spawnedBySessionId}`;
@@ -406,6 +406,14 @@ async function whyNotLead(projectRoot: string, session: Session): Promise<string
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
+  if (
+    !held &&
+    incumbent.state === 'unknown' &&
+    (incumbent.reason === 'timeout' || incumbent.reason === 'unavailable') &&
+    process.env.CLEO_AGENT_ROLE !== 'worker' &&
+    process.env.CLEO_AGENT_ROLE !== 'subagent'
+  )
+    return { unavailable: `AgentMBX verified no lead (${incumbent.reason})` };
   if (!held)
     return incumbent.state === 'unknown'
       ? `AgentMBX verified no lead (${incumbent.reason})`
@@ -438,6 +446,12 @@ export async function isLeadSession(projectRoot: string, session: Session): Prom
   return (await whyNotLead(projectRoot, session)) === null;
 }
 
+/** Distinguish missing evidence from a rejected actor for passive wait records only. */
+export async function classifyLeadSession(projectRoot: string, session: Session) {
+  const reason = await whyNotLead(projectRoot, session);
+  return reason === null ? 'verified' : typeof reason === 'string' ? 'rejected' : 'unverified';
+}
+
 /** Decide whether a session may write the checkpoint, and whether that transfers the seat. */
 async function resolveSeat(
   projectRoot: string,
@@ -450,7 +464,12 @@ async function resolveSeat(
 > {
   if (stored?.sessionId === session.id) return { allowed: true };
   const why = await whyNotLead(projectRoot, session);
-  if (why) return { allowed: false, reason: 'not-lead', why };
+  if (why)
+    return {
+      allowed: false,
+      reason: 'not-lead',
+      why: typeof why === 'string' ? why : why.unavailable,
+    };
   if (!stored) return { allowed: true };
   const ended =
     stored.phase === 'ended' ||

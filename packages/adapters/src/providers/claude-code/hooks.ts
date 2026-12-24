@@ -63,6 +63,11 @@ export const NATIVE_NEXUS_HOOK_COMMAND =
 export const NATIVE_OWNER_WAIT_COMMAND =
   'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
 
+/** Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read. */
+export const NATIVE_PROMPT_WAIT_COMMAND =
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || exit 0 ;; esac; ' +
+  NATIVE_OWNER_WAIT_COMMAND;
+
 function installQuestionObservers(hooks: Record<string, unknown>) {
   const tool = getProviderAskTool(PROVIDER_ID).toolName;
   if (!tool) return false;
@@ -76,23 +81,28 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
     'UserPromptSubmit',
   ]) {
     const matcher = event === 'Interrupt' || event === 'UserPromptSubmit' ? undefined : tool;
+    const command =
+      event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : NATIVE_OWNER_WAIT_COMMAND;
     const entries = hooks[event];
-    if (
-      Array.isArray(entries) &&
-      entries.some(
-        (entry) =>
-          isPlainObject(entry) &&
-          entry.matcher === matcher &&
-          Array.isArray(entry.hooks) &&
-          entry.hooks.some(
-            (item: unknown) => isPlainObject(item) && item.command === NATIVE_OWNER_WAIT_COMMAND,
-          ),
-      )
-    )
-      continue;
+    let installed = false;
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (!isPlainObject(entry) || entry.matcher !== matcher || !Array.isArray(entry.hooks))
+          continue;
+        for (const item of entry.hooks) {
+          if (!isPlainObject(item)) continue;
+          if (event === 'UserPromptSubmit' && item.command === NATIVE_OWNER_WAIT_COMMAND) {
+            item.command = command;
+            changed = true;
+          }
+          if (item.command === command) installed = true;
+        }
+      }
+    }
+    if (installed) continue;
     appendHookEntry(hooks, event, {
       ...(matcher && { matcher }),
-      hooks: [{ type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 }],
+      hooks: [{ type: 'command', command, timeout: 5 }],
     });
     changed = true;
   }
@@ -103,6 +113,7 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,

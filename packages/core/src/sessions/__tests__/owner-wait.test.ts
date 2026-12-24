@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -120,6 +121,48 @@ describe('T15699 owner wait lifecycle', () => {
     expect(await recordOwnerWait(root, env, { ...last, phase: 'returned' })).toBe(true);
     await closeAllDatabases();
     expect(await readOwnerWait(root, id)).toMatchObject({ state: 'returned' });
+  });
+
+  it('hints only for an open native wait and keeps a newer marker on a late reply', async () => {
+    const local = { ...env, HOME: root, CLAUDE_CODE_SESSION_ID: 'fixture-lead' };
+    const marker = join(root, '.cache', 'cleo', 'owner-wait', 'fixture-lead');
+    expect(existsSync(marker)).toBe(false);
+    await recordOwnerWait(root, local, start);
+    expect(existsSync(marker)).toBe(true);
+    const next = { ...start, callId: 'toolu_b' };
+    await recordOwnerWait(root, local, next);
+    await recordOwnerWait(root, local, { ...start, phase: 'returned' });
+    expect(existsSync(marker)).toBe(true);
+    await recordOwnerWait(root, local, { provider: 'claude-code', phase: 'interrupted' });
+    expect(existsSync(marker)).toBe(false);
+    await recordOwnerWait(root, local, { ...start, callId: 'toolu_c' });
+    await recordOwnerWait(root, local, { ...start, callId: 'toolu_c', phase: 'returned' });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('does not replay a previous answer when the next native start cannot reach the seat', async () => {
+    await recordOwnerWait(root, env, start);
+    await recordOwnerWait(root, env, { ...start, phase: 'returned' });
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    seat.mockImplementation(() => {
+      throw new Error('MBX timeout');
+    });
+    const next = { ...start, callId: 'toolu_next' };
+    expect(await recordOwnerWait(root, env, next)).toBe(true);
+    await closeAllDatabases();
+    const pending = await readOwnerWait(root, id);
+    expect(pending).toMatchObject({
+      state: 'unknown',
+      reason: 'unverified-start',
+      sessionId: id,
+      since: expect.any(String),
+    });
+    expect(await recordOwnerWait(root, env, next)).toBe(false);
+    expect(await readOwnerWait(root, id)).toEqual(pending);
+    expect(await recordOwnerWait(root, env, { ...next, phase: 'interrupted' })).toBe(true);
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'interrupted' });
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+    expect(await recordOwnerWait(root, env, { ...start, callId: 'child' })).toBe(false);
   });
 
   it('requires live lead proof only at start and never calls MBX to close', async () => {

@@ -267,9 +267,20 @@ async function sessionBoardOp(
       const { readLeadCrashCheckpoint } = await import(
         '@cleocode/core/sessions/lead-checkpoint.js'
       );
+      const checkpoint = await readLeadCrashCheckpoint(
+        getProjectRoot(),
+        Date.now(),
+        cursor === 'previous',
+      );
       return {
         success: true as const,
-        data: await readLeadCrashCheckpoint(getProjectRoot(), Date.now(), cursor === 'previous'),
+        // The current wait expansion must answer even before the first checkpoint.
+        // A missing historical checkpoint still has no data.
+        data:
+          checkpoint ??
+          (cursor === 'previous'
+            ? null
+            : { checkpoint: null, ownerWait: { state: 'unknown' as const } }),
       };
     }
     if (

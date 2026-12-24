@@ -292,6 +292,14 @@ describe('session.board is a read-only project query (T15277)', () => {
     }
   });
 
+  it('T15699 names an unknown wait on a project without a crash checkpoint', async () => {
+    crashRead.mockResolvedValueOnce(null);
+    expect(await handler.query('board', { lead: true, crashCheckpoint: true })).toMatchObject({
+      success: true,
+      data: { checkpoint: null, ownerWait: { state: 'unknown' } },
+    });
+  });
+
   it('T15649 returns the full crash checkpoint through the shared CLI and MCP read', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {

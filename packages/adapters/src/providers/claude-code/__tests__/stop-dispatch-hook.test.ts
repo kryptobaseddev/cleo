@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +21,7 @@ import {
   NATIVE_NEXUS_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   NATIVE_STOP_HOOK_COMMAND,
 } from '../hooks.js';
@@ -74,6 +75,26 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     expect(read().hooks).toEqual({ PreToolUse: [user] });
   });
 
+  it('T15705 skips the CLI on normal prompts and checks just the marked conversation', () => {
+    const bin = join(root, 'bin');
+    const markers = join(root, '.cache', 'cleo', 'owner-wait');
+    mkdirSync(bin);
+    mkdirSync(markers, { recursive: true });
+    const called = join(root, 'called');
+    writeFileSync(join(bin, 'cleo'), '#!/bin/sh\ntouch "$HOME/called"\nexit 1\n', { mode: 0o700 });
+    const submit = (session: string) =>
+      execFileSync('/bin/sh', ['-c', NATIVE_PROMPT_WAIT_COMMAND], {
+        env: { PATH: bin + ':/usr/bin:/bin', HOME: root, CLAUDE_CODE_SESSION_ID: session },
+        encoding: 'utf8',
+      });
+    expect(submit('other')).toBe('');
+    writeFileSync(join(markers, 'open'), '');
+    expect(submit('other')).toBe('');
+    expect(existsSync(called)).toBe(false);
+    expect(submit('open')).toBe('');
+    expect(existsSync(called)).toBe(true);
+  });
+
   it('T15705 repairs partially installed observers and leaves unrelated prompts intact', async () => {
     const observer = { type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 };
     const user = { hooks: [{ type: 'command', command: 'user-prompt' }] };
@@ -83,7 +104,7 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
         hooks: {
           PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
           Interrupt: [{ hooks: [observer] }],
-          UserPromptSubmit: [user],
+          UserPromptSubmit: [user, { hooks: [observer] }],
         },
       }),
     );
@@ -99,7 +120,11 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
       'UserPromptSubmit',
     ]) {
       const rows = read().hooks[event]?.filter((row) =>
-        row.hooks.some((h) => h.command === observer.command),
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : observer.command),
+        ),
       );
       expect(rows).toHaveLength(1);
       if (event === 'Interrupt' || event === 'UserPromptSubmit')

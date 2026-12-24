@@ -907,13 +907,15 @@ async function readLeadWithWait(...args: Parameters<typeof readLeadBoard>) {
   const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow())).catch(
     () => undefined,
   );
-  const wait = saved?.ownerWait ?? { state: 'unknown' as const };
+  const wait = saved?.ownerWait ?? unknownWait;
   // Bind changes to the observed native question independently of the ticking
   // checkpoint age. Never create a cursor for a board that lacked one.
   const recheckCursor =
-    board.recheckCursor && wait.state !== 'unknown'
-      ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
-      : board.recheckCursor;
+    'reason' in wait && wait.reason === 'unverified-start'
+      ? null
+      : board.recheckCursor && wait.state !== 'unknown'
+        ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
+        : board.recheckCursor;
   return { ...read, board: { ...board, recheckCursor }, saved, wait };
 }
 
@@ -2018,7 +2020,10 @@ async function readLeadCheckpointAge(
   );
   if (!checkpoint) return undefined;
   return {
-    ownerWait: checkpoint.ownerWait.state === 'unknown' ? unknownWait : checkpoint.ownerWait,
+    ownerWait:
+      checkpoint.ownerWait.state === 'unknown'
+        ? { ...unknownWait, ...checkpoint.ownerWait }
+        : checkpoint.ownerWait,
     at: checkpoint.at,
     minutes: checkpoint.ageMinutes,
     text: checkpoint.ageText,

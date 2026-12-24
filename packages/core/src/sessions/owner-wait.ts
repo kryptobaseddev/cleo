@@ -5,12 +5,14 @@
  * @task T15699
  */
 import { hash } from 'node:crypto';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
 import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession, isSessionProvenGone, resolveBoundSession } from '../store/session-store.js';
-import { isLeadSession } from './lead-checkpoint.js';
+import { classifyLeadSession } from './lead-checkpoint.js';
 
 const phase = z.enum(['pending', 'returned', 'interrupted', 'failed']);
 const provider = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
@@ -20,6 +22,7 @@ const call = z
     id: z.string().regex(/^[a-f0-9]{64}$/),
     phase,
     generation: z.number().int().nonnegative(),
+    unverified: z.literal(true).optional(),
     at: z.string().datetime(),
   })
   .strict();
@@ -27,6 +30,23 @@ const entries = z.array(call);
 
 function waitKey(projectId: string, sessionId: string) {
   return 'owner_wait:' + hash('sha256', JSON.stringify([projectId, sessionId]));
+}
+
+// A zero-byte local hint for NATIVE_PROMPT_WAIT_COMMAND. The marker may
+// request a session-bound check, never select a session or supply an answer.
+function updatePromptMarker(env: Readonly<Record<string, string | undefined>>, open: boolean) {
+  const session = env.CLAUDE_CODE_SESSION_ID;
+  if (!env.HOME || !session || !/^[a-zA-Z0-9_-]+$/.test(session)) return;
+  const dir = join(env.HOME, '.cache', 'cleo', 'owner-wait');
+  const path = join(dir, session);
+  try {
+    if (open) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+    } else unlinkSync(path);
+  } catch {
+    // An existing marker, a missing one or an unavailable cache never changes the ledger.
+  }
 }
 
 /**
@@ -57,10 +77,11 @@ export async function recordOwnerWait(
   if (
     !session ||
     session.status !== 'active' ||
-    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id) ||
-    (event.phase === 'pending' && !(await isLeadSession(root, session)))
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id)
   )
     return false;
+  const proof = event.phase === 'pending' ? await classifyLeadSession(root, session) : undefined;
+  if (proof === 'rejected') return false;
 
   const generation = session.resumeCount ?? 0;
   const accessor = await getTaskAccessor(root);
@@ -70,6 +91,21 @@ export async function recordOwnerWait(
     const previous = entries.safeParse((await accessor.getMetaValue<unknown>(key)) ?? []);
     if (!previous.success) return false;
     const items = previous.data;
+    // Update the hint under the same writer lock. A late terminal callback for
+    // an older tool must never clear the marker of a newer pending question.
+    const persist = async () => {
+      await tx.setMetaValue(key, items);
+      if (event.provider === 'claude-code')
+        updatePromptMarker(
+          env,
+          items.some(
+            (item) =>
+              item.provider === event.provider &&
+              item.generation === generation &&
+              item.phase === 'pending',
+          ),
+        );
+    };
     const existing = event.callId && items.find((row) => row.id === id);
     if (
       existing &&
@@ -98,7 +134,7 @@ export async function recordOwnerWait(
         }
       }
       if (event.callId === undefined) {
-        if (changed) await tx.setMetaValue(key, items);
+        if (changed) await persist();
         return changed;
       }
     }
@@ -107,13 +143,14 @@ export async function recordOwnerWait(
       provider: event.provider,
       id,
       phase: event.phase,
+      ...(proof === 'unverified' && { unverified: true as const }),
       generation,
       at,
     };
     if (existing) items.splice(items.indexOf(existing), 1);
     items.push(row);
     // This is session-local observation metadata. It confers no authority.
-    await tx.setMetaValue(key, items);
+    await persist();
     return true;
   });
 }
@@ -145,5 +182,7 @@ export async function readOwnerWait(root: string, sessionId: string | null) {
     (await isSessionProvenGone(sessionId, root))
   )
     return { ...source, state: 'interrupted' as const, since: at };
+  if (current.unverified)
+    return { ...source, state: 'unknown' as const, reason: 'unverified-start' as const, since: at };
   return { ...source, state: 'pending' as const, since: at, count: pending.length };
 }
