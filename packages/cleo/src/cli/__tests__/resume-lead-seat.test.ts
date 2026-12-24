@@ -12,6 +12,8 @@ import type { Session, Task } from '@cleocode/contracts';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
+import { linkTaskPr } from '@cleocode/core/tasks/pr-link';
+import { updateTask } from '@cleocode/core/tasks/update';
 import { formatProjectManifest } from '@cleocode/paths';
 import { runCommand } from 'citty';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -51,6 +53,14 @@ beforeAll(async () => {
     }),
   );
   writeFileSync(join(root, '.cleo', 'project-info.json'), JSON.stringify({ projectId: PROJECT }));
+  writeFileSync(
+    join(root, '.cleo', 'config.json'),
+    JSON.stringify({
+      enforcement: { session: { requiredForMutate: false } },
+      lifecycle: { mode: 'off' },
+      verification: { enabled: false },
+    }),
+  );
   const repository = {
     id: 'repo',
     p334: { number: 334, state: 'OPEN' },
@@ -67,18 +77,8 @@ beforeAll(async () => {
   );
   stub();
   const accessor = await getTaskAccessor(root);
-  const receipt = { prNumber: 334, revisionSha: HEAD, receiptId: 'receipt-334' };
   const notes: Record<string, string[]> = {
-    T4009: [
-      JSON.stringify({
-        leadHandoff: {
-          sourceTaskIds: ['T4009', 'T4010'],
-          ...receipt,
-          blockers: BLOCKERS,
-          savedNextAction: ACTION,
-        },
-      }),
-    ],
+    T4009: [],
     T4010: [`2026-12-22 09:00:00 UTC: ${HOLD}`, `2026-12-23 09:00:00 UTC: ${DIRECTIVE}`],
     T5001: ['2026-12-23 10:00:00 UTC: Tests pass, review pending.'],
     T5002: ['Waiting for the merge'],
@@ -113,8 +113,18 @@ beforeAll(async () => {
       AT,
     );
   db.exec('COMMIT');
+  // The handoff, written the way `cleo update --checkpoint-pr` writes it.
+  await linkTaskPr(
+    root,
+    { taskId: 'T4010', prNumber: 334 },
+    { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+  );
+  await updateTask(
+    { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: BLOCKERS },
+    root,
+  );
   // Sessions nothing proves gone: the board lists every one it kept.
-  for (let i = 0; i < 80; i++)
+  for (let i = 0; i < 140; i++)
     await accessor.upsertSingleSession({
       id: `ses_silent_${i}`,
       name: 'silent',
