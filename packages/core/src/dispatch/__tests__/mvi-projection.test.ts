@@ -54,6 +54,20 @@ describe('T15483 project workstream reads on capped session start', () => {
     expect(source.briefing.projectHandoff.workstreams).toHaveLength(3);
   });
 
+  it('T15615 points past generated claim steps to the original written instructions', () => {
+    const generated = {
+      ...writer,
+      sessionId: 'ses_orphan',
+      generatedContinuation: true,
+      nextAction: 'Adopt claim',
+    };
+    const cut = capEnvelopeData(start([generated, writer]), options);
+    expect(cut.data).toHaveProperty('projectHandoffRead.mcp.arguments.sessionId', 'ses_writer');
+    expect(capEnvelopeData(start([generated]), options).data).not.toHaveProperty(
+      'projectHandoffRead',
+    );
+  });
+
   it('routes an under-cap start only to its own epic and does not alter the full workstream list', () => {
     const other = { ...writer, sessionId: 'ses_foreign', key: 'epic:T11' };
     const local = { ...writer, key: 'epic:T10' };
