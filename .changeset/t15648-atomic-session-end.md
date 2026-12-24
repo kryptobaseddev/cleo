@@ -18,8 +18,8 @@ and debrief afterwards, so a failed save could still report `ended: true`.
   mismatched, pending or empty receipt fails the end.
 - Any failed step returns an error with `failedStep` and a `fix`, and the
   session stays active. Rerunning finishes it, with the saved note kept and
-  the mailbox released with a receipt. One that is merely gone by then is
-  reported as absent, unverified.
+  the mailbox released with a receipt. One that is merely gone by then stays
+  `unresolved`, and each later end looks its AgentMBX receipt up by id.
 - When the end is refused, Claude Code's `SessionEnd` hook now exits 2 with a
   visible `E_SESSION_NOT_ENDED` warning instead of exiting 0 silently.
 - `cleo orchestrate handoff` reports an unconfirmed end as `ended: "unknown"`

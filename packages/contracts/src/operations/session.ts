@@ -702,13 +702,17 @@ export interface SessionEndStaleResult {
 }
 /**
  * What a session end did with the harness's AgentMBX mailbox (T15648).
- * `unchecked` means nothing was released; `reason` says why.
+ * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
+ * the end: a release was started and the mailbox is gone, but no receipt proves
+ * it, so each later end looks the receipt up again.
  */
 export interface SessionEndMailbox {
-  state: 'released' | 'not-held' | 'unchecked';
+  state: 'released' | 'not-held' | 'unchecked' | 'unresolved';
   /** The mailbox released (several are comma-separated), or left unproven when `unchecked`. */
   name?: string;
   reason?: string;
+  /** AgentMBX's id for the release still to be proven, when it returned one. */
+  receiptId?: string;
 }
 
 /** A job the ended session registered, for its successor to re-arm (T15648). */

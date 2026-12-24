@@ -65,8 +65,13 @@ export interface MbxRunOptions {
 /** Runs `agentmbx` with the given argv. Injected in tests. */
 export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promise<MbxRunResult>;
 
-/** Outcome of an adapter call: a value, or a warning when it failed closed. */
-export type MbxOutcome<T> = { ok: true; value: T } | { ok: false; warning: string };
+/**
+ * Outcome of an adapter call: a value, or a warning when it failed closed.
+ * `receiptId` names the AgentMBX request behind an unproven release (T15648).
+ */
+export type MbxOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; warning: string; receiptId?: string };
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -174,6 +179,15 @@ export interface AgentMbxClient {
     session: Required<MbxSession>,
     expectedName?: string,
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
+  /**
+   * Look up an earlier release by its receipt id (T15648). `proven` only when
+   * that receipt shows this mailbox released by this provider session.
+   */
+  releaseReceipt(
+    receiptId: string,
+    session: Required<MbxSession>,
+    expectedName: string,
+  ): Promise<MbxOutcome<'proven' | 'refused' | 'pending'>>;
   /** Close the RPC connection when this client created or received one. */
   close?(): Promise<void>;
 }
@@ -385,6 +399,39 @@ export function runnerOf(runner?: MbxRunner): MbxRunner {
   return runner ?? (process.env['CLEO_AGENTMBX_DISABLE'] === '1' ? disabledRunner : runAgentMbx);
 }
 
+/** An AgentMBX request id: never anything that could read as a flag. */
+const RECEIPT_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
+
+/** The request id an AgentMBX receipt carries, when it is usable for a lookup. */
+function receiptIdOf(raw: string): { receiptId?: string } {
+  const id = str(asRecord(parseJson(raw)), 'id');
+  return RECEIPT_ID.test(id) ? { receiptId: id } : {};
+}
+
+/**
+ * True when a receipt proves that this provider session released the mailbox.
+ * AgentMBX also sets `detached` on a real release: only the lease receipt counts.
+ */
+function provesRelease(
+  receipt: Record<string, unknown> | null,
+  session: Required<MbxSession>,
+  expectedName: string | undefined,
+): boolean {
+  const target = asRecord(receipt?.['target']);
+  const result = asRecord(receipt?.['result']);
+  return (
+    receipt?.['action'] === 'release' &&
+    receipt['status'] === 'completed' &&
+    target?.['cli'] === session.cli &&
+    target['session_id'] === session.session &&
+    str(target, 'agent').trim() !== '' &&
+    (expectedName === undefined || target['agent'] === expectedName) &&
+    result?.['agent'] === target['agent'] &&
+    result['released'] === true &&
+    !result['co_use']
+  );
+}
+
 /**
  * Create the adapter.
  *
@@ -475,6 +522,8 @@ export function createAgentMbxClient(
       return {
         ok: false,
         warning: `agentmbx ${args[0]} failed (exit ${r.exitCode ?? 'killed'})${detail ? `: ${detail}` : ''}`,
+        // A pending release answers with exit 75 and the id to look it up by.
+        ...(args[1] === 'release' && receiptIdOf(r.stdout)),
       };
     }
     return { ok: true, value: r.stdout };
@@ -653,29 +702,29 @@ export function createAgentMbxClient(
         },
       );
       if (!r.ok) return r;
-      // AgentMBX also sets detached on a real release. Only the lease receipt proves it.
-      const receipt = asRecord(parseJson(r.value));
-      const target = asRecord(receipt?.['target']);
-      const result = asRecord(receipt?.['result']);
-      if (
-        receipt?.['action'] !== 'release' ||
-        receipt['status'] !== 'completed' ||
-        target?.['cli'] !== session.cli ||
-        target['session_id'] !== session.session ||
-        !str(target, 'agent').trim() ||
-        (expectedName !== undefined && target['agent'] !== expectedName) ||
-        result === null ||
-        result['agent'] !== target['agent'] ||
-        result['released'] !== true ||
-        result['co_use']
-      ) {
+      if (!provesRelease(asRecord(parseJson(r.value)), session, expectedName)) {
         return {
           ok: false,
           warning:
             'AgentMBX did not confirm mailbox release for this provider session. Check the holder before retrying.',
+          ...receiptIdOf(r.value),
         };
       }
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
+    },
+    async releaseReceipt(receiptId, session, expectedName) {
+      if (!RECEIPT_ID.test(receiptId))
+        return { ok: false, warning: `invalid AgentMBX receipt id: ${receiptId}` };
+      // Read directly: a failed or pending receipt is an answer that comes with a non-zero exit.
+      const r = await runnerOf(runner)(['identity', 'result', receiptId, '--json']);
+      const receipt = r.missing ? null : asRecord(parseJson(r.stdout));
+      if (receipt?.['id'] !== receiptId)
+        return { ok: false, warning: `AgentMBX has no readable receipt ${receiptId}` };
+      if (receipt['status'] === 'pending') return { ok: true, value: 'pending' };
+      return {
+        ok: true,
+        value: provesRelease(receipt, session, expectedName) ? 'proven' : 'refused',
+      };
     },
     async status(session) {
       const r = await call(

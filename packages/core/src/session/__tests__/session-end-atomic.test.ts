@@ -80,6 +80,7 @@ let root: string;
 
 /** A genuine release receipt (AgentMBX 0.5.107). */
 const RECEIPT = {
+  id: '5f0c2f0e-7f0a-4c55-9d0a-0e6f0f6f1a01',
   action: 'release',
   status: 'completed',
   target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX },
@@ -107,6 +108,8 @@ function agentmbx({
     unbound,
     idle,
     released: [] as string[],
+    /** What `identity result` finds for a release; null when it has no such receipt. */
+    receipt: answer,
     runner: null as MbxRunner | null,
   };
   const ok = (data: unknown) => ({
@@ -127,6 +130,10 @@ function agentmbx({
         ? { state: 'held', holder: box.holder }
         : { state: 'available', claimable: true };
       return ok({ identities: [{ name, registered: true, retired: false, ...state }] });
+    }
+    if (args[1] === 'result') {
+      expect(args[2]).toBe(RECEIPT.id);
+      return ok(box.receipt ?? '');
     }
     expect(args.slice(0, 2)).toEqual(['identity', 'release']);
     box.released.push(`${arg('--cli')}:${arg('--session')}`);
@@ -430,42 +437,90 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, 'A second note')).toMatchObject(refused);
   });
 
-  // One mailbox object across both calls: absence is observed, never proof of a release.
+  // One mailbox object across every call: absence is observed, never proof of a release.
   it.each<[now: string, gone: (box: ReturnType<typeof agentmbx>) => void]>([
     [
       'held by a successor',
       (box) => Object.assign(box, { holder: { cli: 'claude', session_id: 's2' } }),
     ],
     ['available', (box) => Object.assign(box, { held: false })],
-  ])('reports a mailbox now %s as absent, unverified after a co-use receipt', async (_now, gone) => {
+  ])('keeps a mailbox now %s unresolved after a co-use receipt until its receipt is found', async (_now, gone) => {
     const answer = {
       ...RECEIPT,
       result: { agent: MAILBOX, released: false, detached: true, co_use: true },
     };
     const box = agentmbx({ answer, frees: false });
+    const ours = box.holder;
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     box.unbound = true;
     gone(box);
-    for (let retry = 0; retry < 2; retry++) {
-      expect(await sessionEnd(root)).toMatchObject({
-        ...refused,
-        error: {
-          ...refused.error,
-          message: expect.stringMatching(/absent, unverified.*did not confirm mailbox release/),
-          fix: expect.stringContaining(`agentmbx identity claim ${MAILBOX} --cli claude`),
+    const unresolved = {
+      ...refused,
+      error: {
+        ...refused.error,
+        message: expect.stringContaining('is unresolved'),
+        details: {
+          ...refused.error.details,
+          mailbox: { state: 'unresolved', name: MAILBOX, receiptId: RECEIPT.id },
         },
-      });
-    }
+      },
+    };
+    const failed = await sessionEnd(root);
+    expect(failed).toMatchObject(unresolved);
+    expect(failed.error?.fix).toContain('looks the receipt up again by itself');
+    expect(failed.error?.fix).not.toContain('agentmbx identity');
+
+    // A fresh claim by the same harness is not proof of the old release.
+    Object.assign(box, { held: true, holder: ours });
+    expect(await sessionEnd(root)).toMatchObject(unresolved);
     expect(await status()).toBe('active');
     expect(box.released).toEqual([`claude:${HARNESS}`]);
 
-    // The fix works: claimed again by this harness, it is released with a receipt.
-    agentmbx();
+    // The receipt itself settles it, with no manual step and no second release.
+    box.held = false;
+    box.receipt = RECEIPT;
     expect(await sessionEnd(root)).toMatchObject({
       success: true,
       data: { ended: true, mailbox: { state: 'released', name: MAILBOX } },
     });
+    expect(box.released).toHaveLength(1);
     expect(freshProcess()).toMatchObject({ handoff: { note: NOTE } });
+  });
+
+  it('never submits a pending release twice, and accepts it once it completes', async () => {
+    const pending = { ...RECEIPT, status: 'pending', result: undefined };
+    const box = agentmbx({ answer: pending, frees: false });
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    // AgentMBX answers a pending request with exit 75.
+    fault.mbx = async (args) => {
+      const answer = await runner(args);
+      const waiting = ['release', 'result'].includes(args[1] ?? '') && box.receipt === pending;
+      return waiting ? { ...answer, exitCode: 75 } : answer;
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root)).toMatchObject({
+      ...refused,
+      error: { ...refused.error, message: expect.stringContaining('is pending') },
+    });
+    box.receipt = RECEIPT;
+    box.held = false;
+    expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    expect(box.released).toHaveLength(1);
+  });
+
+  it('says that nothing can be looked up when AgentMBX returned no receipt id', async () => {
+    const box = agentmbx({ answer: '', frees: true });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root)).toMatchObject({
+      ...refused,
+      error: {
+        ...refused.error,
+        fix: expect.stringContaining('only by its receipt id'),
+        details: { mailbox: { state: 'unresolved', name: MAILBOX } },
+      },
+    });
+    expect(box.released).toHaveLength(1);
   });
 
   it('keeps a verified receipt when the read after it fails', async () => {

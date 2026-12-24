@@ -1175,6 +1175,19 @@ async function endResolvedSession(
       pending: mailboxes,
       save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
     });
+    if (mailbox.state === 'unresolved') {
+      const lookup = mailbox.receiptId
+        ? 'it looks the receipt up again by itself'
+        : 'it checks again by itself, but AgentMBX looks a release up only by its receipt id and returned none, so it may stay unresolved';
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX; the session stays open
+      throw new CleoError(
+        ExitCode.GENERAL_ERROR,
+        `release of ${mailbox.name} is unresolved: ${mailbox.reason}`,
+        {
+          fix: `Rerun 'cleo session end --session ${sessionId}' later: ${lookup}. Do not claim or release the mailbox by hand; a new holder is never touched.`,
+        },
+      );
+    }
     step = 'seat.release';
     seatReleased = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
 
