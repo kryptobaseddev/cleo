@@ -2509,12 +2509,18 @@ describe('project anchors beyond recent sessions', () => {
               gh.mockClear();
               const board = await readResumeLead(root, false, true, compact);
               expect(gh).toHaveBeenCalledTimes(1);
-              const label = [source, count, sourceBytes, rootBytes, sessionBytes, compact].join('/');
+              const label = [source, count, sourceBytes, rootBytes, sessionBytes, compact].join(
+                '/',
+              );
               if (!baseline || (rootBytes && rootBytes <= baseline.root)) {
                 expect(board.roots[2]?.note, label).toBe(rootStop);
               }
               if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
-              if (baseline && sessionBytes && sessionBytes <= (compact ? baseline.compact : baseline.full)) {
+              if (
+                baseline &&
+                sessionBytes &&
+                sessionBytes <= (compact ? baseline.compact : baseline.full)
+              ) {
                 expect(board, label).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
               }
               expect(JSON.stringify(board), label).toContain('Preserve Δ.');
@@ -2524,7 +2530,8 @@ describe('project anchors beyond recent sessions', () => {
                   'cleo session board --lead --cursor holds.first',
                 );
                 expect(board.recheckCursor).toBeNull();
-              } else if (sessionBytes) expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              } else if (sessionBytes)
+                expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
               expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
             }
           } finally {
@@ -2557,40 +2564,40 @@ describe('project anchors beyond recent sessions', () => {
           it('preserves both kinds of STOP across 960 queue and hold sizes', async () => {
             const limits = {
               listing: [
-[6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
-[5000, [4200, 2500, 1000, 1000, 0, 4200], [4200, 2500, 2500, 1000, 0, 4200]],
-[4000, [4200, 2500, 1000, 0, 4200, 4200]],
-[3000, [2500, 1000, 0, 2500, 2500, 2500]],
-[1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
-],
+                [6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
+                [5000, [4200, 2500, 1000, 1000, 0, 4200], [4200, 2500, 2500, 1000, 0, 4200]],
+                [4000, [4200, 2500, 1000, 0, 4200, 4200]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+              ],
               2: [
-[6000, [4200, 4200, 2500, 1000, 1000, 0]],
-[5000, [4200, 2500, 1000, 1000, 0, 4200]],
-[4000, [4200, 2500, 1000, 0, 4200, 4200]],
-[3000, [2500, 1000, 0, 2500, 2500, 2500]],
-[1500, [1000, 0, 1000, 1000, 1000, 1000]],
-],
+                [6000, [4200, 4200, 2500, 1000, 1000, 0]],
+                [5000, [4200, 2500, 1000, 1000, 0, 4200]],
+                [4000, [4200, 2500, 1000, 0, 4200, 4200]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+              ],
               15: [
-[5000, [4200, 2500, 1000, 0, 0, 4200], [4200, 2500, 1000, 1000, 0, 4200]],
-[4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
-[3000, [2500, 1000, 0, 2500, 2500, 2500]],
-[1500, [1000, 0, 1000, 1000, 1000, 1000]],
-[0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
-],
+                [5000, [4200, 2500, 1000, 0, 0, 4200], [4200, 2500, 1000, 1000, 0, 4200]],
+                [4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+              ],
               25: [
-[4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
-[3000, [2500, 1000, 0, 2500, 2500, 2500]],
-[1500, [1000, 0, 1000, 1000, 1000, 1000]],
-[0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
-[0, [0, 0, 0, 0, 0, 0]],
-],
+                [4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+                [0, [0, 0, 0, 0, 0, 0]],
+              ],
               40: [
-[1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
-[1500, [1000, 0, 1000, 1000, 1000, 1000]],
-[0, [0, 0, 0, 0, 0, 0]],
-[6000, [4200, 4200, 2500, 2500, 1000, 0]],
-[6000, [4200, 4200, 2500, 2500, 1000, 0]],
-],
+                [1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 0, 0, 0, 0, 0]],
+                [6000, [4200, 4200, 2500, 2500, 1000, 0]],
+                [6000, [4200, 4200, 2500, 2500, 1000, 0]],
+              ],
             } as const;
             await link();
             let cases = 0;
@@ -2775,7 +2782,7 @@ describe('project anchors beyond recent sessions', () => {
           queue({ number: 430, head, disposition: disposition.repeat(400) });
           await expect(save()).rejects.toMatchObject({
             message: expect.stringMatching(/checkpoint is \d+ bytes and the limit is 5120/),
-            details: {field: 'openPRs'},
+            details: { field: 'openPRs' },
             fix: expect.stringContaining('openPRs[].disposition'),
           });
           const previous = await refused();
@@ -2793,12 +2800,17 @@ describe('project anchors beyond recent sessions', () => {
             details: { field: 'notes' },
             fix: expect.stringContaining('--note'),
           });
-          await expect(updateTask({
-            taskId: 'T9001',
-            notes: 'Wait',
-            checkpointPr: 430,
-            checkpointBlockers: [large],
-          }, root)).rejects.toMatchObject({
+          await expect(
+            updateTask(
+              {
+                taskId: 'T9001',
+                notes: 'Wait',
+                checkpointPr: 430,
+                checkpointBlockers: [large],
+              },
+              root,
+            ),
+          ).rejects.toMatchObject({
             codeName: 'E_CHECKPOINT_TOO_LARGE',
             details: { field: 'blockers' },
             fix: expect.stringContaining('--blocker'),
