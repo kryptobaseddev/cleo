@@ -6,6 +6,7 @@
  * @task T15044
  */
 
+import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const projectRootRef = { current: '/unset' };
@@ -26,6 +27,9 @@ import {
   type TestDbEnv,
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
 import { closeBrainDb } from '../../../../../core/src/store/memory-sqlite.js';
+import { focusCommand } from '../../../cli/commands/focus.js';
+import { resetProjectionOptOut, setProjectionOptOut } from '../../../cli/projection-context.js';
+import * as cli from '../../adapters/cli.js';
 import { FocusHandler } from '../focus.js';
 
 describe('focus recentNotes (T15044)', () => {
@@ -58,6 +62,20 @@ describe('focus recentNotes (T15044)', () => {
   it('returns every note for the lead view (T15671)', async () => {
     const res = await new FocusHandler().query('show', { id: 'T001', allNotes: true });
     expect((res.data as { recentNotes?: string[] }).recentNotes).toHaveLength(7);
+  });
+
+  it('asks for every note only with --full, as show --full returns (T15671)', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(focusCommand, { rawArgs: ['T001'] });
+      expect(dispatch.mock.lastCall?.[3]).toEqual({ id: 'T001' });
+      setProjectionOptOut(true);
+      await runCommand(focusCommand, { rawArgs: ['T001'] });
+      expect(dispatch.mock.lastCall?.[3]).toEqual({ id: 'T001', allNotes: true });
+    } finally {
+      resetProjectionOptOut();
+      dispatch.mockRestore();
+    }
   });
 
   it('omits recentNotes when the task has none', async () => {

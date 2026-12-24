@@ -100,7 +100,9 @@ A lead's project-wide `cleo orchestrate status` lists live workers and a stopped
 Use `cleo orchestrate status --all` for history. Epic and worker views keep all records.
 Lead `find` and `list` return five rows by default. Follow `data.fullView` for the
 same filters and all rows, or for full details on `show` and `focus`. A lead's `focus`
-keeps the ready wave and every STOP, HOLD and blocker note; `ordinaryNotes` counts the rest.
+keeps the ready wave and every STOP, HOLD and blocker note; `ordinaryNotes` counts the rest
+and `--full` prints them. In these views `_withheld` names prose fields and sums the others under `*`.
+Export `CLEO_AGENT_ROLE=lead` if you lead from a task worktree or with a started task.
 
 For a retained Orca attempt, copy its exact `workers[].recordId` from
 `cleo orchestrate status --all`. Use `cleo orchestrate worker show <recordId>` for

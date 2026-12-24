@@ -13,10 +13,13 @@ their output.
   repeats the same filters with `--limit 0 --verbose`.
 - `cleo show` keeps the acceptance criteria text. `cleo focus` keeps blockers,
   the ready wave and every STOP, HOLD and blocker note verbatim, however old.
-  Ordinary notes are counted, with the command that prints them.
+  Ordinary notes are counted.
+- `_withheld` in these views names withheld prose and sums the rest under `*`.
 - `cleo orchestrate status` lists live workers and a stopped count; `--all`
   prints the stopped ones.
-- `cleo focus <id> --full` skips the automatic token ceiling for everyone.
-- The native seat check makes one `agentmbx` call. If it times out, the read
+- `cleo focus <id> --full` prints every note and skips the automatic token
+  ceiling for everyone.
+- The native seat check makes one `agentmbx` call, and none for a session that
+  declares another role, works on a started task or runs in a task worktree. If it times out, the read
   uses the normal output and says so with `W_LEAD_SEAT_TIMEOUT` in
   `meta.warnings`.

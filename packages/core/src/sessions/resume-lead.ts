@@ -887,6 +887,11 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
 
     // A child can inherit the provider's environment without holding its seat.
     if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
+    // The seat check runs another program. Spare it when the session says it is not a lead: it
+    // declares another role, or declares none and works on a started task or in a task worktree.
+    const role = process.env['CLEO_AGENT_ROLE']?.trim();
+    const claimsLead = role === 'lead' || role === 'orchestrator';
+    if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
     const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
     const provider = TERMINAL_KEY_SOURCES.find(
       (s) => s.kind === 'provider' && process.env[s.envVar],
@@ -895,6 +900,7 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     const id = process.env[provider.envVar];
     if (!id) return false;
     const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
+    if (!claimsLead && keys?.some((key) => key.kind === 'worktree')) return false;
     if (!keys?.some((key) => key.kind === 'provider' && key.key === `env:${provider.envVar}=${id}`))
       return false;
     const project = readPortableProjectId(root);

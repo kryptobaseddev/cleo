@@ -621,7 +621,7 @@ function applySinglePlan(data: unknown, plan: ProjectionPlan): unknown {
  *
  * @internal
  */
-function hoistListWithheld(
+export function hoistListWithheld(
   container: Record<string, unknown>,
   path: string,
   rows: readonly Record<string, unknown>[],
@@ -637,102 +637,6 @@ function hoistListWithheld(
     return rest;
   });
   return withWithheldMarker({ ...container, [path]: stripped }, withheld);
-}
-
-/**
- * Matches a hold directive at a line boundary, including Markdown and emoji
- * markers. Handoffs rank by it. Surface the original source verbatim.
- */
-export const HOLD_NOTE =
-  /^(?:[\t \p{Zs}*#>_+\-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
-
-// Task notes carry a UTC stamp and may state the hold in a later sentence, in
-// capitals mid-sentence, or as the blockers of a saved JSON handoff. A false
-// match only costs bytes, so match every one of these.
-const LEAD_HOLDS = [
-  HOLD_NOTE,
-  /\b(?:HOLD|STOP|BLOCKED|BLOCKERS?)\b/,
-  /(?:^|[.:;!\n])\s*(?:hold|stop|blocked|blockers?)\b/i,
-  /"(?:blockers|hold)":\s*(?:\[\s*[^\]\s]|"[^"]|true)/,
-];
-
-/** Keep every hold and blocker note verbatim; count the ordinary ones and name their read. */
-function leadNotes(data: Record<string, unknown>) {
-  if (!Array.isArray(data.recentNotes)) return {};
-  const isHold = (note: unknown) => {
-    const text = String(note).replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
-    return LEAD_HOLDS.some((hold) => hold.test(text));
-  };
-  const ordinary = data.recentNotes.filter((note) => !isHold(note));
-  const id = isRecord(data.identity) ? data.identity.id : undefined;
-  return {
-    recentNotes: data.recentNotes.filter(isHold),
-    ...(ordinary.length > 0 && {
-      ordinaryNotes: {
-        count: ordinary.length,
-        bytes: projectionFieldBytes(ordinary),
-        fullView: `cleo show ${id} --full`,
-      },
-    }),
-  };
-}
-
-function diagnosticStatus(check: unknown) {
-  return isRecord(check) ? discloseProjection(check, { status: check.status }) : check;
-}
-
-/**
- * Summarize an already MVI-projected lead read. Keep omission sizes, routing
- * facts and diagnostic failures alongside the exact command for all details.
- */
-export function compactLeadRead(data: unknown, operation: string, fullView: string): unknown {
-  if (!isRecord(data)) return data;
-  if (operation === 'tasks.find' || operation === 'tasks.list') {
-    const path = operation === 'tasks.find' ? 'results' : 'tasks';
-    const rows = data[path];
-    if (!Array.isArray(rows) || !rows.every(isRecord)) return data;
-    return { ...hoistListWithheld(data, path, rows), fullView };
-  }
-  if (operation === 'tasks.show' && isRecord(data.task)) {
-    const view = isRecord(data.view) ? data.view : {};
-    return discloseProjection(data, {
-      task: data.task,
-      nextAction: view.nextAction,
-      childRollup: view.childRollup,
-      gatesStatus: view.gatesStatus,
-      // A criterion can carry a hold, so its text always stays, keyed by alias.
-      acceptance: Array.isArray(data.acRows)
-        ? Object.fromEntries(data.acRows.map((row) => [row.alias, row.text]))
-        : undefined,
-      fullView,
-    });
-  }
-  if (operation === 'focus.show') {
-    const { coverage, knowledgeHealth, blockers } = data;
-    const health = isRecord(knowledgeHealth)
-      ? discloseProjection(knowledgeHealth, {
-          structure: diagnosticStatus(knowledgeHealth.structure),
-          semantics: diagnosticStatus(knowledgeHealth.semantics),
-          extraction: diagnosticStatus(knowledgeHealth.extraction),
-          coverageRef: knowledgeHealth.coverageRef,
-        })
-      : knowledgeHealth;
-    return discloseProjection(data, {
-      coverage: diagnosticStatus(coverage),
-      knowledgeHealth: health,
-      blockers,
-      readyWave: data.readyWave,
-      ...leadNotes(data),
-      _truncated: data._truncated,
-      _truncatedFields: data._truncatedFields,
-      fullView,
-    });
-  }
-  if (operation === 'orchestrate.status' && Array.isArray(data.workers)) {
-    const workers = data.workers.filter((w) => !isRecord(w) || !w.stoppedAt);
-    return { ...data, workers, stoppedCount: data.workers.length - workers.length, fullView };
-  }
-  return data;
 }
 
 /**

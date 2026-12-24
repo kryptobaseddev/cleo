@@ -29,6 +29,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { getProjectionOptOut } from '../projection-context.js';
 
 /**
  * `cleo focus <id>` — single-envelope task orientation.
@@ -58,7 +59,8 @@ export const focusCommand = defineCommand({
       'query',
       'focus',
       'show',
-      { id: args['id'] as string },
+      // `--full` prints every note, as `cleo show <id> --full` does.
+      { id: args['id'] as string, ...(getProjectionOptOut() && { allNotes: true }) },
       { command: 'focus' },
     );
   },

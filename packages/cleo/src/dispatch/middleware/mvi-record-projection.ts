@@ -32,7 +32,6 @@
 import type { ProjectionMode } from '@cleocode/core';
 import {
   applyProjectionPlan,
-  compactLeadRead,
   PROJECTION_PLANS,
   resolveProjectionMode,
 } from '@cleocode/core/dispatch/mvi-projection';
@@ -201,7 +200,11 @@ export function createMviRecordProjection(): Middleware {
           ),
         };
       } else {
-        response.data = fullView ? compactLeadRead(projected, opKey, fullView) : projected;
+        response.data = projected;
+        if (fullView) {
+          const { compactLeadRead } = await import('@cleocode/core/sessions/lead-read');
+          response.data = compactLeadRead(projected, opKey, fullView);
+        }
       }
     }
     // Stamp the choice on every response that ran through a planned op,

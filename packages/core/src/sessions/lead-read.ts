@@ -1,0 +1,184 @@
+/**
+ * The compact views a confirmed lead gets by default (T15671).
+ *
+ * It sits beside {@link isSessionHold}, not in the projector: `handoff.ts`
+ * imports the projector, and only a lead read should load this module.
+ *
+ * @task T15671
+ */
+import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
+import { discloseProjection, hoistListWithheld, WITHHELD_KEY } from '../dispatch/mvi-projection.js';
+import { isSessionHold } from './handoff.js';
+
+type Row = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Row {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A hold that no clause starts with: capitals mid-sentence, "on hold", or a saved JSON field. */
+const inlineHold = /\b(?:HOLD|STOP)\b|\b[Oo]n hold\b|"hold":\s*(?:true|"[^"])/;
+
+/**
+ * Any form of the word block, in any case and markup: "**Blocker:**",
+ * "## Blockers", "> Blocked on", "is blocked by". An empty JSON `blockers`
+ * list names none. A false match only costs bytes; a miss hides a blocker.
+ */
+const blocker = /(?<![a-z])block(?:ed|ers?|ing)(?![a-z])(?!"\s*:\s*(?:\[\s*\]|null|""))/i;
+
+/**
+ * Whether a task note states a hold or a blocker. {@link isSessionHold} reads
+ * only the start of a line, and a task note opens with a UTC stamp and may
+ * state its hold in a later sentence, so every clause is checked.
+ *
+ * @param note - One stored task note, stamp included.
+ * @returns True when the lead view must keep the note verbatim.
+ */
+export function isLeadHoldNote(note: string): boolean {
+  return (
+    blocker.test(note) || inlineHold.test(note) || note.split(/[.:;!?"]\s*|\n/).some(isSessionHold)
+  );
+}
+
+/** Keep every hold and blocker note verbatim; count the ordinary ones. */
+function leadNotes(notes: unknown) {
+  if (!Array.isArray(notes)) return {};
+  const holds = notes.filter((note) => isLeadHoldNote(String(note)));
+  const ordinary = notes.filter((note) => !holds.includes(note));
+  return {
+    recentNotes: holds,
+    ...(ordinary.length > 0 && {
+      ordinaryNotes: { count: ordinary.length, bytes: projectionFieldBytes(ordinary) },
+    }),
+  };
+}
+
+const PROSE_FIELDS = /(?:^|\/)(?:acceptance|description|notes)$/;
+
+/**
+ * Shorten a record's omission marker: name the withheld prose with its size and
+ * sum every other field under `*`. Nothing is hidden: the sizes still add up.
+ */
+function shortenWithheld(record: Row): Row {
+  const marker = record[WITHHELD_KEY];
+  if (!isRecord(marker)) return record;
+  const short: Record<string, number> = {};
+  for (const [field, bytes] of Object.entries(marker)) {
+    if (typeof bytes !== 'number' || bytes === 0) continue;
+    const key = PROSE_FIELDS.test(field) ? field : field.replace(/[^/]+$/, '*');
+    short[key] = (short[key] ?? 0) + bytes;
+  }
+  return { ...record, [WITHHELD_KEY]: short };
+}
+
+function diagnosticStatus(check: unknown) {
+  return isRecord(check) ? discloseProjection(check, { status: check.status }) : check;
+}
+
+/**
+ * Keep what routes a lead: id, title, status, priority, type, parent and where
+ * the query matched. The match reason only explains its kind, and a kind equal
+ * to the page's search type repeats it.
+ */
+function leadRow(row: Row, searchType: unknown): Row {
+  const { kind, scope, match, ...rest } = row;
+  const { reason, ...found } = isRecord(match) ? match : {};
+  const dropped = [kind, scope, reason];
+  if (found.kind === searchType) {
+    dropped.push(found.kind);
+    delete found.kind;
+  }
+  const marker = isRecord(row[WITHHELD_KEY]) ? row[WITHHELD_KEY] : {};
+  return {
+    ...rest,
+    ...(isRecord(match) && { match: found }),
+    [WITHHELD_KEY]: {
+      ...marker,
+      '*': dropped.reduce<number>(
+        (sum, value) => sum + (value === undefined ? 0 : projectionFieldBytes(value)),
+        0,
+      ),
+    },
+  };
+}
+
+function leadShow(data: Row, task: Row, fullView: string): Row {
+  const view = isRecord(data.view) ? data.view : {};
+  const { acRows, ...rest } = data;
+  if (!Array.isArray(acRows))
+    return shortenWithheld({
+      ...discloseProjection(data, {
+        task: shortenWithheld(task),
+        nextAction: view.nextAction,
+        fullView,
+      }),
+    });
+  // The criteria below are the same text, so neither copy counts as withheld.
+  const { acceptance: _shown, ...marker } = isRecord(task[WITHHELD_KEY]) ? task[WITHHELD_KEY] : {};
+  return shortenWithheld({
+    ...discloseProjection(rest, {
+      task: shortenWithheld({ ...task, [WITHHELD_KEY]: marker }),
+      nextAction: view.nextAction,
+      childRollup: view.childRollup,
+      gatesStatus: view.gatesStatus,
+      // A criterion can carry a hold, so its text always stays, keyed by alias.
+      acceptance: Object.fromEntries(acRows.map((row) => [row.alias, row.text])),
+      fullView,
+    }),
+  });
+}
+
+/**
+ * Summarize an already MVI-projected lead read. Keep omission sizes, routing
+ * facts and diagnostic failures alongside the exact command for all details.
+ *
+ * @param data - The projected response data.
+ * @param operation - The canonical `<domain>.<operation>` identifier.
+ * @param fullView - The exact command that prints everything withheld.
+ * @returns The compact view, or `data` when its shape is not recognised.
+ */
+export function compactLeadRead(data: unknown, operation: string, fullView: string): unknown {
+  if (!isRecord(data)) return data;
+  if (operation === 'tasks.find' || operation === 'tasks.list') {
+    const path = operation === 'tasks.find' ? 'results' : 'tasks';
+    const rows = data[path];
+    if (!Array.isArray(rows) || !rows.every(isRecord)) return data;
+    return {
+      ...shortenWithheld(
+        hoistListWithheld(
+          data,
+          path,
+          rows.map((row) => leadRow(row, data.searchType)),
+        ),
+      ),
+      fullView,
+    };
+  }
+  if (operation === 'tasks.show' && isRecord(data.task)) return leadShow(data, data.task, fullView);
+  if (operation === 'focus.show') {
+    const { coverage, knowledgeHealth, blockers } = data;
+    const health = isRecord(knowledgeHealth)
+      ? discloseProjection(knowledgeHealth, {
+          structure: diagnosticStatus(knowledgeHealth.structure),
+          semantics: diagnosticStatus(knowledgeHealth.semantics),
+          extraction: diagnosticStatus(knowledgeHealth.extraction),
+          coverageRef: knowledgeHealth.coverageRef,
+        })
+      : knowledgeHealth;
+    return discloseProjection(data, {
+      coverage: diagnosticStatus(coverage),
+      knowledgeHealth: health,
+      blockers,
+      readyWave: data.readyWave,
+      ...leadNotes(data.recentNotes),
+      _truncated: data._truncated,
+      _truncatedFields: data._truncatedFields,
+      fullView,
+    });
+  }
+  if (operation === 'orchestrate.status' && Array.isArray(data.workers)) {
+    const workers = data.workers.filter((w) => !isRecord(w) || !w.stoppedAt);
+    return { ...data, workers, stoppedCount: data.workers.length - workers.length, fullView };
+  }
+  return data;
+}

@@ -166,6 +166,7 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
         formatProjectManifest({ schemaVersion: 1, id, name: 'Seat' }),
       );
       vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'holder');
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       await bindTerminalToSession(sessionId, db.tempDir, [
         {
           key: 'env:CLAUDE_CODE_SESSION_ID=holder',
@@ -215,6 +216,34 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       state.liveness.authoritative = false;
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
       expect(drainWarnings()).toBeUndefined();
+
+      // A session that is not a lead by its own account never pays for the seat call.
+      state.liveness.authoritative = true;
+      const asks = async () => {
+        run.mockClear();
+        const held = await holdsLeadSeat(db.tempDir, sessionId);
+        return { held, calls: run.mock.calls.length };
+      };
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      expect(await asks()).toEqual({ held: false, calls: 0 });
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      const session = (await db.accessor.loadSessions()).find((s) => s.id === sessionId);
+      if (!session) throw new Error('bound session missing');
+      await db.accessor.upsertSingleSession({
+        ...session,
+        taskWork: { taskId: 'T1', setAt: new Date().toISOString() },
+      });
+      expect(await asks()).toEqual({ held: false, calls: 0 });
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      await db.accessor.upsertSingleSession(session);
+      await bindTerminalToSession(sessionId, db.tempDir, [
+        { key: 'worktree:/wt/T1', source: 'cwd', kind: 'worktree' },
+      ]);
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      expect(await asks()).toEqual({ held: false, calls: 0 });
     } finally {
       vi.restoreAllMocks();
       await db.cleanup();

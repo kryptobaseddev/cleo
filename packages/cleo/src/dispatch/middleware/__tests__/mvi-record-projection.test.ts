@@ -367,7 +367,6 @@ describe('lead CLI defaults (T15671)', () => {
       task: { id: 'T9922' },
       nextAction: 'review',
       acceptance: { AC1: 'Ship it. HOLD until QA signs off' },
-      _withheld: { acRows: expect.any(Number) },
     });
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
     const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
@@ -420,11 +419,80 @@ describe('lead CLI defaults (T15671)', () => {
     expect(data).toMatchObject({
       readyWave,
       recentNotes: holds,
-      ordinaryNotes: { count: 2, bytes: expect.any(Number), fullView: 'cleo show T9922 --full' },
+      ordinaryNotes: { count: 2, bytes: expect.any(Number) },
       fullView: 'cleo focus T9922 --full',
       _withheld: { brainContext: 25000 },
     });
     expect(focus.params).toMatchObject({ allNotes: true });
+  });
+
+  it.each([
+    '**Blocker:** T4 not merged',
+    '- [ ] Hold merges until Friday',
+    'PR is blocked by T9',
+    '## Blockers\n- T4',
+    '> Blocked on T9',
+    '• Stop all merges',
+    '1️⃣ Hold the release',
+    '[Hold] waiting for owner',
+    'Status: Blocked - needs owner',
+    'Blocking: owner answer',
+    'Merge is on hold until T4',
+    '__Blocked__ by T2',
+  ])('keeps this hold or blocker form on lead focus: %s', async (text) => {
+    process.argv = ['node', 'cleo', 'focus', 'T9922'];
+    const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
+    const note = `2026-12-24 05:00:00 UTC: ${text}`;
+    const ordinary = ['CI is green', 'unblocked T7', 'stop-gap fix landed'];
+    const { data } = await project(focus, async () =>
+      makeSuccessResponse({ identity: { id: 'T9922' }, recentNotes: [...ordinary, note] }),
+    );
+    expect(data).toMatchObject({ recentNotes: [note], ordinaryNotes: { count: 3 } });
+  });
+
+  it('states repeated row metadata once and keeps every omitted byte counted', async () => {
+    const reason = 'Case-insensitive literal query terms in the named fields';
+    const rows = ['lexical', 'fuzzy'].map((kind) => ({
+      ...FULL_TASK,
+      scope: 'feature',
+      cancelledAt: '',
+      createdAt: '2026-05-24T00:00:00.000Z',
+      match: { kind, fields: ['title'], terms: ['lead'], reason },
+    }));
+    process.argv = ['node', 'cleo', 'find', 'lead'];
+    const find = { ...makeRequest('tasks', 'find', {}), sessionId: 'lead' };
+    const { data } = await project(find, async () =>
+      makeSuccessResponse({ results: rows, searchType: 'lexical' }),
+    );
+    const size = (value: string) => Buffer.byteLength(value);
+    expect(data).toMatchObject({
+      results: [
+        { id: 'T9922', status: 'pending', match: { fields: ['title'], terms: ['lead'] } },
+        // A match kind that differs from the page's search type stays on its row.
+        { match: { kind: 'fuzzy' } },
+      ],
+    });
+    expect(data).toHaveProperty('_withheld', {
+      'results/*/*':
+        2 * (size(reason) + size('feature') + 24 + size(JSON.stringify(FULL_TASK.verification))) +
+        size('lexical'),
+      'results/*/acceptance': 2 * size(JSON.stringify(FULL_TASK.acceptance)),
+      'results/*/description': 2 * size(FULL_TASK.description),
+    });
+    expect(JSON.stringify(data)).not.toContain(reason);
+  });
+
+  it('never calls criteria it prints withheld, and names the withheld prose', async () => {
+    process.argv = ['node', 'cleo', 'show', 'T9922'];
+    const show = { ...makeRequest('tasks', 'show', { taskId: 'T9922' }), sessionId: 'lead' };
+    const { data } = await project(show, async () =>
+      makeSuccessResponse({ task: FULL_TASK, acRows: [{ alias: 'AC1', text: 'Ship it' }] }),
+    );
+    expect(data).not.toHaveProperty('_withheld');
+    expect(data).toHaveProperty('task._withheld', {
+      '*': Buffer.byteLength(JSON.stringify(FULL_TASK.verification)),
+      description: Buffer.byteLength(FULL_TASK.description),
+    });
   });
 
   it('keeps reaps and live workers, with all records on --all or epic reads', async () => {
