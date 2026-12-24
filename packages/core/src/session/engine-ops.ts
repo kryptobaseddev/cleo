@@ -90,13 +90,14 @@ import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
   commitSessionEnd,
-  findHarnessOwner,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  leadSessionFix,
   readSessionEnd,
   refuseAmbiguousHarness,
   resolveBoundSession,
+  resolveHarnessParent,
   resolveSessionForRead,
   SESSION_UNBOUND_ALTERNATIVES,
   SESSION_UNBOUND_FIX,
@@ -105,8 +106,6 @@ import {
   type SessionStartConflicts,
   sessionAdoptedEndMessage,
   sessionUnboundMessage,
-  sharedHarnessFix,
-  UNKNOWN_PARENT_FIX,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { getDbPath } from '../store/sqlite.js';
@@ -580,7 +579,20 @@ function sessionStartConflictError(
     );
   }
   const conflictId = blocking[0]?.id ?? 'unknown';
-  const handleSuffix = agentHandle ? ` for agent '${agentHandle}'` : '';
+  // The name itself is taken, so `--agent <handle>` is what just failed: name what works.
+  if (agentHandle) {
+    return engineError(
+      'E_SESSION_CONFLICT',
+      `Agent '${agentHandle}' already has an active session (${conflictId}).`,
+      {
+        fix:
+          `If it is yours, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
+          `run 'cleo session end --session ${conflictId}', then 'cleo session start --agent ${agentHandle}'. ` +
+          'If another agent runs under that name, start with a different --agent name.',
+        details: { activeSessionId: conflictId, ...counts },
+      },
+    );
+  }
   // T12500 review: never advise ending the blocker — from a second agent that
   // is a scripted way to end SOMEONE ELSE's session. Lead with starting your
   // own (`--agent`) or adopting it if it really is yours.
@@ -597,7 +609,7 @@ function sessionStartConflictError(
       : '';
   return engineError(
     'E_SESSION_CONFLICT',
-    `An active session already exists${handleSuffix} (${conflictId}).${own}${bulk}`,
+    `An active session already exists (${conflictId}).${own}${bulk}`,
     {
       fix:
         `Run 'cleo session start --agent <handle> …' to start your own session, or ` +
@@ -713,19 +725,25 @@ export async function sessionStart(
     // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
     // already owns that harness session is this one's parent, so this one is never the lead.
     // A failed lookup records the session as its own parent: unknown, so never the lead.
-    const owner = await findHarnessOwner(projectRoot).catch(() => 'unknown' as const);
-    const harnessParent =
-      owner === 'unknown' ? sessionId : owner && !owner.adopted ? owner.session.id : null;
-    if (owner === 'unknown' || owner?.adopted)
+    const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
+      sessionId,
+      projectRoot,
+    );
+    if (owner === 'unknown' || owner?.adopted) {
+      const why =
+        owner === 'unknown'
+          ? 'CLEO could not read which session owns this harness'
+          : `this harness also runs session ${owner.session.id}`;
+      const fix = leadSessionFix({
+        other: owner === 'unknown' ? null : owner.session,
+        restart: true,
+      });
       pushWarning({
         // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: `Session ${sessionId} started, but it cannot take the lead seat: ${
-          owner === 'unknown'
-            ? `CLEO could not read which session owns this harness. ${UNKNOWN_PARENT_FIX}`
-            : `this harness also runs session ${owner.session.id}. ${sharedHarnessFix(owner.session.id)}`
-        }`,
+        message: `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`,
       });
+    }
 
     // T4959: Chain linking — find most recent ended session for same scope
     const previousSessionId = await findNewestEndedSession(
