@@ -32,7 +32,12 @@ import {
   resolveMigrationsFolder,
   tasksSchemaAtHead,
 } from '../sqlite.js';
-import { captureTriggerDrift, hasCaptureStamp, setCaptureEnabled } from '../sync/capture.js';
+import {
+  captureTriggerDrift,
+  hasCaptureStamp,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../sync/capture.js';
 import { loadClock } from '../sync/clock-store.js';
 import { setSyncFlag } from '../sync/flags.js';
 import { encodeHlc } from '../sync/hlc.js';
@@ -262,6 +267,65 @@ describe('T14210 — cold open of a store at head', () => {
       expect(c.done(reopened, before), c.name).toBe(true);
       await endProcess();
     }
+  }, 120_000);
+
+  /**
+   * Open the project store while another process commits `change` right after
+   * the at-head test, at the first statement of the schema pass.
+   */
+  async function openWithRace(change: (other: DatabaseSync) => void): Promise<DatabaseSync> {
+    const prepare = DatabaseSync.prototype.prepare;
+    let raced = false;
+    DatabaseSync.prototype.prepare = function (this: DatabaseSync, ...args) {
+      if (!raced && args[0].includes('count(*) AS n FROM main.cleo_trigger_suspend')) {
+        raced = true;
+        const other = new DatabaseSync(storePath('project'));
+        try {
+          change(other);
+        } finally {
+          other.close();
+        }
+      }
+      return prepare.apply(this, args);
+    };
+    try {
+      return await openStore('project');
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+      expect(raced).toBe(true);
+    }
+  }
+
+  it('T15633: a column migration committed between the at-head test and the pass keeps its capture triggers', async () => {
+    await syncOn();
+    const epoch = leaseEpoch();
+    const db = await openWithRace((other) => {
+      other.exec('ALTER TABLE tasks_tasks ADD COLUMN race_col TEXT');
+      expect(installCaptureTriggers(other, 'project').replaced.length).toBeGreaterThan(0);
+    });
+    const triggers = db
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tasks_tasks' AND name LIKE '\\_sync\\_cap%' ESCAPE '\\' AND sql LIKE '%race_col%'",
+      )
+      .all();
+    expect(triggers.length).toBeGreaterThan(0);
+    expect(captureTriggerDrift(db, 'project')).toEqual({ missing: [], differing: [], extra: [] });
+    expect(leaseEpoch()).toBeGreaterThan(epoch);
+    // The published handle writes again.
+    expect(db.prepare('PRAGMA query_only').get()).toEqual({ query_only: 0 });
+  }, 120_000);
+
+  it('T15633: a row left without a uid between the at-head test and the pass is filled under the lease', async () => {
+    await syncOn();
+    const epoch = leaseEpoch();
+    const db = await openWithRace((other) => {
+      other.exec(
+        "INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T9001', 'raced', 'task', 'pending', 'medium')",
+      );
+    });
+    const row = db.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T9001'").get();
+    expect(row?.['uid']).toEqual(expect.any(String));
+    expect(leaseEpoch()).toBeGreaterThan(epoch);
   }, 120_000);
 
   it('AC1/AC3: a fresh process binds the tasks and brain domains under a held write lock and reads, with no BEGIN IMMEDIATE', async () => {

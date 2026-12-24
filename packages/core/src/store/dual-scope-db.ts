@@ -1185,6 +1185,58 @@ async function openSchemaAtHead(
   }
 }
 
+/** The store's live schema cookie: any committed schema change moves it. */
+function liveSchemaVersion(nativeDb: DatabaseSync): number {
+  const row = nativeDb.prepare('PRAGMA main.schema_version').get() as { schema_version: number };
+  return row.schema_version;
+}
+
+/** Whether SQLite refused a write (`SQLITE_READONLY`), also when drizzle wrapped the error. */
+function isReadonlyRefusal(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if ('errcode' in err && (Number(err.errcode) & 0xff) === 8) return true;
+  return isReadonlyRefusal(err.cause);
+}
+
+/**
+ * Run the schema pass of an at-head store without the cold-open lease, and
+ * without the ability to write (T15633).
+ *
+ * The at-head answer and the pass share one column snapshot, so another
+ * process can migrate the store in between. The pass then compares live
+ * triggers with stale columns and would replace the new capture triggers.
+ * `query_only` makes SQLite refuse every write of the pass, and the schema
+ * cookie read before the at-head test shows a schema change even when the
+ * pass tried no write. In both cases, or when the pass reports a step it
+ * could not finish, the caller runs the whole pass again under the lease.
+ * The handle is not published yet, so no other caller sees `query_only`.
+ *
+ * @param nativeDb - The unpublished connection.
+ * @param atHead - The at-head test ({@link openSchemaAtHead}).
+ * @param pass - The schema pass; false when a step failed without throwing.
+ * @returns True when the pass ran to its end on an unchanged schema.
+ * @throws The pass's own error, when neither a refused write nor a schema change explains it.
+ * @task T15633
+ */
+async function schemaPassWithoutWriting(
+  nativeDb: DatabaseSync,
+  atHead: () => Promise<boolean>,
+  pass: () => Promise<boolean>,
+): Promise<boolean> {
+  const version = liveSchemaVersion(nativeDb);
+  if (!(await atHead())) return false;
+  nativeDb.exec('PRAGMA query_only = ON');
+  try {
+    return (await pass()) && liveSchemaVersion(nativeDb) === version;
+  } catch (err) {
+    if (isReadonlyRefusal(err)) return false;
+    if (nativeDb.isOpen && liveSchemaVersion(nativeDb) !== version) return false;
+    throw err;
+  } finally {
+    if (nativeDb.isOpen) nativeDb.exec('PRAGMA query_only = OFF');
+  }
+}
+
 /**
  * Whether the schema pass has row-identity work: identity schema to heal
  * (T12878). A scope with nothing declared has none. The fill is decided after
@@ -1587,7 +1639,7 @@ export async function openDualScopeDbAtPath(
       // and `runExodusMigrate` CLOSES + re-opens the scope handles, which would
       // close the very handle the lease row lives on mid-section. Releasing first is
       // both correct (exodus is already serialized) and necessary (no close-under-lease).
-      const coldOpen = async (): Promise<DualScopeDbHandle> => {
+      const schemaPass = async (): Promise<boolean> => {
         // Reconcile the migration journal (handles WAL/journal divergence across
         // SQLite version upgrades — same pattern as sqlite.ts / memory-sqlite.ts).
         // T11829: pass the OTHER lineages that share this scope's consolidated cleo.db
@@ -1614,9 +1666,14 @@ export async function openDualScopeDbAtPath(
         if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
           const pending = await prepareFillWriters(nativeDb, scope);
           // A derived rewrite: uncaptured, its tables marked suspect (S2).
-          prepareRowIdentityUnderCapture(nativeDb, scope, { pending });
+          // It never throws: a null report is a fill that failed (T15633).
+          return prepareRowIdentityUnderCapture(nativeDb, scope, { pending }).report !== null;
         }
+        return true;
+      };
 
+      // Build the handle and publish it, after the schema pass.
+      const publish = async (): Promise<DualScopeDbHandle> => {
         execution?.assertActive();
         log.debug({ scope, dbPath: normalizedPath }, 'dual-scope cleo.db ready');
 
@@ -1737,23 +1794,37 @@ export async function openDualScopeDbAtPath(
       // scope reads as already at head gets none, so the same pass runs without
       // claiming the lease (its claim is a BEGIN IMMEDIATE that made every open,
       // read commands included, wait behind any other writer). Any doubt, and
-      // every store owing schema work, takes the lease.
+      // every store owing schema work, takes the lease. That pass cannot write
+      // (T15633): when it would, or the schema moved under it, it is abandoned
+      // before the handle is published and the leased pass runs in full.
       // T15076: the schema pass answers its existence and column questions
       // from one schema snapshot. The at-head test and the unleased pass share
       // one; the leased pass takes its own inside the lease, so it never reads
       // a schema another writer changed while this open waited for it.
       const handle =
         (await withSchemaSnapshot(nativeDb, async () =>
-          (await openSchemaAtHead(scope, nativeDb, migrationsFolder, {
-            mode: syncMode,
-            dbPath: normalizedPath,
-          }))
-            ? coldOpen()
+          (await schemaPassWithoutWriting(
+            nativeDb,
+            () =>
+              openSchemaAtHead(scope, nativeDb, migrationsFolder, {
+                mode: syncMode,
+                dbPath: normalizedPath,
+              }),
+            schemaPass,
+          ))
+            ? publish()
             : undefined,
         )) ??
-        (await withColdOpenLease(scope, nativeDb, () => withSchemaSnapshot(nativeDb, coldOpen), {
-          execution,
-        }));
+        (await withColdOpenLease(
+          scope,
+          nativeDb,
+          () =>
+            withSchemaSnapshot(nativeDb, async () => {
+              await schemaPass();
+              return publish();
+            }),
+          { execution },
+        ));
 
       // ── Exodus-on-open (E6 · T11553) — runs AFTER the cold-open lease releases ──
       // Data-continuity safety net: on a canonical open where the consolidated
