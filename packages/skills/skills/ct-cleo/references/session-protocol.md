@@ -56,8 +56,9 @@ ct complete <id>               # Complete current, when it is done
 ```
 
 Stopping needs no session end and no handoff (D11268, T14997): a crash or a
-forgotten `session end` loses nothing. `cleo resume` shows each in-flight
-task's latest intent drawn from what you already write. Keep it current with
+forgotten `session end` loses nothing. `cleo resume --board` shows each
+in-flight task's latest intent drawn from what you already write (with a typed
+lead handoff, bare `cleo resume` shows only the tasks the roots name). Keep it current with
 normal work:
 
 ```bash

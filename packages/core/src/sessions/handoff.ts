@@ -137,6 +137,28 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
   'refs',
 ];
 
+/** Reject explicit instructions that normalization would silently discard before ending a session. */
+export function continuationInputError(input: Partial<SessionContinuation>): string | null {
+  for (const key of CONTINUATION_KEYS) {
+    const items = input[key];
+    if (items === undefined) continue;
+    if (!Array.isArray(items)) return `${key} must be a list of strings.`;
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (typeof item !== 'string') return `${key} must contain only strings.`;
+      const text = item.trim();
+      if (!text) continue;
+      // Next actions have a per-step truncation receipt. No other field has one.
+      if (key !== 'nextActions' && text.length > CONTINUATION_MAX_CHARS)
+        return `${key} contains an item longer than ${CONTINUATION_MAX_CHARS} characters.`;
+      seen.add(text);
+      if (seen.size > CONTINUATION_MAX_ITEMS)
+        return `${key} contains more than ${CONTINUATION_MAX_ITEMS} distinct items.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Normalize a structured session continuation (T14959): trim each item, drop
  * empty and repeated ones, and bound every list ({@link CONTINUATION_MAX_ITEMS}
@@ -515,14 +537,44 @@ function written(row: HandoffEvidence) {
   );
 }
 
-// Only a line-leading directive counts. Accept Markdown and list markers,
-// including an unchecked box or a keycap, without rewriting the source text.
-const holdNote =
-  /^(?:[\t\p{Zs}*#>_+•-]|\[[\t\p{Zs}]\]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)]|\d\ufe0f?\u20e3)*(?:\[(?:HOLD|STOP)\]|(?:HOLD(?![\t\p{Zs}-]+music\b)|STOP(?!-gap\b))_{0,2}\b)/imu;
+// All hold readers use this one rule. Only consider a directive at a line
+// or sentence boundary. Preserve the original text, including its markup.
+const directive =
+  /^((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/iu;
+const stopNoun = /^[\t\p{Zs}-]+(?:gaps?|loss(?:es)?)\b/iu;
+const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
+// A period inside a version, path or decimal does not end an instruction.
+const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
+const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
-/** Recognize written STOP and HOLD directives for both ranking and recovery. @internal */
+/** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
-  return holdNote.test(text);
+  for (const sentence of text.split(sentenceEnd)) {
+    const match = directive.exec(sentence);
+    if (!match) continue;
+    const prefix = match[1]!;
+    const word = match[2]!;
+    const rest = sentence.slice(match[0].length);
+    // List markers are decoration, never a reason to classify the line.
+    // Only punctuation paired with the keyword makes it explicit.
+    if (
+      /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
+      (prefix.endsWith('[') && rest.startsWith(']')) ||
+      (prefix.endsWith('(') && rest.startsWith(')')) ||
+      (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
+    )
+      return true;
+
+    // Stop-gap, stop-loss and hold music are nouns even in uppercase.
+    if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) continue;
+    if (word === word.toUpperCase()) return true;
+    if (
+      (word === 'Stop' || word === 'Hold') &&
+      (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
+    )
+      return true;
+  }
+  return false;
 }
 
 function evidenceClass(row: HandoffEvidence) {

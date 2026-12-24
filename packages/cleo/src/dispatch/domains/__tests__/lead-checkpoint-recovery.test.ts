@@ -16,11 +16,16 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
-  const cli = (args: string[], sessionId?: string, env: Record<string, string> = {}) => {
+  const cli = (
+    args: string[],
+    sessionId?: string,
+    expectedError?: string,
+    env: Record<string, string> = {},
+  ) => {
     const proc = spawnSync(
       process.execPath,
       [resolve(import.meta.dirname, '../../../../dist/cli/index.js'), ...args],
@@ -45,6 +50,14 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
         timeout: 30000,
       },
     );
+    if (expectedError) {
+      expect(proc.status).toBe(6);
+      expect(parseSoleEnvelope(proc.stdout)).toMatchObject({
+        success: false,
+        error: { codeName: expectedError },
+      });
+      return;
+    }
     expect(proc.status, proc.error?.message ?? proc.stderr + proc.stdout).toBe(0);
     const result = parseSoleEnvelope(proc.stdout);
     expect(result.success).toBe(true);
@@ -153,6 +166,249 @@ esac
     if (kind !== 'pr') await save('T803', 'Independent work');
     await awaitBackgroundOps();
     await closeAllDatabases();
+
+    if (kind === 'roundtrip') {
+      const writer = cli(['session', 'start', '--agent', 'writer']) as Session;
+      const note = 'STOP until the owner confirms';
+      const steps = ['Check the reviewer', 'Recheck the PR head'];
+      const holds = ['No deploy', 'No takeover', 'X'.repeat(500)];
+      const refs = Array.from({ length: 50 }, (_, i) => 'D' + (11306 + i));
+      const later = 'Watcher restarted';
+      const handoff = {
+        note,
+        nextAction: steps[0],
+        claimedTaskIdsAtEnd: ['T803'],
+        continuation: {
+          nextActions: steps,
+          blockers: holds,
+          refs,
+          prHeads: ['#317@abc1234'],
+          changedWork: ['Reviewed queue'],
+          branches: ['task/T803'],
+          worktrees: ['checkout'],
+        },
+      };
+      const notes = [
+        'Independent work',
+        expect.stringMatching(/ UTC: STOP until the owner confirms$/),
+        expect.stringMatching(/ UTC: Watcher restarted$/),
+        expect.stringMatching(/ UTC: Review pending$/),
+        expect.stringMatching(/ UTC: Hold release$/),
+        expect.stringMatching(/ UTC: Check A, B \| C$/),
+        expect.stringMatching(/ UTC: Keep both\nlines$/),
+      ];
+      const readNotes = (count = notes.length) =>
+        expect(cli(['show', 'T803', '--full'])).toMatchObject({
+          task: { priority: 'high', notes: notes.slice(0, count) },
+        });
+      const checkClaim = (claimed: boolean) =>
+        expect(cli(['claim', 'show', 'T803'])).toMatchObject({ claimed });
+      const readEnd = (sessionId = writer.id) => {
+        checkClaim(false);
+        expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject(
+          { handoff },
+        );
+        expect(cli(['session', 'handoff', '--full'])).toMatchObject({
+          handoff: { ...handoff, sessionId, actionPrStatus: 'unknown' },
+        });
+        readNotes();
+      };
+      // Each command and each proof starts in its own process, without a shared JS cache.
+      const rows = [
+        {
+          write: ['note', 'T803', note],
+          read: () =>
+            expect(cli(['show', 'T803', '--full'])).toMatchObject({
+              task: { notes: notes.slice(0, 2) },
+            }),
+        },
+        {
+          write: [
+            'update',
+            'T803',
+            '--note',
+            later,
+            '--notes=Review pending',
+            '--note',
+            'Hold release',
+            '--priority',
+            'high',
+          ],
+          read: () => readNotes(5),
+        },
+        {
+          write: [
+            'update',
+            'T803',
+            '--params',
+            JSON.stringify({ notes: ['Check A, B | C', 'Keep both\nlines'] }),
+          ],
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--note', '--notes=missing previous value'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--params', '{"priority":"low","notes":["never append"," "]}'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--checkpoint-task', 'T802', '--note', 'a', '--notes=b'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--params', '{"priority":"low"}', '--note', 'c'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        { write: ['claim', 'T803'], read: () => checkClaim(true) },
+        {
+          write: ['unclaim', 'T803'],
+          read: () => {
+            checkClaim(false);
+            readNotes();
+          },
+        },
+        { write: ['claim', 'T803'], read: () => checkClaim(true) },
+        {
+          write: [
+            'session',
+            'end',
+            '--next-action',
+            'Read',
+            '--blocker',
+            'X'.repeat(500) + 'A',
+            '--blocker',
+            'X'.repeat(500) + 'B',
+          ],
+          error: 'E_VALIDATION',
+          read: () => checkClaim(true),
+        },
+        {
+          write: [
+            'session',
+            'end',
+            '--blocker',
+            'STOP',
+            ...refs.map((ref) => '--ref=' + ref),
+            '--ref=T999',
+          ],
+          error: 'E_VALIDATION',
+          read: () => checkClaim(true),
+        },
+        {
+          write: [
+            'session',
+            'end',
+            '--session',
+            writer.id,
+            '--note',
+            note,
+            ...steps.flatMap((step) => ['--next-action', step]),
+            ...holds.flatMap((hold) => ['--blocker', hold]),
+            ...refs.map((ref) => '--ref=' + ref),
+            '--pr-head',
+            '#317@abc1234',
+            '--changed',
+            'Reviewed queue',
+            '--branch',
+            'task/T803',
+            '--worktree',
+            'checkout',
+          ],
+          read: readEnd,
+        },
+      ];
+      for (const row of rows) {
+        cli(row.write, writer.id, row.error);
+        row.read();
+      }
+
+      const { id: sessionId } = cli(['session', 'start', '--agent', 'dispatch-writer']) as Session;
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      vi.stubEnv('CLEO_SESSION_END_SNAPSHOT', 'inline');
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const handler = new SessionHandler();
+      for (const continuation of [
+        { blockers: [...holds, 'X'.repeat(501)], refs },
+        { blockers: holds, refs: [...refs, 'T999'] },
+      ]) {
+        const rejected = await handler.mutate('end', { sessionId, note, continuation });
+        expect(rejected).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+        expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({
+          id: sessionId,
+          status: 'active',
+        });
+        checkClaim(true);
+      }
+      const ended = await handler.mutate('end', {
+        sessionId,
+        note,
+        continuation: structuredClone(handoff.continuation),
+      });
+      expect(ended).toMatchObject({ success: true, data: { sessionId, ended: true } });
+      readEnd(sessionId);
+
+      // Exercise orchestrate.handoff with the real session operations, keeping
+      // the successor in this non-git fixture.
+      const { orchestrateHandoff } = await import('@cleocode/core/orchestrate/handoff-ops');
+      const { sessionStatus, sessionEnd, sessionContextInject } = await import(
+        '@cleocode/core/session/engine-ops'
+      );
+      mkdirSync(join(root, 'protocols'), { recursive: true });
+      writeFileSync(join(root, 'protocols', 'implementation.md'), '# Implementation protocol\n');
+      const predecessor = cli(['session', 'start', '--agent', 'orchestrator']) as Session;
+      cli(['update', 'T802', '--files', 'src/review.ts'], predecessor.id);
+      cli(['claim', 'T803'], predecessor.id);
+      vi.stubEnv('CLEO_SESSION_ID', predecessor.id);
+      const instructions = { note: 'Hold release Δ\nAwait review.', nextAction: 'Verify T803' };
+      const inputs = {
+        taskId: 'T802',
+        protocolType: 'implementation',
+        noWorktree: true,
+        ...instructions,
+      };
+      const operations = { sessionStatus, sessionEnd, sessionContextInject };
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: true,
+        data: {
+          predecessorSessionId: predecessor.id,
+          endedSessionId: predecessor.id,
+          steps: {
+            contextInject: { status: 'completed' },
+            sessionEnd: { status: 'completed' },
+            spawn: { status: 'completed' },
+          },
+        },
+      });
+      expect(cli(['session', 'handoff', '--full'])).toMatchObject({
+        handoff: { ...instructions, sessionId: predecessor.id, claimedTaskIdsAtEnd: ['T803'] },
+      });
+      checkClaim(false);
+      readNotes();
+
+      // An actual end followed by resume must not let a replacement overwrite the debrief.
+      cli(['session', 'resume', sessionId]);
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: false,
+        error: { code: 'E_ALREADY_EXISTS', details: { sessionId, ended: false } },
+      });
+      expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({ status: 'active' });
+      expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject({
+        handoff,
+      });
+      checkClaim(true);
+      readNotes();
+      return;
+    }
 
     const expected =
       kind === 'pr'
@@ -300,10 +556,13 @@ esac
       const notice = 'incumbent live: fixture-lead@fixture, read-only, do not take over';
       // Off the lead seat a bare resume prints the same view, read-only.
       expect(
-        cli(['resume'], undefined, { ...mailbox, CLAUDE_CODE_SESSION_ID: 'worker-session' }),
+        cli(['resume'], undefined, undefined, {
+          ...mailbox,
+          CLAUDE_CODE_SESSION_ID: 'worker-session',
+        }),
       ).toMatchObject({ notice, savedNextAction: leadHandoff.savedNextAction });
       const lead = { ...mailbox, CLAUDE_CODE_SESSION_ID: 'lead-session' };
-      const live = JSON.stringify(cli(['resume'], undefined, lead));
+      const live = JSON.stringify(cli(['resume'], undefined, undefined, lead));
       expect(JSON.parse(live)).toMatchObject({
         holds: [{ text: historicalStop }],
         prs: { state: 'live', open: 2 },
@@ -411,14 +670,41 @@ esac
       const compact = await read(undefined, true);
       expect(compact.data).toMatchObject(captured);
       expect(compact.data.roots[0].noteParts.suffix).toContain('headsDigest');
+      const refresh = first.data.refreshCursor;
+      expect(refresh).toMatch(/^refresh\./);
+      expect(direct).toMatchObject({ refreshCursor: refresh });
+      expect(await read(refresh)).toMatchObject({ success: true, data: { unchanged: true } });
+      // Scope mismatch or an invalid tag must not elicit private notes.
+      const altered = refresh.slice(0, -1) + (refresh.endsWith('a') ? 'b' : 'a');
+      for (const refusal of [
+        await read(refresh, true),
+        await read(altered),
+        await read('refresh.invalid'),
+      ]) {
+        expect(refusal.success).toBe(false);
+        expect(refusal).not.toHaveProperty('data');
+        expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
+      }
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
+        recentSessionHolds,
         handoff: { success: false },
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
       expect(await read()).toMatchObject({ success: true, data: changed });
+      const legacy = await read(first.data.recheckCursor);
+      expect(legacy).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+      expect(legacy).not.toHaveProperty('data');
+      const fresh = await read(refresh);
+      expect(fresh).toMatchObject({ success: true, data: changed });
+      expect(fresh.data.roots[1].note).toContain('Separate release hold');
+      expect(fresh.data).not.toHaveProperty('unchanged');
+      expect(Buffer.byteLength(JSON.stringify(fresh.data))).toBeLessThanOrEqual(8192);
+      expect(
+        cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs', '--cursor', refresh]),
+      ).toMatchObject(changed);
       return;
     }
     expect(first).toMatchObject({
@@ -545,5 +831,11 @@ it(
 it(
   'T15571 preserves a newer plain-text hold and refuses the older checkpoint in CLI and MCP',
   () => checkRecovery('prose'),
+  90000,
+);
+
+it(
+  'T15651 checks notes, updates, claim release, session end, continuation and orchestrate.handoff from fresh processes',
+  () => checkRecovery('roundtrip'),
   90000,
 );
