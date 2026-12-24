@@ -3,7 +3,8 @@
  *
  * A goal runtime (CLEO Goal's `cleo-goal tick`) and CLEO's ask-enforce both
  * want the Stop event; as two hooks they fight. This dispatcher owns the
- * event, in order goal tick → ask-enforce. Stop fires at the end of EVERY
+ * event, in order goal tick → ask-enforce. A lead session also starts a detached
+ * crash-checkpoint refresh without waiting for it. Stop fires at the end of EVERY
  * turn, so it never ends the CLEO session (T13913): ending there deleted the
  * terminal binding and ran the session-end snapshot work once per turn. The
  * provider's real session-end event does it instead, through
@@ -133,6 +134,8 @@ export interface StopDispatchDeps {
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
+  /** Start a detached lead-checkpoint refresh without delaying the Stop answer. */
+  readonly refreshCheckpoint?: (input: string) => void;
   /** One diagnostic line to stderr (a deadline hit). */
   readonly warn?: (line: string) => void;
 }
@@ -306,6 +309,11 @@ export async function stopDispatch(
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string; readonly tickAbandoned?: true }> {
+  try {
+    deps.refreshCheckpoint?.(stdin);
+  } catch {
+    // Crash recovery is best-effort and never holds or blocks the turn.
+  }
   const requested = Number(env.CLEO_GOAL_TICK_TIMEOUT_MS);
   const timeout =
     Number.isFinite(requested) && requested > 0
@@ -477,6 +485,21 @@ export async function askEnforceOptedOut(
   return mode === 'off';
 }
 
+/** Start the lead's external checkpoint refresh in a detached child and return immediately. */
+export function refreshLeadCheckpointDetached(
+  provider: StopDispatchProvider,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const cli = process.argv[1];
+  const child = spawn(
+    cli ? process.execPath : 'cleo',
+    [...(cli ? [cli] : []), 'hook', 'stop', '--provider', provider, '--refresh-lead-checkpoint'],
+    { detached: true, stdio: 'ignore', env: { ...process.env, ...env } },
+  );
+  child.on('error', () => {});
+  child.unref();
+}
+
 /**
  * The real side effects: the tick through the shell (the command is the
  * project's own configuration) and ask-enforce in-process.
@@ -497,6 +520,15 @@ export function processStopDispatchDeps(
     provider === 'codex' && !stopInsideCleoProject(input, env);
   return {
     provider,
+    // Without a declared role the child reads it from the session record; a declared worker never asks.
+    ...(!env.CLEO_AGENT_ROLE || env.CLEO_AGENT_ROLE === 'lead'
+      ? {
+          refreshCheckpoint: (input) => {
+            if (env.CLEO_AGENT_ROLE === 'lead' || stopInsideCleoProject(input, env))
+              refreshLeadCheckpointDetached(provider, env);
+          },
+        }
+      : {}),
     askEnforce: async (input) => {
       if (outside(input)) return '';
       const entry = await import('./ask-enforce-entry.js');

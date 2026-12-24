@@ -38,6 +38,16 @@ follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
+reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
+expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
+Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
+lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
+session ended or its process is proven dead: `transfer` records from, to, reason and time,
+and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
+or unproven holder refuses, and the refused note stays in your own session's notes.
+`dirty: true` means a later change is not saved yet; the next turn end saves it.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

@@ -179,6 +179,7 @@ function services(project, id, head) {
       authoritative: true,
       heartbeat_age_s: 1,
       stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'fixture-lead-session' },
     },
   };
   fake('agentmbx', `test "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(mbx)}'`);
@@ -261,7 +262,9 @@ async function seed(env, id) {
   else await note(policy, key.directive);
   await note(work, key.worker);
   await note(mail, key.obligation + '\n' + key.stop);
-  await run(
+  // Only the project lead saves a checkpoint: the harness session AgentMBX names.
+  await invoke(
+    { ...env, CLAUDE_CODE_SESSION_ID: 'fixture-lead-session' },
     ['update', control, '--checkpoint-pr', String(pr), '--note', key.action, '--blocker', key.stop],
     writer,
   );

@@ -111,4 +111,67 @@ describe('a turn end keeps the bound session (T13962)', () => {
     );
     expect(added.task.id).toMatch(/^T\d+$/);
   });
+
+  it('refreshes a terminal-bound lead without CLEO_SESSION_ID', async () => {
+    // AgentMBX names this harness session as the project's live lead.
+    await writeFile(
+      join(project, '.cleo', 'project.json'),
+      JSON.stringify({ schemaVersion: 1, id: 't15649-stop', name: 'Stop fixture' }),
+    );
+    const state = {
+      key: 't15649-stop',
+      epoch: 1,
+      state: 'live',
+      evidence: null,
+      head: {
+        agent: 'the-lead',
+        host: 'box',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: TERMINAL.CLAUDE_CODE_SESSION_ID },
+      },
+    };
+    const binary = join(project, 'agentmbx');
+    await writeFile(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+    const started = await sessionStart(project, {
+      scope: 'global',
+      name: 't15649-terminal-lead',
+      agentHandle: 't15649-terminal-lead',
+    });
+    const id = started.data?.id ?? '';
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    const writeStderr = vi.fn();
+    const io: HookIo = {
+      readStdin: async () => '',
+      writeStdout: () => {},
+      writeStderr,
+      env: { ...TERMINAL },
+      cwd: project,
+    };
+    const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    // The declared role alone is refused.
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    expect(await runHookCli(['stop', '--refresh-lead-checkpoint'], io)).toBe(0);
+    expect(await readLeadCrashCheckpoint(project)).toBeNull();
+    expect(writeStderr).toHaveBeenCalledWith(expect.stringContaining('skipped: not-lead'));
+    writeStderr.mockClear();
+
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    expect(await runHookCli(['stop', '--refresh-lead-checkpoint'], io)).toBe(0);
+    expect(await readLeadCrashCheckpoint(project)).toMatchObject({ sessionId: id, intent: null });
+    expect(writeStderr).not.toHaveBeenCalled();
+  });
 });

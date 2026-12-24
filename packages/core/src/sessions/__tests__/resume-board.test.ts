@@ -2084,7 +2084,10 @@ describe('project anchors beyond recent sessions', () => {
         await expect(save()).rejects.toThrow(/T9002, T9003.*No receipt/);
         await link();
         await expect(save(430, ' ')).rejects.toThrow(/T9002, T9003.*blank.*notes/);
-        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/T9002, T9003.*T9002.*8192/);
+        await expect(save(430, '界'.repeat(5000))).rejects.toMatchObject({
+          codeName: 'E_CHECKPOINT_TOO_LARGE',
+          details: { limitBytes: 5120 },
+        });
         await expect(
           updateTask({ taskId: 'T9005', checkpointPr: 430, notes: 'Review' }, root),
         ).rejects.toThrow(/T9005.*T9002, T9003.*continuation is T9001/);

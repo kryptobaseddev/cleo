@@ -1039,11 +1039,74 @@ export interface ResumeProjectAnchors {
   source?: ResumeProjectAnchorResolution;
 }
 
+/** Compact durable recovery facts shown without expanding the normal board to its full checkpoint. */
+export interface ResumeLeadCheckpointRecovery {
+  /** Exact read for every saved field and per-section expansion commands. */
+  read: 'cleo session board --lead --crash-checkpoint';
+  /**
+   * Current saved intent, absent when only the automatic seed has run. When the
+   * lead board already shows it, `shownAt` points there instead of repeating it.
+   */
+  intent:
+    | { savedNextAction: string; blockers: string[] }
+    | { shownAt: '/handoff/data' | '/roots' }
+    | null;
+  /** First three saved entries in each section. */
+  tasks: string[];
+  prs: number[];
+  workers: string[];
+  jobs: string[];
+  mail: { id: string; from: string; subject: string }[];
+  openPrHeads: { number: number; headRefOid: string }[];
+  /** Number of saved entries before this preview's three-item cap. */
+  available: {
+    tasks: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+  /** Entries omitted when the durable snapshot was fitted to its byte budget. */
+  omitted: {
+    tasks: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+}
+
+/** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
+export interface ResumeLeadCheckpointAge {
+  /** ISO time of the last local checkpoint. */
+  at: string;
+  /** Whole minutes since the local checkpoint. */
+  minutes: number;
+  /** Human-readable checkpoint age. */
+  text: string;
+  /** Freshness label; age alone never establishes holder liveness. */
+  freshness: 'fresh' | 'aging' | 'stale';
+  /** ISO time of the last successful external-fact refresh. */
+  externalAt: string | null;
+  /** Whole minutes since the external-fact refresh. */
+  externalMinutes: number | null;
+  /** Human-readable external-fact age. */
+  externalText: string | null;
+  /** Seat transfer that made the current holder, when one happened. */
+  transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
+  /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */
+  recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
+}
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
+  /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
+  leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */

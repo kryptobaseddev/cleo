@@ -129,6 +129,19 @@ describe('stopDispatch (T13796)', () => {
     expect(await stopDispatch(STOP, {}, w.deps)).toEqual({ stdout: warn });
   });
 
+  it('starts a lead checkpoint refresh without delaying or replacing the Stop answer', async () => {
+    const d = deps({ started: true, status: 0, stdout: '' });
+    const refreshCheckpoint = vi.fn();
+    expect(await stopDispatch(STOP, {}, { ...d.deps, refreshCheckpoint })).toEqual({ stdout: '' });
+    expect(refreshCheckpoint).toHaveBeenCalledExactlyOnceWith(STOP);
+    // A missing role is resolved from the session record by the detached child.
+    for (const env of [{ CLEO_AGENT_ROLE: 'lead' }, {}])
+      expect(processStopDispatchDeps('kimi', env).refreshCheckpoint).toEqual(expect.any(Function));
+    expect(
+      processStopDispatchDeps('kimi', { CLEO_AGENT_ROLE: 'worker' }).refreshCheckpoint,
+    ).toBeUndefined();
+  });
+
   it('an ask-enforce step that throws fails open to no answer', async () => {
     const d = deps({ started: true, status: 0, stdout: '' }, async () => {
       throw new Error('classifier missing');
@@ -319,6 +332,21 @@ describe('stopDispatch (T13796)', () => {
     expect(SESSION_END_PROVIDERS).toEqual(['claude-code']);
     expect(await runHookCli(['session-end', '--provider', 'codex'], io)).toBe(1);
     expect(sessionEnds()).toEqual([]);
+  });
+
+  it('reports a checkpoint refresh skip when no session can be bound', async () => {
+    const { runHookCli } = await import('../hook-entry.js');
+    const io = {
+      env: {},
+      cwd: stateDir,
+      readStdin: async () => STOP,
+      writeStdout: vi.fn(),
+      writeStderr: vi.fn(),
+    };
+    expect(await runHookCli(['stop', '--refresh-lead-checkpoint'], io)).toBe(0);
+    expect(io.writeStderr).toHaveBeenCalledWith(
+      '[cleo hook] lead checkpoint refresh skipped: no bound session\n',
+    );
   });
 
   it('session-end runs `cleo session end --quiet`, bounded by its wait (T13890, T13913)', async () => {
