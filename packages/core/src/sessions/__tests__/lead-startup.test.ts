@@ -215,6 +215,65 @@ describe('lead startup host', () => {
     ]);
   });
 
+  it('takes one scoped replacement and drops all obsolete evidence on refusal', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const later = {
+      ...full,
+      roots: [{ ...full.roots[0], note: 'STOP new release' }],
+      recheckCursor: null,
+      handoff: { success: false },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }))
+      .mockResolvedValueOnce(ok(later))
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    const first = await startup(project);
+    expect(JSON.stringify(first)).not.toContain(refreshCursor);
+    expect((await startup(project)).board?.roots).toEqual(full.roots);
+    const changed = await startup(project);
+    expect(changed.transferAuthorized).toBe(false);
+    expect(changed.board?.roots).toEqual(later.roots);
+    expect(changed.incomplete).toContain('handoff');
+    expect(JSON.stringify(changed)).not.toContain('F42');
+    await startup(project);
+    expect(read.mock.calls.map((call) => call[1])).toEqual([
+      query,
+      { ...query, cursor: refreshCursor },
+      { ...query, cursor: refreshCursor },
+      query,
+    ]);
+  });
+
+  it('does not retry a rejected refresh scope as an unconditional private read', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    expect((await startup(project)).board).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a replacement for a different project and never replays it', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(ok({ ...full, projectId: 'elsewhere' }))
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    expect((await startup(project)).board).toBeNull();
+    await startup(project);
+    expect(read.mock.calls[2]?.[1]).toEqual(query);
+  });
+
   it('never crosses a project or accepts a reply that grants authority', async () => {
     const read = vi
       .fn()

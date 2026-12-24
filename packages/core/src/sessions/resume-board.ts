@@ -799,6 +799,7 @@ export async function readResumeLead(
   mbx = true,
   prs = false,
   compact = false,
+  refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
@@ -982,6 +983,19 @@ export async function readResumeLead(
     }
     return result;
   };
+  // A current listing is independent evidence. Never restore the action or
+  // cache a refusal just because the caller asked for a replacement.
+  const listIfFits = (refused: typeof result) => {
+    if (live && prCheck.state === 'live') {
+      const listed = {
+        ...refused,
+        prCheck: { ...prCheck, headsOmitted: undefined },
+        openPrHeads: live.nodes,
+      };
+      if (fits(listed)) return listed;
+    }
+    return refused;
+  };
   // A displaced checkpoint can never seed a cursor or action. Still report
   // exact live heads when they fit, even when the newest note was withheld.
   if (history) {
@@ -1004,15 +1018,7 @@ export async function readResumeLead(
         history.interveningNotes = undefined;
       }
     }
-    if (live && prCheck.state === 'live') {
-      const withHeads = {
-        ...refused,
-        prCheck: { ...prCheck, headsOmitted: undefined },
-        openPrHeads: live.nodes,
-      };
-      if (fits(withHeads)) return withHeads;
-    }
-    return refused;
+    return listIfFits(refused);
   }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
@@ -1044,8 +1050,10 @@ export async function readResumeLead(
       (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
       verifiedLive
     )
-  )
-    return incomplete();
+  ) {
+    const refused = incomplete();
+    return refresh ? listIfFits(refused) : refused;
+  }
   // Ignore only sampling time and the ticking age. A threshold crossing
   // changes the observation itself. The reply always carries fresh evidence.
   const role =
@@ -1174,14 +1182,7 @@ export async function readResumeLead(
       const refused = incomplete();
       // The open target moved. Expose the new revision for inspection,
       // without reviving the old instruction, its review or its cursor.
-      if (!task && result.actionPrStatus === 'verified-open' && prCheck.state === 'live') {
-        const observed = {
-          ...refused,
-          prCheck: { ...prCheck, headsOmitted: undefined },
-          openPrHeads: live.nodes,
-        };
-        if (fits(observed)) return observed;
-      }
+      if (!task && result.actionPrStatus === 'verified-open') return listIfFits(refused);
       if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
 
       // Preserve the refusal and null cursor. A remaining link can guide inspection,
