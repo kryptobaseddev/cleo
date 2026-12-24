@@ -57,6 +57,7 @@ import type {
   NexusCloudWhoami,
 } from '@cleocode/contracts';
 import {
+  type CloudReplicationReason,
   NEXUS_PRESENCE_FRESH_SECONDS,
   nexusCloudProjectDetailSchema,
   nexusCloudStatusSchema,
@@ -83,7 +84,7 @@ import {
 } from './nexus-credentials.js';
 import { NexusDeviceStore, UnreadableNexusDevice } from './nexus-device.js';
 import { nexusHomeReplicaListSchema } from './nexus-home.js';
-import { projectStream } from './streams.js';
+import { homeStream, projectStream } from './streams.js';
 
 /** Warning: the replica list (who holds the project) could not be read for `cleo cloud status` (T13290). */
 export const W_NEXUS_STATUS_HOLDERS = 'W_NEXUS_STATUS_HOLDERS';
@@ -480,12 +481,12 @@ export async function readStoreSyncStream(
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
   const backlog = sealBacklog(db);
+  const replica = activeReplica(db, scope)?.replicaId ?? null;
   let lastSealedSeq: number | null = null;
   if (hasTable(db, '_sync_txn')) {
     // This replica's own txns in any state but `inherited` (a copied store's
     // rows from its original replica, §1.5). `folded` txns sit at or below a
     // genesis cut (§2.11) and are still this replica's sealed history.
-    const replica = activeReplica(db, scope)?.replicaId ?? null;
     const row = (
       replica === null
         ? db.prepare("SELECT max(local_seq) AS seq FROM _sync_txn WHERE state <> 'inherited'").get()
@@ -497,7 +498,7 @@ export async function readStoreSyncStream(
     ) as { seq: number | null } | undefined;
     lastSealedSeq = row?.seq ?? null;
   }
-  const journal = await streamJournalFacts(db, stream, activeReplica(db, scope)?.replicaId ?? null);
+  const journal = await streamJournalFacts(db, stream, replica);
   const quarantined: Record<string, number> = {};
   if (hasTable(db, '_sync_quarantine')) {
     for (const r of db
@@ -510,6 +511,7 @@ export async function readStoreSyncStream(
     scope,
     stream: journal.stream,
     dbPath,
+    localReplicaId: replica,
     journalInstalled: hasTable(db, '_sync_capture') && hasTable(db, '_sync_txn'),
     flags: {
       capture: flags['sync.capture'],
@@ -693,19 +695,89 @@ async function hasLocalCredential(
   }
 }
 
-/** Preserve local settings even when the server cannot confirm either replica. */
+/** Missing prerequisites for this store. Never infer replication from a timestamp. */
+function replicationReasons(
+  store: CloudStatusSyncStream | undefined,
+  attached: boolean | null,
+  replicaId: string | null | undefined,
+  streamId: string | undefined,
+): CloudReplicationReason[] {
+  const reasons: CloudReplicationReason[] = [];
+  if (!store) reasons.push('store-unavailable');
+  else {
+    if (!store.journalInstalled) reasons.push('journal-missing');
+    for (const key of ['capture', 'seal', 'push', 'pull'] as const)
+      if (!store.flags[key]) reasons.push(`${key}-disabled`);
+    if (
+      store.genesisCut === null ||
+      !Number.isSafeInteger(store.genesisCut) ||
+      store.genesisCut < 0
+    )
+      reasons.push('genesis-missing');
+    else if (store.genesisPending) reasons.push('genesis-pending');
+    if (store.stream && streamId && store.stream !== streamId) reasons.push('stream-mismatch');
+    if (attached && (!replicaId || store.localReplicaId !== replicaId))
+      reasons.push('replica-mismatch');
+  }
+  if (attached === null) reasons.push('attachment-unknown');
+  else if (!attached) reasons.push('not-attached');
+  return reasons;
+}
+
+/** Preserve settings even when the server cannot confirm either replica. */
 function syncSummary(
   sync: CloudStatusSync | undefined,
+  local: CloudStatusLocal,
+  remote?: NexusCloudStatus,
   global?: CloudStatusGlobalStore,
-  deviceId?: string | null,
-): NonNullable<CloudStatusSummary['sync']> {
+): Pick<CloudStatusSummary, 'sync' | 'replicationReady' | 'replicationReasons'> {
   const attached = global?.supported ? global.attached : null;
-  const mine = attached ? global?.deviceSync?.filter((r) => r.deviceId === deviceId) : undefined;
+  const mine = attached
+    ? global?.deviceSync?.filter((r) => r.deviceId === local.nexusDeviceId)
+    : undefined;
+  const projectStore = sync?.streams.find((s) => s.scope === 'project');
+  const globalStore = sync?.streams.find((s) => s.scope === 'global');
+  const projectReasons = replicationReasons(
+    projectStore,
+    remote ? remote.replica?.attached === true : null,
+    remote?.replica?.replicaId,
+    remote?.stream?.streamId,
+  );
+  const globalReasons = replicationReasons(
+    globalStore,
+    attached,
+    global?.replicaId,
+    remote ? homeStream(remote.user.id) : undefined,
+  );
+  if (remote) {
+    if (
+      !local.linkPath ||
+      !remote.project?.registered ||
+      remote.project.projectId !== local.projectId
+    )
+      projectReasons.push('not-linked');
+    if (remote.checks.some((c) => c.id === 'project.writable' && !c.ok))
+      projectReasons.push('read-only');
+    if (
+      !remote.device ||
+      remote.device.deviceId !== local.nexusDeviceId ||
+      remote.device.state !== 'active'
+    ) {
+      projectReasons.push('device-unverified');
+      globalReasons.push('device-unverified');
+    }
+  }
+  if (local.replicaBinding?.matches === false) projectReasons.push('home-mismatch');
+  if (attached && mine?.length !== 1) globalReasons.push('attachment-ambiguous');
   return {
-    projectFlags: sync?.streams.find((s) => s.scope === 'project')?.flags ?? null,
-    globalFlags: sync?.streams.find((s) => s.scope === 'global')?.flags ?? null,
-    globalAttached: attached,
-    globalLastSyncAt: mine?.length === 1 ? mine[0]!.lastSyncAt : null,
+    sync: {
+      projectFlags: projectStore?.flags ?? null,
+      globalFlags: globalStore?.flags ?? null,
+      globalAttached: attached,
+      globalLastSyncAt: mine?.length === 1 ? mine[0]!.lastSyncAt : null,
+    },
+    replicationReady: { project: projectReasons.length === 0, global: globalReasons.length === 0 },
+    replicationReasons: { project: projectReasons, global: globalReasons },
   };
 }
 
@@ -715,7 +787,7 @@ function emptySummary(
   sync: CloudStatusSync | undefined,
 ): CloudStatusSummary {
   return {
-    sync: syncSummary(sync),
+    ...syncSummary(sync, local),
     signedIn: local.signedIn,
     registered: false,
     profile: local.profile,
@@ -963,7 +1035,7 @@ function summaryOf(
     devices: remote.stream?.devices.active ?? 0,
     lastPresenceAt: remote.replica?.presenceAt ?? null,
     lastSyncAt: remote.replica?.lastSyncAt ?? null,
-    sync: syncSummary(sync, global, local.nexusDeviceId),
+    ...syncSummary(sync, local, remote, global),
     headSeq: remote.stream?.headSeq ?? null,
     openConflicts: remote.stream?.openConflicts ?? null,
   };
@@ -1096,9 +1168,20 @@ export async function getNexusCloudStatus(
         ...(global.deviceSync ? { devices: global.deviceSync } : {}),
       });
     }
+    const summary = summaryOf(remote, local, project, isLocal, sync, global);
+    if (verdict === 'ok') {
+      const blocked = (['project', 'global'] as const).filter(
+        (scope) => !summary.replicationReady[scope],
+      );
+      if (blocked.length)
+        warnings.push({
+          code: 'W_NEXUS_REPLICATION_NOT_READY',
+          message: `Connection verified. Replication not ready for ${blocked.join(' and ')}. See summary.replicationReasons.`,
+        });
+    }
     return {
       verdict,
-      summary: summaryOf(remote, local, project, isLocal, sync, global),
+      summary,
       local,
       remote,
       global,

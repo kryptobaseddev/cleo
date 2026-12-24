@@ -505,6 +505,23 @@ export interface CloudProjectShowResult extends NexusCloudProjectDetail {
   warnings: CloudWarning[];
 }
 
+/** Machine-readable evidence missing for two-way replication in one store. */
+export type CloudReplicationReason =
+  | 'store-unavailable'
+  | 'journal-missing'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-disabled`
+  | 'genesis-missing'
+  | 'genesis-pending'
+  | 'stream-mismatch'
+  | 'replica-mismatch'
+  | 'attachment-unknown'
+  | 'attachment-ambiguous'
+  | 'not-attached'
+  | 'not-linked'
+  | 'read-only'
+  | 'device-unverified'
+  | 'home-mismatch';
+
 /** `CloudStatusSummary` (§4.4): the facts an agent checks. */
 export interface CloudStatusSummary {
   /** A device credential is stored for the origin. */
@@ -536,6 +553,12 @@ export interface CloudStatusSummary {
     readonly globalAttached: boolean | null;
     readonly globalLastSyncAt: string | null;
   };
+  /** Local and remote prerequisites only. This cannot establish freshness or recoverability. */
+  readonly replicationReady: Readonly<Record<CloudStatusSyncStream['scope'], boolean>>;
+  /** Every observed obstacle, or an empty list when the prerequisites are met. */
+  readonly replicationReasons: Readonly<
+    Record<CloudStatusSyncStream['scope'], readonly CloudReplicationReason[]>
+  >;
   /** The project stream's head. */
   headSeq: number | null;
   /** Open conflicts on the project stream. */
@@ -741,6 +764,8 @@ export interface CloudStatusSyncStream {
   readonly stream: string | null;
   /** The store file. */
   readonly dbPath: string;
+  /** The replica currently bound to this store, when observed. */
+  readonly localReplicaId?: string | null;
   /** The sync journal tables are installed in this store. */
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
