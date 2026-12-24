@@ -745,6 +745,19 @@ export interface ResumeLeadHandoff {
   readonly receiptId: string;
   /** Full Git object ID recorded by both sources. */
   readonly revisionSha: string;
+  /**
+   * Ordered PR evidence at save time, never approval to act. Declared rows
+   * retain the author's order. A live listing is sorted by number and supplies
+   * no dispositions. One linked head alone already has its own fields above.
+   */
+  readonly savedPrQueue?: {
+    readonly source: 'declared' | 'listing';
+    readonly entries: readonly (readonly [
+      number: number,
+      head: string,
+      disposition: string | null,
+    ])[];
+  };
   readonly blockers: readonly string[];
   /** Project instruction verbatim, separate from the board navigation command. */
   readonly savedNextAction: string;

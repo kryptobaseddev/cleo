@@ -2106,6 +2106,150 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
+      describe('T15675 ordered queue recovery', () => {
+        const other = 'f'.repeat(40);
+        const disposition = 'HOLD until review Δ';
+        const rows = [
+          { number: 431, head: other, disposition, extra: 'unrelated source text' },
+          { number: 430, head },
+        ];
+        const declared = {
+          source: 'declared',
+          entries: [
+            [431, other, disposition],
+            [430, head, null],
+          ],
+        };
+        const long = 'private background '.repeat(510);
+        const declare = (detail = long) =>
+          note('T9002', stamp + JSON.stringify({ openPRs: rows, detail }));
+        const listing = (second = other) =>
+          JSON.stringify({
+            data: {
+              repository: {
+                id: 'repo',
+                p430: { number: 430, state: 'OPEN' },
+                pullRequests: {
+                  totalCount: 2,
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    { number: 431, headRefOid: second },
+                    { number: 430, headRefOid: head },
+                  ],
+                },
+              },
+            },
+          });
+        const live = () => readResumeLead(root, false, true);
+
+        it('keeps ordered dispositions on a withheld source and detects a moved secondary head', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            declare();
+            const { task } = await save();
+            expect(gh).not.toHaveBeenCalled();
+            const latest = task.notes?.at(-1);
+            expect(latest).toContain(JSON.stringify(declared));
+            expect(latest).not.toContain('unrelated source text');
+            for (const [revision, expected] of [
+              [other, 'matches'],
+              ['d'.repeat(40), 'differs'],
+            ] as const) {
+              gh.mockResolvedValueOnce(listing(revision));
+              const board = await live();
+              expect(board.prCheck).toMatchObject({
+                state: 'live',
+                savedQueue: expected,
+                savedPrQueue: declared,
+              });
+              expect(board.roots[1]).toMatchObject({ id: 'T9002', withheld: true, beforeNote: 1 });
+              expect(board.leadTransfer).toMatchObject({
+                authorized: false,
+                reviewHoldsOn: expect.arrayContaining(['T9002']),
+              });
+              expect(board.handoff.success).toBe(false);
+              expect(board.recheckCursor).toBeNull();
+              expect(JSON.stringify(board)).not.toContain('private background');
+              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            }
+            expect((await refused()).prCheck).toMatchObject({
+              state: 'unchecked',
+              savedPrQueue: declared,
+            });
+            // A new source hold is evidence drift even when all heads match.
+            declare(long + 'new STOP');
+            expect((await live()).prCheck).not.toHaveProperty('savedPrQueue');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps the complete listing distinct from declared order and never invents a disposition', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            note('T9002', long);
+            await save();
+            const savedPrQueue = {
+              source: 'listing',
+              entries: [
+                [430, head, null],
+                [431, other, null],
+              ],
+            };
+            expect((await live()).prCheck).toMatchObject({ savedQueue: 'matches', savedPrQueue });
+            gh.mockResolvedValueOnce(listing('d'.repeat(40)));
+            expect((await live()).prCheck).toMatchObject({ savedQueue: 'differs', savedPrQueue });
+            gh.mockRejectedValueOnce(new Error('offline'));
+            const offline = await live();
+            expect(offline.prCheck).toMatchObject({ state: 'unavailable', savedPrQueue });
+            expect(offline.handoff.success).toBe(false);
+            expect(offline.recheckCursor).toBeNull();
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps a single declared hold and refuses to silently drop an oversized disposition', async () => {
+          await link();
+          queue({ number: 430, head, disposition });
+          const { task } = await save();
+          const board = await read();
+          expect(board.handoff).toMatchObject({
+            success: true,
+            data: {
+              savedPrQueue: {
+                source: 'declared',
+                entries: [[430, head, disposition]],
+              },
+            },
+          });
+          queue({ number: 430, head, disposition: disposition.repeat(400) });
+          await expect(save()).rejects.toThrow(/declared PR queue.*8192/);
+          const previous = await refused();
+          expect(previous.roots[0]?.note).toBe(task.notes?.at(-1));
+          expect(previous.recheckCursor).toBeNull();
+        });
+
+        it('binds the saved queue and rejects edited or ambiguous evidence', async () => {
+          await link();
+          declare('short');
+          const { task } = await save();
+          const latest = task.notes?.at(-1);
+          if (!latest) throw Error('Missing checkpoint');
+          const board = await read();
+          expect(board.handoff).toMatchObject({ success: true, data: { savedPrQueue: declared } });
+          note('T9001', latest.replace(disposition, 'Approved'));
+          await refused();
+          note('T9001', latest);
+          queue(...rows, rows[0]!);
+          await expect(save()).rejects.toThrow(/ambiguous|duplicate/i);
+        });
+      });
+
       it('T15627 uses a complete listing only when the root has no declared queue', async () => {
         const train = await import('../../tasks/merge-train.js');
         const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));

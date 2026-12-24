@@ -44,6 +44,13 @@ const continuationNote = z.object({
         revisionSha: revision,
         receiptId: receipt,
         ...actionFields,
+        savedPrQueue: z
+          .object({
+            source: z.enum(['declared', 'listing']),
+            entries: z.array(z.tuple([number, revision, nonblank.nullable()])).min(1),
+          })
+          .strict()
+          .optional(),
       })
       .strict(),
     z
@@ -58,7 +65,14 @@ const continuationNote = z.object({
   ]),
 });
 const queueNote = z.object({
-  openPRs: z.array(z.object({ number, head: revision, receiptId: receipt.optional() })),
+  openPRs: z.array(
+    z.object({
+      number,
+      head: revision,
+      receiptId: receipt.optional(),
+      disposition: nonblank.optional(),
+    }),
+  ),
 });
 
 // Only whole JSON notes, optionally prefixed by the stamp from tasks.update.
@@ -195,18 +209,20 @@ async function linkedSource(
   )
     return refuse?.(`The receipt on ${link.taskId} has an invalid head, identifier or CI state.`);
 
-  let declaredQueue = false;
+  let declaredQueue: z.infer<typeof queueNote>['openPRs'] | undefined;
   // A declared queue, including an empty one, has veto power. A stale or
   // ambiguous snapshot cannot be replaced with the first matching PR.
   for (const id of ids) {
     const value = noteValue(notes.get(id));
     if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
-    declaredQueue = true;
     if (id !== link.taskId)
       return refuse?.(`The queue is on ${id} but the link is on ${link.taskId}.`);
     const queue = queueNote.safeParse(value);
     if (!queue.success) return refuse?.(`The saved queue on ${id} is malformed.`);
-    const rows = queue.data.openPRs.filter((row) => row.number === pr);
+    declaredQueue = queue.data.openPRs;
+    if (new Set(declaredQueue.map((row) => row.number)).size !== declaredQueue.length)
+      return refuse?.(`The saved queue on ${id} has duplicate PR numbers and is ambiguous.`);
+    const rows = declaredQueue.filter((row) => row.number === pr);
     const [row] = rows;
     if (
       !row ||
@@ -230,6 +246,8 @@ async function linkedSource(
         link.id,
         revisionSha,
         link.ciState,
+        // Preserve existing checkpoint digests byte-for-byte when absent.
+        ...(action.savedPrQueue ? [JSON.stringify(action.savedPrQueue)] : []),
       ]),
     ciState: link.ciState,
     declaredQueue,
@@ -369,7 +387,29 @@ export async function linkedCheckpointNote(
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
-  const queueDigest = source.digest(leadHandoff);
+  // The order of the tuples is significant. Only a declared row can supply
+  // a disposition. Do not copy arbitrary PR text or infer priority from prose.
+  const encode = (queue: ResumeLeadHandoff['savedPrQueue'], live?: LiveHeads) => {
+    const action = queue ? { ...leadHandoff, savedPrQueue: queue } : leadHandoff;
+    const digest = source.digest(action);
+    return encodeCheckpoint(action, digest, live && headsDigest(digest, live));
+  };
+  if (source.declaredQueue) {
+    const rows = source.declaredQueue;
+    // A single bare head is already recorded by prNumber and revisionSha.
+    if (rows.length > 1 || rows[0]?.disposition) {
+      const packed = encode({
+        source: 'declared',
+        entries: rows.map(({ number, head, disposition }) => [number, head, disposition ?? null]),
+      });
+      if (packed) return packed;
+      // A declared order and its dispositions are part of the instruction.
+      // Never silently downgrade that evidence to a heads-only checkpoint.
+      return refuse?.(
+        `The declared PR queue and action on ${source.identity.sourceTaskIds[1]} exceed the 8192-byte budget. Shorten the action or dispositions while preserving every hold.`,
+      );
+    }
+  }
   // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
   // An explicit queue keeps its existing veto and costs no additional read.
   if (!source.declaredQueue) {
@@ -381,14 +421,24 @@ export async function linkedCheckpointNote(
         )
       )
         return refuse?.('The linked revision is no longer open. Refresh the PR link.');
-      const complete = encodeCheckpoint(leadHandoff, queueDigest, headsDigest(queueDigest, live));
+      if (live.nodes.length > 1) {
+        const packed = encode(
+          {
+            source: 'listing',
+            entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
+          },
+          live,
+        );
+        if (packed) return packed;
+      }
+      const complete = encode(undefined, live);
       if (complete) return complete;
     }
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
   return (
-    encodeCheckpoint(leadHandoff, queueDigest) ??
+    encode(undefined) ??
     refuse?.(
       `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
     )
@@ -500,6 +550,7 @@ async function readCheckpointSource(
     ? other.data.openPRs.filter((pr) => pr.number === saved.prNumber)
     : [];
   if (
+    saved.savedPrQueue ||
     lead !== continuation ||
     queue === lead ||
     matches.length !== 1 ||

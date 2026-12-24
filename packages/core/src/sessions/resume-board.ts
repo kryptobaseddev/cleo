@@ -1062,6 +1062,32 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     }
     return refused;
   }
+  // A long source may be omitted from the response, yet its exact value
+  // is still available on the pinned page. Verify the receipt and digest
+  // against those pages. Only surface queue evidence, never an action or
+  // cursor that implies the reader has seen a withheld hold.
+  if (continuation && roots.some((row) => row.withheld)) {
+    const sources = openLeadSources(a, pages);
+    if (!sources) return incomplete();
+    const checked = await readLeadHandoff(
+      continuation,
+      sources.notes,
+      projectRoot,
+      sources.manifest,
+    );
+    if (!checked.success || 'kind' in checked.data) return incomplete();
+    if (live && prCheck.state === 'live')
+      prCheck.savedQueue = compareLeadQueue(sources.notes, live, continuation);
+    const refused = incomplete();
+    const { savedPrQueue } = checked.data;
+    if (!savedPrQueue) return refused;
+    const withQueue = { ...refused, prCheck: { ...prCheck, savedPrQueue } };
+    if (fits(withQueue)) return withQueue;
+    // Keep the guidance budget for a separate holds cursor. When even
+    // the duplicate cannot fit, the whole checkpoint is still on its root.
+    const terse = { ...withQueue, roots: roots.map((row) => ({ ...row, title: undefined })) };
+    return fits(terse) ? terse : refused;
+  }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
