@@ -975,6 +975,18 @@ where
     FAncestor: Fn() -> AncestorKind,
 {
     let env_keys = resolve_env_terminal_keys(get_env);
+    // T15661: harnesses nested in one another leave several provider ids set and
+    // only the nearest harness's is the caller's (`chooseProvider` in
+    // terminal-identity.ts, a process-table walk) — let Node decide. A single id
+    // whose session recorded its harness process reaches Node below as well.
+    if env_keys
+        .iter()
+        .filter(|(k, _)| *k == TerminalKeyKind::Provider)
+        .count()
+        > 1
+    {
+        return Err(StoreError::Unsupported("nested-harness-keys"));
+    }
     let provider_key = env_keys
         .iter()
         .find(|(k, _)| *k == TerminalKeyKind::Provider)

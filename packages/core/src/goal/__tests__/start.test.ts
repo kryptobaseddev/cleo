@@ -128,7 +128,9 @@ beforeEach(async () => {
   for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION'])
     vi.stubEnv(key, undefined);
   for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
-  // The lowest-precedence provider key, so a test can put another harness over it.
+  // The one provider key set, with no ancestry: the harness that runs this
+  // suite must not decide whose id it is (T15661).
+  vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
   vi.stubEnv('GEMINI_SESSION_ID', HARNESS);
   vi.stubEnv('PATH', root);
   vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
@@ -229,6 +231,7 @@ describe('who may start a goal (D001)', () => {
     ['CLAUDE_CODE_SESSION_ID', 'claude-1'],
     ['CODEX_THREAD_ID', 'thread-1'],
   ])('ties the goal to the harness session in %s, not the CLEO session', async (envVar, id) => {
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
     vi.stubEnv(envVar, id);
     expect((await startAs(LEAD)).success).toBe(true);
     expect(harnessSessions()).toEqual([id]);

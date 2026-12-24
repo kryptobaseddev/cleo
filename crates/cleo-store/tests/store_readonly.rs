@@ -481,13 +481,24 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         Some("ses_wt")
     );
 
-    // 3. Provider precedence: Claude Code > Codex > tmux > iTerm > Terminal > GHA > GitLab.
-    assert_eq!(
+    // 3. Provider > tmux > iTerm > Terminal > GHA > GitLab. Two provider ids mean
+    //    nested harnesses, whose nearest one only Node resolves (T15661).
+    assert!(matches!(
         run_session(
             None,
             &[
                 ("CLAUDE_CODE_SESSION_ID", "claude-1"),
                 ("CODEX_THREAD_ID", "codex-1"),
+            ],
+            AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("nested-harness-keys"))
+    ));
+    assert_eq!(
+        run_session(
+            None,
+            &[
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
                 ("TMUX_PANE", "%3"),
                 ("TMUX", "/tmp/tmux-1,10,0"),
             ],

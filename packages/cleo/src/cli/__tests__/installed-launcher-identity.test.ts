@@ -61,6 +61,8 @@ interface Envelope {
 interface Harness {
   /** Run `cleo <args>` as this harness's tool call. */
   cleo(args: string, env?: Record<string, string>): Promise<Envelope>;
+  /** Start harness `name` from this one's shell and run each `cleo <args>` as ITS tool call. */
+  nested(name: string, env: Record<string, string>, calls: string[]): Promise<Envelope[]>;
   /** SIGKILL the harness and wait until it is gone. */
   kill(): Promise<void>;
 }
@@ -87,15 +89,31 @@ function harness(
   });
   running.add(child);
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  /** One request line of {@link HARNESS_SOURCE}. */
+  const request = (cmd: string, callEnv: Record<string, string>): string =>
+    `${JSON.stringify({ cmd, env: callEnv })}\n`;
+  const run = async (cmd: string, callEnv: Record<string, string>): Promise<string> => {
+    child.stdin.write(request(cmd, callEnv));
+    return JSON.parse((await lines.next()).value);
+  };
+  const envelope = (output: string): Envelope => {
+    try {
+      return JSON.parse(output.trim().split('\n').pop() ?? '');
+    } catch {
+      throw new Error(`cleo printed no envelope: ${output}`);
+    }
+  };
   return {
-    async cleo(cleoArgs, callEnv = {}) {
-      child.stdin.write(`${JSON.stringify({ cmd: `'${bin}' ${cleoArgs}`, env: callEnv })}\n`);
-      const output: string = JSON.parse((await lines.next()).value);
-      try {
-        return JSON.parse(output.trim().split('\n').pop() ?? '');
-      } catch {
-        throw new Error(`cleo ${cleoArgs} printed no envelope: ${output}`);
-      }
+    cleo: async (cleoArgs, callEnv = {}) => envelope(await run(`'${bin}' ${cleoArgs}`, callEnv)),
+    async nested(inner, innerEnv, calls) {
+      const input = join(sandbox, 'nested.jsonl');
+      writeFileSync(input, calls.map((c) => request(`'${bin}' ${c}`, {})).join(''));
+      const start = `(exec -a ${inner} '${process.execPath}' '${join(sandbox, 'harness.cjs')}') < '${input}'`;
+      const output = await run(start, innerEnv);
+      return output
+        .trim()
+        .split('\n')
+        .map((line) => envelope(JSON.parse(line)));
     },
     async kill() {
       const gone = once(child, 'close');
@@ -207,6 +225,43 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
       const successor = harness('codex', { CODEX_THREAD_ID: `successor-of-${name}` });
       const adopt = await successor.cleo(`claim adopt ${session}`);
       expect(adopt.data?.adopted, JSON.stringify(adopt)).toEqual([task]);
+    },
+    120_000,
+  );
+
+  const KIMI = { KIMI_CODE_SESSION_ID: 'kimi-lead' };
+  const OPENCODE = { OPENCODE_SESSION_ID: 'ses_lead' };
+  it.each([
+    ['kimi-code', 'opencode', KIMI, { OPENCODE_SESSION_ID: 'ses_child' }],
+    ['kimi-code', 'agy', KIMI, { ANTIGRAVITY_CONVERSATION_ID: 'agy-child' }],
+    ['kimi-code', 'aider', KIMI, {}],
+    ['opencode', 'agy', OPENCODE, { ANTIGRAVITY_CONVERSATION_ID: 'agy-child' }],
+    ['opencode', 'amp', OPENCODE, {}],
+    ['claude', 'kimi-code', { CLAUDE_CODE_SESSION_ID: 'claude-lead' }, KIMI],
+    ['codex', 'claude', { CODEX_THREAD_ID: 'codex-lead' }, { CLAUDE_CODE_SESSION_ID: 'c-child' }],
+  ])(
+    '%s > %s: the outer lead keeps its session and claim when the nested agent ends its own',
+    async (outer, inner, outerEnv, innerEnv) => {
+      // One conversation id per case: a reused one names the last case's session.
+      const unique = (vars: Record<string, string>): Record<string, string> =>
+        Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, `${v}-${leads}`]));
+      const outerHarness = harness(outer, unique(outerEnv));
+      const { session, task } = await lead(outerHarness);
+      const other = (
+        await outerHarness.cleo(
+          `add "Child task of ${task}" --type task --parent ${epic} --description "Work of the nested agent" --acceptance "it works"`,
+        )
+      ).data?.created?.[0];
+      const [claim, end] = await outerHarness.nested(inner, unique(innerEnv), [
+        `claim ${other}`,
+        'session end --note "child done"',
+      ]);
+      expect(claim?.data?.claim?.sessionId, JSON.stringify(claim)).toBeTruthy();
+      expect(claim?.data?.claim?.sessionId).not.toBe(session);
+      expect(end?.data?.sessionId, JSON.stringify(end)).toBe(claim?.data?.claim?.sessionId);
+      // An ended session would have released the claim and could not hold it again.
+      const again = await outerHarness.cleo(`claim ${task}`);
+      expect(again.data?.claim?.sessionId).toBe(session);
     },
     120_000,
   );

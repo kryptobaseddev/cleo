@@ -22,6 +22,8 @@
  *     host) identifies nobody unless CLEO_AGENT_ID names the agent; a daemon
  *     spawning cleo directly is not skipped to the human's shell; option
  *     arguments before -c; npx; harnesses below a shared env key stay apart.
+ *  7. A nested harness is never taken for the outer one whose provider id it
+ *     inherits; an unprovable one is refused (T15661).
  *
  * @task T12864
  * @epic T12497
@@ -30,6 +32,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ProcessAncestor,
@@ -71,7 +74,7 @@ vi.mock('../../injection.js', () => ({
   }),
 }));
 
-import { sessionStart } from '../../session/engine-ops.js';
+import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { findSessionStartConflicts, resolveBoundSessionId } from '../../store/session-store.js';
 import { startTask } from '../../task-work/index.js';
@@ -392,6 +395,102 @@ describe('harness-ancestor key (T12864)', () => {
     sim.table[520] = proc(520, 50, 'zsh', '-zsh');
     sim.ppid = 520;
     expect(resolveTerminalKeys().map((k) => k.kind)).toEqual(['terminal']);
+  });
+});
+
+describe('provider ids inherited from an outer harness (T15661)', () => {
+  const KIMI = { KIMI_CODE_SESSION_ID: 'k1' };
+  const OPENCODE = { OPENCODE_SESSION_ID: 'o1' };
+  const CLAUDE = { CLAUDE_CODE_SESSION_ID: 'c1' };
+  const CODEX = { CODEX_THREAD_ID: 'x1' };
+  const AGY = { ANTIGRAVITY_CONVERSATION_ID: 'a1' };
+
+  /** Command lines from the outermost process to the one that runs cleo in a `bash -c`. */
+  function nest(...lines: string[]): number[] {
+    let parent = 50;
+    const pids = lines.map((args) => {
+      const pid = nextPid++;
+      sim.table[pid] = proc(pid, parent, args.split(' ')[0] ?? '', args);
+      parent = pid;
+      return pid;
+    });
+    call(parent);
+    return pids;
+  }
+  const keys = (): string[] => resolveTerminalKeys().map((k) => k.key);
+
+  it.each([
+    ['kimi-code', 'opencode', { ...KIMI, ...OPENCODE }, 'env:OPENCODE_SESSION_ID=o1'],
+    ['kimi-code', 'agy', { ...KIMI, ...AGY }, 'env:ANTIGRAVITY_CONVERSATION_ID=a1'],
+    ['kimi-code', 'aider', KIMI, null],
+    ['opencode', 'agy', { ...OPENCODE, ...AGY }, 'env:ANTIGRAVITY_CONVERSATION_ID=a1'],
+    ['opencode', 'amp', OPENCODE, null],
+    ['claude', 'kimi-code', { ...CLAUDE, ...KIMI }, 'env:KIMI_CODE_SESSION_ID=k1'],
+    ['codex', 'claude', { ...CODEX, ...CLAUDE }, 'env:CLAUDE_CODE_SESSION_ID=c1'],
+  ])('%s > %s: only the inner harness names the caller', (outer, inner, env, provider) => {
+    sim.env = env;
+    const [, , pid] = nest(outer, 'bash -c x', inner);
+    const process = `harness:${inner}:${pid}@${T} #${pid}`;
+    expect(keys()).toEqual(provider ? [provider, `${process}|${provider}`] : [process]);
+  });
+
+  it('a script or unknown program between the harness and cleo changes nothing', () => {
+    sim.env = { ...CLAUDE, ...KIMI };
+    nest('claude', 'kimi-code', 'python3 build.py');
+    expect(keys()).toEqual(['env:KIMI_CODE_SESSION_ID=k1']);
+    sim.env = { ...KIMI };
+    const [, aider] = nest('kimi-code', 'aider', 'bash deploy.sh');
+    expect(keys()).toEqual([`harness:aider:${aider}@${T} #${aider}`]);
+  });
+
+  it('is ambiguous, with no pane or tab key, when the nearest harness is unproven', () => {
+    const tab = { TERM_SESSION_ID: 'tab' };
+    const ambiguous = (env: Record<string, string>, ...lines: string[]): void => {
+      sim.env = { ...env, ...tab };
+      nest(...lines);
+      expect(resolveTerminalKeys().map((k) => k.kind)).toEqual(['ambiguous']);
+    };
+    // No known harness in the ancestry, several ids.
+    ambiguous({ ...KIMI, ...CODEX }, 'node host.js');
+    // The unknown program may be the harness that set the Cursor id.
+    ambiguous({ ...KIMI, CURSOR_CONVERSATION_ID: 'u1' }, 'kimi-code', 'Cursor-Helper');
+    // A shared server that names no conversation of its own.
+    ambiguous(KIMI, 'kimi-code', 'opencode serve');
+  });
+
+  it('a single id with no known harness in the ancestry is kept (Cursor, detached jobs)', () => {
+    sim.env = { CURSOR_CONVERSATION_ID: 'u1' };
+    nest('Cursor-Helper');
+    expect(keys()).toEqual(['env:CURSOR_CONVERSATION_ID=u1']);
+  });
+
+  it('an ambiguous caller is refused with a typed error and never ends the outer session', async () => {
+    sim.env = { ...KIMI };
+    const [kimi] = nest('kimi-code');
+    const lead = await sessionStart(root, { scope: 'global', name: 'lead' });
+    expect((await startTask('T1', root)).claim?.sessionId).toBe(lead.data!.id);
+
+    nest('kimi-code', 'opencode serve');
+    expect(await resolveBoundSessionId(root)).toBeNull();
+    await expect(startTask('T2', root)).rejects.toMatchObject({
+      code: ExitCode.SESSION_AMBIGUOUS,
+      fix: expect.stringContaining('CLEO_AGENT_ID'),
+    });
+    const end = await sessionEnd(root);
+    expect(end.error?.code).toBe('E_SESSION_AMBIGUOUS');
+    expect(end.error?.fix).toContain('CLEO_AGENT_ID');
+
+    call(kimi ?? 0);
+    expect(await resolveBoundSessionId(root)).toBe(lead.data!.id);
+
+    // The fix it names works: a named agent gets its own session.
+    sim.env = { ...KIMI, CLEO_AGENT_ID: 'child' };
+    vi.stubEnv('CLEO_AGENT_ID', 'child');
+    nest('kimi-code', 'opencode serve');
+    const own = await sessionStart(root, { scope: 'global', agentHandle: 'child' });
+    expect(own.error?.message).toBeUndefined();
+    expect(await resolveBoundSessionId(root)).toBe(own.data!.id);
+    expect(own.data!.id).not.toBe(lead.data!.id);
   });
 });
 

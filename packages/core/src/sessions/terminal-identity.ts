@@ -66,7 +66,9 @@ import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
  * one agent's checkout, never the primary one many agents share. `process` is a long-lived ancestor shell
  * (tab tier) and `harness` one agent below it or anywhere (pane tier) — both
  * T12864; `ppid` is the pre-T12864 per-call fallback, never produced any more
- * and kept only so rows written before it still type-check.
+ * and kept only so rows written before it still type-check. `ambiguous` is
+ * never bound: provider ids are set, but which one is the caller's own cannot
+ * be told (T15661), so it matches no session.
  */
 export type TerminalKeyKind =
   | 'agent'
@@ -76,7 +78,8 @@ export type TerminalKeyKind =
   | 'terminal'
   | 'process'
   | 'harness'
-  | 'ppid';
+  | 'ppid'
+  | 'ambiguous';
 
 /**
  * One row of the provider/terminal key map: an environment variable whose value
@@ -86,7 +89,10 @@ export interface TerminalKeySource {
   /** Environment variable carrying the identity value. */
   readonly envVar: string;
   /** Category of identity (drives precedence documentation only). */
-  readonly kind: Exclude<TerminalKeyKind, 'agent' | 'worktree' | 'ppid' | 'process' | 'harness'>;
+  readonly kind: Exclude<
+    TerminalKeyKind,
+    'agent' | 'worktree' | 'ppid' | 'process' | 'harness' | 'ambiguous'
+  >;
   /** Harness / terminal that exports the variable. */
   readonly origin: string;
   /**
@@ -108,6 +114,12 @@ export interface TerminalKeySource {
    * provider id seen again after a crash is a reused id.
    */
   readonly resumable?: boolean;
+  /**
+   * The {@link KNOWN_HARNESSES} programs that export a provider variable
+   * (T15661). Every descendant inherits it, a nested harness included, so the
+   * value is the caller's own only when its nearest harness is one of these.
+   */
+  readonly programs?: readonly string[];
 }
 
 /**
@@ -124,28 +136,63 @@ export interface TerminalKeySource {
  * a row once one is confirmed.
  */
 export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
-  { envVar: 'CLAUDE_CODE_SESSION_ID', kind: 'provider', origin: 'claude-code', resumable: true },
-  { envVar: 'CODEX_THREAD_ID', kind: 'provider', origin: 'codex', resumable: true },
-  { envVar: 'GEMINI_SESSION_ID', kind: 'provider', origin: 'gemini-cli' },
+  {
+    envVar: 'CLAUDE_CODE_SESSION_ID',
+    kind: 'provider',
+    origin: 'claude-code',
+    resumable: true,
+    programs: ['claude'],
+  },
+  {
+    envVar: 'CODEX_THREAD_ID',
+    kind: 'provider',
+    origin: 'codex',
+    resumable: true,
+    programs: ['codex'],
+  },
+  {
+    envVar: 'GEMINI_SESSION_ID',
+    kind: 'provider',
+    origin: 'gemini-cli',
+    programs: ['gemini'],
+  },
   // Cursor / Grok Bot agents: the desktop helper that runs every tool call in a
   // fresh `zsh -c` hosts MANY agents, so the ancestor walk must not anchor on
   // it, and the per-call shell dies after one command. Each agent run exports
   // its own CURSOR_CONVERSATION_ID, stable across all its tool calls (observed
   // on the Mac mini, 2026-12-13): without this row `session resume` bound only
   // the dying shell and the next `cleo claim` was refused E_SESSION_UNBOUND.
-  { envVar: 'CURSOR_CONVERSATION_ID', kind: 'provider', origin: 'cursor-agent' },
+  {
+    envVar: 'CURSOR_CONVERSATION_ID',
+    kind: 'provider',
+    origin: 'cursor-agent',
+    programs: ['cursor-agent'],
+  },
   // T15661 / T15662: each of these harnesses sets its own conversation id on
   // every shell command it runs (read from the shipped binaries, 2026-12-24)
   // and can resume that conversation (`kimi --session`, `opencode --session`,
   // `agy --conversation`). OpenCode and Antigravity can run tools in one
   // server shared by several agents, so only this id tells those agents apart.
-  { envVar: 'KIMI_CODE_SESSION_ID', kind: 'provider', origin: 'kimi', resumable: true },
-  { envVar: 'OPENCODE_SESSION_ID', kind: 'provider', origin: 'opencode', resumable: true },
+  {
+    envVar: 'KIMI_CODE_SESSION_ID',
+    kind: 'provider',
+    origin: 'kimi',
+    resumable: true,
+    programs: ['kimi', 'kimi-code'],
+  },
+  {
+    envVar: 'OPENCODE_SESSION_ID',
+    kind: 'provider',
+    origin: 'opencode',
+    resumable: true,
+    programs: ['opencode'],
+  },
   {
     envVar: 'ANTIGRAVITY_CONVERSATION_ID',
     kind: 'provider',
     origin: 'antigravity',
     resumable: true,
+    programs: ['agy'],
   },
   { envVar: 'TMUX_PANE', kind: 'multiplexer', origin: 'tmux', qualifierEnvVar: 'TMUX' },
   {
@@ -708,6 +755,79 @@ export function resolveLiveAnchor(
   return found?.anchor ?? null;
 }
 
+/** The provider variable `program` exports to the commands it runs, or `null`. */
+function providerVarOf(program: string): string | null {
+  return TERMINAL_KEY_SOURCES.find((s) => s.programs?.includes(program))?.envVar ?? null;
+}
+
+/** Whose provider ids the caller carries (T15661). */
+type ProviderChoice =
+  /** `provider` is the caller's own; any other is inherited from an outer harness. */
+  | { readonly type: 'own'; readonly provider: TerminalKey }
+  /** Every id is inherited: the nearest harness exports none, so its process names the caller. */
+  | { readonly type: 'inherited'; readonly anchor: AncestorAnchor }
+  /** Nothing proves which harness is the caller's. */
+  | { readonly type: 'ambiguous' };
+
+/**
+ * Pick the caller's own provider key by its NEAREST harness (T15661). A harness
+ * started from another one's shell inherits that one's id, so the first id set
+ * may name the outer agent, whose session the inner one could then end.
+ *
+ * Unlike {@link resolveAncestor} the walk passes script shells and unknown
+ * programs, which only stand between a harness and its command. An unknown
+ * program may also be a harness CLEO does not know, so past one the nearest
+ * known harness is trusted only when every id is explained by a harness in the
+ * ancestry. With no known harness at all a single id is kept (Cursor's
+ * helper, a detached job); several are ambiguous.
+ *
+ * @param providers - Every provider key set (at least one).
+ * @param ppid - Parent pid to start from.
+ * @param readRow - Process-table reader.
+ * @param hint - Predicted row of the harness that exports the only key, or `null`.
+ * @returns Whose the ids are.
+ */
+function chooseProvider(
+  providers: readonly TerminalKey[],
+  ppid: number,
+  readRow: ProcessRowLookup,
+  hint: ProcessRow | null = null,
+): ProviderChoice {
+  const exporters = new Set<string>();
+  const explained = (): boolean => providers.every((p) => exporters.has(p.source));
+  let nearest: { anchor: AncestorAnchor; shared: boolean } | null = null;
+  let passedUnknown = false;
+  let pid = ppid;
+  for (let depth = 0; depth < PPID_CHAIN_MAX_DEPTH && pid > 1; depth++) {
+    const row = hint && pid === hint.entry.pid && pid !== ppid ? hint : readRow(pid);
+    if (!row) break;
+    const { entry, args } = row;
+    const program = programName(args ?? entry.command);
+    if (INIT_PROCESSES.has(program) || INIT_PROCESSES.has(entry.command)) break;
+    if (KNOWN_HARNESSES.has(program)) {
+      nearest ??= {
+        anchor: { entry, program, type: 'harness' },
+        shared: isSharedServer(program, args),
+      };
+      const exported = providerVarOf(program);
+      if (exported) exporters.add(exported);
+      if (!passedUnknown || explained()) break;
+    } else if (!nearest && !OWNER_PROCESS_SHELLS.has(program) && !ANCESTOR_WRAPPERS.has(program)) {
+      passedUnknown = true;
+    }
+    pid = entry.ppid;
+  }
+  if (!nearest) {
+    const [only, ...others] = providers;
+    return only && others.length === 0 ? { type: 'own', provider: only } : { type: 'ambiguous' };
+  }
+  if (passedUnknown && !explained()) return { type: 'ambiguous' };
+  const exported = providerVarOf(nearest.anchor.program);
+  const own = providers.find((p) => p.source === exported);
+  if (own) return { type: 'own', provider: own };
+  return nearest.shared ? { type: 'ambiguous' } : { type: 'inherited', anchor: nearest.anchor };
+}
+
 /** Base name of a path-like token, without a leading login-shell `-`. */
 function baseName(token: string): string {
   return token.slice(token.lastIndexOf('/') + 1).replace(/^-/, '');
@@ -1039,6 +1159,11 @@ export function resolveOwnerProcess(
  * but records the harness process so `session end --stale` can prove the
  * session gone (T14741). The walk is memoised per process.
  *
+ * Only the provider key of the caller's NEAREST harness counts
+ * (`chooseProvider`, T15661): ids inherited from an outer harness are
+ * dropped, and when none can be proven the caller's own, one `ambiguous` key
+ * replaces every env and process key, so the caller matches no session.
+ *
  * Synchronous and database-free; binding persistence and lookup live in
  * `store/session-binding-store.ts`.
  *
@@ -1137,8 +1262,25 @@ function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): Termina
     });
   }
   const agentId = envValue(env, 'CLEO_AGENT_ID');
-  const provider = keys.find((k) => k.kind === 'provider');
-  if (provider) {
+  const providers = keys.filter((k) => k.kind === 'provider');
+  if (providers.length > 0) {
+    const choice = resolveProviderChoice(options, providers);
+    const terminal = keys.filter((k) => k.kind !== 'provider');
+    if (choice.type === 'ambiguous') {
+      // The pane and tab are left out too: the outer agent may own them.
+      return [
+        {
+          key: `ambiguous:${providers.map((k) => k.key).join('&')}`,
+          source: providers.map((k) => k.source).join(', '),
+          kind: 'ambiguous',
+        },
+      ];
+    }
+    if (choice.type === 'inherited') {
+      return [...terminal, anchorKey(choice.anchor, agentId, terminal[0])];
+    }
+    const { provider } = choice;
+    const own = [provider, ...terminal];
     // T14269: Agent-tool teammates inherit their harness's provider id, so the
     // provider key names the SHARED harness session. `CLEO_AGENT_ID` names one
     // agent inside it, as a more specific key ahead of the shared one.
@@ -1146,7 +1288,7 @@ function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): Termina
       agentId === null
         ? provider
         : { key: `${provider.key}|agent:${agentId}`, source: provider.source, kind: 'agent' };
-    const withOwner = agentId === null ? keys : [owner, ...keys];
+    const withOwner = agentId === null ? own : [owner, ...own];
     // T14741: a provider id records no process, so nothing could prove the
     // session gone. The harness it runs under is appended, scoped to the key
     // the caller binds, so `session end --stale` can judge it by that process.
@@ -1175,15 +1317,84 @@ function resolveEnvAndAncestorKeys(options: ResolveTerminalKeysOptions): Termina
  */
 export const CALLER_START_KEY: unique symbol = Symbol.for('cleocode.sessions.callerStart');
 
-/** Most anchors {@link liveAnchors} keeps (a direct CLI process needs one). */
+/** One memo of values resolved for the live caller ({@link memoLive}). */
+type LiveMemo<T> = Map<string, { readonly value: T }>;
+
+/** Most entries each live memo keeps (a direct CLI process needs one). */
 const LIVE_ANCHOR_MEMO_MAX = 64;
 
 /**
  * Memoised ancestor anchors of the live process, by parent pid, the caller's
  * start time ({@link CALLER_START_KEY}, '' in a direct process),
- * `CLEO_AGENT_ID` ('' = unset) and whether a provider key names the agent. Bounded: the oldest entry goes first.
+ * `CLEO_AGENT_ID` ('' = unset) and the provider key ('' = none). Bounded: the oldest entry goes first.
  */
-const liveAnchors = new Map<string, AncestorAnchor | null>();
+const liveAnchors: LiveMemo<AncestorAnchor | null> = new Map();
+
+/** Memoised {@link chooseProvider} results of the live process, keyed like {@link liveAnchors}. */
+const liveProviderChoices: LiveMemo<ProviderChoice> = new Map();
+
+/** Process rows read for the live caller, shared by the provider and the anchor walk. */
+const liveRows: LiveMemo<ProcessRow | null> = new Map();
+
+/**
+ * `compute()` memoised for the live caller. Keyed by the parent pid and its
+ * start time as well as `key`: the warm CLI daemon (T15090) runs many callers
+ * in one process and presents each caller's pid as process.ppid, and a recycled
+ * pid must not reuse an earlier caller's value.
+ */
+function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
+  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
+  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${key}`;
+  const known = memo.get(memoKey);
+  if (known) return known.value;
+  const value = compute();
+  if (memo.size >= LIVE_ANCHOR_MEMO_MAX) {
+    const oldest = memo.keys().next().value;
+    if (oldest !== undefined) memo.delete(oldest);
+  }
+  memo.set(memoKey, { value });
+  return value;
+}
+
+/** {@link readProcessRow}, at most once per pid for the live caller. */
+function readLiveRow(pid: number): ProcessRow | null {
+  return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+}
+
+/** Whether `options` inject no process reader, so the live process table is read. */
+function readsLiveProcess(options: ResolveTerminalKeysOptions): boolean {
+  return (
+    options.ppid === undefined &&
+    options.lookupProcess === undefined &&
+    options.lookupArgs === undefined
+  );
+}
+
+/**
+ * {@link chooseProvider} for the calling process, memoised when live. The
+ * common case, one key exported by the harness recorded for it, reads that
+ * harness from its hint (T14744) and so costs no extra `ps` spawn.
+ */
+function resolveProviderChoice(
+  options: ResolveTerminalKeysOptions,
+  providers: readonly TerminalKey[],
+): ProviderChoice {
+  if (!readsLiveProcess(options)) {
+    const lookupProcess = options.lookupProcess ?? readProcessEntry;
+    const lookupArgs = options.lookupArgs ?? readProcessArgs;
+    return chooseProvider(providers, options.ppid ?? process.ppid, (pid) => {
+      const entry = lookupProcess(pid);
+      return entry && { entry, args: lookupArgs(pid) };
+    });
+  }
+  return memoLive(liveProviderChoices, providers.map((p) => p.key).join('&'), () => {
+    const [only] = providers;
+    const stored =
+      only && providers.length === 1 ? parseHint(readHarnessHints()[hintId(only.key)]) : null;
+    const hint = stored && providerVarOf(stored.entry.command) === only?.source ? stored : null;
+    return chooseProvider(providers, process.ppid, readLiveRow, hint);
+  });
+}
 
 /**
  * The calling process's ancestor anchor ({@link resolveAncestor}), memoised
@@ -1199,12 +1410,8 @@ function resolveAnchor(
   agentId: string | null,
   providerKey: string | null,
 ): AncestorAnchor | null {
-  const live =
-    options.ppid === undefined &&
-    options.lookupProcess === undefined &&
-    options.lookupArgs === undefined;
   const launcherPids = launcherPidsOf(options.env ?? process.env);
-  if (!live) {
+  if (!readsLiveProcess(options)) {
     return resolveAncestor(
       options.ppid ?? process.ppid,
       options.lookupProcess ?? readProcessEntry,
@@ -1213,23 +1420,7 @@ function resolveAnchor(
       { launcherPids, hasProvider: providerKey !== null },
     );
   }
-  // Keyed by the parent pid and its start time as well: the warm CLI daemon
-  // (T15090) runs many callers in one process and presents each caller's pid
-  // as process.ppid, and a recycled pid must not reuse an earlier caller's anchor.
-  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
-  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${agentId ?? ''}:${providerKey === null ? '' : 'provider'}`;
-  if (liveAnchors.has(memoKey)) return liveAnchors.get(memoKey) ?? null;
-  const anchor = resolveLiveAnchor(
-    process.ppid,
-    readProcessRow,
-    agentId,
-    providerKey,
-    launcherPids,
+  return memoLive(liveAnchors, `${agentId ?? ''}:${providerKey ?? ''}`, () =>
+    resolveLiveAnchor(process.ppid, readLiveRow, agentId, providerKey, launcherPids),
   );
-  if (liveAnchors.size >= LIVE_ANCHOR_MEMO_MAX) {
-    const oldest = liveAnchors.keys().next().value;
-    if (oldest !== undefined) liveAnchors.delete(oldest);
-  }
-  liveAnchors.set(memoKey, anchor);
-  return anchor;
 }
