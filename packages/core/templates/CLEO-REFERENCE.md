@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.52.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.56.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -38,7 +38,7 @@ When `newerRootTaskIds` replaces older prose with a board lookup, `briefing --pr
 
 PRs default to `prCheck.state=unchecked`. For a fresh comparison start with `cleo session board --lead --prs` or `cleo_session_board` with `lead=true, prs=true`. Require `prCheck.state=live`. The cursor covers the repository and all open PR numbers and heads, even when the list does not fit. `prCheck.headsOmitted=true` means the full board could only fit a count. An `unchanged=true` reply always omits the list. Use `openPrHeads` from the retained board when present. Fetch current revisions before acting. For one valid structured queue, `prCheck.savedQueue` compares its entire set of open numbers and heads (`matches` or `differs`). If the source is missing or ambiguous, it returns `unknown`. Reconcile differences before acting. An unavailable or incomplete listing yields no cursor. A typed handoff must match an open head. An unambiguous saved action can report `actionPrStatus` of `verified-open`, `merged` or `closed` from GitHub. Treat `unknown` as unchecked. `cleo briefing --prs` or `cleo_session_briefing_show` with `prs=true` checks action references in one read. Offline handoffs remain historical. Verify the intended action, CI, reviews and deployment independently. No read can recover unsaved instructions.
 
-A plain `cleo update <id> --note` never touches a saved handoff. Later notes show beside it and can add holds. Only `--checkpoint-pr` or `--checkpoint-task` replaces it, and only `--retire-handoff` retires it. The update result reports `handoff` as `saved`, `kept`, `replaced` or `retired`. `handoffState=drifted` means the saved evidence changed. The action still shows. Verify it before acting. `handoffState=held` means a later note on an open root has a sentence or line that opens with HOLD or STOP. Quote `holds.notes` first and obey them. `holds.total` counts any not quoted. Never follow the saved action while held. Ordinary notes never clear a hold: save a new checkpoint or retire the handoff.
+A plain `cleo update <id> --note` never touches a saved handoff. Later notes show beside it and can add holds. Only `--checkpoint-pr` or `--checkpoint-task` replaces it, and only `--retire-handoff` retires it. The update result reports `handoff` as `saved`, `kept`, `replaced` or `retired`. `handoffState=drifted` means the saved evidence changed. The action still shows. Verify it before acting. `handoffState=held` means the checkpoint's own action or a `--blocker` is a HOLD or STOP, or a later note on an open root is one. Quote `holds.notes` first and obey them. `holds.total` counts any not quoted. Never follow the saved action while held. Ordinary notes never clear a hold: save a new checkpoint or retire the handoff.
 
 On `handoff.success=true`, quote `handoff.data.savedNextAction` and every entry of `handoff.data.blockers` exactly. Inspect each `leadTransfer.reviewHoldsOn` note for additional holds, including any separate task source. A queue without a saved digest needs review even when its PR head and receipt match. On failure report the error. Never infer a verified action from prose. Label historical PRs, holds, receipt IDs and queue order as recorded. Distinguish recorded heads from current live checks. For a withheld row use `cleo show <id> --recent-notes 1 --before-note <beforeNote> --field /data/task/notePage` or the supplied MCP parameters. Refresh if the total changes. Read the full passive board for workstreams and live PRs.
 <!-- /CLEO-INJECTION:section=projection -->
@@ -150,7 +150,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` | 50/hit |
+| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |

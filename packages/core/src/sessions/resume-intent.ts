@@ -31,6 +31,7 @@ import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
 import type { MbxRunResult, MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { atomicWrite } from '../store/atomic.js';
+import { isSessionHold } from './handoff.js';
 
 /** One short-lived, private PR snapshot per project. Mailbox access must be checked live. */
 export function resumePrCache(projectRoot: string, scope: readonly (string | undefined)[]) {
@@ -177,22 +178,33 @@ export function savedHandoffIndex(notes: readonly unknown[]): number {
   return -1;
 }
 
-/** Any case, after markdown or symbols. A false match only asks the lead to save the action again. */
-const LATER_HOLD = /(?<=^|[.!?:;\n])[^A-Za-z0-9\n]*(?:HOLD|STOP)(?![A-Za-z0-9])/i;
-
 /** Quoted holds per read. The total is always reported, so an unquoted one is never silent. */
 const HOLDS_MAX = 3;
 
+/** The wrapper {@link savedHandoffIndex} accepted. Its fields are still unchecked. */
+type SavedHandoffNote = {
+  leadHandoff: { savedNextAction?: unknown; blockers?: unknown };
+  /** Note count of every other open root when the checkpoint was saved. */
+  rootNotes?: Record<string, unknown> | null;
+};
+
+/** Quote from the line or sentence the shared detector flags. Null when the text holds nothing. */
+function holdQuote(text: string): string | null {
+  if (!isSessionHold(text)) return null;
+  const parts = text.split(/(?<=[.!?;])\s+|\n+/);
+  return line(parts.slice(Math.max(parts.findIndex(isSessionHold), 0)).join(' '));
+}
+
 /**
- * Notes with a sentence or line that opens with HOLD or STOP, written after the saved lead
- * handoff on any open anchor root.
+ * Holds that outrank the saved lead handoff: a STOP or HOLD in the checkpoint's own action
+ * or blockers, or in a note written after it on any open anchor root.
  * Ordinary notes never clear a hold. A new handoff or a retirement does (T15608, T15639).
  *
  * @param histories - Stored note history by task ID, oldest first.
  * @param continuation - The task that carries the handoff.
  * @returns The newest holds with a total, or undefined without a saved handoff or a hold.
  */
-export function laterHolds(
+export function handoffHolds(
   histories: ReadonlyMap<string, string>,
   continuation: string,
 ): ResumeLeadHolds | undefined {
@@ -212,16 +224,26 @@ export function laterHolds(
   const own = parse(histories.get(continuation));
   const saved = savedHandoffIndex(own);
   if (saved < 0) return;
-  const savedAt = split(own[saved]).at;
+  const { at: savedAt, text: wrapper } = split(own[saved]);
+  const { leadHandoff, rootNotes }: SavedHandoffNote = JSON.parse(wrapper);
   const holds: ResumeLeadHold[] = [];
+  const add = (taskId: string, at: string | null, index: number, source: unknown) => {
+    const text = typeof source === 'string' ? holdQuote(source) : null;
+    if (text) holds.push({ taskId, at, beforeNote: index + 1, text });
+  };
+  const blockers: unknown[] = Array.isArray(leadHandoff.blockers) ? leadHandoff.blockers : [];
+  for (const source of [leadHandoff.savedNextAction, ...blockers])
+    add(continuation, savedAt, saved, source);
   for (const [taskId, json] of histories) {
-    parse(json).forEach((raw, index) => {
+    const notes = parse(json);
+    // Notes are append-only, so the count recorded at the save orders another root exactly.
+    const seen: unknown = taskId === continuation ? saved + 1 : rootNotes?.[taskId];
+    const counted = typeof seen === 'number' && seen <= notes.length;
+    notes.forEach((raw, index) => {
       const { at, text } = split(raw);
-      // Other roots have no shared position, so only a later stamp proves the order.
-      if (taskId === continuation ? index <= saved : !at || !savedAt || at <= savedAt) return;
-      const hold = LATER_HOLD.exec(text);
-      if (hold)
-        holds.push({ taskId, at, beforeNote: index + 1, text: line(text.slice(hold.index)) });
+      // Without a count only stamps order the roots. The same second may be later, so it holds.
+      if (counted ? index < seen : !at || !savedAt || at < savedAt) return;
+      add(taskId, at, index, text);
     });
   }
   if (!holds.length) return;

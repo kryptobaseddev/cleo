@@ -183,6 +183,8 @@ export interface SearchBrainCompactResult {
   total: number;
   /** Attempted memory stores that could not be read. An empty page can be inconclusive. */
   unavailableScopes?: MemoryScope[];
+  /** With `unavailableScopes`: how to check each unreadable store (T15659). */
+  fix?: string;
   /** Approximate token cost of the returned payload (~chars/4). */
   tokensEstimated: number;
   /**

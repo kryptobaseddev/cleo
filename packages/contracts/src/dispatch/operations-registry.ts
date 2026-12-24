@@ -1622,6 +1622,13 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: '--include-partial' },
       },
       {
+        name: 'allowIncomplete',
+        type: 'boolean',
+        required: false,
+        description:
+          'Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall',
+      },
+      {
         name: 'compact',
         type: 'boolean',
         required: false,
@@ -3463,7 +3470,12 @@ export const OPERATIONS: OperationDef[] = [
         enum: ['low', 'medium', 'high', 'critical'] as const,
         cli: { flag: 'priority', short: '-p' },
       },
-      { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Append a note or an ordered JSON array of notes. Checkpoints take one note.',
+      },
       {
         name: 'checkpointPr',
         type: 'number',

@@ -40,8 +40,8 @@ import {
 import { collectMutateInput } from '../lib/collect-input.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import {
-  flagValues,
   mergedAcceptance,
+  readFlags,
   strayArguments,
   strayArgumentsMessage,
 } from '../repeated-flags.js';
@@ -148,7 +148,7 @@ export const updateCommand = defineCommand({
     },
     notes: {
       type: 'string',
-      description: 'Add a note',
+      description: 'Append a note. Repeat --note or --notes to append several in order.',
     },
     note: {
       type: 'string',
@@ -355,13 +355,24 @@ export const updateCommand = defineCommand({
     // → dispatch directly. The legacy flag-mapping path is skipped.
     const paramsArg = args.params as string | undefined;
     const paramsFileArg = args['params-file'] as string | undefined;
+    const { count, values: notes } = readFlags(rawArgs, 'note', 'notes');
+    if (notes.length !== count || notes.some((note) => !note.trim())) {
+      cliError(
+        'Give each --note or --notes a nonblank value.',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION_FAILED' },
+        { operation: 'tasks.update' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+      return;
+    }
     const checkpoint =
       args['checkpoint-pr'] !== undefined ||
       args['checkpoint-task'] !== undefined ||
       args.blocker !== undefined;
-    if ((paramsArg !== undefined || paramsFileArg !== undefined) && checkpoint) {
+    if ((paramsArg !== undefined || paramsFileArg !== undefined) && (checkpoint || notes.length)) {
       cliError(
-        'Put checkpointPr or checkpointTask and any checkpointBlockers inside --params or --params-file.',
+        'Put notes and any checkpoint fields inside --params or --params-file.',
         ExitCode.VALIDATION_ERROR,
         { name: 'E_VALIDATION_FAILED' },
         { operation: 'tasks.update' },
@@ -552,16 +563,14 @@ export const updateCommand = defineCommand({
 
     const params: Record<string, unknown> = { taskId: args.taskId };
     if (checkpoint) {
-      const count = (name: string) =>
-        rawArgs.filter((arg) => arg === '--' + name || arg.startsWith('--' + name + '=')).length;
-      const prs = flagValues(rawArgs, 'checkpoint-pr');
-      const tasks = flagValues(rawArgs, 'checkpoint-task');
-      const holds = flagValues(rawArgs, 'blocker');
+      const { count: prCount, values: prs } = readFlags(rawArgs, 'checkpoint-pr');
+      const { count: taskCount, values: tasks } = readFlags(rawArgs, 'checkpoint-task');
+      const { count: holdCount, values: holds } = readFlags(rawArgs, 'blocker');
       if (
-        count('checkpoint-pr') + count('checkpoint-task') !== 1 ||
-        (count('checkpoint-task') ? !tasks[0]?.trim() : !/^[1-9]\d*$/.test(prs[0] ?? '')) ||
-        holds.length !== count('blocker') ||
-        count('note') + count('notes') !== 1
+        prCount + taskCount !== 1 ||
+        (taskCount ? !tasks[0]?.trim() : !/^[1-9]\d*$/.test(prs[0] ?? '')) ||
+        holds.length !== holdCount ||
+        notes.length !== 1
       ) {
         cliError(
           'Provide either --checkpoint-pr <number> or --checkpoint-task <id>, one --note <action> and a value for each --blocker.',
@@ -609,8 +618,8 @@ export const updateCommand = defineCommand({
     if (args['remove-relates']) {
       params['removeRelates'] = (args['remove-relates'] as string).split(',').map((s) => s.trim());
     }
-    if (args.notes !== undefined) params['notes'] = args.notes;
-    if (args.note !== undefined) params['notes'] = params['notes'] ?? args.note;
+    const noteInput = notes.length > 1 ? notes : (notes[0] ?? args.notes ?? args.note);
+    if (noteInput !== undefined) params['notes'] = noteInput;
     // T9839/gh-409: route through bracket+quote-aware parser to preserve
     // criteria containing `ENUM (a|b|c)` or quoted unions like `'a'|'b'`.
     // T14813: the merged text, so a criterion that starts with "--" (which the parser reads as a

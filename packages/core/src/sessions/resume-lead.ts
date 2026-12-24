@@ -326,6 +326,7 @@ export async function linkedCheckpointNote(
     TasksUpdateQueryParams,
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
+  rootNotes: Readonly<Record<string, number>>,
   refuse?: (reason: string) => never,
 ) {
   const parsed = z
@@ -356,7 +357,7 @@ export async function linkedCheckpointNote(
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
-    return encodeCheckpoint(action, source.digest(action));
+    return encodeCheckpoint(action, source.digest(action), rootNotes);
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -382,14 +383,19 @@ export async function linkedCheckpointNote(
         )
       )
         return refuse?.('The linked revision is no longer open. Refresh the PR link.');
-      const complete = encodeCheckpoint(leadHandoff, queueDigest, headsDigest(queueDigest, live));
+      const complete = encodeCheckpoint(
+        leadHandoff,
+        queueDigest,
+        rootNotes,
+        headsDigest(queueDigest, live),
+      );
       if (complete) return complete;
     }
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
   return (
-    encodeCheckpoint(leadHandoff, queueDigest) ??
+    encodeCheckpoint(leadHandoff, queueDigest, rootNotes) ??
     refuse?.(
       `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
     )
@@ -399,9 +405,10 @@ export async function linkedCheckpointNote(
 function encodeCheckpoint(
   leadHandoff: ResumeLeadCheckpoint,
   queueDigest: string,
+  rootNotes: Readonly<Record<string, number>>,
   headsDigest?: string,
 ) {
-  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest });
+  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest, rootNotes });
   // Bound writes independently of the reader's optional lossless projection.
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }

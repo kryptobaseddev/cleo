@@ -823,7 +823,7 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
-/** A HOLD or STOP note written after the saved lead handoff. It outranks the saved action. */
+/** A HOLD or STOP saved in the lead handoff or written after it. It outranks the saved action. */
 export interface ResumeLeadHold {
   /** The open anchor root that carries the note. */
   taskId: string;
@@ -835,7 +835,7 @@ export interface ResumeLeadHold {
   text: string;
 }
 
-/** Holds later than the saved handoff. `total` also counts those not quoted. */
+/** Holds in or after the saved handoff. `total` also counts those not quoted. */
 export interface ResumeLeadHolds {
   total: number;
   /** Newest first. */
@@ -901,7 +901,7 @@ export interface ResumeProjectAnchors {
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
-       * `held` means a later HOLD or STOP outranks it. Never follow the saved action. */
+       * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
       handoffState?: 'current' | 'drifted' | 'held';
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
       holds?: ResumeLeadHolds;
@@ -1034,6 +1034,19 @@ export interface ResumeBoard {
     /** A legacy title that cannot be shown intact requires a fetch. */
     rule: string | null;
     _next: { fetch: string };
+  };
+  /** First page only. Up to two project decisions and two lessons linked to the task or its epic. */
+  taskMemory?: {
+    taskId: string;
+    matches: Array<{
+      id: string;
+      type: 'decision' | 'lesson';
+      /** Long or multiline text requires a fetch to avoid clipping a condition. */
+      title: string | null;
+      proposed: boolean;
+      superseded: boolean;
+      _next: { fetch: string };
+    }>;
   };
   /** Whole-board counts. */
   summary: ResumeSummary;

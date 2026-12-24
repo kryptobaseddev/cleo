@@ -62,7 +62,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { readProjectLessonPreview } from '../memory/lessons.js';
+import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -478,7 +478,7 @@ async function readProjectAnchors(
     let links: Promise<LinkedPr[]> | undefined;
     let preview: ResumeIntentEntry | undefined;
     const histories = new Map<string, string>();
-    const { latestTaskNote, laterHolds, isoOf, INTENT_TEXT_MAX } = await import(
+    const { latestTaskNote, handoffHolds, isoOf, INTENT_TEXT_MAX } = await import(
       './resume-intent.js'
     );
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
@@ -663,7 +663,7 @@ async function readProjectAnchors(
       ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
       source: await resolveReference(anchors.source),
     };
-    const holds = continuationId ? laterHolds(histories, continuationId) : undefined;
+    const holds = continuationId ? handoffHolds(histories, continuationId) : undefined;
     if (found) found.holds = holds;
     const items = result.roots.flatMap(({ task }) => {
       const read = task && task.id !== continuationId && reads.get(task.id);
@@ -769,14 +769,18 @@ function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, Lea
   )
     return;
   const notes = new Map<string, string>();
+  /** How many notes each open root held in this read: the order of a later note on it. */
+  const totals: Record<string, number> = {};
   for (const root of [...a.roots, a.continuation]) {
     const task = root.task;
     if (root.status !== 'resolved' || !task) return;
     const page = pages.get(task.id);
     if (page === null || page?.beforeNote !== page?.total) return;
-    if (task.stateClass) notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
+    if (!task.stateClass) continue;
+    notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
+    if (task.id !== a.continuation.task.id) totals[task.id] = page?.total ?? 0;
   }
-  return { notes, manifest: a.sha256 };
+  return { notes, manifest: a.sha256, totals };
 }
 
 /** Capture a checkpoint on the declared continuation, bound to separate project evidence. */
@@ -819,6 +823,7 @@ export async function prepareLeadCheckpoint(
     sources.notes,
     sources.manifest,
     input,
+    sources.totals,
     input.checkpointPr === undefined ? undefined : refuse,
   );
 }
@@ -857,7 +862,16 @@ export async function readResumeLead(
             hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
     };
-    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
+    const limit = leadByteLimit(age);
+    const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
+    if (fits(withHolds)) return withHolds;
+
+    // The snapshot may have had room for worker discovery before the
+    // session evidence arrived. Keep the bound cursor and every source first.
+    const { localOrca, ...essential } = { localOrca: undefined, ...withHolds };
+    if (localOrca && fits(essential)) return essential;
+    const terse = { ...essential, guidance: undefined };
+    if (fits(terse)) return terse;
   }
   // Never clip a blocker or displace a root to fit optional session history.
   return {
@@ -969,7 +983,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
   const result = {
-    // A later HOLD or STOP outranks the saved action, whatever its evidence says.
+    // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
@@ -989,7 +1003,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadCheckpoint>(
       'E_VALIDATION',
-      holds ? 'Held by a later note.' : 'Incomplete evidence.',
+      holds ? 'Held by a STOP or HOLD note.' : 'Incomplete evidence.',
       {
         fix: holds
           ? 'Resolve every hold, then save a new checkpoint or use --retire-handoff.'
@@ -1362,7 +1376,9 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
       ((compact && suffix === '}') ||
-        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?\}$/.test(suffix)) &&
+        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?(?:,"rootNotes":\{[^{}]*\})?\}$/.test(
+          suffix,
+        )) &&
       !more.length
     ) {
       const shared = [
@@ -2754,6 +2770,32 @@ async function readResumeBoardSnapshot(
   if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  let taskMemory: ResumeBoard['taskMemory'];
+  if (!after && !gitAfter) {
+    taskMemory = await guarded(
+      warnings,
+      'Task memory',
+      async () => {
+        const { readLiveFocus, resolveFocusSessionId } = await import('./focus-state-store.js');
+        const focus = await readLiveFocus(
+          accessor,
+          await resolveFocusSessionId(projectRoot, { readOnly: true }),
+          undefined,
+          {
+            adoptLegacy: false,
+          },
+        );
+        const continuation = summary.projectAnchors.continuation?.task;
+        const taskId = focus.currentTask ?? (continuation?.stateClass ? continuation.id : ids[0]);
+        if (!taskId) return undefined;
+        const epic =
+          epics.get(taskId) ??
+          (!ids.includes(taskId) ? pageEpics(db, [taskId]).get(taskId) : undefined);
+        return readTaskMemoryPreview(db, taskId, epic);
+      },
+      undefined,
+    );
+  }
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
@@ -2968,6 +3010,7 @@ async function readResumeBoardSnapshot(
     // pointers to each full view outlive the rows they stand for.
     sections,
     ...(projectLesson && { projectLesson }),
+    ...(taskMemory && { taskMemory }),
     summary,
     ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },

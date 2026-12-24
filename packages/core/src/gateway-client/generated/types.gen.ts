@@ -2585,6 +2585,10 @@ export type QueryMemoryFindData = {
          */
         includePartial?: boolean;
         /**
+         * Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall
+         */
+        allowIncomplete?: boolean;
+        /**
          * Return each hit as id, type, title, date and its fetch command only
          */
         compact?: boolean;
@@ -5673,7 +5677,7 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;

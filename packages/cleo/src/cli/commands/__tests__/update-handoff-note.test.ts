@@ -106,6 +106,7 @@ beforeEach(async () => {
   expect(await lead()).toMatchObject({ handoff });
 });
 afterEach(async () => {
+  vi.useRealTimers();
   resetCliDispatcher();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -123,7 +124,7 @@ type BoardReply = { summary: { projectAnchors: ResumeProjectAnchors } };
 
 it('keeps the handoff on every surface after plain notes', async () => {
   const before = (await lead()) as { handoff: unknown };
-  for (const note of ['Waiting for the second reviewer', 'Rebased, tests rerun', '']) {
+  for (const note of ['Waiting for the second reviewer', 'Rebased, tests rerun']) {
     expect(await update('--note', note)).toMatchObject({ changes: ['notes'], handoff: 'kept' });
     const board = (await lead()) as { handoff: unknown };
     expect(board.handoff).toEqual(before.handoff);
@@ -143,7 +144,7 @@ it('keeps the handoff on every surface after plain notes', async () => {
       text: expect.stringContaining(action),
       handoffState: 'current',
       reportedBlockers: blockers,
-      laterNote: { count: 5, text: 'Newest status' },
+      laterNote: { count: 4, text: 'Newest status' },
     });
   }
 });
@@ -155,11 +156,7 @@ it.each([
   'a later %s outranks the saved action on every surface until it is replaced',
   async (_, hold) => {
     await update('--note', hold);
-    const plain = [
-      'Rebased, tests rerun',
-      '',
-      ...Array.from({ length: 25 }, (_, i) => `Status ${i}`),
-    ];
+    const plain = ['Rebased, tests rerun', ...Array.from({ length: 25 }, (_, i) => `Status ${i}`)];
     for (const [index, note] of [undefined, ...plain].entries()) {
       if (note !== undefined) await update('--note', note);
       // The first notes and the last one cover every page shape.
@@ -168,7 +165,7 @@ it.each([
       expect(board).toMatchObject({
         holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 2, text: hold }] },
         handoffState: 'held',
-        handoff: { success: false, error: { message: 'Held by a later note.' } },
+        handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
         leadTransfer: { authorized: false, next: expect.stringMatching(/^Held\. /) },
       });
       expect(Object.keys(board)[0]).toBe('holds');
@@ -190,6 +187,50 @@ it.each([
   },
   60_000,
 );
+
+it.each([
+  ['blocker', 'HOLD: do not merge', ['--note', action, '--blocker', 'HOLD: do not merge']],
+  ['own note', 'HOLD: do not merge', ['--note', 'HOLD: do not merge']],
+  ['numbered blocker', '1) HOLD', ['--note', action, '--blocker', '1) HOLD']],
+  ['keycap blocker', '1️⃣ HOLD', ['--note', action, '--blocker', '1️⃣ HOLD']],
+])('a hold in the checkpoint %s holds it on every surface', async (_, text, flags) => {
+  await update('--checkpoint-pr', '317', ...flags);
+  expect(await lead()).toMatchObject({
+    handoffState: 'held',
+    holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 2, text }] },
+    handoff: { success: false },
+    leadTransfer: { authorized: false, next: expect.stringMatching(/^Held\. /) },
+  });
+  for (const read of [latest.board, latest.briefing]) {
+    const note = await read();
+    expect(note).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
+    expect(note?.text.startsWith(`Held by T001: ${text} `)).toBe(true);
+  }
+});
+
+it('leaves ordinary blockers and notes that mention a hold or stop current', async () => {
+  await update('--checkpoint-pr', '317', '--note', action, '--blocker', 'Hold music fixed');
+  await update('--note', 'Stop-gap applied');
+  expect(await lead()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+});
+
+it('orders a STOP on another root by its position, not by the second it was written', async () => {
+  // Every write below carries the same stamp.
+  vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
+  const stop = (text: string) => cli(updateCommand, 'T002', '--note', text);
+  await stop('STOP: old, already settled');
+  await update('--checkpoint-pr', '317', '--note', action);
+  expect(await lead()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+
+  await stop('STOP: do not merge');
+  const holds = {
+    total: 1,
+    notes: [{ taskId: 'T002', beforeNote: 2, text: 'STOP: do not merge' }],
+  };
+  expect(await lead()).toMatchObject({ handoffState: 'held', holds, handoff: { success: false } });
+  for (const read of [latest.board, latest.briefing])
+    expect(await read()).toMatchObject({ handoffState: 'held', holds });
+});
 
 it('reports a retired handoff when the same update starts the task', async () => {
   expect(await update('--status', 'active', '--retire-handoff')).toMatchObject({

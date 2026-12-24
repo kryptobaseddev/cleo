@@ -83,6 +83,11 @@ export const REFUSAL_PATHS = [
     functions: ['update'],
   },
   { path: 'docs-update', file: 'packages/core/src/docs/docs-update.ts', results: true },
+  {
+    path: 'memory-find',
+    file: 'packages/core/src/memory/engine-compat.ts',
+    functions: ['memoryFind'],
+  },
 ];
 
 /** Fix-less or unrunnable refusals allowed per file; may only fall (T14299). */
@@ -99,6 +104,7 @@ export const PINNED = {
   'packages/core/src/tasks/review-verdict.ts': 0,
   'packages/cleo/src/dispatch/domains/docs.ts': 0,
   'packages/core/src/docs/docs-update.ts': 0,
+  'packages/core/src/memory/engine-compat.ts': 0,
 };
 
 /** The name a function-like node is known by, or null. */
