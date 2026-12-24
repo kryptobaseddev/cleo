@@ -351,6 +351,8 @@ describe('who may start a goal (D001)', () => {
     await bindTerminalToSession(id, root, [
       { key: 'env:TERM_SESSION_ID=tab-1', source: 'TERM_SESSION_ID', kind: 'terminal' },
     ]);
+    // One harness only: a second (the default Gemini id) leaves the caller unbound.
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
     vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
     vi.stubEnv('CLEO_SESSION_ID', undefined);

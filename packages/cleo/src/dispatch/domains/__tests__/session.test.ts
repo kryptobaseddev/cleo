@@ -187,3 +187,23 @@ it.each([
     releaseScratch(root);
   }
 }, 30000);
+
+it('session end keeps the refusal fix from core (T15661)', async () => {
+  const ops = await import('@cleocode/core/session/engine-ops');
+  const fix = 'cleo session end --session <id>';
+  const end = vi.spyOn(ops, 'sessionEnd').mockResolvedValueOnce(
+    engineError('E_SESSION_AMBIGUOUS', 'Two sessions match this caller', {
+      fix,
+      details: { candidates: 2 },
+    }),
+  );
+  try {
+    expect(await new SessionHandler().mutate('end', {})).toMatchObject({
+      success: false,
+      error: { code: 'E_SESSION_AMBIGUOUS', fix, details: { candidates: 2 } },
+    });
+    expect(end).toHaveBeenCalledOnce();
+  } finally {
+    end.mockRestore();
+  }
+});
