@@ -19,6 +19,7 @@
  *   cleo session record-decision  — record a decision made during the session
  *   cleo session decision-log     — show decisions recorded in a session
  *   cleo session job add|list|hold|release|remove — register jobs and control restart guidance
+ *   cleo session directive add|replace|retire|list — standing directives every lead read shows
  *
  * @task T4463
  * @epic T4454
@@ -500,6 +501,107 @@ const resumeCommand = defineCommand({
       },
       { command: 'session', operation: 'session.resume' },
     );
+  },
+});
+
+/** cleo session directive add — record a standing directive (T15642). */
+const directiveAddCommand = defineCommand({
+  meta: {
+    name: 'add',
+    description: 'Record a standing directive every later lead read shows in full',
+  },
+  args: {
+    text: { type: 'positional', description: 'The whole instruction', required: true },
+    task: {
+      type: 'string',
+      description: 'Root task it stands on (default: the declared continuation root)',
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.add',
+      { text: args.text, taskId: args.task },
+      { command: 'session directive add', operation: 'session.directive.add' },
+    );
+  },
+});
+
+/** cleo session directive replace — supersede a current directive (T15642). */
+const directiveReplaceCommand = defineCommand({
+  meta: {
+    name: 'replace',
+    description: 'Replace a current directive; the old one stays listed as superseded',
+  },
+  args: {
+    id: { type: 'positional', description: 'Current directive id', required: true },
+    text: { type: 'positional', description: 'The whole new instruction', required: true },
+    reason: { type: 'string', description: 'Why it changed' },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.replace',
+      { id: args.id, text: args.text, reason: args.reason },
+      { command: 'session directive replace', operation: 'session.directive.replace' },
+    );
+  },
+});
+
+/** cleo session directive retire — withdraw a current directive (T15642). */
+const directiveRetireCommand = defineCommand({
+  meta: { name: 'retire', description: 'Withdraw a current directive; it stays listed as retired' },
+  args: {
+    id: { type: 'positional', description: 'Current directive id', required: true },
+    reason: { type: 'string', description: 'Why it no longer applies', required: true },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.retire',
+      { id: args.id, reason: args.reason },
+      { command: 'session directive retire', operation: 'session.directive.retire' },
+    );
+  },
+});
+
+/** cleo session directive list — every directive with its state (T15642). */
+const directiveListCommand = defineCommand({
+  meta: {
+    name: 'list',
+    description: 'List directives with their state: current, superseded or retired',
+  },
+  args: { task: { type: 'string', description: 'Only this root task' } },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'session',
+      'directive.list',
+      { taskId: args.task },
+      { command: 'session directive list', operation: 'session.directive.list' },
+    );
+  },
+});
+
+/** cleo session directive — standing directives, independent of task notes (T15642). */
+const directiveCommand = defineCommand({
+  meta: {
+    name: 'directive',
+    description: 'Standing directives shown in full on the lead board, resume and lead hooks',
+  },
+  subCommands: {
+    add: directiveAddCommand,
+    replace: directiveReplaceCommand,
+    retire: directiveRetireCommand,
+    list: directiveListCommand,
+  },
+  async run({ cmd, rawArgs }) {
+    const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
+    if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;
+    await showUsage(cmd);
   },
 });
 
@@ -1243,6 +1345,7 @@ export const sessionCommand = defineCommand({
     // T9975 — per-agent session isolation
     adopt: adoptCommand,
     job: jobCommand,
+    directive: directiveCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

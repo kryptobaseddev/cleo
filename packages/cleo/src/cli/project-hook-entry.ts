@@ -117,6 +117,7 @@ export async function runProjectHookCli(
               `No transfer. Work is on hold. Missing evidence: ${evidence.incomplete.join(', ') || 'none'}. ` +
               'Check board.openPrHeads for exact revisions.\n' +
               'Then give only incumbent name, every root ID, exact blockers, ' +
+              'every board.directives.current text verbatim, ' +
               'any STOP note and the saved next action verbatim as historical. ' +
               'Include PR numbers only. The list of heads is not a priority order. ' +
               'Never transcribe hashes or claim readiness. Do not act.';

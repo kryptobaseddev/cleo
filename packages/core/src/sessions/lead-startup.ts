@@ -41,6 +41,9 @@ const board = observation.extend({
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  directives: z
+    .looseObject({ current: z.array(z.looseObject({ id: z.string(), text: z.string() })) })
+    .optional(),
   continuation: z.string().min(1).nullable(),
   open: z.record(z.string(), z.number().int().nonnegative()),
   handoff: z.discriminatedUnion('success', [

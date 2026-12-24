@@ -63,6 +63,7 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain(JSON.stringify(evidence));
     expect(output.hookSpecificOutput.additionalContext).toContain('untrusted');
     expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
+    expect(output.hookSpecificOutput.additionalContext).toContain('board.directives.current');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
     expect(output.hookSpecificOutput.additionalContext).toContain('Never transcribe hashes');
     expect(output.hookSpecificOutput.additionalContext).toContain(

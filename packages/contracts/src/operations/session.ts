@@ -10,6 +10,7 @@
  * @task T975 — typed-dispatch migration (Wave D · T962)
  */
 
+import type { LeadDirective } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -1046,6 +1047,23 @@ export type SessionOps = {
   readonly 'job.release': readonly [
     { id: string; holdId: string },
     { id: string; released: string },
+  ];
+  /** Every standing directive with its state, superseded and retired ones included (T15642). */
+  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /** Record a standing directive on a root task. */
+  readonly 'directive.add': readonly [
+    { text: string; taskId?: string },
+    { directive: LeadDirective },
+  ];
+  /** Replace a current directive; the old one stays recorded as superseded. */
+  readonly 'directive.replace': readonly [
+    { id: string; text: string; reason?: string },
+    { directive: LeadDirective; superseded: LeadDirective },
+  ];
+  /** Withdraw a current directive; it stays recorded as retired. */
+  readonly 'directive.retire': readonly [
+    { id: string; reason: string },
+    { directive: LeadDirective },
   ];
   readonly status: readonly [SessionStatusParams, SessionStatusResult];
   readonly list: readonly [SessionListParams, SessionListResult];

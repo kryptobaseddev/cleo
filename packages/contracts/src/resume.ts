@@ -825,8 +825,48 @@ export interface ResumeLeadRead {
   params: { lead: true };
 }
 
+/** A standing directive of a root task, with what became of it (T15642). */
+export interface LeadDirective {
+  /** Record id, the handle to replace or retire it. */
+  id: string;
+  /** The root task it stands on; null for a project-wide directive. */
+  taskId: string | null;
+  /** The whole instruction, never clipped. */
+  text: string;
+  /** `superseded` once another directive replaced it, `retired` once it was withdrawn. */
+  state: 'current' | 'superseded' | 'retired';
+  /** The directive this one replaced. */
+  supersedes?: string;
+  /** The directives that replaced it. Two devices can each have replaced the same one. */
+  supersededBy?: string[];
+  /** Why it was replaced or retired, when recorded. */
+  reason?: string;
+  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
+  source?: 'session-end';
+  /** Session that wrote it. */
+  sessionId: string | null;
+  /** Agent that wrote it. */
+  agent: string | null;
+  /** When it was written (ISO-8601). */
+  createdAt: string;
+}
+
+/** The standing directives a lead reads first: every current one in full, the rest counted (T15642). */
+export interface ResumeDirectives {
+  /** Current directives, oldest first. Never trimmed for a size budget. */
+  current: Pick<LeadDirective, 'id' | 'taskId' | 'text' | 'supersedes' | 'source' | 'sessionId'>[];
+  /** Directives another one replaced. */
+  superseded: number;
+  /** Directives withdrawn. */
+  retired: number;
+  /** Lists every directive with its state, including superseded and retired ones. */
+  cli: 'cleo session directive list';
+}
+
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
+  /** Standing directives, in full, independent of the declaration and of any task note (T15642). */
+  directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
   status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';
   /** Explicit owning root and expected portable identity, never selected from sessions. */

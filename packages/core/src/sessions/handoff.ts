@@ -30,6 +30,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
 import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
+import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
@@ -310,6 +311,19 @@ export async function persistHandoff(
   const session = sessions.find((s) => s.id === sessionId);
   if (!session) {
     throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${sessionId}' not found`);
+  }
+
+  // T15642: a STOP or HOLD written only here must outlive this handoff. First, so a
+  // session that ended before (its write-once entry exists) still records a new one.
+  // Failure never blocks the handoff, which carries the same text.
+  try {
+    const { captureSessionHolds } = await import('../store/lead-directives.js');
+    await captureSessionHolds(projectRoot, sessionId, handoff);
+  } catch (err) {
+    getLogger('handoff').warn(
+      { err, sessionId },
+      'STOP or HOLD not recorded as a standing directive; it remains in the session handoff',
+    );
   }
 
   const handoffJson = JSON.stringify(handoff);

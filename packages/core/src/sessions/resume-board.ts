@@ -808,7 +808,11 @@ export async function readResumeLead(
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
     await import('./resume-lead.js');
-  const a = await readProjectAnchors(projectRoot, db, now, pages);
+  const { readResumeDirectives } = await import('../store/lead-directives.js');
+  const [a, directives] = await Promise.all([
+    readProjectAnchors(projectRoot, db, now, pages),
+    readResumeDirectives(projectRoot),
+  ]);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
@@ -909,6 +913,8 @@ export async function readResumeLead(
       next: 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
+    // Part of the base projection, so an oversized note is withheld before a directive is.
+    ...(directives && { directives }),
     authority: 'evidence-only' as const,
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadCheckpoint>(
@@ -1298,8 +1304,13 @@ async function summarize(
     if (known) totals[known] = n;
     totals.all += n;
   }
+  const { readResumeDirectives } = await import('../store/lead-directives.js');
+  const directives = await readResumeDirectives(projectRoot);
   return {
-    projectAnchors: await readProjectAnchors(projectRoot, db, now),
+    projectAnchors: {
+      ...(await readProjectAnchors(projectRoot, db, now)),
+      ...(directives && { directives }),
+    },
     totals,
     open,
     respawn: paused.filter((row) => canRestart(row, now, incomplete)).map((row) => row.id),

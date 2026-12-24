@@ -49,6 +49,23 @@ cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-r
 Without `--pid` a job is reported gone only after a reboot. The registry is
 `.cleo/background-jobs.json`, machine-local and never committed.
 
+### Standing directives
+
+A lasting instruction belongs in a directive, not only in a task note. `cleo resume`,
+`cleo session board --lead` and the lead hooks show every current directive in full,
+whatever is noted later.
+
+```bash
+cleo session directive add "Ship stable releases, not only canaries"   # --task T123 picks the root
+cleo session directive list                                           # with ids and states
+cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
+cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
+```
+
+Current directives may take 2,048 bytes in total; an `add` over that is refused. A line or
+sentence that starts with `STOP` or `HOLD` in a session-end note or blocker is kept as a
+directive automatically (`source: session-end`). Retire it once it is resolved.
+
 ### STOP (nothing required)
 
 ```bash
