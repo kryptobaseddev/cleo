@@ -5713,6 +5713,55 @@ export const OPERATIONS: OperationDef[] = [
     ],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
+  // T15658 — replace or retire a lesson
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.replace',
+    description:
+      'memory.lesson.replace (mutate) — store a new lesson and retire the current one it replaces',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text', 'title'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to replace' },
+      { name: 'text', type: 'string', required: true, description: 'Why the new rule applies' },
+      { name: 'title', type: 'string', required: true, description: 'The new one-line rule' },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.retire',
+    description:
+      'memory.lesson.retire (mutate) — retire a lesson that no longer applies; the row is kept as history',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to retire' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why it no longer applies; kept in the audit log',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
+  },
   // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
   {
     gateway: 'query',

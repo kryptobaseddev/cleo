@@ -15,7 +15,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capEnvelopeData } from '../../dispatch/mvi-projection.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
-import { computeHandoff, persistHandoff } from '../../sessions/handoff.js';
+import { computeHandoff, persistHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
 import { createLeadStartup } from '../../sessions/lead-startup.js';
 import {
   computeFittedResumeBoard,
@@ -292,8 +292,39 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
           { text: 'HOLD the release for receipt 7', source: 'session-end' },
         ],
       },
+      // The scan of old handoffs repeats only what no directive carries.
+      recentSessionHolds: [{ sessionId: 'ses_lead', blockers: ['Waiting on CI'] }],
     });
+    expect(board).not.toHaveProperty('recentSessionHolds.0.note');
     expect((await listLeadDirectives(root))[0]?.agent).toBe('agent-ses_lead');
+  });
+
+  it('leaves every lead view once retired, while a hold from before directives existed stays', async () => {
+    await end('ses_new', 'STOP: wait for signoff');
+    const accessor = await getTaskAccessor(root);
+    const [session] = await accessor.loadSessions({ id: 'ses_new' });
+    if (!session) throw new Error('no session');
+    // Stored straight on the session, as a build without directives left it.
+    await accessor.upsertSingleSession({
+      ...session,
+      id: 'ses_old',
+      handoffJson: JSON.stringify({ note: 'HOLD: old release' }),
+      debriefJson: null,
+    });
+    const [directive] = await listLeadDirectives(root);
+    await retireLeadDirective(root, { id: directive?.id ?? '', reason: 'Signed off' });
+    const board = await readResumeLead(root, false);
+    expect(board).toMatchObject({
+      directives: { current: [], retired: 1 },
+      recentSessionHolds: [{ sessionId: 'ses_old', note: 'HOLD: old release' }],
+    });
+    expect(JSON.stringify(board)).not.toContain('wait for signoff');
+    expect(JSON.stringify((await computeResumeSummary(root)).projectAnchors)).not.toContain(
+      'wait for signoff',
+    );
+    // The history read and the directive list still have it.
+    expect((await readSessionHoldPage(root))?.holds).toHaveLength(2);
+    expect(await listLeadDirectives(root)).toMatchObject([{ state: 'retired' }]);
   });
 
   it('adds nothing on a retry, even after the directive was retired', async () => {
@@ -320,6 +351,13 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
 
   it('takes an instruction, not a mention', () => {
     expect(sessionHolds('Done. STOP, wait for review.\n- HOLD: PR 4')).toHaveLength(1);
+    expect(sessionHolds('## STOP a\n\n> - **HOLD** b\n\n⛔ STOP c\n\n1. __STOP__ d')).toEqual([
+      'STOP a',
+      '**HOLD** b',
+      '⛔ STOP c',
+      '__STOP__ d',
+    ]);
+    expect(sessionHolds(null, ['CI is red. HOLD the tag'])).toEqual(['CI is red. HOLD the tag']);
     expect(sessionHolds('- hold: the tag\n\nStop: no deploys')).toEqual([
       'hold: the tag',
       'Stop: no deploys',

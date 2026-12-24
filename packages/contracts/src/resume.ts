@@ -843,6 +843,8 @@ export interface LeadDirective {
   supersedes?: string;
   /** The directives that replaced it. Two devices can each have replaced the same one. */
   supersededBy?: string[];
+  /** When it was replaced or retired (ISO-8601). */
+  closedAt?: string;
   /** Why it was replaced or retired, when recorded. */
   reason?: string;
   /** Set when CLEO captured it from a STOP or HOLD written only at session end. */

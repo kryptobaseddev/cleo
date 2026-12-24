@@ -53,6 +53,7 @@ function readAll(db: Reader): LeadDirective[] {
       const after = rows.filter((next) => next.supersedes === row.id);
       const replacedBy = after.filter((next) => next.kind === 'directive');
       const retired = after.some((next) => next.kind === 'retire');
+      const closedAt = after[0]?.createdAt;
       const reason = after.map((next) => body(next).reason).find(Boolean);
       return {
         id: row.id,
@@ -62,6 +63,7 @@ function readAll(db: Reader): LeadDirective[] {
         ...(row.supersedes && { supersedes: row.supersedes }),
         ...(replacedBy.length && { supersededBy: replacedBy.map((next) => next.id) }),
         ...(reason && { reason }),
+        ...(closedAt && { closedAt }),
         ...(source === 'session-end' && { source }),
         sessionId: row.sessionId,
         agent: row.agent,
@@ -318,27 +320,64 @@ export async function retireLeadDirective(
 }
 
 // A line or sentence that opens with STOP or HOLD in capitals, or with "stop:" / "hold:".
-const HOLD = /(?:^[ \t]*(?:[-*][ \t]+)?|[.!?;][ \t]+)((?:STOP|HOLD)\b|(?:[Ss]top|[Hh]old)[ \t]*:)/m;
+// List, heading and quote marks before it are dropped; emphasis and emoji stay with the text.
+const HOLD =
+  /(?:^(?:[\t \p{Zs}#>+\-]|\*[ \t]+|\d+[.)])*|[.!?;][ \t]+)((?:[ *_\u200d\ufe0f]|\p{Extended_Pictographic}|\p{Emoji_Modifier})*(?:(?:STOP|HOLD)(?!_?[\p{L}\p{N}])|(?:[Ss]top|[Hh]old)[ \t]*:))/mu;
 
 /**
- * The STOP and HOLD instructions in a session-end note and its blockers, each
- * whole: from the word to the end of its paragraph.
+ * The STOP and HOLD instructions in session-end text: each paragraph of the
+ * note from the word on, and each written blocker or next step whole.
  *
  * @param note - The session-end note.
- * @param blockers - The written blockers.
+ * @param items - The written blockers and next steps.
  * @returns The distinct instructions in order.
  */
 export function sessionHolds(
   note: string | null | undefined,
-  blockers: readonly string[] = [],
+  items: readonly string[] = [],
 ): string[] {
-  const found = [...(note ?? '').split(/\n[ \t]*\n/), ...blockers].flatMap((paragraph) => {
+  const found = (note ?? '').split(/\n[ \t]*\n/).flatMap((paragraph) => {
     const match = HOLD.exec(paragraph);
-    return match?.[1]
-      ? [paragraph.slice(match.index + match[0].length - match[1].length).trim()]
-      : [];
+    return match?.[1] ? [paragraph.slice(match.index + match[0].length - match[1].length)] : [];
   });
-  return [...new Set(found)];
+  return [
+    ...new Set([...found, ...items.filter((item) => HOLD.test(item))].map((text) => text.trim())),
+  ];
+}
+
+/** Stands in for a hold that does not fit the budget. */
+const holdPointer = (sessionId: string): string =>
+  `STOP or HOLD written at the end of session ${sessionId}, too long to repeat here. Read it before acting: cleo session show ${sessionId} --include debrief`;
+
+/**
+ * Which session-end texts are already directives, so a board that also scans
+ * old handoffs shows a hold once and never brings back a retired one. A hold
+ * written before directives existed matches nothing and stays visible.
+ *
+ * @param projectRoot - Project root.
+ * @returns A test for one written text of an ended session; `item` marks a blocker or next step.
+ */
+export async function readRecordedHolds(
+  projectRoot: string,
+): Promise<(session: { id: string; endedAt: string }, text: string, item: boolean) => boolean> {
+  const { redactContent } = await import('../memory/redaction.js');
+  const all = await listLeadDirectives(projectRoot);
+  return (session, text, item) => {
+    const holds = item ? sessionHolds(null, [text]) : sessionHolds(text);
+    return (
+      holds.length > 0 &&
+      holds.every((hold) => {
+        const { content } = redactContent(hold);
+        return all.some((d) =>
+          d.sessionId === session.id && d.text === holdPointer(session.id)
+            ? true
+            : d.text === content &&
+              // The same words written again after a retirement are a new hold.
+              (d.sessionId === session.id || !d.closedAt || d.closedAt >= session.endedAt),
+        );
+      })
+    );
+  };
 }
 
 /**
@@ -349,7 +388,7 @@ export function sessionHolds(
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that ends.
- * @param handoff - Its note and written blockers.
+ * @param handoff - Its note, blockers and next steps. Generated ones are never a hold.
  * @returns The ids of the directives recorded.
  */
 export async function captureSessionHolds(
@@ -357,10 +396,23 @@ export async function captureSessionHolds(
   sessionId: string,
   handoff: {
     note?: string | null;
-    continuation?: { blockers?: readonly string[] } | null;
+    nextAction?: string | null;
+    continuation?: { blockers?: readonly string[]; nextActions?: readonly string[] } | null;
+    generatedContinuation?: boolean;
+    orphan?: object;
   },
 ): Promise<string[]> {
-  const holds = sessionHolds(handoff.note, handoff.continuation?.blockers);
+  const { nextAction, continuation } = handoff;
+  const holds = sessionHolds(
+    handoff.note,
+    handoff.generatedContinuation || handoff.orphan
+      ? []
+      : [
+          ...(continuation?.blockers ?? []),
+          ...(nextAction ? [nextAction] : []),
+          ...(continuation?.nextActions ?? []),
+        ],
+  );
   if (!holds.length) return [];
   const { redactContent } = await import('../memory/redaction.js');
   const root = await defaultRoot(projectRoot);
@@ -376,7 +428,7 @@ export async function captureSessionHolds(
         .where(eq(schema.sessions.id, sessionId))
         .get();
       const author = { sessionId, agent: session?.identifier ?? session?.agent ?? null };
-      const pointer = `STOP or HOLD written at the end of session ${sessionId}, too long to repeat here. Read it before acting: cleo session show ${sessionId} --include debrief`;
+      const pointer = holdPointer(sessionId);
       const at = Date.now();
       return holds.flatMap((hold, i) => {
         const all = readAll(tx);
