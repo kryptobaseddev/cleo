@@ -34,6 +34,7 @@ import {
   ensureGlobalReplica,
   ensureProjectReplica,
   listReplicas,
+  RECONCILE_DUE_KEY,
   reconcileDue,
 } from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
@@ -846,7 +847,7 @@ describe('cloud status (E3, §4.4)', () => {
   // Bind real scratch replicas in the test home so that local and server ids
   // can be varied independently. Never push, pull, or open the user's stores.
   async function readyStores(
-    disabled?: 'capture' | 'seal' | 'push' | 'pull' | 'pending' | 'missing',
+    disabled?: 'capture' | 'seal' | 'push' | 'pull' | 'pending' | 'missing' | 'reconcile',
   ) {
     await signIn();
     linkProject();
@@ -859,6 +860,13 @@ describe('cloud status (E3, §4.4)', () => {
         const bind = scope === 'project' ? ensureProjectReplica : ensureGlobalReplica;
         const { replicaId } = bind(db, { mode: 'test', registry, schemaRoot, dbPath });
         const omit = scope === 'project' ? disabled : undefined;
+        if (omit === 'reconcile')
+          putSyncMeta(
+            db,
+            RECONCILE_DUE_KEY,
+            JSON.stringify({ from: REPLICA, to: replicaId, scope, at: NOW }),
+            NOW,
+          );
         setCaptureEnabled(db, scope, omit !== 'capture', { schemaRoot });
         for (const flag of ['seal', 'push', 'pull'] as const)
           setSyncFlag(db, `sync.${flag}`, omit !== flag, { schemaRoot, allowUnreleased: true });
@@ -873,11 +881,16 @@ describe('cloud status (E3, §4.4)', () => {
     const project = await prepare('project');
     const global = await prepare('global');
     return {
-      status: { ...remote, replica: { ...remote.replica, replicaId: project } },
+      status: {
+        ...remote,
+        stream: { ...remote.stream, headCheckpointId: 'checkpoint-1' },
+        replica: { ...remote.replica, replicaId: project },
+      },
       homeRow: { replicaId: global, deviceId: DEVICE, lastSyncAt: null },
     };
   }
 
+  const homeHead = { streamId: `home:${USER}`, headSeq: 1 };
   it.each([
     'capture',
     'seal',
@@ -889,7 +902,7 @@ describe('cloud status (E3, §4.4)', () => {
     const { status, homeRow } = await readyStores(disabled);
     const server = mockServer({
       '/v1/status': () => ok(status),
-      '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.verdict).toBe('ok');
@@ -912,7 +925,7 @@ describe('cloud status (E3, §4.4)', () => {
     const rows = [homeRow];
     const server = mockServer({
       '/v1/status': () => ok(status),
-      '/v1/account/home/replicas': () => ok({ replicas: rows }),
+      '/v1/account/home/replicas': () => ok({ replicas: rows, stream: homeHead }),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.summary.replicationReady).toEqual({ project: true, global: true });
@@ -939,11 +952,79 @@ describe('cloud status (E3, §4.4)', () => {
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
   });
 
+  it('T15624 checks server genesis after a reset and handles a sequence-zero checkpoint', async () => {
+    const { status, homeRow } = await readyStores();
+    const read = (
+      stream: typeof remote.stream | typeof status.stream | null,
+      homeStream: (typeof homeHead & { headCheckpointId?: string | null }) | null,
+    ) =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok({ ...status, stream }),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeStream }),
+          }).fetch,
+        ),
+      );
+    const missing = await read(null, null);
+    expect(missing.summary.replicationReasons).toEqual({
+      project: ['genesis-missing'],
+      global: ['genesis-unverified'],
+    });
+    const reset = await read(remote.stream, { ...homeHead, headCheckpointId: null });
+    expect(reset.summary.replicationReasons).toEqual({
+      project: ['genesis-missing'],
+      global: ['genesis-missing'],
+    });
+    const zero = await read({ ...remote.stream, headSeq: 0 }, { ...homeHead, headSeq: 0 });
+    expect(zero.summary.replicationReady).toEqual({ project: false, global: false });
+    const confirmed = await read(
+      { ...status.stream, headSeq: 0 },
+      { ...homeHead, headSeq: 0, headCheckpointId: 'checkpoint-2' },
+    );
+    expect(confirmed.summary.replicationReady).toEqual({ project: true, global: true });
+  });
+
+  it('T15624 a pending reconcile blocks the rebound project alone', async () => {
+    const { status, homeRow } = await readyStores('reconcile');
+    const result = await getNexusCloudStatus(
+      opts(
+        mockServer({
+          '/v1/status': () => ok(status),
+          '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+        }).fetch,
+      ),
+    );
+    expect(result.summary.replicationReasons).toEqual({
+      project: ['reconcile-pending'],
+      global: [],
+    });
+  });
+
+  it('T15624 reports effective kill switches without changing the saved settings', async () => {
+    const { status, homeRow } = await readyStores();
+    const server = mockServer({
+      '/v1/status': () => ok(status),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+    });
+    for (const flag of ['capture', 'seal', 'push', 'pull'] as const) {
+      const name = `CLEO_SYNC_${flag.toUpperCase()}`;
+      vi.stubEnv(name, '0');
+      const result = await getNexusCloudStatus(opts(server.fetch));
+      expect(result.summary.sync?.projectFlags?.[flag]).toBe(true);
+      expect(result.summary.sync?.globalFlags?.[flag]).toBe(true);
+      const reasons = [`${flag}-suppressed`];
+      expect(result.summary.replicationReasons).toEqual({ project: reasons, global: reasons });
+      vi.stubEnv(name, undefined);
+    }
+  });
+
   it('T15624 Axiom has a healthy connection with all project switches off and no home attachment', async () => {
     const { status } = await readyStores('missing');
     await configureSync('project', false);
     const server = mockServer({
-      '/v1/status': () => ok({ ...status, stream: { ...status.stream, headSeq: 0 } }),
+      '/v1/status': () =>
+        ok({ ...status, stream: { ...status.stream, headSeq: 0, headCheckpointId: null } }),
       '/v1/account/home/replicas': () => ok({ replicas: [] }),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));

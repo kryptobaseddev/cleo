@@ -458,14 +458,14 @@ export async function readStoreSyncStream(
   dbPath: string,
 ): Promise<CloudStatusSyncStream> {
   const [
-    { readSyncFlags },
+    { killSwitchVar, readSyncFlags },
     { hasTable },
     { sealBacklog },
     { suspectTables },
     { holdsReport },
     { undoBudget },
     { seenTxnReport },
-    { activeReplica },
+    { activeReplica, reconcileDue },
     { conflictCounts },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
@@ -512,6 +512,10 @@ export async function readStoreSyncStream(
     stream: journal.stream,
     dbPath,
     localReplicaId: replica,
+    reconcilePending: reconcileDue(db) !== null,
+    suppressed: REPLICATION_FLAGS.filter(
+      (key) => process.env[killSwitchVar(`sync.${key}`)] === '0',
+    ),
     journalInstalled: hasTable(db, '_sync_capture') && hasTable(db, '_sync_txn'),
     flags: {
       capture: flags['sync.capture'],
@@ -695,6 +699,8 @@ async function hasLocalCredential(
   }
 }
 
+const REPLICATION_FLAGS = ['capture', 'seal', 'push', 'pull'] as const;
+
 /** Missing prerequisites for this store. Never infer replication from a timestamp. */
 function replicationReasons(
   store: CloudStatusSyncStream | undefined,
@@ -706,8 +712,11 @@ function replicationReasons(
   if (!store) reasons.push('store-unavailable');
   else {
     if (!store.journalInstalled) reasons.push('journal-missing');
-    for (const key of ['capture', 'seal', 'push', 'pull'] as const)
+    for (const key of REPLICATION_FLAGS) {
       if (!store.flags[key]) reasons.push(`${key}-disabled`);
+      else if (store.suppressed?.includes(key)) reasons.push(`${key}-suppressed`);
+    }
+    if (store.reconcilePending) reasons.push('reconcile-pending');
     if (
       store.genesisCut === null ||
       !Number.isSafeInteger(store.genesisCut) ||
@@ -750,6 +759,24 @@ function syncSummary(
     remote ? homeStream(remote.user.id) : undefined,
   );
   if (remote) {
+    // A restored local cut can outlive a server reset. Sequence zero is
+    // legitimate for a genesis checkpoint before the first journal segment.
+    if (!remote.stream?.headCheckpointId && !projectReasons.includes('genesis-missing'))
+      projectReasons.push('genesis-missing');
+    const home = global?.stream;
+    if (attached && !globalReasons.includes('genesis-missing')) {
+      if (
+        home &&
+        home.streamId !== homeStream(remote.user.id) &&
+        !globalReasons.includes('stream-mismatch')
+      )
+        globalReasons.push('stream-mismatch');
+      // Older home listings expose only the segment head. A positive
+      // sequence corroborates the local cut. Zero alone proves nothing.
+      if (home?.headCheckpointId === undefined) {
+        if (!home?.headSeq) globalReasons.push('genesis-unverified');
+      } else if (!home.headCheckpointId) globalReasons.push('genesis-missing');
+    }
     if (
       !local.linkPath ||
       !remote.project?.registered ||

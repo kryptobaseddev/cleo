@@ -512,6 +512,9 @@ export type CloudReplicationReason =
   | `${'capture' | 'seal' | 'push' | 'pull'}-disabled`
   | 'genesis-missing'
   | 'genesis-pending'
+  | 'genesis-unverified'
+  | 'reconcile-pending'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-suppressed`
   | 'stream-mismatch'
   | 'replica-mismatch'
   | 'attachment-unknown'
@@ -766,6 +769,10 @@ export interface CloudStatusSyncStream {
   readonly dbPath: string;
   /** The replica currently bound to this store, when observed. */
   readonly localReplicaId?: string | null;
+  /** A rebound replica must reconcile before it can push. */
+  readonly reconcilePending?: boolean;
+  /** Per-process kill switches, independent of the persisted flags. */
+  readonly suppressed?: readonly ('capture' | 'seal' | 'push' | 'pull')[];
   /** The sync journal tables are installed in this store. */
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
@@ -832,7 +839,7 @@ export interface CloudStatusGlobalStore {
   /** Devices with a global store attached to the account. */
   devices: number;
   /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
-  stream?: { streamId: string; headSeq: number } | null;
+  stream?: { streamId: string; headSeq: number; headCheckpointId?: string | null } | null;
   /** Each attached device's last sync, from the same list (T13717). */
   deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;
 }
