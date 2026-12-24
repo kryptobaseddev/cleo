@@ -29,7 +29,7 @@ export type LeadHoldSource = ResumeLeadHold & { noteNumber?: number };
 export interface LeadViewSource
   extends Omit<
     ResumeLeadView,
-    'holds' | 'directives' | 'inFlight' | 'clipped' | 'omitted' | 'budget'
+    'holds' | 'directives' | 'inFlight' | 'clipped' | 'omitted' | 'partial' | 'budget'
   > {
   /** The command that prints the handoff note whole. */
   handoffRead: string;
@@ -157,7 +157,9 @@ function build(
   return {
     ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
-    status: partial ? 'partial' : source.status,
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && source.status !== 'checked' && { partial: true as const }),
     ...(kept.reason && { statusReason: kept.reason }),
     holds: holds.map(({ noteNumber: _, ...hold }) => hold),
     blockers,

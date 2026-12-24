@@ -1527,7 +1527,9 @@ async function projectLeadSnapshot(
     const partial = visibleRoots.some(
       (row) => row.withheld || (row.history && !row.history.interveningNotes),
     );
-    const recheckCursor = partial ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
+    // A stable primary cannot make a changed secondary revision safe to reuse.
+    const drift = prCheck.state === 'live' && prCheck.savedQueue === 'differs';
+    const recheckCursor = partial || drift ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
   // An optional discovery hint must never evict a note, PR head or cursor.

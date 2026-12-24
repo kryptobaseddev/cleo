@@ -861,6 +861,8 @@ export interface ResumeLeadView {
    * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
    */
   status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
+  /** An unconfirmed or superseded action also has omitted holds or blockers. See `omitted`. */
+  partial?: true;
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**

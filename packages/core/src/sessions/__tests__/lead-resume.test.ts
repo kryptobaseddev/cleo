@@ -693,6 +693,23 @@ describe('fitLeadView', () => {
     expect(left?.read).toBe('cleo log --operation task_claim_force_release --limit 900');
   });
 
+  it.each([
+    'unconfirmed',
+    'superseded',
+  ] as const)('keeps %s when a hold must be paged', (status) => {
+    const statusReason = 'Saved PR queue changed.';
+    const view = fitLeadView(
+      source({
+        status,
+        statusReason,
+        holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: 'STOP ' + 'x'.repeat(9000) }],
+      }),
+    );
+    expect(view).toMatchObject({ status, statusReason, partial: true, transferAuthorized: false });
+    expect(view.omitted).toContainEqual(expect.objectContaining({ section: 'holds', count: 1 }));
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
     const holds = Array.from({ length: 30 }, (_, i) => ({
       taskId: 'T4010',

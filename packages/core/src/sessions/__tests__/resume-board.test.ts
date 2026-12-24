@@ -2505,6 +2505,7 @@ describe('project anchors beyond recent sessions', () => {
               handoffJson: JSON.stringify({ note: sessionStop }),
             });
             await save();
+            let confirmed = false;
             for (const compact of [false, true]) {
               gh.mockClear();
               const board = await readResumeLead(root, false, true, compact);
@@ -2515,6 +2516,7 @@ describe('project anchors beyond recent sessions', () => {
               if (!baseline || (rootBytes && rootBytes <= baseline.root)) {
                 expect(board.roots[2]?.note, label).toBe(rootStop);
               }
+              if (!compact) confirmed = board.handoff.success;
               if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
               if (
                 baseline &&
@@ -2542,6 +2544,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
             expect(view?.transferAuthorized, label).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
+            if (!confirmed) expect(view?.status, label).toBe('unconfirmed');
             const visible = view?.holds.map((hold) => hold.text);
             if (rootBytes) expect(visible, label).toContain(rootStop);
             // Bare resume on bd71a00f54 also fits a 1 KB session STOP
@@ -2558,7 +2561,8 @@ describe('project anchors beyond recent sessions', () => {
             if (sessionBytes && sessionBytes <= threshold)
               expect(visible, label).toContain(sessionStop);
             if (sessionBytes && !visible?.includes(sessionStop)) {
-              expect(view?.status, label).toBe('partial');
+              expect(view?.status, label).toBe(confirmed ? 'partial' : 'unconfirmed');
+              if (!confirmed) expect(view?.partial, label).toBe(true);
               expect(view?.omitted, label).toContainEqual({
                 section: 'holds',
                 count: 1,
@@ -2715,6 +2719,44 @@ describe('project anchors beyond recent sessions', () => {
             });
             expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
             expect(board.roots[1]?.note).toContain(JSON.stringify(invalid));
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps a moved secondary PR unconfirmed while paging a session STOP', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          try {
+            await link();
+            declare('');
+            await save();
+            expect(await live()).toMatchObject({
+              handoff: { success: false },
+              prCheck: { savedQueue: 'differs' },
+              recheckCursor: null,
+            });
+            note('T9003', 'STOP '.padEnd(5000, 'x'));
+            await (await getTaskAccessor(root)).upsertSingleSession({
+              ...session('ses_hold', 'ended'),
+              endedAt: '2026-12-21T12:00:01.000Z',
+              handoffJson: JSON.stringify({ note: 'STOP '.padEnd(4200, 'y') }),
+            });
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({
+              status: 'unconfirmed',
+              partial: true,
+              prs: { savedQueue: 'differs' },
+              cursor: null,
+              transferAuthorized: false,
+            });
+            expect(view?.omitted).toContainEqual(
+              expect.objectContaining({
+                section: 'holds',
+                read: 'cleo session board --lead --cursor holds.first',
+              }),
+            );
           } finally {
             gh.mockRestore();
           }
