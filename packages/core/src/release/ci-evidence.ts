@@ -583,8 +583,15 @@ export function jobNameMatches(re: RegExp, name: string): boolean {
   return expression > 0 && re.test(name.slice(0, expression).trimEnd());
 }
 
-/** Judge the newest workflow run before choosing exact names or matrix variants. */
-function matchingJobRuns(glob: string, checks: readonly CommitCheck[]): CommitCheck[] {
+/**
+ * The job runs of the newest workflow run that a configured job glob names:
+ * the newest run is judged before exact names or matrix variants are chosen.
+ *
+ * @param glob - A job name or `*` glob from `evidence.ciChecks.jobs`.
+ * @param checks - Every check reported for the commit.
+ * @returns The matching check runs.
+ */
+export function matchingJobRuns(glob: string, checks: readonly CommitCheck[]): CommitCheck[] {
   const latestRuns = new Map<string, number>();
   for (const check of checks) {
     const runId = check.source === 'workflow-run' ? check.id : check.runId;

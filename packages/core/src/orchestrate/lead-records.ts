@@ -269,8 +269,23 @@ export interface ReapDeps {
   readonly epicId?: string;
   /** Session reader. @defaultValue `getSession` (session store) */
   readonly readSession?: typeof getSession;
-  /** Session ender. @defaultValue `endSession` (session store) */
+  /** Session ender. @defaultValue `endLeadSession` */
   readonly endSession?: typeof endSession;
+}
+
+/** Make the runner and reaper's released assignments visible in a cold briefing. */
+export async function endLeadSession(id: string, note: string, root: string) {
+  const ended = await endSession(id, note, root);
+  if (
+    ended?.stats?.claimsAtEnd?.taskIds.length &&
+    !ended.handoffJson &&
+    ended.stats.claimsAtEnd.endedAt === ended.endedAt
+  ) {
+    const { computeHandoff, persistHandoff } = await import('../sessions/handoff.js');
+    const handoff = await computeHandoff(root, { sessionId: id });
+    await persistHandoff(root, id, handoff);
+  }
+  return ended;
 }
 
 /** Proof that a dead lead's session no longer holds its epic claim, or why there is none. */
@@ -280,7 +295,7 @@ async function settleLeadSession(
   deps: ReapDeps,
 ): Promise<{ alreadyEnded: boolean; ended: boolean; keptReason: string | null }> {
   const read = deps.readSession ?? getSession;
-  const end = deps.endSession ?? endSession;
+  const end = deps.endSession ?? endLeadSession;
   let session: Awaited<ReturnType<typeof getSession>>;
   try {
     session = await read(record.cleoSessionId, projectRoot);

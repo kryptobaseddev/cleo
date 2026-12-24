@@ -44,6 +44,8 @@ const execFileAsync = promisify(execFile);
  * Handoff data schema - structured state for session transition.
  */
 export interface HandoffData {
+  /** Historical only. These tasks may now be blocked, completed or held by a new session. */
+  claimedTaskIdsAtEnd?: string[];
   /** Assessment captured with this handoff; later corrections are presented separately. */
   knowledgeCoverage?: KnowledgeCoverage;
   /** Last task being worked on */
@@ -221,6 +223,7 @@ export async function computeHandoff(
 
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
+  const claims = session.stats?.claimsAtEnd;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
   const clipped: { step: number; originalChars: number }[] = [];
   const continuation = normalizeContinuation(options.continuation, clipped);
@@ -231,6 +234,10 @@ export async function computeHandoff(
     // each handoff of a project with a large index (T15476).
     knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(projectRoot)),
     lastTask: lastTaskId,
+    ...((session.status === 'ended' || session.status === 'orphaned') &&
+      claims &&
+      claims.endedAt === session.endedAt &&
+      claims.taskIds?.length && { claimedTaskIdsAtEnd: claims.taskIds }),
     tasksCompleted: session.tasksCompleted ?? [],
     tasksCreated: session.tasksCreated ?? [],
     decisionsRecorded: decisions.length,
@@ -582,6 +589,7 @@ export function selectHandoffWorkstreams(
       !row.note?.trim() &&
       !row.nextAction?.trim() &&
       !row.continuation &&
+      !row.claimedTaskIdsAtEnd?.length &&
       !row.tasksCompleted.length
     ) {
       snapshots.push(row);
@@ -812,6 +820,9 @@ export async function aggregateProjectHandoff(
       agent: session.agentIdentifier ?? null,
       endedAt: session.endedAt!,
       lastTask: handoff.lastTask ?? null,
+      ...(handoff.claimedTaskIdsAtEnd?.length && {
+        claimedTaskIdsAtEnd: handoff.claimedTaskIdsAtEnd,
+      }),
       note,
       nextAction,
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
@@ -835,6 +846,7 @@ export async function aggregateProjectHandoff(
     else if (
       head.sessionId !== row.sessionId &&
       (row.continuation ||
+        row.claimedTaskIdsAtEnd?.length ||
         row.endedAt > head.endedAt ||
         (evidenceClass(head) === 'holds' && evidenceClass(row) === 'instructions') ||
         row.nextAction ||

@@ -70,6 +70,7 @@ import {
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import {
+  ciProofFor,
   createTaskGateReceipt,
   GATE_ADMISSION_REFUSED_PREFIX,
   GATE_CACHE_INVALID_PREFIX,
@@ -1193,13 +1194,24 @@ export async function validateGateVerify(
             : [],
         ),
       );
+      // T14484: an advisory gate never holds the write, and neither does a test
+      // gate the merge sweep proved by the merge commit's green CI.
+      const owed = (index: number): boolean => {
+        const item = originalAcceptance[index];
+        return (
+          item === undefined ||
+          typeof item === 'string' ||
+          (!item.advisory && ciProofFor(taskId, item, index) === undefined)
+        );
+      };
       const linkedRefusals = (prefix: string) =>
         results
           .filter(
             (result) =>
               result.errorMessage?.startsWith(prefix) &&
               result.binding !== undefined &&
-              linked.has(result.binding.criterionId),
+              linked.has(result.binding.criterionId) &&
+              owed(result.index),
           )
           .map((result) => result.errorMessage!.replace('<taskId>', taskId));
       const notCached = linkedRefusals(GATE_NOT_CACHED_PREFIX);
@@ -1245,6 +1257,8 @@ export async function validateGateVerify(
         (item, index) =>
           typeof item === 'string' ||
           item.advisory ||
+          // T14484: the merge commit's green CI ran this typed test gate.
+          ciProofFor(taskId, item, index) !== undefined ||
           verification.gateResults?.some(
             (result) =>
               result.index === index &&
