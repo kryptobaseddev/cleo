@@ -130,7 +130,7 @@ export async function releaseSessionMailbox(
   const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
     refuse(
       `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
-      `If it is, run 'agentmbx identity release --cli ${holder.cli} --session ${holder.session}', then '${rerun}'. If another agent uses it, run 'CLEO_AGENTMBX_DISABLE=1 ${rerun}'.`,
+      `Rerun '${rerun}' later: it checks again by itself. Do not claim or release the mailbox by hand; a new holder is never touched.`,
     );
   // Absent (or disabled) is the one failure that proves there is no lease to
   // release. A timeout does not, so it refuses.

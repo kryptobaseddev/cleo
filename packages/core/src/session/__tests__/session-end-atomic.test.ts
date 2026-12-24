@@ -764,13 +764,11 @@ describe('session end mailbox (T15648)', () => {
   it('fails with a fix when nothing recorded says whose mailbox the harness holds', async () => {
     exec('DELETE FROM session_terminal_bindings');
     const box = agentmbx();
-    expect(await sessionEnd(root, NOTE)).toMatchObject({
-      ...refused,
-      error: {
-        ...refused.error,
-        fix: expect.stringContaining(`agentmbx identity release --cli claude --session ${HARNESS}`),
-      },
-    });
+    const failed = await sessionEnd(root, NOTE);
+    expect(failed).toMatchObject(refused);
+    expect(failed.error?.fix).toContain('Do not claim or release the mailbox by hand');
+    // Neither a manual release nor a disabled AgentMBX proves whose mailbox it is.
+    expect(failed.error?.fix).not.toMatch(/agentmbx identity release|CLEO_AGENTMBX_DISABLE/);
     expect(box.released).toEqual([]);
   });
 
