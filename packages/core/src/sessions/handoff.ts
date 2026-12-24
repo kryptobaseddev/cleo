@@ -44,6 +44,8 @@ const execFileAsync = promisify(execFile);
  * Handoff data schema - structured state for session transition.
  */
 export interface HandoffData {
+  /** CLEO derived the steps and task status from an automatic closure. */
+  generatedContinuation?: true;
   /** Historical only. These tasks may now be blocked, completed or held by a new session. */
   claimedTaskIdsAtEnd?: string[];
   /** Assessment captured with this handoff; later corrections are presented separately. */
@@ -515,6 +517,7 @@ function workstreamKey(session: Session, handoff: HandoffData): string {
 }
 
 type HandoffEvidence = {
+  generatedContinuation?: true;
   epicId?: string;
   lastTask?: string | null;
   note?: string | null;
@@ -523,22 +526,44 @@ type HandoffEvidence = {
 };
 
 function written(row: HandoffEvidence) {
-  return !!(
-    row.note?.trim() ||
-    row.nextAction?.trim() ||
-    row.continuation?.nextActions.length ||
-    row.continuation?.blockers.length
+  if (row.note?.trim()) return true;
+  return (
+    !row.generatedContinuation &&
+    !!(
+      row.nextAction?.trim() ||
+      row.continuation?.nextActions.length ||
+      row.continuation?.blockers.length
+    )
   );
 }
 
+// Only a line-leading directive counts. Accept Markdown and list markers,
+// including an unchecked box or a keycap, without rewriting the source text.
+const holdNote =
+  /^(?:[\t\p{Zs}*#>_+•-]|\[[\t\p{Zs}]\]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)]|\d\ufe0f?\u20e3)*(?:\[(?:HOLD|STOP)\]|(?:HOLD(?![\t\p{Zs}-]+music\b)|STOP(?!-gap\b))_{0,2}\b)/imu;
+
+/** Recognize written STOP and HOLD directives for both ranking and recovery. @internal */
+export function isSessionHold(text: string): boolean {
+  return holdNote.test(text);
+}
+
 function evidenceClass(row: HandoffEvidence) {
-  if (row.continuation?.blockers.length || /^\s*HOLD(?:\b|:)/i.test(row.note ?? '')) return 'holds';
+  if (
+    (!row.generatedContinuation && row.continuation?.blockers.length) ||
+    isSessionHold(row.note ?? '')
+  )
+    return 'holds';
   return written(row) ? 'instructions' : 'activity';
 }
 
 /** Keep each scope's newest stop, then each newest instruction, before repeat holds. @internal */
-export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestPr?: T) {
+export function prioritizeHandoffs<T extends HandoffEvidence>(
+  rows: T[],
+  limit: number,
+  latestPr?: T,
+) {
   const holds = new Map<string, T>();
+  const projectHolds = new Map<string, T>();
   const instructions = new Map<string, T>();
   for (const row of rows) {
     if (!written(row)) continue;
@@ -547,14 +572,30 @@ export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestP
       : row.lastTask
         ? 'task:' + row.lastTask
         : 'global';
-    const latest = evidenceClass(row) === 'holds' ? holds : instructions;
+    // A last task is incidental for an unscoped stop. Preserve distinct
+    // written instructions, including blocker-only stops on the same task.
+    const isHold = evidenceClass(row) === 'holds';
+    if (!row.epicId && isHold) {
+      const signature = JSON.stringify([row.note?.trim(), row.continuation?.blockers]);
+      if (!projectHolds.has(signature)) projectHolds.set(signature, row);
+    }
+    const latest = isHold ? holds : instructions;
     if (!latest.has(key)) latest.set(key, row);
   }
   // Cover each affected scope before a burst of repeated holds from any one.
   const priority = new Map<T, number>();
-  for (const row of instructions.values()) priority.set(row, 1);
+  // If distinct project holds overflow the view, reserve a single slot
+  // for the newest ordinary note. A hold on the same task does not turn
+  // that note into a structured next action.
+  let reserveNote = projectHolds.size > limit;
+  for (const row of instructions.values()) {
+    const plainNote = !row.nextAction && !row.continuation?.nextActions.length;
+    priority.set(row, projectHolds.size && plainNote && !reserveNote ? 3 : 1);
+    if (plainNote) reserveNote = false;
+  }
+  for (const row of projectHolds.values()) priority.set(row, 2);
   for (const row of holds.values()) priority.set(row, 0);
-  const rank = { holds: 2, instructions: 3, activity: 4 };
+  const rank = { holds: 4, instructions: 5, activity: 6 };
   // In recent continuity, one explicitly saved PR head competes by recency
   // with repeat notes. Never promote automatic snapshots or demote a hold.
   if (latestPr && !written(latestPr)) priority.set(latestPr, rank.instructions);
@@ -623,13 +664,15 @@ export function selectHandoffWorkstreams(
   if (work.length > limit) {
     prioritizeHandoffs(
       work,
+      limit,
       work.find((row) => row.sessionId === latestPrSessionId),
     );
     // The single-slot preview must still disclose a structured stop.
     if (limit === 1)
       work.sort(
         (a, b) =>
-          Number(!!b.continuation?.blockers.length) - Number(!!a.continuation?.blockers.length),
+          Number(!b.generatedContinuation && !!b.continuation?.blockers.length) -
+          Number(!a.generatedContinuation && !!a.continuation?.blockers.length),
       );
   }
   const selected = new Set(work.slice(0, limit));
@@ -703,6 +746,93 @@ export async function getProjectHandoff(
 export type HandoffWindow = Awaited<ReturnType<typeof readHandoffWindow>>;
 
 /**
+ * Read exact, dated historical evidence only. Each page is a separate
+ * inspection, never authority to act. Task directive retirement belongs to
+ * the directive store. These session observations do not override it.
+ * @internal
+ */
+export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.first') {
+  const accessor = await getTaskAccessor(projectRoot);
+  let before: { endedAt: string; id: string } | undefined;
+  if (cursor !== 'holds.first') {
+    if (!/^holds\.[\w-]{1,1024}$/.test(cursor)) return null;
+    const id = Buffer.from(cursor.slice(6), 'base64url').toString('utf8');
+    if (!id || Buffer.from(id).toString('base64url') !== cursor.slice(6)) return null;
+    const [prior] = await accessor.loadSessions({ id });
+    if (!prior?.endedAt || prior.status !== 'ended' || prior.id !== id) return null;
+    before = { endedAt: prior.endedAt, id };
+  }
+  const page = await accessor.loadSessions({
+    status: 'ended',
+    withHandoff: true,
+    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW + 1, ...(before && { before }) },
+  });
+  const sessions = page.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
+  const more = page.length > sessions.length;
+  const holds = sessions.flatMap((session) => {
+    // Inspect both raw sources. The normal summary clips long legacy blockers.
+    const primary = session.handoffJson
+      ? readWindowHandoff({ ...session, debriefJson: undefined })
+      : null;
+    let fallback: HandoffData | undefined;
+    let unreadable = Boolean(session.handoffJson && !primary);
+    if (session.debriefJson) {
+      try {
+        const debrief = parseHistoricalDebrief(session.debriefJson);
+        if (!debrief || typeof debrief !== 'object' || Array.isArray(debrief)) unreadable = true;
+        else if (debrief.handoff !== undefined) {
+          if (
+            !debrief.handoff ||
+            typeof debrief.handoff !== 'object' ||
+            Array.isArray(debrief.handoff)
+          )
+            unreadable = true;
+          else fallback = debrief.handoff;
+        }
+      } catch {
+        unreadable = true;
+      }
+    }
+    const notes = new Set<string>();
+    const blockers = new Set<string>();
+    for (const source of [primary, fallback]) {
+      if (!source) continue;
+      if (typeof source.note === 'string' && isSessionHold(source.note)) notes.add(source.note);
+      if (
+        ('generatedContinuation' in source && source.generatedContinuation) ||
+        ('orphan' in source && source.orphan)
+      )
+        continue;
+      const actions = source.continuation?.nextActions;
+      for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
+        if (typeof text === 'string' && isSessionHold(text)) notes.add(text);
+      const raw = source.continuation?.blockers;
+      if (Array.isArray(raw))
+        for (const item of raw) if (typeof item === 'string' && item.trim()) blockers.add(item);
+    }
+    if (!unreadable && !notes.size && !blockers.size) return [];
+    return [
+      {
+        sessionId: session.id,
+        endedAt: session.endedAt!,
+        ...(unreadable && { unreadable: true }),
+        ...(notes.size > 0 && { note: [...notes].join('\n') }),
+        ...(blockers.size > 0 && { blockers: [...blockers] }),
+      },
+    ];
+  });
+  const nextCursor = more
+    ? 'holds.' + Buffer.from(sessions.at(-1)!.id).toString('base64url')
+    : null;
+  return {
+    holds,
+    nextCursor,
+    ...(nextCursor && { next: 'cleo session board --lead --cursor ' + nextCursor }),
+    authority: 'evidence-only' as const,
+  };
+}
+
+/**
  * Read the recent handoffs once for the project map and the resume note preview.
  * @internal
  */
@@ -737,6 +867,10 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       const written =
         note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null);
       const saved = continuation ?? storedContinuation(fallback);
+      // Preserve unmarked historical instructions. Only the source that
+      // supplied this continuation can identify a generated recovery.
+      const generatedContinuation =
+        (continuation ? handoff : fallback)?.generatedContinuation === true && !!saved;
       // Receipt positions refer only to the stored list that supplied the actions.
       const nextActionTruncation =
         !continuation && saved?.nextActions.length
@@ -781,6 +915,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
         handoff,
         nextActionTruncation,
         note: written,
+        generatedContinuation,
         continuation: saved,
         hint,
         recoveredActivity,
@@ -829,6 +964,7 @@ export async function aggregateProjectHandoff(
     continuation,
     hint,
     recoveredActivity,
+    generatedContinuation,
     nextActionTruncation,
   } of rows) {
     if (!handoff) continue;
@@ -851,6 +987,7 @@ export async function aggregateProjectHandoff(
       ...(nextActionTruncation && { nextActionTruncation }),
       ...(continuation ? { continuation } : {}),
       ...(recoveredActivity ? { recoveredActivity: true as const } : {}),
+      ...(generatedContinuation && { generatedContinuation: true }),
       nextSuggested: handoff.nextSuggested ?? [],
       openBlockers: handoff.openBlockers ?? [],
       tasksCompleted: handoff.tasksCompleted ?? [],

@@ -1,0 +1,241 @@
+/**
+ * Safe supersession of decisions and lessons (T15658): each defect found by the
+ * lead-continuity memory audit, reproduced through the engine the CLI calls.
+ *
+ * @task T15658
+ */
+
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type { BrainCompactHit } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { computeBriefing } from '../../sessions/briefing.js';
+import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { _resetDualScopeDbCache } from '../../store/dual-scope-db.js';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { getBrainNativeDb } from '../../store/memory-sqlite.js';
+import {
+  memoryDecisionGet,
+  memoryDecisionStore,
+  memoryFind,
+  memoryLessonReplace,
+  memoryLessonRetire,
+  memoryObserve,
+} from '../engine-compat.js';
+import { listLessons, readProjectLessonPreview } from '../lessons.js';
+
+type StoreParams = Parameters<typeof memoryDecisionStore>[0];
+type Scope = 'project' | 'global';
+
+let env: TestDbEnv;
+
+beforeEach(async () => {
+  env = await createTestDb();
+  mkdirSync(join(env.tempDir, 'home'), { recursive: true });
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  vi.stubEnv('CLEO_HOME', join(env.tempDir, 'home'));
+  _resetDualScopeDbCache();
+});
+
+afterEach(async () => {
+  _resetDualScopeDbCache();
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+/** Store a decision, unchecked. */
+const tryStore = (params: Partial<StoreParams> & { decision: string }) =>
+  memoryDecisionStore({ rationale: `why: ${params.decision}`, ...params }, env.tempDir);
+
+/** Store a decision that must succeed. */
+async function store(params: Partial<StoreParams> & { decision: string }) {
+  const result = await tryStore(params);
+  expect(result.error).toBeUndefined();
+  return result.data as {
+    id: string;
+    supersededId?: string;
+    heldSupersedeId?: string;
+    supersededBy?: string;
+  };
+}
+
+/** Ids of the decisions a lead is given as current guidance. */
+const guidance = async () =>
+  (await computeBriefing(env.tempDir, {})).currentGuidance?.map((hit) => hit.id);
+
+/** Ids of the current decisions a search returns. */
+async function found(query: string) {
+  const result = await memoryFind({ query, tables: ['decisions'] }, env.tempDir);
+  return (result.data as { results: BrainCompactHit[] }).results.map((hit) => hit.id).sort();
+}
+
+const get = async (id: string, scope: Scope) =>
+  (await memoryDecisionGet({ id, scope }, env.tempDir)).data;
+
+describe.each<Scope>(['project', 'global'])('decision supersede, %s store (T15658)', (scope) => {
+  const owner = { decision: 'Release train leaves weekly', scope } as const;
+  const proposal = { decision: 'Release train leaves daily', scope } as const;
+  const accepted = { confirmationState: 'accepted', decidedBy: 'owner' } as const;
+
+  it('holds a proposal against an accepted decision until it is accepted', async () => {
+    const old = await store({ ...owner, ...accepted });
+    const next = await store({ ...proposal, supersedes: old.id });
+    expect(next).toMatchObject({ heldSupersedeId: old.id });
+    expect(next.supersededId).toBeUndefined();
+    expect(await get(old.id, scope)).toMatchObject({
+      confirmationState: 'accepted',
+      supersededBy: null,
+    });
+    expect(await guidance()).toEqual([old.id]);
+    expect(await found('release train')).toEqual([old.id, next.id]);
+
+    const settled = await store({ ...proposal, ...accepted });
+    expect(settled).toMatchObject({ id: next.id, supersededId: old.id });
+    expect(settled.heldSupersedeId).toBeUndefined();
+    expect(await get(old.id, scope)).toMatchObject({ supersededBy: next.id });
+    expect(await guidance()).toEqual([next.id]);
+    expect(await found('release train')).toEqual([next.id]);
+  });
+
+  it('an accepted successor retires its target at once', async () => {
+    const old = await store({ ...owner, ...accepted });
+    const next = await store({ ...proposal, ...accepted, supersedes: old.id });
+    expect(next).toMatchObject({ supersededId: old.id });
+    expect(await guidance()).toEqual([next.id]);
+  });
+
+  it('refuses a decision that names itself, which stays served', async () => {
+    const old = await store({ ...owner, ...accepted });
+    const self = await tryStore({ ...owner, ...accepted, supersedes: old.id });
+    expect(self.error).toMatchObject({ code: 'E_SELF_SUPERSEDE', fix: expect.any(String) });
+    expect(await guidance()).toEqual([old.id]);
+  });
+
+  it('refuses a missing target by name and stores nothing', async () => {
+    // D001 is also the id the refused decision would have been given.
+    for (const link of [{ supersedes: 'D001' }, { supersededBy: 'D999' }]) {
+      const missing = await tryStore({ ...proposal, ...link });
+      expect(missing.error).toMatchObject({ code: 'E_NOT_FOUND', fix: expect.any(String) });
+    }
+    expect(await found('release train')).toEqual([]);
+  });
+
+  it('applies --superseded-by, or refuses it', async () => {
+    const current = await store({ ...proposal, ...accepted });
+    const history = await store({ ...owner, ...accepted, supersededBy: current.id });
+    expect(history).toMatchObject({ supersededBy: current.id });
+    expect(await guidance()).toEqual([current.id]);
+
+    const proposed = await store({ decision: 'Release train leaves hourly', scope });
+    const refused = await tryStore({
+      decision: 'Release train leaves monthly',
+      scope,
+      ...accepted,
+      supersededBy: proposed.id,
+    });
+    expect(refused.error).toMatchObject({
+      code: 'E_SUPERSEDE_UNACCEPTED',
+      fix: expect.stringContaining(proposed.id),
+    });
+    expect(await found('monthly')).toEqual([]);
+  });
+
+  it('refuses a stale target and names the decision that replaced it', async () => {
+    const old = await store({ ...owner, ...accepted });
+    const held = await store({ ...proposal, supersedes: old.id });
+    const winner = await store({
+      decision: 'Release train leaves hourly',
+      scope,
+      ...accepted,
+      supersedes: old.id,
+    });
+    const stale = { code: 'E_DECISION_RETIRED', fix: expect.stringContaining(winner.id) };
+    const again = { decision: 'Release train leaves monthly', scope, supersedes: old.id };
+    expect((await tryStore(again)).error).toMatchObject(stale);
+    // The held proposal was written against the decision that is gone.
+    expect((await tryStore({ ...proposal, ...accepted })).error).toMatchObject(stale);
+    expect(await get(held.id, scope)).toMatchObject({ confirmationState: 'proposed' });
+    expect(await guidance()).toEqual([winner.id]);
+  });
+
+  it('refuses to withdraw the acceptance of a decision that retired an accepted one', async () => {
+    const old = await store({ ...owner, ...accepted });
+    const next = await store({ ...proposal, ...accepted, supersedes: old.id });
+    const withdrawn = await tryStore({ ...proposal, confirmationState: 'proposed' });
+    expect(withdrawn.error).toMatchObject({ code: 'E_SUPERSEDE_UNACCEPTED' });
+    expect(await guidance()).toEqual([next.id]);
+  });
+});
+
+it('refuses both supersede links in one call', async () => {
+  const both = await tryStore({ decision: 'Both', supersedes: 'D001', supersededBy: 'D002' });
+  expect(both.error).toMatchObject({ code: 'E_INVALID_INPUT', fix: expect.any(String) });
+});
+
+describe.each<Scope>([
+  'project',
+  'global',
+])('lesson replace and retire, %s store (T15658)', (scope) => {
+  const lesson = async (title: string) => {
+    const saved = await memoryObserve(
+      { text: `why: ${title}`, title, type: 'lesson', scope },
+      env.tempDir,
+    );
+    return (saved.data as { id: string }).id;
+  };
+  const served = async () => (await listLessons(env.tempDir, { scope })).map((l) => l.id);
+  /** The lesson `cleo resume` shows: the project store's newest current one. */
+  const resumed = async () => {
+    await getBrainAccessor(env.tempDir);
+    return readProjectLessonPreview(getBrainNativeDb(env.tempDir)!)?.id;
+  };
+
+  it('replace serves the new lesson and never the old one', async () => {
+    const id = await lesson('Run builds in parallel');
+    const replaced = await memoryLessonReplace(
+      { id, title: 'Run builds one at a time', text: 'parallel builds froze the machine' },
+      env.tempDir,
+    );
+    const next = replaced.data?.id;
+    expect(replaced.data).toEqual({ id: next, replacedId: id, scope });
+    expect(await served()).toEqual([next]);
+    if (scope === 'project') expect(await resumed()).toBe(next);
+
+    const stale = await memoryLessonReplace({ id, title: 'x', text: 'y' }, env.tempDir);
+    expect(stale.error).toMatchObject({ code: 'E_LESSON_RETIRED', fix: expect.any(String) });
+    expect(await served()).toEqual([next]);
+  });
+
+  it('retire hides a contradicting newer lesson and serves the one before it', async () => {
+    const kept = await lesson('Run builds one at a time');
+    const wrong = await lesson('Run builds in parallel, never one at a time');
+    const retired = await memoryLessonRetire({ id: wrong }, env.tempDir);
+    expect(retired.data).toMatchObject({ id: wrong, scope });
+    expect(await served()).toEqual([kept]);
+    if (scope === 'project') expect(await resumed()).toBe(kept);
+    const again = await memoryLessonRetire({ id: wrong }, env.tempDir);
+    expect(again.error?.code).toBe('E_LESSON_RETIRED');
+  });
+
+  it('merges into a lesson that already says it, and refuses to replace itself', async () => {
+    const good = await lesson('Run builds one at a time');
+    const bad = await lesson('Run builds in parallel');
+    const same = { title: 'Run builds one at a time', text: 'why: Run builds one at a time' };
+    const self = await memoryLessonReplace({ id: good, ...same }, env.tempDir);
+    expect(self.error).toMatchObject({ code: 'E_SELF_SUPERSEDE', fix: expect.any(String) });
+    const merged = await memoryLessonReplace({ id: bad, ...same }, env.tempDir);
+    expect(merged.data).toMatchObject({ id: good, replacedId: bad });
+    expect(await served()).toEqual([good]);
+  });
+
+  it('refuses an unknown id and an observation that is not a lesson', async () => {
+    const note = await memoryObserve(
+      { text: 'a plain note', type: 'discovery', scope },
+      env.tempDir,
+    );
+    for (const id of ['O-missing', (note.data as { id: string }).id]) {
+      const refused = await memoryLessonRetire({ id }, env.tempDir);
+      expect(refused.error).toMatchObject({ code: 'E_NOT_FOUND', fix: expect.any(String) });
+    }
+  });
+});

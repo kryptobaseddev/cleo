@@ -112,6 +112,7 @@ type _SearchBrainCompactResultShape = {
   results: BrainCompactHit[];
   total: number;
   unavailableScopes?: Array<'project' | 'global'>;
+  fix?: string;
   tokensEstimated: number;
   taskDocs?: Array<{ taskId: string; docs: string[] }>;
   truncated?: MemoryFindTruncation;

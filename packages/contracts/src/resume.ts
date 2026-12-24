@@ -522,6 +522,8 @@ export type ActionPrStatus = 'unknown' | 'verified-open' | 'merged' | 'closed';
 
 /** One recently ended session, for continuity. */
 export interface ResumeSessionNote {
+  /** CLEO derived the steps and task status from an automatic closure. */
+  generatedContinuation?: true;
   /** Source scope, independent of the session's display key. */
   epicId?: string;
   /** Last focused task, if known. */
@@ -656,6 +658,8 @@ export interface ImplicitSessionStart {
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
+  /** CLEO derived the steps and task status from an automatic closure. */
+  generatedContinuation?: true;
   /** Historical assignments. Check each task's current status before taking work. */
   claimedTaskIdsAtEnd?: string[];
   /** Retained even when another session holds the epic display key. */
@@ -1003,6 +1007,19 @@ export interface ResumeBoard {
     /** A legacy title that cannot be shown intact requires a fetch. */
     rule: string | null;
     _next: { fetch: string };
+  };
+  /** First page only. Up to two project decisions and two lessons linked to the task or its epic. */
+  taskMemory?: {
+    taskId: string;
+    matches: Array<{
+      id: string;
+      type: 'decision' | 'lesson';
+      /** Long or multiline text requires a fetch to avoid clipping a condition. */
+      title: string | null;
+      proposed: boolean;
+      superseded: boolean;
+      _next: { fetch: string };
+    }>;
   };
   /** Whole-board counts. */
   summary: ResumeSummary;
