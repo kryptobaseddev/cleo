@@ -824,11 +824,12 @@ export async function readResumeLead(
   refresh = false,
 ) {
   const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
+  // Without a checkpoint there is no lead session to describe. Keep the
+  // original byte boundary for diagnostic and pinned-note fallbacks.
+  if (!saved) return board;
   const ceiling = leadByteLimit(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
-  const withWait = { ...board, ownerWait: wait };
-  if (!saved) return Buffer.byteLength(JSON.stringify(withWait)) <= ceiling ? withWait : board;
   const { recovery, ...age } = saved;
   let checkpointAge: ResumeLeadCheckpointAge = saved;
   if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
@@ -849,6 +850,7 @@ export async function readResumeLead(
     const placed = { ...board, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
   }
+  const withWait = { ...board, ownerWait: wait };
   if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
   // An omitted wait must never be reusable as a negative observation.
   if (wait.state === 'unknown') return board;
