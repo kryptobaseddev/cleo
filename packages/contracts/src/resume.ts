@@ -759,6 +759,40 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
   readonly taskUpdatedAt: string;
 }
 
+/**
+ * A typed PR handoff whose PR merged or closed. It is kept and labelled until a new
+ * checkpoint replaces it. Evidence for inspection only: never an action to run (T15677).
+ */
+export interface ResumeStaleHandoff {
+  readonly state: 'stale';
+  /** The checkpoint PR that settled. */
+  readonly prNumber: number;
+  readonly prState: 'merged' | 'closed';
+  /**
+   * The whole saved record. Absent on a preview, and on a full lead board whose
+   * continuation note already shows it.
+   */
+  handoff?: ResumeLeadHandoff;
+  /**
+   * Open PR heads that remain, linked ones first. The lead board carries the live set in
+   * its own `openPrHeads`, and only sets this from stored links when PRs were not read.
+   */
+  openPrHeads?: readonly {
+    readonly number: number;
+    readonly headRefOid: string;
+    /** Root task whose current link records exactly this open head. */
+    readonly linkedRoot?: string;
+  }[];
+  /** All remaining open PRs, when `openPrHeads` was cut to fit a preview. */
+  openPrCount?: number;
+  /** Preview of a live read only: the saved queue against the live one. */
+  savedQueue?: 'unknown' | 'differs' | 'matches';
+  /** Preview of a live read only: cursor of `cleo session board --lead --prs --no-mbx`. */
+  recheckCursor?: string;
+  /** What to inspect next. Names the next linked open PR, and never moves the checkpoint to it. */
+  next?: string;
+}
+
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
 
@@ -880,6 +914,8 @@ export interface ResumeProjectAnchors {
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
+      /** The saved checkpoint PR merged or closed. The handoff is kept and labelled, never erased. */
+      staleHandoff?: ResumeStaleHandoff;
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
       lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */

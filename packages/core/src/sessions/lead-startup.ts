@@ -66,6 +66,16 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  // A settled checkpoint PR keeps its label and holds here. Startup context never repeats
+  // the old action as a field (T15635). The root note still holds the whole record.
+  staleHandoff: z
+    .object({
+      state: z.literal('stale'),
+      prNumber: z.number().int().positive(),
+      prState: z.enum(['merged', 'closed']),
+      handoff: z.object({ blockers: z.array(z.string()) }).optional(),
+    })
+    .optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   next: z.literal('cleo session board').optional().catch(undefined),

@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.52.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.53.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -37,6 +37,8 @@ For active local Orca dispatches use `cleo session board --workers` or `cleo_ses
 When `newerRootTaskIds` replaces older prose with a board lookup, `briefing --prs` leaves that note's `actionPrStatus` unknown. Read the newer sources first and verify any earlier PR against the live queue.
 
 PRs default to `prCheck.state=unchecked`. For a fresh comparison start with `cleo session board --lead --prs` or `cleo_session_board` with `lead=true, prs=true`. Require `prCheck.state=live`. The cursor covers the repository and all open PR numbers and heads, even when the list does not fit. `prCheck.headsOmitted=true` means the full board could only fit a count. An `unchanged=true` reply always omits the list. Use `openPrHeads` from the retained board when present. Fetch current revisions before acting. For one valid structured queue, `prCheck.savedQueue` compares its entire set of open numbers and heads (`matches` or `differs`). If the source is missing or ambiguous, it returns `unknown`. Reconcile differences before acting. An unavailable or incomplete listing yields no cursor. A typed handoff must match an open head. An unambiguous saved action can report `actionPrStatus` of `verified-open`, `merged` or `closed` from GitHub. Treat `unknown` as unchecked. `cleo briefing --prs` or `cleo_session_briefing_show` with `prs=true` checks action references in one read. Offline handoffs remain historical. Verify the intended action, CI, reviews and deployment independently. No read can recover unsaved instructions.
+
+A merged or closed checkpoint PR leaves the saved record in `staleHandoff` with `prNumber` and `prState`. Never run its action. `leadTransfer.next` names the next linked open PR to inspect. Save a new checkpoint to move to it. `cleo resume` and briefing show the same label on `latestNote.staleHandoff`.
 
 On `handoff.success=true`, quote `handoff.data.savedNextAction` and every entry of `handoff.data.blockers` exactly. Inspect each `leadTransfer.reviewHoldsOn` note for additional holds, including any separate task source. A queue without a saved digest needs review even when its PR head and receipt match. On failure report the error. Never infer a verified action from prose. Label historical PRs, holds, receipt IDs and queue order as recorded. Distinguish recorded heads from current live checks. For a withheld row use `cleo show <id> --recent-notes 1 --before-note <beforeNote> --field /data/task/notePage` or the supplied MCP parameters. Refresh if the total changes. Read the full passive board for workstreams and live PRs.
 <!-- /CLEO-INJECTION:section=projection -->

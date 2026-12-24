@@ -89,6 +89,7 @@ describe('lead startup host', () => {
       next: 'cleo session board',
       mcp: 'cleo_session_board',
       historicalBlockers,
+      staleHandoff: { state: 'stale', prNumber: 81, prState: 'merged', handoff: full.handoff.data },
       openPrHeads: [{ ...head, diagnostic: 'private' }],
       recheckCursor: null,
     };
@@ -103,6 +104,12 @@ describe('lead startup host', () => {
     const result = await startup(project);
     expect(result.board).toMatchObject({
       historicalBlockers,
+      staleHandoff: {
+        state: 'stale',
+        prNumber: 81,
+        prState: 'merged',
+        handoff: { blockers: full.handoff.data.blockers },
+      },
       next: 'cleo session board',
       mcp: 'cleo_session_board',
       handoff: { success: false },

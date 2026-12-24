@@ -59,6 +59,7 @@ import type {
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
+  ResumeStaleHandoff,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { readProjectLessonPreview } from '../memory/lessons.js';
@@ -847,8 +848,16 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
-  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
-    await import('./resume-lead.js');
+  const {
+    compareLeadQueue,
+    observeLead,
+    readLeadHandoff,
+    readLeadPrHeads,
+    leadActionNumber,
+    nextLinkedHead,
+    remainingLeadHeads,
+    settledLeadHandoff,
+  } = await import('./resume-lead.js');
   const a = await readProjectAnchors(projectRoot, db, now, pages);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
@@ -937,7 +946,10 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     incumbent.liveness?.authoritative &&
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
+  // Declared once, so every projection carries the same optional type.
+  const unlisted: Pick<ResumeStaleHandoff, 'openPrHeads'> = {};
   const result = {
+    ...unlisted,
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -973,6 +985,8 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     prCheck,
     // A PR's live state never validates the instruction or grants transfer.
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
+    // A settled checkpoint PR leaves its record here, never in the checked handoff.
+    staleHandoff: undefined as ResumeStaleHandoff | undefined,
     recheckCursor: null as string | null,
     guidance:
       'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
@@ -1053,6 +1067,29 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     }
     return refused;
   }
+  // Derive the handoff only from the same, fully visible pages. Terminal
+  // roots remain historical evidence but cannot supply a current action.
+  const notes = new Map<string, string>();
+  for (const { task } of items) {
+    if (!task?.stateClass) continue;
+    const page = pages.get(task.id);
+    notes.set(task.id, page?.note ?? '');
+  }
+  const settled =
+    continuation && notes.has(continuation)
+      ? await settledLeadHandoff(
+          projectRoot,
+          continuation,
+          notes,
+          prCheck.state === 'live' ? result.actionPrStatus : undefined,
+        )
+      : undefined;
+  if (settled) {
+    // Label it even on the incomplete reads below. The note keeps the whole record.
+    const { handoff: _record, ...stale } = settled;
+    result.staleHandoff = stale;
+    if (!fitNotes()) result.staleHandoff = undefined;
+  }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
   // Only a digest of the evidence travels in the cursor. No server-side cache.
@@ -1098,14 +1135,6 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
           },
         }
       : incumbent;
-  // Derive the handoff only from the same, fully visible pages. Terminal
-  // roots remain historical evidence but cannot supply a current action.
-  const notes = new Map<string, string>();
-  for (const { task } of items) {
-    if (!task?.stateClass) continue;
-    const page = pages.get(task.id);
-    notes.set(task.id, page?.note ?? '');
-  }
   const { unboundQueue, ...typed } = await readLeadHandoff(
     continuation,
     notes,
@@ -1117,6 +1146,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
   }
+  let openPrHeads: NonNullable<ResumeStaleHandoff['openPrHeads']> = live?.nodes ?? [];
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
@@ -1151,7 +1181,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
           ...projected,
           leadTransfer: named,
           recheckCursor: `lead.${'x'.repeat(43)}`,
-          ...(listed && live && { openPrHeads: live.nodes }),
+          ...(listed && live && { openPrHeads }),
         })
       )
         projected.leadTransfer = named;
@@ -1179,19 +1209,58 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
   };
   const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
     if (live) {
-      const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
+      const listed = { ...bind(handoff, visibleRoots, true), openPrHeads };
       if (fits(listed)) return hint(listed);
       // Prefer exact live revisions to optional titles. Keep the original
       // titles if even that cannot fit the entire list. Never trim a note.
       if (visibleRoots.some((row) => row.title !== undefined)) {
         const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
-        const compact = { ...bind(handoff, terse, true), openPrHeads: live.nodes };
+        const compact = { ...bind(handoff, terse, true), openPrHeads };
         if (fits(compact)) return hint(compact);
       }
     }
     const board = bind(handoff, visibleRoots);
     return fits(board) ? hint(board) : null;
   };
+  if (settled) {
+    const { handoff: saved, openPrHeads: recorded, ...stale } = settled;
+    // The note's own digest binds its listing. The merge alone must not hide the comparison.
+    if (live && prCheck.state === 'live')
+      prCheck.savedQueue = compareLeadQueue(notes, live, continuation);
+    const heads = !live
+      ? recorded
+      : settled.prState === 'merged'
+        ? await remainingLeadHeads(
+            projectRoot,
+            continuation,
+            notes,
+            a.sha256,
+            live,
+            settled.prNumber,
+          )
+        : live.nodes;
+    // @sync-invariant none:local-only The saved record is kept. Only its action is refused.
+    const refusal = engineError<ResumeLeadCheckpoint>(
+      'E_VALIDATION',
+      `Checkpoint PR #${settled.prNumber} ${settled.prState}. The saved handoff is stale but kept.`,
+      { fix: 'Review holds and open PRs, then save a new checkpoint.' },
+    );
+    result.leadTransfer.next = nextLinkedHead(heads);
+    const kept = { ...stale, ...(!live && { openPrHeads: recorded }) };
+    // The continuation note already holds the whole record. Never omit a live head or
+    // its link to repeat it, and drop the link annotations before the heads.
+    for (const [record, listed] of [
+      [{ ...kept, handoff: saved }, heads],
+      [kept, heads],
+      [kept, live?.nodes ?? []],
+    ] as const) {
+      result.staleHandoff = record;
+      openPrHeads = listed;
+      const board = fit(refusal);
+      if (board && (!live || board.openPrHeads)) return board;
+    }
+    return fit(refusal) ?? incomplete();
+  }
   if (live && typed.success) {
     const saved = typed.data;
     const task = 'kind' in saved;
@@ -1221,40 +1290,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
         };
         if (fits(observed)) return observed;
       }
-      if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
-
-      // Preserve the refusal and null cursor. A remaining link can guide inspection,
-      // never inherit the merged action, its CI state or its permissions.
-      const { remainingLeadHeads } = await import('./resume-lead.js');
-      const heads = await remainingLeadHeads(
-        projectRoot,
-        continuation,
-        notes,
-        a.sha256,
-        live,
-        saved.prNumber,
-      );
-      const only = heads.length === 1 ? heads[0] : undefined;
-      const next =
-        only && 'linkedRoot' in only && only.linkedRoot
-          ? `Review holds, then inspect #${only.number} on ${only.linkedRoot}.`
-          : 'Review holds and the live queue. No successor selected.';
-      const remaining = {
-        ...refused,
-        leadTransfer: { ...refused.leadTransfer, next },
-        prCheck: { ...prCheck, headsOmitted: undefined },
-        openPrHeads: heads,
-        historicalBlockers: saved.blockers,
-      };
-      if (fits(remaining)) return hint(remaining);
-      const terse = { ...remaining, roots: roots.map((row) => ({ ...row, title: undefined })) };
-      if (fits(terse)) return hint(terse);
-      // The complete original note already includes every blocker. Do not
-      // omit a live head to repeat blockers or add optional link annotations.
-      const listed = { ...terse, historicalBlockers: undefined };
-      if (fits(listed)) return hint(listed);
-      const bare = { ...listed, leadTransfer: refused.leadTransfer, openPrHeads: live.nodes };
-      return fits(bare) ? hint(bare) : refused;
+      return refused;
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
