@@ -714,6 +714,93 @@ export async function getProjectHandoff(
 export type HandoffWindow = Awaited<ReturnType<typeof readHandoffWindow>>;
 
 /**
+ * Read exact, dated historical evidence only. Each page is a separate
+ * inspection, never authority to act. Task directive retirement belongs to
+ * the directive store. These session observations do not override it.
+ * @internal
+ */
+export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.first') {
+  const accessor = await getTaskAccessor(projectRoot);
+  let before: { endedAt: string; id: string } | undefined;
+  if (cursor !== 'holds.first') {
+    if (!/^holds\.[\w-]{1,1024}$/.test(cursor)) return null;
+    const id = Buffer.from(cursor.slice(6), 'base64url').toString('utf8');
+    if (!id || Buffer.from(id).toString('base64url') !== cursor.slice(6)) return null;
+    const [prior] = await accessor.loadSessions({ id });
+    if (!prior?.endedAt || prior.status !== 'ended' || prior.id !== id) return null;
+    before = { endedAt: prior.endedAt, id };
+  }
+  const page = await accessor.loadSessions({
+    status: 'ended',
+    withHandoff: true,
+    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW + 1, ...(before && { before }) },
+  });
+  const sessions = page.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
+  const more = page.length > sessions.length;
+  const holds = sessions.flatMap((session) => {
+    // Inspect both raw sources. The normal summary clips long legacy blockers.
+    const primary = session.handoffJson
+      ? readWindowHandoff({ ...session, debriefJson: undefined })
+      : null;
+    let fallback: HandoffData | undefined;
+    let unreadable = Boolean(session.handoffJson && !primary);
+    if (session.debriefJson) {
+      try {
+        const debrief = parseHistoricalDebrief(session.debriefJson);
+        if (!debrief || typeof debrief !== 'object' || Array.isArray(debrief)) unreadable = true;
+        else if (debrief.handoff !== undefined) {
+          if (
+            !debrief.handoff ||
+            typeof debrief.handoff !== 'object' ||
+            Array.isArray(debrief.handoff)
+          )
+            unreadable = true;
+          else fallback = debrief.handoff;
+        }
+      } catch {
+        unreadable = true;
+      }
+    }
+    const notes = new Set<string>();
+    const blockers = new Set<string>();
+    for (const source of [primary, fallback]) {
+      if (!source) continue;
+      if (typeof source.note === 'string' && HOLD_NOTE.test(source.note)) notes.add(source.note);
+      if (
+        ('generatedContinuation' in source && source.generatedContinuation) ||
+        ('orphan' in source && source.orphan)
+      )
+        continue;
+      const actions = source.continuation?.nextActions;
+      for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
+        if (typeof text === 'string' && HOLD_NOTE.test(text)) notes.add(text);
+      const raw = source.continuation?.blockers;
+      if (Array.isArray(raw))
+        for (const item of raw) if (typeof item === 'string' && item.trim()) blockers.add(item);
+    }
+    if (!unreadable && !notes.size && !blockers.size) return [];
+    return [
+      {
+        sessionId: session.id,
+        endedAt: session.endedAt!,
+        ...(unreadable && { unreadable: true }),
+        ...(notes.size > 0 && { note: [...notes].join('\n') }),
+        ...(blockers.size > 0 && { blockers: [...blockers] }),
+      },
+    ];
+  });
+  const nextCursor = more
+    ? 'holds.' + Buffer.from(sessions.at(-1)!.id).toString('base64url')
+    : null;
+  return {
+    holds,
+    nextCursor,
+    ...(nextCursor && { next: 'cleo session board --lead --cursor ' + nextCursor }),
+    authority: 'evidence-only' as const,
+  };
+}
+
+/**
  * Read the recent handoffs once for the project map and the resume note preview.
  * @internal
  */

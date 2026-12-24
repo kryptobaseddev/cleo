@@ -1095,7 +1095,8 @@ export const LEAD_CLEO_GLOBAL_FLAGS: Readonly<Record<string, LeadFlagArity>> = {
  *
  * Each rule names a leaf command with no subcommands (checked against the
  * CLI command manifest), so neither a flag nor a flag value can select a
- * different subcommand; `briefing` is absent because it has one (`inject`).
+ * different subcommand; bare `briefing` is absent because it has one, and
+ * only that leaf (`briefing inject`, which prints one section) is allowed.
  * `gh` positionals must be numbers, so a URL cannot reach another repo. `orchestrate` lists only its
  * read/plan/dispatch sub-verbs: never `worktree-complete` (merges),
  * `approve`/`reject` (owner gate), `lead-runner`, `prune`, `ivtr`,
@@ -1269,6 +1270,11 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     },
     { verb: ['memory', 'fetch'], positionals: 50 },
     { verb: ['session', 'status'] },
+    {
+      verb: ['briefing', 'inject'],
+      flags: { '--section': 'value' },
+      requireFlags: ['--section'],
+    },
     {
       verb: ['decide', 'ask'],
       flags: {

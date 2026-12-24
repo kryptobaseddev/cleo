@@ -122,6 +122,17 @@ export function listInjectionSections(content: string): string[] {
   return [...new Set(names)];
 }
 
+/**
+ * File name of a project's own on-demand reference, beside its `AGENTS.md`.
+ *
+ * It uses the same section anchors as {@link CLEO_REFERENCE_TEMPLATE} and is
+ * never `@`-referenced, so project detail costs nothing until an agent asks
+ * for it with `cleo briefing inject --section <name>`.
+ *
+ * @task T15669
+ */
+export const PROJECT_REFERENCE_FILE = 'AGENTS-REFERENCE.md';
+
 /** Result of {@link readInjectionSection}. */
 export interface InjectionSectionLookup {
   /** Requested section name. */
@@ -130,7 +141,7 @@ export interface InjectionSectionLookup {
   content: string | null;
   /** Absolute path of the file the section came from, or null when not found. */
   source: string | null;
-  /** Every section name the searched sources declare (core first). */
+  /** Every section name the searched sources declare (core first, project last). */
   available: string[];
 }
 
@@ -141,21 +152,27 @@ export interface InjectionSectionLookup {
  * Sources, in order: the package-bundled `CLEO-INJECTION.md` and
  * {@link CLEO_REFERENCE_TEMPLATE} (version-matched with the running CLI), then
  * the installed `<cleoHome>/templates/CLEO-INJECTION.md` as a fallback for a
- * layout whose package templates are missing.
+ * layout whose package templates are missing, then the project's own
+ * {@link PROJECT_REFERENCE_FILE} when `checkoutRoot` is given. The project
+ * comes last, so it can add sections but never replace a protocol one.
  *
  * @param sectionName - Section anchor name, e.g. `task-creation`.
  * @param templatesDir - Package templates directory; defaults to the bundled one.
+ * @param checkoutRoot - Checkout whose {@link PROJECT_REFERENCE_FILE} is searched too.
  * @returns The section content with its source, plus every available name.
  * @task T12580
+ * @task T15669
  */
 export function readInjectionSection(
   sectionName: string,
   templatesDir: string = join(getPackageRoot(), 'templates'),
+  checkoutRoot?: string,
 ): InjectionSectionLookup {
   const candidates = [
     join(templatesDir, 'CLEO-INJECTION.md'),
     join(templatesDir, CLEO_REFERENCE_TEMPLATE),
     join(getCleoHome(), 'templates', 'CLEO-INJECTION.md'),
+    ...(checkoutRoot === undefined ? [] : [join(checkoutRoot, PROJECT_REFERENCE_FILE)]),
   ];
   const available: string[] = [];
   let found: { content: string; source: string } | null = null;

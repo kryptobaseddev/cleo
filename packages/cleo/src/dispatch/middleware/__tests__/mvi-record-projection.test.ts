@@ -398,6 +398,7 @@ describe('lead CLI defaults (T15671)', () => {
       'HOLD T3',
       'Reviewed. Hold all actions.',
       'waiting: BLOCKED on T4',
+      '⛔ __stop__ shipping',
       '{"leadHandoff":{"savedNextAction":"x","blockers":["owner approval"]}}',
     ].map((note) => stamp + note);
     const ordinary = ['CI is green', '{"leadHandoff":{"blockers":[]}}'].map((n) => stamp + n);

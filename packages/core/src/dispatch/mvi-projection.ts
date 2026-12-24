@@ -639,8 +639,12 @@ function hoistListWithheld(
   return withWithheldMarker({ ...container, [path]: stripped }, withheld);
 }
 
-/** A session or task note that opens with a hold, as handoffs rank it. */
-export const HOLD_NOTE = /^\s*(?:HOLD|STOP)\b/i;
+/**
+ * Matches a hold directive at a line boundary, including Markdown and emoji
+ * markers. Handoffs rank by it. Surface the original source verbatim.
+ */
+export const HOLD_NOTE =
+  /^(?:[\t \p{Zs}*#>_+\-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
 
 // Task notes carry a UTC stamp and may state the hold in a later sentence, in
 // capitals mid-sentence, or as the blockers of a saved JSON handoff. A false
@@ -655,7 +659,10 @@ const LEAD_HOLDS = [
 /** Keep every hold and blocker note verbatim; count the ordinary ones and name their read. */
 function leadNotes(data: Record<string, unknown>) {
   if (!Array.isArray(data.recentNotes)) return {};
-  const isHold = (note: unknown) => LEAD_HOLDS.some((hold) => hold.test(String(note)));
+  const isHold = (note: unknown) => {
+    const text = String(note).replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+    return LEAD_HOLDS.some((hold) => hold.test(text));
+  };
   const ordinary = data.recentNotes.filter((note) => !isHold(note));
   const id = isRecord(data.identity) ? data.identity.id : undefined;
   return {

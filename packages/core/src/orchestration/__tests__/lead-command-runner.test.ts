@@ -374,6 +374,8 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     [['cleo', 'show', '--full', 'T1']],
     [['cleo', 'briefing', 'inject']],
     [['cleo', 'briefing', '--scope', 'inject']],
+    [['cleo', 'briefing', '--section', 'arch-gates']],
+    [['cleo', 'briefing', 'inject', '--section', 'evidence', '--unknown']],
     [['cleo', 'merge', 'train', '--execute', '--execute']],
     [['cleo', 'merge', 'train', '--', 'x']],
     [['cleo', 'show', 'T1', '-v']],
@@ -403,6 +405,12 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
   ])('refuses shell metacharacters in the binary or command words: %j', async (argv) => {
     const result = await runLeadCommand(argv, { env });
     expect(result).toMatchObject({ allowed: false, reason: expect.stringMatching(/metachar/) });
+  });
+
+  it('prints one on-demand section (T15669)', () => {
+    const argv = ['cleo', 'briefing', 'inject', '--section', 'arch-gates'];
+    expect(checkLeadCommand(argv)).toEqual({ allowed: true });
+    expect(checkLeadCommand([...argv, '--field', '/data/content'])).toEqual({ allowed: true });
   });
 
   it('passes metacharacters in values and positionals verbatim (no shell)', () => {

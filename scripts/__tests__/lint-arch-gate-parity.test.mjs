@@ -23,23 +23,27 @@ import {
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 describe('lint-arch-gate-parity — live repo', () => {
-  it('every gate bundled in `cleo check arch` is documented in AGENTS.md', () => {
+  it('every gate bundled in `cleo check arch` is documented in AGENTS-REFERENCE.md', () => {
     const bundled = bundledScripts(
       readFileSync(join(REPO_ROOT, 'packages/cleo/src/cli/commands/check.ts'), 'utf-8'),
     );
-    const documented = documentedScripts(readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf-8'));
+    const documented = documentedScripts(
+      readFileSync(join(REPO_ROOT, 'AGENTS-REFERENCE.md'), 'utf-8'),
+    );
 
     const undocumented = [...bundled].filter((s) => !documented.has(s)).sort();
     expect(undocumented).toEqual([]);
   });
 
-  it('every gate documented in AGENTS.md is bundled in `cleo check arch`', () => {
+  it('every gate documented in AGENTS-REFERENCE.md is bundled in `cleo check arch`', () => {
     // This is the direction that produced the false green: 9 documented gates
     // the runner never ran, while reporting "10 passed, 0 failed".
     const bundled = bundledScripts(
       readFileSync(join(REPO_ROOT, 'packages/cleo/src/cli/commands/check.ts'), 'utf-8'),
     );
-    const documented = documentedScripts(readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf-8'));
+    const documented = documentedScripts(
+      readFileSync(join(REPO_ROOT, 'AGENTS-REFERENCE.md'), 'utf-8'),
+    );
 
     const unbundled = [...documented].filter((s) => !bundled.has(s)).sort();
     expect(unbundled).toEqual([]);
