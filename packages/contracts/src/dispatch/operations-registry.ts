@@ -1263,6 +1263,13 @@ export const OPERATIONS: OperationDef[] = [
           'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
       },
       {
+        name: 'resume',
+        type: 'boolean',
+        required: false,
+        description:
+          'What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.',
+      },
+      {
         name: 'workers',
         type: 'boolean',
         required: false,

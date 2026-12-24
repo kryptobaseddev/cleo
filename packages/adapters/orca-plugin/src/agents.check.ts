@@ -144,7 +144,7 @@ test('the project resume board has no task prerequisite and opens its own termin
   const worker = await setup();
   await worker.command('cleo.board');
   assert.deepEqual(worker.host.callsOf('terminal.create'), [
-    { workspaceId: selection.id, title: 'CLEO dispatch', command: 'cleo resume --human' },
+    { workspaceId: selection.id, title: 'CLEO dispatch', command: 'cleo resume --board --human' },
   ]);
   assert.deepEqual(worker.host.callsOf('terminal.focus'), [{ terminalId: 'dispatch' }]);
   assert.deepEqual(worker.host.callsOf('terminal.sendText'), []);

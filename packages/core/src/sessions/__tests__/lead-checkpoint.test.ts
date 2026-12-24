@@ -22,7 +22,12 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
-import { bindTerminalToSession, getSession, updateSession } from '../../store/session-store.js';
+import {
+  bindTerminalToSession,
+  getSession,
+  setSessionSpawnedBy,
+  updateSession,
+} from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
 import { heartbeatProjectSession } from '../../task-work/claims.js';
@@ -30,6 +35,7 @@ import { linkTaskPr } from '../../tasks/pr-link.js';
 import { updateTask } from '../../tasks/update.js';
 import { registerBackgroundJob } from '../background-jobs.js';
 import {
+  isLeadSession,
   LEAD_CHECKPOINT_KEY,
   LEAD_CHECKPOINT_THROTTLE_MS,
   type LeadCrashCheckpoint,
@@ -37,12 +43,13 @@ import {
   refreshLeadCrashCheckpoint,
 } from '../lead-checkpoint.js';
 import { computeResumeSummary, readResumeLead } from '../resume-board.js';
-import { isLeadIncumbent } from '../resume-lead.js';
+import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
 const HEAD = 'a'.repeat(40);
 const LEAD = 'ses_20261224000000_lead00';
 const NEXT_LEAD = 'ses_20261224000001_lead01';
 const WORKER = 'ses_20261224000000_worker';
+const LEAD_HARNESS = 'harness-lead';
 
 async function checkpointChildBundle(root: string): Promise<string> {
   const repository = resolve(import.meta.dirname, '../../../../../');
@@ -131,8 +138,53 @@ async function checkpointChildBundle(root: string): Promise<string> {
 describe('lead crash checkpoint (T15649)', () => {
   let env: TestDbEnv;
 
+  /** A real AgentMBX process answering that harness session `holder` leads this project. */
+  const seat = (holder: string) => {
+    const { id } = JSON.parse(readFileSync(join(env.cleoDir, 'project.json'), 'utf8')) as {
+      id: string;
+    };
+    const state = {
+      key: id,
+      epoch: 1,
+      state: 'live',
+      evidence: null,
+      head: {
+        agent: 'the-lead',
+        host: 'box',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: holder },
+      },
+    };
+    const binary = join(env.tempDir, 'agentmbx');
+    writeFileSync(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+  };
+  /** Act from `sessionId` inside harness session `harness`, with an optional declared role. */
+  const actAs = (sessionId: string, harness: string, role?: string) => {
+    vi.stubEnv('CLEO_SESSION_ID', sessionId);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', harness);
+    vi.stubEnv('CLEO_AGENT_ROLE', role);
+  };
+
   beforeEach(async () => {
     env = await createTestDb();
+    for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', LEAD_HARNESS);
     vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
     await bindTestSession(env, LEAD);
     const { projectId } = JSON.parse(
@@ -149,6 +201,7 @@ describe('lead crash checkpoint (T15649)', () => {
       source: { kind: 'task', id: 'T2' },
       continuation: { kind: 'task', id: 'T1' },
     });
+    seat(LEAD_HARNESS);
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Continuation', status: 'pending' },
       { id: 'T2', title: 'PR root', status: 'pending' },
@@ -255,7 +308,6 @@ describe('lead crash checkpoint (T15649)', () => {
       CLEO_AGENT_ROLE: 'lead',
       CLEO_DIR: env.cleoDir,
       CLEO_HOME: join(env.tempDir, '.cleo-home'),
-      CLEO_AGENTMBX_DISABLE: '1',
     };
     const lead = spawn(process.execPath, [bundle, env.tempDir, 'seed'], {
       cwd: env.tempDir,
@@ -427,29 +479,89 @@ describe('lead crash checkpoint (T15649)', () => {
   const bindProcess = (sessionId: string, key: string) =>
     bindTerminalToSession(sessionId, env.tempDir, [{ key, source: 'process', kind: 'harness' }]);
 
-  it.each([
-    ['a declared worker', 'worker'],
-    ['a session with no lead mark', undefined],
-  ])('%s cannot take an empty seat, keeps its note, and the real lead still can', async (_l, role) => {
+  /** Seed WORKER as a session that is not the project lead, and act from it. */
+  const actAsOther = async (kind: string) => {
     await bindTestSession(env, WORKER);
-    vi.stubEnv('CLEO_AGENT_ROLE', role);
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    await expect(saveAction('Worker action')).rejects.toMatchObject({
+    if (kind === 'Agent-tool worker') {
+      // Its own session, inside the lead's harness session, carrying only a parent.
+      const session = await getSession(WORKER, env.tempDir);
+      if (!session) throw new Error('worker session was not seeded');
+      await env.accessor.upsertSingleSession({ ...session, parentSessionId: LEAD });
+      expect((await getSession(WORKER, env.tempDir))?.spawnedBySessionId ?? null).toBeNull();
+      return actAs(WORKER, LEAD_HARNESS);
+    }
+    if (kind === 'spawned epic lead')
+      expect(await setSessionSpawnedBy(WORKER, LEAD, env.tempDir)).toBe(true);
+    if (kind.endsWith('epic lead')) {
+      mkdirSync(leadRecordsDir(env.tempDir), { recursive: true });
+      writeLeadRecord(env.tempDir, {
+        epicId: 'T9',
+        processes: [],
+        mode: 'interactive',
+        cleoSessionId: WORKER,
+        providerSessionId: 'harness-epic',
+        providerCli: 'claude',
+        mailbox: null,
+        tempDir: null,
+        startedAt: new Date().toISOString(),
+      });
+      return actAs(WORKER, 'harness-epic', 'lead');
+    }
+    return actAs(WORKER, LEAD_HARNESS, 'worker');
+  };
+  const OTHERS = ['declared worker', 'Agent-tool worker', 'epic lead', 'spawned epic lead'];
+
+  it.each(OTHERS)('a %s cannot take an empty seat, and the incumbent still can', async (kind) => {
+    await actAsOther(kind);
+    // An ordinary mutation must not seat it either.
+    await heartbeatProjectSession(env.tempDir, WORKER);
+    expect(await refreshLeadCrashCheckpoint(env.tempDir, WORKER, { force: true })).toBe('not-lead');
+    await expect(saveAction('Other action')).rejects.toMatchObject({
       codeName: 'E_LEAD_SEAT_REQUIRED',
       fix: expect.stringContaining(`cleo session show ${WORKER}`),
       details: { noteKeptIn: WORKER, holderSessionId: null },
     });
-    expect((await getSession(WORKER, env.tempDir))?.notes?.join()).toContain('Worker action');
-    expect(await refreshLeadCrashCheckpoint(env.tempDir, WORKER)).toBe('not-lead');
+    expect((await getSession(WORKER, env.tempDir))?.notes?.join()).toContain('Other action');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
 
-    vi.stubEnv('CLEO_SESSION_ID', LEAD);
-    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    // The incumbent needs no declared role.
+    actAs(LEAD, LEAD_HARNESS);
     await saveAction();
     expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
       sessionId: LEAD,
       intent: { savedNextAction: 'Merge PR #430' },
     });
+  });
+
+  it.each(OTHERS)('a %s cannot inherit a freed seat, and the next incumbent can', async (kind) => {
+    await saveAction();
+    await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
+    await actAsOther(kind);
+    await heartbeatProjectSession(env.tempDir, WORKER);
+    expect(await refreshLeadCrashCheckpoint(env.tempDir, WORKER, { force: true })).toBe('not-lead');
+    await expect(saveAction('Other action')).rejects.toMatchObject({
+      codeName: 'E_LEAD_SEAT_REQUIRED',
+      details: { holderSessionId: LEAD },
+    });
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ sessionId: LEAD });
+
+    await bindTestSession(env, NEXT_LEAD);
+    seat('harness-next');
+    actAs(NEXT_LEAD, 'harness-next');
+    await saveAction('Next action');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: NEXT_LEAD,
+      intent: { savedNextAction: 'Next action' },
+      transfer: { from: LEAD, to: NEXT_LEAD, reason: 'session-ended' },
+    });
+  });
+
+  it('without AgentMBX the task note still saves, and nobody takes the seat', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    const { task } = await saveAction();
+    expect(task.notes?.at(-1)).toContain('Merge PR #430');
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
   });
 
   it('refuses the next lead while the holder may live, and keeps the refused note', async () => {
@@ -513,43 +625,53 @@ describe('lead crash checkpoint (T15649)', () => {
     });
   });
 
-  it('takes the lead role from the lead record when the env var is missing', async () => {
+  it('counts only the live AgentMBX incumbent as the project lead', async () => {
+    const session = await getSession(LEAD, env.tempDir);
+    if (!session) throw new Error('lead session was not seeded');
+    const isLead = () => isLeadSession(env.tempDir, session);
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    expect(await isLead()).toBe(true);
+    seat('harness-other');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    expect(await isLead()).toBe(false);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    expect(await refreshLeadCrashCheckpoint(env.tempDir, LEAD)).toBe('not-lead');
-    mkdirSync(leadRecordsDir(env.tempDir), { recursive: true });
-    writeLeadRecord(env.tempDir, {
-      epicId: 'T9',
-      processes: [],
-      mode: 'interactive',
-      cleoSessionId: LEAD,
-      providerSessionId: 'provider-lead',
-      providerCli: 'claude',
-      mailbox: null,
-      tempDir: null,
-      startedAt: new Date().toISOString(),
-    });
-    expect(await refreshLeadCrashCheckpoint(env.tempDir, LEAD)).toBe('refreshed');
+    expect(await isLead()).toBe(false);
   });
 
-  it('counts only the live local AgentMBX incumbent as lead', async () => {
-    const { id } = JSON.parse(readFileSync(join(env.cleoDir, 'project.json'), 'utf8')) as {
-      id: string;
-    };
-    const live = { authoritative: true, scope: 'native', session: { session_id: 'mine' } };
-    const reply = { key: id, state: 'live', liveness: live };
-    const check = (value: object, caller = 'mine') =>
-      isLeadIncumbent(env.tempDir, caller, async () => ({
-        missing: false,
-        exitCode: 0,
-        stdout: JSON.stringify(value),
-        stderr: '',
-      }));
-    expect(await check(reply)).toBe(true);
-    expect(await check(reply, 'someone-else')).toBe(false);
-    expect(await check({ ...reply, state: 'stale' })).toBe(false);
-    expect(await check({ ...reply, key: 'other-project' })).toBe(false);
-    expect(await check({ ...reply, liveness: { ...live, scope: 'peer' } })).toBe(false);
+  it('keeps every task, PR, worker and job beside a long action on a claimed continuation', async () => {
+    const claim = (id: string) =>
+      env.accessor.updateTaskFields(id, {
+        claimedBySession: LEAD,
+        claimedByAgent: 'lead',
+        claimedAt: '2026-12-24T00:00:00.000Z',
+        leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+      });
+    await claim('T1');
+    const none = { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
+    const long = 'x'.repeat(3600);
+    await saveAction(long);
+    const saved = await readLeadCrashCheckpoint(env.tempDir);
+    expect(saved).toMatchObject({ intent: { savedNextAction: long }, omitted: none });
+    expect(saved?.tasks.map((task) => task.id).sort()).toEqual(['T1', 'T3']);
+    expect([saved?.prs.length, saved?.workers.length, saved?.jobs.length]).toEqual([1, 1, 1]);
+
+    // More board state than fits beside it: the action is trimmed, never the state.
+    const ids = Array.from({ length: 8 }, (_, i) => `T${20 + i}`);
+    await seedTasks(
+      env.accessor,
+      ids.map((id) => ({ id, title: id, status: 'pending' as const, notes: ['n'.repeat(240)] })),
+    );
+    for (const id of ids) await claim(id);
+    await saveAction(long);
+    const full = await readLeadCrashCheckpoint(env.tempDir);
+    expect(full?.omitted).toEqual(none);
+    expect(full?.tasks).toHaveLength(10);
+    expect(full?.intent).toMatchObject({ note: null, noteOmitted: true });
+    expect(full?.intent?.savedNextAction).toMatch(/^x{500,3599}…$/);
+    expect(full?.expansion.note).toContain('cleo show T1');
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+    const board = await readResumeLead(env.tempDir, false);
+    expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: long } });
   });
 
   it('saves a claim made 15 s in, and a throttled note by the next turn end', async () => {

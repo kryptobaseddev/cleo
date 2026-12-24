@@ -13,7 +13,11 @@
 import type { GoalStartProvenance, Session } from '@cleocode/contracts';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
-import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
+import {
+  isChildSession,
+  isSpawnedWorkerSession,
+  spawnHandleTaskId,
+} from '../sessions/retire-worker-session.js';
 import { resolveTerminalKeys } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession, getSessionOwnerAuth, resolveBoundSession } from '../store/session-store.js';
@@ -147,8 +151,7 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
 
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId };
-  if (isSpawnedWorkerSession(session) || session.parentSessionId)
-    return { allowed: false, reason: 'worker', ...refused };
+  if (isChildSession(session)) return { allowed: false, reason: 'worker', ...refused };
   if (role === 'lead' || role === 'orchestrator')
     return {
       allowed: true,
@@ -157,6 +160,17 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         actor: { sessionId: session.id, role },
         onBehalfOf: OWNER,
         delegation: { kind: 'agent-role', epicId: null },
+      },
+    };
+  const { isLeadSession } = await import('../sessions/lead-checkpoint.js');
+  if (await isLeadSession(projectRoot, session))
+    return {
+      allowed: true,
+      harnessSessionId,
+      authority: {
+        actor: { sessionId: session.id, role: 'lead' },
+        onBehalfOf: OWNER,
+        delegation: { kind: 'project-lead', epicId: null },
       },
     };
   return { allowed: false, reason: 'unknown', ...refused };

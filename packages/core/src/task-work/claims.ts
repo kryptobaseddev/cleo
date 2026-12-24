@@ -251,6 +251,7 @@ export async function heartbeatProjectSession(
   }
   try {
     const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    // The role only decides whether to ask: the refresh verifies the project lead itself.
     if (checkpoint?.sessionId === sessionId || process.env['CLEO_AGENT_ROLE'] === 'lead') {
       const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
       await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
