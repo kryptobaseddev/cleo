@@ -369,13 +369,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         ),
       );
     const rule = '2026-12-20 09:00:00 UTC: Standing rule: deploy only from CI.';
-    // One rule sits before the current handoff, one before a later FYI on another root.
+    // One rule sits before the current handoff, one before the latest note on another root.
     note('T4009', rule, ' ', ...stored('T4009'));
-    append('T4010', '2026-12-24 09:00:00', 'FYI the docs are published.');
+    note('T4010', rule, ...stored('T4010'));
     const warning = 'May hold standing rules.';
     const view = await read();
     expect(view).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
-    expect(view?.directives.map((d) => d.text)).toEqual(['FYI the docs are published.']);
+    expect(view?.directives.map((d) => d.text)).toEqual([`${DIRECTIVE} T5005 is finished.`]);
     expect(view?.omitted).toEqual([
       {
         section: 'earlierNotes',
@@ -693,7 +693,11 @@ describe('fitLeadView', () => {
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      read: `cleo show T4010 --recent-notes ${Math.min(20, last)} --before-note ${last} --field /data/task/notePage`,
+      // One page holds 20 notes, so 21 or more need the whole list.
+      read:
+        last > 20
+          ? 'cleo show T4010 --field /data/task/notes'
+          : `cleo show T4010 --recent-notes ${last} --before-note ${last} --field /data/task/notePage`,
     });
   });
 
