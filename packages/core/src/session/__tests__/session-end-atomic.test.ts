@@ -752,6 +752,67 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual(['kimi:kimi-9']);
   });
 
+  // The agent is 'lead' and the mailbox 'probe-lead', so only the binding leads to it.
+  it.each([
+    ['codex', 'CODEX_THREAD_ID'],
+    ['kimi', 'KIMI_CODE_SESSION_ID'],
+    ['opencode', 'OPENCODE_SESSION_ID'],
+    ['agy', 'ANTIGRAVITY_CONVERSATION_ID'],
+  ])('releases the mailbox held through a bound %s session', async (cli, envVar) => {
+    exec('DELETE FROM session_terminal_bindings');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    bind(`env:${envVar}=conv-1`, SID, 'provider');
+    const target = { cli, session_id: 'conv-1', agent: MAILBOX };
+    const box = agentmbx({ cli, session: 'conv-1', answer: { ...RECEIPT, target } });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`${cli}:conv-1`]);
+  });
+
+  it('refuses a mailbox named unlike the agent in a harness session it shares', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    bind('env:KIMI_CODE_SESSION_ID=conv-1|agent:lead', SID, 'agent');
+    const box = agentmbx({ cli: 'kimi', session: 'conv-1' });
+    const failed = await sessionEnd(root, NOTE);
+    expect(failed).toMatchObject(refused);
+    expect(failed.error?.fix).toContain(BY_HAND);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
+  it.each([
+    ['GEMINI_SESSION_ID'],
+    ['CURSOR_CONVERSATION_ID'],
+    ['FUTURE_HARNESS_2_ID'],
+  ])('never reports a mailbox as not held for a harness AgentMBX has no name for (%s)', async (envVar) => {
+    exec('DELETE FROM session_terminal_bindings');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    bind(`env:${envVar}=conv-1`, SID, 'provider');
+    const box = agentmbx({ cli: 'other', session: 'conv-1' });
+    const failed = await sessionEnd(root, NOTE);
+    expect(failed).toMatchObject(refused);
+    expect(failed.error?.fix).toContain(BY_HAND);
+    expect(failed.error?.fix).not.toMatch(BYPASS);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+    // Without AgentMBX on the machine there is no mailbox to hold.
+    fault.mbx = async () => ({ missing: true, exitCode: null, stdout: '', stderr: '' });
+    expect(await sessionEnd(root)).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'unchecked' } },
+    });
+  });
+
+  it('reports unchecked, not not-held, when no harness session is recorded', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    agentmbx({ cli: 'kimi', session: 'conv-1' });
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('no harness') } },
+    });
+  });
+
   it("releases the mailbox of the session's lead record", async () => {
     exec('DELETE FROM session_terminal_bindings');
     writeLeadRecord(root, {

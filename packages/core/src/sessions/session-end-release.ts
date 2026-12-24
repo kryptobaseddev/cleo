@@ -22,13 +22,7 @@ import {
   readProviderBinding,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
-import { resolveTerminalKeys } from './terminal-identity.js';
-
-/** AgentMBX's name for each harness that exports a session id, by that id's variable. */
-const MAILBOX_CLI: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_SESSION_ID: 'claude',
-  CODEX_THREAD_ID: 'codex',
-};
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
 /** The part of the AgentMBX adapter a session end needs. */
 export type MailboxReleasePort = Pick<
@@ -72,19 +66,25 @@ interface Harness {
   session: string;
   /** The store records it as this session's own, not merely as shared with it. */
   own: boolean;
+  /** AgentMBX has no name for this harness, so its "unbound" proves nothing. */
+  unmapped?: true;
 }
 
 /** The provider session a terminal binding key names, bare or qualified by an agent. */
 function harnessOf(key: string, own: boolean): Harness | null {
-  const [, source, session] = /(?:^|\|)env:([A-Z_]+)=([^|]+)/.exec(key) ?? [];
-  const cli = source && MAILBOX_CLI[source];
-  return cli && session ? { cli, session, own } : null;
+  const [, envVar, session] = /(?:^|\|)env:([A-Z0-9_]+)=([^|]+)/.exec(key) ?? [];
+  if (!envVar || !session) return null;
+  const source = TERMINAL_KEY_SOURCES.find((row) => row.envVar === envVar);
+  if (source && source.kind !== 'provider') return null; // a pane, tab or CI job
+  return source?.mailboxCli
+    ? { cli: source.mailboxCli, session, own }
+    : { cli: source?.origin ?? envVar, session, own, unmapped: true };
 }
 
 /** The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for. */
 function providerKeyOf(holder: { cli: string; session: string }): string | null {
-  const source = Object.keys(MAILBOX_CLI).find((name) => MAILBOX_CLI[name] === holder.cli);
-  return source ? `env:${source}=${holder.session}` : null;
+  const source = TERMINAL_KEY_SOURCES.find((row) => row.mailboxCli === holder.cli);
+  return source ? `env:${source.envVar}=${holder.session}` : null;
 }
 
 /**
@@ -95,7 +95,8 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  * caller's own harness counts only when `CLEO_SESSION_ID` names this session.
  * Teammates share one harness session, so a mailbox reached through a shared
  * one is released only when it carries this session's agent name. One that
- * another active session owns is left alone; one nobody can place is refused.
+ * another active session owns is left alone; one nobody can place is refused,
+ * and so is a harness AgentMBX has no name for: whether it holds one is unknown.
  *
  * A mailbox counts as released only on a verified AgentMBX receipt for that
  * claim. One an interrupted end left behind that is now free, or held by a
@@ -195,7 +196,7 @@ export async function releaseSessionMailbox(
   };
 
   const seen = new Set<string>();
-  for (const { cli, session: id, own } of harnesses) {
+  for (const { cli, session: id, own, unmapped } of harnesses) {
     if (seen.has(`${cli}:${id}`)) continue;
     seen.add(`${cli}:${id}`);
     const holder = { cli, session: id };
@@ -205,6 +206,12 @@ export async function releaseSessionMailbox(
     }
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
     if (!status.ok) throw refuse(`could not read the mailbox: ${status.warning}`);
+    if (unmapped) {
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      throw refuse(
+        `cannot tell whether ${cli} session ${id} holds a mailbox: CLEO knows no AgentMBX name for that harness`,
+      );
+    }
     const { name, state } = status.value;
     if (name === null && state !== 'unbound') {
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
@@ -227,9 +234,10 @@ export async function releaseSessionMailbox(
   }
   if (claims.length === 0) {
     if (foreign.length > 0) return { state: 'unchecked', reason: foreign.join('; ') };
-    return harnesses.length > 0 || names.size > 0
+    // A free agent name does not show that no mailbox is held under another one.
+    return harnesses.length > 0
       ? { state: 'not-held' }
-      : { state: 'unchecked', reason: 'no harness or agent name is recorded for this session' };
+      : { state: 'unchecked', reason: 'no harness session is recorded for this session' };
   }
 
   // Saved before the first release: a rerun must know which mailbox to prove
