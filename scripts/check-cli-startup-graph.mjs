@@ -344,7 +344,7 @@ export const PROBES = Object.freeze([
   {
     // T15646: a bare `cleo resume` prints the typed lead handoff to the session a stub
     // AgentMBX names as the lead. The field read exits non-zero if it falls back to the
-    // board. Budget set above the last CI count (~510 before the seat check).
+    // board. 514 modules, 148 MB on ubuntu-latest.
     name: 'resume-lead',
     args: ['resume', '--no-prs', '--field', '/data/savedNextAction'],
     env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
@@ -352,8 +352,8 @@ export const PROBES = Object.freeze([
     seedLeadHandoff: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 700,
-    maxRssMb: 240,
+    maxModules: 560,
+    maxRssMb: 200,
   },
   {
     name: 'next',
