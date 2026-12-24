@@ -873,10 +873,14 @@ async function readLeadBoard(
   const { fitDirectives, listLeadDirectives, readRecordedHolds } = await import(
     '../store/lead-directives.js'
   );
+  // Use exactly the same directives for display and for suppressing session
+  // duplicates. A capture between independent reads could hide a new hold in both.
+  const ledger = listLeadDirectives(projectRoot);
   const [sources, all, holds] = await Promise.all([
     readLeadSources(projectRoot, mbx, prs),
-    listLeadDirectives(projectRoot),
-    readRecordedHolds(projectRoot)
+    ledger,
+    ledger
+      .then(readRecordedHolds)
       .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
       .catch(() => null),
   ]);
@@ -897,7 +901,7 @@ async function readLeadBoard(
   const board = all.length
     ? await fitLeadDirectives(project)
     : withSessionHolds(await plain(), holds);
-  return { board, plain, pages: sources.pages, live: sources.live, holds };
+  return { board, plain, pages: sources.pages, live: sources.live, holds, directives: all };
 }
 
 /**
@@ -1771,7 +1775,7 @@ async function leadResumeView(
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
-  const { pages, live } = read;
+  const { pages, live, directives: recorded } = read;
   // This view carries the directives itself, so their size on the board never decides
   // whether the saved action still matches.
   const board = await read.plain();
@@ -1794,11 +1798,9 @@ async function leadResumeView(
     `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
-  const { listLeadDirectives } = await import('../store/lead-directives.js');
-  const [{ holds: taskHolds, retired }, workers, recorded] = await Promise.all([
+  const [{ holds: taskHolds, retired }, workers] = await Promise.all([
     rootHolds(notes),
     recordedWorkers(projectRoot),
-    listLeadDirectives(projectRoot),
   ]);
   // The session scan leaves out a hold that is a directive now, so the view takes it from here.
   // Newest first, so the oldest is the first one left out.

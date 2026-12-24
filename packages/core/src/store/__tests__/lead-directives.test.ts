@@ -24,9 +24,11 @@ import {
 import { createLeadStartup } from '../../sessions/lead-startup.js';
 import {
   computeFittedResumeBoard,
+  computeLeadContinuity,
   computeResumeSummary,
   readResumeLead,
 } from '../../sessions/resume-board.js';
+import { updateTask } from '../../tasks/update.js';
 import { getTaskAccessor } from '../data-accessor.js';
 import { resolveDualScopeDbPath } from '../dual-scope-db.js';
 import {
@@ -34,8 +36,10 @@ import {
   captureSessionHolds,
   DIRECTIVE_BUDGET_BYTES,
   listLeadDirectives,
+  readRecordedHolds,
   readResumeDirectives,
   replaceLeadDirective,
+  resolveLeadDirectives,
   retireLeadDirective,
   sessionHolds,
 } from '../lead-directives.js';
@@ -120,6 +124,95 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+describe('lead history replay (T15725)', () => {
+  it('resolves a long replacement chain with linear predecessor reads', () => {
+    let reads = 0;
+    const rows = Array.from({ length: 2048 }, (_, i) => ({
+      id: String(i),
+      kind: 'directive',
+      taskId: 'T1',
+      bodyJson: JSON.stringify({ text: 'Rule ' + i }),
+      get supersedes() {
+        reads++;
+        return i ? String(i - 1) : null;
+      },
+      sessionId: null,
+      agent: null,
+      officeEpoch: null,
+      createdAt: AT,
+      uid: null,
+    }));
+    const history = resolveLeadDirectives(rows);
+    expect(reads).toBeLessThanOrEqual(3 * rows.length);
+    expect(history).toHaveLength(rows.length);
+    expect(history[0]).toMatchObject({ state: 'superseded', supersededBy: ['1'] });
+    expect(history.at(-1)).toMatchObject({ state: 'current', supersedes: '2046' });
+    expect(history.filter((row) => row.state === 'current')).toHaveLength(1);
+  });
+
+  it('matches repeated text through the latest retirement, then only retries of the original sessions', async () => {
+    const text = 'STOP releases until signoff.';
+    const base = { text, taskId: 'T1', agent: null, createdAt: AT, state: 'retired' } as const;
+    const older = { ...base, id: 'a', sessionId: 'one', closedAt: '2026-01-02' };
+    const newer = { ...base, id: 'b', sessionId: 'two', closedAt: '2026-01-04' };
+    for (const records of [
+      [older, newer],
+      [newer, older],
+    ]) {
+      const recorded = await readRecordedHolds(records);
+      const after = { id: 'three', endedAt: '2026-01-05' };
+      expect(recorded({ ...after, endedAt: newer.closedAt }, text, false)).toBe(true);
+      expect(recorded(after, text, false)).toBe(false);
+      for (const id of ['one', 'two']) expect(recorded({ ...after, id }, text, true)).toBe(true);
+      const current = { ...base, id: 'c', state: 'current', sessionId: null } as const;
+      for (const rows of [
+        [current, ...records],
+        [...records, current],
+      ]) {
+        const active = await readRecordedHolds(rows);
+        expect(active(after, text, false)).toBe(true);
+        expect(active(after, 'STOP other work.', false)).toBe(false);
+      }
+    }
+  });
+
+  it('preserves order across batches written in the same millisecond without advancing capture time', async () => {
+    const stops = Array.from({ length: 12 }, (_, i) => 'STOP rollout ' + i);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(AT));
+    try {
+      for (let i = 0; i < stops.length; i += 3) {
+        await captureSessionHolds(root, 'ses_' + i, {
+          continuation: { blockers: [stops[0]!, ...stops.slice(i, i + 3)] },
+        });
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    const all = await listLeadDirectives(root);
+    expect(all.map((row) => row.text)).toEqual(stops);
+    expect(new Set(all.map((row) => row.createdAt))).toEqual(new Set([AT]));
+  });
+
+  it('reads once for a batch and deduplicates on redacted text inside the transaction', async () => {
+    const blockers = Array.from({ length: 128 }, (_, i) => 'STOP release ' + i);
+    for (const digits of ['a1B2', 'b3C4'])
+      blockers.push('STOP using ghp_' + digits.repeat(9) + ' today');
+    const spy = vi.spyOn(getNativeTasksDb(root)!, 'prepare');
+    try {
+      const ids = await captureSessionHolds(root, 'batch', { continuation: { blockers } });
+      expect(ids).toHaveLength(129);
+      expect(
+        spy.mock.calls.filter(([sql]) => /^select .*from .?tasks_lead_records/i.test(sql)),
+      ).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+    const all = await listLeadDirectives(root);
+    expect(JSON.stringify(all)).not.toContain('ghp_');
+    expect(all).toHaveLength(129);
+  });
 });
 
 describe('standing directives on every lead read (T15642 AC1)', () => {
@@ -299,6 +392,11 @@ describe('replacing and retiring a directive (T15642 AC2)', () => {
     insert?.run('peer-2', 'directive', '{"text":"From B"}', directive.id);
     insert?.run('peer-3', 'directive', 'not json', null);
     insert?.run('peer-4', 'a-later-kind', '{}', null);
+    expect((await listLeadDirectives(root))[0]).toMatchObject({
+      state: 'superseded',
+      supersededBy: ['peer-1', 'peer-2'],
+      closedAt: '2099-01-01T00:00:00.000Z',
+    });
     expect(await texts()).toEqual([
       'From A',
       'From B',
@@ -308,6 +406,47 @@ describe('replacing and retiring a directive (T15642 AC2)', () => {
 });
 
 describe('a STOP written only at session end (T15642 AC3)', () => {
+  it('keeps the author and capture time after a reader and five workers end, until retirement (T15716)', async () => {
+    await updateTask(
+      { taskId: 'T1', notes: 'Check T2 before shipping.', checkpointTask: 'T2' },
+      root,
+    );
+    const text = 'STOP shipping build 72 until the owner confirms the target.';
+    const sessionId = 'ses_author';
+    await end(sessionId, text);
+    const [record] = await listLeadDirectives(root);
+    if (!record) throw new Error('The writer ended without a recorded hold');
+    expect(record.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const capture = { text, sessionId, createdAt: record.createdAt, source: 'session-end' };
+    const check = async () => {
+      const summary = await computeResumeSummary(root);
+      expect(summary.projectAnchors.directives?.current).toMatchObject([capture]);
+      const board = await readResumeLead(root, false);
+      expect(board).toMatchObject({
+        directives: { current: [capture] },
+        leadTransfer: { authorized: false },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({
+        transferAuthorized: false,
+        holds: [{ text, sessionId, at: record.createdAt, directiveId: record.id }],
+      });
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(4096);
+    };
+    await end('ses_reader', 'Read the board.');
+    await check();
+    for (let i = 0; i < 5; i++) await end('ses_worker_' + i, 'Updated the changelog.');
+    await check();
+    await retireLeadDirective(root, { id: record.id, reason: 'Target confirmed.' });
+    expect((await computeResumeSummary(root)).projectAnchors.directives?.current).toEqual([]);
+    const after = await readResumeLead(root, false);
+    expect(after.directives?.current).toEqual([]);
+    expect(after).not.toHaveProperty('recentSessionHolds');
+    const resumed = await computeLeadContinuity(root, { mbx: false, prs: false });
+    expect(resumed).toMatchObject({ holds: [], transferAuthorized: false });
+  });
+
   it('stays on the lead board after a later unrelated session ends', async () => {
     const stop = 'STOP: no merges until the owner replies.\nPR 81 is not reviewed.';
     await end('ses_lead', `Reviewed the queue.\n\n${stop}\n\nNext, read the plan.`, [

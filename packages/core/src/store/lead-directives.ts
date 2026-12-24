@@ -11,7 +11,7 @@
 
 import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { isSessionHold } from '../sessions/handoff.js';
@@ -48,13 +48,30 @@ function readAll(db: Reader): LeadDirective[] {
   const rows = db
     .select()
     .from(schema.leadRecords)
-    .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
+    .orderBy(
+      asc(schema.leadRecords.createdAt),
+      // Session ends can share a millisecond. Retain the writer's order on
+      // replay and use the id for ties between devices or legacy records.
+      sql`CASE WHEN json_valid(${schema.leadRecords.bodyJson})
+            THEN json_extract(${schema.leadRecords.bodyJson}, '$.captureOrder') END`,
+      asc(schema.leadRecords.id),
+    )
     .all();
+  return resolveLeadDirectives(rows);
+}
+
+/**
+ * Replay records in creation order. Keep every branch of a concurrent replacement
+ * and use the first successor's timestamp for the original's closure.
+ * @internal
+ */
+export function resolveLeadDirectives(rows: readonly Row[]): LeadDirective[] {
+  const successors = Map.groupBy(rows, (row) => row.supersedes);
   return rows
     .filter((row) => row.kind === 'directive')
     .map((row) => {
       const { text, source } = body(row);
-      const after = rows.filter((next) => next.supersedes === row.id);
+      const after = successors.get(row.id) ?? [];
       const replacedBy = after.filter((next) => next.kind === 'directive');
       const retired = after.some((next) => next.kind === 'retire');
       const closedAt = after[0]?.createdAt;
@@ -79,12 +96,12 @@ function readAll(db: Reader): LeadDirective[] {
 function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
   return all
     .filter((d) => d.state === 'current')
-    .map(({ id, taskId, text, supersedes, source, sessionId }) => ({
+    .map(({ id, taskId, text, supersedes, source, sessionId, createdAt }) => ({
       id,
       taskId,
       text,
       ...(supersedes && { supersedes }),
-      ...(source && { source }),
+      ...(source && { source, createdAt }),
       sessionId,
     }));
 }
@@ -142,9 +159,12 @@ export function fitDirectives(
   const rows = boardRows(all).map((row) =>
     detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
   );
-  const newest = rows.toReversed();
-  const holds = newest.filter((row) => isSessionHold(row.text));
-  const others = newest.filter((row) => !holds.includes(row));
+  const holds: typeof rows = [];
+  const others: typeof rows = [];
+  for (const row of rows.toReversed()) {
+    if (isSessionHold(row.text)) holds.push(row);
+    else others.push(row);
+  }
   let used = 2;
   const fitting = (from: typeof rows, limit: number) =>
     from.filter((row) => {
@@ -213,7 +233,7 @@ function insert(
   tx: Pick<Db, 'insert'>,
   author: Author,
   row: { kind: 'directive' | 'retire'; taskId: string | null; supersedes?: string },
-  value: { text?: string; reason?: string; source?: 'session-end' },
+  value: { text?: string; reason?: string; source?: 'session-end'; captureOrder?: number },
   at = Date.now(),
 ): string {
   const id = uuidv7();
@@ -377,25 +397,39 @@ export function sessionHolds(
  * old handoffs shows a hold once and never brings back a retired one. A hold
  * written before directives existed matches nothing and stays visible.
  *
- * @param projectRoot - Project root.
+ * @param source - Ordered directives from the same board read, or a project root for a standalone read.
  * @returns A test for one written text of an ended session; `item` marks a blocker or next step.
  */
 export async function readRecordedHolds(
-  projectRoot: string,
+  source: string | readonly LeadDirective[],
 ): Promise<(session: { id: string; endedAt: string }, text: string, item: boolean) => boolean> {
   const { redactContent } = await import('../memory/redaction.js');
-  const all = await listLeadDirectives(projectRoot);
+  const all = typeof source === 'string' ? await listLeadDirectives(source) : source;
+  const byText = new Map<string, { sessions: Set<string>; through: string | null }>();
+  for (const { text, sessionId, closedAt } of all) {
+    let record = byText.get(text);
+    if (!record) {
+      record = { sessions: new Set(), through: closedAt ?? null };
+      byText.set(text, record);
+    } else if (record.through !== null && (!closedAt || closedAt > record.through)) {
+      record.through = closedAt ?? null;
+    }
+    if (sessionId) record.sessions.add(sessionId);
+  }
   return (session, text, item) => {
     const holds = item ? sessionHolds(null, [text]) : sessionHolds(text);
     return (
       holds.length > 0 &&
       holds.every((hold) => {
         const { content } = redactContent(hold);
-        return all.some(
-          (d) =>
-            d.text === content &&
-            // The same words written again after a retirement are a new hold.
-            (d.sessionId === session.id || !d.closedAt || d.closedAt >= session.endedAt),
+        const record = byText.get(content);
+        // A retry belongs to its original session. After the last retirement the same
+        // words from another session are a new hold. A current directive has no cutoff.
+        return (
+          record !== undefined &&
+          (record.sessions.has(session.id) ||
+            record.through === null ||
+            record.through >= session.endedAt)
         );
       })
     );
@@ -450,20 +484,22 @@ export async function captureSessionHolds(
       .where(eq(schema.sessions.id, sessionId))
       .get();
     const author = { sessionId, agent: session?.identifier ?? session?.agent ?? null };
+    // A retry must not resurrect a retired hold from this session. Index the
+    // transaction once and deduplicate new entries after redaction as well.
+    const history = readAll(tx);
+    const seen = new Set(
+      history.filter((d) => d.state === 'current' || d.sessionId === sessionId).map((d) => d.text),
+    );
+    // The ledger is append-only and this transaction is the sole writer.
+    // A skipped duplicate consumes no position. Do not invent future timestamps.
+    let captureOrder = history.length;
     const at = Date.now();
-    return holds.flatMap((hold, i) => {
+    return holds.flatMap((hold) => {
       const text = redactContent(hold).content;
-      // A retired capture stays retired when the same end is retried.
-      if (
-        readAll(tx).some(
-          (d) => d.text === text && (d.state === 'current' || d.sessionId === sessionId),
-        )
-      )
-        return [];
-      // One instant each keeps the written order: ids made in the same millisecond do not sort.
-      return [
-        insert(tx, author, { kind: 'directive', taskId }, { text, source: 'session-end' }, at + i),
-      ];
+      if (seen.has(text)) return [];
+      seen.add(text);
+      const value = { text, source: 'session-end' as const, captureOrder: captureOrder++ };
+      return [insert(tx, author, { kind: 'directive', taskId }, value, at)];
     });
   };
   if (open) return record(open);

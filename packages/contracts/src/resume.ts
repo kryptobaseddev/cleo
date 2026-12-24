@@ -1033,7 +1033,9 @@ export interface ResumeDirectives {
    * When room is short every row loses its source, then its id, before any text is left out.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<
+      Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId' | 'createdAt'>
+    >)[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
   omitted?: { holds: number; others: number; read: 'cleo session directive list' };
   /** Directives another one replaced. */

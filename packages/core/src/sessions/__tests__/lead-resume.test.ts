@@ -236,6 +236,36 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it('reads the directive ledger once per board and once per bare resume (T15725)', async () => {
+    const note = 'STOP until the lab signs off.';
+    const [id] = await captureSessionHolds(root, 'ses_lead', { note });
+    await seat('active-claude');
+    vi.stubEnv('CODEX_THREAD_ID', 'fresh-codex');
+    const spy = vi.spyOn(getNativeTasksDb(root)!, 'prepare');
+    const reads = () =>
+      spy.mock.calls.filter(([sql]) => /^select .*from .?tasks_lead_records/i.test(sql));
+    const board = await readResumeLead(root);
+    expect(board.incumbent.state).toBe('live');
+    expect(board.leadTransfer.authorized).toBe(false);
+    expect(board.directives?.current).toMatchObject([
+      { id, text: note, sessionId: 'ses_lead', createdAt: expect.any(String) },
+    ]);
+    expect(reads()).toHaveLength(1);
+    spy.mockClear();
+    const view = await computeLeadContinuity(root, { prs: false, mbx: true });
+    expect(view?.notice).toContain('do not take over');
+    expect(view?.transferAuthorized).toBe(false);
+    expect(view?.holds).toMatchObject([
+      {
+        directiveId: id,
+        text: note,
+        sessionId: 'ses_lead',
+        at: board.directives?.current[0]?.createdAt,
+      },
+    ]);
+    expect(reads()).toHaveLength(1);
+  });
+
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
     const view = await read();
     expect(view).toMatchObject({
