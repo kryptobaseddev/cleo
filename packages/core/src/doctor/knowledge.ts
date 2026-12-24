@@ -69,6 +69,9 @@ import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb } from '../store/nexus-sqlite.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
 
+/** Look-alike decision pairs listed one by one; the full count is always reported. */
+const MAX_LISTED_SIMILARITY_PAIRS = 100;
+
 /** Supersede-repair scanners and planners, loaded only when an assessment or repair runs. */
 type SupersedeRepairModule = typeof SupersedeRepair;
 
@@ -2660,7 +2663,10 @@ export async function runKnowledgeDoctor(
       declaredReplacements,
       Date.now() + Math.max(0, deadline - Date.now()) / 2,
     );
-    const similarityPairs = similarity.pairs;
+    // Building and printing the report is outside the budget, so its size is capped.
+    const similarityPairs = [...similarity.pairs]
+      .sort((left, right) => right.score - left.score)
+      .slice(0, MAX_LISTED_SIMILARITY_PAIRS);
     const partialSimilarity =
       similarity.scanned < similarity.total
         ? [
@@ -2679,7 +2685,7 @@ export async function runKnowledgeDoctor(
         : []),
       ...(similarityPairs.length
         ? [
-            `${similarityPairs.length} similarity-only current decision pair(s) flagged for review; never replaced automatically.`,
+            `${similarity.pairs.length} similarity-only current decision pair(s) flagged for review; never replaced automatically.${similarity.pairs.length > similarityPairs.length ? ` Only the ${similarityPairs.length} most similar are listed.` : ''}`,
           ]
         : []),
       ...(observationEdges.totalCurrentObservations > 0

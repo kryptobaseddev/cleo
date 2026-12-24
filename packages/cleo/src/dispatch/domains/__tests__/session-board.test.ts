@@ -3,8 +3,11 @@
  * boundary tests. The real board and its cursors live in core's board suite.
  * @task T15277
  */
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { claimCommand } from '../../../cli/commands/claim.js';
 import { resumeCommand } from '../../../cli/commands/resume.js';
 import { sessionCommand } from '../../../cli/commands/session.js';
 import { resolveFieldContext, setFieldContext } from '../../../cli/field-context.js';
@@ -17,6 +20,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const leadResume = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
   OrcaExecutionBackend: class {
@@ -32,6 +36,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
 }));
 
@@ -49,6 +54,84 @@ describe('session.board is a read-only project query (T15277)', () => {
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
+    leadResume.mockReset().mockResolvedValue(null);
+  });
+
+  it('T15646 leads with the typed handoff on CLI and MCP and keeps the board behind a flag', async () => {
+    const view = { savedNextAction: 'Merge #1', blockers: ['Hold'] };
+    leadResume.mockResolvedValue(view);
+    await runCommand(resumeCommand, { rawArgs: ['--no-prs'] });
+    expect(output).toHaveBeenLastCalledWith(
+      view,
+      expect.objectContaining({ operation: 'resume.board' }),
+    );
+    expect(leadResume).toHaveBeenLastCalledWith('/local-project', {
+      prs: false,
+      mbx: true,
+      reconcile: true,
+    });
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--resume', '--no-prs'] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ resume: true, prs: false });
+      expect(await handler.query('board', params)).toMatchObject({ success: true, data: view });
+      // MCP reads never reconcile.
+      expect(leadResume).toHaveBeenLastCalledWith('/local-project', { prs: false, mbx: undefined });
+    } finally {
+      dispatch.mockRestore();
+    }
+    for (const bad of [{ limit: 1 }, { lead: true }, { state: 'ready' }, { compact: true }])
+      expect((await handler.query('board', { resume: true, ...bad })).success).toBe(false);
+    expect((await handler.query('board', { resume: 'yes' })).success).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+
+    const calls = leadResume.mock.calls.length;
+    for (const rawArgs of [
+      ['--board'],
+      ['--limit', '5'],
+      ['--state', 'ready'],
+      ['--git-cursor', 'more'],
+      ['--no-git-page'],
+    ])
+      await runCommand(resumeCommand, { rawArgs });
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(leadResume).toHaveBeenCalledTimes(calls);
+
+    // Without a typed handoff both print the board.
+    leadResume.mockResolvedValue(null);
+    await runCommand(resumeCommand, { rawArgs: [] });
+    expect(await handler.query('board', { resume: true })).toMatchObject({
+      success: true,
+      data: fixture.board,
+    });
+    expect(read).toHaveBeenCalledTimes(7);
+  });
+
+  it('T15646 sends every caller that needs board fields to --board', async () => {
+    await runCommand(claimCommand, { rawArgs: ['adopt'] });
+    expect(cliError).toHaveBeenLastCalledWith(
+      expect.any(String),
+      6,
+      expect.objectContaining({ fix: expect.stringContaining('cleo resume --board') }),
+    );
+    process.exitCode = undefined;
+    const packages = resolve(import.meta.dirname, '../../../../..');
+    const lines = [
+      'skills/skills/ct-task-executor/SKILL.md',
+      'skills/skills/ct-orchestrator/SKILL.md',
+      'adapters/orca-plugin/src/actions.ts',
+    ].flatMap((path) => readFileSync(join(packages, path), 'utf8').split('\n'));
+    // recovery.kept, orphan listings, the whole board and the Orca board button.
+    const needsBoard = lines.filter(
+      (line) =>
+        /\bresume\b/.test(line) &&
+        /recovery\.kept|lists the dead|lists the claim|shows per task|Whole board|\} resume/.test(
+          line,
+        ),
+    );
+    expect(needsBoard).toHaveLength(6);
+    for (const line of needsBoard) expect(line).toContain('resume --board');
   });
 
   it('T14971 follows an epic cursor without replaying tasks or reconciling sessions', async () => {
@@ -149,7 +232,13 @@ describe('session.board is a read-only project query (T15277)', () => {
         success: true,
         data: { authority: 'evidence-only' },
       });
-      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false, false, false);
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith(
+        '/local-project',
+        false,
+        false,
+        false,
+        false,
+      );
       await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
       const params = dispatch.mock.calls[1]![3];
       expect(params).toEqual({ lead: true, compact: true });
@@ -157,7 +246,7 @@ describe('session.board is a read-only project query (T15277)', () => {
         success: true,
         data: { authority: 'evidence-only' },
       });
-      expect(leadRead).toHaveBeenLastCalledWith('/local-project', true, false, true);
+      expect(leadRead).toHaveBeenLastCalledWith('/local-project', true, false, true, false);
       setFieldContext(resolveFieldContext({ field: '/data/roots' }));
       await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--compact'] });
       expect(dispatch.mock.calls[2]?.[3]).toEqual({ lead: true, compact: true });
@@ -227,7 +316,7 @@ describe('session.board is a read-only project query (T15277)', () => {
         const checked = await handler.query('board', params);
         expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck } });
         expect(JSON.stringify(checked)).not.toContain('PRIVATE');
-        expect(leadRead).toHaveBeenCalledWith('/local-project', false, active, false);
+        expect(leadRead).toHaveBeenCalledWith('/local-project', false, active, false, false);
         leadRead.mockResolvedValueOnce({ recheckCursor: null });
         const stale = await handler.query('board', params);
         expect(stale).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
@@ -274,7 +363,13 @@ describe('session.board is a read-only project query (T15277)', () => {
         },
       });
       expect(JSON.stringify(result)).not.toContain('PRIVATE');
-      expect(leadRead).toHaveBeenCalledExactlyOnceWith('/local-project', false, false, false);
+      expect(leadRead).toHaveBeenCalledExactlyOnceWith(
+        '/local-project',
+        false,
+        false,
+        false,
+        false,
+      );
       for (const recheckCursor of [null, 'lead.' + 'b'.repeat(43)]) {
         leadRead.mockResolvedValueOnce({ ...retained, recheckCursor });
         const stale = await handler.query('board', params);

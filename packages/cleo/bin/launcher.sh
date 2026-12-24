@@ -83,8 +83,11 @@ trap 'cleo_forward HUP' HUP
 
 # A background job's stdin is /dev/null unless redirected, so hand it ours.
 # With the cap in execArgv, bin/cleo.js imports the CLI in-process.
+# CLEO_LAUNCHER_PIDS names this shell (and any enclosing cleo's), so the CLI
+# never takes it for the calling agent (T15661, core terminal-identity.ts).
 exec 3<&0
-node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \
+CLEO_LAUNCHER_PIDS="$$${CLEO_LAUNCHER_PIDS:+ $CLEO_LAUNCHER_PIDS}" \
+  node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \
   "$CLEO_PKG_DIR/bin/cleo.js" "$@" <&3 3<&- &
 cleo_pid=$!
 exec 3<&-

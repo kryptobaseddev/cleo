@@ -511,6 +511,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.workers === true && { workers: true }),
         ...(args.lead === true && { lead: true }),
+        ...(args.resume === true && { resume: true }),
         ...(args.compact === true &&
           (args.jobs === true ||
             args.lead === true ||
@@ -1253,7 +1254,17 @@ export const sessionCommand = defineCommand({
     board: async () => ({
       ...boardCommand,
       args: {
-        ...(await import('./resume.js')).resumeCommand.args,
+        // `session board` is always the board, so `--board` has no meaning here.
+        ...Object.fromEntries(
+          Object.entries((await import('./resume.js')).resumeCommand.args ?? {}).filter(
+            ([name]) => name !== 'board',
+          ),
+        ),
+        resume: {
+          type: 'boolean' as const,
+          description:
+            'The view `cleo resume` prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with --no-prs and --no-mbx.',
+        },
         workers: {
           type: 'boolean' as const,
           description:
@@ -1266,7 +1277,7 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
+            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <refreshCursor> for a replacement on change, or --cursor <recheckCursor> to reject changes.',
         },
       },
     }),

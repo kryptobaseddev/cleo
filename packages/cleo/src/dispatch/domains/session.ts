@@ -17,6 +17,8 @@
  * @task T1489 — sole-source Params/Result aliases via contracts re-exports
  */
 
+import { hash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import type {
   SessionOps as SessionContracts,
   SessionEndParams,
@@ -160,11 +162,13 @@ async function sessionBoardOp(
     jobs?: boolean;
     workers?: boolean;
     lead?: boolean;
+    resume?: boolean;
     compact?: boolean;
   },
 ) {
   const {
     computeFittedResumeBoard,
+    computeLeadContinuity,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -189,6 +193,7 @@ async function sessionBoardOp(
         'jobs',
         'workers',
         'lead',
+        'resume',
         'compact',
       ].includes(key),
   );
@@ -213,6 +218,15 @@ async function sessionBoardOp(
     return invalid('lead must be a boolean');
   if (params.workers !== undefined && typeof params.workers !== 'boolean')
     return invalid('workers must be a boolean');
+  if (params.resume !== undefined && typeof params.resume !== 'boolean')
+    return invalid('resume must be a boolean');
+  if (params.resume) {
+    if (Object.entries(params).some(([k, v]) => !['resume', 'prs', 'mbx'].includes(k) && v))
+      return invalid('Use resume with only the prs and mbx settings');
+    const view = await computeLeadContinuity(getProjectRoot(), { prs, mbx });
+    if (view) return { success: true as const, data: view };
+    // No typed handoff: the board below, as `cleo resume` prints it.
+  }
   if (params.workers) {
     if (
       params.lead ||
@@ -256,17 +270,46 @@ async function sessionBoardOp(
         ? { success: true as const, data: page }
         : invalid('Restart the session hold read with --cursor holds.first');
     }
-    if (cursor !== undefined && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
-      return invalid('Pass recheckCursor from the retained lead board or omit cursor');
+    // A plain lead cursor never requests notes on drift. Only a host that
+    // deliberately passes the separately issued refresh cursor opts in.
+    const refresh = cursor?.match(/^refresh\.([A-Za-z0-9_-]{43})\.[A-Za-z0-9_-]{43}$/);
+    if (cursor !== undefined && !refresh && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
+      return invalid('Pass recheckCursor, refreshCursor or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
+    const root = getProjectRoot();
     const board = await readResumeLead(
-      getProjectRoot(),
+      root,
       mbx !== false,
       prs === true,
       params.compact === true,
+      !!refresh,
     );
-    if (cursor === undefined) return { success: true as const, data: board };
-    if (board.recheckCursor !== cursor) {
+    // Bind the old digest to its scope independently of mutable evidence.
+    // This is a consistency check, never a credential or a transfer.
+    const bind = (digest: string) => {
+      const scope = [
+        realpathSync(root),
+        board.projectId,
+        mbx !== false,
+        prs === true,
+        params.compact === true,
+        digest,
+      ];
+      return 'refresh.' + digest + '.' + hash('sha256', JSON.stringify(scope), 'base64url');
+    };
+    const canRefresh = !!board.projectId && prs === true;
+    const previous = refresh?.[1];
+    const scoped = previous && canRefresh && bind(previous) === cursor;
+    if (cursor === undefined || (scoped && board.recheckCursor !== 'lead.' + previous)) {
+      if (canRefresh && board.recheckCursor) {
+        const expanded = { ...board, refreshCursor: bind(board.recheckCursor.slice(5)) };
+        // Optional metadata cannot displace evidence or a normal recheck.
+        if (Buffer.byteLength(JSON.stringify(expanded)) <= 8192 - 24)
+          return { success: true as const, data: expanded };
+      }
+      return { success: true as const, data: board };
+    }
+    if (!scoped && board.recheckCursor !== cursor) {
       return {
         success: false as const,
         error: {
@@ -713,6 +756,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(endResult.error?.code ?? 'E_INTERNAL'),
         endResult.error?.message ?? 'Unknown error',
         'end',
+        // Keep the typed error's next step (e.g. E_SESSION_AMBIGUOUS names its fix).
+        endResult.error?.fix,
+        endResult.error?.details as Record<string, unknown> | undefined,
       );
     }
 

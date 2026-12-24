@@ -759,6 +759,25 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     }
   });
 
+  it('lists the 100 most similar pairs and reports the full count', async () => {
+    for (let index = 0; index < 16; index++)
+      insertDecision(
+        `D${200 + index}`,
+        `Scheduled garbage collection found worktrees holding commits batch${index < 2 ? 0 : index}`,
+        'Why',
+      );
+    const { health } = await assess();
+    const listed = health.findings.filter((finding) =>
+      finding.id.startsWith('supersede-similarity:'),
+    );
+    expect(listed).toHaveLength(100);
+    // The one pair with identical wording ranks first.
+    expect(listed[0]?.affectedRecordIds).toEqual(['D200', 'D201']);
+    expect(health.semantics.reasons).toContainEqual(
+      expect.stringMatching(/^120 similarity-only .* Only the 100 most similar are listed\.$/),
+    );
+  });
+
   it('stops the similarity scan at its deadline and reports what it covered', async () => {
     const rows = Array.from({ length: 40 }, (_, index) => ({
       id: `D${100 + index}`,

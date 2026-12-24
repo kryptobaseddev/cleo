@@ -940,7 +940,7 @@ export async function adoptOrphanClaims(
   if (!parsed) {
     result.skipped.push({
       taskId: orphanSessionId,
-      reason: 'not a session CLEO closed as orphaned (see cleo resume: orphans)',
+      reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
     });
     return result;
   }
@@ -1126,7 +1126,7 @@ async function startImplicitSessionLocked(
 ): Promise<ImplicitSessionStart | null> {
   if (process.env[IMPLICIT_SESSION_ENV] === '0') return null;
   const keys = opts.keys ?? resolveTerminalKeys();
-  if (!keys.some((k) => k.kind !== 'ppid')) return null;
+  if (!keys.some((k) => k.kind !== 'ppid' && k.kind !== 'ambiguous')) return null;
   const agentKey = keys.find((k) => k.kind === 'agent');
   const provider = keys.find((k) => k.kind === 'provider');
   // An unqualified caller of a harness that live agents share cannot be told

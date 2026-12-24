@@ -4,6 +4,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
+import { readLeadStartup } from '@cleocode/core/sessions/lead-startup';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
@@ -19,7 +20,12 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
-  const cli = (args: string[], sessionId?: string, expectedError?: string) => {
+  const cli = (
+    args: string[],
+    sessionId?: string,
+    expectedError?: string,
+    env: Record<string, string> = {},
+  ) => {
     const proc = spawnSync(
       process.execPath,
       [resolve(import.meta.dirname, '../../../../dist/cli/index.js'), ...args],
@@ -31,13 +37,14 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
           CLEO_SESSION_ID: sessionId,
           CLEO_HOME: home,
           CLEO_WARM: '0',
+          CLEO_AGENTMBX_DISABLE: '1',
           // The isolated CLI has no Vitest environment. Finish the real
           // snapshot before releasing the project it writes to.
           CLEO_SESSION_END_SNAPSHOT: 'inline',
           CLEO_DISABLE_AUTO_SYNC: '1',
           CLEO_STEWARD_UNIT_DISABLE: '1',
           CLEO_DAEMON_DISABLE: '1',
-          CLEO_AGENTMBX_DISABLE: '1',
+          ...env,
         },
         encoding: 'utf8',
         timeout: 30000,
@@ -69,6 +76,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
     vi.stubEnv('CLEO_HOME', home);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     const projectId = 'cold-recovery-project';
     const resumeAnchors: ProjectResumeAnchors = {
       schemaVersion: 1,
@@ -501,6 +509,74 @@ esac
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
+    const binary = join(root, 'agentmbx');
+    const observation = {
+      key: projectId,
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'fixture-lead',
+        host: 'fixture',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: 'lead-session' },
+      },
+    };
+    writeFileSync(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+      { mode: 0o700 },
+    );
+    // T15646: the lead view is the same on the CLI and MCP, for any session that names it.
+    const view = cli(['session', 'board', '--resume', '--no-mbx', '--no-prs']);
+    expect(view).toMatchObject({
+      savedNextAction: leadHandoff.savedNextAction,
+      status: 'checked',
+      blockers: leadHandoff.blockers,
+      checkpoint: { taskId: 'T801' },
+    });
+    const viaMcp = await callTool(gateway, 'cleo_session_board', {
+      resume: true,
+      mbx: false,
+      prs: false,
+    });
+    const sameBytes = JSON.stringify(view);
+    expect(JSON.stringify(JSON.parse(viaMcp.content[0]!.text).data)).toBe(sameBytes);
+    if (kind === 'linked') {
+      const mailbox = { CLEO_AGENTMBX_BIN: binary, CLEO_AGENTMBX_DISABLE: '0' };
+      const notice = 'incumbent live: fixture-lead@fixture, read-only, do not take over';
+      // Off the lead seat a bare resume prints the same view, read-only.
+      expect(
+        cli(['resume'], undefined, undefined, {
+          ...mailbox,
+          CLAUDE_CODE_SESSION_ID: 'worker-session',
+        }),
+      ).toMatchObject({ notice, savedNextAction: leadHandoff.savedNextAction });
+      const lead = { ...mailbox, CLAUDE_CODE_SESSION_ID: 'lead-session' };
+      const live = JSON.stringify(cli(['resume'], undefined, undefined, lead));
+      expect(JSON.parse(live)).toMatchObject({
+        holds: [{ text: historicalStop }],
+        prs: { state: 'live', open: 2 },
+        incumbent: { state: 'live', agent: 'fixture-lead' },
+      });
+      // With live PRs and the lead lookup, the native hook carries the same bytes too.
+      for (const [key, value] of Object.entries(lead)) vi.stubEnv(key, value);
+      const reply = await callTool(gateway, 'cleo_session_board', { resume: true });
+      expect(JSON.stringify(JSON.parse(reply.content[0]!.text).data)).toBe(live);
+      expect(JSON.stringify((await readLeadStartup(root))?.resume)).toBe(live);
+      vi.stubEnv('CLEO_AGENTMBX_BIN', undefined);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    }
     const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,
@@ -523,32 +599,6 @@ esac
       const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
       expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
       expect((await read('holds.first')).data).toEqual(page);
-      const binary = join(root, 'agentmbx');
-      const observation = {
-        key: projectId,
-        state: 'live',
-        epoch: 1,
-        evidence: null,
-        head: {
-          agent: 'fixture-lead',
-          host: 'fixture',
-          kind: 'owner',
-          authority: 'owner',
-          exp: '2099-01-01T00:00:00.000Z',
-        },
-        liveness: {
-          scope: 'native',
-          state: 'active',
-          authoritative: true,
-          heartbeat_age_s: 1,
-          stale_after_s: 600,
-        },
-      };
-      writeFileSync(
-        binary,
-        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
-        { mode: 0o700 },
-      );
       for (const provider of ['claude-code', 'codex']) {
         const hook = spawnSync(
           process.execPath,
@@ -589,10 +639,11 @@ esac
         const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
         expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
           transferAuthorized: false,
-          board: {
-            recentSessionHolds,
+          resume: {
+            savedNextAction: leadHandoff.savedNextAction,
+            holds: [{ text: historicalStop }],
             ...(provider === 'codex' && {
-              incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+              notice: 'incumbent live: fixture-lead@fixture, read-only, do not take over',
             }),
           },
         });
@@ -619,14 +670,41 @@ esac
       const compact = await read(undefined, true);
       expect(compact.data).toMatchObject(captured);
       expect(compact.data.roots[0].noteParts.suffix).toContain('headsDigest');
+      const refresh = first.data.refreshCursor;
+      expect(refresh).toMatch(/^refresh\./);
+      expect(direct).toMatchObject({ refreshCursor: refresh });
+      expect(await read(refresh)).toMatchObject({ success: true, data: { unchanged: true } });
+      // Scope mismatch or an invalid tag must not elicit private notes.
+      const altered = refresh.slice(0, -1) + (refresh.endsWith('a') ? 'b' : 'a');
+      for (const refusal of [
+        await read(refresh, true),
+        await read(altered),
+        await read('refresh.invalid'),
+      ]) {
+        expect(refusal.success).toBe(false);
+        expect(refusal).not.toHaveProperty('data');
+        expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
+      }
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
+        recentSessionHolds,
         handoff: { success: false },
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
       expect(await read()).toMatchObject({ success: true, data: changed });
+      const legacy = await read(first.data.recheckCursor);
+      expect(legacy).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+      expect(legacy).not.toHaveProperty('data');
+      const fresh = await read(refresh);
+      expect(fresh).toMatchObject({ success: true, data: changed });
+      expect(fresh.data.roots[1].note).toContain('Separate release hold');
+      expect(fresh.data).not.toHaveProperty('unchanged');
+      expect(Buffer.byteLength(JSON.stringify(fresh.data))).toBeLessThanOrEqual(8192);
+      expect(
+        cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs', '--cursor', refresh]),
+      ).toMatchObject(changed);
       return;
     }
     expect(first).toMatchObject({
