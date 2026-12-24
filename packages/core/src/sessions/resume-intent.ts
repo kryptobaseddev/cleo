@@ -153,9 +153,33 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
 }
 
 /**
+ * Locate the typed lead handoff in force. A later plain note never displaces it;
+ * only a newer handoff or an explicit retirement (`leadHandoff: null`) does (T15639).
+ * Only a whole written wrapper counts, never an action quoted in prose.
+ *
+ * @param notes - Stored task note history, oldest first.
+ * @returns The index of the handoff's note, or -1 when there is none or it was retired.
+ */
+export function savedHandoffIndex(notes: readonly unknown[]): number {
+  for (let index = notes.length - 1; index >= 0; index--) {
+    const raw = notes[index];
+    if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) continue;
+    try {
+      const value: unknown = JSON.parse(raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''));
+      if (!value || typeof value !== 'object' || !('leadHandoff' in value)) continue;
+      if (value.leadHandoff === null) return -1;
+      if (typeof value.leadHandoff === 'object' && !Array.isArray(value.leadHandoff)) return index;
+    } catch {
+      // Prose that mentions the key is not a handoff.
+    }
+  }
+  return -1;
+}
+
+/**
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
- * @param locateCheckpoint - Include the last displaced checkpoint boundary for a lead read.
+ * @param locateCheckpoint - Include the saved handoff when later notes follow it.
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
 export function latestTaskNote(notesJson: string | null, locateCheckpoint = false) {
@@ -176,27 +200,8 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
     text: line(stamped ? (stamped[2] ?? '') : last),
     ref: null,
   };
-  // Only locate a written wrapper. Never extract actions or infer authority from
-  // older text. Use the same snapshot and positions as the current note.
-  const checkpoint = locateCheckpoint
-    ? notes.findLastIndex((raw) => {
-        if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) return false;
-        const json = raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
-        try {
-          const value: unknown = JSON.parse(json);
-          return (
-            !!value &&
-            typeof value === 'object' &&
-            'leadHandoff' in value &&
-            !!value.leadHandoff &&
-            typeof value.leadHandoff === 'object' &&
-            !Array.isArray(value.leadHandoff)
-          );
-        } catch {
-          return false;
-        }
-      })
-    : -1;
+  // Use the same snapshot and positions as the current note.
+  const checkpoint = locateCheckpoint ? savedHandoffIndex(notes) : -1;
   return {
     entry,
     beforeNote: index + 1,
@@ -204,6 +209,7 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
     last,
     ...(checkpoint >= 0 &&
       checkpoint < index && {
+        checkpoint: String(notes[checkpoint]),
         checkpointBeforeNote: checkpoint + 1,
         // Bound extra allocation independently of the size of the entire note history.
         prior: index - checkpoint < 20 ? (notes.slice(checkpoint, index) as unknown[]) : undefined,

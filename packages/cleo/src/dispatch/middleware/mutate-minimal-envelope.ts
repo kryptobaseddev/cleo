@@ -66,6 +66,8 @@ const BASE_DATA_FIELDS = new Set([
   'status',
   'completedAt',
   'changes',
+  // T15639: `cleo update` says what happened to a saved lead handoff.
+  'handoff',
   'dryRun',
   'duplicate',
   // T14871: how a retried `tasks.add` matched its existing task.

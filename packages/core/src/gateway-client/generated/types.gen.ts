@@ -5672,6 +5672,7 @@ export type MutateTasksUpdateData = {
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
+        retireHandoff?: boolean;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;

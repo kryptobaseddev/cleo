@@ -51,6 +51,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  handoffState: z.enum(['current', 'drifted']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   openPrHeads: z
     .array(

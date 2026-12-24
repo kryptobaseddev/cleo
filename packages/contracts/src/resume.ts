@@ -722,7 +722,8 @@ export interface ProjectHandoff {
 
 /**
  * Exact evidence for a host to retain with the lead board and its recheck cursor.
- * The latest continuation note stores `{leadHandoff: <this value>}`. The other
+ * The continuation stores `{leadHandoff: <this value>}` in a note. Later plain
+ * notes never displace it. Only a new checkpoint or `--retire-handoff` does. The other
  * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
@@ -876,6 +877,10 @@ export interface ResumeProjectAnchors {
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
+      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting. */
+      handoffState?: 'current' | 'drifted';
+      /** Newest of the plain notes after the saved handoff in text. They can add holds. */
+      laterNote?: { count: number; at: string | null; text: string };
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
       lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */

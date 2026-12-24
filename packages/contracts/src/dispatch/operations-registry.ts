@@ -3470,6 +3470,13 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'blocker' },
       },
       {
+        name: 'retireHandoff',
+        type: 'boolean',
+        required: false,
+        description: 'Retire the saved lead handoff. A plain note always keeps it',
+        cli: { flag: 'retire-handoff' },
+      },
+      {
         name: 'labels',
         type: 'array',
         required: false,

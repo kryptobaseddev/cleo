@@ -164,6 +164,10 @@ export const updateCommand = defineCommand({
       description:
         'Save --note on the continuation for a separate open task when no PR is in flight',
     },
+    'retire-handoff': {
+      type: 'boolean',
+      description: 'Retire the saved lead handoff. A plain --note always keeps it',
+    },
     blocker: {
       type: 'string',
       description:
@@ -621,6 +625,7 @@ export const updateCommand = defineCommand({
       params['removeFiles'] = (args['remove-files'] as string).split(',').map((s) => s.trim());
     if (args['blocked-by'] !== undefined) params['blockedBy'] = args['blocked-by'];
     if (args['clear-blocked-by'] === true) params['clearBlockedBy'] = true;
+    if (args['retire-handoff'] === true) params['retireHandoff'] = true;
     if (args.parent !== undefined) params['parent'] = args.parent;
     if (args['parent-id'] !== undefined) params['parent'] = params['parent'] ?? args['parent-id'];
     // citty strips --no- and sets the positive boolean to false.

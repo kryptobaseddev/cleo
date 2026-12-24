@@ -405,6 +405,12 @@ function encodeCheckpoint(
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
 
+/** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
+type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
+  unboundQueue?: string;
+  drifted?: ResumeLeadCheckpoint;
+};
+
 /** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
   continuation: string,
@@ -412,7 +418,7 @@ export async function readLeadHandoff(
   projectRoot: string,
   manifest: string,
   confirmedMerged?: number,
-): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+): Promise<CheckedHandoff> {
   const checked = await readCheckpointSource(
     continuation,
     notes,
@@ -441,7 +447,7 @@ async function readCheckpointSource(
   projectRoot: string,
   manifest: string,
   confirmedMerged?: number,
-): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+): Promise<CheckedHandoff> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
@@ -461,9 +467,12 @@ async function readCheckpointSource(
     )
       return engineSuccess(saved);
     // @sync-invariant none:local-only Stale evidence is never a current action.
-    return engineError('E_VALIDATION', 'Task checkpoint source changed.', {
-      fix: 'Recheck the target, claim and queue.',
-    });
+    return {
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Task checkpoint source changed.', {
+        fix: 'Recheck the target, claim and queue.',
+      }),
+      drifted: lead === continuation ? saved : undefined,
+    };
   }
   if (parsed.data.queueDigest) {
     const source = await linkedSource(
@@ -491,9 +500,12 @@ async function readCheckpointSource(
         : { ...engineSuccess(saved), unboundQueue: queue };
     }
     // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
-    return engineError('E_VALIDATION', 'Checkpoint source changed.', {
-      fix: 'Recheck the queue and PR link before saving a new action.',
-    });
+    return {
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Checkpoint source changed.', {
+        fix: 'Recheck the queue and PR link before saving a new action.',
+      }),
+      drifted: lead === continuation ? saved : undefined,
+    };
   }
   const other = queueNote.safeParse(noteValue(notes.get(queue)));
   const matches = other.success
@@ -507,9 +519,12 @@ async function readCheckpointSource(
     matches[0].head !== saved.revisionSha
   )
     // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
-    return engineError('E_VALIDATION', 'Handoff mismatch.', {
-      fix: 'Reconcile sources, PR head and receipt.',
-    });
+    return {
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Handoff mismatch.', {
+        fix: 'Reconcile sources, PR head and receipt.',
+      }),
+      drifted: lead === continuation && queue !== lead ? saved : undefined,
+    };
   // A legacy receipt proves the selected PR fields only. Without a digest,
   // even a matching queue can carry new instructions outside those fields.
   return { ...engineSuccess(saved), unboundQueue: queue };
@@ -566,18 +581,23 @@ export async function leadCheckpointPreview(
   const historical = { text: unavailableCheckpoint };
   if (!note) return { text: 'Large note. Read the pinned source.' };
   const value = noteValue(note);
-  if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
+  // A retired handoff (`leadHandoff: null`) is an ordinary note.
+  if (!value || typeof value !== 'object' || !('leadHandoff' in value) || !value.leadHandoff)
+    return;
   if (!sources) return historical;
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
-  if (!checked.success) return historical;
-  const { blockers, savedNextAction } = checked.data;
+  const saved = checked.success ? checked.data : checked.drifted;
+  if (!saved) return historical;
+  const handoffState = checked.success ? ('current' as const) : ('drifted' as const);
+  const { blockers, savedNextAction } = saved;
   const target =
-    'kind' in checked.data
-      ? `task ${checked.data.sourceTaskIds[1]} (${checked.data.taskStatus})`
-      : `PR #${checked.data.prNumber}`;
+    'kind' in saved
+      ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
+      : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `Unverified ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    handoffState,
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',
@@ -593,7 +613,7 @@ export async function leadCheckpointPreview(
   const text = preview.text + ' Saved action: ' + savedNextAction;
   return fits(text) &&
     !savedNextAction.endsWith('…') &&
-    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
+    !checkpointConflict(savedNextAction, 'kind' in saved ? undefined : saved.prNumber)
     ? { ...withHolds, text }
     : withHolds;
 }
