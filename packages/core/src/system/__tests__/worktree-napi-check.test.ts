@@ -37,6 +37,20 @@ describe('cleo doctor: worktree-napi (T14861)', () => {
     expect(r.suggestedFix).toContain(FIX);
   });
 
+  it('reports the macOS process identity failure even when worktree locks are available', () => {
+    const result = checkWorktreeNapi({
+      loaded: true,
+      testFallback: false,
+      missing: ['readProcessBsdInfo'],
+      fix: FIX,
+    });
+    expect(result).toMatchObject({ installed: true, healthy: false, category: 'feature' });
+    expect(result.error).toContain('readProcessBsdInfo');
+    expect(result.error).toContain('process identity');
+    expect(result.error).not.toContain('locks');
+    expect(result.suggestedFix).toContain(FIX);
+  });
+
   it('a current addon is healthy', () => {
     const r = checkWorktreeNapi({ loaded: true, testFallback: false, missing: [], fix: FIX });
     expect(r).toMatchObject({ installed: true, healthy: true, version: 'native' });

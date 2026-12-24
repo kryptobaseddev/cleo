@@ -90,7 +90,13 @@ export const nexusHomeReplicaSchema = z.looseObject({
 export const nexusHomeReplicaListSchema = z.looseObject({
   replicas: z.array(nexusHomeReplicaSchema),
   /** The home stream's head, when the server reports it (T13717). */
-  stream: z.object({ streamId: z.string(), headSeq: z.number().int().nonnegative() }).nullish(),
+  stream: z
+    .object({
+      streamId: z.string(),
+      headSeq: z.number().int().nonnegative(),
+      headCheckpointId: z.string().nullish(),
+    })
+    .nullish(),
 });
 
 /** The account's global-store attachments, as `cleo cloud status` reports them. */

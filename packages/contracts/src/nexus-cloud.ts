@@ -505,6 +505,26 @@ export interface CloudProjectShowResult extends NexusCloudProjectDetail {
   warnings: CloudWarning[];
 }
 
+/** Machine-readable evidence missing for two-way replication in one store. */
+export type CloudReplicationReason =
+  | 'store-unavailable'
+  | 'journal-missing'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-disabled`
+  | 'genesis-missing'
+  | 'genesis-pending'
+  | 'genesis-unverified'
+  | 'reconcile-pending'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-suppressed`
+  | 'stream-mismatch'
+  | 'replica-mismatch'
+  | 'attachment-unknown'
+  | 'attachment-ambiguous'
+  | 'not-attached'
+  | 'not-linked'
+  | 'read-only'
+  | 'device-unverified'
+  | 'home-mismatch';
+
 /** `CloudStatusSummary` (§4.4): the facts an agent checks. */
 export interface CloudStatusSummary {
   /** A device credential is stored for the origin. */
@@ -536,6 +556,12 @@ export interface CloudStatusSummary {
     readonly globalAttached: boolean | null;
     readonly globalLastSyncAt: string | null;
   };
+  /** Local and remote prerequisites only. This cannot establish freshness or recoverability. */
+  readonly replicationReady: Readonly<Record<CloudStatusSyncStream['scope'], boolean>>;
+  /** Every observed obstacle, or an empty list when the prerequisites are met. */
+  readonly replicationReasons: Readonly<
+    Record<CloudStatusSyncStream['scope'], readonly CloudReplicationReason[]>
+  >;
   /** The project stream's head. */
   headSeq: number | null;
   /** Open conflicts on the project stream. */
@@ -741,6 +767,12 @@ export interface CloudStatusSyncStream {
   readonly stream: string | null;
   /** The store file. */
   readonly dbPath: string;
+  /** The replica currently bound to this store, when observed. */
+  readonly localReplicaId?: string | null;
+  /** A rebound replica must reconcile before it can push. */
+  readonly reconcilePending?: boolean;
+  /** Per-process kill switches, independent of the persisted flags. */
+  readonly suppressed?: readonly ('capture' | 'seal' | 'push' | 'pull')[];
   /** The sync journal tables are installed in this store. */
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
@@ -807,7 +839,7 @@ export interface CloudStatusGlobalStore {
   /** Devices with a global store attached to the account. */
   devices: number;
   /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
-  stream?: { streamId: string; headSeq: number } | null;
+  stream?: { streamId: string; headSeq: number; headCheckpointId?: string | null } | null;
   /** Each attached device's last sync, from the same list (T13717). */
   deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;
 }

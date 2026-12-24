@@ -109,7 +109,7 @@ function retiredList(retired: readonly CloudRetiredReplica[]): string {
  * One human line for `cleo cloud status`.
  *
  * @param r - Status result.
- * @returns e.g. `Cloud status: ok. Device 0198… (device); project 0190… linked; replica attached; 2 device(s); head 7; 0 open conflict(s).`
+ * @returns The connection verdict and any unmet replication prerequisites.
  */
 export function cloudStatusSummary(r: CloudStatusResult): string {
   const binding = r.local.replicaBinding;
@@ -131,7 +131,9 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
     if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
-  return `Cloud status: ${r.verdict}. ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
+  const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
+  const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
+  return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
 }
 
 /**
