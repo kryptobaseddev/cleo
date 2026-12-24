@@ -116,7 +116,11 @@ describe('task/v1 local projection emitter', () => {
   it('reports an actual result to its task group with a stable retry key', async () => {
     const sent: MbxSendInput[] = [];
     const report = createTaskV1ResultReporter({
-      codec,
+      codec: {
+        ...codec,
+        idempotencyKey: (task) =>
+          [task.project ?? '-', task.task, task.op, task.stage, task.seq].join(':'),
+      },
       taskAddress: (task) => `task:${task}`,
       transport: {
         send: async (input) => {
@@ -138,10 +142,15 @@ describe('task/v1 local projection emitter', () => {
     };
     await report(result);
     await report(result);
-    expect(sent).toHaveLength(2);
+    await report({
+      ...result,
+      metadata: { task: { ...result.metadata.task, project: 'other-project' } },
+    });
+    expect(sent).toHaveLength(3);
     expect(sent.map((input) => input.idempotencyKey)).toEqual([
-      'orchestrator:T100-claim-applied-1',
-      'orchestrator:T100-claim-applied-1',
+      'orchestrator:-:T100:claim:applied:1',
+      'orchestrator:-:T100:claim:applied:1',
+      'orchestrator:other-project:T100:claim:applied:1',
     ]);
     expect(sent[0]).toMatchObject({ to: 'task:T100', metadata: result.metadata });
   });

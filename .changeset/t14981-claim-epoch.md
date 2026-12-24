@@ -29,6 +29,6 @@ A task-pending row remains unacknowledged while later mail continues through the
 
 ## Verification and open evidence
 
-The implementation is PR #3436. Verification passes 18/18 add-batch tests, 14/14 claim-session RPC tests and 65/65 task/v1 tests, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock, active-holder decomposition, zero-dispatch duplicate recovery, holder progress/block/review preservation, early-refusal sequence safety and peer-rollback isolation in normal and reversed delivery order. The full workspace build passes. Architecture is 45/45.
+The implementation is PR #3436. Verification passes 18/18 add-batch tests, 14/14 claim-session RPC tests and 66/66 task/v1 tests, including original-timestamp and expired-applied recovery, keyless restart refusal, real Nexus-signed owner-scoped take-over, T15508 lead refusal, typed stale releases, orphan recovery, non-holder block/unblock refusal, dependency-free unblock, active-holder decomposition, zero-dispatch duplicate recovery, holder progress/block/review preservation, early-refusal sequence safety and peer-rollback isolation in normal and reversed delivery order. The full workspace build passes. Architecture is 45/45.
 
 Independent AgentMBX and CLEO security verdicts remain pending. Four-harness adversarial proof passes on Claude Code, OpenCode, Codex and Kimi; a real two-host cloud/edge run remains open.
