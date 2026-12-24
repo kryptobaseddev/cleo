@@ -488,9 +488,7 @@ export async function readLeadCrashCheckpoint(
             note: `cleo show ${stored.taskId} --recent-notes 1 --field /data/task/notePage`,
           }
         : {}),
-      ...(stored.transfer && !previous
-        ? { previous: `${CHECKPOINT_READ} --cursor previous` }
-        : {}),
+      ...(stored.transfer && !previous ? { previous: `${CHECKPOINT_READ} --cursor previous` } : {}),
     },
     ageMinutes,
     ageText: `the last checkpoint was ${ageMinutes} minutes old`,
@@ -802,7 +800,9 @@ function itemsChanged(
   return (
     differs('tasks', stored.tasks, facts.tasks, (task) => `${task.id} ${task.sessionId}`) ||
     (notes &&
-      stored.tasks.some((task, i) => !sameNote(task.latestNote, facts.tasks[i]?.latestNote ?? null))) ||
+      stored.tasks.some(
+        (task, i) => !sameNote(task.latestNote, facts.tasks[i]?.latestNote ?? null),
+      )) ||
     differs('prs', stored.prs, facts.prs, (pr) =>
       [pr.taskId, pr.number, pr.headSha, pr.state, pr.ciState].join(' '),
     ) ||
@@ -917,7 +917,8 @@ export async function refreshLeadCrashCheckpoint(
     if (heads) {
       next.openPrHeads = heads;
       next.omitted.openPrHeads = 0;
-    } else next.warnings.push('external PRs: probe failed; retained the previous checkpoint values');
+    } else
+      next.warnings.push('external PRs: probe failed; retained the previous checkpoint values');
     if (mail) {
       next.mail = mail;
       next.omitted.mail = 0;

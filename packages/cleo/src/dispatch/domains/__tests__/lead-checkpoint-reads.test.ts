@@ -213,7 +213,9 @@ describe('printed lead commands, through the built CLI (T15649)', () => {
     expect(status).not.toBe(0);
     expect(envelope).toMatchObject({ success: false, error: { codeName: 'E_SESSION_CONFLICT' } });
     const fix = envelope.error?.fix ?? '';
-    const commands = [...fix.matchAll(/'(cleo session [^']+)'/g)].map(([, command = '']) => command);
+    const commands = [...fix.matchAll(/'(cleo session [^']+)'/g)].map(
+      ([, command = '']) => command,
+    );
     expect(commands).toEqual([
       `cleo session resume ${first}`,
       `cleo session end --session ${first}`,
