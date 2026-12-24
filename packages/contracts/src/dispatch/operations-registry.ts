@@ -1741,6 +1741,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Store to read: project (default) or global, the synced main brain',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
