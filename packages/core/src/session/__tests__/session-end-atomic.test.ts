@@ -233,9 +233,9 @@ describe('session end (T15648)', () => {
       { text: 'HOLD the tag.', source: 'session-end', agent: 'lead' },
     ]);
     // The same session, resumed and ended again with the same note, adds nothing.
-    await sessionResume(root, SID);
-    agentmbx();
-    expect(await sessionEnd(root, note)).toMatchObject({ success: true });
+    expect((await sessionResume(root, SID)).success).toBe(true);
+    const again = await sessionEnd(root, note);
+    expect(again.success ? null : again.error).toBeNull();
     expect(await listLeadDirectives(root)).toHaveLength(2);
   });
 

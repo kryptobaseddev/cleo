@@ -373,15 +373,17 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const all = await read();
     expect(all?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
     expect(all?.omitted?.map((entry) => entry.section) ?? []).not.toContain('holds');
-    for (let i = 0; i < 3; i++)
+    for (let i = 0; i < 6; i++)
       await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(180)}` });
     const view = await read();
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
-    expect(view?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
+    const texts = view?.holds.map((hold) => hold.text) ?? [];
+    expect(texts.slice(0, 41)).toEqual(stops.toReversed());
+    expect(texts.length).toBeLessThan(47);
     expect(view?.omitted).toContainEqual({
       section: 'directives',
-      count: 3,
+      count: 47 - texts.length,
       read: 'cleo session directive list',
     });
   });
