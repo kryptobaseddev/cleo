@@ -1,7 +1,7 @@
 /** Recovery across the real CLI and local MCP dispatch after a later worker exits (T15503). */
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
@@ -15,7 +15,7 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
@@ -83,6 +83,40 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
       savedNextAction: 'Preserve both holds.\n' + 'Δ'.repeat(250) + ' Then verify the receipt.',
     };
     const { prNumber: number, revisionSha: head, receiptId } = leadHandoff;
+    const renderGitHub = (secondHead: string) => {
+      const nodes = [
+        { number, headRefOid: head },
+        { number: 318, headRefOid: secondHead },
+      ];
+      const repo = {
+        id: 'cold-repo',
+        p317: { number, state: 'OPEN' },
+        pullRequests: { nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } },
+      };
+      const link = (headRefOid: string) =>
+        JSON.stringify({
+          state: 'OPEN',
+          mergedAt: null,
+          headRefOid,
+          statusCheckRollup: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        });
+      writeFileSync(
+        join(root, 'gh'),
+        `#!/bin/sh
+case "$1 $2 $3" in
+  "pr view 317") echo '${link(head)}' ;;
+  "pr view 318") echo '${link(secondHead)}' ;;
+  "api graphql "*) echo '${JSON.stringify({ data: { repository: repo } })}' ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+    };
+    if (kind === 'linked') {
+      renderGitHub('b'.repeat(40));
+      vi.stubEnv('PATH', root + delimiter + process.env.PATH);
+    }
     const updatedAt = new Date().toISOString();
     const save = async (id: string, note?: string) => {
       const task: Task = {
@@ -102,7 +136,9 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     await save('T800');
     await save(
       'T802',
-      JSON.stringify({ openPRs: kind === 'pr' ? [{ number, head, receiptId }] : [] }),
+      kind === 'linked'
+        ? 'Separate release hold'
+        : JSON.stringify({ openPRs: kind === 'pr' ? [{ number, head, receiptId }] : [] }),
     );
     await save('T801', kind === 'pr' ? JSON.stringify({ leadHandoff }) : 'Earlier continuation');
     if (kind !== 'pr') await save('T803', 'Independent work');
@@ -122,12 +158,14 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
           };
     if (kind !== 'pr') {
       const writer = cli(['session', 'start', '--name', 'Writer', '--agent', 'writer']) as Session;
+      if (kind === 'linked') {
+        for (const pr of ['318', '317']) cli(['review', 'link', pr, '--task', 'T802'], writer.id);
+      }
       cli(
         [
           'update',
           'T801',
-          '--checkpoint-task',
-          'T803',
+          ...(kind === 'linked' ? ['--checkpoint-pr', '317'] : ['--checkpoint-task', 'T803']),
           '--note',
           leadHandoff.savedNextAction,
           ...leadHandoff.blockers.flatMap((hold) => ['--blocker', hold]),
@@ -160,7 +198,11 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     });
     const route = board.summary.projectAnchors.continuation?.latestNote?.lead;
     if (!route) throw Error('Startup omitted the passive lead read');
-    const direct = cli([...route.cli.split(' ').slice(1), '--no-mbx']);
+    const direct = cli([
+      ...route.cli.split(' ').slice(1),
+      '--no-mbx',
+      ...(kind === 'linked' ? ['--prs'] : []),
+    ]);
     const gateway = createGatewayHandler({
       handlers: new Map([['session', new SessionHandler()]]),
     });
@@ -178,6 +220,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,
+        ...(kind === 'linked' && { prs: true }),
         mbx: false,
         ...(compact && { compact: true }),
         ...(cursor && { cursor }),
@@ -188,6 +231,38 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     };
     const first = await read();
     const leadTransfer = { authorized: false, reason: expect.stringContaining('cannot assume') };
+    if (kind === 'linked') {
+      const captured = {
+        leadTransfer,
+        authority: 'evidence-only',
+        handoff: {
+          success: true,
+          data: {
+            prNumber: number,
+            revisionSha: head,
+            blockers: leadHandoff.blockers,
+            savedNextAction: leadHandoff.savedNextAction,
+          },
+        },
+        prCheck: { state: 'live', open: 2, savedQueue: 'matches' },
+      };
+      expect(direct).toMatchObject(captured);
+      expect(first).toMatchObject({ success: true, data: captured });
+      expect(first.data.roots[1].note).toContain('Separate release hold');
+      expect(first.data.leadTransfer.reviewHoldsOn).toContain('T802');
+      const compact = await read(undefined, true);
+      expect(compact.data).toMatchObject(captured);
+      expect(compact.data.roots[0].noteParts.suffix).toContain('headsDigest');
+      renderGitHub('c'.repeat(40));
+      const changed = {
+        leadTransfer,
+        handoff: { success: false },
+        prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
+      };
+      expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
+      expect(await read()).toMatchObject({ success: true, data: changed });
+      return;
+    }
     expect(first).toMatchObject({
       success: true,
       data: {
@@ -292,6 +367,12 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose') {
     releaseScratch(root);
   }
 }
+
+it.skipIf(process.platform === 'win32')(
+  'T15627 cold CLI and MCP detect a changed second PR after a linked checkpoint without a queue note',
+  () => checkRecovery('linked'),
+  90000,
+);
 
 it(
   'T15503 discovers the original checkpoint from a cold CLI and rechecks it through MCP',

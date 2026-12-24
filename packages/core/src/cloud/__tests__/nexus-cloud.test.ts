@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -28,8 +29,16 @@ import {
 } from '../../store/dual-scope-db.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
-import { listReplicas, reconcileDue } from '../../store/sync/replica.js';
+import { GENESIS_CUT_KEY_PREFIX, GENESIS_PENDING_KEY_PREFIX } from '../../store/sync/genesis.js';
+import {
+  ensureGlobalReplica,
+  ensureProjectReplica,
+  listReplicas,
+  RECONCILE_DUE_KEY,
+  reconcileDue,
+} from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
+import { putSyncMeta } from '../../store/sync/schema.js';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
@@ -835,6 +844,216 @@ describe('cloud status (E3, §4.4)', () => {
     }
   }
 
+  // Bind real scratch replicas in the test home so that local and server ids
+  // can be varied independently. Never push, pull, or open the user's stores.
+  async function readyStores(
+    disabled?: 'capture' | 'seal' | 'push' | 'pull' | 'pending' | 'missing' | 'reconcile',
+  ) {
+    await signIn();
+    linkProject();
+    const registry = new ReplicaRegistry(join(home, 'fixture-registry.json'), getStableDeviceId());
+    const schemaRoot = join(import.meta.dirname, '../../../migrations/sync-journal');
+    async function prepare(scope: 'project' | 'global') {
+      const dbPath = join(scope === 'project' ? join(projectRoot, '.cleo') : home, 'cleo.db');
+      const db = getDualScopeNativeDb(await openDualScopeDbAtPath(scope, dbPath));
+      try {
+        const bind = scope === 'project' ? ensureProjectReplica : ensureGlobalReplica;
+        const { replicaId } = bind(db, { mode: 'test', registry, schemaRoot, dbPath });
+        const omit = scope === 'project' ? disabled : undefined;
+        if (omit === 'reconcile')
+          putSyncMeta(
+            db,
+            RECONCILE_DUE_KEY,
+            JSON.stringify({ from: REPLICA, to: replicaId, scope, at: NOW }),
+            NOW,
+          );
+        setCaptureEnabled(db, scope, omit !== 'capture', { schemaRoot });
+        for (const flag of ['seal', 'push', 'pull'] as const)
+          setSyncFlag(db, `sync.${flag}`, omit !== flag, { schemaRoot, allowUnreleased: true });
+        const stream = scope === 'project' ? `project:${PROJECT_ID}` : `home:${USER}`;
+        if (omit !== 'missing') putSyncMeta(db, GENESIS_CUT_KEY_PREFIX + stream, '0', NOW);
+        if (omit === 'pending') putSyncMeta(db, GENESIS_PENDING_KEY_PREFIX + stream, '0', NOW);
+        return replicaId;
+      } finally {
+        _resetDualScopeDbCache(scope);
+      }
+    }
+    const project = await prepare('project');
+    const global = await prepare('global');
+    return {
+      status: {
+        ...remote,
+        stream: { ...remote.stream, headCheckpointId: 'checkpoint-1' },
+        replica: { ...remote.replica, replicaId: project },
+      },
+      homeRow: { replicaId: global, deviceId: DEVICE, lastSyncAt: null },
+    };
+  }
+
+  const homeHead = { streamId: `home:${USER}`, headSeq: 1 };
+  it.each([
+    'capture',
+    'seal',
+    'push',
+    'pull',
+    'missing',
+    'pending',
+  ] as const)('T15624 blocks only project replication for %s with an attached, ready home', async (disabled) => {
+    const { status, homeRow } = await readyStores(disabled);
+    const server = mockServer({
+      '/v1/status': () => ok(status),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+    });
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.verdict).toBe('ok');
+    expect(result.summary.replicationReady).toEqual({ project: false, global: true });
+    const reason =
+      disabled === 'missing' || disabled === 'pending'
+        ? `genesis-${disabled}`
+        : `${disabled}-disabled`;
+    expect(result.summary.replicationReasons).toEqual({ project: [reason], global: [] });
+    expect(result.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'W_NEXUS_REPLICATION_NOT_READY',
+        message: expect.stringContaining('project'),
+      }),
+    );
+  });
+
+  it('T15624 accepts confirmed cut zero before the first sync and rejects foreign attachments', async () => {
+    const { status, homeRow } = await readyStores();
+    const rows = [homeRow];
+    const server = mockServer({
+      '/v1/status': () => ok(status),
+      '/v1/account/home/replicas': () => ok({ replicas: rows, stream: homeHead }),
+    });
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.summary.replicationReady).toEqual({ project: true, global: true });
+    expect(result.summary.replicationReasons).toEqual({ project: [], global: [] });
+    expect(result.summary.lastSyncAt).toBeNull();
+    expect(result.warnings.map((w) => w.code)).not.toContain('W_NEXUS_REPLICATION_NOT_READY');
+    rows.push({ ...homeRow, replicaId: OTHER_GLOBAL_REPLICA });
+    const duplicate = await getNexusCloudStatus(opts(server.fetch));
+    expect(duplicate.summary.replicationReady).toEqual({ project: true, global: false });
+    expect(duplicate.summary.replicationReasons.global).toEqual(['attachment-ambiguous']);
+    expect(duplicate.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'W_NEXUS_REPLICATION_NOT_READY',
+        message: expect.stringContaining('global'),
+      }),
+    );
+    rows.shift();
+    status.replica.replicaId = REPLICA;
+    const other = await getNexusCloudStatus(opts(server.fetch));
+    expect(other.summary.replicationReasons).toEqual({
+      project: ['replica-mismatch'],
+      global: ['replica-mismatch'],
+    });
+    expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+
+  it('T15624 checks server genesis after a reset and handles a sequence-zero checkpoint', async () => {
+    const { status, homeRow } = await readyStores();
+    const read = (
+      stream: typeof remote.stream | typeof status.stream | null,
+      homeStream: (typeof homeHead & { headCheckpointId?: string | null }) | null,
+    ) =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok({ ...status, stream }),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeStream }),
+          }).fetch,
+        ),
+      );
+    const missing = await read(null, null);
+    expect(missing.summary.replicationReasons).toEqual({
+      project: ['genesis-missing'],
+      global: ['genesis-unverified'],
+    });
+    const reset = await read(remote.stream, { ...homeHead, headCheckpointId: null });
+    expect(reset.summary.replicationReasons).toEqual({
+      project: ['genesis-missing'],
+      global: ['genesis-missing'],
+    });
+    const zero = await read({ ...remote.stream, headSeq: 0 }, { ...homeHead, headSeq: 0 });
+    expect(zero.summary.replicationReady).toEqual({ project: false, global: false });
+    const confirmed = await read(
+      { ...status.stream, headSeq: 0 },
+      { ...homeHead, headSeq: 0, headCheckpointId: 'checkpoint-2' },
+    );
+    expect(confirmed.summary.replicationReady).toEqual({ project: true, global: true });
+  });
+
+  it('T15624 a pending reconcile blocks the rebound project alone', async () => {
+    const { status, homeRow } = await readyStores('reconcile');
+    const result = await getNexusCloudStatus(
+      opts(
+        mockServer({
+          '/v1/status': () => ok(status),
+          '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+        }).fetch,
+      ),
+    );
+    expect(result.summary.replicationReasons).toEqual({
+      project: ['reconcile-pending'],
+      global: [],
+    });
+  });
+
+  it('T15624 reports effective kill switches without changing the saved settings', async () => {
+    const { status, homeRow } = await readyStores();
+    const server = mockServer({
+      '/v1/status': () => ok(status),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+    });
+    for (const flag of ['capture', 'seal', 'push', 'pull'] as const) {
+      const name = `CLEO_SYNC_${flag.toUpperCase()}`;
+      vi.stubEnv(name, '0');
+      const result = await getNexusCloudStatus(opts(server.fetch));
+      expect(result.summary.sync?.projectFlags?.[flag]).toBe(true);
+      expect(result.summary.sync?.globalFlags?.[flag]).toBe(true);
+      const reasons = [`${flag}-suppressed`];
+      expect(result.summary.replicationReasons).toEqual({ project: reasons, global: reasons });
+      vi.stubEnv(name, undefined);
+    }
+  });
+
+  it('T15624 Axiom has a healthy connection with all project switches off and no home attachment', async () => {
+    const { status } = await readyStores('missing');
+    await configureSync('project', false);
+    const server = mockServer({
+      '/v1/status': () =>
+        ok({ ...status, stream: { ...status.stream, headSeq: 0, headCheckpointId: null } }),
+      '/v1/account/home/replicas': () => ok({ replicas: [] }),
+    });
+    const result = await getNexusCloudStatus(opts(server.fetch));
+    expect(result.verdict).toBe('ok');
+    expect(result.summary).toMatchObject({
+      linked: true,
+      replicaAttached: true,
+      headSeq: 0,
+      lastSyncAt: null,
+      replicationReady: { project: false, global: false },
+      replicationReasons: {
+        project: [
+          'capture-disabled',
+          'seal-disabled',
+          'push-disabled',
+          'pull-disabled',
+          'genesis-missing',
+        ],
+        global: ['not-attached'],
+      },
+    });
+    expect(result.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'W_NEXUS_REPLICATION_NOT_READY',
+        message: expect.stringMatching(/project.*global/),
+      }),
+    );
+  });
+
   it('T15565 keeps local sync flags separate from connection and last sync across scopes', async () => {
     linkProject();
     bindReplica();
@@ -851,6 +1070,8 @@ describe('cloud status (E3, §4.4)', () => {
       globalFlags: { capture: true, seal: true, push: true, pull: true, strict: false },
     };
     const signedOut = await getNexusCloudStatus(opts(server.fetch));
+    expect(signedOut.summary.replicationReady).toEqual({ project: false, global: false });
+    expect(signedOut.summary.replicationReasons.global).toContain('attachment-unknown');
     expect(signedOut.summary.sync).toEqual({
       ...flags,
       globalAttached: null,
@@ -871,6 +1092,7 @@ describe('cloud status (E3, §4.4)', () => {
       1,
     );
     const other = await getNexusCloudStatus(opts(server.fetch, { projectId: REMOTE_PROJECT_ID }));
+    expect(other.summary.replicationReasons.project).toContain('store-unavailable');
     expect(other.summary.sync).toMatchObject({
       projectFlags: null,
       globalFlags: flags.globalFlags,

@@ -32,11 +32,10 @@ const actionFields = {
   blockers: z.array(nonblank),
   savedNextAction: nonblank,
 };
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const continuationNote = z.object({
-  queueDigest: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
+  queueDigest: digest.optional(),
+  headsDigest: digest.optional(),
   leadHandoff: z.union([
     z
       .object({
@@ -180,11 +179,13 @@ async function linkedSource(
   )
     return refuse?.(`The receipt on ${link.taskId} has an invalid head, identifier or CI state.`);
 
+  let declaredQueue = false;
   // A declared queue, including an empty one, has veto power. A stale or
   // ambiguous snapshot cannot be replaced with the first matching PR.
   for (const id of ids) {
     const value = noteValue(notes.get(id));
     if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
+    declaredQueue = true;
     if (id !== link.taskId)
       return refuse?.(`The queue is on ${id} but the link is on ${link.taskId}.`);
     const queue = queueNote.safeParse(value);
@@ -215,6 +216,7 @@ async function linkedSource(
         link.ciState,
       ]),
     ciState: link.ciState,
+    declaredQueue,
   };
 }
 
@@ -287,7 +289,11 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
   return undefined;
 }
 
-/** Prepare an ordinary task note from project evidence. No write or network. */
+/**
+ * Prepare a checkpoint without writing. Only an explicit PR checkpoint with
+ * no declared queue attempts a bounded read of the repository's open heads.
+ * Saving the local evidence still works offline.
+ */
 export async function linkedCheckpointNote(
   projectRoot: string,
   continuation: string,
@@ -341,16 +347,38 @@ export async function linkedCheckpointNote(
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
+  const queueDigest = source.digest(leadHandoff);
+  // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
+  // An explicit queue keeps its existing veto and costs no additional read.
+  if (!source.declaredQueue) {
+    const live = await readLeadPrHeads(projectRoot);
+    if (live) {
+      if (
+        !live.nodes.some(
+          (row) => row.number === checkpointPr && row.headRefOid === leadHandoff.revisionSha,
+        )
+      )
+        return refuse?.('The linked revision is no longer open. Refresh the PR link.');
+      const complete = encodeCheckpoint(leadHandoff, queueDigest, headsDigest(queueDigest, live));
+      if (complete) return complete;
+    }
+  }
+  // If the optional comparison would displace instructions or holds, keep
+  // the complete local checkpoint and let the comparison remain unknown.
   return (
-    encodeCheckpoint(leadHandoff, source.digest(leadHandoff)) ??
+    encodeCheckpoint(leadHandoff, queueDigest) ??
     refuse?.(
       `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
     )
   );
 }
 
-function encodeCheckpoint(leadHandoff: ResumeLeadCheckpoint, queueDigest: string) {
-  const note = JSON.stringify({ leadHandoff, queueDigest });
+function encodeCheckpoint(
+  leadHandoff: ResumeLeadCheckpoint,
+  queueDigest: string,
+  headsDigest?: string,
+) {
+  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest });
   // Bound writes independently of the reader's optional lossless projection.
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
@@ -413,11 +441,16 @@ async function readCheckpointSource(
       lead === continuation &&
       source &&
       source.identity.sourceTaskIds[1] === queue &&
+      !(source.declaredQueue && parsed.data.headsDigest) &&
       source.digest(saved) === parsed.data.queueDigest &&
       saved.receiptId === source.identity.receiptId &&
       saved.revisionSha === source.identity.revisionSha
-    )
-      return engineSuccess(saved);
+    ) {
+      // An automatic listing verifies revisions, never instructions in a prose root.
+      return source.declaredQueue
+        ? engineSuccess(saved)
+        : { ...engineSuccess(saved), unboundQueue: queue };
+    }
     // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
     return engineError('E_VALIDATION', 'Checkpoint source changed.', {
       fix: 'Recheck the queue and PR link before saving a new action.',
@@ -655,10 +688,18 @@ export async function readLeadPrHeads(
   }
 }
 
-/** Compare one unambiguous structured queue among the visible roots. Never parse PRs from prose. */
+type LiveHeads = NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>;
+
+/** Bind the sorted complete listing to this repository and this exact checkpoint. */
+function headsDigest(checkpoint: string, live: LiveHeads) {
+  return hash('sha256', JSON.stringify([checkpoint, live.id, live.nodes]), 'hex');
+}
+
+/** Compare either a declared queue or a verified checkpoint's saved listing. */
 export function compareLeadQueue(
   notes: ReadonlyMap<string, string>,
-  live: NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>,
+  live: LiveHeads,
+  verifiedContinuation?: string,
 ): 'unknown' | 'differs' | 'matches' {
   let saved: z.infer<typeof queueNote> | undefined;
   for (const note of notes.values()) {
@@ -668,7 +709,15 @@ export function compareLeadQueue(
     if (saved || !parsed.success) return 'unknown';
     saved = parsed.data;
   }
-  if (!saved) return 'unknown';
+  if (!saved) {
+    if (!verifiedContinuation) return 'unknown';
+    const checkpoint = continuationNote.safeParse(noteValue(notes.get(verifiedContinuation)));
+    if (!checkpoint.success || !checkpoint.data.queueDigest || !checkpoint.data.headsDigest)
+      return 'unknown';
+    return headsDigest(checkpoint.data.queueDigest, live) === checkpoint.data.headsDigest
+      ? 'matches'
+      : 'differs';
+  }
   const heads = new Map(saved.openPRs.map((pr) => [pr.number, pr.head]));
   if (heads.size !== saved.openPRs.length) return 'unknown';
   return heads.size === live.nodes.length &&

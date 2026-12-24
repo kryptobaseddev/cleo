@@ -1067,13 +1067,16 @@ export async function readResumeLead(
     const page = pages.get(task.id);
     notes.set(task.id, page?.note ?? '');
   }
-  if (live && prCheck.state === 'live') prCheck.savedQueue = compareLeadQueue(notes, live);
   const { unboundQueue, ...typed } = await readLeadHandoff(
     continuation,
     notes,
     projectRoot,
     a.sha256,
   );
+  if (live && prCheck.state === 'live') {
+    const verified = typed.success && !('kind' in typed.data);
+    prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
+  }
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
@@ -1226,7 +1229,8 @@ export async function readResumeLead(
       (prefix === '{"leadHandoff":' ||
         (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
       suffix &&
-      ((compact && suffix === '}') || /^,"queueDigest":"[a-f0-9]{64}"\}$/.test(suffix)) &&
+      ((compact && suffix === '}') ||
+        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?\}$/.test(suffix)) &&
       !more.length
     ) {
       const shared = [
