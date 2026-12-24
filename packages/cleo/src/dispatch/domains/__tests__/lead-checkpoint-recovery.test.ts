@@ -16,7 +16,7 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip' | 'wait') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
@@ -95,6 +95,94 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
       }),
     );
     writeFileSync(join(dir, 'project-info.json'), JSON.stringify({ projectId }));
+    const binary = join(root, 'agentmbx');
+    const observation = {
+      key: projectId,
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'fixture-lead',
+        host: 'fixture',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: 'lead-session' },
+      },
+    };
+    writeFileSync(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+      { mode: 0o700 },
+    );
+    if (kind === 'wait') {
+      const native = { CLAUDE_CODE_SESSION_ID: 'lead-session' };
+      const session = cli(
+        ['session', 'start', '--agent', 'fixture-lead'],
+        undefined,
+        undefined,
+        native,
+      ) as Session;
+      const hook = spawnSync(
+        process.execPath,
+        [
+          resolve(import.meta.dirname, '../../../../bin/cleo.js'),
+          'hook',
+          'ask-enforce',
+          '--provider',
+          'claude-code',
+        ],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 30000,
+          env: {
+            ...native,
+            PATH: process.env.PATH,
+            HOME: home,
+            CLEO_HOME: home,
+            CLEO_AGENTMBX_DISABLE: '1',
+            CLEO_DISABLE_AUTO_SYNC: '1',
+            CLEO_DAEMON_DISABLE: '1',
+            CLEO_STEWARD_UNIT_DISABLE: '1',
+            CLEO_WARM: '0',
+            CLEO_SESSION_ID: session.id,
+          },
+          input: JSON.stringify({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'AskUserQuestion',
+            session_id: 'lead-session',
+            tool_use_id: 'first-private-id',
+          }),
+        },
+      );
+      expect(hook.status, hook.stderr).toBe(0);
+      const board = cli(['session', 'board', '--lead'], undefined, undefined, {
+        CLEO_AGENTMBX_BIN: binary,
+        CLEO_AGENTMBX_DISABLE: '0',
+      });
+      expect(board).toMatchObject({
+        ownerWait: {
+          state: 'unknown',
+          reason: 'unverified-start',
+          since: expect.any(String),
+          provider: 'claude-code',
+          sessionId: session.id,
+        },
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      expect(JSON.stringify(board)).not.toContain('first-private-id');
+      return;
+    }
+
     const leadHandoff = {
       sourceTaskIds: ['T801', 'T802'],
       prNumber: 317,
@@ -509,33 +597,6 @@ esac
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
-    const binary = join(root, 'agentmbx');
-    const observation = {
-      key: projectId,
-      state: 'live',
-      epoch: 1,
-      evidence: null,
-      head: {
-        agent: 'fixture-lead',
-        host: 'fixture',
-        kind: 'owner',
-        authority: 'owner',
-        exp: '2099-01-01T00:00:00.000Z',
-      },
-      liveness: {
-        scope: 'native',
-        state: 'active',
-        authoritative: true,
-        heartbeat_age_s: 1,
-        stale_after_s: 600,
-        session: { cli: 'claude', session_id: 'lead-session' },
-      },
-    };
-    writeFileSync(
-      binary,
-      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
-      { mode: 0o700 },
-    );
     // T15646: the lead view is the same on the CLI and MCP, for any session that names it.
     const view = cli(['session', 'board', '--resume', '--no-mbx', '--no-prs']);
     expect(view).toMatchObject({
@@ -834,6 +895,12 @@ esac
     releaseScratch(root);
   }
 }
+
+it.skipIf(process.platform === 'win32')(
+  'T15699 recovers a first native ask during a mailbox fault in a clean CLI without a checkpoint',
+  () => checkRecovery('wait'),
+  90000,
+);
 
 it.skipIf(process.platform === 'win32')(
   'T15627 T15637 cold CLI, hooks and MCP retain session holds and detect a changed second PR after a linked checkpoint without a queue note',

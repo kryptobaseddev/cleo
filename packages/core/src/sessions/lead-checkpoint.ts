@@ -26,6 +26,7 @@ import {
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
+import type { WaitSeat } from './resume-lead.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
 export const LEAD_CHECKPOINT_KEY = 'lead_checkpoint';
@@ -340,7 +341,7 @@ export async function readLeadCrashCheckpoint(
   projectRoot: string,
   nowMs = Date.now(),
   previous = false,
-  waitSeat?: string | null,
+  waitSeat?: WaitSeat | null,
 ) {
   const accessor = await getTaskAccessor(projectRoot);
   const stored = parseCheckpoint(
@@ -396,7 +397,11 @@ export async function readLeadCrashCheckpoint(
 }
 
 /** Why the calling session is not the verified project lead, or `null` when it is. */
-async function whyNotLead(projectRoot: string, session: Session, capture?: (seat: string) => void) {
+async function whyNotLead(
+  projectRoot: string,
+  session: Session,
+  capture?: (seat: WaitSeat) => void,
+) {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session))
     return `it is a child of session ${session.parentSessionId || session.spawnedBySessionId}`;
@@ -450,7 +455,7 @@ export async function isLeadSession(projectRoot: string, session: Session): Prom
 
 /** Distinguish missing evidence from a rejected actor for passive wait records only. */
 export async function classifyLeadSession(projectRoot: string, session: Session) {
-  let waitSeat: string | undefined;
+  let waitSeat: WaitSeat | undefined;
   const reason = await whyNotLead(projectRoot, session, (seat) => {
     waitSeat = seat;
   });

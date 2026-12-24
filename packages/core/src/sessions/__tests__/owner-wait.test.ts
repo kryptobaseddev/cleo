@@ -184,6 +184,51 @@ describe('T15699 owner wait lifecycle', () => {
     });
   });
 
+  it.each([
+    true,
+    false,
+  ])('recovers a first ask during an outage, earlier session answered = %s', async (earlier) => {
+    if (earlier) {
+      await recordOwnerWait(root, env, start);
+      await recordOwnerWait(root, env, { ...start, phase: 'returned' });
+      expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'returned' });
+    }
+    const nextId = 'ses_20261224123911_0f3613';
+    await seed({ id: nextId });
+    const nextEnv = { CLEO_SESSION_ID: nextId };
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    const live = seat();
+    seat.mockImplementation(() => {
+      throw new Error('AgentMBX timeout');
+    });
+    expect(await recordOwnerWait(root, nextEnv, start)).toBe(true);
+    expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
+    const saved = await readOwnerWait(root, nextId);
+    expect(saved).toMatchObject({
+      state: 'unknown',
+      reason: 'unverified-start',
+      sessionId: nextId,
+      since: expect.any(String),
+    });
+    await closeAllDatabases();
+    seat.mockReturnValue(async (...args) => {
+      const result = await live(...args);
+      return { ...result, stdout: result.stdout.replace('fixture-lead', 'another-harness') };
+    });
+    expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
+    seat.mockReturnValue(live);
+    expect(await readCurrentOwnerWait(root)).toEqual(saved);
+    expect(await recordOwnerWait(root, nextEnv, start)).toBe(false);
+    expect(await readCurrentOwnerWait(root)).toEqual(saved);
+    expect(await recordOwnerWait(root, nextEnv, { ...start, callId: 'next' })).toBe(true);
+    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'pending', sessionId: nextId });
+    seat.mockReturnValue(async (...args) => {
+      const result = await live(...args);
+      return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), epoch: 2 }) };
+    });
+    expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
+  });
+
   it('does not replay a previous answer when the next native start cannot reach the seat', async () => {
     await recordOwnerWait(root, env, start);
     await recordOwnerWait(root, env, { ...start, phase: 'returned' });

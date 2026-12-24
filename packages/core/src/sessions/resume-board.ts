@@ -85,6 +85,7 @@ import {
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
+import type { WaitSeat } from './resume-lead.js';
 import type { LeadHoldSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
@@ -909,7 +910,7 @@ async function readLeadWithWait(
   prs: boolean,
   compact: boolean,
   refresh = false,
-  previousObservation?: string | null,
+  previousObservation?: WaitSeat | null,
 ) {
   const read = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   const { board } = read;
@@ -2162,7 +2163,7 @@ export async function computeLeadContinuity(
 async function readLeadCheckpointAge(
   projectRoot: string,
   nowMs: number,
-  waitSeat: string | null = null,
+  waitSeat: WaitSeat | null = null,
 ): Promise<ResumeSummary['leadCheckpoint']> {
   const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
     'lead_checkpoint',

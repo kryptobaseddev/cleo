@@ -13,6 +13,7 @@ import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession, isSessionProvenGone, resolveBoundSession } from '../store/session-store.js';
 import { classifyLeadSession } from './lead-checkpoint.js';
+import type { WaitSeat } from './resume-lead.js';
 
 const phase = z.enum(['pending', 'returned', 'interrupted', 'failed']);
 const provider = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
@@ -27,6 +28,7 @@ const call = z
   })
   .strict();
 const entries = z.array(call);
+const selection = z.object({ sessionId: z.string().min(1), lease: z.string().nullable() });
 
 function waitKey(projectId: string, sessionId: string) {
   return 'owner_wait:' + hash('sha256', JSON.stringify([projectId, sessionId]));
@@ -86,6 +88,10 @@ export async function recordOwnerWait(
     return false;
   const proof = event.phase === 'pending' ? await classifyLeadSession(root, session) : undefined;
   if (proof === 'rejected') return false;
+  const native =
+    proof === 'unverified'
+      ? await (await import('./resume-lead.js')).callerWaitIdentity(projectId)
+      : proof?.waitSeat.native;
 
   const generation = session.resumeCount ?? 0;
   const accessor = await getTaskAccessor(root);
@@ -106,8 +112,14 @@ export async function recordOwnerWait(
     // an older tool must never clear the marker of a newer pending question.
     const persist = async () => {
       await tx.setMetaValue(key, items);
-      if (proof && proof !== 'unverified')
-        await tx.setMetaValue('owner_wait_seat:' + proof.waitSeat, session.id);
+      // Even the first ask during a mailbox outage supersedes an earlier
+      // answer in another CLEO session of this harness. Only a verified
+      // reader can select it, and missing lease evidence stays unknown.
+      if (native && proof)
+        await tx.setMetaValue('owner_wait_native:' + native, {
+          sessionId: session.id,
+          lease: proof === 'unverified' ? null : proof.waitSeat.lease,
+        });
       if (event.provider === 'claude-code')
         updatePromptMarker(
           env,
@@ -172,7 +184,7 @@ export async function recordOwnerWait(
 /** Select by the live native seat. The checkpoint writer may have been replaced.
  * A null seat means verification was skipped or failed. Never retry it implicitly.
  */
-export async function readCurrentOwnerWait(root: string, seat?: string | null) {
+export async function readCurrentOwnerWait(root: string, seat?: WaitSeat | null) {
   try {
     if (seat === undefined) {
       const { observeLeadSeat } = await import('./resume-lead.js');
@@ -180,9 +192,19 @@ export async function readCurrentOwnerWait(root: string, seat?: string | null) {
         .waitSeat;
     }
     if (seat) {
-      const id = await (await getTaskAccessor(root)).getMetaValue<unknown>(
-        'owner_wait_seat:' + seat,
-      );
+      const accessor = await getTaskAccessor(root);
+      const latest = await accessor.getMetaValue<unknown>('owner_wait_native:' + seat.native);
+      if (latest != null) {
+        const found = selection.parse(latest);
+        if (found.lease === seat.lease) return await readOwnerWait(root, found.sessionId);
+        if (found.lease === null) {
+          const wait = await readOwnerWait(root, found.sessionId);
+          if ('reason' in wait && wait.reason === 'unverified-start') return wait;
+        }
+        return { state: 'unknown' } as const;
+      }
+      // A store from the earlier build has only the lease-bound pointer.
+      const id = await accessor.getMetaValue<unknown>('owner_wait_seat:' + seat.lease);
       if (typeof id === 'string') return await readOwnerWait(root, id);
     }
   } catch {
