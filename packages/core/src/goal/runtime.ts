@@ -315,7 +315,7 @@ function coreCleoReads(
 async function within<T>(work: Promise<T>, deadline: number): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<undefined>((done) => {
-    timer = setTimeout(() => done(undefined), deadline - Date.now());
+    timer = setTimeout(() => done(undefined), Math.max(1, deadline - Date.now()));
   });
   try {
     const result = await Promise.race([work, late]);

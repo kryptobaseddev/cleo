@@ -232,7 +232,7 @@ describe('goal tick in-process (T15563)', () => {
     const statements = Array.from(
       { length: 117 },
       (_, i) =>
-        `Keep directive ${i + 1} visible. ${'Verify the original source and the recorded outcome. '.repeat(10)}`,
+        `Keep directive ${i + 1} visible.${' Verify the original source and the recorded outcome.'.repeat(10)}`,
     );
     liveGoal('', statements);
     const copy = join(aux, 'rehearsal');
