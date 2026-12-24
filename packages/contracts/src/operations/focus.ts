@@ -50,9 +50,10 @@ export interface FocusShowParams {
   /** Task, Epic, or Saga ID to orient on (e.g. `T9973`, `T9831`). Required. */
   id: string;
   /**
-   * Return every note and skip the automatic token ceiling. `--full` sets it,
-   * and so does the compact lead view, so that no hold is cut before the view
-   * selects its notes.
+   * Return every note and skip the automatic token ceiling. Only a confirmed
+   * lead's `focus` sets it, with or without `--full`, so that no hold is cut
+   * before the compact view selects its notes. Any other session's `--full`
+   * leaves it unset.
    */
   allNotes?: boolean;
 }

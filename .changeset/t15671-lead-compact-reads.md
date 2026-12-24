@@ -30,4 +30,5 @@ their output.
   caller without a harness session id. A lead that starts a task stays the lead.
   If the check times out, the read
   uses the normal output and says so with `W_LEAD_SEAT_TIMEOUT` in
-  `meta.warnings`.
+  `meta.warnings`. If a session CLEO opened by itself blocks the lead,
+  `W_LEAD_SESSION_IMPLICIT` gives the commands that restore the lead view.

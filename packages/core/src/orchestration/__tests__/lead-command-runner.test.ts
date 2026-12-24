@@ -24,7 +24,7 @@ import { compactLeadRead } from '../../sessions/lead-read.js';
 import { observeLead } from '../../sessions/resume-lead.js';
 import { holdsLeadSeat, resetLeadSeats } from '../../sessions/terminal-identity.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
-import { bindTerminalToSession } from '../../store/session-store.js';
+import { bindTerminalToSession, IMPLICIT_SESSION_NOTE } from '../../store/session-store.js';
 import { startTask } from '../../task-work/index.js';
 import {
   checkLeadCommand,
@@ -281,6 +281,37 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       });
       await db.accessor.upsertSingleSession({ ...session, parentSessionId, agentHandle: 'leader' });
       expect(await asks()).toEqual({ held: true, calls: 1 });
+      // A session CLEO opened by itself blocks the seat, and the output says how to get it back.
+      const read = async () => {
+        drainWarnings();
+        return { ...(await asks()), warnings: drainWarnings() };
+      };
+      const implicit = { ...session, notes: [IMPLICIT_SESSION_NOTE] };
+      await db.accessor.upsertSingleSession(implicit);
+      const label = (message: string) => [
+        { code: 'W_LEAD_SESSION_IMPLICIT', message: expect.stringContaining(message) },
+      ];
+      const restart =
+        "If this is the lead, run 'cleo session end', then 'cleo session start --agent leader'.";
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: label(restart) });
+      // A cached answer is labelled too.
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(drainWarnings()).toEqual(label(restart));
+      // Someone who is not the lead sees no label.
+      state.liveness.session.session_id = 'other';
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: undefined });
+      state.liveness.session.session_id = 'holder';
+      // The lead's own session, started beside a live implicit one, is still blocked by it.
+      await db.accessor.upsertSingleSession({ ...implicit, id: parentSessionId });
+      const child = { ...session, parentSessionId };
+      await db.accessor.upsertSingleSession({ ...child, agentHandle: 'leader' });
+      expect(await read()).toEqual({
+        held: false,
+        calls: 1,
+        warnings: label(`If this is the lead, run 'cleo session end --session ${parentSessionId}'.`),
+      });
+      await db.accessor.upsertSingleSession({ ...child, agentHandle: 'worker-1' });
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: undefined });
       // No harness session id: nothing to match against the seat, so no call.
       vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
       expect(await asks()).toEqual({ held: false, calls: 0 });

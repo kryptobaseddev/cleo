@@ -54,8 +54,13 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
+import type { Session } from '@cleocode/contracts';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
-import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  getCleoStateDir,
+  readDeclaredProjectIdentity,
+} from '@cleocode/paths';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 
@@ -1443,7 +1448,10 @@ const LEAD_SEAT_TTL_MS = 60_000;
 const LEAD_SEAT_LIMIT_MS = 1500;
 
 /** Seat answers by caller ({@link holdsLeadSeat}). The warm CLI daemon serves many callers. */
-const leadSeats = new Map<string, { readonly held: boolean; readonly until: number }>();
+const leadSeats = new Map<
+  string,
+  { readonly held: boolean; readonly until: number; readonly notice: string | null }
+>();
 
 /** Forget every cached seat answer (tests). @internal */
 export function resetLeadSeats(): void {
@@ -1451,9 +1459,46 @@ export function resetLeadSeats(): void {
 }
 
 /**
+ * What to tell a caller AgentMBX names as the lead, but whose own session, live parent or
+ * harness owner is one CLEO started by itself. The seat is asked only after such a session
+ * is found, so no other caller pays for a second AgentMBX call.
+ *
+ * @param root - Project root.
+ * @param session - The caller's session, already refused by `isLeadSession`.
+ * @returns One line with the exact recovery commands, or `null` when this is not the cause.
+ */
+async function implicitSessionNotice(root: string, session: Session): Promise<string | null> {
+  const store = await import('../store/session-store.js');
+  if (session.spawnedBySessionId) return null;
+  const own = store.isImplicitSession(session);
+  let other: Session | null = null;
+  if (session.parentSessionId && session.parentSessionId !== session.id) {
+    if (await store.hasLiveParent(session, root))
+      other = await store.getSession(session.parentSessionId, root);
+  } else if (!own) other = (await store.findHarnessOwner(root, session))?.session ?? null;
+  if (other && !store.isImplicitSession(other)) other = null;
+  if (!own && !other) return null;
+
+  const { observeLeadSeat } = await import('./resume-lead.js');
+  const { incumbent, held } = await observeLeadSeat(
+    root,
+    readDeclaredProjectIdentity(root)?.projectId ?? null,
+  );
+  const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
+  if (!held || !lead) return null;
+  const name = session.agentHandle || session.agentIdentifier;
+  // A session under another agent's name is a worker's, whatever its parent is.
+  if (!own && name && name !== lead) return null;
+  const fix = store.leadSessionFix({ other, restart: own || name !== lead, lead });
+  const why = own ? 'CLEO started this session' : `CLEO started session ${other?.id}`;
+  return `Normal output, not the lead view: ${why} by itself, and such a session blocks the lead seat. ${fix} If that releases your AgentMBX name, claim it again.`;
+}
+
+/**
  * Whether the calling terminal is the project's lead, by the shared
  * `isLeadSession` check. It selects the compact lead output and grants no
- * authority; an unconfirmed lead keeps the normal output.
+ * authority; an unconfirmed lead keeps the normal output. When only a session CLEO
+ * started by itself stands in the lead's way, a warning on that output names the way back.
  *
  * Every bound CLI read runs this, so it lives in a module those reads already
  * load: the shared check and its zod schemas load only for a harness session
@@ -1484,13 +1529,25 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
 
     const caller = JSON.stringify([root, sessionId, own, role, agent]);
     const known = leadSeats.get(caller);
-    if (known && known.until > Date.now()) return known.held;
+    const { pushWarning } = await import('../output.js');
+    const report = (notice: string | null) => {
+      if (notice)
+        pushWarning({
+          // @sync-invariant none:local-only the warning only explains the normal output; nothing is rejected
+          code: 'W_LEAD_SESSION_IMPLICIT',
+          message: notice,
+        });
+    };
+    if (known && known.until > Date.now()) {
+      report(known.notice);
+      return known.held;
+    }
     const { isLeadSession } = await import('./lead-checkpoint.js');
     const asked = performance.now();
     const held = await isLeadSession(root, bound.session);
+    const notice = held ? null : await implicitSessionNotice(root, bound.session);
     // The check says no both when it refuses and when it ran out of time.
-    if (!held && performance.now() - asked >= LEAD_SEAT_LIMIT_MS) {
-      const { pushWarning } = await import('../output.js');
+    if (!held && !notice && performance.now() - asked >= LEAD_SEAT_LIMIT_MS) {
       pushWarning({
         // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
         code: 'W_LEAD_SEAT_TIMEOUT',
@@ -1501,7 +1558,8 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
       return false;
     }
     if (leadSeats.size >= LIVE_ANCHOR_MEMO_MAX) leadSeats.clear();
-    leadSeats.set(caller, { held, until: Date.now() + LEAD_SEAT_TTL_MS });
+    leadSeats.set(caller, { held, until: Date.now() + LEAD_SEAT_TTL_MS, notice });
+    report(notice);
     return held;
   } catch {
     return false;

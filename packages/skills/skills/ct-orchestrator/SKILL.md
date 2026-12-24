@@ -109,7 +109,10 @@ them: `cleo show <id> --holds --field /data/task/notePage` prints them all in fu
 A lead's `show` prints each criterion CLEO recognises as a hold and five others;
 `moreAcceptance` counts the rest and names the `--full` command. In these views
 `_withheld` names prose fields and sums the others under `*`. A lead keeps them after `cleo start` and in a task worktree,
-but only in a session it opened with `cleo session start`: one CLEO opened by itself never leads.
+but only in a session it opened with `cleo session start`. A first `cleo start` makes CLEO open a
+session by itself, which never leads: run `cleo session end`, then `cleo session start --agent <lead>`.
+Starting without ending it first does not help. `W_LEAD_SESSION_IMPLICIT` names the commands to run.
+Ending a session also releases the AgentMBX name it holds, so claim yours again afterwards.
 `CLEO_AGENT_ROLE=worker` turns them off.
 
 For a retained Orca attempt, copy its exact `workers[].recordId` from
