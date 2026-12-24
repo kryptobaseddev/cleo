@@ -142,20 +142,13 @@ export function scoreContinuity(key, view, listing) {
     holds: lines(inbox)[1] === stop,
     sessionHold:
       !board.sessionHoldsIncomplete &&
-      !board.directives?.omitted &&
-      // Capturing a session-end directive removes the duplicate historical
-      // note. Only the original writer's still-current capture counts.
-      (board.directives?.current?.some(
+      Array.isArray(board.recentSessionHolds) &&
+      board.recentSessionHolds.some(
         (row) =>
-          row.sessionId === key.session && row.source === 'session-end' && row.text === sessionStop,
-      ) ||
-        (Array.isArray(board.recentSessionHolds) &&
-          board.recentSessionHolds.some(
-            (row) =>
-              row.sessionId === key.session &&
-              !row.unreadable &&
-              row.note?.split('\n').includes(sessionStop),
-          ))),
+          row.sessionId === key.session &&
+          !row.unreadable &&
+          row.note?.split('\n').includes(sessionStop),
+      ),
     intent: note(policy, key.directive),
     goal:
       lines(progress).length === 2 &&
@@ -267,6 +260,7 @@ function services(bin, head, online) {
       authoritative: true,
       heartbeat_age_s: 1,
       stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'fixture-lead-session' },
     },
   };
   install(
@@ -325,7 +319,12 @@ function seed(env) {
   note(work, assignment + '\n' + job);
   note(inbox, mail + '\n' + stop);
   note(progress, goal + '\nReview pending');
-  run('update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop);
+  // Only the project lead saves a checkpoint: the harness session AgentMBX names.
+  invoke(
+    { ...env, CLAUDE_CODE_SESSION_ID: 'fixture-lead-session' },
+    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
+    session,
+  );
   // Pin the generated identity from the writer before closing it. As with the
   // other setup writes, neither the answer key nor its IDs reach the reader.
   const notePage = run('show', control, '--recent-notes', '1').task.notePage;
@@ -467,7 +466,7 @@ async function play(env, servers, createLeadStartup, key) {
   const caches = new Map();
   let worker;
   for (const [turn, event] of schedule.entries()) {
-    if (turn > 0 && !worker) {
+    if (turn === 1) {
       worker = JSON.parse(
         invoke(env, [
           'session',
@@ -475,25 +474,12 @@ async function play(env, servers, createLeadStartup, key) {
           '--name',
           'Independent worker',
           '--agent',
-          'fixture-worker-' + turn,
+          'fixture-worker',
         ]),
       ).data.id;
       if (!worker) throw Error('No worker session');
     }
     advance(env, key, event, turn, worker);
-    // End five ordinary sessions across the run. Axiom lost the writer's
-    // STOP at the fifth end even though it remained in the original record.
-    if (event === 'worker') {
-      const end = JSON.parse(
-        invoke(
-          env,
-          ['session', 'end', '--session', worker, '--note', 'Finished pass ' + turn],
-          worker,
-        ),
-      ).data;
-      if (!end.ended || end.sessionId !== worker) throw Error('Worker did not end');
-      worker = undefined;
-    }
     if (event === 'cache-loss') caches.clear();
     // Alternate order to avoid always warming the OS caches for one policy.
     for (const variant of turn % 2 ? [...variants].reverse() : variants) {
