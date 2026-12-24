@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MailboxReleasePort } from '../../sessions/session-end-release.js';
 
 const fault = vi.hoisted(() => ({
-  decisions: false,
+  decisions: null as Error | null,
   /** Which read-back (1 = saved copy, 2 = commit) returns other bytes. */
   readBack: 0,
   reads: 0,
@@ -22,7 +22,7 @@ vi.mock('../../sessions/decisions.js', async (original) => {
   return {
     ...real,
     getDecisionLog: (...args: Parameters<typeof real.getDecisionLog>) => {
-      if (fault.decisions) throw new Error('decision log unreadable');
+      if (fault.decisions) throw fault.decisions;
       return real.getDecisionLog(...args);
     },
   };
@@ -59,6 +59,7 @@ import { registerBackgroundJob } from '../../sessions/background-jobs.js';
 import { getHandoff } from '../../sessions/handoff.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
 import { sessionEnd, sessionResume } from '../engine-ops.js';
 
@@ -106,7 +107,7 @@ function freshProcess() {
 }
 
 beforeEach(async () => {
-  Object.assign(fault, { decisions: false, readBack: 0, reads: 0, seat: false, mbx: null });
+  Object.assign(fault, { decisions: null, readBack: 0, reads: 0, seat: false, mbx: null });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
   mkdirSync(join(root, '.git'));
@@ -195,7 +196,11 @@ describe('session end (T15648)', () => {
   });
 
   const faults: [step: string, inject: () => void, clear: () => void][] = [
-    ['prepare', () => (fault.decisions = true), () => (fault.decisions = false)],
+    [
+      'prepare',
+      () => (fault.decisions = new Error('decision log unreadable')),
+      () => (fault.decisions = null),
+    ],
     [
       'save',
       () =>
@@ -244,6 +249,20 @@ describe('session end (T15648)', () => {
       data: { ended: true, claimsReleased: ['T001'] },
     });
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
+  });
+
+  it('names the step on a typed store refusal, keeping its code and fix', async () => {
+    const refusal = new ExodusRunInProgressError(join(root, '.cleo', 'cleo.db'));
+    fault.decisions = refusal;
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: false,
+      error: {
+        code: refusal.codeName,
+        message: expect.stringContaining('failed at prepare'),
+        fix: refusal.fix,
+        details: { failedStep: 'prepare', ended: false },
+      },
+    });
   });
 
   it('never claims ended when the committed end cannot be read back', async () => {
