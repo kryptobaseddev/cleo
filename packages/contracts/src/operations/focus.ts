@@ -245,9 +245,9 @@ export interface FocusShowResult {
    */
   recentActivity?: FocusRecentCommit[];
   /**
-   * The newest five notes on the focused entity plus every older note that states a hold,
-   * oldest first (T15044, T15671); all with `allNotes`. The token ceiling can drop the
-   * ordinary ones, never a hold. Omitted when it has none. `--full` returns every note.
+   * The newest notes on the focused entity, oldest first (at most 5; T15044).
+   * Omitted when it has none. For the confirmed lead: every note that states a hold or a
+   * blocker, and every note with `--full` (T15671).
    */
   recentNotes?: string[];
   /**

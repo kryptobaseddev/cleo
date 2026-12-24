@@ -87,11 +87,24 @@ function fieldPointerNeedsFullData(fullData: unknown, projectedData: unknown): b
   );
 }
 
-/** Apply the lead default before pagination, only for direct CLI reads. */
-async function leadFullView(req: DispatchRequest, op: string): Promise<string | undefined> {
+/**
+ * Apply the lead default before pagination, only for direct CLI reads. For a
+ * lead's `focus --full` it only asks for every note, which the compact view names.
+ */
+async function leadFullView(
+  req: DispatchRequest,
+  op: string,
+  mode: ProjectionMode,
+): Promise<string | undefined> {
+  if (req.source !== 'cli' || !req.sessionId) return;
+  if (mode === 'full') {
+    if (op !== 'focus.show') return;
+    const { holdsLeadSeat } = await import('@cleocode/core/sessions/terminal-identity');
+    if (await holdsLeadSeat(getProjectRoot(), req.sessionId))
+      req.params = { ...req.params, allNotes: true };
+    return;
+  }
   if (
-    req.source !== 'cli' ||
-    !req.sessionId ||
     !allowsCompactProjection() ||
     getOutputMode() !== 'envelope' ||
     getSummaryMode()
@@ -164,7 +177,7 @@ export function createMviRecordProjection(): Middleware {
     const opKey = `${req.domain}.${req.operation}`;
     const hasPlan = PROJECTION_PLANS[opKey] !== undefined;
 
-    const fullView = mode === 'mvi' ? await leadFullView(req, opKey) : undefined;
+    const fullView = await leadFullView(req, opKey, mode);
     const response = await next();
 
     if (!hasPlan && !fullView) return response;

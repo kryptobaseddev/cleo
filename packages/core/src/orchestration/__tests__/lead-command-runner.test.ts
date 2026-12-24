@@ -12,6 +12,7 @@ import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { startTask } from '../../task-work/index.js';
 import {
   createAgentMbxClient,
   type MbxIdentityStatus,
@@ -209,7 +210,7 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       expect(await fresh(sessionId)).toBe(false);
       expect(drainWarnings()).toBeUndefined();
 
-      // A session that is not a lead by its own account never pays for the seat call.
+      // `isLeadSession` refuses a worker role, so it never pays for the seat call.
       state.liveness.authoritative = true;
       const asks = async () => {
         run.mockClear();
@@ -238,22 +239,18 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       state.liveness.session.session_id = 'holder';
       vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       expect(await asks()).toEqual({ held: true, calls: 1 });
+      // A lead that runs `cleo start`, or works in a linked worktree, is still the lead.
       await seedTasks(db.accessor, [{ id: 'T1', title: 'Started work', type: 'task' }]);
+      await startTask('T1', db.tempDir, db.accessor);
       const session = (await db.accessor.loadSessions()).find((s) => s.id === sessionId);
-      if (!session) throw new Error('bound session missing');
-      await db.accessor.upsertSingleSession({
-        ...session,
-        taskWork: { taskId: 'T1', setAt: new Date().toISOString() },
-      });
-      expect(await asks()).toEqual({ held: false, calls: 0 });
-      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      expect(session?.taskWork?.taskId).toBe('T1');
       expect(await asks()).toEqual({ held: true, calls: 1 });
-      await db.accessor.upsertSingleSession(session);
       await bindTerminalToSession(sessionId, db.tempDir, [
         { key: 'worktree:/wt/T1', source: 'cwd', kind: 'worktree' },
       ]);
       expect(await asks()).toEqual({ held: true, calls: 1 });
-      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      // No harness session id: nothing to match against the seat, so no call.
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
       expect(await asks()).toEqual({ held: false, calls: 0 });
     } finally {
       vi.restoreAllMocks();

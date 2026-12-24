@@ -18,13 +18,14 @@ function isRecord(value: unknown): value is Row {
 
 /**
  * Holds the shared rule skips to keep the lead board short, but a task view must
- * not lose: capitals mid-sentence, "on hold", and any clause that opens with the
- * word, such as "- [ ] Hold merges". Stop-gap, stop-loss and hold music are nouns.
+ * not lose: any form of the word hold ("Preserve cloud hold D11294", "Holding new
+ * PRs"), STOP in capitals, and any clause that opens with stop. A false match only
+ * costs bytes. Stop-gap, stop-loss and hold music are nouns.
  */
 const looseHolds = [
-  /\b(?:HOLD|STOP)\b/,
-  /\bon hold\b/i,
-  /(?:^|[.:;!?"\n])[^\p{L}]*(?:hold|stop)(?![\p{L}\p{N}]|[\s-]+(?:gaps?|loss(?:es)?|music)\b)/iu,
+  /\bSTOP\b/,
+  /\b(?:hold(?:s|ing)?(?![\s-]+music\b)|held)\b/i,
+  /(?:^|[.:;!?"\n])[^\p{L}]*stop(?![\p{L}\p{N}]|[\s-]+(?:gaps?|loss(?:es)?)\b)/iu,
 ];
 
 /**
@@ -45,28 +46,19 @@ const prohibitions = [
 ];
 
 /**
- * Whether a task note tells the reader to hold: the shared {@link isSessionHold}
- * rule plus prohibitions. Default and lead focus both print such a note in full,
- * however old it is. The UTC stamp is dropped first; it would otherwise open the
- * first sentence.
- *
- * @param note - One stored task note, stamp included.
- * @returns True when no focus view may omit the note.
- */
-export function isHoldNote(note: string): boolean {
-  const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
-  return isSessionHold(text) || prohibitions.some((rule) => rule.test(text));
-}
-
-/**
- * Whether a task note states a hold in any form, or a blocker. Wider than
- * {@link isHoldNote}: the lead view prints no other note.
+ * Whether a task note states a hold in any form, or a blocker. The shared
+ * {@link isSessionHold} reads the note without its UTC stamp, which would
+ * otherwise open the first sentence.
  *
  * @param note - One stored task note, stamp included.
  * @returns True when the lead view must keep the note verbatim.
  */
 export function isLeadHoldNote(note: string): boolean {
-  return isHoldNote(note) || blocker.test(note) || looseHolds.some((hold) => hold.test(note));
+  const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+  return (
+    isSessionHold(text) ||
+    [...prohibitions, ...looseHolds, blocker].some((rule) => rule.test(text))
+  );
 }
 
 /** Keep every hold and blocker note verbatim; count the ordinary ones. */

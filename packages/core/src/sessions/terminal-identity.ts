@@ -1453,8 +1453,8 @@ export function resetLeadSeats(): void {
  * authority; an unconfirmed lead keeps the normal output.
  *
  * Every bound CLI read runs this, so it lives in a module those reads already
- * load: the shared check and its zod schemas load only for a session that may
- * be the lead (gate 39). The AgentMBX call takes about a second, so the answer
+ * load: the shared check and its zod schemas load only for a harness session
+ * that may be the lead (gate 39). The AgentMBX call takes about a second, so the answer
  * is kept in this process for {@link LEAD_SEAT_TTL_MS}, per project, session,
  * provider id, role and agent. No other session ever reads it.
  *
@@ -1465,32 +1465,22 @@ export function resetLeadSeats(): void {
  */
 export async function holdsLeadSeat(root: string, sessionId: string): Promise<boolean> {
   try {
-    const { resolveBoundSession, listSessionBindingKeys } = await import(
-      '../store/session-store.js'
-    );
+    const { resolveBoundSession } = await import('../store/session-store.js');
     const bound = await resolveBoundSession(root, undefined, { readOnly: true });
-    if (
-      !bound ||
-      bound.adopted ||
-      bound.session.id !== sessionId ||
-      bound.session.status !== 'active'
-    )
-      return false;
+    if (bound?.session.id !== sessionId || bound.session.status !== 'active') return false;
 
-    // Cheap facts first. A child can inherit the provider's environment without being the lead.
-    // A session that declares another role, or declares none and works on a started task or in
-    // a task worktree, says itself that it is not the lead.
+    // `isLeadSession` alone decides. It refuses these three as well; asking here first saves
+    // its modules and the AgentMBX call. A started task or a worktree says nothing: a lead
+    // that takes a task is still the lead.
     if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
-    const role = process.env['CLEO_AGENT_ROLE']?.trim();
-    const claimsLead = role === 'lead' || role === 'orchestrator';
-    if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
-    // Only the caller's own provider key: a nested harness also inherits the outer one's id.
-    const own = resolveTerminalKeys().find((key) => key.kind === 'provider');
-    const keys = own && (await listSessionBindingKeys([sessionId], root)).get(sessionId);
-    if (!own || !keys?.some((key) => key.kind === 'provider' && key.key === own.key)) return false;
-    if (!claimsLead && keys.some((key) => key.kind === 'worktree')) return false;
+    const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
+    if (role === 'worker' || role === 'subagent') return false;
+    const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
+      kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+    );
+    if (own.length === 0) return false;
 
-    const caller = JSON.stringify([root, sessionId, own.key, role, process.env['CLEO_AGENT_ID']]);
+    const caller = JSON.stringify([root, sessionId, own, role, agent]);
     const known = leadSeats.get(caller);
     if (known && known.until > Date.now()) return known.held;
     let timedOut = false;

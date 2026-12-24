@@ -13,19 +13,16 @@ their output.
   repeats the same filters with `--limit 0 --verbose`.
 - `cleo show` prints every acceptance criterion that states a hold and five
   others; `moreAcceptance` counts the rest and names the `--full` command.
-- `cleo focus` keeps blockers, five ready tasks and every STOP, HOLD, "do not
-  merge" and blocker note verbatim, however old. `moreReady` and
-  `ordinaryNotes` count the rest.
-- `cleo focus` for everyone also keeps each older note that states a hold, in
-  full and past the token ceiling.
+- `cleo focus` keeps blockers, five ready tasks and every note that states a
+  hold, a "do not merge" or a blocker verbatim, however old. `moreReady` and
+  `ordinaryNotes` count the rest, and `--full` prints every note.
 - `_withheld` in these views names withheld prose and sums the rest under `*`.
 - `cleo orchestrate status` lists live workers and a stopped count; `--all`
   prints the stopped ones.
-- `cleo focus <id> --full` prints every note and skips the automatic token
-  ceiling for everyone.
 - Only the session AgentMBX names as the live lead gets this output; an epic
   lead record is not enough. The check makes one `agentmbx` call, reused for a
-  minute within one process, and none for a session that declares another role,
-  works on a started task or runs in a task worktree. If it times out, the read
+  minute within one process, and none for a child session, a worker role or a
+  caller without a harness session id. A lead that starts a task stays the lead.
+  If the check times out, the read
   uses the normal output and says so with `W_LEAD_SEAT_TIMEOUT` in
   `meta.warnings`.

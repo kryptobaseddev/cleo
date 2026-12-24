@@ -451,13 +451,17 @@ describe('lead CLI defaults (T15671)', () => {
     'AC2 and AC3 remain open. No merge until green.',
     'Reviewed; don’t dispatch past T9',
     'Never push this branch',
+    'Preserve cloud hold D11294',
+    'Continue T4061 hold',
+    'No manual re-run. Holding new PRs.',
+    'Rollout held until the owner answers',
   ])('keeps this hold or blocker form on lead focus: %s', async (text) => {
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
     const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
     const note = `2026-12-24 05:00:00 UTC: ${text}`;
     const ordinary = [
       'CI is green',
-      'unblocked T7, stop-gap fix landed',
+      'unblocked T7, stop-gap fix landed, hold music fixed',
       'Do not infer a release from this. It never merged.',
     ];
     const { data } = await project(focus, async () =>
@@ -466,27 +470,26 @@ describe('lead CLI defaults (T15671)', () => {
     expect(data).toMatchObject({ recentNotes: [note], ordinaryNotes: { count: 3 } });
   });
 
-  it('keeps every hold in default focus past the token ceiling', async () => {
-    const focus = makeRequest('focus', 'show', { id: 'T9922' });
-    const hold = '2026-12-24 05:00:00 UTC: Do not merge PR 77 until QA signs off';
-    const read = async (recentNotes: string[]) =>
-      (
-        await createBudgetEnforcement()(focus, async () =>
-          makeSuccessResponse({
-            identity: { id: 'T9922' },
-            brainContext: 'long '.repeat(5000),
-            recentNotes,
-          }),
-        )
-      ).data;
-    expect(await read([hold, 'CI is green'])).toMatchObject({
-      recentNotes: [hold],
-      _withheld: { recentNotes: Buffer.byteLength('["CI is green"]') },
-    });
-    const complete = await read([hold]);
-    expect(complete).toMatchObject({ recentNotes: [hold], _truncatedFields: ['brainContext'] });
-    expect(complete).not.toHaveProperty('_withheld.recentNotes');
-    expect(await read(['CI is green'])).not.toHaveProperty('recentNotes');
+  it('leaves a worker focus as it was, with and without --full', async () => {
+    const recentNotes = ['Do not merge PR 77 until QA signs off'];
+    const record = { identity: { id: 'T9922' }, brainContext: 'long '.repeat(5000), recentNotes };
+    const read = async () => {
+      const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'any' };
+      process.argv = ['node', 'cleo', 'focus', 'T9922'];
+      const { data } = await project(focus, () =>
+        createBudgetEnforcement()(focus, async () => makeSuccessResponse(record)),
+      );
+      return { data, params: focus.params };
+    };
+    for (const full of [false, true]) {
+      setProjectionOptOut(full);
+      vi.mocked(lead.holdsLeadSeat).mockResolvedValue(false);
+      const worker = await read();
+      expect(worker.params).toEqual({ id: 'T9922' });
+      expect(worker.data).toMatchObject({ _truncatedFields: ['recentNotes', 'brainContext'] });
+      vi.mocked(lead.holdsLeadSeat).mockResolvedValue(true);
+      expect(await read()).toMatchObject({ params: { allNotes: true }, data: { recentNotes } });
+    }
   });
 
   it('bounds the criteria on lead show, never a criterion that states a hold', async () => {
