@@ -39,8 +39,12 @@ export interface SessionMailboxClaim {
   /** Provider session holding it. */
   cli: string;
   session: string;
-  /** A verified receipt and an explicit unbound read proved this release. */
+  /** A verified receipt was returned for this claim. */
+  receipt?: true;
+  /** The receipt, and then an explicit unbound read, proved this release. */
   released?: true;
+  /** Why AgentMBX's answer to the last release was not accepted. */
+  refused?: string;
 }
 
 /** Inputs of {@link releaseSessionMailbox} beyond the session. */
@@ -86,8 +90,9 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  * one is released only when it carries this session's agent name. One that
  * another active session owns is left alone; one nobody can place is refused.
  *
- * A mailbox counts as released only on a verified AgentMBX receipt, or, for a
- * claim an interrupted end saved, on a verified read that the claim is gone.
+ * A mailbox counts as released only on a verified AgentMBX receipt for that
+ * claim. One an interrupted end left behind that is now free, or held by a
+ * successor, is absent but unverified, and is refused.
  * Every status read must say "unbound" outright, and even that proves nothing
  * about a claim whose release was started: a retry with no proof, AgentMBX
  * disabled included, is refused.
@@ -224,27 +229,49 @@ export async function releaseSessionMailbox(
   for (const [index, claim] of claims.entries()) {
     const { name, cli, session: id, released: proven } = claim;
     if (proven) continue;
-    if (pending.includes(claim)) {
+    if (!claim.receipt && pending.includes(claim)) {
       const now = await client.holder(name, projectRoot, 'release');
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
       if (!now.ok) throw unprovable(claim, now.warning);
-      if (now.value?.cli !== cli || now.value.session !== id) continue;
+      if (now.value?.cli !== cli || now.value.session !== id) {
+        // Absence is not a release: only a matching receipt is. A new holder is never touched.
+        const state = now.value
+          ? `now held by ${now.value.cli} session ${now.value.session}`
+          : 'now held by nobody';
+        const free = now.value ? `Leave that holder alone. Once ${name} is free, run` : 'Run';
+        // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+        throw refuse(
+          `${name} is absent, unverified: it is ${state}, but no receipt proves that this session released it${claim.refused ? ` (${claim.refused})` : ''}`,
+          `${free} 'agentmbx identity claim ${name} --cli ${cli} --session ${id}', then '${rerun}', which releases it with a receipt.`,
+        );
+      }
     }
     // The adapter verifies the receipt: completed, released, not co-used, and
     // for exactly this mailbox and provider session.
-    const released = await client.release({ cli, session: id }, name);
-    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!released.ok) throw refuse(`${name} was not released: ${released.warning}`);
+    if (!claim.receipt) {
+      const released = await client.release({ cli, session: id }, name);
+      claims[index] = released.ok
+        ? { name, cli, session: id, receipt: true }
+        : { ...claim, refused: released.warning };
+      await save(claims);
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      if (!released.ok) throw refuse(`${name} was not released: ${released.warning}`);
+    }
     const after = await client.status({ cli, session: id });
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
     if (!after.ok) throw refuse(`could not confirm that ${name} was released: ${after.warning}`);
     if (after.value.name !== null || after.value.state !== 'unbound') {
+      // Still bound, so that receipt proves nothing: the next try needs a new one.
+      if (after.value.name !== null) {
+        claims[index] = { name, cli, session: id };
+        await save(claims);
+      }
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
       throw refuse(
         `AgentMBX does not report this harness session as unbound after releasing ${name} (${after.value.name ?? after.value.state})`,
       );
     }
-    claims[index] = { ...claim, released: true };
+    claims[index] = { name, cli, session: id, receipt: true, released: true };
     await save(claims);
   }
   return { state: 'released', name: [...new Set(claims.map((claim) => claim.name))].join(', ') };
