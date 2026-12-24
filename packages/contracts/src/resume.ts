@@ -763,6 +763,22 @@ export interface ResumeLeadHandoff {
   readonly savedNextAction: string;
 }
 
+/**
+ * Exact pinned source for a verified checkpoint when repeating its saved queue
+ * would displace a root or session hold. In a successful handoff the rest of the
+ * note is in handoff.data. A withheld source permits historical evidence only.
+ */
+export interface ResumeLeadQueueRead {
+  /** Number of entries in the pinned queue, including the checkpoint target. */
+  count: number;
+  /** One-note page of the continuation root at its observed beforeNote. */
+  cli: string;
+  /** Complete listing in ascending PR number order, with no dispositions. */
+  listing?: Record<number, string>;
+  /** Unconfirmed text retained for review when another source was withheld. */
+  historical?: Pick<ResumeLeadHandoff, 'savedNextAction' | 'blockers'>;
+}
+
 /** Evidence for an open project task. No PR, lease or transfer is implied. */
 export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 'savedNextAction'> {
   readonly kind: 'task';

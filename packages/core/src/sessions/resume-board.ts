@@ -56,7 +56,9 @@ import type {
 } from '@cleocode/contracts';
 import type {
   ResumeLeadCheckpoint,
+  ResumeLeadHandoff,
   ResumeLeadOmission,
+  ResumeLeadQueueRead,
   ResumeLeadView,
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
@@ -831,8 +833,11 @@ async function readLeadBoard(
   await getTaskAccessor(projectRoot);
   const input = await leadInputs(projectRoot, mbx, prs);
   const holds = await readSessionHoldPage(projectRoot).catch(() => null);
+  // Fit the complete set of holds before spending any bytes on an optional
+  // queue copy. Both projections use this same immutable observation.
+  const evidence: { queue?: ResumeLeadHandoff['savedPrQueue'] } = {};
   const project = async (queueReference: boolean) =>
-    withSessionHolds(await projectLeadSnapshot(input, compact, refresh, queueReference), holds);
+    withSessionHolds(await projectLeadSnapshot(input, compact, refresh, queueReference, evidence), holds);
   let board = await project(false);
   // A saved queue duplicates the declared source or records a listing without
   // dispositions. Spend space on that copy only after all holds and the cursor.
@@ -841,10 +846,48 @@ async function readLeadBoard(
     const note = input.continuation && input.pages.get(input.continuation)?.note;
     if (note?.includes(',"savedPrQueue":')) {
       const referenced = await project(true);
+      const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
+      const nextHolds = 'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
       if (referenced.handoff.success && referenced.recheckCursor) board = referenced;
+      else if (
+        !board.handoff.success &&
+        !board.recheckCursor &&
+        referenced.roots[0]?.queueRead?.historical &&
+        board.roots.slice(1).every((row, i) => !row.note || referenced.roots[i + 1]?.note === row.note) &&
+        (!Array.isArray(previousHolds) || Array.isArray(nextHolds)) &&
+        (referenced.roots.some((row, i) => row.note && board.roots[i]?.withheld) ||
+          (typeof previousHolds === 'string' && Array.isArray(nextHolds)))
+      ) board = referenced;
     }
   }
-  return { board, pages: input.pages, live: input.live, holds };
+  const result = <T extends object>(projection: T) => ({ board: projection, pages: input.pages, live: input.live, holds });
+  const savedPrQueue = evidence.queue;
+  const first = board.roots[0];
+  if (savedPrQueue) {
+    const limit = leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
+    const copy = { ...board, prCheck: { ...board.prCheck, savedPrQueue } };
+    if (!board.handoff.success && fits(copy))
+      return result(copy);
+    // A declared queue is already visible on its own root when the handoff
+    // succeeds. For a live listing retain the exact numbered heads once.
+    if (first?.queueRead && savedPrQueue.source === 'listing') {
+      const listing = Object.fromEntries(savedPrQueue.entries.map(([n, head]) => [n, head]));
+      const roots = [
+        { ...first, queueRead: { ...first.queueRead, listing } },
+        ...board.roots.slice(1),
+      ];
+      const listed = { ...board, roots };
+      if (fits(listed)) return result(listed);
+      const terse = { ...listed, guidance: undefined, localOrca: undefined,
+        withheldRead: roots.some(row => row.withheld) ? board.withheldRead : undefined,
+        roots: roots.map(row => ({...row, title: undefined})) };
+      if (fits(terse)) return result(terse);
+    }
+  }
+  return result(board);
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -968,6 +1011,7 @@ async function projectLeadSnapshot(
   compact: boolean,
   refresh: boolean,
   queueReference: boolean,
+  evidence: { queue?: ResumeLeadHandoff['savedPrQueue'] },
 ) {
   const { projectRoot, projectId, a, continuation, pages, target, observation, live, open } = input;
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
@@ -1032,7 +1076,7 @@ async function projectLeadSnapshot(
               }),
               withheld: true as true | undefined,
               note: undefined as string | undefined,
-              queueRead: undefined as { count: number; cli: string } | undefined,
+              queueRead: undefined as ResumeLeadQueueRead | undefined,
               noteParts: undefined as
                 | { prefix: string; jsonPointer: '/handoff/data'; suffix: string }
                 | undefined,
@@ -1116,7 +1160,7 @@ async function projectLeadSnapshot(
   for (const row of roots) {
     if (!row.withheld) continue;
     // The alternative is returned only if the whole writer envelope is
-    // authenticated below and every other note fits without abbreviation.
+    // authenticated below. Withheld sources keep the handoff refused.
     if (queueReference && row.id === continuation) {
       delete row.withheld;
       continue;
@@ -1133,7 +1177,7 @@ async function projectLeadSnapshot(
   // Without a usable checkpoint any visible or withheld source can carry a hold.
   // Preserve every note and selector before repeating IDs in the guidance.
   const incomplete = () => {
-    const review = roots.filter((row) => row.note || row.withheld || pages.get(row.id) === null);
+    const review = roots.filter((row) => row.note || row.withheld || row.queueRead || pages.get(row.id) === null);
     if (review.length) {
       result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
       if (!fitNotes()) {
@@ -1196,15 +1240,20 @@ async function projectLeadSnapshot(
     if (!checked.success || 'kind' in checked.data) return incomplete();
     if (live && prCheck.state === 'live')
       prCheck.savedQueue = compareLeadQueue(sources.notes, live, continuation);
-    const refused = incomplete();
-    const { savedPrQueue } = checked.data;
-    if (!savedPrQueue) return refused;
-    const withQueue = { ...refused, prCheck: { ...prCheck, savedPrQueue } };
-    if (fits(withQueue)) return withQueue;
-    // Keep the guidance budget for a separate holds cursor. When even
-    // the duplicate cannot fit, the whole checkpoint is still on its root.
-    const terse = { ...withQueue, roots: roots.map((row) => ({ ...row, title: undefined })) };
-    return fits(terse) ? terse : refused;
+    const { savedPrQueue, savedNextAction, blockers } = checked.data;
+    evidence.queue = savedPrQueue;
+    const first = roots[0];
+    const original = sources.notes.get(continuation);
+    if (queueReference && savedPrQueue && first?.id === continuation && first.beforeNote &&
+        original && await checkpointParts(original, checked.data, false)) {
+      first.queueRead = {
+        count: savedPrQueue.entries.length,
+        cli: `cleo show ${continuation} --recent-notes 1 --before-note ${first.beforeNote}`,
+        historical: { savedNextAction, blockers },
+      };
+      if (!fitNotes()) first.queueRead = undefined;
+    }
+    return incomplete();
   }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
@@ -1432,6 +1481,7 @@ async function projectLeadSnapshot(
     const original = notes.get(continuation);
     if (!original || !(await checkpointParts(original, typed.data, false))) return incomplete();
     const { savedPrQueue, ...action } = typed.data;
+    evidence.queue = savedPrQueue;
     first.queueRead = {
       count: savedPrQueue.entries.length,
       cli: `cleo show ${continuation} --recent-notes 1 --before-note ${first.beforeNote}`,
