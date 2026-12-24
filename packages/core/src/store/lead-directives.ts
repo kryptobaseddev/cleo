@@ -184,11 +184,15 @@ function find(all: readonly LeadDirective[], id: string): LeadDirective {
   if (found?.state === 'current') return found;
   // @sync-invariant lead.directive.supersede-current a finished directive is never superseded again here
   throw new CleoError(
-    found ? ExitCode.VALIDATION_ERROR : ExitCode.NOT_FOUND,
+    found ? ExitCode.VERSION_CONFLICT : ExitCode.NOT_FOUND,
     found
       ? `Directive ${id} is already ${found.state}${found.supersededBy ? ` by ${found.supersededBy.join(', ')}` : ''}`
       : `Directive ${id} not found`,
-    { fix: 'cleo session directive list' },
+    {
+      fix: found
+        ? 'Another writer changed it first. Read cleo session directive list, then act on the current directive.'
+        : 'cleo session directive list',
+    },
   );
 }
 

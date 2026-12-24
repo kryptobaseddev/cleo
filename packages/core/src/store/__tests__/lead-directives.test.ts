@@ -8,7 +8,9 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { Session, Task } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capEnvelopeData } from '../../dispatch/mvi-projection.js';
@@ -21,6 +23,7 @@ import {
   readResumeLead,
 } from '../../sessions/resume-board.js';
 import { getTaskAccessor } from '../data-accessor.js';
+import { resolveDualScopeDbPath } from '../dual-scope-db.js';
 import {
   addLeadDirective,
   captureSessionHolds,
@@ -218,6 +221,41 @@ describe('replacing and retiring a directive (T15642 AC2)', () => {
       await expect(retireLeadDirective(root, { id, reason: 'Again' })).rejects.toThrow();
     }
     expect(await listLeadDirectives(root)).toHaveLength(2);
+  });
+
+  it('refuses the later of two concurrent replacements and keeps every concurrent add', async () => {
+    const { directive } = await addLeadDirective(root, { text: 'Base' });
+    // A second writer on its own connection holds the write lock with an uncommitted replacement.
+    const peer = new Worker(
+      `const { DatabaseSync } = require('node:sqlite');
+       const { parentPort, workerData } = require('node:worker_threads');
+       const db = new DatabaseSync(workerData.file);
+       db.exec('BEGIN IMMEDIATE');
+       const add = db.prepare("INSERT INTO tasks_lead_records (id, kind, body_json, supersedes, created_at) VALUES (?, 'directive', ?, ?, '2099-01-01T00:00:00.000Z')");
+       add.run('peer-replace', '{"text":"Peer replacement"}', workerData.id);
+       add.run('peer-add', '{"text":"Peer hold"}', null);
+       parentPort.postMessage('locked');
+       setTimeout(() => { db.exec('COMMIT'); db.close(); }, 300);`,
+      {
+        eval: true,
+        workerData: { file: resolveDualScopeDbPath('project', root), id: directive.id },
+      },
+    );
+    const exited = new Promise((resolve) => peer.once('exit', resolve));
+    await new Promise((resolve, reject) => {
+      peer.once('message', resolve);
+      peer.once('error', reject);
+    });
+    await expect(
+      replaceLeadDirective(root, { id: directive.id, text: 'My replacement' }),
+    ).rejects.toMatchObject({
+      code: ExitCode.VERSION_CONFLICT,
+      message: expect.stringContaining('peer-replace'),
+      fix: expect.stringContaining('cleo session directive list'),
+    });
+    await exited;
+    await addLeadDirective(root, { text: 'My hold' });
+    expect((await texts())?.sort()).toEqual(['My hold', 'Peer hold', 'Peer replacement']);
   });
 
   it('shows both when two devices replaced the same directive, and names an unreadable one', async () => {
