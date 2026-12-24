@@ -775,19 +775,21 @@ esac
       error: { code: 'E_CURSOR_STALE' },
     });
     expect((await read(undefined, true)).data).toEqual(changed.data);
-    expect(changed).toMatchObject({ success: true, data: { handoff: { success: false } } });
-    expect(changed.data.handoff).not.toHaveProperty('data');
+    expect(changed).toMatchObject({
+      success: true,
+      data: { handoff: { success: kind === 'prose' } },
+    });
+    if (kind !== 'prose') expect(changed.data.handoff).not.toHaveProperty('data');
     if (kind !== 'pr') {
       expect(changed.data.leadTransfer.authorized).toBe(false);
       if (kind === 'prose') {
-        // A later objection invalidates the action. Only the historical evidence survives.
-        expect(changed.data.recheckCursor).toBeNull();
-        expect(changed.data.handoff.error.message).toContain('Invalidated by newer notes');
+        // A plain note never touches the handoff. The hold is shown beside it (T15639).
+        expect(changed.data.handoff).toEqual(first.data.handoff);
+        expect(changed.data.leadTransfer.reviewHoldsOn).toContain('T801');
         expect(changed.data.roots[0]).toMatchObject({
           id: 'T801',
           note: expect.stringContaining(hold),
           history: {
-            historicalCheckpoint: first.data.roots[0].note,
             interveningNotes: [],
             params: { taskId: 'T801', recentNotes: 2, beforeNote: 3 },
           },
@@ -829,7 +831,7 @@ it(
   90000,
 );
 it(
-  'T15571 preserves a newer plain-text hold and refuses the older checkpoint in CLI and MCP',
+  'T15571 T15639 keeps the checkpoint and shows a newer plain-text hold in CLI and MCP',
   () => checkRecovery('prose'),
   90000,
 );

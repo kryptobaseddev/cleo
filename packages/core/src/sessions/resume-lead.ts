@@ -14,6 +14,7 @@ import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
   ResumeLeadHandoff,
+  ResumeLeadHolds,
   ResumeProjectAnchors,
   ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
@@ -34,6 +35,8 @@ const actionFields = {
 };
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const continuationNote = z.object({
+  /** Note count of every other open root at the save, to order a later note on it. */
+  rootNotes: z.record(z.string(), z.number().int().nonnegative()).optional().catch(undefined),
   queueDigest: digest.optional(),
   headsDigest: digest.optional(),
   leadHandoff: z.union([
@@ -75,17 +78,32 @@ function noteValue(note?: string): unknown {
 /**
  * The newest valid typed handoff among one task's notes, with its 1-based position. It
  * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is
- * an ordinary note. Its evidence is not checked against the live sources here.
+ * an ordinary note. An explicit retirement (`leadHandoff: null`) ends the search: nothing
+ * older is in force (T15639). Its evidence is not checked against the live sources here.
  */
 export function newestLeadHandoff(taskId: string, notes: readonly unknown[]) {
   for (let index = notes.length - 1; index >= 0; index--) {
     const note = notes[index];
     if (typeof note !== 'string' || !note.includes('"leadHandoff"')) continue;
-    const parsed = continuationNote.safeParse(noteValue(note));
-    if (parsed.success && parsed.data.leadHandoff.sourceTaskIds[0] === taskId)
-      return { saved: parsed.data.leadHandoff, note, noteNumber: index + 1 };
+    const value = noteValue(note);
+    if (isHandoffValue(value) && value.leadHandoff === null) return null;
+    const parsed = continuationNote.safeParse(value);
+    if (parsed.success && parsed.data.leadHandoff.sourceTaskIds[0] === taskId) {
+      const { leadHandoff: saved, rootNotes } = parsed.data;
+      return { saved, note, noteNumber: index + 1, rootNotes };
+    }
   }
   return null;
+}
+
+/** A whole JSON value with the wrapper's key, whether or not its contents are valid. */
+function isHandoffValue(value: unknown): value is { leadHandoff: unknown } {
+  return !!value && typeof value === 'object' && 'leadHandoff' in value;
+}
+
+/** Whether a note is written as a handoff or a retirement, valid or not (T15639). */
+export function isHandoffNote(note: string): boolean {
+  return isHandoffValue(noteValue(note));
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
@@ -341,6 +359,7 @@ export async function linkedCheckpointNote(
     TasksUpdateQueryParams,
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
+  rootNotes: Readonly<Record<string, number>>,
   refuse?: (reason: string) => never,
 ) {
   const parsed = z
@@ -371,7 +390,7 @@ export async function linkedCheckpointNote(
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
-    return encodeCheckpoint(action, source.digest(action));
+    return encodeCheckpoint(action, source.digest(action), rootNotes);
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -397,14 +416,19 @@ export async function linkedCheckpointNote(
         )
       )
         return refuse?.('The linked revision is no longer open. Refresh the PR link.');
-      const complete = encodeCheckpoint(leadHandoff, queueDigest, headsDigest(queueDigest, live));
+      const complete = encodeCheckpoint(
+        leadHandoff,
+        queueDigest,
+        rootNotes,
+        headsDigest(queueDigest, live),
+      );
       if (complete) return complete;
     }
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
   return (
-    encodeCheckpoint(leadHandoff, queueDigest) ??
+    encodeCheckpoint(leadHandoff, queueDigest, rootNotes) ??
     refuse?.(
       `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
     )
@@ -414,12 +438,19 @@ export async function linkedCheckpointNote(
 function encodeCheckpoint(
   leadHandoff: ResumeLeadCheckpoint,
   queueDigest: string,
+  rootNotes: Readonly<Record<string, number>>,
   headsDigest?: string,
 ) {
-  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest });
+  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest, rootNotes });
   // Bound writes independently of the reader's optional lossless projection.
   return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
 }
+
+/** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
+type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
+  unboundQueue?: string;
+  drifted?: ResumeLeadCheckpoint;
+};
 
 /** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
@@ -428,7 +459,7 @@ export async function readLeadHandoff(
   projectRoot: string,
   manifest: string,
   confirmedMerged?: number,
-): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+): Promise<CheckedHandoff> {
   const checked = await readCheckpointSource(
     continuation,
     notes,
@@ -457,7 +488,7 @@ async function readCheckpointSource(
   projectRoot: string,
   manifest: string,
   confirmedMerged?: number,
-): Promise<EngineResult<ResumeLeadCheckpoint> & { unboundQueue?: string }> {
+): Promise<CheckedHandoff> {
   const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
   if (!parsed.success)
     // @sync-invariant none:local-only This projection leaves unstructured task notes intact.
@@ -476,10 +507,13 @@ async function readCheckpointSource(
       source.digest(saved) === parsed.data.queueDigest
     )
       return engineSuccess(saved);
-    // @sync-invariant none:local-only Stale evidence is never a current action.
-    return engineError('E_VALIDATION', 'Task checkpoint source changed.', {
-      fix: 'Recheck the target, claim and queue.',
-    });
+    return {
+      // @sync-invariant none:local-only Stale evidence is never a current action.
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Task checkpoint source changed.', {
+        fix: 'Recheck the target, claim and queue.',
+      }),
+      drifted: lead === continuation ? saved : undefined,
+    };
   }
   if (parsed.data.queueDigest) {
     const source = await linkedSource(
@@ -506,10 +540,13 @@ async function readCheckpointSource(
         ? engineSuccess(saved)
         : { ...engineSuccess(saved), unboundQueue: queue };
     }
-    // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
-    return engineError('E_VALIDATION', 'Checkpoint source changed.', {
-      fix: 'Recheck the queue and PR link before saving a new action.',
-    });
+    return {
+      // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Checkpoint source changed.', {
+        fix: 'Recheck the queue and PR link before saving a new action.',
+      }),
+      drifted: lead === continuation ? saved : undefined,
+    };
   }
   const other = queueNote.safeParse(noteValue(notes.get(queue)));
   const matches = other.success
@@ -522,10 +559,13 @@ async function readCheckpointSource(
     matches[0]?.receiptId !== saved.receiptId ||
     matches[0].head !== saved.revisionSha
   )
-    // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
-    return engineError('E_VALIDATION', 'Handoff mismatch.', {
-      fix: 'Reconcile sources, PR head and receipt.',
-    });
+    return {
+      // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
+      ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Handoff mismatch.', {
+        fix: 'Reconcile sources, PR head and receipt.',
+      }),
+      drifted: lead === continuation && queue !== lead ? saved : undefined,
+    };
   // A legacy receipt proves the selected PR fields only. Without a digest,
   // even a matching queue can carry new instructions outside those fields.
   return { ...engineSuccess(saved), unboundQueue: queue };
@@ -578,22 +618,49 @@ export async function leadCheckpointPreview(
   note: string | undefined,
   sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
   budget: number,
+  holds?: ResumeLeadHolds,
+) {
+  const checked = await checkpointPreview(projectRoot, taskId, note, sources, budget, !!holds);
+  return checked && holds
+    ? { ...checked, text: heldText(holds, checked.text), handoffState: 'held' as const, holds }
+    : checked;
+}
+
+/** A hold is quoted before anything the saved handoff says. */
+function heldText(holds: ResumeLeadHolds, rest: string) {
+  const [first] = holds.notes;
+  const more = holds.total > 1 ? ` (${holds.total} holds in total)` : '';
+  return `Held by ${first?.taskId}: ${first?.text}${more} ${rest}`;
+}
+
+async function checkpointPreview(
+  projectRoot: string,
+  taskId: string,
+  note: string | undefined,
+  sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
+  budget: number,
+  held: boolean,
 ) {
   const historical = { text: unavailableCheckpoint };
   if (!note) return { text: 'Large note. Read the pinned source.' };
   const value = noteValue(note);
-  if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
+  // A retired handoff (`leadHandoff: null`) is an ordinary note.
+  if (!value || typeof value !== 'object' || !('leadHandoff' in value) || !value.leadHandoff)
+    return;
   if (!sources) return historical;
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
-  if (!checked.success) return historical;
-  const { blockers, savedNextAction } = checked.data;
+  const saved = checked.success ? checked.data : checked.drifted;
+  if (!saved) return historical;
+  const handoffState = checked.success ? ('current' as const) : ('drifted' as const);
+  const { blockers, savedNextAction } = saved;
   const target =
-    'kind' in checked.data
-      ? `task ${checked.data.sourceTaskIds[1]} (${checked.data.taskStatus})`
-      : `PR #${checked.data.prNumber}`;
+    'kind' in saved
+      ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
+      : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `Unverified ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    handoffState,
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',
@@ -609,7 +676,7 @@ export async function leadCheckpointPreview(
   const text = preview.text + ' Saved action: ' + savedNextAction;
   return fits(text) &&
     !savedNextAction.endsWith('…') &&
-    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
+    !checkpointConflict(savedNextAction, 'kind' in saved ? undefined : saved.prNumber)
     ? { ...withHolds, text }
     : withHolds;
 }
@@ -630,7 +697,7 @@ type SavedAction = {
 
 type ActionPreview = Pick<
   NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
-  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers'
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers' | 'holds'
 >;
 
 /** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
@@ -663,7 +730,9 @@ export async function checkSavedActions(
   ) {
     delete preview.lead;
     delete preview.reportedBlockers;
-    preview.text = unavailableCheckpoint;
+    preview.text = preview.holds
+      ? heldText(preview.holds, unavailableCheckpoint)
+      : unavailableCheckpoint;
   }
 }
 

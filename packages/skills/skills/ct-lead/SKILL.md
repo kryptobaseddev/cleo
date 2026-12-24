@@ -32,6 +32,10 @@ and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
+When you end your own session, `cleo session end` must return `ended: true`.
+An error names the `failedStep` and leaves you the active lead with your claims;
+follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
+
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
 
