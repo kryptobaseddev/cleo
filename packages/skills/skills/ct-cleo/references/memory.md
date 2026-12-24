@@ -13,8 +13,9 @@ Use CLI (`cleo`) for all memory operations.
 1. `cleo briefing` (or `cleo memory digest`) gives the live project memory summary.
    The file bridge (`.cleo/memory-bridge.md`) is a legacy opt-in
    (`brain.memoryBridge.mode = "file"`); do not assume it was loaded.
-2. On its first page, `cleo resume` can show `taskMemory` for the focused task,
-   open continuation or first listed task. It includes up to two decisions and
+2. On its first page, `cleo resume --board` can show `taskMemory` for the focused
+   task, open continuation or first listed task. With a typed lead handoff, bare
+   `cleo resume` shows the handoff view instead, without `taskMemory`. It includes up to two decisions and
    two lessons from the project. Check `proposed` and `superseded` before acting.
    Fetch the cited entry to inspect its full text.
 3. For the task at hand, search:

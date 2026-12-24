@@ -72,7 +72,7 @@ import {
 } from '../sessions/index.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
-import type { TerminalKeyKind } from '../sessions/terminal-identity.js';
+import { resolveTerminalKeys, type TerminalKeyKind } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
@@ -80,6 +80,7 @@ import {
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  refuseAmbiguousHarness,
   resolveBoundSession,
   resolveSessionForRead,
   SESSION_UNBOUND_ALTERNATIVES,
@@ -165,9 +166,11 @@ function toEngineError<T>(
   const code =
     e.code === ExitCode.SESSION_UNBOUND
       ? 'E_SESSION_UNBOUND'
-      : e.code === ExitCode.TASK_CLAIMED
-        ? 'E_TASK_CLAIMED'
-        : fallbackCode;
+      : e.code === ExitCode.SESSION_AMBIGUOUS
+        ? 'E_SESSION_AMBIGUOUS'
+        : e.code === ExitCode.TASK_CLAIMED
+          ? 'E_TASK_CLAIMED'
+          : fallbackCode;
   const message = e.message ?? fallbackMessage;
   return engineError<T>(code, message, {
     ...(e.code === ExitCode.TASK_CLAIMED && { exitCode: ExitCode.TASK_CLAIMED }),
@@ -961,6 +964,9 @@ export async function sessionEnd(
       }
       activeSession = bound?.session ?? null;
       if (!activeSession && (await hasActiveSession(projectRoot))) {
+        // T15661: nested harnesses CLEO cannot tell apart get the refusal that says so.
+        const ambiguous = resolveTerminalKeys().find((k) => k.kind === 'ambiguous');
+        if (ambiguous) await refuseAmbiguousHarness(ambiguous, projectRoot);
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('end the session'), {
           fix: SESSION_UNBOUND_FIX,
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
@@ -1111,10 +1117,7 @@ export async function sessionEnd(
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
-    return (
-      exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
-    );
+    return typedSessionError(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
   }
 }
 

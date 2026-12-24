@@ -775,6 +775,149 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
 
+/** One task note as the lead resume shows it (T15646). A cut note names the read that returns it whole. */
+export interface ResumeLeadNote {
+  /** When it was written (ISO-8601); null when the note has no valid stamp. */
+  at: string | null;
+  /** The note, cut to fit the budget. */
+  text: string;
+  /** Present when `text` was cut: the command that prints the whole note. */
+  read?: string;
+}
+
+/** One STOP or HOLD, verbatim (T15646). */
+export interface ResumeLeadHold {
+  /** The root task carrying the note. */
+  taskId?: string;
+  /** The ended session that left it, when no task carries it. */
+  sessionId?: string;
+  /** When it was written (ISO-8601); null when the note has no valid stamp. */
+  at: string | null;
+  text: string;
+}
+
+/** Something the lead resume left out, with the command that lists it (T15646). */
+export interface ResumeLeadOmission {
+  section:
+    | 'holds'
+    | 'blockers'
+    | 'directives'
+    /** Root notes that are neither shown nor a STOP or HOLD. See `warning`. */
+    | 'earlierNotes'
+    /** STOP and HOLD notes a later valid checkpoint on their own root replaced. */
+    | 'retiredHolds'
+    | 'tasks'
+    | 'prHeads'
+    | 'adoptedClaims'
+    | 'releasedClaims'
+    /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
+    | 'sessionBlockers'
+    /** Ended sessions not checked for a STOP or HOLD. */
+    | 'sessions';
+  /** How many; null when the source could not be read. */
+  count: number | null;
+  read: string;
+  /** What the unread part may contain, when that is unknown. */
+  warning?: string;
+}
+
+/**
+ * What `cleo resume` leads with when the project's continuation root holds a
+ * typed handoff (T15646), from any session, bound or not: the saved action,
+ * every STOP and HOLD, the blockers, the checkpoint, the other roots' directives
+ * and the open tasks they name, in that order and under `budget.limitBytes`.
+ * Nothing is left out without an `omitted` entry. Evidence only: it never grants
+ * the lead role.
+ */
+export interface ResumeLeadView {
+  /**
+   * First when another live session holds the lead seat: names it and marks this view
+   * read-only. Every command in the view is then a read.
+   */
+  notice?: string;
+  /** The saved instruction, verbatim. */
+  savedNextAction: string;
+  /**
+   * `checked`: the saved evidence still matches. `superseded`: newer notes follow
+   * the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   */
+  status: 'checked' | 'superseded' | 'unconfirmed';
+  /** Why the action is not `checked`, and how to check it. */
+  statusReason?: string;
+  /**
+   * Every STOP or HOLD note no later valid typed checkpoint on its own root replaced, and
+   * those recent ended sessions left, verbatim. Task notes first, newest first.
+   */
+  holds: ResumeLeadHold[];
+  /** Every saved blocker, verbatim. */
+  blockers: readonly string[];
+  /** Set only when the action alone exceeds the budget: the command that prints it whole. */
+  clipped?: string;
+  /** Where the handoff is stored and what it points at. */
+  checkpoint: {
+    /** The continuation root holding the handoff. */
+    taskId: string;
+    /** When it was saved (ISO-8601). */
+    savedAt: string | null;
+    /** The checkpoint PR with its saved head and live state, for a PR handoff. */
+    pr?: { number: number; head: string; state: ActionPrStatus };
+    /** The checkpoint task and its saved status, for a task handoff. */
+    task?: { id: string; status: TaskStatus };
+  };
+  /**
+   * Latest note of each other declared root, and of the handoff's own root when it
+   * is newer. A note already in `holds` is not repeated. Each root's other notes are
+   * counted in `omitted` as `earlierNotes`: any of them may be a standing rule.
+   */
+  directives: (ResumeLeadNote & { taskId: string })[];
+  /** Open tasks named by the action, blockers and directives, in the order named. */
+  inFlight: {
+    id: string;
+    title?: string;
+    state: ResumeStateClass;
+    /** Agent holding the claim, when recorded. */
+    agent?: string;
+    note?: ResumeLeadNote;
+  }[];
+  /** Declared roots that supplied no note, and why. */
+  rootsWithoutNote?: {
+    taskId: string;
+    reason: 'no-notes' | 'unreadable' | 'missing' | 'mismatched' | 'unavailable';
+  }[];
+  /** Open PRs on GitHub. `heads` holds those that fit; `omitted` counts the rest. */
+  prs: {
+    state: 'live' | 'unavailable' | 'unchecked';
+    open?: number;
+    /** The live queue against the saved one. */
+    savedQueue?: 'unknown' | 'differs' | 'matches';
+    heads?: { number: number; headRefOid: string }[];
+  };
+  /** The recorded lead. An observation, never the reader's authority. */
+  incumbent: { state: string; agent?: string; host?: string };
+  /** This read never transfers the role. */
+  transferAuthorized: false;
+  /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
+  recovery?: {
+    continued?: string;
+    adopted: string[];
+    closed: number;
+    /** Sessions left alone because nothing proves them gone. The full board names them. */
+    kept: number;
+    released: string[];
+    failed: number;
+  };
+  /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
+  workers: { recorded: number | null; read: string };
+  /** Everything that did not fit or was not checked. Absent when the view is whole. */
+  omitted?: ResumeLeadOmission[];
+  /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
+  cursor: string | null;
+  /** The longer reads: every root note, and the full board. */
+  more: { lead: string; board: string };
+  /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
+  budget: { bytes: number; limitBytes: number };
+}
+
 /** A portable project-local reference, without a dependency on the paths package. */
 export type ResumeProjectAnchorReference =
   | { readonly kind: 'task' | 'decision'; readonly id: string }
