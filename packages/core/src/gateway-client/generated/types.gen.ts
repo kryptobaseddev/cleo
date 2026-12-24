@@ -5710,7 +5710,7 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;

@@ -732,6 +732,19 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         'end',
       );
     }
+    if (params.continuation) {
+      const { continuationInputError } = await import('@cleocode/core/sessions/handoff.js');
+      const problem = continuationInputError(params.continuation);
+      if (problem) {
+        return lafsError(
+          // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
+          'E_VALIDATION',
+          problem,
+          'end',
+          'The session is still open. Keep full instructions in task notes and pass their task IDs with --ref.',
+        );
+      }
+    }
     // End the session first (T140: pass sessionSummary for structured ingestion)
     const endResult = await coreOps.end(params);
 
