@@ -407,39 +407,40 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(hook?.incomplete).toContain('PR heads');
   });
 
-  it('review 3: leads with the handoff only for the session holding the lead seat', async () => {
-    const bare = (mbx = true) => computeLeadContinuity(root, { prs: false, mbx, seatOnly: true });
-    await seat('lead-session');
-    expect(await bare()).toBeNull();
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'other-session');
-    expect(await bare()).toBeNull();
-    expect((await readLeadStartup(root))?.resume).toBeNull();
-    expect((await readLeadStartup(root))?.board).not.toBeNull();
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
-    expect(await bare()).toMatchObject({
-      savedNextAction: ACTION,
-      incumbent: { state: 'live', agent: 'the-lead' },
-    });
-    // The seat cannot be proven offline, and the id of the holder is never printed.
-    expect(await bare(false)).toBeNull();
-    expect(JSON.stringify(await bare())).not.toContain('lead-session');
-    // These inherit the lead's session id without being the lead.
-    for (const [key, value] of [
-      ['CLEO_AGENT_ROLE', 'worker'],
-      ['CLEO_AGENT_ROLE', 'subagent'],
-      ['CLEO_AGENT_ID', 'helper'],
-      ['CODEX_THREAD_ID', 'nested-codex'],
-    ] as const) {
-      vi.stubEnv(key, value);
-      expect(await bare(), `${key}=${value}`).toBeNull();
-      vi.stubEnv(key, undefined);
-    }
-    // Recovery belongs to the board a non-lead gets, so it must not run twice.
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'other-session');
+  it('the seat selects the view, never whether there is one', async () => {
     const orphans = await import('../orphan-recovery.js');
     const reconcile = vi.spyOn(orphans, 'reconcileOnResume');
-    await computeLeadContinuity(root, { prs: false, reconcile: true, seatOnly: true });
+    const bare = (mbx = true) => computeLeadContinuity(root, { prs: false, mbx, reconcile: true });
+    const notice = 'incumbent live: the-lead@box, read-only, do not take over';
+    await seat('lead-session');
+    // The last four inherit the lead's session id without being the lead.
+    for (const env of [
+      {},
+      { CLAUDE_CODE_SESSION_ID: 'other-session' },
+      { CLAUDE_CODE_SESSION_ID: 'lead-session', CLEO_AGENT_ROLE: 'worker' },
+      { CLAUDE_CODE_SESSION_ID: 'lead-session', CLEO_AGENT_ROLE: 'subagent' },
+      { CLAUDE_CODE_SESSION_ID: 'lead-session', CLEO_AGENT_ID: 'helper' },
+      { CLAUDE_CODE_SESSION_ID: 'lead-session', CODEX_THREAD_ID: 'nested-codex' },
+    ]) {
+      for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+      const view = await bare();
+      expect(view, JSON.stringify(env)).toMatchObject({ notice, savedNextAction: ACTION });
+      expect(view?.more.board).toBe('cleo session board');
+      for (const key of Object.keys(env)) vi.stubEnv(key, undefined);
+    }
+    // A read-only view never recovers sessions or releases claims.
     expect(reconcile).not.toHaveBeenCalled();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
+    const mine = await bare();
+    expect(mine).toMatchObject({ incumbent: { state: 'live', agent: 'the-lead' } });
+    expect(mine).not.toHaveProperty('notice');
+    // The holder's id is never printed: it would resume the lead's own session.
+    expect(JSON.stringify(mine)).not.toContain('lead-session');
+    expect(await bare(false)).toMatchObject({
+      savedNextAction: ACTION,
+      incumbent: { state: 'skipped' },
+    });
+    expect(reconcile).toHaveBeenCalledTimes(2);
   });
 
   it('review 4: names every root that supplied no note, and why', async () => {
@@ -489,7 +490,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     await seat('lead-session');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
     const hook = await readLeadStartup(root);
-    const cli = await computeLeadContinuity(root, { seatOnly: true });
+    const cli = await computeLeadContinuity(root);
     expect(cli).toMatchObject({ status: 'checked', incumbent: { state: 'live' } });
     expect(JSON.stringify(hook?.resume)).toBe(JSON.stringify(cli));
     expect(hook?.incomplete).toEqual([]);

@@ -1480,6 +1480,7 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
+ * @param notice - Set when another live session leads: the view then names only reads.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
  */
@@ -1488,6 +1489,7 @@ async function leadResumeView(
   read: Awaited<ReturnType<typeof readLeadBoard>>,
   prs: boolean,
   incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
+  notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
   const { board, pages, live } = read;
@@ -1591,6 +1593,7 @@ async function leadResumeView(
       recovery.released.length ||
       recovery.failed.length);
   return fitLeadView({
+    ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
     status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
     ...(reason && { statusReason: reason }),
@@ -1643,7 +1646,8 @@ async function leadResumeView(
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
-      board: 'cleo resume --board',
+      // `cleo resume` recovers sessions and claims, so a read-only view never names it.
+      board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   });
 }
@@ -1654,19 +1658,15 @@ async function leadResumeView(
  *
  * @param projectRoot - Project root.
  * @param options - `prs` and `mbx` default to true. `reconcile` runs the same bounded
- *   recovery as the full board first; only `cleo resume` sets it. `seatOnly` answers
- *   null unless the caller's own session provably holds the lead seat, which takes
- *   AgentMBX: a surface that is not asked for this view by name sets it.
+ *   recovery as the full board first; only `cleo resume` sets it, and it is skipped
+ *   while another live session holds the lead seat.
  * @returns The view, or null when the board applies instead.
  */
 export async function computeLeadContinuity(
   projectRoot: string,
-  options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'> & {
-    seatOnly?: boolean;
-  } = {},
+  options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'> = {},
 ): Promise<ResumeLeadView | null> {
-  const { prs = true, mbx = true, seatOnly = false } = options;
-  if (seatOnly && !mbx) return null;
+  const { prs = true, mbx = true } = options;
   await getTaskAccessor(projectRoot);
   // Look before recovering or calling GitHub: without a handoff the full board does both itself.
   const found = new Map<string, LeadPage | null>();
@@ -1683,9 +1683,15 @@ export async function computeLeadContinuity(
         readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
       )
     : { incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const }, held: false };
-  if (seatOnly && !seat.held) return null;
+  // The seat selects the view, never whether there is one. While another session leads,
+  // this is a read: no recovery runs and the view names no command that writes.
+  const { incumbent } = seat;
+  const notice =
+    'head' in incumbent && incumbent.state === 'live' && !seat.held
+      ? `incumbent live: ${incumbent.head?.agent}@${incumbent.head?.host}, read-only, do not take over`
+      : undefined;
   let recovery: ResumeRecovery | undefined;
-  if (options.reconcile) {
+  if (options.reconcile && !notice) {
     const { reconcileOnResume } = await import('./orphan-recovery.js');
     const { withDeadline } = await import('../git/bounded-git.js');
     const deadline = options.reconcileOptions?.deadline ?? Date.now() + 2000;
@@ -1697,7 +1703,7 @@ export async function computeLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadBoard(projectRoot, false, prs, false);
-  return leadResumeView(projectRoot, read, prs, seat.incumbent, recovery);
+  return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */

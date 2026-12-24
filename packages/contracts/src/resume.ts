@@ -804,13 +804,18 @@ export interface ResumeLeadOmission {
 
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
- * typed handoff (T15646) and the caller holds the lead seat: the saved action,
+ * typed handoff (T15646), from any session, bound or not: the saved action,
  * every STOP and HOLD, the blockers, the checkpoint, the other roots' directives
  * and the open tasks they name, in that order and under `budget.limitBytes`.
  * Nothing is left out without an `omitted` entry. Evidence only: it never grants
  * the lead role.
  */
 export interface ResumeLeadView {
+  /**
+   * First when another live session holds the lead seat: names it and marks this view
+   * read-only. Every command in the view is then a read.
+   */
+  notice?: string;
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**

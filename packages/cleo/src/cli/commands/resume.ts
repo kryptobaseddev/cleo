@@ -1,7 +1,7 @@
 /**
- * `cleo resume` leads with the typed lead handoff for the session holding the
- * lead seat (T15646). For everyone else, or with `--board`, it prints the whole
- * project board in one call (T14919). A fresh agent
+ * `cleo resume` leads with the typed lead handoff when the project has one
+ * (T15646). Otherwise, or with `--board`, it prints the whole project board in
+ * one call (T14919). A fresh agent
  * that knows only the project path gets every open task grouped by state
  * class (active, paused, waiting-on-owner, blocked, ready, proposed) with its
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
@@ -43,14 +43,14 @@ export const resumeCommand = defineCommand({
   meta: {
     name: 'resume',
     description:
-      'For the session holding the lead seat, its typed handoff in a few KB: next action, holds, blockers, PR, directives and tasks in flight. ' +
-      'For everyone else, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
+      'Otherwise, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
   },
   args: {
     board: {
       type: 'boolean',
       description:
-        'Print the whole project board even for the session holding the lead seat. Implied by --state, --limit, --cursor, --git-cursor, --no-git-page, --compact and --jobs.',
+        'Print the whole project board even when a typed lead handoff exists. Implied by --state, --limit, --cursor, --git-cursor, --no-git-page, --compact and --jobs.',
     },
     compact: {
       type: 'boolean',
@@ -171,8 +171,8 @@ export const resumeCommand = defineCommand({
       cliOutput(page.data, { command: 'resume', operation: RESUME_BOARD_OPERATION });
       return;
     }
-    // For the session holding the lead seat a bare `cleo resume` leads with the typed handoff
-    // (T15646). Everyone else, and any board option, gets the board.
+    // A bare `cleo resume` leads with the typed handoff (T15646), read-only while another live
+    // session holds the lead seat. Any board option asks for the board.
     const wantsBoard =
       args.board === true ||
       args.compact === true ||
@@ -185,7 +185,6 @@ export const resumeCommand = defineCommand({
         prs: !negatedFlag(args, 'prs'),
         mbx: !negatedFlag(args, 'mbx'),
         reconcile: true,
-        seatOnly: true,
       });
       if (view) {
         cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });

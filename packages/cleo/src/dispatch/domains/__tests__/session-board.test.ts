@@ -69,7 +69,6 @@ describe('session.board is a read-only project query (T15277)', () => {
       prs: false,
       mbx: true,
       reconcile: true,
-      seatOnly: true,
     });
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
@@ -99,7 +98,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledTimes(5);
     expect(leadResume).toHaveBeenCalledTimes(calls);
 
-    // Off the lead seat, or without a typed handoff, a bare resume prints the board.
+    // Without a typed handoff both print the board.
     leadResume.mockResolvedValue(null);
     await runCommand(resumeCommand, { rawArgs: [] });
     expect(await handler.query('board', { resume: true })).toMatchObject({
@@ -109,7 +108,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledTimes(7);
   });
 
-  it('T15646 sends every caller that needs board fields to --board, whoever holds the seat', async () => {
+  it('T15646 sends every caller that needs board fields to --board', async () => {
     await runCommand(claimCommand, { rawArgs: ['adopt'] });
     expect(cliError).toHaveBeenLastCalledWith(
       expect.any(String),
@@ -126,9 +125,12 @@ describe('session.board is a read-only project query (T15277)', () => {
     // recovery.kept, orphan listings, the whole board and the Orca board button.
     const needsBoard = lines.filter(
       (line) =>
-        /\bresume\b/.test(line) && /recovery\.kept|lists the dead|Whole board|\} resume/.test(line),
+        /\bresume\b/.test(line) &&
+        /recovery\.kept|lists the dead|lists the claim|shows per task|Whole board|\} resume/.test(
+          line,
+        ),
     );
-    expect(needsBoard).toHaveLength(4);
+    expect(needsBoard).toHaveLength(6);
     for (const line of needsBoard) expect(line).toContain('resume --board');
   });
 

@@ -126,7 +126,7 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   omit(
     'tasks',
     hidden.length,
-    hidden.length > SHOW_IDS ? 'cleo resume --board --limit 500' : `cleo show ${hidden.join(' ')}`,
+    hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
   );
   omit(
     'prHeads',
@@ -139,6 +139,7 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
   omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
   return {
+    ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
     status: source.status,
     ...(kept.reason && { statusReason: kept.reason }),

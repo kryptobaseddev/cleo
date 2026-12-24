@@ -391,7 +391,7 @@ Never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
 
 After 60 minutes of silence by default (`CLEO_UNOWNED_AFTER_MINUTES`),
-`cleo briefing` warns `W_UNOWNED_CLAIMS` and `cleo resume` lists the claim
+`cleo briefing` warns `W_UNOWNED_CLAIMS` and `cleo resume --board` lists the claim
 under `unowned` (T14926). A worker can still be running after its lease expires.
 
 Start with `cleo unclaim --unowned --dry-run`. It shares the `recoveryClaims`
@@ -408,7 +408,7 @@ checking every affected holder. Restart only tasks the release actually returned
 
 After a crash, CLEO can recover recorded work (T14996). A session whose
 harness process is proven gone is closed by the next unbound mutation or
-`cleo resume`: CLEO first writes the handoff a clean end would, with a
+`cleo resume --board`: CLEO first writes the handoff a clean end would, with a
 continuation derived from the audit log, its claims, branch commits and linked
 PRs, and only then releases its claims (if that write fails, the session keeps
 every claim, nothing of it is released, and `recovery.failed` says so). A
@@ -444,7 +444,7 @@ Task executor sessions support long-running work with a **72-hour timeout**. Ses
 
 Ending the session is optional (D11268): a crash or a skipped end loses
 nothing, and no handoff doc is written. Keep intent in normal work instead,
-which `cleo resume` shows per task:
+which `cleo resume --board` shows per task:
 
 ```bash
 cleo update {{TASK_ID}} --note "<what next, why>"   # also: commits, PR body, verdicts, cleo ask
@@ -470,7 +470,7 @@ cleo session gc --max-age 1
 | Practice | Rationale |
 |----------|-----------|
 | Note intent on the task, not in an end note | `cleo resume` reads task notes, commits and PR bodies |
-| Record external waits on the task | `--waiting-on`/`--waiting-for`/`--waiting-until` show in `cleo resume` |
+| Record external waits on the task | `--waiting-on`/`--waiting-for`/`--waiting-until` show in `cleo resume --board` |
 | Check session status on startup | Resume existing session if applicable |
 | Report session issues | Blocked sessions need orchestrator attention |
 

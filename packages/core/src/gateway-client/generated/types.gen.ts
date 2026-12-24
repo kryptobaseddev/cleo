@@ -2009,7 +2009,7 @@ export type QuerySessionBoardData = {
          */
         lead?: boolean;
         /**
-         * What cleo resume prints for the lead seat, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
+         * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
          */
         resume?: boolean;
         /**

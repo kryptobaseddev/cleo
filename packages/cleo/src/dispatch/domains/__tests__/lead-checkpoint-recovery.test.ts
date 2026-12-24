@@ -297,10 +297,11 @@ esac
     expect(JSON.stringify(JSON.parse(viaMcp.content[0]!.text).data)).toBe(sameBytes);
     if (kind === 'linked') {
       const mailbox = { CLEO_AGENTMBX_BIN: binary, CLEO_AGENTMBX_DISABLE: '0' };
-      // Only the session holding the lead seat gets it from a bare resume. Others keep the board.
+      const notice = 'incumbent live: fixture-lead@fixture, read-only, do not take over';
+      // Off the lead seat a bare resume prints the same view, read-only.
       expect(
         cli(['resume'], undefined, { ...mailbox, CLAUDE_CODE_SESSION_ID: 'worker-session' }),
-      ).toMatchObject({ orphans: [], recovery: { kept: [] }, tasks: {} });
+      ).toMatchObject({ notice, savedNextAction: leadHandoff.savedNextAction });
       const lead = { ...mailbox, CLAUDE_CODE_SESSION_ID: 'lead-session' };
       const live = JSON.stringify(cli(['resume'], undefined, lead));
       expect(JSON.parse(live)).toMatchObject({
@@ -379,10 +380,11 @@ esac
         const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
         expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
           transferAuthorized: false,
-          board: {
-            recentSessionHolds,
+          resume: {
+            savedNextAction: leadHandoff.savedNextAction,
+            holds: [{ text: historicalStop }],
             ...(provider === 'codex' && {
-              incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+              notice: 'incumbent live: fixture-lead@fixture, read-only, do not take over',
             }),
           },
         });

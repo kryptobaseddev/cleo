@@ -109,8 +109,8 @@ type Board = z.infer<typeof board>;
 
 /** A one-shot native host uses the same passive read as CLI and MCP session.board.
  * No inherited session binding, project note or model-selected input is required.
- * When this session holds the lead seat, `resume` is the view `cleo resume` prints and
- * `incomplete` lists the gaps in that view (T15646). Otherwise `board` carries the evidence.
+ * With a typed handoff, `resume` is the view `cleo resume` prints and `incomplete` lists
+ * the gaps in that view (T15646). Only a project without one gets the lead `board`.
  * @internal
  */
 export async function readLeadStartup(cwd: string) {
@@ -118,8 +118,8 @@ export async function readLeadStartup(cwd: string) {
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
   const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
-  // Without the view the board still stands.
-  const resume = await computeLeadContinuity(projectRoot, { seatOnly: true }).catch(() => null);
+  // A failed view throws, so the host shows its refusal instead of a longer board.
+  const resume = await computeLeadContinuity(projectRoot);
   if (resume) {
     const { leadViewIncomplete } = await import('./resume-lead-view.js');
     const incomplete = leadViewIncomplete(resume);
