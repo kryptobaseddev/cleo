@@ -1391,30 +1391,43 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
     });
 
-    it('T15683 retains the first instruction offset for standing directive capture', async () => {
-      const { sessionHoldStart, isSessionHold } = await import('../handoff.js');
-      for (const [source, expected] of [
-        ['Done. STOP, wait for review.\n- HOLD: PR 4', 'STOP, wait for review.\n- HOLD: PR 4'],
-        ['## STOP a', 'STOP a'],
-        ['> - **HOLD** b', '**HOLD** b'],
-        ['⛔ STOP c', '⛔ STOP c'],
-        ['1. __STOP__ d', '__STOP__ d'],
-        ['- [ ] STOP changes', 'STOP changes'],
-        ['- hold: the tag', 'hold: the tag'],
-        ['Stop: no deploys', 'Stop: no deploys'],
-        [
-          'Done. HOLD on, do not merge PR 5 until signoff',
-          'HOLD on, do not merge PR 5 until signoff',
-        ],
-        ['CI is red. HOLD the tag', 'HOLD the tag'],
-        ['Stop-gap docs. “STOP” now', '“STOP” now'],
-        ['Hold music playing.\n[HOLD: reason]', '[HOLD: reason]'],
-      ] as const) {
-        const start = sessionHoldStart(source);
-        expect(start).not.toBeNull();
-        expect(source.slice(start!)).toBe(expected);
-        expect(isSessionHold(source)).toBe(true);
-      }
+    it('T15683 uses one rule for marked, uppercase and conditional instructions', async () => {
+      const { isSessionHold } = await import('../handoff.js');
+      for (const text of [
+        'STOP:',
+        'hold:',
+        'Stop: no deploys',
+        '- hold: the tag',
+        '[Stop]',
+        '[Hold] x',
+        '[HOLD: reason]',
+        '**Stop**: x',
+        '**Hold**: x',
+        '- [ ] stop',
+        '☐ Hold',
+        '1) hold',
+        '1️⃣ Stop',
+        '"Stop"',
+        '(hold)',
+        'Done. STOP, wait for review.\n- HOLD: PR 4',
+        '## STOP a',
+        '> - **HOLD** b',
+        '⛔ STOP c',
+        '1. __STOP__ d',
+        'HOLD on, do not merge PR 5 until signoff',
+        'CI is red. HOLD the tag',
+        'Stop-gap docs. “STOP” now',
+        'Hold music playing.\n[HOLD: reason]',
+        'Stop merging until the owner replies',
+        'Hold the release until QA signs off.',
+        'OBJECTION. Hold all actions.',
+        'Stop all deployments.',
+        'Hold pending review.',
+        'Status! Stop awaiting approval.',
+        'Ready? Hold unless approved.',
+        'Hold before launch.',
+      ])
+        expect(isSessionHold(text), text).toBe(true);
       for (const text of [
         'I stopped the job.',
         'Fixed the non-STOP path.',
@@ -1422,15 +1435,26 @@ describe('project anchors beyond recent sessions', () => {
         'Stop hook fixed.',
         'Fixed it. Stop hook now runs.',
         'Done. Stop the server.',
-        'Done. stop the server.',
+        'Stop the server.',
+        'stop the server',
+        'hold on',
+        'Hold on',
+        "don't stop",
         'Hold on, this passed.',
-        'Stop-gap documentation. Deploy when ready.',
-        'Stop loss note',
+        'Stop hook fixed. Tests pending.',
+        'Hold music fixed',
+        'HOLD music service deploy',
         'HOLD-MUSIC sample',
-      ]) {
-        expect(sessionHoldStart(text)).toBeNull();
-        expect(isSessionHold(text)).toBe(false);
-      }
+        'Stop-gap applied',
+        'Stop gap',
+        'Stop-loss',
+        'Stop loss note',
+        'STOP-gap release until signoff',
+        'STOP-loss',
+        'Stop-gap documentation. Deploy when ready.',
+        'Stop the server.\nHold on',
+      ])
+        expect(isSessionHold(text), text).toBe(false);
     });
 
     it('T15683 recovers and ranks marked holds from notes and next steps verbatim', async () => {
@@ -1442,8 +1466,8 @@ describe('project anchors beyond recent sessions', () => {
         'Done. STOP, wait for review.',
         'Review. **HOLD** this deploy.',
         'HOLD on, do not merge PR 5 until signoff',
-        'HOLD music service deploy',
-        'STOP-gap release until signoff',
+        'Hold the release until QA signs off.',
+        'OBJECTION. Hold all actions.',
       ];
       const accessor = await getTaskAccessor(root);
       for (const [i, text] of marks.entries()) {

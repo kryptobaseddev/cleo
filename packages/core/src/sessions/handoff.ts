@@ -537,40 +537,41 @@ function written(row: HandoffEvidence) {
   );
 }
 
-// T15683. Capture and recovery use the same offset and preserve the original text.
-// Only a line or sentence may start a directive. Include Markdown, checkbox,
-// quote and emoji marks in the scan. Never match STOPPED or a word fragment.
+// All hold readers use this one rule. Only consider a directive at a line
+// or sentence boundary. Preserve the original text, including its markup.
 const directive =
-  /(?:^|[.!?;](?=[\t\p{Zs}]))(?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/gimu;
-const listPrefix = /^[.!?;]?(?:[\t\p{Zs}#>+•-]|\*[\t\p{Zs}]|\d+[.)]|\[[\t\p{Zs}]\])*/u;
+  /(?:^|[.!?;](?=[\t\p{Zs}]))((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/gimu;
 const stopNoun = /^[\t\p{Zs}-]+(?:gaps?|loss(?:es)?)\b/iu;
 const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
-const releaseCondition = /^[^.!?;\r\n]*\b(?:deploy(?:ment)?|until|pending|awaiting)\b/iu;
+const releaseCondition = /^[^.!?;\r\n]*\b(?:until|pending|awaiting|unless|before)\b/iu;
 
-/** Offset of the first directive, preserving quotes, emphasis and emoji. @internal */
-export function sessionHoldStart(text: string): number | null {
-  for (const match of text.matchAll(directive)) {
-    const word = match[1]!;
-    const rest = text.slice(match.index + match[0].length);
-    // Match standing directives: capitals or an explicit colon. Sentence
-    // case alone can describe a Stop hook. "HOLD on, do not merge" is a hold.
-    const capitals = word === word.toUpperCase();
-    if (!capitals && !/^[\t\p{Zs}]*:/u.test(rest)) continue;
-    const hold = word.toUpperCase() === 'HOLD';
-
-    // Treat compound nouns as prose unless an explicit capitalized command
-    // names a deployment or condition in the same sentence. Prefer a visible
-    // hold in that ambiguous case. A later sentence is evaluated separately.
-    if ((hold ? holdNoun : stopNoun).test(rest) && !(capitals && releaseCondition.test(rest)))
-      continue;
-    return match.index + (listPrefix.exec(match[0])?.[0].length ?? 0);
-  }
-  return null;
-}
-
-/** Whether the source contains a hold, regardless of its position. @internal */
+/** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
-  return sessionHoldStart(text) !== null;
+  for (const match of text.matchAll(directive)) {
+    const prefix = match[1]!;
+    const word = match[2]!;
+    const rest = text.slice(match.index + match[0].length);
+    // Explicit markers work in any case. A word in ordinary prose, such
+    // as "Fixed it. Stop hook now runs.", has none of these markers.
+    if (
+      /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
+      /(?:☐|\[[\t\p{Zs}]\]|\d+[.)]|\u20e3)/u.test(prefix) ||
+      (prefix.endsWith('[') && rest.startsWith(']')) ||
+      (prefix.endsWith('(') && rest.startsWith(')')) ||
+      (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
+    )
+      return true;
+
+    // Stop-gap, stop-loss and hold music are nouns even in uppercase.
+    if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) continue;
+    if (word === word.toUpperCase()) return true;
+    if (
+      (word === 'Stop' || word === 'Hold') &&
+      (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
+    )
+      return true;
+  }
+  return false;
 }
 
 function evidenceClass(row: HandoffEvidence) {
