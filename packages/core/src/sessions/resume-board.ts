@@ -1373,7 +1373,9 @@ const LEAD_NAMED_TASKS = 100;
  */
 async function leadResumeView(
   projectRoot: string,
-  board: Awaited<ReturnType<typeof readResumeLead>>,
+  board: Awaited<ReturnType<typeof readResumeLead>> & {
+    openPrHeads?: readonly { number: number; headRefOid: string }[];
+  },
   pages: ReadonlyMap<string, LeadPage | null>,
   incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
   recovery?: ResumeRecovery,
@@ -1482,7 +1484,7 @@ async function leadResumeView(
     prs: {
       state: prCheck.state,
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
-      ...('openPrHeads' in board && {
+      ...(board.openPrHeads && {
         heads: board.openPrHeads.map(({ number, headRefOid }) => ({ number, headRefOid })),
       }),
     },
@@ -1545,7 +1547,7 @@ export async function computeLeadContinuity(
   const [board, incumbent] = await Promise.all([
     readResumeLead(projectRoot, false, options.prs !== false, false, pages),
     options.mbx === false
-      ? { state: 'skipped' as const }
+      ? { check: 'AgentMBX' as const, state: 'skipped' as const }
       : observeLead(projectRoot, readDeclaredProjectIdentity(projectRoot)?.projectId ?? null),
   ]);
   return leadResumeView(projectRoot, board, pages, incumbent, recovery);
