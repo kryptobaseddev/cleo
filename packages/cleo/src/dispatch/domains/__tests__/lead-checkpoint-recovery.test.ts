@@ -619,14 +619,41 @@ esac
       const compact = await read(undefined, true);
       expect(compact.data).toMatchObject(captured);
       expect(compact.data.roots[0].noteParts.suffix).toContain('headsDigest');
+      const refresh = first.data.refreshCursor;
+      expect(refresh).toMatch(/^refresh\./);
+      expect(direct).toMatchObject({ refreshCursor: refresh });
+      expect(await read(refresh)).toMatchObject({ success: true, data: { unchanged: true } });
+      // Scope mismatch or an invalid tag must not elicit private notes.
+      const altered = refresh.slice(0, -1) + (refresh.endsWith('a') ? 'b' : 'a');
+      for (const refusal of [
+        await read(refresh, true),
+        await read(altered),
+        await read('refresh.invalid'),
+      ]) {
+        expect(refusal.success).toBe(false);
+        expect(refusal).not.toHaveProperty('data');
+        expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
+      }
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
+        recentSessionHolds,
         handoff: { success: false },
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
       expect(await read()).toMatchObject({ success: true, data: changed });
+      const legacy = await read(first.data.recheckCursor);
+      expect(legacy).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+      expect(legacy).not.toHaveProperty('data');
+      const fresh = await read(refresh);
+      expect(fresh).toMatchObject({ success: true, data: changed });
+      expect(fresh.data.roots[1].note).toContain('Separate release hold');
+      expect(fresh.data).not.toHaveProperty('unchanged');
+      expect(Buffer.byteLength(JSON.stringify(fresh.data))).toBeLessThanOrEqual(8192);
+      expect(
+        cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs', '--cursor', refresh]),
+      ).toMatchObject(changed);
       return;
     }
     expect(first).toMatchObject({

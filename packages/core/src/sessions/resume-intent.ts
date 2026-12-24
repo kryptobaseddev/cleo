@@ -191,7 +191,7 @@ type SavedHandoffNote = {
 /** Quote from the line or sentence the shared detector flags. Null when the text holds nothing. */
 function holdQuote(text: string): string | null {
   if (!isSessionHold(text)) return null;
-  const parts = text.split(/(?<=[.!?;])\s+|\n+/);
+  const parts = text.split(/(?<=[.!?])\s+|\n+/);
   return line(parts.slice(Math.max(parts.findIndex(isSessionHold), 0)).join(' '));
 }
 
