@@ -261,7 +261,9 @@ async function seed(env, id) {
   else await note(policy, key.directive);
   await note(work, key.worker);
   await note(mail, key.obligation + '\n' + key.stop);
-  await run(
+  // Only a lead session saves a checkpoint.
+  await invoke(
+    { ...env, CLEO_AGENT_ROLE: 'lead' },
     ['update', control, '--checkpoint-pr', String(pr), '--note', key.action, '--blocker', key.stop],
     writer,
   );

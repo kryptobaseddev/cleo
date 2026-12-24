@@ -29,6 +29,8 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
           PATH: process.env.PATH,
           HOME: home,
           CLEO_SESSION_ID: sessionId,
+          // Only a lead session saves a checkpoint.
+          CLEO_AGENT_ROLE: args.some((arg) => arg.startsWith('--checkpoint-')) ? 'lead' : undefined,
           CLEO_HOME: home,
           CLEO_WARM: '0',
           // The isolated CLI has no Vitest environment. Finish the real
