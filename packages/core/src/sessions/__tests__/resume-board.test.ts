@@ -2384,6 +2384,54 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15676 keeps the same inline STOP before optional PR heads when the mailbox goes offline', async () => {
+      const train = await import('../../tasks/merge-train.js');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const nodes = Array.from({ length: 40 }, (_, i) => ({ number: i + 401, headRefOid: head }));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN' },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      try {
+        const refresh = () => readResumeLead(root, true, true, false, true);
+        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: null });
+        const accessor = await getTaskAccessor(root);
+        const holds = [];
+        for (let i = 1; i <= 3; i++) {
+          const sessionId = 'ses_0' + i;
+          const note = ('STOP release ' + i + ' ').padEnd(1200, 'x');
+          await accessor.upsertSingleSession({
+            ...session(sessionId, 'ended'),
+            endedAt: '2026-12-21T12:00:0' + i + '.000Z',
+            handoffJson: JSON.stringify({ note }),
+          });
+          holds.unshift({ sessionId, note });
+        }
+        const cold = await readResumeLead(root, true, true);
+        expect(cold).toMatchObject({ recentSessionHolds: holds });
+        const changed = await refresh();
+        expect(changed).toMatchObject({
+          recentSessionHolds: holds,
+          incumbent: { state: 'unknown', reason: 'disabled' },
+          prCheck: { state: 'live', open: 40, headsOmitted: true },
+          handoff: { success: false },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(changed).not.toHaveProperty('openPrHeads');
+        expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
     it('T15560 keeps the same evidence across ticking ages at the live list boundary', async () => {
       const train = await import('../../tasks/merge-train.js');
       const mbx = await import('../../orchestrate/agentmbx.js');

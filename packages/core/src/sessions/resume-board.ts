@@ -825,6 +825,13 @@ export async function readResumeLead(
           : null,
     };
     if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
+    // A refusal has no bound projection. A fresh list of PR heads is
+    // optional evidence and must never push a current STOP off the board.
+    if (!board.recheckCursor && 'openPrHeads' in withHolds && board.prCheck.state === 'live') {
+      const { openPrHeads: _, ...sources } = withHolds;
+      const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
+      if (Buffer.byteLength(JSON.stringify(counted)) <= leadByteLimit(age)) return counted;
+    }
   }
   // Never clip a blocker or displace a root to fit optional session history.
   return {
